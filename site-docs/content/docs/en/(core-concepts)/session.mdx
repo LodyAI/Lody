@@ -21,6 +21,18 @@ A session can also contain multiple tabs: the main chat, child chats, file previ
 
 To invite a teammate into an existing session so they continue the same conversation, diffs, and worktree, see [Share a Coding Agent Session](/docs/session-handoff). Forking, below, starts a new session for you — it does not add someone to the original one.
 
+### Example: From a Request to a Code Change
+
+Suppose you need to fix a payment callback that occasionally records a charge twice:
+
+1. On the home page, select the `payments` repository and its `main` branch.
+2. Choose a Codex Agent Config available on your workstation, along with a model and permission mode.
+3. Enter “Find why the payment callback can record a duplicate charge, add a regression test, and fix it.”
+4. Lody creates a session and runs the agent in that session's directory or isolated worktree.
+5. After the agent replies, send “Do not commit yet; explain the race condition,” or open the diff to inspect the change.
+
+The session keeps the conversation history, execution machine, agent configuration, and code context together. Follow-up messages return to the same logical task instead of starting from an empty conversation each time.
+
 ## Fork a Session
 
 When your Agent supports native session forking, the latest completed Agent reply shows a **Fork
@@ -39,6 +51,11 @@ If **New worktree** is not offered, fork stays on the current workspace. Side Ch
 shared-directory path.
 
 Fork is available only when the active Agent reports native support for it.
+
+For example, after an agent proposes a fix, you can fork that reply twice: ask one conversation for
+a minimal patch and the other for a refactor. Their histories are independent, but they share a
+working directory, so file changes from one are visible to the other. Use forks to explore ideas;
+create sessions with separate worktrees when two agents need isolated code changes.
 
 ## Right Sidebar: Browser and Side Chat
 
@@ -113,6 +130,10 @@ cleanup script can change files before the backup. Save needed files outside the
 archiving. See [Worktree retention and recovery](/docs/worktrees#automatic-cleanup) for timing,
 recovery requirements, and protection boundaries. Sessions running directly in a local project
 directory do not have that directory removed by managed-worktree cleanup.
+
+For example, archive a merged feature when you still want its discussion available. Restore it two
+weeks later if another fix is needed. Permanently delete it only after you no longer need the
+conversation or its remaining local resources.
 
 ## Unarchive Sessions
 

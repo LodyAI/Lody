@@ -29,6 +29,20 @@ Git 工作树是仓库的一个链接工作副本。每个工作树都有自己�
     └── <sessionId-2>/       # Worktree for session 2
 ```
 
+### 示例：同时修复两个问题
+
+假设 Alice 让一个 Session 修复登录超时，Bob 让另一个 Session 调整导航栏：
+
+```text
+main
+├── session/a1b2c3d4 → 修改 auth.ts
+└── session/e5f6a7b8 → 修改 Header.tsx
+```
+
+两个 Agent 可以同时安装依赖、运行测试和修改文件，不会把未提交内容写进彼此的目录。完成后，团队分别审查两个分支，再通过 Git 或 PR 合并。
+
+Worktree 隔离的是工作目录，不会消除 Git 合并冲突。如果两个 Session 最后修改了同一行，合并分支时仍然需要选择正确结果。另外，同一 Session 内的 Fork 或子对话通常共享工作目录；需要文件级隔离时，应新建另一个带独立 worktree 的 Session。
+
 ## 优势
 
 ### 并行执行
@@ -93,6 +107,8 @@ GitHub 仓库可能在不同系统的机器上运行，所以可以同时填写 
 
 脚本会在 worktree 目录内执行。在脚本里 export 的环境变量只在脚本进程中有效；如果 Agent 进程本身需要环境变量，
 请在 [Agent Config](/zh/docs/quickstart) 中配置。
+
+例如，setup 脚本执行 `cp .env.example .env` 会在 worktree 中留下文件，后续 Agent 可以读取；执行 `export API_URL=...` 只影响 setup 脚本自身，脚本结束后 Agent 不会继承该变量。
 
 <span id="available-environment-variables"></span>
 
