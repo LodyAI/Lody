@@ -121,6 +121,7 @@ suite, so a missed name is caught at release, later and at higher cost.
 | `conversation-context-copy` | Copying a Session's context as Markdown                           |
 | `desktop-windows` (P0)      | Multiple workspace windows                                        |
 | `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |
+| `mcp-app`                   | MCP App view in a conversation: rendering, app tool call, theme   |
 | `mcp-catalog`               | Workspace MCP catalog: add, select for a turn, delete             |
 | `mcp-catalog-editing`       | Workspace MCP catalog: edit, disable, re-enable                   |
 | `onboarding` (P0)           | First local desktop launch                                        |
