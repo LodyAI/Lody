@@ -130,3 +130,4 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   consent it serves local regular files from a random per-preview
   `lody-html-preview://` origin. Scripts run only when the user allowed them. Preview frames
   cannot navigate off that scheme and receive no permissions, and tokens share the resource owner's lifetime.
+- `lody-mcp-app:` frames must never get `allow-same-origin` (`mcp-app-sandbox.ts`).

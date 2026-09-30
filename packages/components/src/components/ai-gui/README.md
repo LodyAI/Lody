@@ -26,6 +26,7 @@ the reasoning behind those rules.
 | User rows               | `view.tsx`                                                                                        | Multi-member sender metadata and desktop profile.                                       |
 | Turns                   | `assistant-turn-render-blocks.ts`                                                                 | Activity groups and foldable segments.                                                  |
 | Outline                 | `conversation-outline-*`                                                                          | Round ticks and navigation.                                                             |
+| MCP Apps                | `mcp-app/`                                                                                        | "Opened …" card, sandbox frame, SEP-1865 bridge; never folded while completed.          |
 | Image sharing selection | [`message-selection.tsx`](message-selection.tsx)                                                  | Temporary message selection, drag rectangle, range modifiers, and edge scrolling.       |
 | Chat quotes             | [`message-quote-action.tsx`](message-quote-action.tsx)                                            | Portal action over a retained native prose selection, outside viewport layout.          |
 | Typography              | [`conversation-font-size-classes.ts`](conversation-font-size-classes.ts), `markdown-renderer.tsx` | Shared text roles; explicit preview size and compact tool prose without nested scaling. |
@@ -441,6 +442,13 @@ Coverage: `SessionRelationCard.stories.tsx`, `tests/session-relation-card.test.t
 and CLI `tests/operation-progress-history.test.ts`. The latter uses real Loro Mirror
 validation and snapshot reloads, because schema-free document fakes cannot detect
 a missing persisted-history message variant.
+
+## MCP App view retention
+
+[`use-mcp-app-retention.ts`](mcp-app/use-mcp-app-retention.ts) adds the rows last seen with
+a running view to `keepMounted` and leases their turns, so scrolling away does not restart
+the app. The bound and rationale are in the
+[MCP Apps host note](../../../../../.agents/notes/proposed/feature/2026-09-30-mcp-apps-host.md).
 
 ## Native text selection
 

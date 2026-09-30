@@ -67,6 +67,10 @@ import {
 import { quitAndRelaunch, type RelaunchQuitOutcome } from '../../relaunch-intent'
 import { parseWindowBadge } from '../../services/window-badge-service'
 import {
+  setMcpAppFrameColorSchemeActive,
+  syncMcpAppFrameColorScheme
+} from '../../services/mcp-app-frame-theme'
+import {
   findWindow,
   markRendererMounted,
   persistRendererFatalError,
@@ -126,6 +130,7 @@ function syncNativeThemeWindows(): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (window.isDestroyed()) continue
     applyResolvedWindowTheme(window, resolvedTheme, process.platform)
+    syncMcpAppFrameColorScheme(window.webContents, resolvedTheme)
     window.webContents.send(IPC_PUSH_CHANNELS.appNativeTheme, resolvedTheme)
   }
 }
@@ -782,6 +787,17 @@ export class AppIpc extends ProductWindowIpcService {
     if (isNativeWindowThemeSource(source)) {
       writeStartupThemeSource(source)
     }
+  }
+
+  /** The renderer reports its first mounted MCP App frame (`true`) and its last unmounted one (`false`). */
+  @IpcMethod()
+  async setMcpAppFramesActive(active: boolean) {
+    if (typeof active !== 'boolean') throw new Error('Invalid MCP App frame state')
+    setMcpAppFrameColorSchemeActive(
+      getIpcContext().event.sender,
+      active,
+      resolveNativeWindowTheme(nativeTheme.shouldUseDarkColors)
+    )
   }
 
   @IpcMethod()

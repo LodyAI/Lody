@@ -227,6 +227,9 @@ import { SubagentTaskPanel, collectSubagentTasks, type SubagentTask } from './su
 import { isRunning as isSubagentTaskRunning } from './subagent-task-state';
 import { SubagentRunMessageList } from './subagent-run-history';
 import { styles as subagentHistoryStyles } from './subagent-run-history.stylex';
+import { getRenderableMcpApp } from './mcp-app/mcp-app-host';
+import { McpAppToolCallCard } from './mcp-app/mcp-app-tool-call-card';
+import { McpAppRetentionContext, useMcpAppRetention } from './mcp-app/use-mcp-app-retention';
 import { SessionReadonlyContext } from './session-readonly-context';
 import { PendingImageMarkupDialog } from '../sessions/pending-image-markup-dialog';
 import type { DocumentSelection } from '@/lib/document-selection';
@@ -3431,6 +3434,15 @@ export const SessionChatStreamView = forwardRef<
         })),
       [virtualRows]
     );
+    const mcpAppRetention = useMcpAppRetention(conversationView, selectableRows, leadingRowCount);
+    const selectedTurnIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+    const publishRetainedTurnIds = useStableCallback((selected: ReadonlySet<string>) => {
+      selectedTurnIdsRef.current = selected;
+      onRetainedTurnIdsChange?.(new Set([...selected, ...mcpAppRetention.turnIds]));
+    });
+    useLayoutEffect(() => {
+      publishRetainedTurnIds(selectedTurnIdsRef.current);
+    }, [mcpAppRetention.turnIds, publishRetainedTurnIds]);
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -3453,11 +3465,11 @@ export const SessionChatStreamView = forwardRef<
         return layout;
       },
       onChange: (ids) => {
-        onRetainedTurnIdsChange?.(ids);
+        publishRetainedTurnIds(ids);
         setSelectionVersion((version) => version + 1);
       },
       onRelease: () => {
-        onRetainedTurnIdsChange?.(new Set());
+        publishRetainedTurnIds(EMPTY_STRING_SET);
         selectionLayoutsRef.current = new Map();
       },
       onCopyUnavailable: () =>
@@ -4119,44 +4131,49 @@ export const SessionChatStreamView = forwardRef<
                 ref={scrollRootRef}
                 {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
               >
-                <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
-                  <EngineConversationScroller
-                    sessionId={sessionId}
-                    rows={listRows}
-                    rowMeta={engineRowMeta}
-                    item={ConversationVirtualRow}
-                    keepMounted={nativeTextSelection.keepMounted}
-                    initialWindowReady={initialWindowReady}
-                    hidden={!isVisible}
-                    suppressAutoScrollRef={autoScrollSuppressedRef}
-                    onAtBottomChange={onAtBottomChange}
-                    onScroll={handleStreamScroll}
-                    onStateChange={handleListStateChange}
-                    layoutKey={String(conversationFontSize)}
-                    // Keep x overflow explicit: overflow-y:auto otherwise computes
-                    // the untouched x axis to auto too, letting any wide row pan the
-                    // entire conversation instead of its own nested scroller.
-                    // Mobile session page floats a frosted header over the list;
-                    // `--conversation-top-inset` (set by session-detail's mobile
-                    // branch) pads the scroll content so the first message clears the
-                    // header at rest while later content scrolls under it and blurs.
-                    // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
-                    viewportClassName={cn(
-                      'chat-scrollbar',
-                      stylex.props(viewStyles.conversationViewport).className
-                    )}
-                    viewportStyle={CONVERSATION_VIEWPORT_STYLE}
-                    trailing={<MessageSelectionOverlay />}
-                    // Pre-render extra items outside the viewport to reduce blank areas
-                    // during fast scrolling (especially on mobile). This is 4x Virtua's
-                    // default (200px) — generous, but deliberately not the previous 2000px:
-                    // an oversized buffer keeps a huge set of still-resizing rows mounted,
-                    // which widens the window where Virtua's offsets are mid-recompute and
-                    // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
-                    bufferSize={CONVERSATION_OVERSCAN}
-                    handleRef={listRef}
-                  />
-                </NativeSelectionRowsContext.Provider>
+                <McpAppRetentionContext.Provider value={mcpAppRetention.report}>
+                  <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
+                    <EngineConversationScroller
+                      sessionId={sessionId}
+                      rows={listRows}
+                      rowMeta={engineRowMeta}
+                      item={ConversationVirtualRow}
+                      keepMounted={[
+                        ...nativeTextSelection.keepMounted,
+                        ...mcpAppRetention.keepMounted,
+                      ]}
+                      initialWindowReady={initialWindowReady}
+                      hidden={!isVisible}
+                      suppressAutoScrollRef={autoScrollSuppressedRef}
+                      onAtBottomChange={onAtBottomChange}
+                      onScroll={handleStreamScroll}
+                      onStateChange={handleListStateChange}
+                      layoutKey={String(conversationFontSize)}
+                      // Keep x overflow explicit: overflow-y:auto otherwise computes
+                      // the untouched x axis to auto too, letting any wide row pan the
+                      // entire conversation instead of its own nested scroller.
+                      // Mobile session page floats a frosted header over the list;
+                      // `--conversation-top-inset` (set by session-detail's mobile
+                      // branch) pads the scroll content so the first message clears the
+                      // header at rest while later content scrolls under it and blurs.
+                      // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
+                      viewportClassName={cn(
+                        'chat-scrollbar',
+                        stylex.props(viewStyles.conversationViewport).className
+                      )}
+                      viewportStyle={CONVERSATION_VIEWPORT_STYLE}
+                      trailing={<MessageSelectionOverlay />}
+                      // Pre-render extra items outside the viewport to reduce blank areas
+                      // during fast scrolling (especially on mobile). This is 4x Virtua's
+                      // default (200px) — generous, but deliberately not the previous 2000px:
+                      // an oversized buffer keeps a huge set of still-resizing rows mounted,
+                      // which widens the window where Virtua's offsets are mid-recompute and
+                      // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
+                      bufferSize={CONVERSATION_OVERSCAN}
+                      handleRef={listRef}
+                    />
+                  </NativeSelectionRowsContext.Provider>
+                </McpAppRetentionContext.Provider>
                 {/* Top fade into the bg-background canvas above (desktop only),
                 hinting that the conversation continues past the top edge. */}
                 {!isMobile && isScrolledFromTop ? (
@@ -10085,6 +10102,8 @@ const ToolCallCard = memo(function ToolCallCard({
       </div>
     );
   }
+  const mcpApp = getRenderableMcpApp(toolCall);
+  if (mcpApp) return <McpAppToolCallCard toolCall={toolCall} app={mcpApp} />;
   const kindMeta = toolCall.kind ? TOOL_KIND_META[toolCall.kind] : undefined;
   const isActivityRow = inlineOutput;
 
