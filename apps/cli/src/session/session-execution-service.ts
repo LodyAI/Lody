@@ -157,6 +157,9 @@ import {
   type SessionPendingAcpFork,
   type SessionProjectRun,
   type SessionInputBlock,
+  type SessionMcpAppRequest,
+  type SessionMcpAppResponse,
+  sessionMcpAppFailure,
   type SessionMeta,
   SessionStatusFactory,
   type SessionSteerOperationRecord,
@@ -2052,6 +2055,25 @@ export class SessionExecutionService {
     return this.turnControl
       .values()
       .map((handle) => ({ sessionId: handle.sessionId, turnId: handle.turnId }));
+  }
+
+  /**
+   * MCP App views read their state from the agent that ran the tool. Unlike
+   * goal work, viewing history must never boot an agent, so a session without a
+   * live agent reports the app unavailable.
+   */
+  async requestSessionMcpApp(request: SessionMcpAppRequest): Promise<SessionMcpAppResponse> {
+    const agentClient = this.deps.sessionManager.getSession(
+      request.sessionId as SessionId
+    )?.agentClient;
+    if (!agentClient) {
+      return sessionMcpAppFailure(
+        request,
+        'MCP_APP_UNAVAILABLE',
+        'The session agent is not running.'
+      );
+    }
+    return await agentClient.requestMcpApp(request);
   }
 
   /**
