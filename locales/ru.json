@@ -5069,6 +5069,7 @@
   "commands.session.cycleProvider": "Переключить ACP-провайдера по кругу",
   "commands.session.cycleModel": "Переключить модель по кругу",
   "commands.session.cycleThinkEffort": "Переключить уровень рассуждений по кругу",
+  "commands.session.sendSteer": "Отправить и направить",
   "commands.mention.toggleSessionProjectScope": "Переключить область проекта для упоминаний в сессии",
   "commands.nav.back": "Назад",
   "commands.nav.forward": "Вперёд",

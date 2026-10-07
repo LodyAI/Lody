@@ -5067,6 +5067,7 @@
   "commands.session.cycleProvider": "Changer de fournisseur ACP",
   "commands.session.cycleModel": "Changer de modèle",
   "commands.session.cycleThinkEffort": "Changer l'effort de réflexion",
+  "commands.session.sendSteer": "Envoyer et orienter",
   "commands.mention.toggleSessionProjectScope": "Basculer la portée du projet des mentions de session",
   "commands.nav.back": "Précédent",
   "commands.nav.forward": "Suivant",
