@@ -129,7 +129,12 @@ import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
-import { currentWorkspaceIdAtom, mobileKeyboardActionAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  mobileKeyboardActionAtom,
+  queuedMessageBehaviorAtom,
+  type QueuedMessageBehavior,
+} from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
@@ -790,8 +795,8 @@ export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
 
 export type SessionSendMessageOptions = {
   attachments?: SessionAttachmentDraft[];
-  /** Swaps the configured busy-send behavior (queue <-> steer) for this send. */
-  invertSubmitBehavior?: boolean;
+  /** Replaces the configured busy-send behavior (queue or steer) for this send. */
+  submitBehavior?: QueuedMessageBehavior;
   /**
    * The MCP selection shown when the user pressed send. A send that resolves
    * later dispatches this, not whatever the selection became in between.
@@ -799,8 +804,6 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
-  /** Steers a busy prompt for this send, whatever the configured behavior. */
-  forceSteer?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -921,6 +924,7 @@ export const SessionChatInputArea = memo(
     );
     const isMobile = useIsMobile();
     const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
+    const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const usesMobileKeyboardAction = isMobile || isNativeAppShell();
     const promptEnterKeyHint = resolveMobileKeyboardEnterKeyHint(
       mobileKeyboardAction,
@@ -2558,7 +2562,9 @@ export const SessionChatInputArea = memo(
         // a queue default steers, a steer default queues.
         if (e.shiftKey && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
-          void sendMessage({ invertSubmitBehavior: true });
+          void sendMessage({
+            submitBehavior: queuedMessageBehavior === 'guide' ? 'queue' : 'guide',
+          });
           return;
         }
         if (
@@ -2573,7 +2579,14 @@ export const SessionChatInputArea = memo(
         e.preventDefault();
         void sendMessage();
       },
-      [cancelQueueEdit, mobileKeyboardAction, queueEditRef, sendMessage, usesMobileKeyboardAction]
+      [
+        cancelQueueEdit,
+        mobileKeyboardAction,
+        queueEditRef,
+        queuedMessageBehavior,
+        sendMessage,
+        usesMobileKeyboardAction,
+      ]
     );
 
     // Only the focused composer owns the binding, so a user binding such as Mod+Enter
@@ -2593,7 +2606,7 @@ export const SessionChatInputArea = memo(
             textarea.getAttribute('aria-expanded') !== 'true'
           );
         },
-        run: () => void sendMessage({ forceSteer: true }),
+        run: () => void sendMessage({ submitBehavior: 'guide' }),
       },
       isVisible
     );
