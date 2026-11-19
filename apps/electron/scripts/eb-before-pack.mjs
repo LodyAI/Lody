@@ -5,6 +5,7 @@ import {
   installSorbetEsbuildBinary,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedNodePtyBinding,
   installEmbeddedSqliteBinding
@@ -53,5 +54,6 @@ export default async function beforePack(context) {
   installEmbeddedNodePtyBinding({ platform, arch: archName })
   installEmbeddedKeyringBinding({ platform, arch: archName })
   installEmbeddedEsbuildBinary({ platform, arch: archName })
+  installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })
 }

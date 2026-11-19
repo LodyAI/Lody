@@ -111,6 +111,7 @@
     "lody-code-review-viewer": "workspace:*",
     "loro-mirror": "catalog:",
     "loro-repo": "catalog:",
+    "@loro-dev/loro-repo-client": "catalog:",
     "ora": "^8.2.0",
     "oxfmt": "^0.65.0",
     "posthog-node": "^5.38.8",
@@ -154,7 +155,8 @@
     "tinypool": "^1.0.0",
     "typescript": "^5.9.3",
     "@sorbetai/acp": "0.1.0-alpha.34",
-    "zod": "catalog:"
+    "zod": "catalog:",
+    "@loro-dev/loro-repo-engine": "catalog:"
   },
   "repository": {
     "type": "git",
