@@ -22,8 +22,9 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 
 - History tolerates unknown string item types without rewriting or blocking unrelated writes.
   Keep known-type guards and input parsing; test: `tests/session-doc-forward-compat.test.ts`.
-- `createSessionMirror` owns renderer/CLI history through one `HistoryWriter`, including
+- `createSessionMirror` owns a local replica's history through one `HistoryWriter`, including
   legacy callbacks. No raw history writes or second writer; read flags never change ownership.
+  Replica-less native documents: [session-data scope](src/session-data/AGENTS.md).
 - Writer and Loro reader id lookups (`locate`, every copy for `updateCopies`, progress
   cards, `readTurn`) use the per-document index in `history-id-index.ts`. One scan
   builds it and synchronous Loro events keep it exact; it answers nothing inside a
