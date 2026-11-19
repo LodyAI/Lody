@@ -23,6 +23,7 @@
     "packages/shared/AGENTS.md": 1260,
     "apps/cli/AGENTS.md": 1300,
     "apps/cli/src/lib/loro/AGENTS.md": 1330,
-    "packages/components/src/components/schedules/AGENTS.md": 1245
+    "packages/components/src/components/schedules/AGENTS.md": 1245,
+    "packages/shared/src/node/AGENTS.md": 1400
   }
 }
