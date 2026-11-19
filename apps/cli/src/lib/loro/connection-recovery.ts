@@ -114,6 +114,12 @@ type LoroConnectionRecoveryControllerOptions = {
   initialMetaSyncPromise: Promise<boolean>;
   initialMetaSyncCompleted: boolean;
   onMetaRoomReady: () => void;
+  /**
+   * Meta is the native engine's (native Workspace Meta): local, authoritative,
+   * with no legacy Meta room to join or catch up on. It counts as joined and
+   * synced from the start, and recovery never tries to join a room.
+   */
+  externalMetadata?: boolean;
 };
 
 const isRecoverableMetaRoomStatus = isRecoverableStreamsRoomStatus;
@@ -155,6 +161,7 @@ export class LoroConnectionRecoveryController {
   private readonly workspaceId: WorkspaceId;
   private readonly logger: Logger;
   private readonly onMetaRoomReady: () => void;
+  private readonly externalMetadata: boolean;
 
   private transportStatus: TransportConnectionStatus;
   private metaRoomStatus: RepoTransportRoomStatus | null = null;
@@ -206,7 +213,14 @@ export class LoroConnectionRecoveryController {
     this.onMetaRoomReady = options.onMetaRoomReady;
     this.transportStatus = options.initialTransportStatus;
     this.initialMetaSyncCompleted = options.initialMetaSyncCompleted;
+    this.externalMetadata = options.externalMetadata === true;
     this.eventFiber = Effect.runFork(this.createEventLoop());
+    if (this.externalMetadata) {
+      this.metaRoomStatus = 'joined';
+      this.initialMetaSyncCompleted = true;
+      this.onMetaRoomReady();
+      return;
+    }
 
     if (this.externalMetadata) {
       this.metaRoomStatus = 'joined';
