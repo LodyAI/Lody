@@ -206,10 +206,6 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async available(input: unknown) {
-<<<<<<< HEAD
-    if (!nativeWorkspaceMetaEnabled) return false
-    await admit(NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input).workspaceId)
-=======
     if (!enabled()) return false
     const { workspaceId } = NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input)
     if (encryptedMode())
@@ -223,7 +219,6 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         }
       )
     await admit(workspaceId)
->>>>>>> 70a6953b7 (feat(electron): main and the renderer run encrypted workspaces on the native engine)
     return true
   }
 

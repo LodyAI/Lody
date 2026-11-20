@@ -197,8 +197,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
           : dependencies[id]
         : id === './native-workspace-meta-ipc'
           ? { removeNativeWorkspace: async () => {} }
-          : id === './native-encrypted-workspaces'
-            ? { detachNativeWorkspace() {}, refreshNativeWorkspace() {} }
+          : id === './native-encrypted-workspaces' ||
+              id === '../../services/native-encrypted-workspaces'
+            ? { detachNativeWorkspace() {}, refreshNativeWorkspace() {}, setNativeCatchUp() {} }
         : id === '@lody/shared/e2ee-ipc-error'
           ? e2eeIpcError
           : id === '../../services/e2ee-recovery-history.mjs'
