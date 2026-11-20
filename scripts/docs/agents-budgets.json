@@ -7,6 +7,7 @@
     "apps/cli/src/lib/e2ee/AGENTS.md": 1540,
     "apps/mobile-capacitor/AGENTS.md": 1240,
     "packages/components/src/providers/AGENTS.md": 1310,
+    "apps/cli/src/lib/loro/AGENTS.md": 1340,
     "packages/ui/AGENTS.md": 1380,
     "apps/mobile/ios/packages/LodyKit/Sources/LodyKit/Sessions/AGENTS.md": 1400,
     "apps/cli/src/session/AGENTS.md": 1400,
@@ -22,7 +23,6 @@
     "packages/components/AGENTS.md": 1260,
     "packages/shared/AGENTS.md": 1260,
     "apps/cli/AGENTS.md": 1300,
-    "apps/cli/src/lib/loro/AGENTS.md": 1330,
     "packages/components/src/components/schedules/AGENTS.md": 1245,
     "packages/shared/src/node/AGENTS.md": 1400
   }
