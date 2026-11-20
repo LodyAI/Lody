@@ -452,6 +452,7 @@ export interface LoroDocumentManagerOptions {
     | 'authorizeSessionTarget'
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
+    | 'attachNativeEngine'
   >;
   streamsTokens?: CloudStreamsTokenPort | null;
   cloudBilling?: CloudBillingPort | null;
@@ -870,6 +871,7 @@ export class LoroDocumentManager {
         | 'authorizeSessionTarget'
         | 'requestFeature'
         | 'resolveVerifiedExecutionOriginal'
+        | 'attachNativeEngine'
       >;
       streamsTokens?: CloudStreamsTokenPort | null;
       cloudBilling?: CloudBillingPort | null;
@@ -925,7 +927,8 @@ export class LoroDocumentManager {
             workspaceId,
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
-            logger
+            logger,
+            options.encryptedWorkspace
           )
         : undefined;
       nativeMeta = native?.meta ?? null;
