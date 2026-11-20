@@ -858,6 +858,39 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       opened.body.fill(0);
     }
   };
+  /** The one place a retained seed is opened; its callers are purpose-limited handoffs. */
+  const withRetainedSeed = <A>(
+    inputGenesis: Bytes.GenesisHash,
+    key: Bytes.SigningPublicKey,
+    open: (seed: Uint8Array) => Promise<A>,
+    kind: 'personal' | 'machine'
+  ) =>
+    native(() =>
+      track(async () => {
+        if (!validKind(kind)) throw fail('invalid-input');
+        const genesis = ownGenesis(inputGenesis);
+        const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
+        const seed = new Uint8Array(32);
+        try {
+          const at = devicePurpose.length + 32;
+          const retainedKey = opened.aad.slice(at, at + 32);
+          const enc = opened.aad.slice(at + 32, at + 64);
+          if (
+            !equal(opened.aad, deviceContext(genesis, retainedKey, enc, kind)) ||
+            opened.body.length !== 96 ||
+            !equal(opened.body.subarray(0, 16), ed25519Pkcs8Prefix)
+          )
+            throw fail('corrupt');
+          if (!equal(retainedKey, key.toBytes())) throw fail('invalid-input');
+          seed.set(opened.body.subarray(16, 48));
+          return await open(seed);
+        } finally {
+          seed.fill(0);
+          opened.body.fill(0);
+        }
+      })
+    );
+
   return Object.freeze({
     protection,
     /** Explicit first preparation only. Publish encrypted original before returning;
@@ -968,6 +1001,34 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
               throw fail('invalid-input');
             seed.set(opened.body.subarray(16, 48));
             return await open(seed);
+          } finally {
+            seed.fill(0);
+            opened.body.fill(0);
+          }
+        })
+      ),
+    /**
+     * Hands this retained device's seed to the local native engine keyring as this
+     * process's content writer and wipes it after `install` settles.
+     */
+    withEngineSeed: <A>(
+      inputGenesis: Bytes.GenesisHash,
+      key: Bytes.SigningPublicKey,
+      install: (seed: Uint8Array) => Promise<A>,
+      kind: 'personal' | 'machine' = 'personal'
+    ) =>
+      native(() =>
+        track(async () => {
+          if (!validKind(kind)) throw fail('invalid-input');
+          const genesis = ownGenesis(inputGenesis);
+          const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
+          const seed = new Uint8Array(32);
+          try {
+            const { keySet } = checkDevice(genesis, kind, opened);
+            if (!equal(keySet.bundle.transportPublicKey, key.toBytes()))
+              throw fail('invalid-input');
+            seed.set(opened.body.subarray(16, 48));
+            return await install(seed);
           } finally {
             seed.fill(0);
             opened.body.fill(0);
