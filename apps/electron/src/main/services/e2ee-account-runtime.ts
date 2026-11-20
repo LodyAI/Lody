@@ -21,6 +21,7 @@ import type { makeDesktopE2eeRuntimeHost } from './e2ee-runtime.mjs'
 import { getIpcServiceDeps } from '../ipc/ipc-service-deps'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
+import { detachNativeWorkspace, refreshNativeWorkspace } from './native-encrypted-workspaces'
 
 // Lazy application boundary. Plain workspaces never create a Scope or touch custody.
 // Locking: a directory turn holds one shared account permit, then only its identity
@@ -153,9 +154,11 @@ export function detachWorkspaceIfEmpty(
   },
   workspaceId: string
 ): Effect.Effect<Effect.Effect<void, unknown>, unknown> {
-  return owner.readers.get(workspaceId)?.size
-    ? Effect.succeed(Effect.void)
-    : owner.host.beginCloseWorkspace(workspaceId)
+  if (owner.readers.get(workspaceId)?.size) return Effect.succeed(Effect.void)
+  return Effect.suspend(() => {
+    detachNativeWorkspace(workspaceId)
+    return owner.host.beginCloseWorkspace(workspaceId)
+  })
 }
 
 /** Joins at most one in-flight `pendingClose` drain outside the account lock, then retries once. */
@@ -514,6 +517,7 @@ function runAccountOperation<A>(
                   directory,
                   custody,
                   bootstrap,
+                  onVerifiedChange: refreshNativeWorkspace,
                   ...(iroh
                     ? {
                         iroh: {
@@ -694,6 +698,7 @@ export function releaseDesktopE2eeReader(senderId: number, maxEpoch?: number): v
             if (!current) return cleanup
             const emptied = current.readers.releaseSender(senderId, maxEpoch)
             for (const workspaceId of emptied) {
+              detachNativeWorkspace(workspaceId)
               cleanup.push(yield* current.host.beginCloseWorkspace(workspaceId))
             }
             return cleanup
