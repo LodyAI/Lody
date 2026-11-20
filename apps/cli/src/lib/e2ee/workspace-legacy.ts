@@ -1288,6 +1288,7 @@ async function openWorkspaceOwned(
       },
       syncKeyring: () => run(opened.runtime.syncEngineKeyring(sink)),
       pendingWipe: nativePendingWipeMarker(dataDir, ws),
+      onOpenPending: () => contentCatchUp.pending(),
     });
     if (closed) {
       attached.close();
