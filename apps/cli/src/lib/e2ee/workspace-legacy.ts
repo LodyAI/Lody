@@ -1383,6 +1383,7 @@ async function openWorkspaceOwned(
       pendingWipe: nativePendingWipeMarker(dataDir, ws),
       identities: nativeLocalIdentities(dataDir, ws),
       onOpenPending: () => contentCatchUp.pending(),
+      ...(options.machineId ? { machineId: options.machineId } : {}),
     });
     if (closed) {
       attached.close();
