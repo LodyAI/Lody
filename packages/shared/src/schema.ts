@@ -956,15 +956,18 @@ export type NeedToDeleteSessionQueueItem =
       keptWorktreePath?: string;
     };
 
-export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'project'|'derivedFrom'> & {
-  derivedFrom?: {sessionId:string;userTurnId:string};
+export type MessageQueueItem = Omit<
+  InferType<typeof messageQueueItemSchema>,
+  'project' | 'derivedFrom'
+> & {
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
   'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author' | 'derivedFrom'
 > & {
-  derivedFrom?: {sessionId:string;userTurnId:string};
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
@@ -1074,7 +1077,7 @@ export const getMachineHostType = (meta: Pick<MachineMeta, 'hostType'>): Machine
   meta.hostType ?? 'user';
 
 export type SessionDoc = InferInputType<typeof sessionDocSchema>;
-export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history'> & {
+export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history' | 'mq'> & {
   session: { id: SessionId };
   history: SessionHistory[];
   mq?: MessageQueueItem[];

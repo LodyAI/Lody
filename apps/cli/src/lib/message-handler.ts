@@ -8928,6 +8928,7 @@ export class MessageHandler {
         request,
         {
           ...scopeGrant,
+          checkProjectWrite: check,
           userId,
           machineOwner,
           ...(request.method === 'plugin/session-create'

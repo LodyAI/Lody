@@ -33,7 +33,7 @@ async function check(c: PluginResultCustody, op: 'read' | 'complete') {
   return row.turn;
 }
 function reference(c: Pick<PluginResultCustody,'toolCallId'>, sha256: string, body: string) {
-  return { type: 'plugin-tool-artifact' as const, toolCallId: c.toolCallId, sha256, bytes: Buffer.byteLength(body), preview: body.slice(0, 256) }; 
+  return { type: 'plugin-tool-artifact' as const, toolCallId: c.toolCallId, sha256, bytes: Buffer.byteLength(body), preview: body.slice(0, 256) };
 }
 /** Call after output-schema validation. Return only the same bounded JSON text written to history. */
 export async function persistPluginToolResult(c: PluginResultCustody, validatedOutput: unknown): Promise<string> {

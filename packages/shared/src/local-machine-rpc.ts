@@ -1,6 +1,5 @@
 import {
   pluginSessionCreateParams,
-  workflowGrantRequest,
   pluginCatalogParams,
   pluginControlParams,
   pluginBundleParams,
@@ -494,10 +493,6 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
       })
       .strict(),
   }).strict(),
-  BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('plugin/declared-workflow-grant'),
-    params: workflowGrantRequest,
-  }),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('plugin/session-create'),
     params: pluginSessionCreateParams,
