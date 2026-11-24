@@ -1,3 +1,4 @@
+import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
 import { accountIdFromUserId } from '@lody/e2ee-core/protocol';
 import { withE2eeTestClock } from '@lody/shared/node/e2ee-clock';
 import {
@@ -181,6 +182,9 @@ async function retireRevokedMachineIdentity(
     if (!exclusive) return roostWipeRequiresExclusiveLease;
     await rm(roost, { recursive: true, force: true });
   }
+  await eraseIdentityPluginCustody(
+    join(repositoryDirectory(directory, options.genesisHash, revoked), 'plugins')
+  );
   await rename(
     device,
     join(directory, 'custody', `${options.genesisHash}-${revoked}.machine-revoked.device`)
@@ -1365,6 +1369,13 @@ async function openWorkspaceOwned(
           genesisHash: options.genesisHash,
           signingPublicKey: opened.signingPublicKey,
         });
+      if (deviceRevoked)
+        await eraseIdentityPluginCustody(
+          join(
+            repositoryDirectory(directory, binding.genesisHash, opened.signingPublicKey),
+            'plugins'
+          )
+        );
       if (memberRemoved)
         await eraseRemovedWorkspace({
           ...options,
@@ -1781,6 +1792,7 @@ async function openWorkspaceOwned(
         : null,
     /** This machine's signing key: the only author of derived inputs. */
     signingPublicKey: opened.signingPublicKey,
+    pluginAuthoritySignal: opened.executionAuthorization.authoritySignal,
     repositoryDirectory: repositoryDirectory(
       directory,
       binding.genesisHash,

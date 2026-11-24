@@ -1,3 +1,4 @@
+import { PluginSidebar } from '../plugins/shell-surfaces';
 import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
@@ -1173,7 +1174,7 @@ function useCommandBinding(id: ShortcutCommandId): string | null {
   return binding || null;
 }
 
-function NavButton({
+export function NavButton({
   active,
   isMobile,
   label,
@@ -1185,7 +1186,7 @@ function NavButton({
 }: {
   active: boolean;
   isMobile: boolean;
-  label: string;
+  label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
   /**
@@ -2134,6 +2135,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            <PluginSidebar workspaceId={currentWorkspaceId} activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}>
             {hasPinnedItems ? (
               <div
                 className={
@@ -2313,6 +2315,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 </div>
               </div>
             ) : null}
+          </PluginSidebar>
           </div>
         </ScrollArea>
 

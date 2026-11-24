@@ -2396,6 +2396,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachinePiExtensions,
+    requestPlugin,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
@@ -2416,7 +2417,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       ? {
           requestEncryptedFeature: async (
             request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
-            options?: { requestId: string }
+            options?: { requestId?: string; signal?: AbortSignal }
           ) => (await ensureEncryptedRpc()).requestFeature(request, options),
         }
       : {}),
@@ -7203,6 +7204,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachinePiExtensions,
+    requestPlugin,
     dispose,
   };
 }
