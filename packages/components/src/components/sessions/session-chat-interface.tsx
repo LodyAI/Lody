@@ -8298,12 +8298,15 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
-                        onResolved={(requestId, kind,outcome,turnId) => {
+                        onResolved={(requestId, kind, outcome, turnId) => {
                           if (workspaceId) {
                             const { workspace, session: ref } = eventRefs(workspaceId, session);
                             clientPluginEvents.publish('session.interaction.resolved', {
-                              ...eventRefs(workspaceId, session), requestId, kind,
-                              outcome: pluginInteractionOutcome(outcome), turnId,
+                              ...eventRefs(workspaceId, session),
+                              requestId,
+                              kind,
+                              outcome: pluginInteractionOutcome(outcome),
+                              turnId,
                             });
                             clientPluginEvents.publish('ui.interaction.resolved', {
                               workspace,

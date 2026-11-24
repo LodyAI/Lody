@@ -1,3 +1,4 @@
+import { MachinePluginSettings } from './plugin-inspector';
 import type { ManagedDaemonUpdateStatus } from '@lody/shared';
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
@@ -1556,6 +1557,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
           ) : null}
         </>
       )}
+      <MachinePluginSettings machineId={machine.id} />
 
       <AlertDialog.Root open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialog.Content>

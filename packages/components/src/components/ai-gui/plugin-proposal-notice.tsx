@@ -74,18 +74,18 @@ function LiveProposal({ review, meta }: { review: PluginReview; meta: PluginProp
         decide={
           allowed
             ? async (decision) => {
-                const result = await runtime.requestPlugin(
-                  meta.machineId as MachineId,
-                  {
-                    method: 'plugin/control',
-                    params: { action: 'resolve-proposal', decision: {
+                const result = await runtime.requestPlugin(meta.machineId as MachineId, {
+                  method: 'plugin/control',
+                  params: {
+                    action: 'resolve-proposal',
+                    decision: {
                       sessionId: meta.sessionId,
                       requestId: meta.command.requestId,
                       sha256: meta.artifact.sha256,
                       decision: decision === 'approved' ? 'approve' : 'deny',
-                    } },
-                  }
-                );
+                    },
+                  },
+                });
                 if (result.type !== 'plugin/control' || !('status' in result))
                   throw Error('Unexpected proposal response');
                 return result.status;
