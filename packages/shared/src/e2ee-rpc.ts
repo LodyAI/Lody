@@ -63,6 +63,7 @@ const sessionRead = { lane: 'read', scope: 'session-read' } as const;
 const projectRead = { lane: 'read', scope: 'project' } as const;
 const sessionControl = { lane: 'write', scope: 'session', remoteControl: true } as const;
 export const E2EE_RPC_POLICIES = {
+  'plugin/workflow-create-approval': machineWrite,
   'plugin/catalog': machineWrite,
   'plugin/bundle-chunk': machineWrite,
   'plugin/session-create': machineWrite,
@@ -142,6 +143,7 @@ export type E2eeFeatureTarget =
 export const isE2eeSharedPluginRequest = (request: LocalMachineRpcRequest): boolean =>
   isPluginMachineRequest(request) &&
   request.method !== 'plugin/control' &&
+  request.method !== 'plugin/workflow-create-approval' &&
   (!('scope' in request.params) || request.params.scope !== 'machine');
 
 export function e2eeFeatureTarget(request: LocalMachineRpcRequest): E2eeFeatureTarget {
