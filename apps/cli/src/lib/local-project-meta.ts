@@ -174,6 +174,7 @@ export async function upsertMachineLocalProject(
         : project.currentBranch;
   const canonicalProject: LocalProjectMeta = {
     ...project,
+    annotations: current?.annotations ?? project.annotations,
     rootPath,
     standaloneVisible:
       options.standaloneVisible ?? current?.standaloneVisible ?? project.standaloneVisible,

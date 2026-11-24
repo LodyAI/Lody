@@ -413,6 +413,7 @@ export const messageQueueItemSchema = schema.LoroMap({
   acpSessionConfig: acpSessionConfigSchema,
   /** Optional origin metadata preserved when the queued item promotes to history. */
   author: schema.Any({ required: false }),
+  derivedFrom: schema.LoroMap({sessionId:schema.String(),userTurnId:schema.String()},{required:false}),
   /** Encrypted only: the author's signed execution intent; promotion copies it. */
   e2eeIntent: schema.String({ required: false }),
 });
