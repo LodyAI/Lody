@@ -5,7 +5,7 @@ import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import type { MemoryAgent } from '@lody/shared';
+import { providerConfirmsDisconnect, type MemoryAgent } from '@lody/shared';
 import { buildMemoryAgentRows, type MemoryAgentConfigSummary } from '@/lib/memory-agent-rows';
 import type { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -78,8 +78,11 @@ export function MemoryAgentConnectList({
 }) {
   const { t, i18n } = useTranslation();
   const [pending, setPending] = useState<readonly string[]>([]);
-  /** Targets waiting on the upload notice; `null` while it is closed. */
-  const [confirming, setConfirming] = useState<readonly string[] | null>(null);
+  /** A click waiting on its notice; `null` while the dialog is closed. */
+  const [confirming, setConfirming] = useState<{
+    action: 'connect' | 'disconnect';
+    targets: readonly string[];
+  } | null>(null);
   // A failed or timed-out probe answers without an inventory. Dropping to an
   // empty list there would read as "this machine has no agents", which is a
   // claim the reply never made, so the last inventory stays on screen instead.
@@ -132,14 +135,15 @@ export function MemoryAgentConnectList({
   const firstConnection = !adapted.some((row) => row.everme?.connected);
   const ask = (action: 'connect' | 'disconnect', targets: readonly string[]) => {
     if (busy || disabled || !targets.length) return;
-    if (action === 'connect' && firstConnection) setConfirming(targets);
+    if (action === 'connect' ? firstConnection : providerConfirmsDisconnect(providerKey))
+      setConfirming({ action, targets });
     else void run(action, targets);
   };
   const confirmingNames = confirming
     ? new Intl.ListFormat(toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language), {
         type: 'conjunction',
       }).format(
-        confirming.map(
+        confirming.targets.map(
           (target) => rows.find((row) => row.agentType === target)?.displayName ?? target
         )
       )
@@ -309,16 +313,23 @@ export function MemoryAgentConnectList({
         <AlertDialog.Content>
           <AlertDialog.Header>
             <AlertDialog.Title>
-              {t('settings.memory.everme.syncTitle', { provider: name })}
+              {t(
+                confirming?.action === 'disconnect'
+                  ? 'settings.memory.everme.disconnectTitle'
+                  : 'settings.memory.everme.syncTitle',
+                { provider: name }
+              )}
             </AlertDialog.Title>
             <AlertDialog.Description>
               {t(
-                account
-                  ? 'settings.memory.everme.syncNoticeAccount'
-                  : [
-                      `settings.memory.everme.syncNotice.${providerKey}`,
-                      'settings.memory.everme.syncNotice',
-                    ],
+                confirming?.action === 'disconnect'
+                  ? `settings.memory.everme.disconnectNotice.${providerKey}`
+                  : account
+                    ? 'settings.memory.everme.syncNoticeAccount'
+                    : [
+                        `settings.memory.everme.syncNotice.${providerKey}`,
+                        'settings.memory.everme.syncNotice',
+                      ],
                 { provider: name, agents: confirmingNames, account }
               )}
             </AlertDialog.Description>
@@ -328,12 +339,14 @@ export function MemoryAgentConnectList({
             <Button
               type="button"
               onClick={() => {
-                const targets = confirming;
+                const click = confirming;
                 setConfirming(null);
-                if (targets) void run('connect', targets);
+                if (click) void run(click.action, click.targets);
               }}
             >
-              {t('settings.memory.everme.syncConfirm')}
+              {confirming?.action === 'disconnect'
+                ? t('settings.memory.everme.disconnect')
+                : t('settings.memory.everme.syncConfirm')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>

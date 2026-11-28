@@ -83,11 +83,15 @@ export type MemoryAgentIntegration = z.infer<typeof MemoryAgentIntegrationSchema
  */
 export const MemoryAgentNoticeSchema = z.enum([
   'absent_on_machine',
+  /** Connected, but the provider's own check of this agent reports a failure. */
+  'check_failed',
   'cloud_disconnected',
   'connect_failed',
   'disconnect_failed',
   /** The provider's CLI is too old for the step, e.g. one without a removal command. */
   'provider_outdated',
+  /** Connected; the agent also needs the provider selected in its Lody settings. */
+  'select_extension',
 ]);
 export type MemoryAgentNotice = z.infer<typeof MemoryAgentNoticeSchema>;
 
@@ -228,6 +232,11 @@ type MemoryProviderCapabilities = {
   readonly signsIn: boolean;
   /** Lody can fetch it onto the machine, and remove it again, rather than only link to it. */
   readonly installs: boolean;
+  /**
+   * Disconnecting removes more than Lody added, e.g. a connection made outside
+   * Lody and its stored credential, so the panel asks before it runs.
+   */
+  readonly confirmsDisconnect: boolean;
 };
 
 /** UI metadata only. Commands and environment mapping belong to the daemon adapter. */
@@ -240,6 +249,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: false,
     signsIn: false,
     installs: false,
+    confirmsDisconnect: false,
   },
   {
     id: 'everme',
@@ -249,6 +259,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: true,
     installs: true,
+    confirmsDisconnect: false,
   },
   {
     id: 'powercontext',
@@ -258,6 +269,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: false,
     installs: false,
+    confirmsDisconnect: true,
   },
 ] as const;
 
@@ -276,6 +288,8 @@ export const providerSignsIn = (providerId: string): boolean =>
   hasCapability(providerId, 'signsIn');
 export const providerInstalls = (providerId: string): boolean =>
   hasCapability(providerId, 'installs');
+export const providerConfirmsDisconnect = (providerId: string): boolean =>
+  hasCapability(providerId, 'confirmsDisconnect');
 
 /**
  * Providers set up only from the machine itself. Each reaches one person's

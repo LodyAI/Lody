@@ -671,6 +671,10 @@ describe('PowerContext agent connections', () => {
       absent?: string[];
       /** Hosts whose Server check passes; all of them by default. */
       serverUp?: string[];
+      /** Saved Kimi configuration; doctor reports `configuration` only while none is saved. */
+      saved?: string[];
+      /** Hosts with one more check that fails, as Kimi's Scope check can. */
+      failing?: string[];
       setup?: (args: string[]) => Awaited<ReturnType<MemoryCommandRunner>> | undefined;
     } = {}
   ) => {
@@ -690,8 +694,13 @@ describe('PowerContext agent connections', () => {
             [host === 'kimi-code' ? 'server' : 'server_liveness']: status(
               options.serverUp?.includes(host) ?? true
             ),
+            ...(host === 'kimi-code' && !registered.has(host) && !options.saved?.includes(host)
+              ? { configuration: status(false) }
+              : {}),
+            scope: status(!options.failing?.includes(host)),
           };
-          return [host, { ok: false, status: 'failed', checks }];
+          const ok = Object.values(checks).every((check) => check.ok);
+          return [host, { ok, status: ok ? 'ok' : 'failed', checks }];
         })
       );
       return { stdout: JSON.stringify({ ok: false, hosts: report }), code: 1 };
@@ -733,7 +742,7 @@ describe('PowerContext agent connections', () => {
     ).toEqual([
       { id: 'claude', integration: 'hook', connectable: true, connected: true, notice: undefined },
       { id: 'codex', integration: 'mcp', connectable: true, connected: false, notice: undefined },
-      { id: 'kimi', integration: 'mcp', connectable: true, connected: false, notice: undefined },
+      { id: 'kimi', integration: 'hook', connectable: true, connected: false, notice: undefined },
       {
         id: 'opencode',
         integration: 'hook',
@@ -743,7 +752,7 @@ describe('PowerContext agent connections', () => {
       },
       {
         id: 'pi',
-        integration: 'mcp',
+        integration: 'hook',
         connectable: false,
         connected: false,
         notice: 'absent_on_machine',
@@ -796,17 +805,51 @@ describe('PowerContext agent connections', () => {
     ]);
   });
 
-  it('keeps a registered agent connected when setup exits with a failed check', async () => {
+  it('keeps the saved Kimi Scope choice when setup runs again', async () => {
+    const { provider, setups } = harness({ saved: ['kimi-code'] });
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
+    await finished(provider);
+    expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
+  });
+
+  it('flags a connected agent whose checks failed, after setup and on every read', async () => {
     const { provider, registered } = harness({
+      failing: ['claude-code', 'kimi-code'],
       setup: (args) => {
         registered.add(args[1] ?? '');
         return { stdout: '{"ok":false}', code: 1 };
       },
     });
-    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
-    const kimi = (await finished(provider)).agents?.find((agent) => agent.id === 'kimi');
-    expect(kimi).toMatchObject({ connected: true });
-    expect(kimi?.notice).toBeUndefined();
+    const listed = await ask(provider, { action: 'list', providerId: 'powercontext' });
+    expect(listed.agents?.find((agent) => agent.id === 'claude')?.notice).toBe('check_failed');
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi', 'pi'] });
+    const agents = (await finished(provider)).agents;
+    expect(agents?.find((agent) => agent.id === 'kimi')).toMatchObject({
+      connected: true,
+      notice: 'check_failed',
+    });
+    expect(agents?.find((agent) => agent.id === 'pi')?.notice).toBe('select_extension');
+  });
+
+  it('shares one doctor run across reads until it goes stale', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      const { provider, doctored } = harness();
+      const list = () => ask(provider, { action: 'list', providerId: 'powercontext' });
+      await Promise.all([list(), list()]);
+      await list();
+      expect(doctored).toHaveLength(1);
+      await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['codex'] });
+      await finished(provider);
+      const after = await list();
+      expect(doctored).toEqual([hosts, ['codex']]);
+      expect(after.agents?.find((agent) => agent.id === 'codex')?.connected).toBe(true);
+      now.mockReturnValue(1_000_000 + 5 * 60_000);
+      await list();
+      expect(doctored).toHaveLength(3);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('asks for a newer PowerContext when its setup has no removal command', async () => {

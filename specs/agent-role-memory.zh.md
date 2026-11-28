@@ -78,9 +78,10 @@ EverMe 一个账号只有一份记忆，因此没有可创建、导入或选择�
 PowerContext 把记忆保存在用户自己的 Server 上，因此同样没有可选择的身份，而是按 Agent 逐个连接，
 并走与 EverMe 相同的仅限本机路径。Lody 不为它登录或安装：设置页链接到安装指南，每一步都交给
 本机的 `powercontext` CLI，由它把集成写入 Agent 自己的全局配置。ACP 启动时不注入任何内容，
-所以 Lody 会话使用 PowerContext 为其目录解析出的 Scope。只有在 Lody 下确认过召回和采集的 Agent
-才标注为 `hook`；首次连接时会说明提示词采集已开启、连接在 Lody 之外同样生效，以及在共享会话中
-已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext 中。
+所以 Lody 会话使用 PowerContext 为其目录解析出的 Scope。在 Lody 下每一轮都会运行 Provider 的
+Agent 标注为 `hook`；首次连接时会说明提示词采集已开启、连接在 Lody 之外同样生效，以及在共享会话中
+已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext 中。断开前会先确认：
+它也会移除在 Lody 之外建立的连接及其保存的凭据。
 
 ## 证据
 

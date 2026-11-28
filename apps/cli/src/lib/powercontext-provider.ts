@@ -8,13 +8,12 @@ import {
 } from './memory-command-runner';
 
 /**
- * Lody agentType -> PowerContext host. `hook` only where recall and capture ran
- * automatically under Lody itself. Codex needs its hooks trusted in Codex's own
- * TUI, Kimi needs POWERCONTEXT_KIMI_TOKEN in the agent's environment, and Lody's
- * Pi runs only the extensions selected in its provider, so those promise only the
- * tools. `claude-p` drives the user's own Claude Code and reads the same config.
- * Setup never creates a Scope and Lody has none to name, so Kimi resolves the
- * workspace binding, then the Server's default Scope.
+ * Lody agentType -> PowerContext host. `hook` where the provider runs on every
+ * turn under Lody: Kimi's hooks and its MCP entry share POWERCONTEXT_KIMI_TOKEN,
+ * which Lody passes on from the login shell, and Pi's tools are native ones its
+ * extension registers. Codex runs its hooks only once trusted in Codex's own
+ * TUI, so it promises only the tools. `claude-p` drives the user's own Claude
+ * Code and reads the same config.
  */
 const POWERCONTEXT_AGENTS: readonly {
   id: string;
@@ -26,7 +25,15 @@ const POWERCONTEXT_AGENTS: readonly {
   command: string;
   /** Doctor's check for what setup registered in the host. */
   registration: string;
-  setup?: readonly string[];
+  /**
+   * Setup arguments for when this check failed, i.e. nothing is saved yet.
+   * Kimi's setup refuses to run without a Scope and Lody has none to name, so a
+   * first setup resolves the workspace binding, then the Server's default
+   * Scope; a later one keeps the choice the user saved.
+   */
+  unsaved?: { check: string; args: readonly string[] };
+  /** Shown on a connected row while nothing more pressing is. */
+  reminder?: MemoryAgentNotice;
 }[] = [
   {
     id: 'claude',
@@ -49,11 +56,11 @@ const POWERCONTEXT_AGENTS: readonly {
     id: 'kimi',
     displayName: 'Kimi Code',
     host: 'kimi-code',
-    integration: 'mcp',
+    integration: 'hook',
     aliases: ['kimi-code'],
     command: 'kimi_code',
     registration: 'plugin',
-    setup: ['--workspace-scope'],
+    unsaved: { check: 'configuration', args: ['--workspace-scope'] },
   },
   {
     id: 'opencode',
@@ -67,21 +74,38 @@ const POWERCONTEXT_AGENTS: readonly {
     id: 'pi',
     displayName: 'Pi',
     host: 'pi',
-    integration: 'mcp',
+    integration: 'hook',
     command: 'pi',
     registration: 'package',
+    /** Lody's Pi loads only the extensions selected in that agent's settings. */
+    reminder: 'select_extension',
   },
 ];
 const HOSTS = POWERCONTEXT_AGENTS.map((entry) => entry.host);
 
-/** Doctor's envelope, read by check name and status; check details are free text. */
+/**
+ * Doctor's envelope, read by check name and status; check details are free
+ * text. A host's own `status` is `failed` when any of its checks failed.
+ */
 const DoctorSchema = z.object({
   hosts: z.record(
     z.string(),
-    z.object({ checks: z.record(z.string(), z.object({ status: z.string() })).optional() })
+    z.object({
+      status: z.string().optional(),
+      checks: z.record(z.string(), z.object({ status: z.string() })).optional(),
+    })
   ),
 });
-type DoctorChecks = Record<string, { status: string }>;
+type DoctorRow = z.infer<typeof DoctorSchema>['hosts'][string] | undefined;
+type DoctorChecks = NonNullable<DoctorRow>['checks'];
+type Readiness = Awaited<ReturnType<MemoryProvider['probe']>>;
+/**
+ * A five-host doctor took 19s offline, nearly all of it OpenCode's activation
+ * probe, and the panel asks again every 30s and on every focus. A state that is
+ * not ready yet is read again sooner, so a Server just started shows up.
+ */
+const READY_TTL_MS = 5 * 60_000;
+const UNREADY_TTL_MS = 60_000;
 
 const passed = (checks: DoctorChecks | undefined, name: string) =>
   checks?.[name]?.status === 'ok' || checks?.[name]?.status === 'degraded';
@@ -93,8 +117,13 @@ export function createPowerContextMemoryProvider(
   const resolve = (target: string) =>
     POWERCONTEXT_AGENTS.find((entry) => entry.id === target || entry.aliases?.includes(target));
 
-  /** The newest doctor result per host, so the read after a probe costs no second run. */
-  let checks = new Map<string, DoctorChecks | undefined>();
+  /** The newest doctor row per host; a job refreshes only the hosts it touched. */
+  let rows = new Map<string, DoctorRow>();
+  let cached: { at: number; status: Readiness } | undefined;
+  /** One read at a time: focus, interval and click reads share it. */
+  let reading: Promise<Readiness> | undefined;
+  /** Hosts a job re-read while the shared read was out; its older rows lose. */
+  const rereadDuring = new Set<string>();
   let agentJob: { running: boolean; failed: boolean; agents?: MemoryAgent[] } | undefined;
   let lastAgents: MemoryAgent[] | undefined;
 
@@ -103,25 +132,50 @@ export function createPowerContextMemoryProvider(
     const result = await run(['doctor', ...hosts, '--json']);
     if (result.code === 'ENOENT') return undefined;
     const parsed = DoctorSchema.parse(JSON.parse(result.stdout));
-    return new Map(hosts.map((host) => [host, parsed.hosts[host]?.checks]));
+    return new Map(hosts.map((host): [string, DoctorRow] => [host, parsed.hosts[host]]));
+  };
+
+  const read = async (): Promise<Readiness> => {
+    rereadDuring.clear();
+    let fresh;
+    try {
+      fresh = await doctor(HOSTS);
+    } catch {
+      return 'error';
+    }
+    if (!fresh) return 'not_installed';
+    for (const [host, row] of fresh) if (!rereadDuring.has(host)) rows.set(host, row);
+    return [...fresh.values()].some(
+      (row) => passed(row?.checks, 'server_liveness') || passed(row?.checks, 'server')
+    )
+      ? 'ready'
+      : 'not_running';
   };
 
   const toAgents = (notes: Map<string, MemoryAgentNotice>, mode?: 'connect' | 'disconnect') =>
     POWERCONTEXT_AGENTS.map((entry): MemoryAgent => {
-      const row = checks.get(entry.host);
-      const connected = passed(row, entry.registration);
+      const row = rows.get(entry.host);
+      const connected = passed(row?.checks, entry.registration);
       const note =
         mode !== undefined && (mode === 'connect') === connected
           ? undefined
           : notes.get(entry.host);
+      /** The job's own outcome first, then what blocks the row, then its health. */
       const notice =
-        note ?? (row?.[entry.command]?.status === 'failed' ? 'absent_on_machine' : undefined);
+        note ??
+        (row?.checks?.[entry.command]?.status === 'failed'
+          ? 'absent_on_machine'
+          : !connected
+            ? undefined
+            : row?.status === 'failed'
+              ? 'check_failed'
+              : entry.reminder);
       return {
         id: entry.id,
         displayName: entry.displayName,
         integration: entry.integration,
         supported: true,
-        connectable: passed(row, entry.command),
+        connectable: passed(row?.checks, entry.command),
         connected,
         ...(entry.aliases ? { aliases: [...entry.aliases] } : {}),
         ...(notice ? { notice } : {}),
@@ -139,13 +193,17 @@ export function createPowerContextMemoryProvider(
     for (const target of targets) {
       const entry = resolve(target);
       if (!entry || attempted.has(entry.host)) continue;
-      const row = checks.get(entry.host);
-      if (!passed(row, entry.command) || (mode === 'connect') === passed(row, entry.registration))
+      const checks = rows.get(entry.host)?.checks;
+      if (
+        !passed(checks, entry.command) ||
+        (mode === 'connect') === passed(checks, entry.registration)
+      )
         continue;
       attempted.add(entry.host);
+      const unsaved = entry.unsaved && checks?.[entry.unsaved.check]?.status === 'failed';
       const result = await runSetup(
         mode === 'connect'
-          ? ['setup', entry.host, '--json', ...(entry.setup ?? [])]
+          ? ['setup', entry.host, '--json', ...(unsaved ? (entry.unsaved?.args ?? []) : [])]
           : ['setup', entry.host, '--remove', '--json']
       );
       if (result.code === undefined) continue;
@@ -154,7 +212,10 @@ export function createPowerContextMemoryProvider(
       notes.set(entry.host, outdated ? 'provider_outdated' : `${mode}_failed`);
     }
     const fresh = attempted.size ? await doctor([...attempted]) : undefined;
-    for (const [host, row] of fresh ?? []) checks.set(host, row);
+    for (const [host, row] of fresh ?? []) {
+      rows.set(host, row);
+      rereadDuring.add(host);
+    }
     return toAgents(notes, mode);
   };
 
@@ -188,21 +249,24 @@ export function createPowerContextMemoryProvider(
 
   return {
     id: 'powercontext',
-    /** Kimi reports readiness as `server`; the other hosts report `server_liveness`. */
+    /**
+     * Cached, so the gate before a job reuses the last readiness; a Server that
+     * died since then fails the setup visibly instead. Kimi reports readiness
+     * as `server`, the other hosts as `server_liveness`.
+     */
     async probe() {
-      let fresh;
-      try {
-        fresh = await doctor(HOSTS);
-      } catch {
-        return 'error';
-      }
-      if (!fresh) return 'not_installed';
-      checks = fresh;
-      return [...fresh.values()].some(
-        (row) => passed(row, 'server_liveness') || passed(row, 'server')
-      )
-        ? 'ready'
-        : 'not_running';
+      const now = Date.now();
+      const ttl = cached?.status === 'ready' ? READY_TTL_MS : UNREADY_TTL_MS;
+      if (cached && now - cached.at < ttl) return cached.status;
+      reading ??= read()
+        .then((status) => {
+          cached = { at: now, status };
+          return status;
+        })
+        .finally(() => {
+          reading = undefined;
+        });
+      return reading;
     },
     /** PowerContext keeps memory per Scope on its own Server; Lody picks no identity. */
     list: async () => [],
