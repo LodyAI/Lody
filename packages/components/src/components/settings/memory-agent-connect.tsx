@@ -201,7 +201,12 @@ export function MemoryAgentConnectList({
                         ? t('settings.memory.everme.notConnected')
                         : t('settings.memory.everme.unavailable'),
                   ]
-                : [t('settings.memory.everme.notAdapted')];
+                : [
+                    t([
+                      `settings.memory.everme.notAdapted.${providerKey}`,
+                      'settings.memory.everme.notAdapted',
+                    ]),
+                  ];
             return (
               <div
                 key={row.agentType}
@@ -239,7 +244,13 @@ export function MemoryAgentConnectList({
                             // The short form sits in the line; the whole
                             // sentence waits on hover rather than pushing the
                             // next six rows down the page.
-                            title={t(`settings.memory.everme.notice.${row.everme.notice}`)}
+                            title={t(
+                              [
+                                `settings.memory.everme.notice.${row.everme.notice}.${providerKey}`,
+                                `settings.memory.everme.notice.${row.everme.notice}`,
+                              ],
+                              { provider: name }
+                            )}
                           >
                             {` · ${t(`settings.memory.everme.noticeShort.${row.everme.notice}`)}`}
                           </span>
@@ -304,7 +315,10 @@ export function MemoryAgentConnectList({
               {t(
                 account
                   ? 'settings.memory.everme.syncNoticeAccount'
-                  : 'settings.memory.everme.syncNotice',
+                  : [
+                      `settings.memory.everme.syncNotice.${providerKey}`,
+                      'settings.memory.everme.syncNotice',
+                    ],
                 { provider: name, agents: confirmingNames, account }
               )}
             </AlertDialog.Description>

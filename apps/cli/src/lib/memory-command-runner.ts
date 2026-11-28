@@ -76,3 +76,18 @@ export const runEvercli = createCommandRunner('evercli', 20_000, (env) =>
 export const runNpm = createCommandRunner('npm', 10 * 60_000, (env) =>
   withEverMeNode(withoutInheritedPackageManagerConfig(env))
 );
+/**
+ * Doctor runs each host's own command, and OpenCode's check alone may wait 15s
+ * for the server it starts, so a five-host read gets more than EverCLI's budget.
+ */
+export const runPowercontext = createCommandRunner(
+  'powercontext',
+  60_000,
+  withoutInheritedPackageManagerConfig
+);
+/** Setup may fetch the plugin sources and build their runtimes before it answers. */
+export const runPowercontextSetup = createCommandRunner(
+  'powercontext',
+  10 * 60_000,
+  withoutInheritedPackageManagerConfig
+);

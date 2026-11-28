@@ -86,6 +86,8 @@ export const MemoryAgentNoticeSchema = z.enum([
   'cloud_disconnected',
   'connect_failed',
   'disconnect_failed',
+  /** The provider's CLI is too old for the step, e.g. one without a removal command. */
+  'provider_outdated',
 ]);
 export type MemoryAgentNotice = z.infer<typeof MemoryAgentNoticeSchema>;
 
@@ -247,6 +249,15 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: true,
     installs: true,
+  },
+  {
+    id: 'powercontext',
+    name: 'PowerContext',
+    installUrl: 'https://powercontext.oceanbase.io/en/docs/get-started/install-and-run/',
+    createFields: [],
+    connectsAgents: true,
+    signsIn: false,
+    installs: false,
   },
 ] as const;
 

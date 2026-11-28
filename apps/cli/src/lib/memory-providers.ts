@@ -15,6 +15,7 @@ import {
   type MemoryUninstall,
 } from '@lody/shared';
 import { createEverMeMemoryProvider } from './everme-provider';
+import { createPowerContextMemoryProvider } from './powercontext-provider';
 import { runNmem, type MemoryCommandRunner } from './memory-command-runner';
 
 export type { MemoryCommandRunner } from './memory-command-runner';
@@ -145,6 +146,7 @@ export function createNowledgeMemoryProvider(run: MemoryCommandRunner = runNmem)
 const providers: readonly MemoryProvider[] = [
   createNowledgeMemoryProvider(),
   createEverMeMemoryProvider(),
+  createPowerContextMemoryProvider(),
 ];
 export function memoryEnvironment(binding: MemoryBinding | undefined): Record<string, string> {
   if (!binding) return {};

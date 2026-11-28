@@ -96,6 +96,18 @@ global `@everme/cli` package, using the npm and prefix the install used, and lea
 the account's memories, the sign-in and EverMe's configuration in place. One install
 or uninstall runs per machine at a time, and neither overlaps an agent connection job.
 
+## PowerContext
+
+PowerContext keeps memory on the user's own Server, so it too has no identities to pick and
+connects agents one at a time, through the same machine-only path as EverMe. Lody neither signs
+in to nor installs it: it links to the install guide, and every step delegates to the local
+`powercontext` CLI, which writes the integration into the agent's own global configuration.
+ACP startup injects nothing, so Lody sessions use whatever Scope PowerContext resolves for
+their directory. An agent is marked `hook` only where recall and capture were confirmed under
+Lody; the first connection says that prompt capture is on, that the connection applies outside
+Lody, and that in a shared session a connected agent captures every participant's prompts into
+this machine owner's PowerContext.
+
 ## Evidence
 
 - [Provider contract](../packages/shared/src/memory-provider.ts)
@@ -104,6 +116,8 @@ or uninstall runs per machine at a time, and neither overlaps an agent connectio
 - [Process boundary](../apps/cli/src/session/session.ts)
 - [EverMe adapter](../apps/cli/src/lib/everme-provider.ts)
 - [EverMe decision note](../.agents/notes/implemented/feature/2026-11-03-everme-memory-provider.md)
+- [PowerContext adapter](../apps/cli/src/lib/powercontext-provider.ts)
+- [PowerContext decision note](../.agents/notes/implemented/feature/2026-11-28-powercontext-memory-provider.md)
 
 The memory editor is window-centered and a single column, with a compact
 620 × 600 px desktop size clamped to 96dvw × 92dvh.

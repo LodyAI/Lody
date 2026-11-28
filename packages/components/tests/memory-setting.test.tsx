@@ -388,6 +388,48 @@ it('keeps a connect pending until the job on the machine reports back', async ()
   expect(codex().getAttribute('aria-busy')).toBe('false');
 });
 
+it('words a PowerContext connection in its own terms, including the first-connection notice', async () => {
+  const claude = {
+    id: 'claude',
+    displayName: 'Claude Code',
+    integration: 'hook' as const,
+    supported: true,
+    connectable: true,
+    connected: false,
+    notice: 'connect_failed' as const,
+  };
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+    connect: vi.fn(async () => undefined),
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'deepseek', name: 'DeepSeek Harness' },
+        ]}
+        agents={[claude]}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  expect(container.textContent).toContain('Not available through PowerContext yet');
+  expect(container.querySelector('[title]')?.getAttribute('title')).toContain(
+    'powercontext doctor'
+  );
+  await click('Connect Claude Code');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  expect(dialog?.textContent).toContain('prompt capture is on by default');
+  expect(dialog?.textContent).toContain('outside Lody');
+  expect(dialog?.textContent).toContain('every participant’s prompts');
+  expect(`${container.textContent}${dialog?.textContent}`).not.toContain('EverMe');
+});
+
 it('uninstalls an installed EverMe after confirming, keeps a failure retryable, then offers the install again', async () => {
   vi.useFakeTimers();
   mocks.machines.set(localId, {
