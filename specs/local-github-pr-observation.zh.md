@@ -36,6 +36,14 @@ GitHub 观测及发布，也不把跳过的关联当作成功。耗尽前，满�
 缺少认证、仓库不可访问或查询失败，不得虚构 PR 或删除既有成功观测。
 登录和权限变更在后续满足冷却及预算条件的轮询中生效。GitHub 观测不受此托管关联预算限制。
 
+自动分支发现必须保持保守，因为分支名本身不能证明会话创建了对应 PR。发现到的
+已合并或已关闭 PR 不得成为新的关联。新的分支关联只接受 head 仓库就是被轮询仓库的
+候选；无法证明的 fork head 只能交给明确链接。只按分支名轮询时，运行时分支就是目标
+仓库默认分支的 checkout 不通过分支发现自动关联；明确链接仍是这里有意的例外机制。
+当 turn 结束时的检测能够解析分支的 Git push 目标时，PR 的 head 仓库必须匹配该目标
+才可建立托管关联。同一仓库默认分支的 checkout 会在这里跳过；已验证的不同 fork head
+仍可建立合法的 fork 到上游关联。
+
 桌面端对本地与托管项目读取相同的元数据。没有托管 GitHub 集成时，PR 链接在浏览器
 打开 GitHub；本地摘要读取不会启用详细检查、审查和修改 API。托管 PR 页面中，未确认关联不得
 阻止读取公开仓库：匿名 GitHub 元数据请求成功后可建立读取权限，但不授予认证访问
@@ -48,6 +56,7 @@ PR 发现与状态使用有界后台轮询，不为每个视图增加轮询循�
 
 - [协调器边界](../apps/cli/src/lib/pr-poller/AGENTS.md)
 - [工作目录 Git 观测](../apps/cli/src/session/workspace-git-service.ts)
+- [Turn 结束 PR 检测](../apps/cli/src/lib/pr-detector.ts)
 - [决策](../.agents/notes/implemented/feature/2026-09-24-local-github-pr-observation.zh.md)
 - [托管发布修正](../.agents/notes/implemented/bug-fix/2026-10-01-pr-observation-association.zh.md)
 - [显式关联决策](../.agents/notes/implemented/feature/2026-11-21-session-explicit-pr-links.zh.md)

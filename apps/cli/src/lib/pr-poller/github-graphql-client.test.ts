@@ -42,6 +42,7 @@ function prNode(
     isDraft: false,
     updatedAt: '2026-07-17T08:00:00Z',
     headRefName: 'feat/x',
+    headRepository: { nameWithOwner: 'Owner/Repo' },
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
     commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
@@ -54,6 +55,7 @@ function successFixtureBody() {
   return {
     data: {
       repository: {
+        defaultBranchRef: { name: 'main' },
         p0: prNode(101),
         p1: prNode(102, {
           isDraft: true,
@@ -99,6 +101,7 @@ describe('parsePrPollBatchResponse', () => {
     if (outcome.kind !== 'success') return;
     expect(outcome.batch.pullRequests[0]).toEqual({ prNumber: 101, pr: null, ok: false });
     expect(outcome.batch.pullRequests[1]?.pr?.number).toBe(102);
+    expect(outcome.batch.pullRequests[1]?.pr?.headRepository).toBe('owner/repo');
     expect(outcome.batch.discoveries[0]?.prs).toHaveLength(1);
   });
 
@@ -127,6 +130,24 @@ describe('parsePrPollBatchResponse', () => {
     const second = parsePrPollBatchResponse(malformedBucket, makeBatch());
     if (second.kind !== 'success') throw new Error('expected success');
     expect(second.batch.discoveries[0]?.ok).toBe(false);
+  });
+
+  it('a missing or malformed defaultBranchRef invalidates discovery without invalidating status observations', () => {
+    const missing = successFixtureBody();
+    delete (missing.data.repository as Record<string, unknown>).defaultBranchRef;
+
+    const missingOutcome = parsePrPollBatchResponse(missing, makeBatch());
+    expect(missingOutcome.kind).toBe('success');
+    if (missingOutcome.kind !== 'success') return;
+    expect(missingOutcome.batch.pullRequests[0]?.ok).toBe(true);
+    expect(missingOutcome.batch.discoveries[0]).toEqual({ branch: 'feat/x', prs: [], ok: false });
+
+    const malformed = successFixtureBody();
+    (malformed.data.repository as Record<string, unknown>).defaultBranchRef = { nope: true };
+    const malformedOutcome = parsePrPollBatchResponse(malformed, makeBatch());
+    expect(malformedOutcome.kind).toBe('success');
+    if (malformedOutcome.kind !== 'success') return;
+    expect(malformedOutcome.batch.discoveries[0]?.ok).toBe(false);
   });
 });
 

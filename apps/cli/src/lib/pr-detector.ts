@@ -3,6 +3,7 @@ import { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { ISession } from '@/session/session-manager';
 import { resolveGitBranch } from '@/lib/git/resolve-git-branch-name';
+import { normalizeGitHubRepo } from '@/utils/github';
 
 /**
  * Result of a PR detection for the current branch.
@@ -33,9 +34,93 @@ const GhPrListItemSchema = z.object({
   isDraft: z.boolean(),
   headRefName: z.string(),
   baseRefName: z.string(),
+  headRepository: z.object({ name: z.string() }).nullable().optional(),
+  headRepositoryOwner: z.object({ login: z.string() }).nullable().optional(),
 });
 
 const GhPrListSchema = z.array(GhPrListItemSchema);
+
+const GhRepoViewSchema = z.object({
+  nameWithOwner: z.string(),
+  defaultBranchRef: z.object({ name: z.string() }).nullable(),
+});
+
+type BranchPushTarget = {
+  remoteName: string;
+  repoFullName: string;
+};
+
+async function tryExecTrimmed(
+  session: ISession,
+  command: string,
+  args: string[],
+  workdir: string
+): Promise<string | null> {
+  try {
+    const output = await session.exec(command, args, workdir, false);
+    const trimmed = output.trim();
+    return trimmed ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseGitHubRepoFullName(remoteUrl: string): string | null {
+  try {
+    return normalizeGitHubRepo(remoteUrl).toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+async function resolveBranchPushTarget(
+  session: ISession,
+  workdir: string,
+  branchName: string
+): Promise<BranchPushTarget | null> {
+  const configured =
+    (await tryExecTrimmed(
+      session,
+      'git',
+      ['config', '--get', `branch.${branchName}.pushRemote`],
+      workdir
+    )) ??
+    (await tryExecTrimmed(session, 'git', ['config', '--get', 'remote.pushDefault'], workdir)) ??
+    (await tryExecTrimmed(
+      session,
+      'git',
+      ['config', '--get', `branch.${branchName}.remote`],
+      workdir
+    ));
+  let remoteName = configured;
+  if (!remoteName) {
+    const remotesOutput = await tryExecTrimmed(session, 'git', ['remote'], workdir);
+    const remotes =
+      remotesOutput
+        ?.split('\n')
+        .map((remote) => remote.trim())
+        .filter(Boolean) ?? [];
+    if (remotes.includes('origin')) remoteName = 'origin';
+    else if (remotes.length === 1) remoteName = remotes[0] ?? null;
+    else remoteName = null;
+  }
+  if (!remoteName || remoteName === '.') return null;
+  const remoteUrl = await tryExecTrimmed(
+    session,
+    'git',
+    ['remote', 'get-url', '--push', remoteName],
+    workdir
+  );
+  if (!remoteUrl) return null;
+  const repoFullName = parseGitHubRepoFullName(remoteUrl);
+  return repoFullName ? { remoteName, repoFullName } : null;
+}
+
+function pullRequestHeadRepoFullName(pr: z.infer<typeof GhPrListItemSchema>): string | null {
+  const owner = pr.headRepositoryOwner?.login;
+  const name = pr.headRepository?.name;
+  return owner && name ? `${owner}/${name}`.toLowerCase() : null;
+}
 
 async function resolveBranchName(
   session: ISession,
@@ -59,10 +144,11 @@ async function resolveBranchName(
 /**
  * Detect if the current branch has an associated PR using the `gh` CLI.
  *
- * Runs `gh pr list --head <branch> --json number,url,state,headRefName,baseRefName --limit 5`
- * and parses the output.
+ * Verifies the branch's Git push target, skips same-repository default-branch
+ * checkouts, then runs open-only `gh pr list --head <branch>` and accepts only
+ * a PR whose head repository matches that push target.
  *
- * Returns the first open PR found, or null if none.
+ * Returns the first matching open PR, or null if none is evidenced.
  */
 export async function detectPullRequestForBranch(options: {
   session: ISession;
@@ -80,17 +166,48 @@ export async function detectPullRequestForBranch(options: {
     return null;
   }
 
-  // Use gh pr list to find PRs for this branch
   try {
+    const pushTarget = await resolveBranchPushTarget(session, workdir, branchName);
+    if (!pushTarget) {
+      logger.debug(`[pr-detector] Could not resolve a GitHub push target for branch ${branchName}`);
+      return null;
+    }
+
+    const repoViewOutput = await session.exec(
+      'gh',
+      ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef'],
+      workdir,
+      false
+    );
+    const repoView = GhRepoViewSchema.safeParse(JSON.parse(repoViewOutput.trim()));
+    if (!repoView.success) {
+      logger.debug(`[pr-detector] Failed to parse gh repo view output: ${repoView.error.message}`);
+      return null;
+    }
+    const defaultBranch = repoView.data.defaultBranchRef?.name ?? null;
+    if (!defaultBranch) {
+      logger.debug(`[pr-detector] Could not resolve the repository default branch`);
+      return null;
+    }
+    const baseRepoFullName = repoView.data.nameWithOwner.toLowerCase();
+    if (branchName === defaultBranch && pushTarget.repoFullName === baseRepoFullName) {
+      logger.debug(
+        `[pr-detector] Skipping automatic PR detection on repository default branch ${branchName}`
+      );
+      return null;
+    }
+
     const output = await session.exec(
       'gh',
       [
         'pr',
         'list',
+        '--state',
+        'open',
         '--head',
         branchName,
         '--json',
-        'number,url,state,isDraft,headRefName,baseRefName',
+        'number,url,state,isDraft,headRefName,baseRefName,headRepository,headRepositoryOwner',
         '--limit',
         '5',
       ],
@@ -109,10 +226,15 @@ export async function detectPullRequestForBranch(options: {
       return null;
     }
 
-    // Prefer open PRs, fall back to first result
-    const openPr = parsed.data.find((pr) => pr.state === 'OPEN');
-    const pr = openPr ?? parsed.data[0];
+    const pr = parsed.data.find(
+      (candidate) =>
+        candidate.state === 'OPEN' &&
+        pullRequestHeadRepoFullName(candidate) === pushTarget.repoFullName
+    );
     if (!pr) {
+      logger.debug(
+        `[pr-detector] No PRs for branch ${branchName} match push target ${pushTarget.repoFullName}`
+      );
       return null;
     }
 

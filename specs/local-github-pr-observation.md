@@ -51,6 +51,18 @@ never invent a PR or erase a previously successful observation. Login and access
 changes take effect at a subsequent eligible polling attempt, respecting cooldowns
 and exhaustion. GitHub observation remains independent of this hosted linkage budget.
 
+Automatic branch discovery is conservative because a branch name alone is not
+evidence that a session authored a PR. It never creates a new association from a
+merged or closed discovery candidate. For a new association, branch polling accepts
+only a candidate whose head repository is the polled repository; an unproven fork
+head is left to explicit links. Branch-name-only polling does not associate a
+checkout whose runtime branch is the target repository's default branch; explicit
+links remain the mechanism for intentional exceptions there. When turn-end detection
+can resolve the branch's Git push target, the PR head repository must match that
+target before hosted linkage. Same-repository default-branch checkouts are skipped in
+turn-end detection, while a verified distinct fork head remains eligible for
+legitimate fork-to-upstream linkage.
+
 ## Association and lifecycle ownership
 
 The owning machine reconciler alone maintains associated PR membership and order.
@@ -106,6 +118,7 @@ supported. Linking never changes the Session's working directory or branch state
 
 - [Reconciler boundaries](../apps/cli/src/lib/pr-poller/AGENTS.md)
 - [Workspace Git observer](../apps/cli/src/session/workspace-git-service.ts)
+- [Turn-end PR detector](../apps/cli/src/lib/pr-detector.ts)
 - [Decision](../.agents/notes/implemented/feature/2026-09-24-local-github-pr-observation.md)
 - [Hosted publication correction](../.agents/notes/implemented/bug-fix/2026-10-01-pr-observation-association.md)
 - [Explicit links decision](../.agents/notes/implemented/feature/2026-11-21-session-explicit-pr-links.md)
