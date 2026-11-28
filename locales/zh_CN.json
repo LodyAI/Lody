@@ -6037,7 +6037,7 @@
   "settings.memory.everme.syncTitle": "同步记忆到 {{provider}}",
   "settings.memory.everme.disconnectTitle": "断开与 {{provider}} 的连接？",
   "settings.memory.everme.disconnectNotice": "这会为 {{agents}} 移除 {{provider}}。",
-  "settings.memory.everme.disconnectNotice.powercontext": "这会在所有地方为 {{agents}} 移除 PowerContext，包括你在 Lody 之外使用它们时，并删除 PowerContext 为它们保存的凭据。如果你的 PowerContext Server 需要令牌，再次连接时需要在登录 shell 中导出该令牌，例如 POWERCONTEXT_CLIENT_API_TOKEN。",
+  "settings.memory.everme.disconnectNotice.powercontext": "这会在所有地方为 {{agents}} 移除 PowerContext，在 Lody 之外也一样，并删除 PowerContext 为这次连接保存的凭据。如果你的 PowerContext Server 需要令牌，再次连接时需要在登录 shell 中导出该令牌，例如 POWERCONTEXT_CLIENT_API_TOKEN。",
   "settings.memory.everme.syncNotice": "连接后，{{agents}} 的对话会同步上传到你的 {{provider}} 账号，让你连接的所有 agent 共用同一份记忆。连接写在 agent 自己的配置里，所以你在 Lody 之外使用这些 agent 时同样生效。你可以随时断开。",
   "settings.memory.everme.syncNoticeAccount": "连接后，{{agents}} 的对话会同步上传到你的 {{provider}} 账号（{{account}}），让你连接的所有 agent 共用同一份记忆。连接写在 agent 自己的配置里，所以你在 Lody 之外使用这些 agent 时同样生效。你可以随时断开。",
   "settings.memory.everme.syncNotice.powercontext": "连接后，{{agents}} 可以从你的 PowerContext Server 召回记忆，并把你的提示词采集进去；提示词采集默认开启。连接写在每个 Agent 自己的全局配置里，所以你在 Lody 之外使用这些 Agent 时同样生效。在共享会话中，已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext 中。你可以随时断开。",

@@ -6036,7 +6036,7 @@
   "settings.memory.everme.syncTitle": "メモリを {{provider}} と同期",
   "settings.memory.everme.disconnectTitle": "{{provider}} との接続を解除しますか？",
   "settings.memory.everme.disconnectNotice": "{{agents}} から {{provider}} を削除します。",
-  "settings.memory.everme.disconnectNotice.powercontext": "{{agents}} から PowerContext をすべての場所で削除します。Lody 以外で使用する場合も含まれ、PowerContext がそれらのために保存した認証情報も削除されます。PowerContext Server がトークンを必要とする場合、再接続にはログインシェルでそのトークンを export しておく必要があります（例：POWERCONTEXT_CLIENT_API_TOKEN）。",
+  "settings.memory.everme.disconnectNotice.powercontext": "{{agents}} から PowerContext をすべての場所で削除します。Lody 以外での使用も対象で、PowerContext がこの接続のために保存した認証情報も削除されます。PowerContext Server がトークンを必要とする場合、再接続にはログインシェルでそのトークンを export しておく必要があります（例：POWERCONTEXT_CLIENT_API_TOKEN）。",
   "settings.memory.everme.syncNotice": "接続すると、{{agents}} の会話が {{provider}} アカウントにアップロードされ、接続したすべてのエージェントで同じメモリが共有されます。接続設定は各エージェント自身の設定に書き込まれるため、Lody 以外でエージェントを使用する場合も適用されます。いつでも接続を解除できます。",
   "settings.memory.everme.syncNoticeAccount": "接続すると、{{agents}} の会話が {{provider}} アカウント（{{account}}）にアップロードされ、接続したすべてのエージェントで同じメモリが共有されます。接続設定は各エージェント自身の設定に書き込まれるため、Lody 以外でエージェントを使用する場合も適用されます。いつでも接続を解除できます。",
   "settings.memory.everme.syncNotice.powercontext": "接続すると、{{agents}} は PowerContext Server からメモリを想起し、あなたのプロンプトをそこへ取り込めるようになります。プロンプトの取り込みは既定で有効です。接続設定は各エージェント自身のグローバル設定に書き込まれるため、Lody 以外でエージェントを使用する場合も適用されます。共有セッションでは、接続済みのエージェントが参加者全員のプロンプトをこのマシンの所有者の PowerContext に取り込みます。いつでも接続を解除できます。",

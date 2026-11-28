@@ -6036,7 +6036,7 @@
   "settings.memory.everme.syncTitle": "將記憶同步至 {{provider}}",
   "settings.memory.everme.disconnectTitle": "要中斷與 {{provider}} 的連線嗎？",
   "settings.memory.everme.disconnectNotice": "這會為 {{agents}} 移除 {{provider}}。",
-  "settings.memory.everme.disconnectNotice.powercontext": "這會在所有地方為 {{agents}} 移除 PowerContext，包括你在 Lody 之外使用它們時，並刪除 PowerContext 為它們儲存的憑證。如果你的 PowerContext Server 需要權杖，再次連線時需要在登入 shell 中匯出該權杖，例如 POWERCONTEXT_CLIENT_API_TOKEN。",
+  "settings.memory.everme.disconnectNotice.powercontext": "這會在所有地方為 {{agents}} 移除 PowerContext，在 Lody 之外也一樣，並刪除 PowerContext 為這次連線儲存的憑證。如果你的 PowerContext Server 需要權杖，再次連線時需要在登入 shell 中匯出該權杖，例如 POWERCONTEXT_CLIENT_API_TOKEN。",
   "settings.memory.everme.syncNotice": "連線後，{{agents}} 的對話將會上傳至你的 {{provider}} 帳號，讓你連線的每個 Agent 共用同一份記憶。此連線會寫入各個 Agent 各自的設定中，因此在 Lody 之外使用該 Agent 時也會生效。你可以隨時中斷連線。",
   "settings.memory.everme.syncNoticeAccount": "連線後，{{agents}} 的對話將會上傳至你的 {{provider}} 帳號（{{account}}），讓你連線的每個 Agent 共用同一份記憶。此連線會寫入各個 Agent 各自的設定中，因此在 Lody 之外使用該 Agent 時也會生效。你可以隨時中斷連線。",
   "settings.memory.everme.syncNotice.powercontext": "連線後，{{agents}} 可以從你的 PowerContext Server 召回記憶，並將你的提示詞擷取進去；提示詞擷取預設開啟。此連線會寫入各個 Agent 自己的全域設定中，因此在 Lody 之外使用這些 Agent 時也會生效。在共享工作階段中，已連線的 Agent 會將所有參與者的提示詞擷取到這台機器擁有者的 PowerContext 中。你可以隨時中斷連線。",

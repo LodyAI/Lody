@@ -109,5 +109,14 @@ home 和回环地址上强制认证的 Server。setup、doctor 和移除给出�
 OpenCode 的 setup 用 50.9 秒以退出码 0 完成，之后 doctor 对 `opencode`、`plugin_memory_protocol`、
 `plugin`、`skill`、`service_support`、`service_registration`、`server_liveness`、`server_readiness`
 和 `server_memory_protocol` 都报告 `ok`。随后移除插件依赖，doctor 报告 `plugin` 为 `failed`，
-`setup opencode --remove` 移除了条目。Codex 还没有联网运行，它的插件运行时从 PyPI 安装。
-`hook` 级别来自 Lody 0.117.0 的运行；在 Lody 应用中完整运行这个 Provider 仍未验证。
+`setup opencode --remove` 移除了条目。联网时，Codex 的 setup 用 3.0 秒以退出码 0 完成，之后 doctor
+对 `codex`、`mcp_full_profile`、`plugin`、`plugin_runtime`、`mcp_configuration`、`authorization`、
+`mcp_tools`、`service_support`、`service_registration`、`server_liveness`、`server_readiness`
+和 `server_memory_protocol` 都报告 `ok`，耗时 2.1–2.6 秒。
+
+Lody 开发构建（`dev:local`）使用临时 home 和同一个 Server 运行了这个 Provider。设置 → 记忆把
+Claude Code 和 Kimi Code 列为 `hook` 行。每次点击“连接”都先确认，包括 Claude Code 已连接时连接
+Kimi。Claude Code 连接成功；Kimi Code 因为没有设置令牌，连接后带有 `check_failed` 提示。
+Claude Code 的断开先确认，然后移除了连接。在终端中移除之后，定时读取仍显示缓存的行，点击刷新后
+20.9 秒显示出变化。Codex 和 Pi 没有在其中添加：Lody 的 Codex 账号配置需要它管理的 Codex 运行时。
+`hook` 级别来自 Lody 0.117.0 的运行。

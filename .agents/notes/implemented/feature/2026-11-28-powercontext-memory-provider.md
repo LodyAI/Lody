@@ -90,12 +90,12 @@ Doctor runs every host's own command. OpenCode's check starts `opencode serve` a
 throwaway home with network, `doctor opencode` took 17.6 s before setup and 3.1–4.9 s once setup
 had activated the plugin, and a five-host doctor with OpenCode connected took 4.2 s. Offline,
 where the plugin dependency could not install, a five-host doctor took about 19 s. Each other
-host took 1.6–2.8 s. The panel asks on a 30 s interval and on focus, so the provider caches the result for five
-minutes while ready and one minute otherwise, shares one in-flight read between overlapping
-asks, and re-reads only the hosts a job touched. A missing CLI is never cached: that answer is
-instant, and installing is usually followed by a window focus. A job whose re-read fails or
-finds no CLI drops the cache, so the next read runs doctor again instead of showing rows from
-before the setup. The
+host took 1.6–2.8 s. The panel asks on a 30 s interval and on focus, so the provider caches the
+result for five minutes while ready and one minute otherwise, shares one in-flight read between
+overlapping asks, and re-reads only the hosts a job touched. A missing CLI is never cached: that
+answer is instant, and installing is usually followed by a window focus. A job whose re-read
+fails or finds no CLI drops the cache, so the next read runs doctor again instead of showing rows
+from before the setup. The
 Refresh button sends `list` with `fresh: true` (memory-provider protocol v4), which skips the
 cache but still shares a read already running; the RPC facade drops the field for an older
 daemon, whose schema rejects it. The gate before a job uses the cached readiness; a Server that
@@ -114,9 +114,9 @@ in a terminal, removes the entry.
 
 `apps/cli/src/lib/memory-providers.test.ts` covers the check-name reading, a missing CLI versus
 an unreachable Server, connecting one host per call, Kimi's flag only without a saved choice,
-`check_failed` after a job and on a plain read, the Pi reminder, the shared and expiring doctor
-read, a fresh read on request, an uncached missing CLI, a job whose re-read failed or found no CLI, the
-outdated-removal notice against another usage error, and the relay refusal.
+`check_failed` after a job and on a plain read, the Pi reminder, the shared and expiring
+doctor read, a fresh read on request, an uncached missing CLI, a job whose re-read failed or
+found no CLI, the outdated-removal notice against another usage error, and the relay refusal.
 `packages/components/tests/memory-setting.test.tsx` covers the PowerContext copy, the connect
 and disconnect confirmations that PowerContext shows on every click and EverMe does not, and the
 reminder's plain style; `use-memory-provider.test.tsx` covers a fresh read only after a Refresh
@@ -132,6 +132,16 @@ OpenCode setup exited 0 in 50.9 s, and doctor then reported `ok` for `opencode`,
 `plugin_memory_protocol`, `plugin`, `skill`, `service_support`, `service_registration`,
 `server_liveness`, `server_readiness` and `server_memory_protocol`. With the plugin dependency
 then removed, doctor reported `plugin` as `failed` and `setup opencode --remove` removed the
-entry. Codex has not run with network; its plugin runtime installs from PyPI. The `hook`
-levels come from runs with Lody 0.117.0; a full run of this provider inside the Lody app
-remains unverified.
+entry. With network, Codex setup exited 0 in 3.0 s, and doctor then reported `ok` for `codex`,
+`mcp_full_profile`, `plugin`, `plugin_runtime`, `mcp_configuration`, `authorization`,
+`mcp_tools`, `service_support`, `service_registration`, `server_liveness`, `server_readiness`
+and `server_memory_protocol`, taking 2.1–2.6 s.
+
+A Lody dev build (`dev:local`) ran this provider with a throwaway home and the same Server.
+Settings → Memory listed Claude Code and Kimi Code as `hook` rows. Each Connect asked first,
+including Kimi's while Claude Code was connected. Claude Code connected; Kimi Code connected
+with the `check_failed` notice, since its token was not set. Claude Code's disconnect asked
+first and removed the connection. After a removal in a terminal, an interval read kept the
+cached row, and Refresh showed the change 20.9 s later. Codex and Pi were not added to Lody
+there: Lody's Codex account profile needs its managed Codex runtime. The `hook` levels come from
+runs with Lody 0.117.0.
