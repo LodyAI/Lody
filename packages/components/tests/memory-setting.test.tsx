@@ -481,6 +481,85 @@ it.each([
   }
 );
 
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])('asks before a %s connect while another agent is connected: %s', async (name, key, asks) => {
+  const agent = (id: string, displayName: string, connected: boolean) => ({
+    ...{ id, displayName, integration: 'hook' as const },
+    ...{ supported: true, connectable: true, connected },
+  });
+  const agents = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', false)];
+  const connect = vi.fn(async () => undefined);
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+    connect,
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name={name}
+        providerKey={key}
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'codex', name: 'Codex' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  await click('Connect Codex');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  if (asks) {
+    expect(dialog?.textContent).toContain('every participant’s prompts');
+    expect(connect).not.toHaveBeenCalled();
+  } else {
+    expect(dialog).toBeNull();
+    expect(connect).toHaveBeenCalledWith(['codex']);
+  }
+});
+
+it('shows a reminder in the plain style and a failed check as a warning', async () => {
+  const agent = (id: string, displayName: string, notice: 'check_failed' | 'select_extension') => ({
+    ...{ id, displayName, integration: 'hook' as const, supported: true },
+    ...{ connectable: true, connected: true, notice },
+  });
+  const agents = [
+    agent('pi', 'Pi', 'select_extension'),
+    agent('kimi', 'Kimi Code', 'check_failed'),
+  ];
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'pi', name: 'Pi' },
+          { agentType: 'kimi', name: 'Kimi Code' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  const noticeClass = (short: string) =>
+    [...container.querySelectorAll('span[title]')].find((node) => node.textContent?.includes(short))
+      ?.className;
+  const reminder = noticeClass('select it in Pi settings');
+  const warning = noticeClass('check failed');
+  expect(reminder).toBeDefined();
+  expect(warning).toBeTruthy();
+  expect(reminder).not.toBe(warning);
+});
+
 it('uninstalls an installed EverMe after confirming, keeps a failure retryable, then offers the install again', async () => {
   vi.useFakeTimers();
   mocks.machines.set(localId, {

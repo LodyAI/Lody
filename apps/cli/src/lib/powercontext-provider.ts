@@ -208,10 +208,20 @@ export function createPowerContextMemoryProvider(
       );
       if (result.code === undefined) continue;
       const outdated =
-        mode === 'disconnect' && result.code === 2 && /--remove/.test(result.stderr ?? '');
+        mode === 'disconnect' &&
+        result.code === 2 &&
+        /No such option: --remove\b/.test(result.stderr ?? '');
       notes.set(entry.host, outdated ? 'provider_outdated' : `${mode}_failed`);
     }
-    const fresh = attempted.size ? await doctor([...attempted]) : undefined;
+    /** Setup may have changed these hosts, so an unread result must not stay cached. */
+    let fresh;
+    try {
+      fresh = attempted.size ? await doctor([...attempted]) : undefined;
+    } catch (error) {
+      cached = undefined;
+      throw error;
+    }
+    if (attempted.size && !fresh) cached = undefined;
     for (const [host, row] of fresh ?? []) {
       rows.set(host, row);
       rereadDuring.add(host);
@@ -251,16 +261,18 @@ export function createPowerContextMemoryProvider(
     id: 'powercontext',
     /**
      * Cached, so the gate before a job reuses the last readiness; a Server that
-     * died since then fails the setup visibly instead. Kimi reports readiness
-     * as `server`, the other hosts as `server_liveness`.
+     * died since then fails the setup visibly instead. An explicit refresh asks
+     * with `fresh` and skips the cache, still sharing a read already running.
+     * Kimi reports readiness as `server`, the other hosts as `server_liveness`.
      */
-    async probe() {
+    async probe(options) {
       const now = Date.now();
       const ttl = cached?.status === 'ready' ? READY_TTL_MS : UNREADY_TTL_MS;
-      if (cached && now - cached.at < ttl) return cached.status;
+      if (!options?.fresh && cached && now - cached.at < ttl) return cached.status;
       reading ??= read()
         .then((status) => {
-          cached = { at: now, status };
+          /** A missing CLI answers at once, and installing it is usually followed by a focus. */
+          cached = status === 'not_installed' ? undefined : { at: now, status };
           return status;
         })
         .finally(() => {

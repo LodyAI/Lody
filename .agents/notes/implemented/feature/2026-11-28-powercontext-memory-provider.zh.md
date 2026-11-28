@@ -21,17 +21,18 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
   读取 `.env`，Kimi 的 doctor 也从工作目录解析工作区。Lody 不增加记忆流水线，也不注入 ACP 环境变量。
 - **集成级别以在 Lody 下的实际运行为准，而不是 setup 安装了什么。**
 
-  | Lody Agent | 宿主 | 级别 | 原因 |
-  | --- | --- | --- | --- |
-  | `claude`、`claude-p` | `claude-code` | hook | SDK Agent 和 PTY Agent 下都完成了召回和采集。 |
-  | `opencode` | `opencode` | hook | 在 Lody 下完成了召回和采集。 |
-  | `kimi`、`kimi-code` | `kimi-code` | hook | hooks 和 MCP 条目都用 `POWERCONTEXT_KIMI_TOKEN` 认证；Lody 会把登录 shell 的环境传给 Agent。 |
-  | `pi` | `pi` | hook | 包中的扩展注册原生 `pc_*` 工具；在 Lody 的 Pi 设置中选中后，召回和采集都完成了。 |
-  | `codex` | `codex` | mcp | 用户在 Codex 的 TUI 中信任 hooks 后它们才运行，Lody 没有信任步骤。 |
+  | Lody Agent           | 宿主          | 级别 | 原因                                                                                         |
+  | -------------------- | ------------- | ---- | -------------------------------------------------------------------------------------------- |
+  | `claude`、`claude-p` | `claude-code` | hook | SDK Agent 和 PTY Agent 下都完成了召回和采集。                                                |
+  | `opencode`           | `opencode`    | hook | 在 Lody 下完成了召回和采集。                                                                 |
+  | `kimi`、`kimi-code`  | `kimi-code`   | hook | hooks 和 MCP 条目都用 `POWERCONTEXT_KIMI_TOKEN` 认证；Lody 会把登录 shell 的环境传给 Agent。 |
+  | `pi`                 | `pi`          | hook | 包中的扩展注册原生 `pc_*` 工具；在 Lody 的 Pi 设置中选中后，召回和采集都完成了。             |
+  | `codex`              | `codex`       | mcp  | 用户在 Codex 的 TUI 中信任 hooks 后它们才运行，Lody 没有信任步骤。                           |
 
   已连接的 Pi 行带有 `select_extension` 提醒：Lody 的 Pi 只加载在该 Agent 设置中选中的扩展，
   而守护进程没有读取这项选择的接口。DeepSeek Harness 没有对应的行：`setup dsh` 面向 DSH 的 `web`
   和 `desktop` profile，而 Lody 用自己的 `DSH_HOME` 和 `lody-acp` profile 运行 DSH。
+
 - **Kimi 保留已保存的 Scope。** 没有已保存的选择时，缺少 `--scope-id` 或 `--workspace-scope`
   的 Kimi setup 会拒绝运行，而传入参数会替换已保存的选择。没有有效的已保存选择时，doctor 把 Kimi 的
   `configuration` 检查报告为失败；保存选择之后，doctor 不再报告这一项。因此 Lody 只在这项检查失败时
@@ -45,15 +46,19 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
   例如 Kimi 的 Scope 检查无法认证。在实际运行中，健康的已连接宿主报告的是 `ok`。
 - **每行只显示一个提示**，越具体越优先：任务自身的结果（`connect_failed`、`disconnect_failed`、
   `provider_outdated`，行达到所请求的状态后不再显示），然后是 `absent_on_machine`，然后是
-  `check_failed`，最后是 Pi 的提醒。
+  `check_failed`，最后是 Pi 的提醒。提醒以面板的普通样式显示，其他提示以警告样式显示。`not_running`
+  的状态说明提到的是 Server 及其 URL，而不是这台机器，因为 PowerContext 的 Server 可能在远端。
 - **较旧的 PowerContext 会提示更新。** 在 `setup --remove` 出现之前，Typer 以退出码 2 和
-  `No such option: --remove` 拒绝这个选项；这个结果显示为 `provider_outdated` 提示。旧版 doctor
+  `No such option: --remove` 拒绝这个选项；这个结果显示为 `provider_outdated` 提示。其他用法错误
+  同样以 2 退出，并且可能提到 `--remove`，例如 `--env-file cannot be combined with --remove`，
+  所以只认 Typer 的未知选项消息。旧版 doctor
   返回同样的结构，所以连接不需要检查版本。
-- **首次连接说明它会做什么**：提示词采集默认开启；连接写在每个 Agent 的全局配置中，所以在 Lody
-  之外同样生效；在共享会话中，已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的
-  PowerContext 中。**断开前会先确认**（`confirmsDisconnect` 能力，EverMe 没有）：它会在 Lody 之外
-  也移除该 Agent 的 PowerContext，包括在终端中建立的连接，并删除保存的凭据；再次连接需要令牌的
-  Server 时，登录 shell 中要有这个令牌，因为 Lody 从不索取令牌。
+- **每次连接和断开前都会先确认**（`confirmsEveryChange` 能力；EverMe 仍只在首次连接前确认）。
+  在终端中设置过的 Agent 已经显示为已连接，所以“只在首次连接时提示”会让大多数 PowerContext 用户
+  看不到提示。连接提示说明：提示词采集默认开启；连接写在每个 Agent 的全局配置中，所以在 Lody 之外
+  同样生效；在共享会话中，已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext
+  中。断开提示说明：它会在 Lody 之外也移除该 Agent 的 PowerContext，包括在终端中建立的连接，并删除
+  保存的凭据；再次连接需要令牌的 Server 时，登录 shell 中要有这个令牌，因为 Lody 从不索取令牌。
 
 像 Nowledge Mem 那样由 Role 绑定身份的方案被否决：在 ACP 启动时注入 Scope 会覆盖 PowerContext
 的工作区绑定，而 Lody 的记忆关联跟随 Role 和机器，而不是项目。读取 doctor 说明文字的方案被否决，
@@ -65,26 +70,44 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
 的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent，所以已连接的 Agent 也会采集
 Lody 自己的标题提示词。
 
-doctor 会运行每个宿主自己的命令。离线且 home 为空时，一次五个宿主的 doctor 耗时约 19 秒，其中
-`doctor opencode` 单独就要 17–19 秒，其他宿主各 1.6–2.8 秒：OpenCode 的检查先启动 `opencode serve`，
-最多等待 15 秒，然后才查找插件。联网情况没有测量。面板每 30 秒以及每次获得焦点时都会询问，所以
+doctor 会运行每个宿主自己的命令。OpenCode 的检查先启动 `opencode serve`，最多等待 15 秒来查找插件，
+所以只要 PowerContext 在 OpenCode 中没有生效，这项检查就很慢。在联网的临时 home 中，
+`doctor opencode` 在 setup 之前耗时 17.6 秒，setup 激活插件之后为 3.1–4.9 秒；OpenCode 已连接时，
+一次五个宿主的 doctor 耗时 4.2 秒。离线时插件依赖无法安装，一次五个宿主的 doctor 耗时约 19 秒。
+其他宿主各 1.6–2.8 秒。面板每 30 秒以及每次获得焦点时都会询问，所以
 Provider 在就绪时缓存结果五分钟，其他状态缓存一分钟；重叠的询问共用一次正在进行的读取，任务只重新
-读取它涉及的宿主。任务开始前的检查使用缓存的就绪状态；之后才停止的 Server 会让 setup 明确失败。
-在终端中做的修改要等缓存过期后才显示。doctor 的执行预算为 60 秒，setup 为十分钟。PowerContext
-需要在 doctor JSON 中提供按 Agent 的“已设置”信号，Lody 才能不再依赖检查项名称。任务是 Provider
-闭包中的 Promise，和 EverMe 一样在进程重启后丢失。
+读取它涉及的宿主。CLI 缺失的结果从不缓存：这个回答是即时的，而安装之后通常会切回窗口。任务的
+重新读取失败或找不到 CLI 时会丢弃缓存，所以下一次读取会重新运行 doctor，而不是显示 setup 之前的行。
+刷新按钮发送带 `fresh: true` 的 `list`（记忆 Provider 协议 v4），跳过缓存，
+但仍共用一次正在进行的读取；对于较旧的守护进程，RPC facade 会去掉这个字段，因为它的 schema 会拒绝。
+任务开始前的检查使用缓存的就绪状态；之后才停止的 Server 会让 setup 明确失败。
+在终端中做的修改要在刷新或缓存过期后才显示。
+doctor 的执行预算为 60 秒，setup 为十分钟。PowerContext 需要在 doctor JSON 中提供按 Agent 的
+“已设置”信号，Lody 才能不再依赖检查项名称。任务是 Provider 闭包中的 Promise，和 EverMe 一样在
+进程重启后丢失。
+
+OpenCode 可能处于已配置但未生效的状态：setup 写入了插件条目，但 OpenCode 无法加载插件，
+例如缺少它的 `@opencode-ai/plugin` 依赖。此时 doctor 报告 `plugin` 为 `failed`，所以 Lody 把这个
+Agent 显示为未连接，只提供“连接”，它会再次运行 setup；Lody 无法断开它。在终端中运行
+`powercontext setup opencode --remove` 可以移除这个条目。
 
 ## 验证
 
 `apps/cli/src/lib/memory-providers.test.ts` 覆盖按检查项名称读取状态、区分 CLI 缺失与 Server
 不可达、每次一个宿主地连接、只在没有已保存选择时传入 Kimi 参数、任务后和普通读取时的
-`check_failed`、Pi 提醒、共用和过期的 doctor 读取、旧版断开提示，以及中转请求被拒绝。
-`packages/components/tests/memory-setting.test.tsx` 覆盖 PowerContext 的文案、首次连接提示，以及
-PowerContext 显示而 EverMe 不显示的断开确认。这些测试使用模拟的执行器。
+`check_failed`、Pi 提醒、共用和过期的 doctor 读取、按请求的新读取、不缓存的 CLI 缺失、重新读取失败
+或找不到 CLI 的任务、与其他用法错误区分的旧版断开提示，以及中转请求被拒绝。
+`packages/components/tests/memory-setting.test.tsx` 覆盖 PowerContext 的文案、PowerContext 每次点击都
+显示而 EverMe 不显示的连接和断开确认，以及提醒的普通样式；`use-memory-provider.test.tsx` 覆盖只在
+点击刷新后才请求新读取，`workspace-machine-rpc-facade.test.ts` 覆盖为 v3 守护进程去掉 `fresh`。
+这些测试使用模拟的执行器。
 
 这些命令在 oceanbase/powercontext#2889（c67226e93）的 PowerContext 上实际运行过，宿主为 Claude
 Code 2.1.277、Codex 0.167.2、Kimi Code 0.6.0、OpenCode 1.19.5 以及 Pi 0.82.1 和 1.6.1，使用临时
-home、回环地址上强制认证的 Server，并且没有网络。setup、doctor 和移除给出了上述检查项名称；
-PowerContext 1.4.1 以退出码 2 拒绝 `--remove`。由于没有网络，OpenCode 无法安装插件依赖，Codex
-无法构建插件运行时，两者在该环境中都没有达到通过状态。`hook` 级别来自 Lody 0.117.0 的运行；
-在 Lody 应用中完整运行这个 Provider 仍未验证。
+home 和回环地址上强制认证的 Server。setup、doctor 和移除给出了上述检查项名称；PowerContext 1.4.1
+以退出码 2 拒绝 `--remove`。离线时，OpenCode 无法安装插件依赖，Codex 无法构建插件运行时。联网时，
+OpenCode 的 setup 用 50.9 秒以退出码 0 完成，之后 doctor 对 `opencode`、`plugin_memory_protocol`、
+`plugin`、`skill`、`service_support`、`service_registration`、`server_liveness`、`server_readiness`
+和 `server_memory_protocol` 都报告 `ok`。随后移除插件依赖，doctor 报告 `plugin` 为 `failed`，
+`setup opencode --remove` 移除了条目。Codex 还没有联网运行，它的插件运行时从 PyPI 安装。
+`hook` 级别来自 Lody 0.117.0 的运行；在 Lody 应用中完整运行这个 Provider 仍未验证。

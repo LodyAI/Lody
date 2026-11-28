@@ -227,7 +227,7 @@ describe('MessageHandler machine registration', () => {
         magpieCodexSkills: 1,
         dshProviderIsolation: 1,
         terminalNotifications: 1,
-        memoryProviders: 3,
+        memoryProviders: 4,
         sessionHistory: 5,
         sessionHistoryIncremental: 2,
         sessionHistoryInspection: 2,

@@ -25,7 +25,14 @@ export type MemoryCreateInput = z.infer<typeof MemoryCreateInputSchema>;
  */
 export const MemoryAgentTargetsSchema = z.array(z.string().trim().min(1).max(100)).min(1).max(50);
 export const MemoryProviderRequestSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list'), providerId: z.string().min(1).max(100) }).strict(),
+  z
+    .object({
+      action: z.literal('list'),
+      providerId: z.string().min(1).max(100),
+      /** An explicit refresh: a provider that caches its probe reads again. */
+      fresh: z.literal(true).optional(),
+    })
+    .strict(),
   z
     .object({
       action: z.enum(['create', 'update']),
@@ -94,6 +101,9 @@ export const MemoryAgentNoticeSchema = z.enum([
   'select_extension',
 ]);
 export type MemoryAgentNotice = z.infer<typeof MemoryAgentNoticeSchema>;
+/** Notices that remind rather than warn; the panel shows them in its plain style. */
+export const isMemoryAgentReminder = (notice: MemoryAgentNotice): boolean =>
+  notice === 'select_extension';
 
 /** A local agent a provider can attach itself to. Still no memory contents. */
 export const MemoryAgentSchema = z
@@ -233,10 +243,11 @@ type MemoryProviderCapabilities = {
   /** Lody can fetch it onto the machine, and remove it again, rather than only link to it. */
   readonly installs: boolean;
   /**
-   * Disconnecting removes more than Lody added, e.g. a connection made outside
-   * Lody and its stored credential, so the panel asks before it runs.
+   * Every connect and disconnect asks first. A connection may predate Lody, so
+   * "already connected" says nothing about what the user agreed to here, and
+   * disconnecting removes it, with its stored credential, outside Lody too.
    */
-  readonly confirmsDisconnect: boolean;
+  readonly confirmsEveryChange: boolean;
 };
 
 /** UI metadata only. Commands and environment mapping belong to the daemon adapter. */
@@ -249,7 +260,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: false,
     signsIn: false,
     installs: false,
-    confirmsDisconnect: false,
+    confirmsEveryChange: false,
   },
   {
     id: 'everme',
@@ -259,7 +270,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: true,
     installs: true,
-    confirmsDisconnect: false,
+    confirmsEveryChange: false,
   },
   {
     id: 'powercontext',
@@ -269,7 +280,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: false,
     installs: false,
-    confirmsDisconnect: true,
+    confirmsEveryChange: true,
   },
 ] as const;
 
@@ -288,8 +299,8 @@ export const providerSignsIn = (providerId: string): boolean =>
   hasCapability(providerId, 'signsIn');
 export const providerInstalls = (providerId: string): boolean =>
   hasCapability(providerId, 'installs');
-export const providerConfirmsDisconnect = (providerId: string): boolean =>
-  hasCapability(providerId, 'confirmsDisconnect');
+export const providerConfirmsEveryChange = (providerId: string): boolean =>
+  hasCapability(providerId, 'confirmsEveryChange');
 
 /**
  * Providers set up only from the machine itself. Each reaches one person's

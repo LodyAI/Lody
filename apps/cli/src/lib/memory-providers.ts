@@ -22,7 +22,8 @@ export type { MemoryCommandRunner } from './memory-command-runner';
 
 export interface MemoryProvider {
   id: string;
-  probe(): Promise<MemoryProviderResponse['status']>;
+  /** `fresh` asks a provider that caches this answer to read again. */
+  probe(options?: { fresh?: boolean }): Promise<MemoryProviderResponse['status']>;
   list(): Promise<MemoryIdentity[]>;
   create(input: MemoryCreateInput): Promise<void>;
   update(input: MemoryCreateInput): Promise<void>;
@@ -245,7 +246,7 @@ export async function handleMemoryProviderRequest(
       if (!provider.connectPoll) throw new Error('This memory provider does not connect agents');
       return agentsJobReply(provider, await provider.connectPoll());
     }
-    const status = await provider.probe();
+    const status = await provider.probe({ fresh: request.action === 'list' && !!request.fresh });
     if (status !== 'ready') return { type: 'machine/memory', status, memories: [] };
     if (request.action === 'connect' || request.action === 'disconnect') {
       const apply = request.action === 'connect' ? provider.connect : provider.disconnect;

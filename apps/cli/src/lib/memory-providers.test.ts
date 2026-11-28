@@ -675,6 +675,8 @@ describe('PowerContext agent connections', () => {
       saved?: string[];
       /** Hosts with one more check that fails, as Kimi's Scope check can. */
       failing?: string[];
+      /** 1-based doctor runs that print nothing, exiting with this code. */
+      silent?: Record<number, 'failed' | 'ENOENT'>;
       setup?: (args: string[]) => Awaited<ReturnType<MemoryCommandRunner>> | undefined;
     } = {}
   ) => {
@@ -684,6 +686,8 @@ describe('PowerContext agent connections', () => {
     const run: MemoryCommandRunner = async (args) => {
       const selected = args.slice(1, -1);
       doctored.push(selected);
+      const silent = options.silent?.[doctored.length];
+      if (silent) return { stdout: '', code: silent };
       const status = (ok: boolean) => ({ ok, status: ok ? 'ok' : 'failed', detail: 'synthetic' });
       const report = Object.fromEntries(
         selected.map((host) => {
@@ -852,13 +856,41 @@ describe('PowerContext agent connections', () => {
     }
   });
 
-  it('asks for a newer PowerContext when its setup has no removal command', async () => {
-    const { provider } = harness({
-      setup: () => ({ stdout: '', stderr: 'No such option: --remove', code: 2 }),
-    });
+  it.each([
+    ['No such option: --remove (Possible options: --ref)', 'provider_outdated'],
+    ['Invalid value: --env-file cannot be combined with --remove', 'disconnect_failed'],
+  ])('reads a usage error on removal (%s) as %s', async (stderr, notice) => {
+    const { provider } = harness({ setup: () => ({ stdout: '', stderr, code: 2 }) });
     await ask(provider, { action: 'disconnect', providerId: 'powercontext', targets: ['claude'] });
     const claude = (await finished(provider)).agents?.find((agent) => agent.id === 'claude');
-    expect(claude).toMatchObject({ connected: true, notice: 'provider_outdated' });
+    expect(claude).toMatchObject({ connected: true, notice });
+  });
+
+  it.each([
+    ['failed', 'failed'],
+    ['ENOENT', 'done'],
+  ] as const)('reads again after a job whose re-read %s', async (code, job) => {
+    const { provider, doctored } = harness({ silent: { 2: code } });
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['codex'] });
+    expect((await finished(provider)).agentsJob).toMatchObject({ status: job });
+    const listed = await ask(provider, { action: 'list', providerId: 'powercontext' });
+    expect(doctored).toHaveLength(3);
+    expect(listed.agents?.find((agent) => agent.id === 'codex')?.connected).toBe(true);
+  });
+
+  it('reads fresh on an explicit refresh and never caches a missing CLI', async () => {
+    const { provider, doctored } = harness();
+    await ask(provider, { action: 'list', providerId: 'powercontext' });
+    await ask(provider, { action: 'list', providerId: 'powercontext', fresh: true });
+    expect(doctored).toHaveLength(2);
+    let missing = 0;
+    const absent = createPowerContextMemoryProvider(async () => {
+      missing++;
+      return { stdout: '', code: 'ENOENT' };
+    });
+    await ask(absent, { action: 'list', providerId: 'powercontext' });
+    await ask(absent, { action: 'list', providerId: 'powercontext' });
+    expect(missing).toBe(2);
   });
 
   it('refuses a relayed request without running the PowerContext CLI', async () => {

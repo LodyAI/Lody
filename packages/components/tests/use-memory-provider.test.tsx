@@ -167,3 +167,28 @@ it('drops a reply that lands after the hook moved to another provider', async ()
   expect(await click).toBeUndefined();
   expect(snapshot?.result?.install).toBeUndefined();
 });
+
+it('asks for a fresh read only when the refresh button was clicked', async () => {
+  const requests: unknown[] = [];
+  state.runtime = {
+    requestMemoryProvider: async (_machine: string, request: unknown) => {
+      requests.push(request);
+      return { type: 'machine/memory', status: 'ready', memories: [] };
+    },
+  };
+  function Harness({ token, enabled }: { token: number; enabled: boolean }) {
+    useMemoryProvider('a' as MachineId, 'powercontext', enabled, token);
+    return null;
+  }
+  const root = createRoot(document.createElement('div'));
+  roots.push(root);
+  await act(async () => root.render(<Harness token={0} enabled />));
+  await act(async () => root.render(<Harness token={1} enabled />));
+  await act(async () => root.render(<Harness token={1} enabled={false} />));
+  await act(async () => root.render(<Harness token={1} enabled />));
+  expect(requests).toEqual([
+    { action: 'list', providerId: 'powercontext' },
+    { action: 'list', providerId: 'powercontext', fresh: true },
+    { action: 'list', providerId: 'powercontext' },
+  ]);
+});

@@ -104,10 +104,11 @@ in to nor installs it: it links to the install guide, and every step delegates t
 `powercontext` CLI, which writes the integration into the agent's own global configuration.
 ACP startup injects nothing, so Lody sessions use whatever Scope PowerContext resolves for
 their directory. An agent is marked `hook` where the provider runs on every turn under Lody;
-the first connection says that prompt capture is on, that the connection applies outside Lody,
-and that in a shared session a connected agent captures every participant's prompts into this
-machine owner's PowerContext. Disconnecting asks first: it also removes a connection made
-outside Lody, together with its stored credential.
+every connect and disconnect asks first, because a connection may predate Lody and disconnecting
+also removes one made outside Lody, together with its stored credential. The connect
+confirmation says that prompt capture is on, that the connection applies outside Lody, and that
+in a shared session a connected agent captures every participant's prompts into this machine
+owner's PowerContext.
 
 ## Evidence
 

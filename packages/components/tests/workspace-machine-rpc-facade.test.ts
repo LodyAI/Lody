@@ -1363,6 +1363,33 @@ describe('memory provider routing', () => {
       memories: [],
     });
   });
+  it.each([
+    [4, true],
+    [3, false],
+  ])('sends a fresh read to a v%i memory daemon only if it accepts one', async (version, kept) => {
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        memoryProviders: version,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMemoryProvider: async (params: unknown) => {
+            received.push(params);
+            return inventory;
+          },
+        }) as never,
+    });
+    const fresh = { action: 'list', providerId: 'powercontext', fresh: true } as const;
+    await expect(facade.requestMemoryProvider(remoteMachineId, fresh)).resolves.toEqual(inventory);
+    expect(received).toEqual([kept ? fresh : { action: 'list', providerId: 'powercontext' }]);
+  });
 });
 
 it.each([{ operationInbox: 1 }, {}])(

@@ -5,7 +5,7 @@ import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { providerConfirmsDisconnect, type MemoryAgent } from '@lody/shared';
+import { isMemoryAgentReminder, providerConfirmsEveryChange, type MemoryAgent } from '@lody/shared';
 import { buildMemoryAgentRows, type MemoryAgentConfigSummary } from '@/lib/memory-agent-rows';
 import type { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -135,7 +135,7 @@ export function MemoryAgentConnectList({
   const firstConnection = !adapted.some((row) => row.everme?.connected);
   const ask = (action: 'connect' | 'disconnect', targets: readonly string[]) => {
     if (busy || disabled || !targets.length) return;
-    if (action === 'connect' ? firstConnection : providerConfirmsDisconnect(providerKey))
+    if (providerConfirmsEveryChange(providerKey) || (action === 'connect' && firstConnection))
       setConfirming({ action, targets });
     else void run(action, targets);
   };
@@ -244,7 +244,9 @@ export function MemoryAgentConnectList({
                         {facts.join(' · ')}
                         {row.everme?.notice ? (
                           <span
-                            {...stylex.props(catalog.metaWarning)}
+                            {...stylex.props(
+                              !isMemoryAgentReminder(row.everme.notice) && catalog.metaWarning
+                            )}
                             // The short form sits in the line; the whole
                             // sentence waits on hover rather than pushing the
                             // next six rows down the page.
@@ -323,7 +325,10 @@ export function MemoryAgentConnectList({
             <AlertDialog.Description>
               {t(
                 confirming?.action === 'disconnect'
-                  ? `settings.memory.everme.disconnectNotice.${providerKey}`
+                  ? [
+                      `settings.memory.everme.disconnectNotice.${providerKey}`,
+                      'settings.memory.everme.disconnectNotice',
+                    ]
                   : account
                     ? 'settings.memory.everme.syncNoticeAccount'
                     : [

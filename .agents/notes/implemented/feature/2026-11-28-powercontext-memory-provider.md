@@ -24,18 +24,19 @@ PowerContext does not yet report a stable per-agent "set up" field.
   no ACP environment.
 - **Integration level follows a run under Lody, not what setup installs.**
 
-  | Lody agent | Host | Level | Why |
-  | --- | --- | --- | --- |
-  | `claude`, `claude-p` | `claude-code` | hook | Recall and capture ran under the SDK agent and the PTY agent. |
-  | `opencode` | `opencode` | hook | Recall and capture ran under Lody. |
-  | `kimi`, `kimi-code` | `kimi-code` | hook | Hooks and the MCP entry both authenticate with `POWERCONTEXT_KIMI_TOKEN`; Lody passes the login shell's environment to agents. |
-  | `pi` | `pi` | hook | The package's extension registers native `pc_*` tools; selected in Lody's Pi settings, recall and capture ran. |
-  | `codex` | `codex` | mcp | Hooks run only after the user trusts them in Codex's TUI; Lody has no trust step. |
+  | Lody agent           | Host          | Level | Why                                                                                                                            |
+  | -------------------- | ------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------ |
+  | `claude`, `claude-p` | `claude-code` | hook  | Recall and capture ran under the SDK agent and the PTY agent.                                                                  |
+  | `opencode`           | `opencode`    | hook  | Recall and capture ran under Lody.                                                                                             |
+  | `kimi`, `kimi-code`  | `kimi-code`   | hook  | Hooks and the MCP entry both authenticate with `POWERCONTEXT_KIMI_TOKEN`; Lody passes the login shell's environment to agents. |
+  | `pi`                 | `pi`          | hook  | The package's extension registers native `pc_*` tools; selected in Lody's Pi settings, recall and capture ran.                 |
+  | `codex`              | `codex`       | mcp   | Hooks run only after the user trusts them in Codex's TUI; Lody has no trust step.                                              |
 
   A connected Pi row carries a `select_extension` reminder: Lody's Pi loads only the extensions
   selected in that agent's settings, and the daemon has no accessor for that selection.
   DeepSeek Harness has no row: `setup dsh` targets DSH's `web` and `desktop` profiles, while
   Lody runs DSH with its own `DSH_HOME` and the `lody-acp` profile.
+
 - **Kimi keeps a saved Scope.** Kimi setup refuses to run without `--scope-id` or
   `--workspace-scope` unless a choice is saved, and the flag replaces a saved one. Doctor reports
   Kimi's `configuration` check as failed while nothing valid is saved and omits it once a choice
@@ -52,18 +53,25 @@ PowerContext does not yet report a stable per-agent "set up" field.
   `ok`.
 - **One notice per row**, most specific first: the job's own outcome (`connect_failed`,
   `disconnect_failed`, `provider_outdated`, dropped once the row reached the asked-for state),
-  then `absent_on_machine`, then `check_failed`, then the Pi reminder.
+  then `absent_on_machine`, then `check_failed`, then the Pi reminder. The reminder is shown in
+  the panel's plain style, the others as warnings. The status line for `not_running` names the
+  Server and its URL rather than this machine, since PowerContext's Server may be remote.
 - **An older PowerContext asks to be updated.** Before `setup --remove` existed, Typer
   rejected the option with exit 2 and `No such option: --remove`; that answer becomes the
-  `provider_outdated` notice. Older doctors return the same envelope, so connecting needs no
+  `provider_outdated` notice. Other usage errors also exit 2 and may name `--remove`, such as
+  `--env-file cannot be combined with --remove`, so only Typer's unknown-option message counts.
+  Older doctors return the same envelope, so connecting needs no
   version check.
-- **The first connection says what it does**: prompt capture is on by default, the connection
-  lives in each agent's global configuration and so applies outside Lody, and in a shared
-  session a connected agent captures every participant's prompts into this machine owner's
-  PowerContext. **Disconnecting asks first** (the `confirmsDisconnect` capability, which EverMe
-  lacks): it removes PowerContext from the agent outside Lody too, connections made in a
-  terminal included, deletes the stored credential, and reconnecting to a Server that requires
-  a token needs that token in the login shell, since Lody never asks for one.
+- **Every connect and disconnect asks first** (the `confirmsEveryChange` capability; EverMe keeps
+  asking only before its first connection). An agent set up in a terminal already reads as
+  connected, so a first-connection rule would skip the notice for most PowerContext users. The
+  connect notice says that prompt capture is on by default, that the connection lives in each
+  agent's global configuration and so applies outside Lody, and that in a shared session a
+  connected agent captures every participant's prompts into this machine owner's PowerContext.
+  The disconnect notice says that it removes PowerContext from the agent outside Lody too,
+  connections made in a terminal included, deletes the stored credential, and that reconnecting
+  to a Server that requires a token needs that token in the login shell, since Lody never asks
+  for one.
 
 Role-bound identities, as Nowledge Mem uses, were rejected: injecting a Scope at ACP launch
 overrides PowerContext's workspace bindings, and Lody's memory association follows a Role and
@@ -77,31 +85,53 @@ Scope because Lody's per-session worktrees carry no binding. Lody's title-genera
 the same agent type in a temporary directory, so a connected agent also captures Lody's title
 prompts.
 
-Doctor runs every host's own command. Offline, in an empty home, a five-host doctor took about
-19 s, `doctor opencode` alone 17–19 s and each other host 1.6–2.8 s: OpenCode's check starts
-`opencode serve` and waits up to 15 s before it looks for the plugin. Online was not measured.
-The panel asks on a 30 s interval and on focus, so the provider caches the result for five
+Doctor runs every host's own command. OpenCode's check starts `opencode serve` and waits up to
+15 s for the plugin, so it is slow whenever PowerContext is not active in OpenCode. In a
+throwaway home with network, `doctor opencode` took 17.6 s before setup and 3.1–4.9 s once setup
+had activated the plugin, and a five-host doctor with OpenCode connected took 4.2 s. Offline,
+where the plugin dependency could not install, a five-host doctor took about 19 s. Each other
+host took 1.6–2.8 s. The panel asks on a 30 s interval and on focus, so the provider caches the result for five
 minutes while ready and one minute otherwise, shares one in-flight read between overlapping
-asks, and re-reads only the hosts a job touched. The gate before a job uses the cached
-readiness; a Server that died since then fails the setup visibly. A change made in a terminal
-shows up once the cache expires. Doctor gets a 60 s runner budget and setup ten minutes.
+asks, and re-reads only the hosts a job touched. A missing CLI is never cached: that answer is
+instant, and installing is usually followed by a window focus. A job whose re-read fails or
+finds no CLI drops the cache, so the next read runs doctor again instead of showing rows from
+before the setup. The
+Refresh button sends `list` with `fresh: true` (memory-provider protocol v4), which skips the
+cache but still shares a read already running; the RPC facade drops the field for an older
+daemon, whose schema rejects it. The gate before a job uses the cached readiness; a Server that
+died since then fails the setup visibly. A change made in a terminal shows up on Refresh or once
+the cache expires. Doctor gets a 60 s runner budget and setup ten minutes.
 PowerContext needs a per-agent set-up signal in doctor JSON before Lody can drop the name-based
 reading. Jobs are Promise work held by the provider's closure, with EverMe's restart limits.
+
+OpenCode can be configured but not activated: setup wrote the plugin entry, but OpenCode cannot
+load the plugin, for example because its `@opencode-ai/plugin` dependency is missing. Doctor then
+reports `plugin` as `failed`, so Lody shows the agent as not connected and offers only Connect,
+which runs setup again; Lody cannot disconnect it. `powercontext setup opencode --remove`, run
+in a terminal, removes the entry.
 
 ## Verification
 
 `apps/cli/src/lib/memory-providers.test.ts` covers the check-name reading, a missing CLI versus
 an unreachable Server, connecting one host per call, Kimi's flag only without a saved choice,
 `check_failed` after a job and on a plain read, the Pi reminder, the shared and expiring doctor
-read, the outdated-removal notice, and the relay refusal.
-`packages/components/tests/memory-setting.test.tsx` covers the PowerContext copy, the
-first-connection notice, and the disconnect confirmation that PowerContext shows and EverMe
-does not. These use fake runners.
+read, a fresh read on request, an uncached missing CLI, a job whose re-read failed or found no CLI, the
+outdated-removal notice against another usage error, and the relay refusal.
+`packages/components/tests/memory-setting.test.tsx` covers the PowerContext copy, the connect
+and disconnect confirmations that PowerContext shows on every click and EverMe does not, and the
+reminder's plain style; `use-memory-provider.test.tsx` covers a fresh read only after a Refresh
+click, and `workspace-machine-rpc-facade.test.ts` covers dropping `fresh` for a v3 daemon. These
+use fake runners.
 
 The commands ran against PowerContext at oceanbase/powercontext#2889 (c67226e93) with Claude
 Code 2.1.277, Codex 0.167.2, Kimi Code 0.6.0, OpenCode 1.19.5 and Pi 0.82.1 and 1.6.1, in a
-throwaway home with an enforced-auth Server on loopback and no network. Setup, doctor and
-removal produced the check names above; PowerContext 1.4.1 rejected `--remove` with exit 2.
-Without network, OpenCode could not install its plugin dependency and Codex could not build its
-plugin runtime, so neither reached a passing state there. The `hook` levels come from runs with
-Lody 0.117.0; a full run of this provider inside the Lody app remains unverified.
+throwaway home with an enforced-auth Server on loopback. Setup, doctor and removal produced the
+check names above; PowerContext 1.4.1 rejected `--remove` with exit 2. Offline, OpenCode could
+not install its plugin dependency and Codex could not build its plugin runtime. With network,
+OpenCode setup exited 0 in 50.9 s, and doctor then reported `ok` for `opencode`,
+`plugin_memory_protocol`, `plugin`, `skill`, `service_support`, `service_registration`,
+`server_liveness`, `server_readiness` and `server_memory_protocol`. With the plugin dependency
+then removed, doctor reported `plugin` as `failed` and `setup opencode --remove` removed the
+entry. Codex has not run with network; its plugin runtime installs from PyPI. The `hook`
+levels come from runs with Lody 0.117.0; a full run of this provider inside the Lody app
+remains unverified.
