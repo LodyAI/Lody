@@ -15,7 +15,7 @@ trigger row. The mobile footer instance keeps the default top-start anchoring.
 
 ## Decision
 
-`SidebarFilterPopover` already exposes `side`/`align`, so the change is confined
+`SidebarFilterMenu` already exposes `side`/`align`, so the change is confined
 to the three desktop render sites: the owned element in `loro-app-sidebar`,
 `LoroSidebar`'s uncontrolled fallback for direct consumers (stories), and the
 `LoroSidebar` story that mirrors the production composition. `align="start"`

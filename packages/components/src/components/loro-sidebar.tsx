@@ -74,7 +74,7 @@ import {
   type SidebarUpdatedItem,
   type SidebarUpdatedSessionListLabels,
 } from './sidebar-updated-session-list';
-import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -211,7 +211,7 @@ export interface LoroSidebarProps {
    * {@link topContent} and {@link sessionListProps} are not rendered.
    */
   organizeMode?: LoroSidebarOrganizeMode;
-  /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
+  /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter menu. */
   chatScope?: LoroSidebarChatScope;
   /** Items rendered when {@link organizeMode} is 'updated'. */
   updatedItems?: SidebarUpdatedItem[];
@@ -241,8 +241,16 @@ export interface LoroSidebarProps {
   /** Whether rows with a branch show the branch segment on their meta line. */
   showBranchNames?: boolean;
   onShowBranchNamesChange?: (next: boolean) => void;
+  /** Project view: whether projects without Session rows are hidden. */
+  hideEmptyProjects?: boolean;
+  onHideEmptyProjectsChange?: (next: boolean) => void;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
+  /** Marks every unread row in the current scope read, from the filter menu's
+      action rows. */
+  onMarkAllRead?: () => void;
+  /** Whether any row in the current scope carries unread messages. */
+  filterHasUnreadItems?: boolean;
   onSelectUpdatedItem?: (id: string, tabSessionId?: string) => void;
   onTogglePinnedSection?: () => void;
   onToggleUpdatedBucket?: (key: SidebarUpdatedBucketKey) => void;
@@ -383,13 +391,13 @@ const defaultLabels: LoroSidebarLabels = {
   workspaceSyncing: 'Syncing workspace…',
   filter: {
     triggerAriaLabel: 'Filter sidebar',
-    organizeHeading: 'View',
-    showHeading: 'Tasks',
-    detailsHeading: 'Details',
+    groupLabel: 'View',
+    tasksLabel: 'Tasks',
     organizeProject: 'Project',
     organizeUpdated: 'Updated',
     updatedProjectNames: 'Show Project',
     showBranchNames: 'Show Branch',
+    hideEmptyProjects: 'Hide Empty Projects',
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
     emptyMyTasks: 'No tasks match this view',
@@ -397,6 +405,8 @@ const defaultLabels: LoroSidebarLabels = {
     emptyAllTasks: 'No tasks yet',
     emptyAllTasksHint: 'Tasks in this workspace will appear here.',
     showAllTasksAction: 'Show all tasks',
+    actionsHeading: 'Actions',
+    markAllRead: 'Mark all as read',
   },
   updated: {
     heading: 'Chats',
@@ -856,8 +866,12 @@ export const LoroSidebar = memo(function LoroSidebar({
   onShowUpdatedProjectNamesChange,
   showBranchNames = false,
   onShowBranchNamesChange,
+  hideEmptyProjects = true,
+  onHideEmptyProjectsChange,
   onOrganizeModeChange,
   onChatScopeChange,
+  onMarkAllRead,
+  filterHasUnreadItems = false,
   onSelectUpdatedItem,
   onTogglePinnedSection,
   onToggleUpdatedBucket,
@@ -1018,11 +1032,11 @@ export const LoroSidebar = memo(function LoroSidebar({
   // The filter trigger is a normal in-flow action on whichever section header
   // is first — the row's items-center keeps it aligned, so no overlay or
   // placeholder. The caller supplies the element with lifted open state so
-  // remounting the one instance at a new slot keeps an open popover open; the
+  // remounting the one instance at a new slot keeps an open menu open; the
   // local fallback covers direct uses (e.g. stories) that do not pass one.
   const sectionHeaderFilterAction = !isMobile
     ? (desktopFilterAction ?? (
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organizeMode}
           scope={chatScope}
           onOrganizeChange={onOrganizeModeChange}
@@ -1031,6 +1045,10 @@ export const LoroSidebar = memo(function LoroSidebar({
           onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
           showBranchNames={showBranchNames}
           onShowBranchNamesChange={onShowBranchNamesChange}
+          hideEmptyProjects={hideEmptyProjects}
+          onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+          onMarkAllRead={onMarkAllRead}
+          hasUnreadItems={filterHasUnreadItems}
           labels={mergedLabels.filter}
           side="right"
           align="start"
@@ -1178,7 +1196,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     mobileWorkspaceIdentityClassName,
                     windowDrag && WINDOW_DRAG_EXEMPT_CLASS
                   )}
-                  data-testid={workspaceSyncing ? undefined : "workspace-ready"}
+                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
                   data-workspace-switcher-trigger
                   data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
                   aria-busy={workspaceSyncing || undefined}
@@ -1192,7 +1210,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     desktopWorkspaceRowClassName(true),
                     windowDrag && WINDOW_DRAG_EXEMPT_CLASS
                   )}
-                  data-testid={workspaceSyncing ? undefined : "workspace-ready"}
+                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
                   data-workspace-switcher-trigger
                   data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
                   aria-busy={workspaceSyncing || undefined}
@@ -1543,7 +1561,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               // (per-repo groups with collapse/reorder, per-project headers
               // with rename/remove, per-group "+" new-session affordance,
               // GitHub Worktrees / Local Projects section headers). Users who
-              // need that structure switch back via the footer popover; the
+              // need that structure switch back via the footer filter menu; the
               // sidebar-state.sidebarOrganizeModeAtom persists the choice.
               // Per-row actions (rename, pin, archive, copy URL, copy branch,
               // open PR) are wired through the props below so the two modes
@@ -1759,7 +1777,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           </div>
 
           {isMobile ? (
-            <SidebarFilterPopover
+            <SidebarFilterMenu
               organize={organizeMode}
               scope={chatScope}
               onOrganizeChange={onOrganizeModeChange}
@@ -1768,6 +1786,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
               showBranchNames={showBranchNames}
               onShowBranchNamesChange={onShowBranchNamesChange}
+              hideEmptyProjects={hideEmptyProjects}
+              onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+              onMarkAllRead={onMarkAllRead}
+              hasUnreadItems={filterHasUnreadItems}
               labels={mergedLabels.filter}
             />
           ) : null}

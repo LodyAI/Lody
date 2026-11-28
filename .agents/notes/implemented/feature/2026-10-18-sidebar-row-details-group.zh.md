@@ -26,7 +26,7 @@ Updated 行原本只有一个孤立的 `Show Project` 开关挂在浮层底部�
 
 ## 验证
 
-`sidebar-filter-popover.test.tsx` 覆盖 `view`/`tasks`/`details` 的分组顺序、两个开关在 Project 模式下保持可用、独立回调与切换不关闭菜单。`sidebar-updated-project-context.test.tsx` 覆盖 branch 段追加、无 branch 的 chat 行、嵌套子行、偏好关闭后的收起。`session-list-opened-by.test.ts` 覆盖 Workspace branch+时间行在两种偏好下的表现。组件包 `tsgo` 类型检查仅报两处既有、与本改动无关的错误（`loro-sidebar.tsx` 的 stylex props、`home-week-usage.ts` 的 modelId）；定向套件全部通过。全量组件测试中有六处失败位于工作树其它在途改动（PR 徽章 tone、boot-shell 存储降级、访问控制文案、pending 消息卡片、侧栏宽度），均非本改动触碰。Story 复查：`Sidebar/SidebarFilterPopover` stories 展示两种开关状态，Updated Mode 总览 story 仍是视觉复查的集成面。
+`sidebar-filter-menu.test.tsx` 覆盖 `view`/`tasks`/`details` 的分组顺序、两个开关在 Project 模式下保持可用、独立回调与切换不关闭菜单。`sidebar-updated-project-context.test.tsx` 覆盖 branch 段追加、无 branch 的 chat 行、嵌套子行、偏好关闭后的收起。`session-list-opened-by.test.ts` 覆盖 Workspace branch+时间行在两种偏好下的表现。组件包 `tsgo` 类型检查仅报两处既有、与本改动无关的错误（`loro-sidebar.tsx` 的 stylex props、`home-week-usage.ts` 的 modelId）；定向套件全部通过。全量组件测试中有六处失败位于工作树其它在途改动（PR 徽章 tone、boot-shell 存储降级、访问控制文案、pending 消息卡片、侧栏宽度），均非本改动触碰。Story 复查：`Sidebar/SidebarFilterMenu` stories 展示两种开关状态，Updated Mode 总览 story 仍是视觉复查的集成面。
 
 相关：
 [项目 context](2026-09-20-sidebar-updated-project-context.zh.md),

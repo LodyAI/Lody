@@ -112,6 +112,7 @@ import {
   sidebarCollapsedAtom,
   sidebarLastWidthAtom,
   sidebarOrganizeModeAtom,
+  sidebarHideEmptyProjectsAtom,
   sidebarShowBranchNamesAtom,
   sidebarUpdatedShowProjectNamesAtom,
   sidebarUpdatedBucketCollapseStateAtom,
@@ -140,7 +141,7 @@ import {
   type LoroSidebarLabels,
   type LoroSidebarWorkspace,
 } from '@/components/loro-sidebar';
-import { SidebarFilterPopover } from '@/components/sidebar-filter-popover';
+import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { Button } from '@lody/ui/button';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -158,7 +159,10 @@ import {
   type SessionListRow,
 } from '@/components/session-list';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
-import { placeProjectGroups } from '@/lib/project-group-placement';
+import {
+  placeProjectGroups,
+  selectVisibleLocalProjectSections,
+} from '@/lib/project-group-placement';
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
@@ -1758,6 +1762,7 @@ export function LoroAppSidebar({
     sidebarUpdatedShowProjectNamesAtom
   );
   const [showBranchNames, setShowBranchNames] = useAtom(sidebarShowBranchNamesAtom);
+  const [hideEmptyProjects, setHideEmptyProjects] = useAtom(sidebarHideEmptyProjectsAtom);
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const [sidebarLastWidth, setSidebarLastWidth] = useAtom(sidebarLastWidthAtom);
   const handleChatScopeChanged = useCallback(
@@ -1793,9 +1798,24 @@ export function LoroAppSidebar({
     },
     [postHog, setShowBranchNames]
   );
+  const handleHideEmptyProjectsChange = useCallback(
+    (next: boolean) => {
+      capturePostHogEvent(postHog, 'settings/changed', {
+        key: 'sidebar_hide_empty_projects',
+        value: next,
+      });
+      setHideEmptyProjects(next);
+    },
+    [postHog, setHideEmptyProjects]
+  );
   const sessionSidebarCodeChangesOnly = useAtomValue(sessionSidebarCodeChangesOnlyAtom);
-  const { archiveSession, markSessionUnread, setSessionPinned, updateSessionGroupTitle } =
-    useSessionActions();
+  const {
+    archiveSession,
+    markSessionRead,
+    markSessionUnread,
+    setSessionPinned,
+    updateSessionGroupTitle,
+  } = useSessionActions();
   const { removeLocalProject } = useRemoveLocalProject();
   const presenceStates = useAtomValue(lodyPresenceStatesAtom);
   const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
@@ -2786,16 +2806,44 @@ export function LoroAppSidebar({
   );
 
   const showChats = sessionsListLoading || workspaceChatSessions.length > 0;
+  // The unread rows this scope is showing. `tasks` is already the scope-
+  // filtered row model, so marking read here matches exactly what the
+  // sidebar displays — in either organize mode, including collapsed groups,
+  // since collapsing is a visual fold rather than a filter.
+  const unreadScopedTasks = useMemo(() => tasks.filter((task) => task.hasUnreadMessages), [tasks]);
+  const handleMarkAllRead = useCallback(() => {
+    if (unreadScopedTasks.length === 0) return;
+    capturePostHogEvent(postHog, 'settings/changed', {
+      key: 'sidebar_mark_all_read',
+      value: unreadScopedTasks.length,
+    });
+    for (const task of unreadScopedTasks) {
+      // Best effort per row: one failure must not stop the remaining rows,
+      // and the receipt pins the row's own latest message rather than the
+      // write time, so a message arriving mid-sweep stays unread.
+      const latestMs =
+        typeof task.latestMessageAt === 'number'
+          ? task.latestMessageAt
+          : task.latestMessageAt instanceof Date
+            ? task.latestMessageAt.getTime()
+            : Date.parse(task.latestMessageAt);
+      const receipt = Number.isFinite(latestMs) ? latestMs : null;
+      markSessionRead(task.sessionId as SessionId, receipt).catch((error: unknown) => {
+        console.warn('[sidebar] Failed to mark session read:', task.sessionId, error);
+      });
+    }
+  }, [markSessionRead, postHog, unreadScopedTasks]);
+
   const filterLabels = useMemo(
     () => ({
       triggerAriaLabel: t('sidebar.filter.trigger', 'Filter sidebar'),
-      organizeHeading: t('sidebar.filter.organizeHeading', 'View'),
-      showHeading: t('sidebar.filter.showHeading', 'Tasks'),
+      groupLabel: t('sidebar.filter.groupLabel', 'View'),
+      tasksLabel: t('sidebar.filter.tasksLabel', 'Tasks'),
       organizeProject: t('sidebar.filter.organizeProject', 'Project'),
       organizeUpdated: t('sidebar.filter.organizeUpdated', 'Updated'),
-      detailsHeading: t('sidebar.filter.detailsHeading', 'Details'),
       updatedProjectNames: t('sidebar.filter.updatedProjectNames', 'Show Project'),
       showBranchNames: t('sidebar.filter.showBranchNames', 'Show Branch'),
+      hideEmptyProjects: t('sidebar.filter.hideEmptyProjects', 'Hide Empty Projects'),
       showMyTasks: t('sessions.sidebar.my', 'My Tasks'),
       showAllTasks: t('sessions.sidebar.team', 'All Tasks'),
       emptyMyTasks: t('sidebar.filter.emptyMyTasks', 'No tasks match this view'),
@@ -2809,6 +2857,8 @@ export function LoroAppSidebar({
         'Tasks in this workspace will appear here.'
       ),
       showAllTasksAction: t('sidebar.filter.showAllTasks', 'Show all tasks'),
+      actionsHeading: t('sidebar.filter.actionsHeading', 'Actions'),
+      markAllRead: t('sidebar.filter.markAllRead', 'Mark all as read'),
     }),
     [t]
   );
@@ -2816,11 +2866,11 @@ export function LoroAppSidebar({
   // header is first, so alignment comes from the header row itself — no
   // overlay or placeholder. `open` is owned here, the common ancestor of every
   // candidate slot, so remounting the one instance at a new slot does not
-  // close an open popover.
+  // close an open menu.
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const closeFilterOnHide = useCallback(() => setSidebarFilterOpen(false), []);
-  const sidebarFilterPopover = !isMobile ? (
-    <SidebarFilterPopover
+  const sidebarFilterMenu = !isMobile ? (
+    <SidebarFilterMenu
       organize={organizeMode}
       scope={chatScope}
       onOrganizeChange={handleOrganizeModeChange}
@@ -2829,6 +2879,10 @@ export function LoroAppSidebar({
       onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
       showBranchNames={showBranchNames}
       onShowBranchNamesChange={handleShowBranchNamesChange}
+      hideEmptyProjects={hideEmptyProjects}
+      onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+      onMarkAllRead={handleMarkAllRead}
+      hasUnreadItems={unreadScopedTasks.length > 0}
       labels={filterLabels}
       open={sidebarFilterOpen}
       onOpenChange={setSidebarFilterOpen}
@@ -2882,7 +2936,7 @@ export function LoroAppSidebar({
       projectGroupSessions.map((session) => session.projectGroup?.id)
     );
     const defined = workspaceProjects
-      .filter((project) => activeProjectIds.has(project.id))
+      .filter((project) => !hideEmptyProjects || activeProjectIds.has(project.id))
       .map((project, index) => ({ project, index }))
       .sort(
         (left, right) =>
@@ -2912,7 +2966,14 @@ export function LoroAppSidebar({
       ...defined,
       ...[...removed.values()].sort((left, right) => left.name.localeCompare(right.name)),
     ];
-  }, [projectGroupOrder, projectGroupSessions, repoCollapseState, userId, workspaceProjects]);
+  }, [
+    hideEmptyProjects,
+    projectGroupOrder,
+    projectGroupSessions,
+    repoCollapseState,
+    userId,
+    workspaceProjects,
+  ]);
   const projectGroupPlacement = useMemo(
     () =>
       placeProjectGroups({
@@ -2929,24 +2990,23 @@ export function LoroAppSidebar({
   );
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
+  // With "Hide Empty Projects" off, every catalog project stays listed.
   const localProjectSections = useMemo(
     () =>
-      catalogLocalProjectSections
-        .map((section) => ({
-          ...section,
-          projects: section.projects.filter(
-            (project) =>
-              (workspaceLocalProjectSessionsByKey.get(`${section.machineId}:${project.id}`)
-                ?.length ?? 0) > 0
-          ),
-        }))
-        .filter(
-          (section) =>
-            section.projects.length > 0 ||
-            (section.machineId &&
-              (projectGroupPlacement.byMachine.get(section.machineId)?.sessions.length ?? 0) > 0)
-        ),
-    [catalogLocalProjectSections, projectGroupPlacement, workspaceLocalProjectSessionsByKey]
+      selectVisibleLocalProjectSections({
+        sections: catalogLocalProjectSections,
+        hideEmptyProjects,
+        sessionCountOf: (machineId, projectId) =>
+          workspaceLocalProjectSessionsByKey.get(`${machineId}:${projectId}`)?.length ?? 0,
+        projectGroupSessionCountOf: (machineId) =>
+          projectGroupPlacement.byMachine.get(machineId)?.sessions.length ?? 0,
+      }),
+    [
+      catalogLocalProjectSections,
+      hideEmptyProjects,
+      projectGroupPlacement,
+      workspaceLocalProjectSessionsByKey,
+    ]
   );
   const showGithubWorktrees =
     sessionsListLoading ||
@@ -3022,7 +3082,7 @@ export function LoroAppSidebar({
         getSessionHref={getSessionHref}
       />
     ) : null;
-  const firstSectionFilterAction = pinnedItems.length === 0 ? sidebarFilterPopover : null;
+  const firstSectionFilterAction = pinnedItems.length === 0 ? sidebarFilterMenu : null;
   const localProjectsTopContent =
     localProjectSections.length === 0 ? null : (
       // Sections carry their own bottom margin (see sidebarTopContent): 12px
@@ -3924,7 +3984,7 @@ export function LoroAppSidebar({
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
         activeNav={activeNav}
         topContent={sidebarTopContent ?? undefined}
-        desktopFilterAction={sidebarFilterPopover ?? undefined}
+        desktopFilterAction={sidebarFilterMenu ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
         bottomFloatingContent={sidebarBottomFloatingContent ?? undefined}
         labels={labels}
@@ -3943,6 +4003,10 @@ export function LoroAppSidebar({
         onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
         showBranchNames={showBranchNames}
         onShowBranchNamesChange={handleShowBranchNamesChange}
+        hideEmptyProjects={hideEmptyProjects}
+        onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+        onMarkAllRead={handleMarkAllRead}
+        filterHasUnreadItems={unreadScopedTasks.length > 0}
         onChatScopeChange={handleChatScopeChanged}
         onSelectUpdatedItem={handleSelectUpdatedItem}
         onTogglePinnedSection={handleTogglePinnedSection}
