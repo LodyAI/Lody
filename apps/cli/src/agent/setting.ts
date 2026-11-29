@@ -961,13 +961,17 @@ export async function resolveACPProcessLaunchAsync(
 ): Promise<ResolvedACPProcessLaunch> {
   if (input.cliType === 'builtin') {
     const gateway = input.magpieGatewayUrl;
-    // The gateway catalog is a launch input for the DeepSeek profile, not only
-    // an environment overlay, so it must be known before the launch resolves.
-    const magpie = gateway
-      ? await prepareMagpieRuntime(input.agentType, gateway, input.signal)
-      : undefined;
-    const launch = await resolveBuiltinACPProcessLaunch(input, magpie?.modelCatalog);
-    if (!magpie) return launch;
+    // The DeepSeek Harness composes its profile from the launch inputs, so its
+    // gateway catalog must be known before the launch resolves. Other builtins
+    // keep resolving their runtime first and receive the same env afterwards.
+    const earlyMagpie =
+      gateway && input.agentType === 'deepseek'
+        ? await prepareMagpieRuntime(input.agentType, gateway, input.signal)
+        : undefined;
+    const launch = await resolveBuiltinACPProcessLaunch(input, earlyMagpie?.modelCatalog);
+    if (!gateway) return launch;
+    const magpie =
+      earlyMagpie ?? (await prepareMagpieRuntime(input.agentType, gateway, input.signal));
     return {
       ...launch,
       env: { ...launch.env, ...magpie.env },
