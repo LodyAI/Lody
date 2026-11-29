@@ -2085,15 +2085,17 @@ describe('Today mobile surface', () => {
     return { store, controller, host, events, done };
   }
 
-  it('replaces the bullet with a single checkbox gutter on to-do rows and puts fold toggles at the row end', async () => {
+  it('replaces the bullet with a single checkbox gutter on to-do rows and hangs fold chevrons left of parents', async () => {
     const ctx = await renderMobile('- [ ] parent task\n  child one\n  child two\nplain item');
     const rows = [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')];
     expect(rows).toHaveLength(4);
-    // To-do parent uses single checkbox gutter (no separate bullet) and has trailing fold toggle.
+    // To-do parent uses single checkbox gutter (no separate bullet) and an open fold chevron.
     expect(rows[0]!.querySelector('[data-today-bullet]')).toBeNull();
     expect(rows[0]!.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
-    expect(rows[0]!.querySelector('[data-today-mobile-fold]')).not.toBeNull();
-    // Leaf node has bullet and no trailing fold toggle or hover "..." button.
+    expect(rows[0]!.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')).toBe(
+      'true'
+    );
+    // Leaf node has bullet and no fold chevron or hover "..." button.
     expect(rows[3]!.querySelector('[data-today-bullet]')).not.toBeNull();
     expect(rows[3]!.querySelector('[data-today-mobile-fold]')).toBeNull();
     expect(rows[3]!.querySelector('[data-today-more]')).toBeNull();
@@ -2103,14 +2105,15 @@ describe('Today mobile surface', () => {
     expect(ctx.store.getSnapshot().visible[0]?.todo).toBe('done');
     expect(ctx.controller.getActive()).toBeNull();
 
-    // Tapping trailing fold collapses children and shows the collapsed child count badge.
+    // Tapping the chevron folds the children away and turns it to the folded state.
     await act(async () => rows[0]!.querySelector<HTMLElement>('[data-today-mobile-fold]')!.click());
     expect(ctx.store.getSnapshot().visible).toHaveLength(2);
     expect(
       ctx.host
         .querySelectorAll<HTMLElement>('[data-today-node]')[0]!
-        .querySelector('[data-today-mobile-fold]')?.textContent
-    ).toContain('2');
+        .querySelector('[data-today-mobile-fold]')
+        ?.getAttribute('aria-expanded')
+    ).toBe('false');
 
     // Tapping a regular node's bullet zooms straight into Focus view.
     const plainRow = ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')[1]!;
@@ -2261,7 +2264,7 @@ describe('Today mobile surface', () => {
     const { appendSessionToToday } = await import('../src/lib/today/append-session-to-today');
     const { todayMobileIndentPx } = await import('../src/components/today/outline.stylex');
     expect([0, 1, 2, 3, 4, 5, 6, 7].map(todayMobileIndentPx)).toEqual([
-      0, 16, 32, 48, 60, 72, 82, 92,
+      0, 20, 40, 60, 80, 100, 120, 140,
     ]);
 
     const store = createTodayPageStore({

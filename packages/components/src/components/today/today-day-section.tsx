@@ -1,13 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import {
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
-  MoreHorizontal,
-  Plus,
-} from 'lucide-react';
+import { Check, CheckCircle2, ChevronRight, Circle, MoreHorizontal, Plus } from 'lucide-react';
 import {
   Fragment,
   memo,
@@ -43,6 +35,7 @@ import {
   todayMobileIndentPx,
   todayMobileMarkerX,
   todayOutline,
+  TODAY_MOBILE,
   todaySurfaceMarker,
 } from './outline.stylex';
 
@@ -347,8 +340,6 @@ const styles = stylex.create({
     backgroundColor: colors.selectedFill,
     color: colors.secondaryLabel,
   },
-  // A folded to-do keeps the folded dot's soft halo (its `▸ n` pill says how much is inside).
-  mobileCheckBoxFolded: { boxShadow: `0 0 0 3px ${colors.hoverFill}` },
   mobileText: {
     fontSize: '16px',
     lineHeight: todayOutline.mobileLineHeight,
@@ -363,40 +354,31 @@ const styles = stylex.create({
     paddingTop: space[2],
     paddingBottom: space[2],
   },
-  // Row-end fold: one first-line box tall; it hangs into the page gutter so its
-  // centre shares the top bar's icon axis.
-  mobileTrailingFold: {
+  // A parent's fold chevron hangs left of its marker (`TODAY_MOBILE.foldX`),
+  // one first-line box tall. The box runs from 16px left of the slot to 4px
+  // into it, where the marker's own target begins; the glyph sits at its end.
+  mobileFold: {
+    position: 'absolute',
+    top: 0,
+    width: 20,
+    height: todayOutline.mobileHit,
     display: 'inline-flex',
     alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: todayOutline.mobileHit,
-    height: todayOutline.mobileHit,
-    marginInlineEnd: todayOutline.mobileFoldHang,
+    justifyContent: 'flex-end',
     padding: 0,
     borderWidth: 0,
     background: 'none',
-    color: colors.tertiaryLabel,
-    flexShrink: 0,
+    color: { default: colors.tertiaryLabel, ':active': colors.label },
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
   },
-  // Folded: the `▸ n` pill ends on the page gutter instead of the icon axis.
-  mobileTrailingFoldCollapsed: { marginInlineEnd: 0, justifyContent: 'flex-end' },
-  mobileFoldCountPill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 1,
-    height: 20,
-    paddingInlineStart: 4,
-    paddingInlineEnd: 7,
-    borderRadius: radius.full,
-    backgroundColor: colors.hoverFill,
-    color: colors.secondaryLabel,
-    fontSize: 12,
-    lineHeight: '20px',
-    fontWeight: 600,
-    fontVariantNumeric: 'tabular-nums',
+  mobileFoldGlyph: {
+    flexShrink: 0,
+    transitionProperty: 'transform',
+    transitionDuration: { default: '150ms', '@media (prefers-reduced-motion: reduce)': '0s' },
   },
+  // A parent's marker target starts where its fold target ends.
+  mobileGutterBtnParent: { '::before': { left: 4 } },
   mobileAppendZone: {
     width: '100%',
     minHeight: todayOutline.mobileHit,
@@ -813,8 +795,6 @@ const TodayRow = memo(function TodayRow(props: {
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
   const selectionMode = mobile && !!controller?.getBlockSelection();
-  const childCount =
-    mobile && node?.hasChildren && node.collapsed ? store.outline.childIds(node.id).length : 0;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
 
@@ -857,6 +837,7 @@ const TodayRow = memo(function TodayRow(props: {
 
   if (mobile) {
     const depth = node?.depth ?? 0;
+    const parent = !title && !!node?.hasChildren;
     return (
       <div
         {...stylex.props(
@@ -948,11 +929,36 @@ const TodayRow = memo(function TodayRow(props: {
             ))
           : null}
 
-        {/* Single leading gutter (Decision 1A & 2A): selection circle | todo checkbox | bullet */}
+        {/* A parent's fold chevron, hung left of its marker: ▸ folded, ▾ open. */}
+        {parent && node ? (
+          <button
+            type="button"
+            {...stylex.props(styles.mobileFold)}
+            style={{ left: indentPx + TODAY_MOBILE.foldX + 6 - 20 }}
+            data-today-mobile-fold=""
+            aria-expanded={!node.collapsed}
+            aria-label={
+              node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
+            }
+            onClick={(event) => {
+              event.stopPropagation();
+              store.outline.setCollapsed(node.id, !node.collapsed);
+            }}
+          >
+            <ChevronRight
+              size={12}
+              strokeWidth={2.5}
+              aria-hidden
+              {...stylex.props(styles.mobileFoldGlyph, !node.collapsed && styles.foldOpen)}
+            />
+          </button>
+        ) : null}
+
+        {/* Single leading slot: selection circle | to-do checkbox | bullet */}
         {title ? null : selectionMode && node ? (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
             aria-label={
               selected
                 ? t('today.mobile.deselect', 'Deselect')
@@ -971,7 +977,7 @@ const TodayRow = memo(function TodayRow(props: {
           </button>
         ) : node?.todo ? (
           <span
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
             role="checkbox"
             aria-checked={done}
             aria-label={t('today.todo.done', 'Done')}
@@ -981,20 +987,14 @@ const TodayRow = memo(function TodayRow(props: {
               controller?.toggleDone(store, node.id);
             }}
           >
-            <span
-              {...stylex.props(
-                styles.mobileCheckBox,
-                done && styles.mobileCheckBoxDone,
-                node.collapsed && node.hasChildren && styles.mobileCheckBoxFolded
-              )}
-            >
+            <span {...stylex.props(styles.mobileCheckBox, done && styles.mobileCheckBoxDone)}>
               {done ? <Check size={12} strokeWidth={3} /> : null}
             </span>
           </span>
         ) : (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
             data-today-bullet=""
             aria-label={t('today.zoomIn', 'Zoom in')}
             disabled={!node}
@@ -1007,7 +1007,6 @@ const TodayRow = memo(function TodayRow(props: {
               {...stylex.props(
                 styles.dot,
                 styles.mobileDot,
-                node?.collapsed && styles.dotFolded,
                 blank && !active && !selected && styles.dotQuiet
               )}
               data-today-dot={blank && !active && !selected ? 'quiet' : undefined}
@@ -1064,34 +1063,6 @@ const TodayRow = memo(function TodayRow(props: {
             {node?.text.endsWith('\n') ? '\n' : null}
           </div>
         )}
-
-        {/* Trailing fold button (Decision 2A): persistent only for rows with children */}
-        {!title && node?.hasChildren ? (
-          <button
-            type="button"
-            {...stylex.props(
-              styles.mobileTrailingFold,
-              node.collapsed && styles.mobileTrailingFoldCollapsed
-            )}
-            data-today-mobile-fold=""
-            aria-label={
-              node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
-            }
-            onClick={(event) => {
-              event.stopPropagation();
-              store.outline.setCollapsed(node.id, !node.collapsed);
-            }}
-          >
-            {node.collapsed ? (
-              <span {...stylex.props(styles.mobileFoldCountPill)}>
-                <ChevronRight size={13} strokeWidth={2.25} aria-hidden />
-                {childCount > 0 ? <span>{childCount}</span> : null}
-              </span>
-            ) : (
-              <ChevronDown size={18} strokeWidth={1.75} aria-hidden />
-            )}
-          </button>
-        ) : null}
       </div>
     );
   }

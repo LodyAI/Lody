@@ -128,6 +128,11 @@ const MEMBERS_BY_ID = new Map(MEMBERS.map((member) => [member.userId, member] as
 const TODAY_PAGE: TodayFragment[] = [
   line(['上午优先推进 ', { m: 'demo-running' }, '，确认窄屏布局与交互']),
   line(['等待审批：', { m: 'demo-waiting' }, '，通过后合并主干']),
+  // The four parent states: plain folded (here), plain open, to-do open, to-do folded (below).
+  line(['竞品折叠交互笔记'], {
+    collapsed: true,
+    children: [line(['Workflowy：箭头在圆点左侧']), line(['OmniOutliner：展开三角'])],
+  }),
   line(['和 ', { member: 'member-ava' }, ' 对齐 ', { m: 'demo-unread' }], {
     todo: 'todo',
     children: [

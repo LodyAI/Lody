@@ -252,13 +252,14 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   - Opening Today lands in clean browse mode (no automatic keyboard popup and no persistent bottom quick-add bar);
     tapping any line's text edits at that point, and tapping empty space at the end of today starts a new node.
 - **Narrow-screen row geometry and indentation**:
-  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile tightens per-level
-    indentation (e.g. 16px, or diminishing indents at deeper levels) with faint vertical guide lines so deep nesting
-    stays readable on 375pt screens.
-  - A to-do node replaces the leading bullet with its checkbox (single leading gutter slot); when a to-do with
-    children is folded, it shows a ringed checkbox plus a trailing child-count fold pill (e.g. `▸ 3`).
-  - Only rows with children show a persistent trailing fold button (≥44px hit target); tapping a regular node's
-    leading bullet still zooms straight into Focus view.
+  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile uses one compact indent
+    step per level (20px, the narrowest that fits a fold chevron between the parent's guide line and the row's
+    marker) with faint vertical guide lines through each parent's marker; deeper reading goes through Focus view.
+  - A to-do node replaces the leading bullet with its checkbox (single leading gutter slot).
+  - Folding follows the desktop and Workflowy grammar: every row with children, plain or to-do, shows an
+    always-visible chevron hung left of its marker, `▸` folded and `▾` open; nothing marks folding at the row's end
+    (no count pill, no ringed marker). The chevron and the marker have separate touch targets side by side: the
+    chevron folds, a regular node's bullet zooms straight into Focus view, a checkbox steps the to-do.
 - **Focus view and breadcrumbs**:
   - Tapping a date heading or bullet pushes a Focus view onto the navigation stack: the top bar becomes a single-row
     `< Parent` bar, while the full-width tappable breadcrumb sits in the scroll canvas right above the editable hero

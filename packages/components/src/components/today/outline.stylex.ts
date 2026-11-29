@@ -19,14 +19,14 @@ export function todayMobileMarkerX(depth: number): number {
   return todayMobileIndentPx(depth) + TODAY_MOBILE.markerX;
 }
 
-/** Mobile indentation per nesting level: compact and diminishing at deep levels so 375pt stays readable. */
+/**
+ * Mobile indentation: one 20px step per level. 20px is the narrowest step that
+ * fits a child's fold chevron between its parent's guide line and its own
+ * checkbox with 2px of air on each side (see {@link TODAY_MOBILE}); deeper
+ * reading goes through the Focus view rather than narrower steps.
+ */
 export function todayMobileIndentPx(depth: number): number {
-  if (depth <= 0) return 0;
-  let total = 0;
-  for (let level = 1; level <= depth; level += 1) {
-    total += level <= 3 ? 16 : level <= 5 ? 12 : 10;
-  }
-  return total;
+  return depth <= 0 ? 0 : depth * TODAY_MOBILE.indent;
 }
 
 /**
@@ -36,19 +36,24 @@ export function todayMobileIndentPx(depth: number): number {
  *   breadcrumbs and depth-0 leading slots, and the right edge of row content;
  * - a row's leading slot (`slot` wide) centres its dot or checkbox on
  *   `markerX` and on the first text line (`lineHeight` + `padBlock` above);
- * - text starts `slot + slotGap` in, which is exactly where the next level's
- *   marker centre lands (`markerX + 16`), so a child's dot sits under its
- *   parent's first letter;
+ * - text starts `slot + slotGap` in; a child's marker centre lands just past
+ *   its parent's first letter (`indent + markerX`);
  * - a guide for ancestor level L runs at `todayMobileIndentPx(L) + markerX`,
  *   through that ancestor's marker centre;
- * - the top bar's icon buttons centre `chromeIconInset` from either edge, and
- *   the row-end fold button hangs into the page gutter to share that axis.
+ * - a row with children hangs its fold chevron left of its slot, centred at
+ *   `foldX` (negative: in the parent's indent, or the page gutter at depth 0).
+ *   Its glyph spans foldX ± 3, so it clears the parent's guide
+ *   (`markerX - indent` = -8) and a checkbox's left edge (`markerX - 9` = 3) by
+ *   2px each; the marker never moves, so leaf and parent text stay aligned;
+ * - the top bar's icon buttons centre `chromeIconInset` from either edge.
  */
 export const TODAY_MOBILE = {
   page: 16,
   slot: 24,
   markerX: 12,
   slotGap: 4,
+  indent: 20,
+  foldX: -2,
   lineHeight: 26,
   padBlock: 7,
   hitSize: 40,
@@ -74,9 +79,6 @@ export const todayOutline = stylex.defineConsts({
   mobilePadBlock: '7px',
   mobileHit: '40px',
   mobileChromeInset: '6px',
-  // How far the row-end fold button reaches into the page gutter so its
-  // centre shares the top bar's icon axis: page - chromeInset.
-  mobileFoldHang: '-10px',
 });
 
 /** The scroll surface: a zoomed node without children shows its "+" while it is hovered. */
