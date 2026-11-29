@@ -3440,6 +3440,14 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       agentConfigId: configDaemonId,
       alias: 'shared-gpu-alias',
       runConfig: {},
+      additionalTargets: [
+        {
+          machineId: deniedMachineId,
+          agentConfigId: 'denied-cfg-1111' as AgentConfigId,
+          alias: 'pool-a-denied',
+          runConfig: {},
+        },
+      ],
       revision: 1,
       createdAt: 1,
       updatedAt: 1,
@@ -3454,6 +3462,14 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       agentConfigId: configLinuxId,
       alias: 'shared-gpu-alias',
       runConfig: {},
+      additionalTargets: [
+        {
+          machineId: deniedMachineId,
+          agentConfigId: 'denied-cfg-1111' as AgentConfigId,
+          alias: 'pool-b-denied',
+          runConfig: {},
+        },
+      ],
       revision: 1,
       createdAt: 1,
       updatedAt: 1,

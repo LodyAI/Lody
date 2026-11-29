@@ -1003,7 +1003,9 @@ export async function resolveMcpAgentRoleSelection(args: {
           return (
             (target.alias !== undefined &&
               (normalizeCliValue(target.alias) === stripped ||
-                normalizeCliValue(target.alias)?.toLowerCase() === lowerStripped)) ||
+                normalizeCliValue(target.alias)?.toLowerCase() === lowerStripped ||
+                (slugQuery.length > 0 &&
+                  normalizeAgentRoleMentionSlug(target.alias).toLowerCase() === slugQuery))) ||
             (multi &&
               (targetSlug === stripped ||
                 targetSlug.toLowerCase() === lowerStripped ||
