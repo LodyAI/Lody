@@ -1998,3 +1998,307 @@ describe('Open Today command', () => {
     act(() => root.unmount());
   });
 });
+
+describe('Today mobile surface', () => {
+  async function renderMobile(lines: string) {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { TodayEditorContext } =
+      await import('../src/components/today/editor/today-editor-context');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { TodayMobileHeader, TodayMobileKeyboardBar, TodayMobileBatchBar } =
+      await import('../src/components/today/today-mobile-chrome');
+    const { parseTodayPasteText } = await import('@lody/shared');
+    const store = createTodayPageStore({
+      docId: 'today-u1-2026-11-29',
+      doc: new LoroDoc(),
+      registered: true,
+      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+      register: async () => {},
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+    if (lines) store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+    const cache = {
+      peek: () => store,
+      acquire: async () => store,
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    const controller = new TodayEditorController(cache);
+    controller.mobile = true;
+    const events: string[] = [];
+    controller.onZoom = (_s, nodeId) => events.push(`zoom:${nodeId}`);
+    controller.onNodeMenu = (_s, nodeId) => events.push(`menu:${nodeId}`);
+    controller.onOpenSession = (sessionId) => events.push(`open:${sessionId}`);
+    controller.onSessionMentionTap = (sessionId, _el, mode) => {
+      events.push(`mention:${mode}:${sessionId}`);
+      if (mode === 'edit') controller.selectMentionInEditor(sessionId);
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(
+              TodayEditorContext.Provider,
+              { value: controller },
+              createElement(TodayMobileHeader, {
+                title: 'Today',
+                isFocus: false,
+                onBack: () => events.push('back'),
+                onOpenCalendar: () => events.push('calendar'),
+                onOpenMore: () => events.push('more'),
+              }),
+              createElement(TodayDaySection, {
+                cache,
+                userId: 'u1',
+                date: '2026-11-29' as never,
+                today: '2026-11-29' as never,
+                isTop: true,
+                onEmptyChange: () => {},
+              }),
+              createElement(TodayMobileKeyboardBar, {
+                onConvert: (_s, id) => events.push(`convert:${id}`),
+                onOpenNodeMenu: (_s, id) => events.push(`toolbar-menu:${id}`),
+                onOpenMentionSheet: (id) => events.push(`mention-sheet:${id}`),
+              }),
+              createElement(TodayMobileBatchBar, {
+                onConvert: (_s, id) => events.push(`batch-convert:${id}`),
+              })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    const done = () => {
+      act(() => reactRoot.unmount());
+      controller.dispose();
+      store.dispose();
+      host.remove();
+    };
+    return { store, controller, host, events, done };
+  }
+
+  it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
+    const ctx = await renderMobile(
+      '- [ ] parent task\n  child one\n  child two\n- [ ] leaf task\nplain item'
+    );
+    const rows = () => [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')];
+    expect(rows()).toHaveLength(5);
+    const parent = rows()[0]!;
+    expect(parent.querySelector('[data-today-bullet]')).toBeNull();
+    expect(parent.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')).toBe(
+      'true'
+    );
+    expect(parent.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
+    const leafTodo = rows()[3]!;
+    expect(leafTodo.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-mobile-fold]')).toBeNull();
+    const plain = rows()[4]!;
+    expect(plain.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(plain.querySelector('[data-today-mobile-fold]')).toBeNull();
+    expect(plain.querySelector('[data-today-mobile-todo-gutter]')).toBeNull();
+    expect(plain.querySelector('[data-today-more]')).toBeNull();
+
+    await act(async () => parent.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    expect(ctx.store.getSnapshot().visible[0]?.todo).toBe('done');
+    expect(ctx.store.getSnapshot().visible).toHaveLength(5);
+    expect(ctx.controller.getActive()).toBeNull();
+
+    await act(async () =>
+      rows()[0]!.querySelector<HTMLElement>('[data-today-mobile-fold]')!.click()
+    );
+    expect(ctx.store.getSnapshot().visible).toHaveLength(3);
+    expect(
+      rows()[0]!.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')
+    ).toBe('false');
+    expect(ctx.events).toEqual([]);
+
+    await act(async () => rows()[1]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    await act(async () => rows()[2]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    const visible = ctx.store.getSnapshot().visible;
+    expect(ctx.events).toEqual([`zoom:${visible[1]!.id}`, `zoom:${visible[2]!.id}`]);
+    ctx.done();
+  });
+
+  it('drives structural edits from the keyboard bar and undo/redo/done from the editing header', async () => {
+    const ctx = await renderMobile('alpha\nbeta');
+    expect(ctx.host.querySelector('[data-testid="today-mobile-keyboard-bar"]')).toBeNull();
+
+    const betaId = ctx.store.getSnapshot().visible[1]!.id;
+    await act(async () => ctx.controller.activate(ctx.store, betaId, 'end'));
+    expect(ctx.host.querySelector('[data-testid="today-mobile-keyboard-bar"]')).not.toBeNull();
+    expect(ctx.host.querySelector('[data-testid="today-mobile-done"]')).not.toBeNull();
+
+    await act(async () =>
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-indent"]')!.click()
+    );
+    expect(ctx.store.outline.getNode(betaId)?.depth).toBe(1);
+
+    await act(async () =>
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-todo"]')!.click()
+    );
+    expect(ctx.store.outline.getNode(betaId)?.todo).toBe('todo');
+
+    await act(async () =>
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-zoom"]')!.click()
+    );
+    expect(ctx.events.at(-1)).toBe(`zoom:${betaId}`);
+
+    await act(async () => {
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-undo"]')!.click();
+      await Promise.resolve();
+    });
+    expect(ctx.store.outline.getNode(betaId)?.todo).toBeUndefined();
+
+    await act(async () =>
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-done"]')!.click()
+    );
+    expect(ctx.controller.getActive()).toBeNull();
+    expect(ctx.host.querySelector('[data-testid="today-mobile-keyboard-bar"]')).toBeNull();
+    ctx.done();
+  });
+
+  it('separates browse-mode micro-sheet taps from edit-mode mention selection on session pills', async () => {
+    const { Provider, createStore } = await import('jotai');
+    const { getSessionRoomId } = await import('@lody/shared');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { TodayEditorContext } =
+      await import('../src/components/today/editor/today-editor-context');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { TodayMobileKeyboardBar } = await import('../src/components/today/today-mobile-chrome');
+    const jotaiStore = createStore();
+    jotaiStore.set(sessionMetaCacheAtom, {
+      [getSessionRoomId('s1' as never)]: { title: 'Fix mobile keyboard' } as never,
+    });
+    jotaiStore.set(docMetaCacheReadyAtom, true);
+    const pageStore = createTodayPageStore({
+      docId: 'today-u1-2026-11-29',
+      doc: new LoroDoc(),
+      registered: true,
+      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+      register: async () => {},
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+    pageStore.outline.insertMentionNode(
+      { parentId: null, index: 0 },
+      { kind: 'session', id: 's1' }
+    );
+    const cache = {
+      peek: () => pageStore,
+      acquire: async () => pageStore,
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    const controller = new TodayEditorController(cache);
+    controller.mobile = true;
+    const events: string[] = [];
+    controller.onOpenSession = (id) => events.push(`open:${id}`);
+    controller.onSessionMentionTap = (sessionId, _el, mode) => {
+      events.push(`tap:${mode}:${sessionId}`);
+      if (mode === 'edit') controller.selectMentionInEditor(sessionId);
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        createElement(
+          Provider,
+          { store: jotaiStore },
+          withTestI18n(
+            createElement(
+              TodayMobileContext.Provider,
+              { value: true },
+              createElement(
+                TodayEditorContext.Provider,
+                { value: controller },
+                createElement(TodayDaySection, {
+                  cache,
+                  userId: 'u1',
+                  date: '2026-11-29' as never,
+                  today: '2026-11-29' as never,
+                  isTop: true,
+                  onEmptyChange: () => {},
+                }),
+                createElement(TodayMobileKeyboardBar, {
+                  onConvert: () => {},
+                  onOpenNodeMenu: () => {},
+                  onOpenMentionSheet: (id) => events.push(`status-sheet:${id}`),
+                })
+              )
+            ),
+            createTestI18n()
+          )
+        )
+      )
+    );
+
+    // Browse mode: tapping pill invokes browse handler without opening the editor.
+    await act(async () => host.querySelector<HTMLElement>('[data-today-session="s1"]')!.click());
+    expect(events).toEqual(['tap:browse:s1']);
+    expect(controller.getActive()).toBeNull();
+
+    // Edit mode: tapping pill highlights it and surfaces Open & Status buttons on the keyboard bar.
+    const nodeId = pageStore.getSnapshot().visible[0]!.id;
+    await act(async () => controller.activate(pageStore, nodeId, 'end'));
+    await act(async () => host.querySelector<HTMLElement>('[data-today-session="s1"]')!.click());
+    expect(events).toEqual(['tap:browse:s1', 'tap:edit:s1']);
+    expect(host.querySelector('[data-testid="today-mobile-mention-open"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="today-mobile-mention-status"]')).not.toBeNull();
+
+    await act(async () =>
+      host.querySelector<HTMLElement>('[data-testid="today-mobile-mention-status"]')!.click()
+    );
+    expect(events.at(-1)).toBe('status-sheet:s1');
+
+    act(() => reactRoot.unmount());
+    controller.dispose();
+    pageStore.dispose();
+    host.remove();
+  });
+
+  it('appends a conversation mention to Today via appendSessionToToday and diminishes deep mobile indents', async () => {
+    const { appendSessionToToday } = await import('../src/lib/today/append-session-to-today');
+    const { todayMobileIndentPx } = await import('../src/components/today/outline.stylex');
+    expect([0, 1, 2, 3, 4, 5, 6, 7].map(todayMobileIndentPx)).toEqual([
+      0, 18, 36, 54, 72, 90, 108, 126,
+    ]);
+
+    const store = createTodayPageStore({
+      docId: 'today-u1-2026-11-29',
+      doc: new LoroDoc(),
+      registered: true,
+      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+      register: async () => {},
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+    let released = 0;
+    const cache = {
+      acquire: async () => store,
+      releaseRef: () => {
+        released += 1;
+      },
+    } as unknown as TodayPageStoreCache;
+    await appendSessionToToday({
+      todayPages: cache,
+      userId: 'u1',
+      sessionId: 'sess-42' as never,
+      now: new Date(2026, 10, 29, 10, 0),
+    });
+    expect(released).toBe(1);
+    const nodes = store.getSnapshot().visible;
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]?.mentions).toEqual([{ start: 0, kind: 'session', id: 'sess-42' }]);
+    store.dispose();
+  });
+});

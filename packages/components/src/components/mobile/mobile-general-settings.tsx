@@ -11,10 +11,12 @@ import { Switch } from '@lody/ui/switch';
 import { toast } from '@/lib/toast';
 import {
   electronSessionCompletionNotificationsEnabledAtom,
+  experimentalFeaturesEnabledAtom,
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  todayExperimentEnabledAtom,
   userAtom,
 } from '@/atoms';
 import {
@@ -107,6 +109,10 @@ export function MobileGeneralSettings() {
     sessionSidebarCodeChangesOnlyAtom
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
+  const [experimentalFeaturesEnabled, setExperimentalFeaturesEnabled] = useAtom(
+    experimentalFeaturesEnabledAtom
+  );
+  const [todayExperimentEnabled, setTodayExperimentEnabled] = useAtom(todayExperimentEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -729,6 +735,39 @@ export function MobileGeneralSettings() {
                   helper={t('settings.cache.clearCache.description')}
                   onClick={() => clearCache.setDialogOpen(true)}
                 />
+              </MobileSettingsRowGroup>
+            </MobileSettingsSection>
+
+            <MobileSettingsSection
+              title={t('settings.experimental.title', 'Experimental features')}
+            >
+              <MobileSettingsRowGroup>
+                <MobileSettingsRow
+                  label={t('settings.experimental.enable', 'Enable experimental features')}
+                >
+                  <Switch
+                    id="mobile-experimental-features-toggle"
+                    checked={experimentalFeaturesEnabled}
+                    onCheckedChange={setExperimentalFeaturesEnabled}
+                    aria-label={t('settings.experimental.enable', 'Enable experimental features')}
+                  />
+                </MobileSettingsRow>
+                {experimentalFeaturesEnabled ? (
+                  <MobileSettingsRow
+                    label={t('settings.experimental.today', 'Today')}
+                    helper={t(
+                      'settings.experimental.todayHelper',
+                      'A daily outline for notes, prompts and conversations. Turning it off only hides it; your notes keep syncing.'
+                    )}
+                  >
+                    <Switch
+                      id="mobile-experimental-today-toggle"
+                      checked={todayExperimentEnabled}
+                      onCheckedChange={setTodayExperimentEnabled}
+                      aria-label={t('settings.experimental.today', 'Today')}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
 

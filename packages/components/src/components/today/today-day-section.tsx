@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { Check, ChevronRight, MoreHorizontal, Plus } from 'lucide-react';
+import { Check, CheckCircle2, ChevronRight, Circle, MoreHorizontal, Plus } from 'lucide-react';
 import {
   Fragment,
   memo,
@@ -13,6 +13,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { getTodayDocId, type TodayDate, type TodayNodeId, type TodayNodeView } from '@lody/shared';
 import { Button } from '@lody/ui/button';
@@ -22,12 +23,20 @@ import { TodayEditorContext, useTodayEditor } from './editor/today-editor-contex
 import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual';
 import { TodayMentionDecorators } from './editor/today-mention-decorators';
 import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-editor-controller';
+import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../providers/today-page-store-cache';
 import { formatTodayHeading } from './today-stream';
 import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
-import { TodayMoreAtEndContext, todayOutline, todaySurfaceMarker } from './outline.stylex';
+import {
+  TodayMobileContext,
+  TodayMoreAtEndContext,
+  todayMobileIndentPx,
+  todayMobileMarkerX,
+  todayOutline,
+  todaySurfaceMarker,
+} from './outline.stylex';
 
 const styles = stylex.create({
   section: { display: 'flex', flexDirection: 'column', gap: space[1], paddingBlock: space[3] },
@@ -255,6 +264,111 @@ const styles = stylex.create({
   blockSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)` },
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
+  sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: '20px', paddingBottom: space[1] },
+  headerMobile: {
+    fontSize: text.titleSize,
+    lineHeight: text.titleLeading,
+    paddingBottom: space[1.5],
+    letterSpacing: '-0.01em',
+  },
+  headerMetaMobile: { fontSize: text.headlineSize, letterSpacing: 0 },
+  rowMobile: {
+    marginInlineStart: 0,
+    minHeight: todayOutline.mobileRow,
+    alignItems: 'flex-start',
+    gap: 0,
+    borderRadius: radius.small,
+    WebkitTouchCallout: 'none',
+  },
+  guideLine: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 1,
+    marginLeft: '-0.5px',
+    backgroundColor: colors.separator,
+    pointerEvents: 'none',
+  },
+  guideLineActive: {
+    width: 2,
+    marginLeft: '-1px',
+    backgroundColor: colors.accent,
+  },
+  mobileGutterBtn: {
+    position: 'relative',
+    width: todayOutline.mobileSlot,
+    height: todayOutline.mobileRow,
+    marginInlineEnd: todayOutline.mobileSlotGap,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    padding: 0,
+    borderWidth: 0,
+    background: 'none',
+    cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
+    '::before': {
+      content: '""',
+      position: 'absolute',
+      top: -2,
+      bottom: -2,
+      left: -12,
+      right: -2,
+    },
+  },
+  mobileGutterBtnEdge: { '::before': { left: -8 } },
+  mobileTodoSlot: {
+    width: todayOutline.mobileCheckbox,
+    marginInlineEnd: todayOutline.mobileCheckboxGap,
+    '::before': { left: -4, right: `calc(-1 * ${todayOutline.mobileCheckboxGap})` },
+  },
+  mobileDot: { width: 6, height: 6 },
+  mobileTreeGlyph: {
+    color: colors.secondaryLabel,
+    transitionProperty: 'transform',
+    transitionDuration: { default: '150ms', '@media (prefers-reduced-motion: reduce)': '0s' },
+  },
+  mobileCheckBox: {
+    boxSizing: 'border-box',
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    borderWidth: 1.5,
+    borderStyle: 'solid',
+    borderColor: colors.tertiaryLabel,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mobileCheckBoxDone: {
+    borderColor: 'transparent',
+    backgroundColor: colors.selectedFill,
+    color: colors.secondaryLabel,
+  },
+  mobileText: {
+    fontSize: '16px',
+    minHeight: todayOutline.mobileRow,
+    boxSizing: 'border-box',
+    lineHeight: todayOutline.mobileLineHeight,
+    paddingBlock: todayOutline.mobilePadBlock,
+  },
+  mobileTextDone: { color: colors.tertiaryLabel },
+  mobileHeroText: {
+    fontSize: '22px',
+    lineHeight: '30px',
+    fontWeight: 650,
+    letterSpacing: '-0.015em',
+    paddingTop: space[2],
+    paddingBottom: space[2],
+  },
+  mobileAppendZone: {
+    width: '100%',
+    minHeight: todayOutline.mobileHit,
+    borderWidth: 0,
+    background: 'none',
+    cursor: 'text',
+  },
 });
 
 /**
@@ -290,16 +404,23 @@ export function TodayDaySection(props: {
   }, [onPageReady, page.store, page.failed]);
   const heading = formatTodayHeading(props.date, props.today, i18n.language);
   const { onOpenDay, date } = props;
+  const mobile = useContext(TodayMobileContext);
   const label = (
     <>
       {heading.isToday ? t('today.title', 'Today') : heading.date}
-      <span {...stylex.props(styles.headerMeta)}>{heading.meta}</span>
+      <span {...stylex.props(styles.headerMeta, mobile && styles.headerMetaMobile)}>
+        {heading.meta}
+      </span>
     </>
   );
   return (
-    <section ref={ref} {...stylex.props(styles.section)} data-today-date={props.date}>
+    <section
+      ref={ref}
+      {...stylex.props(styles.section, mobile && styles.sectionMobile)}
+      data-today-date={props.date}
+    >
       {props.zoomRoot ? null : (
-        <h2 {...stylex.props(styles.header)}>
+        <h2 {...stylex.props(styles.header, mobile && styles.headerMobile)}>
           {onOpenDay ? (
             <button
               type="button"
@@ -342,6 +463,7 @@ function TodayStaticOutline(props: {
   /** A day's synced page is empty (skipped from the stream), or holds content again. */
   onEmptyChange: (date: TodayDate, empty: boolean) => void;
 }) {
+  const { t } = useTranslation();
   const { store, isTop, onEmptyChange } = props;
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const controller = useTodayEditor();
@@ -373,6 +495,7 @@ function TodayStaticOutline(props: {
     if (!snapshot.isEmpty) onEmptyChange(store.date, false);
   }, [onEmptyChange, snapshot.isEmpty, store.date]);
 
+  const mobile = useContext(TodayMobileContext);
   if (props.zoomRoot) return <TodayZoomedOutline store={store} root={props.zoomRoot} />;
   if (snapshot.visible.length === 0) {
     return (
@@ -381,8 +504,37 @@ function TodayStaticOutline(props: {
       </div>
     );
   }
+  const appendZone =
+    mobile && isTop ? (
+      <button
+        type="button"
+        aria-label={t('today.empty', 'Write something…')}
+        data-today-mobile-append=""
+        {...stylex.props(styles.mobileAppendZone)}
+        onClick={() => {
+          if (!controller) return;
+          const lastRoot = store.outline.childIds(null).at(-1);
+          const lastNode = lastRoot ? store.outline.getNode(lastRoot) : undefined;
+          if (lastNode && !lastNode.text && !lastNode.hasChildren && !lastNode.todo) {
+            flushSync(() => controller.activate(store, lastNode.id, 0));
+            controller.getEditorRoot()?.focus({ preventScroll: true });
+            return;
+          }
+          const focus = store.undo.structural(() =>
+            store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
+          );
+          flushSync(() => controller.apply(store, focus));
+          controller.getEditorRoot()?.focus({ preventScroll: true });
+        }}
+      />
+    ) : null;
   if (snapshot.visible.length >= TODAY_VIRTUALIZE_FROM) {
-    return <TodayVirtualOutline store={store} />;
+    return (
+      <>
+        <TodayVirtualOutline store={store} />
+        {appendZone}
+      </>
+    );
   }
   return (
     <div {...stylex.props(styles.outline)} role="tree">
@@ -393,6 +545,7 @@ function TodayStaticOutline(props: {
           {...rowState(controller, store, snapshot.visible, index)}
         />
       ))}
+      {appendZone}
     </div>
   );
 }
@@ -621,8 +774,282 @@ const TodayRow = memo(function TodayRow(props: {
   const { node, store, active, selected, title = false } = props;
   const controller = useContext(TodayEditorContext);
   const moreAtEnd = useContext(TodayMoreAtEndContext);
+  const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
+  const selectionMode = mobile && !!controller?.getBlockSelection();
+  const dropIndicator = mobile ? controller?.getDropIndicator() : null;
+  const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
+
+  const holdRef = useRef<{
+    timer: ReturnType<typeof setTimeout> | null;
+    lifted: boolean;
+    startX: number;
+    startY: number;
+    rowEl: HTMLElement;
+    pointerId: number;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+  // A long press ends in a click on whatever it started on: that click is not a tap.
+  const consumeHoldClick = () => {
+    if (!suppressNextClickRef.current) return false;
+    suppressNextClickRef.current = false;
+    return true;
+  };
+
+  const clearHold = useCallback(() => {
+    const state = holdRef.current;
+    if (state?.timer) clearTimeout(state.timer);
+    holdRef.current = null;
+  }, []);
+
+  useEffect(() => clearHold, [clearHold]);
+
+  const indentPx = mobile
+    ? todayMobileIndentPx(node?.depth ?? 0)
+    : (node?.depth ?? 0) * TODAY_INDENT_PX;
+
+  const activateSync = (element: HTMLElement, x: number, y: number) => {
+    if (!controller) return;
+    if (!node) {
+      flushSync(() => controller.startPage(store));
+      controller.getEditorRoot()?.focus({ preventScroll: true });
+      return;
+    }
+    const offset = offsetFromPoint(element, x, y);
+    flushSync(() => controller.activate(store, node.id, offset));
+    controller.getEditorRoot()?.focus({ preventScroll: true });
+  };
+
+  if (mobile) {
+    const depth = node?.depth ?? 0;
+    const parent = !title && !!node?.hasChildren;
+    return (
+      <div
+        {...stylex.props(
+          stylex.defaultMarker(),
+          styles.row,
+          styles.rowMobile,
+          title && styles.rowTitle,
+          selected && styles.blockSelected,
+          selected && props.joinsPrevious && styles.joinTop,
+          selected && props.joinsNext && styles.joinBottom
+        )}
+        style={{ paddingInlineStart: indentPx }}
+        role="treeitem"
+        aria-selected={selected || undefined}
+        aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
+        data-today-node={node?.id}
+        onPointerDown={(event) => {
+          if (active || title || !node || selectionMode || !controller) return;
+          if (event.pointerType === 'mouse' && event.button !== 0) return;
+          const target = event.target as HTMLElement | null;
+          if (
+            target?.closest('[role="checkbox"], [data-today-mobile-select], [data-today-mention]')
+          ) {
+            return;
+          }
+          clearHold();
+          const rowEl = event.currentTarget;
+          const startX = event.clientX;
+          const startY = event.clientY;
+          const pointerId = event.pointerId;
+          const state: NonNullable<typeof holdRef.current> = {
+            timer: setTimeout(() => {
+              state.timer = null;
+              state.lifted = true;
+              suppressNextClickRef.current = true;
+              try {
+                rowEl.ownerDocument.defaultView?.navigator?.vibrate?.(15);
+              } catch {}
+            }, 300),
+            lifted: false,
+            startX,
+            startY,
+            rowEl,
+            pointerId,
+          };
+          holdRef.current = state;
+        }}
+        onPointerMove={(event) => {
+          const state = holdRef.current;
+          if (!state || state.pointerId !== event.pointerId || !node || !controller) return;
+          const dist = Math.hypot(event.clientX - state.startX, event.clientY - state.startY);
+          if (!state.lifted) {
+            if (dist > 10) clearHold();
+            return;
+          }
+          if (dist > 8) {
+            const { rowEl, startX, startY } = state;
+            clearHold();
+            controller.beginTouchNodeDrag(store, node.id, rowEl, {
+              clientX: startX,
+              clientY: startY,
+            });
+          }
+        }}
+        onPointerUp={(event) => {
+          const state = holdRef.current;
+          if (!state || state.pointerId !== event.pointerId) return;
+          const wasLifted = state.lifted;
+          const rowEl = state.rowEl;
+          clearHold();
+          if (wasLifted && node && controller) {
+            controller.onNodeMenu?.(store, node.id, rowEl);
+          }
+        }}
+        onPointerCancel={clearHold}
+      >
+        {!title && depth > 0
+          ? Array.from({ length: depth }, (_, level) => (
+              <span
+                key={level}
+                aria-hidden="true"
+                {...stylex.props(
+                  styles.guideLine,
+                  highlightedParentId === node?.parentId &&
+                    level === depth - 1 &&
+                    styles.guideLineActive
+                )}
+                style={{ left: todayMobileMarkerX(level) }}
+              />
+            ))
+          : null}
+
+        {title ? null : selectionMode && node ? (
+          <button
+            type="button"
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
+            data-today-mobile-select=""
+            aria-label={
+              selected
+                ? t('today.mobile.deselect', 'Deselect')
+                : t('today.mobile.selectBlocks', 'Select')
+            }
+            onClick={(event) => {
+              event.stopPropagation();
+              controller?.toggleBlockSelection(store, node.id);
+            }}
+          >
+            {selected ? (
+              <CheckCircle2 size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            ) : (
+              <Circle size={16} style={{ color: 'var(--muted-foreground)', flexShrink: 0 }} />
+            )}
+          </button>
+        ) : parent && node ? (
+          <button
+            type="button"
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
+            data-today-mobile-fold=""
+            aria-expanded={!node.collapsed}
+            aria-label={
+              node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
+            }
+            onClick={(event) => {
+              event.stopPropagation();
+              if (consumeHoldClick()) return;
+              store.outline.setCollapsed(node.id, !node.collapsed);
+            }}
+          >
+            <ChevronRight
+              size={14}
+              strokeWidth={2.25}
+              aria-hidden
+              {...stylex.props(styles.mobileTreeGlyph, !node.collapsed && styles.foldOpen)}
+            />
+          </button>
+        ) : (
+          <button
+            type="button"
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
+            data-today-bullet=""
+            aria-label={t('today.zoomIn', 'Zoom in')}
+            disabled={!node}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (consumeHoldClick()) return;
+              if (node) controller?.onZoom?.(store, node.id);
+            }}
+          >
+            <span
+              {...stylex.props(
+                styles.dot,
+                styles.mobileDot,
+                blank && !active && !selected && styles.dotQuiet
+              )}
+              data-today-dot={blank && !active && !selected ? 'quiet' : undefined}
+            />
+          </button>
+        )}
+
+        {!title && node?.todo ? (
+          <span
+            {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}
+            role="checkbox"
+            aria-checked={done}
+            aria-label={t('today.todo.done', 'Done')}
+            data-today-mobile-todo-gutter=""
+            onClick={(event) => {
+              event.stopPropagation();
+              controller?.toggleDone(store, node.id);
+            }}
+          >
+            <span {...stylex.props(styles.mobileCheckBox, done && styles.mobileCheckBoxDone)}>
+              {done ? <Check size={12} strokeWidth={3} /> : null}
+            </span>
+          </span>
+        ) : null}
+
+        {active && controller ? (
+          <>
+            <div
+              key="editor"
+              ref={controller.attachRoot}
+              contentEditable
+              suppressContentEditableWarning
+              spellCheck={false}
+              role="textbox"
+              aria-multiline
+              {...stylex.props(
+                styles.text,
+                styles.mobileText,
+                styles.editable,
+                title && styles.mobileHeroText,
+                done && styles.textDone,
+                done && styles.mobileTextDone
+              )}
+            />
+            <TodayMentionDecorators controller={controller} />
+          </>
+        ) : (
+          <div
+            key="static"
+            {...stylex.props(
+              styles.text,
+              styles.mobileText,
+              title && styles.mobileHeroText,
+              (!node || !node.text) && styles.placeholder,
+              done && styles.textDone,
+              done && styles.mobileTextDone
+            )}
+            onClick={(event) => {
+              if (consumeHoldClick()) return;
+              if (selectionMode && node) {
+                controller?.toggleBlockSelection(store, node.id);
+                return;
+              }
+              activateSync(event.currentTarget, event.clientX, event.clientY);
+            }}
+          >
+            {node ? <TodayStaticText node={node} /> : t('today.empty', 'Write something…')}
+            {node?.text.endsWith('\n') ? '\n' : null}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       {...stylex.props(
@@ -634,7 +1061,7 @@ const TodayRow = memo(function TodayRow(props: {
         selected && props.joinsNext && styles.joinBottom
       )}
       style={{
-        paddingInlineStart: (node?.depth ?? 0) * TODAY_INDENT_PX,
+        paddingInlineStart: indentPx,
         paddingInlineEnd: moreAtEnd && !title ? 18 : undefined,
       }}
       role="treeitem"

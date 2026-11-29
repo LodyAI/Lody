@@ -7,13 +7,19 @@ import { TodayView } from './today-view';
  * Full-page Today surface. Behavior: specs/today-outline.md.
  * Leaving the route unmounts every Today subscription and releases its pages.
  */
-export function TodayPage(props: { memberId?: string; anchorDate?: string; focus?: string }) {
+export function TodayPage(props: {
+  memberId?: string;
+  anchorDate?: string;
+  focus?: string;
+  onMobileBack?: () => void;
+}) {
   const navigate = useNavigate();
   const setPinned = useSetAtom(todayPinnedAtom);
   const { workspaceName } = useParams({ strict: false }) as { workspaceName: string };
   return (
     <TodayView
       target={{ member: props.memberId, date: props.anchorDate, focus: props.focus }}
+      onMobileBack={props.onMobileBack}
       onTogglePin={() => {
         // Pinning moves Today beside the sidebar; the main area returns to chat.
         setPinned(true);

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { MessageSquare } from 'lucide-react';
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TodayMentionTarget } from '@lody/shared';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -15,6 +15,8 @@ import { UserAvatar } from '../user-avatar';
 import { useTodayEditor } from './editor/today-editor-context';
 import type { TodayPickerTab } from './editor/today-editor-controller';
 import { selectTodayMembers, useTodayMembers } from './today-members';
+import { TodayMobileContext } from './outline.stylex';
+import { useMobileVisualViewportInset } from './today-mobile-chrome';
 
 const pickerStyles = stylex.create({
   menu: {
@@ -83,6 +85,28 @@ const pickerStyles = stylex.create({
   },
   highlighted: { backgroundColor: colors.hoverFill },
   empty: { padding: space[2], fontSize: text.footnoteSize, color: colors.tertiaryLabel },
+  menuMobile: {
+    left: 0,
+    right: 0,
+    width: 'auto',
+    maxWidth: '100vw',
+    maxHeight: 240,
+    overflowY: 'auto',
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    zIndex: 56,
+  },
+  itemMobile: {
+    minHeight: 44,
+    paddingInline: space[3],
+  },
+  tabMobile: {
+    minHeight: 36,
+    paddingInline: space[1],
+  },
 });
 
 /** Rows the picker shows per kind on its "All" tab; a kind's own tab shows more. */
@@ -116,6 +140,8 @@ export function TodaySessionPicker(props: { items: readonly SessionMentionItem[]
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const members = useTodayMembers();
+  const mobile = useContext(TodayMobileContext);
+  const vvInset = useMobileVisualViewportInset();
   const { items } = props;
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [above, setAbove] = useState(false);
@@ -173,16 +199,25 @@ export function TodaySessionPicker(props: { items: readonly SessionMentionItem[]
   return (
     <div
       ref={menuRef}
-      {...stylex.props(pickerStyles.menu)}
+      {...stylex.props(pickerStyles.menu, mobile && pickerStyles.menuMobile)}
+      data-testid="today-mention-picker"
       style={
-        above
+        mobile
           ? {
-              left: rect.left,
-              bottom: (root?.ownerDocument.defaultView?.innerHeight ?? 0) - rect.top + 4,
+              bottom:
+                vvInset > 0
+                  ? `calc(var(--native-keyboard-height, 0px) + ${vvInset}px + 44px)`
+                  : 'calc(var(--native-keyboard-height, 0px) + 44px)',
             }
-          : { left: rect.left, top: rect.bottom + 4 }
+          : above
+            ? {
+                left: rect.left,
+                bottom: (root?.ownerDocument.defaultView?.innerHeight ?? 0) - rect.top + 4,
+              }
+            : { left: rect.left, top: rect.bottom + 4 }
       }
       onMouseDown={(event) => event.preventDefault()}
+      onPointerDown={mobile ? (event) => event.preventDefault() : undefined}
     >
       {withPeople ? (
         <div {...stylex.props(pickerStyles.tabs)} role="tablist">
@@ -192,7 +227,11 @@ export function TodaySessionPicker(props: { items: readonly SessionMentionItem[]
               key={id}
               role="tab"
               aria-selected={tab === id}
-              {...stylex.props(pickerStyles.tab, tab === id && pickerStyles.tabActive)}
+              {...stylex.props(
+                pickerStyles.tab,
+                mobile && pickerStyles.tabMobile,
+                tab === id && pickerStyles.tabActive
+              )}
               onClick={() => controller.setPickerTab(id)}
             >
               {label}
@@ -223,6 +262,7 @@ export function TodaySessionPicker(props: { items: readonly SessionMentionItem[]
               data-today-picker-kind={row.kind}
               {...stylex.props(
                 pickerStyles.item,
+                mobile && pickerStyles.itemMobile,
                 index === picker.index && pickerStyles.highlighted
               )}
               onClick={() => controller.acceptPicker(row.target)}

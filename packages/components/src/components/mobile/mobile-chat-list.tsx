@@ -698,6 +698,7 @@ export type MobileChatListRowActions = {
   /** Restore (un-archive) the chat. Wires the restore chip in the
      swipe drawer of the *archived* list. Omit to hide it. */
   onRestore?: (chatId: string) => void;
+  onAddToToday?: (chatId: string) => void;
 };
 
 export function MobileChatListCard({

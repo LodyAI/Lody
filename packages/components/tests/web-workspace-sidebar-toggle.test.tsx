@@ -45,7 +45,10 @@ vi.mock('@tanstack/react-router', () => ({
   },
 }));
 vi.mock('../src/hooks/use-keyboard-navigation', () => ({ useKeyboardNavigation: () => {} }));
-vi.mock('../src/hooks/use-mobile', () => ({ useIsCompactDesktop: () => layout.compact }));
+vi.mock('../src/hooks/use-mobile', () => ({
+  useIsCompactDesktop: () => layout.compact,
+  useIsMobile: () => false,
+}));
 vi.mock('../src/ui/window-drag-region', () => ({ WindowDragStrip: () => null }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../src/components/loro-app-sidebar', () => ({
