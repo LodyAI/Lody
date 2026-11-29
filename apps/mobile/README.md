@@ -96,6 +96,8 @@ Send-time reference catalog readiness across newly created sessions and incremen
 stream catch-up is documented in the [mention catch-up readiness decision](../../.agents/notes/implemented/bug-fix/2026-11-26-mobile-mention-catchup-readiness.md),
 and composer Agent Role display caching and readiness recovery are documented in the
 [Role selector recovery decision](../../.agents/notes/implemented/bug-fix/2026-11-28-mobile-role-selector-recovery.md).
+Bounded automatic Outbox and queued-message send reconciliation across transient interruptions and app restarts is documented in the
+[Outbox auto-reconciliation decision](../../.agents/notes/implemented/bug-fix/2026-11-29-mobile-outbox-auto-reconciliation.md).
 
 ### Backend configuration
 
