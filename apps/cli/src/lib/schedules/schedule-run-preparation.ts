@@ -1,5 +1,7 @@
 import { inputBlocksToHistoryItems, type ScheduledMessage } from '@lody/shared';
+import { SessionRunConfigValidationError } from '@/commands/session-catalog-read';
 import type { PreparedSessionInput } from '../prepared-session-input';
+import { ScheduleConfigurationError } from './schedule-engine';
 import {
   scheduleOwnSessionId,
   normalizeLegacyScheduleAgent,
@@ -113,6 +115,19 @@ export function destinationSessionProblem(args: {
     meta.agentConfigId === args.agentConfigId
     ? null
     : 'SESSION_UNAVAILABLE';
+}
+
+/**
+ * Map deterministic Session run-config rejections to recoverable Schedule
+ * configuration codes, leaving transient/infrastructure errors retryable.
+ */
+export function mapSchedulePrepareError(error: unknown): unknown {
+  if (error instanceof SessionRunConfigValidationError) {
+    return new ScheduleConfigurationError(
+      error.category === 'permission' ? 'PERMISSION_UNAVAILABLE' : 'OWNER_OR_AGENT_UNAVAILABLE'
+    );
+  }
+  return error;
 }
 
 /** Adapt legacy persisted values only at the Schedule-to-Session boundary. */
