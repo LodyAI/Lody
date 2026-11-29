@@ -2506,6 +2506,8 @@
   "sessions.fileError.permissionDenied.description": "Lody にはこのファイルを読み取る権限がありません。ファイルまたはワークスペースの権限を確認して、もう一度お試しください。",
   "sessions.fileError.protected.title": "この暗号化ワークスペースでは利用できません",
   "sessions.fileError.permissionDenied.title": "アクセスが拒否されました",
+  "sessions.fileError.restrictedPath.description": "セキュリティのため、Lody は認証情報、鍵、システムセキュリティに関連する機密パスのリモートプレビューをブロックします。",
+  "sessions.fileError.restrictedPath.title": "機密パスはプレビューできません",
   "sessions.fileError.sessionMismatch.description": "このセッションは現在ワークスペースに接続中です。少し待ってから、もう一度ファイルを開いてみてください。",
   "sessions.fileError.sessionMismatch.title": "ファイルの準備がまだ整っていません",
   "sessions.fileError.technicalDetails": "技術的な詳細",

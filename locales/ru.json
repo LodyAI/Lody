@@ -2506,6 +2506,8 @@
   "sessions.fileError.permissionDenied.description": "У Lody нет прав на чтение этого файла. Проверьте права доступа к файлу или рабочей области и повторите попытку.",
   "sessions.fileError.protected.title": "Недоступно в этой зашифрованной рабочей области",
   "sessions.fileError.permissionDenied.title": "Доступ запрещён",
+  "sessions.fileError.restrictedPath.description": "В целях безопасности Lody блокирует удалённый предпросмотр учётных данных, ключей и системных файлов безопасности.",
+  "sessions.fileError.restrictedPath.title": "Невозможно просмотреть защищённый путь",
   "sessions.fileError.sessionMismatch.description": "Эта сессия всё ещё подключается к рабочей области. Попробуйте открыть файл чуть позже.",
   "sessions.fileError.sessionMismatch.title": "Файл ещё не готов",
   "sessions.fileError.technicalDetails": "Технические подробности",

@@ -2507,6 +2507,8 @@
   "sessions.fileError.permissionDenied.description": "Lody 没有读取该文件的权限。请检查文件或工作区权限后重试。",
   "sessions.fileError.protected.title": "此加密工作区中不可用",
   "sessions.fileError.permissionDenied.title": "没有文件读取权限",
+  "sessions.fileError.restrictedPath.description": "出于安全考虑，Lody 禁止远程预览密钥、凭据及系统安全相关的敏感路径文件。",
+  "sessions.fileError.restrictedPath.title": "无法预览敏感路径文件",
   "sessions.fileError.sessionMismatch.description": "该会话仍在连接它的工作区。请稍候再打开这个文件。",
   "sessions.fileError.sessionMismatch.title": "文件尚未就绪",
   "sessions.fileError.technicalDetails": "技术详情",

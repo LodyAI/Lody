@@ -89,6 +89,7 @@ const styles = stylex.create({
 type Translation = (key: string, defaultValue: string, options?: Record<string, unknown>) => string;
 
 export type SessionFileErrorKind =
+  | 'restricted-path'
   | 'outside-workspace'
   | 'not-found'
   | 'permission-denied'
@@ -234,8 +235,18 @@ export function getSessionFileErrorPresentation(
   const normalized = message.trim().toLowerCase();
   // The path boundary is checked BEFORE the reason mapping. File Preview v3
   // reports a rejected path as `permission-denied` (there is no dedicated
-  // unavailable reason for it), and "Access denied" would misdescribe it — the
-  // file is readable, it is just outside what Lody may read for this session.
+  // unavailable reason for it), and "Access denied" would misdescribe a policy
+  // block as a filesystem permission failure.
+  if (normalized.includes('file path is restricted')) {
+    return {
+      kind: 'restricted-path',
+      title: t('sessions.fileError.restrictedPath.title', 'Sensitive path cannot be previewed'),
+      description: t(
+        'sessions.fileError.restrictedPath.description',
+        'For security, Lody blocks remote preview for credential, key, and system security files.'
+      ),
+    };
+  }
   if (
     normalized.includes('path escapes workspace root') ||
     normalized.includes('resolved path escapes workspace root') ||
