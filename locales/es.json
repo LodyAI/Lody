@@ -7318,5 +7318,7 @@
   "schedules.runNowBusyDetailHelp": "Ejecutar “{{title}}” ahora usa la última programación guardada (se excluyen los cambios sin guardar) y enviará un nuevo turno a este chat según su comportamiento actual de cola o dirección. ¿Ejecutar de todos modos?",
   "schedules.runNowStatusUnknownTitle": "No se pudo confirmar si “{{chat}}” está en ejecución",
   "schedules.runNowStatusUnknownHelp": "El estado en vivo de este chat no está disponible en este momento. Ejecutar “{{title}}” ahora puede ponerse en cola o ejecutarse junto con trabajo activo. ¿Ejecutar de todos modos?",
-  "schedules.runNowStatusUnknownDetailHelp": "El estado en vivo de este chat no está disponible en este momento. Ejecutar “{{title}}” usa la última programación guardada (se excluyen los cambios sin guardar) y puede ponerse en cola o ejecutarse junto con trabajo activo. ¿Ejecutar de todos modos?"
+  "schedules.runNowStatusUnknownDetailHelp": "El estado en vivo de este chat no está disponible en este momento. Ejecutar “{{title}}” usa la última programación guardada (se excluyen los cambios sin guardar) y puede ponerse en cola o ejecutarse junto con trabajo activo. ¿Ejecutar de todos modos?",
+  "sessions.sendError.attachmentConnectionRequired": "El mensaje no se envió porque aún no se pudo verificar tu sesión y conexión para los archivos adjuntos. Tu borrador se conserva; comprueba tu conexión y vuelve a intentarlo.",
+  "sessions.sendError.attachmentAccountChanged": "El mensaje no se envió porque cambió la cuenta con sesión iniciada. Tu borrador se conserva; vuelve a intentarlo desde la cuenta activa."
 }

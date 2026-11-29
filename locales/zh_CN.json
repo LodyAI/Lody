@@ -7318,5 +7318,7 @@
   "schedules.runNowBusyDetailHelp": "立即运行“{{title}}”将使用上次保存的配置（不包含未保存修改），并按当前队列或引导策略向该对话发送新一轮任务。确定要继续吗？",
   "schedules.runNowStatusUnknownTitle": "无法确认“{{chat}}”是否正在运行",
   "schedules.runNowStatusUnknownHelp": "当前无法获取该对话的实时运行状态。立即运行“{{title}}”可能会排队或与正在进行的工作并行。确定要继续吗？",
-  "schedules.runNowStatusUnknownDetailHelp": "当前无法获取该对话的实时运行状态。立即运行“{{title}}”将使用上次保存的配置（不包含未保存修改），可能会排队或与正在进行的工作并行。确定要继续吗？"
+  "schedules.runNowStatusUnknownDetailHelp": "当前无法获取该对话的实时运行状态。立即运行“{{title}}”将使用上次保存的配置（不包含未保存修改），可能会排队或与正在进行的工作并行。确定要继续吗？",
+  "sessions.sendError.attachmentConnectionRequired": "消息暂未发出，暂时无法确认当前登录与网络连接以发送附件。你的输入内容已保留，请检查网络后重试。",
+  "sessions.sendError.attachmentAccountChanged": "消息暂未发出，当前登录账号已发生变化。你的输入内容已保留，请在当前账号下重试。"
 }
