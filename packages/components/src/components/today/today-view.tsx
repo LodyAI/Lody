@@ -201,14 +201,12 @@ const styles = stylex.create({
   scrollerAtWindowEdge: {
     paddingInlineStart: 'calc(30px - 3px - 5px)',
   },
+  // The page gutter of the mobile grid (`TODAY_MOBILE.page`); prose never scrolls sideways.
   scrollerMobile: {
-    paddingInlineStart: space[3],
-    paddingInlineEnd: space[3],
+    paddingInlineStart: todayOutline.mobilePage,
+    paddingInlineEnd: todayOutline.mobilePage,
     paddingBottom: 'calc(80px + var(--safe-area-bottom, 0px))',
-  },
-  mobileFocusCrumbs: {
-    paddingTop: space[3],
-    paddingBottom: space[1],
+    overflowX: 'hidden',
   },
   mobileEdgeZoneHost: {
     position: 'relative',
@@ -694,17 +692,15 @@ export function TodayView(props: {
                 }
               >
                 {isMobile && focusDate ? (
-                  <div {...stylex.props(styles.mobileFocusCrumbs)}>
-                    <TodayFocusCrumbs
-                      page={focusPage}
-                      date={focusDate}
-                      zoomRoot={zoomRoot}
-                      rootLabel={rootLabel}
-                      onStream={leaveFocus}
-                      onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
-                      onOpenEllipsis={() => setMobileAncestorOpen(true)}
-                    />
-                  </div>
+                  <TodayFocusCrumbs
+                    page={focusPage}
+                    date={focusDate}
+                    zoomRoot={zoomRoot}
+                    rootLabel={rootLabel}
+                    onStream={leaveFocus}
+                    onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
+                    onOpenEllipsis={() => setMobileAncestorOpen(true)}
+                  />
                 ) : null}
                 {days.map((date, index) => (
                   <TodayDaySection

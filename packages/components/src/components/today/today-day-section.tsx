@@ -41,6 +41,7 @@ import {
   TodayMobileContext,
   TodayMoreAtEndContext,
   todayMobileIndentPx,
+  todayMobileMarkerX,
   todayOutline,
   todaySurfaceMarker,
 } from './outline.stylex';
@@ -271,12 +272,21 @@ const styles = stylex.create({
   blockSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)` },
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
-  // Mobile touch geometry (Decisions 1A, 2A, 3B, 6.2A)
+  // Mobile touch geometry: every length comes from `TODAY_MOBILE` (outline.stylex.ts).
+  sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: space[4], paddingBottom: space[2] },
+  headerMobile: {
+    fontSize: text.titleSize,
+    lineHeight: text.titleLeading,
+    paddingBottom: space[1],
+    letterSpacing: '-0.01em',
+  },
+  headerMetaMobile: { fontSize: text.headlineSize, letterSpacing: 0 },
   rowMobile: {
     marginInlineStart: 0,
-    minHeight: 40,
+    minHeight: todayOutline.mobileHit,
     alignItems: 'flex-start',
-    gap: 2,
+    gap: todayOutline.mobileSlotGap,
+    borderRadius: radius.small,
     WebkitTouchCallout: 'none',
   },
   guideLine: {
@@ -284,18 +294,22 @@ const styles = stylex.create({
     top: 0,
     bottom: 0,
     width: 1,
+    // Centred on the ancestor's marker: the inline `left` is that centre.
+    marginLeft: '-0.5px',
     backgroundColor: colors.separator,
-    opacity: 0.55,
     pointerEvents: 'none',
   },
   guideLineActive: {
     width: 2,
+    marginLeft: '-1px',
     backgroundColor: colors.accent,
-    opacity: 0.9,
   },
+  // One slot for the dot, the checkbox and the selection circle; one first-line
+  // box tall so every marker centres on the first line of text.
   mobileGutterBtn: {
-    width: 30,
-    minHeight: 40,
+    position: 'relative',
+    width: todayOutline.mobileSlot,
+    height: todayOutline.mobileHit,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -305,60 +319,87 @@ const styles = stylex.create({
     background: 'none',
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
+    // A 40px touch target over the 24px slot, reaching into the empty space left of it.
+    '::before': {
+      content: '""',
+      position: 'absolute',
+      top: 0,
+      bottom: 0,
+      left: -12,
+      right: -4,
+    },
   },
+  mobileDot: { width: 6, height: 6 },
   mobileCheckBox: {
     boxSizing: 'border-box',
     width: 18,
     height: 18,
     borderRadius: 5,
-    borderWidth: 1.75,
+    borderWidth: 1.5,
     borderStyle: 'solid',
     borderColor: colors.tertiaryLabel,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  mobileCheckBoxFolded: {
-    boxShadow: `0 0 0 3px ${colors.selectedFill}`,
+  mobileCheckBoxDone: {
+    borderColor: 'transparent',
+    backgroundColor: colors.selectedFill,
+    color: colors.secondaryLabel,
   },
+  // A folded to-do keeps the folded dot's soft halo (its `▸ n` pill says how much is inside).
+  mobileCheckBoxFolded: { boxShadow: `0 0 0 3px ${colors.hoverFill}` },
   mobileText: {
     fontSize: '16px',
-    lineHeight: 1.55,
-    paddingBlock: 8,
+    lineHeight: todayOutline.mobileLineHeight,
+    paddingBlock: todayOutline.mobilePadBlock,
   },
+  mobileTextDone: { color: colors.tertiaryLabel },
+  mobileHeroText: {
+    fontSize: '22px',
+    lineHeight: '30px',
+    fontWeight: 650,
+    letterSpacing: '-0.015em',
+    paddingTop: space[2],
+    paddingBottom: space[2],
+  },
+  // Row-end fold: one first-line box tall; it hangs into the page gutter so its
+  // centre shares the top bar's icon axis.
   mobileTrailingFold: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 2,
-    minWidth: 40,
-    height: 40,
-    paddingInline: 6,
+    minWidth: todayOutline.mobileHit,
+    height: todayOutline.mobileHit,
+    marginInlineEnd: todayOutline.mobileFoldHang,
+    padding: 0,
     borderWidth: 0,
-    borderRadius: radius.small,
     background: 'none',
     color: colors.tertiaryLabel,
-    fontSize: text.captionSize,
-    fontWeight: 600,
     flexShrink: 0,
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
   },
+  // Folded: the `▸ n` pill ends on the page gutter instead of the icon axis.
+  mobileTrailingFoldCollapsed: { marginInlineEnd: 0, justifyContent: 'flex-end' },
   mobileFoldCountPill: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 2,
-    paddingInline: 6,
-    height: 22,
+    gap: 1,
+    height: 20,
+    paddingInlineStart: 4,
+    paddingInlineEnd: 7,
     borderRadius: radius.full,
     backgroundColor: colors.hoverFill,
     color: colors.secondaryLabel,
-    fontSize: text.captionSize,
+    fontSize: 12,
+    lineHeight: '20px',
+    fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
   mobileAppendZone: {
     width: '100%',
-    minHeight: 48,
+    minHeight: todayOutline.mobileHit,
     borderWidth: 0,
     background: 'none',
     cursor: 'text',
@@ -398,16 +439,23 @@ export function TodayDaySection(props: {
   }, [onPageReady, page.store, page.failed]);
   const heading = formatTodayHeading(props.date, props.today, i18n.language);
   const { onOpenDay, date } = props;
+  const mobile = useContext(TodayMobileContext);
   const label = (
     <>
       {heading.isToday ? t('today.title', 'Today') : heading.date}
-      <span {...stylex.props(styles.headerMeta)}>{heading.meta}</span>
+      <span {...stylex.props(styles.headerMeta, mobile && styles.headerMetaMobile)}>
+        {heading.meta}
+      </span>
     </>
   );
   return (
-    <section ref={ref} {...stylex.props(styles.section)} data-today-date={props.date}>
+    <section
+      ref={ref}
+      {...stylex.props(styles.section, mobile && styles.sectionMobile)}
+      data-today-date={props.date}
+    >
       {props.zoomRoot ? null : (
-        <h2 {...stylex.props(styles.header)}>
+        <h2 {...stylex.props(styles.header, mobile && styles.headerMobile)}>
           {onOpenDay ? (
             <button
               type="button"
@@ -895,7 +943,7 @@ const TodayRow = memo(function TodayRow(props: {
                     level === depth - 1 &&
                     styles.guideLineActive
                 )}
-                style={{ left: todayMobileIndentPx(level) + 15 }}
+                style={{ left: todayMobileMarkerX(level) }}
               />
             ))
           : null}
@@ -936,11 +984,11 @@ const TodayRow = memo(function TodayRow(props: {
             <span
               {...stylex.props(
                 styles.mobileCheckBox,
-                done && styles.checkBoxDone,
+                done && styles.mobileCheckBoxDone,
                 node.collapsed && node.hasChildren && styles.mobileCheckBoxFolded
               )}
             >
-              {done ? <Check size={12} strokeWidth={3.25} /> : null}
+              {done ? <Check size={12} strokeWidth={3} /> : null}
             </span>
           </span>
         ) : (
@@ -958,6 +1006,7 @@ const TodayRow = memo(function TodayRow(props: {
             <span
               {...stylex.props(
                 styles.dot,
+                styles.mobileDot,
                 node?.collapsed && styles.dotFolded,
                 blank && !active && !selected && styles.dotQuiet
               )}
@@ -981,8 +1030,9 @@ const TodayRow = memo(function TodayRow(props: {
                 styles.text,
                 styles.mobileText,
                 styles.editable,
-                title && styles.titleText,
-                done && styles.textDone
+                title && styles.mobileHeroText,
+                done && styles.textDone,
+                done && styles.mobileTextDone
               )}
             />
             <TodayMentionDecorators controller={controller} />
@@ -993,9 +1043,10 @@ const TodayRow = memo(function TodayRow(props: {
             {...stylex.props(
               styles.text,
               styles.mobileText,
-              title && styles.titleText,
+              title && styles.mobileHeroText,
               (!node || !node.text) && styles.placeholder,
-              done && styles.textDone
+              done && styles.textDone,
+              done && styles.mobileTextDone
             )}
             onClick={(event) => {
               if (suppressNextClickRef.current) {
@@ -1018,7 +1069,10 @@ const TodayRow = memo(function TodayRow(props: {
         {!title && node?.hasChildren ? (
           <button
             type="button"
-            {...stylex.props(styles.mobileTrailingFold)}
+            {...stylex.props(
+              styles.mobileTrailingFold,
+              node.collapsed && styles.mobileTrailingFoldCollapsed
+            )}
             data-today-mobile-fold=""
             aria-label={
               node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
@@ -1030,11 +1084,11 @@ const TodayRow = memo(function TodayRow(props: {
           >
             {node.collapsed ? (
               <span {...stylex.props(styles.mobileFoldCountPill)}>
-                <ChevronRight size={12} strokeWidth={2.25} />
+                <ChevronRight size={13} strokeWidth={2.25} aria-hidden />
                 {childCount > 0 ? <span>{childCount}</span> : null}
               </span>
             ) : (
-              <ChevronDown size={15} strokeWidth={2} />
+              <ChevronDown size={18} strokeWidth={1.75} aria-hidden />
             )}
           </button>
         ) : null}

@@ -66,9 +66,14 @@ import { useTodayEditor } from './editor/today-editor-context';
 import type { TodayEditorController } from './editor/today-editor-controller';
 import { topLevelSelection } from './editor/block-selection';
 import { localTodayDate, todayDateToLocalDate } from './today-stream';
-import { useTodaySessionDisplay } from './today-session-mention';
+import {
+  TodayStatusGlyph,
+  todayStatusLabel,
+  useTodaySessionDisplay,
+} from './today-session-mention';
 import type { TodayMentionStatusActions } from './today-mention-status-menu';
 import type { TodayCrumb } from './today-breadcrumb';
+import { todayOutline } from './outline.stylex';
 
 /**
  * Live software-keyboard bottom inset for non-Capacitor mobile browsers
@@ -121,12 +126,14 @@ const styles = stylex.create({
     paddingTop: 'var(--safe-area-top, 0px)',
     zIndex: 20,
   },
+  // Icon buttons are 40px squares on a 6px inset, so every icon centres 26px
+  // from its edge; the outline's row-end fold shares that axis (`TODAY_MOBILE`).
   headerRow: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[1],
+    gap: 0,
     height: 48,
-    paddingInline: space[2],
+    paddingInline: todayOutline.mobileChromeInset,
   },
   navBtn: {
     display: 'inline-flex',
@@ -135,16 +142,34 @@ const styles = stylex.create({
     gap: 2,
     minWidth: 40,
     height: 40,
-    paddingInline: space[2],
+    paddingInline: 0,
     borderWidth: 0,
     borderRadius: radius.medium,
-    background: 'none',
+    background: { default: 'none', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: text.subheadlineSize,
-    fontWeight: 500,
+    fontSize: '16px',
+    fontWeight: 400,
     cursor: 'pointer',
     flexShrink: 0,
     WebkitTapHighlightColor: 'transparent',
+  },
+  // A text button (Done, Cancel, Select all): the same 40px box, padded to its label.
+  navTextBtn: { paddingInline: 10 },
+  // Focus view: `< Parent` takes the bar's free width; its label truncates last.
+  backWithLabel: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'flex-start',
+    // The chevron keeps the 26px icon axis of every other screen.
+    paddingInlineStart: 8,
+    paddingInlineEnd: space[2],
+    color: colors.accent,
+  },
+  backLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   navBtnDisabled: {
     opacity: 0.35,
@@ -161,7 +186,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1],
     height: 40,
-    paddingInline: space[1],
+    paddingInline: 2,
     borderWidth: 0,
     background: 'none',
     color: colors.label,
@@ -235,35 +260,56 @@ const styles = stylex.create({
     borderTopColor: colors.separator,
     boxShadow: '0 -2px 10px rgb(0 0 0 / 0.08)',
   },
+  // Keys that do not fit scroll; whichever edge hides more fades out over 40px
+  // so a key never reads as cut in half.
   keyboardScroll: {
     flex: 1,
     minWidth: 0,
+    height: '100%',
     display: 'flex',
     alignItems: 'center',
-    gap: 2,
+    gap: 0,
     overflowX: 'auto',
     paddingInline: space[1],
     scrollbarWidth: 'none',
+    '::-webkit-scrollbar': { display: 'none' },
   },
+  fadeEnd: {
+    maskImage: 'linear-gradient(to right, black calc(100% - 40px), transparent)',
+    WebkitMaskImage: 'linear-gradient(to right, black calc(100% - 40px), transparent)',
+  },
+  fadeStart: {
+    maskImage: 'linear-gradient(to left, black calc(100% - 40px), transparent)',
+    WebkitMaskImage: 'linear-gradient(to left, black calc(100% - 40px), transparent)',
+  },
+  fadeBoth: {
+    maskImage:
+      'linear-gradient(to right, transparent, black 40px, black calc(100% - 40px), transparent)',
+    WebkitMaskImage:
+      'linear-gradient(to right, transparent, black 40px, black calc(100% - 40px), transparent)',
+  },
+  // One 44px key per action, 20px icons at one stroke.
   toolBtn: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
-    minWidth: 42,
-    height: 36,
-    paddingInline: 8,
+    width: 44,
+    height: 38,
+    padding: 0,
     borderWidth: 0,
     borderRadius: radius.small,
-    background: 'none',
+    background: { default: 'none', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: text.footnoteSize,
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     cursor: 'pointer',
     flexShrink: 0,
     whiteSpace: 'nowrap',
     WebkitTapHighlightColor: 'transparent',
   },
+  // A labelled key (the selected mention's Open / Status).
+  toolBtnLabelled: { width: 'auto', paddingInline: 10, height: 30, borderRadius: radius.full },
   toolBtnAccent: {
     backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)`,
     color: colors.accent,
@@ -273,13 +319,14 @@ const styles = stylex.create({
     height: 20,
     backgroundColor: colors.separator,
     flexShrink: 0,
-    marginInline: 2,
+    marginInline: space[1],
   },
   dismissSlot: {
     display: 'flex',
     alignItems: 'center',
     flexShrink: 0,
-    paddingInline: space[1],
+    height: 24,
+    paddingInline: 2,
     borderLeftWidth: 1,
     borderLeftStyle: 'solid',
     borderLeftColor: colors.separator,
@@ -344,70 +391,98 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingBottom: 'calc(16px + var(--safe-area-bottom, 0px))',
   },
+  // Sheet titles share the body's 16px inset and one weight.
+  sheetTitle: {
+    paddingInline: space[4],
+    paddingTop: space[1],
+    paddingBottom: space[3],
+    fontSize: '17px',
+    lineHeight: '24px',
+    fontWeight: 600,
+    textAlign: 'start',
+  },
   quickJumpRow: {
-    display: 'flex',
-    alignItems: 'center',
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, 1fr)',
     gap: space[2],
   },
   quickJumpPill: {
-    flex: 1,
     height: 36,
     borderRadius: radius.full,
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: colors.background,
+    backgroundColor: { default: 'transparent', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: text.footnoteSize,
+    fontSize: text.bodySize,
     fontWeight: 500,
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
   },
   quickJumpPillActive: {
-    borderColor: colors.accent,
+    borderColor: `color-mix(in srgb, ${colors.accent} 55%, transparent)`,
     color: colors.accent,
+    fontWeight: 600,
     backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
   },
+  // The month label sits on the grid's first column; the arrows on its last two.
   calendarHead: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    fontSize: text.subheadlineSize,
+    height: 36,
+    marginTop: space[1],
+    paddingInlineStart: space[1],
+    fontSize: text.headlineSize,
     fontWeight: 600,
+    color: colors.label,
   },
+  calendarArrows: { display: 'flex', alignItems: 'center', gap: space[1] },
   calendarGrid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(7, 1fr)',
-    gap: 4,
+    rowGap: 2,
+    justifyItems: 'center',
   },
   weekday: {
-    fontSize: text.captionSize,
+    width: '100%',
+    height: 28,
+    lineHeight: '28px',
+    fontSize: text.footnoteSize,
+    fontWeight: 500,
     color: colors.tertiaryLabel,
     textAlign: 'center',
-    paddingBlock: 4,
   },
+  // A 40px round cell: the number centred, the registered dot 6px under it.
   dayCell: {
     position: 'relative',
-    height: 42,
-    borderRadius: radius.small,
+    width: 40,
+    height: 40,
+    padding: 0,
+    borderRadius: radius.full,
     borderWidth: 0,
-    background: 'none',
+    backgroundColor: { default: 'transparent', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: text.subheadlineSize,
+    fontSize: '16px',
+    lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
+    WebkitTapHighlightColor: 'transparent',
   },
   dayOutside: {
     color: colors.tertiaryLabel,
+    opacity: 0.6,
   },
   dayToday: {
     color: colors.accent,
     fontWeight: 600,
   },
   daySelected: {
-    backgroundColor: `color-mix(in srgb, ${colors.accent} 16%, transparent)`,
-    color: colors.accent,
+    backgroundColor: colors.accent,
+    color: colors.onAccent,
     fontWeight: 600,
   },
   dayMark: {
@@ -418,23 +493,31 @@ const styles = stylex.create({
     height: 4,
     marginLeft: -2,
     borderRadius: radius.full,
-    backgroundColor: colors.secondaryLabel,
+    backgroundColor: colors.tertiaryLabel,
   },
-  // Session mention micro-sheet (4A)
+  dayMarkSelected: { backgroundColor: colors.onAccent, opacity: 0.85 },
+  // Session mention micro-sheet: status line, full title, a row of equal
+  // status cards, then the two actions at one height and radius.
+  mentionHead: { display: 'flex', flexDirection: 'column', gap: space[1] },
+  mentionStatusLine: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: text.footnoteSize,
+    lineHeight: '16px',
+    fontWeight: 500,
+    color: colors.secondaryLabel,
+  },
   mentionTitle: {
-    fontSize: text.headlineSize,
+    fontSize: '17px',
     fontWeight: 600,
     color: colors.label,
-    lineHeight: 1.35,
+    lineHeight: '24px',
     wordBreak: 'break-word',
-  },
-  mentionMeta: {
-    fontSize: text.footnoteSize,
-    color: colors.secondaryLabel,
   },
   statusGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(76px, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(72px, 1fr))',
     gap: space[2],
   },
   statusChipBtn: {
@@ -442,18 +525,18 @@ const styles = stylex.create({
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    minHeight: 54,
-    padding: space[2],
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
+    gap: space[1.5],
+    height: 68,
+    paddingInline: space[1],
+    borderRadius: radius.large,
+    borderWidth: 0,
+    backgroundColor: { default: colors.hoverFill, ':active': colors.selectedFill },
     color: colors.label,
-    fontSize: text.captionSize,
+    fontSize: text.footnoteSize,
+    lineHeight: '16px',
     fontWeight: 500,
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
   },
   mentionPrimaryActions: {
     display: 'flex',
@@ -461,35 +544,36 @@ const styles = stylex.create({
   },
   primaryOpenBtn: {
     flex: 1,
-    height: 44,
-    borderRadius: radius.medium,
+    height: 48,
+    borderRadius: radius.large,
     borderWidth: 0,
     backgroundColor: colors.accent,
     color: colors.onAccent,
-    fontSize: text.subheadlineSize,
+    fontSize: '16px',
     fontWeight: 600,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     gap: space[2],
     cursor: 'pointer',
+    opacity: { default: 1, ':active': 0.85 },
+    WebkitTapHighlightColor: 'transparent',
   },
   secondaryCopyBtn: {
-    height: 44,
-    paddingInline: space[3],
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
+    height: 48,
+    paddingInline: space[4],
+    borderRadius: radius.large,
+    borderWidth: 0,
+    backgroundColor: { default: colors.hoverFill, ':active': colors.selectedFill },
     color: colors.label,
-    fontSize: text.subheadlineSize,
-    fontWeight: 500,
+    fontSize: '16px',
+    fontWeight: 600,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: space[1],
+    gap: space[1.5],
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
   },
   ancestorList: {
     display: 'flex',
@@ -550,7 +634,7 @@ export function TodayMobileHeader(props: {
         <div {...stylex.props(styles.headerRow)}>
           <button
             type="button"
-            {...stylex.props(styles.navBtn)}
+            {...stylex.props(styles.navBtn, styles.navTextBtn)}
             onClick={() => controller?.clearBlockSelection()}
           >
             <X size={18} />
@@ -565,7 +649,7 @@ export function TodayMobileHeader(props: {
           </span>
           <button
             type="button"
-            {...stylex.props(styles.navBtn, styles.navDoneBtn)}
+            {...stylex.props(styles.navBtn, styles.navTextBtn, styles.navDoneBtn)}
             onClick={() => controller?.selectAllInDay(selection.store)}
           >
             {t('today.mobile.selectAll', 'Select all')}
@@ -575,7 +659,7 @@ export function TodayMobileHeader(props: {
         <div {...stylex.props(styles.headerRow)}>
           <button
             type="button"
-            {...stylex.props(styles.navBtn)}
+            {...stylex.props(styles.navBtn, props.isFocus && styles.backWithLabel)}
             aria-label={props.backLabel ?? t('common.back', 'Back')}
             data-testid="today-mobile-back"
             onPointerDown={() => {
@@ -599,19 +683,14 @@ export function TodayMobileHeader(props: {
               props.onBack();
             }}
           >
-            <ChevronLeft size={20} strokeWidth={2} />
+            <ChevronLeft size={24} strokeWidth={2} style={{ flexShrink: 0 }} />
             {props.isFocus && props.backLabel ? (
-              <span {...stylex.props(styles.titleText)} style={{ maxWidth: 110 }}>
-                {props.backLabel}
-              </span>
+              <span {...stylex.props(styles.backLabel)}>{props.backLabel}</span>
             ) : null}
           </button>
 
-          {props.isFocus ? (
-            <div {...stylex.props(styles.titleBtn)} style={{ cursor: 'default' }}>
-              <span {...stylex.props(styles.titleText)}>{props.title}</span>
-            </div>
-          ) : (
+          {/* Focus view names its node in the hero title below, not twice in the bar. */}
+          {props.isFocus ? null : (
             <button
               type="button"
               {...stylex.props(styles.titleBtn)}
@@ -634,7 +713,7 @@ export function TodayMobileHeader(props: {
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={() => controller?.undo()}
                 >
-                  <Undo2 size={18} strokeWidth={1.75} />
+                  <Undo2 size={20} strokeWidth={1.75} />
                 </button>
                 <button
                   type="button"
@@ -644,11 +723,11 @@ export function TodayMobileHeader(props: {
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={() => controller?.redo()}
                 >
-                  <Redo2 size={18} strokeWidth={1.75} />
+                  <Redo2 size={20} strokeWidth={1.75} />
                 </button>
                 <button
                   type="button"
-                  {...stylex.props(styles.navBtn, styles.navDoneBtn)}
+                  {...stylex.props(styles.navBtn, styles.navTextBtn, styles.navDoneBtn)}
                   data-testid="today-mobile-done"
                   onClick={() => controller?.deactivate()}
                 >
@@ -664,7 +743,7 @@ export function TodayMobileHeader(props: {
                     aria-label={t('today.calendar', 'Pick a date')}
                     onClick={props.onOpenCalendar}
                   >
-                    <CalendarDays size={18} strokeWidth={1.75} />
+                    <CalendarDays size={20} strokeWidth={1.75} />
                   </button>
                 ) : null}
                 <button
@@ -674,7 +753,7 @@ export function TodayMobileHeader(props: {
                   data-testid="today-mobile-more"
                   onClick={props.onOpenMore}
                 >
-                  <MoreHorizontal size={18} strokeWidth={1.75} />
+                  <MoreHorizontal size={20} strokeWidth={1.75} />
                 </button>
               </>
             )}
@@ -729,6 +808,15 @@ export function TodayMobileKeyboardBar(props: {
   const vvInset = useMobileVisualViewportInset();
   const active = controller?.getActive() ?? null;
   const selectedMention = controller?.getSelectedMention() ?? null;
+  const [edges, setEdges] = useState({ start: false, end: false });
+  const measureEdges = (element: HTMLElement | null) => {
+    if (!element) return;
+    const start = element.scrollLeft > 1;
+    const end = element.scrollLeft + element.clientWidth < element.scrollWidth - 1;
+    setEdges((previous) =>
+      previous.start === start && previous.end === end ? previous : { start, end }
+    );
+  };
   if (!controller || !active) return null;
 
   const node = active.store.outline.getNode(active.nodeId);
@@ -751,22 +839,31 @@ export function TodayMobileKeyboardBar(props: {
             : 'var(--native-keyboard-height, 0px)',
       }}
     >
-      <div {...stylex.props(styles.keyboardScroll)}>
+      <div
+        ref={measureEdges}
+        onScroll={(event) => measureEdges(event.currentTarget)}
+        {...stylex.props(
+          styles.keyboardScroll,
+          edges.end && !edges.start && styles.fadeEnd,
+          edges.start && !edges.end && styles.fadeStart,
+          edges.start && edges.end && styles.fadeBoth
+        )}
+      >
         {selectedMention?.kind === 'session' ? (
           <>
             <button
               type="button"
-              {...stylex.props(styles.toolBtn, styles.toolBtnAccent)}
+              {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
               data-testid="today-mobile-mention-open"
               onMouseDown={keepFocus}
               onClick={() => controller.onOpenSession?.(selectedMention.id)}
             >
-              <ExternalLink size={14} strokeWidth={2} />
+              <ExternalLink size={14} strokeWidth={2} aria-hidden />
               <span>{t('today.mobile.openMention', 'Open')}</span>
             </button>
             <button
               type="button"
-              {...stylex.props(styles.toolBtn, styles.toolBtnAccent)}
+              {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
               data-testid="today-mobile-mention-status"
               onMouseDown={keepFocus}
               onClick={() => props.onOpenMentionSheet(selectedMention.id as SessionId)}
@@ -785,7 +882,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('indent')}
         >
-          <IndentIncrease size={18} strokeWidth={1.75} />
+          <IndentIncrease size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -795,7 +892,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('outdent')}
         >
-          <IndentDecrease size={18} strokeWidth={1.75} />
+          <IndentDecrease size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -805,7 +902,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('cycle-todo')}
         >
-          <CheckSquare size={18} strokeWidth={1.75} />
+          <CheckSquare size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -815,7 +912,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.triggerMentionPicker()}
         >
-          <AtSign size={18} strokeWidth={1.75} />
+          <AtSign size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -825,7 +922,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('move-up')}
         >
-          <ArrowUp size={18} strokeWidth={1.75} />
+          <ArrowUp size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -835,7 +932,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('move-down')}
         >
-          <ArrowDown size={18} strokeWidth={1.75} />
+          <ArrowDown size={20} strokeWidth={1.75} />
         </button>
 
         <span {...stylex.props(styles.toolDivider)} />
@@ -848,7 +945,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.insertNewline()}
         >
-          <CornerDownLeft size={17} strokeWidth={1.75} />
+          <CornerDownLeft size={20} strokeWidth={1.75} />
         </button>
         {node?.hasChildren ? (
           <button
@@ -861,9 +958,9 @@ export function TodayMobileKeyboardBar(props: {
             onClick={() => controller.runActiveIntent('toggle-fold')}
           >
             {node.collapsed ? (
-              <ChevronsUpDown size={17} strokeWidth={1.75} />
+              <ChevronsUpDown size={20} strokeWidth={1.75} />
             ) : (
-              <ChevronsDownUp size={17} strokeWidth={1.75} />
+              <ChevronsDownUp size={20} strokeWidth={1.75} />
             )}
           </button>
         ) : null}
@@ -877,7 +974,7 @@ export function TodayMobileKeyboardBar(props: {
             if (canConvert) props.onConvert(active.store, active.nodeId);
           }}
         >
-          <MessageSquarePlus size={17} strokeWidth={1.75} />
+          <MessageSquarePlus size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -886,7 +983,7 @@ export function TodayMobileKeyboardBar(props: {
           onMouseDown={keepFocus}
           onClick={() => controller.runActiveIntent('block-select')}
         >
-          <ListChecks size={17} strokeWidth={1.75} />
+          <ListChecks size={20} strokeWidth={1.75} />
         </button>
         <button
           type="button"
@@ -897,7 +994,7 @@ export function TodayMobileKeyboardBar(props: {
             props.onOpenNodeMenu(active.store, active.nodeId, event.currentTarget)
           }
         >
-          <MoreHorizontal size={18} strokeWidth={1.75} />
+          <MoreHorizontal size={20} strokeWidth={1.75} />
         </button>
       </div>
 
@@ -910,7 +1007,7 @@ export function TodayMobileKeyboardBar(props: {
             data-testid="today-mobile-dismiss-keyboard"
             onClick={() => controller.deactivate()}
           >
-            <KeyboardOff size={18} strokeWidth={1.75} />
+            <KeyboardOff size={20} strokeWidth={1.75} />
           </button>
         </div>
       ) : null}
@@ -1063,9 +1160,7 @@ export function TodayMobileCalendarSheet(props: {
   return (
     <Drawer open={props.open} onOpenChange={props.onOpenChange}>
       <DrawerContent style={{ maxHeight }} xstyle={styles.sheetContent}>
-        <DrawerTitle style={{ paddingInline: 16, paddingBottom: 8 }}>
-          {t('today.calendar', 'Pick a date')}
-        </DrawerTitle>
+        <DrawerTitle xstyle={styles.sheetTitle}>{t('today.calendar', 'Pick a date')}</DrawerTitle>
         <DrawerDescription visuallyHidden>{t('today.calendar', 'Pick a date')}</DrawerDescription>
         <div {...stylex.props(styles.sheetBody)}>
           <div {...stylex.props(styles.quickJumpRow)}>
@@ -1091,25 +1186,27 @@ export function TodayMobileCalendarSheet(props: {
           </div>
 
           <div {...stylex.props(styles.calendarHead)}>
-            <Button
-              variant="ghost"
-              size="small"
-              icon
-              aria-label={t('today.previousMonth', 'Previous month')}
-              onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}
-            >
-              <ChevronLeft size={16} />
-            </Button>
             <span>{monthFormat.format(month)}</span>
-            <Button
-              variant="ghost"
-              size="small"
-              icon
-              aria-label={t('today.nextMonth', 'Next month')}
-              onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1))}
-            >
-              <ChevronRight size={16} />
-            </Button>
+            <span {...stylex.props(styles.calendarArrows)}>
+              <Button
+                variant="ghost"
+                size="medium"
+                icon
+                aria-label={t('today.previousMonth', 'Previous month')}
+                onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}
+              >
+                <ChevronLeft size={18} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="medium"
+                icon
+                aria-label={t('today.nextMonth', 'Next month')}
+                onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1))}
+              >
+                <ChevronRight size={18} />
+              </Button>
+            </span>
           </div>
 
           <div {...stylex.props(styles.calendarGrid)}>
@@ -1134,7 +1231,14 @@ export function TodayMobileCalendarSheet(props: {
                   onClick={() => choose(date)}
                 >
                   {cell.getDate()}
-                  {marked.has(date) ? <span {...stylex.props(styles.dayMark)} /> : null}
+                  {marked.has(date) ? (
+                    <span
+                      {...stylex.props(
+                        styles.dayMark,
+                        date === props.selected && styles.dayMarkSelected
+                      )}
+                    />
+                  ) : null}
                 </button>
               );
             })}
@@ -1344,17 +1448,20 @@ export function TodayMobileSessionMentionSheet(props: {
           <DrawerTitle visuallyHidden>{title}</DrawerTitle>
           <DrawerDescription visuallyHidden>{title}</DrawerDescription>
           {display.state === 'ok' ? (
-            <div {...stylex.props(styles.sheetBody)} style={{ paddingTop: 12 }}>
-              <div>
+            <div {...stylex.props(styles.sheetBody)} style={{ paddingTop: 8, gap: 16 }}>
+              <div {...stylex.props(styles.mentionHead)}>
+                <div {...stylex.props(styles.mentionStatusLine)}>
+                  <TodayStatusGlyph status={display.status} />
+                  <span>
+                    {display.snoozeCountdown
+                      ? t('today.laterWithCountdown', '{{label}} · {{countdown}}', {
+                          label: t('sessions.contextMenu.snooze', 'Later'),
+                          countdown: display.snoozeCountdown,
+                        })
+                      : todayStatusLabel(t, display.status)}
+                  </span>
+                </div>
                 <div {...stylex.props(styles.mentionTitle)}>{title}</div>
-                {display.snoozeCountdown ? (
-                  <div {...stylex.props(styles.mentionMeta)}>
-                    {t('today.laterWithCountdown', '{{label}} · {{countdown}}', {
-                      label: t('sessions.contextMenu.snooze', 'Later'),
-                      countdown: display.snoozeCountdown,
-                    })}
-                  </div>
-                ) : null}
               </div>
 
               <div {...stylex.props(styles.statusGrid)}>
@@ -1367,7 +1474,7 @@ export function TodayMobileSessionMentionSheet(props: {
                       props.onClose();
                     }}
                   >
-                    <MailOpen size={18} strokeWidth={1.75} />
+                    <MailOpen size={20} strokeWidth={1.75} />
                     <span>{t('today.markRead', 'Mark as read')}</span>
                   </button>
                 ) : (
@@ -1379,7 +1486,7 @@ export function TodayMobileSessionMentionSheet(props: {
                       props.onClose();
                     }}
                   >
-                    <Mail size={18} strokeWidth={1.75} />
+                    <Mail size={20} strokeWidth={1.75} />
                     <span>{t('sessions.contextMenu.markUnread', 'Mark as unread')}</span>
                   </button>
                 )}
@@ -1390,7 +1497,7 @@ export function TodayMobileSessionMentionSheet(props: {
                     {...stylex.props(styles.statusChipBtn)}
                     onClick={() => setLaterOpen(true)}
                   >
-                    <AlarmClock size={18} strokeWidth={1.75} />
+                    <AlarmClock size={20} strokeWidth={1.75} />
                     <span>{t('sessions.contextMenu.snooze', 'Later')}</span>
                   </button>
                 ) : null}
@@ -1404,7 +1511,7 @@ export function TodayMobileSessionMentionSheet(props: {
                       props.onClose();
                     }}
                   >
-                    <CheckCircle2 size={18} strokeWidth={1.75} />
+                    <CheckCircle2 size={20} strokeWidth={1.75} />
                     <span>{t('today.markDone', 'Done')}</span>
                   </button>
                 ) : null}
@@ -1418,7 +1525,7 @@ export function TodayMobileSessionMentionSheet(props: {
                       props.onClose();
                     }}
                   >
-                    <ArrowUpCircle size={18} strokeWidth={1.75} />
+                    <ArrowUpCircle size={20} strokeWidth={1.75} />
                     <span>{t('sessions.contextMenu.moveToFocus', 'Move to Focus')}</span>
                   </button>
                 ) : null}
@@ -1434,7 +1541,7 @@ export function TodayMobileSessionMentionSheet(props: {
                     props.onOpenSession(sessionId);
                   }}
                 >
-                  <ExternalLink size={16} strokeWidth={2} />
+                  <ExternalLink size={18} strokeWidth={2} />
                   <span>{t('today.mobile.openSession', 'Open conversation')}</span>
                 </button>
                 {props.workspaceId ? (
@@ -1450,7 +1557,7 @@ export function TodayMobileSessionMentionSheet(props: {
                       props.onClose();
                     }}
                   >
-                    <Copy size={15} strokeWidth={1.75} />
+                    <Copy size={18} strokeWidth={1.75} />
                     <span>{t('today.copyLink', 'Copy link')}</span>
                   </button>
                 ) : null}
@@ -1489,9 +1596,7 @@ export function TodayMobileAncestorSheet(props: {
   return (
     <Drawer open={props.open} onOpenChange={props.onOpenChange}>
       <DrawerContent style={{ maxHeight }} xstyle={styles.sheetContent}>
-        <DrawerTitle style={{ paddingInline: 16, paddingBottom: 8 }}>
-          {t('today.breadcrumb', 'Location')}
-        </DrawerTitle>
+        <DrawerTitle xstyle={styles.sheetTitle}>{t('today.breadcrumb', 'Location')}</DrawerTitle>
         <DrawerDescription visuallyHidden>{t('today.breadcrumb', 'Location')}</DrawerDescription>
         <div {...stylex.props(styles.sheetBody)}>
           <div {...stylex.props(styles.ancestorList)}>

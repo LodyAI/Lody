@@ -11,7 +11,7 @@ import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atom
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
-import { TodayMobileContext } from './outline.stylex';
+import { TodayMobileContext, todayOutline } from './outline.stylex';
 import {
   todaySessionDisplay,
   type TodaySessionDisplay,
@@ -172,51 +172,57 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   memberSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
-  // Mobile single-line atomic session pill (Decision 4A): status icon and
-  // countdown never shrink; only long titles ellipsize within the narrow row.
-  mobilePill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    maxWidth: '100%',
-    verticalAlign: 'middle',
-    boxSizing: 'border-box',
-    paddingInline: 7,
-    paddingBlock: 2,
-    marginInline: 1,
-    borderRadius: radius.small,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: `color-mix(in srgb, ${colors.accent} 24%, transparent)`,
+  // Mobile: the same inline flow as desktop, so a long title wraps with the
+  // sentence instead of jumping to a line of its own. A light tint marks it as
+  // one tappable entity; every line fragment keeps its own padding and radius.
+  mobileMention: {
+    display: 'inline',
+    boxDecorationBreak: 'clone',
+    WebkitBoxDecorationBreak: 'clone',
+    paddingInline: 4,
+    paddingBlock: 1,
+    borderRadius: radius.mini,
     backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
     color: colors.accent,
-    font: 'inherit',
-    lineHeight: 1.3,
-    whiteSpace: 'nowrap',
     cursor: 'pointer',
     userSelect: 'none',
     WebkitTouchCallout: 'none',
+    WebkitTapHighlightColor: 'transparent',
   },
-  mobilePillDone: {
-    borderColor: colors.separator,
+  // Text touching the chip (CJK has no spaces) gets a hair of room; a space or
+  // punctuation beside it already separates it.
+  mobileGapStart: { marginInlineStart: 2 },
+  mobileGapEnd: { marginInlineEnd: 2 },
+  mobileMentionDone: {
     backgroundColor: colors.hoverFill,
     color: colors.tertiaryLabel,
   },
-  mobilePillSelected: {
-    borderColor: colors.accent,
-    backgroundColor: `color-mix(in srgb, ${colors.accent} 24%, transparent)`,
+  mobileMentionSelected: {
+    backgroundColor: `color-mix(in srgb, ${colors.accent} 26%, transparent)`,
   },
-  mobilePillIcon: {
+  // The status glyph, the Later countdown and the title's first character never
+  // break apart, so the icon always starts the line its title starts on.
+  mobileLead: { whiteSpace: 'nowrap' },
+  // One mobile text line tall and top-aligned: the glyph centres on the line.
+  mobileGlyph: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 2,
-    flexShrink: 0,
+    justifyContent: 'center',
+    width: 13,
+    height: todayOutline.mobileLineHeight,
+    verticalAlign: 'top',
+    marginInlineEnd: 4,
   },
-  mobilePillTitle: {
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
+  mobileCountdown: {
+    fontSize: 12,
+    fontWeight: 600,
+    marginInlineEnd: 4,
+    color: colors.accent,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  mobileTitleDone: {
+    textDecorationLine: 'line-through',
+    textDecorationColor: 'currentColor',
   },
 });
 
@@ -226,6 +232,25 @@ const styles = stylex.create({
  * Static on purpose: motion inside running text is noise (the sidebar keeps
  * its animated working mark).
  */
+export function TodayStatusGlyph(props: { status: TodaySessionState }) {
+  return <StatusGlyph status={props.status} />;
+}
+
+/** The status's name, as the sidebar and the status menu say it. */
+export function todayStatusLabel(
+  t: (key: string, fallback: string) => string,
+  status: TodaySessionState
+): string {
+  return {
+    waiting: t('today.status.waiting', 'Waiting for you'),
+    running: t('today.status.running', 'Running'),
+    later: t('today.status.later', 'Later'),
+    done: t('today.status.done', 'Done'),
+    unread: t('today.status.unread', 'Unread'),
+    idle: t('today.status.idle', 'Idle'),
+  }[status];
+}
+
 function StatusGlyph(props: { status: TodaySessionState }) {
   const { status } = props;
   const style = stylex.props(styles.mark, status === 'done' && styles.markDone);
@@ -417,23 +442,20 @@ function TodaySessionMention(props: {
     );
   }
   const title = display.title || t('today.untitledSession', 'Untitled session');
-  const statusLabel = {
-    waiting: t('today.status.waiting', 'Waiting for you'),
-    running: t('today.status.running', 'Running'),
-    later: t('today.status.later', 'Later'),
-    done: t('today.status.done', 'Done'),
-    unread: t('today.status.unread', 'Unread'),
-    idle: t('today.status.idle', 'Idle'),
-  }[display.status];
+  const statusLabel = todayStatusLabel(t, display.status);
   if (mobile) {
+    const [first = '', ...rest] = Array.from(title);
+    const done = display.status === 'done';
     return (
-      <button
-        type="button"
+      <span
+        role="button"
         tabIndex={-1}
         {...stylex.props(
-          styles.mobilePill,
-          display.status === 'done' && styles.mobilePillDone,
-          props.selected && styles.mobilePillSelected
+          styles.mobileMention,
+          props.gaps.before && styles.mobileGapStart,
+          props.gaps.after && styles.mobileGapEnd,
+          done && styles.mobileMentionDone,
+          props.selected && styles.mobileMentionSelected
         )}
         data-today-mention=""
         data-today-session={sessionId}
@@ -460,18 +482,17 @@ function TodaySessionMention(props: {
           }
         }}
       >
-        <span {...stylex.props(styles.mobilePillIcon)}>
-          <StatusGlyph status={display.status} />
+        <span {...stylex.props(styles.mobileLead)}>
+          <span {...stylex.props(styles.mobileGlyph)}>
+            <StatusGlyph status={display.status} />
+          </span>
           {display.snoozeCountdown ? (
-            <span {...stylex.props(styles.countdown)}>{display.snoozeCountdown}</span>
+            <span {...stylex.props(styles.mobileCountdown)}>{display.snoozeCountdown}</span>
           ) : null}
+          <span {...stylex.props(done && styles.mobileTitleDone)}>{first}</span>
         </span>
-        <span
-          {...stylex.props(styles.mobilePillTitle, display.status === 'done' && styles.titleDone)}
-        >
-          {title}
-        </span>
-      </button>
+        <span {...stylex.props(done && styles.mobileTitleDone)}>{rest.join('')}</span>
+      </span>
     );
   }
   return (
