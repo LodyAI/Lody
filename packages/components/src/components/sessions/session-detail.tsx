@@ -693,6 +693,11 @@ const detailStyles = stylex.create({
     height: '100%',
     flexShrink: 0,
   },
+  panelToolbarHost: {
+    display: 'flex',
+    height: '100%',
+    alignItems: 'center',
+  },
   background: {
     backgroundColor: 'hsl(var(--background))',
   },
@@ -1288,6 +1293,7 @@ const SessionDetail = ({
     includeDesktopWeb: true,
   });
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
+  const [panelToolbarContainer, setPanelToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
   >(new Map());
@@ -8090,6 +8096,68 @@ const SessionDetail = ({
     );
   });
 
+  /**
+   * A conversation opened from the board into the right panel puts its own
+   * header actions (launchers and the ⋯ menu) in the panel's tab bar, acting on
+   * that conversation rather than the coordinator.
+   */
+  const restorePanelSession = async (panelSessionId: SessionId) => {
+    try {
+      await restoreSession(panelSessionId);
+    } catch (error) {
+      if (isArchivedLocalProjectRestoreUnavailableError(error)) {
+        toast.info(
+          t(
+            'archive.localProject.restoreUnavailable',
+            'Re-add this local project to restore its conversations.'
+          )
+        );
+        return;
+      }
+      console.error('Failed to restore archived conversation', error);
+      toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+    }
+  };
+  const getPanelSessionToolbar = (panelSession: SessionMeta): SessionChatToolbar => ({
+    container: panelToolbarContainer,
+    className: stylex.props(detailStyles.fillNoShrink).className,
+    actions: {
+      onArchiveSession: async () => {
+        if (!(await archiveSessionWithConfirmation(panelSession.id))) return;
+        handleSidePanelTabClose(getSideSessionPanelTabId(panelSession.id));
+      },
+      onRestoreSession: () => restorePanelSession(panelSession.id),
+      onOpenSearch: () => {
+        const chatRef = chatRefsMap.current.get(panelSession.id);
+        if (chatRef && 'openSearch' in chatRef) chatRef.openSearch();
+      },
+      onRequestRename: () =>
+        setRenameDialogTarget({
+          sessionId: panelSession.id,
+          initialTitle: panelSession.title ?? '',
+        }),
+      onCopyUrl: async (linkFormat) => {
+        try {
+          if (!currentWorkspaceId || !workspaceSlug) throw new Error('Session is not ready');
+          await copyTextToClipboard(
+            linkFormat === 'deeplink'
+              ? buildSessionLink({ sessionId: panelSession.id, workspaceId: currentWorkspaceId })
+              : buildAppSessionUrl(workspaceSlug, panelSession.id)
+          );
+          toast.success(t('sessions.urlCopied', 'Session URL copied to clipboard'));
+        } catch {
+          toast.error(t('sessions.copyFailed', 'Unable to copy'));
+        }
+      },
+      forkWorktreeAvailability: 'hidden',
+    },
+  });
+  const activePanelSession =
+    isProjectCoordinator && effectiveActiveSideSessionId
+      ? (panelSessions.find((panelSession) => panelSession.id === effectiveActiveSideSessionId) ??
+        null)
+      : null;
+
   const desktopSideSessionSurfaces = panelHostedSessions
     .filter(
       (sideSession) =>
@@ -8130,6 +8198,8 @@ const SessionDetail = ({
                     if (pr) handleOpenOwnedPrTab(sideSession.id, pr);
                   },
                   onOpenAllChanges: undefined,
+                  onRestoreSession: () => restorePanelSession(sideSession.id),
+                  toolbar: isActive ? getPanelSessionToolbar(sideSession) : undefined,
                 }
               : {})}
           />
@@ -8164,10 +8234,30 @@ const SessionDetail = ({
         onTabsSplit={handleSidePanelTabsSplit}
         onTabUnsplit={handleSidePanelTabUnsplit}
         moreSlot={
-          <SessionFileActionsMenu
-            filePath={activeViewerFilePath}
-            items={activeSessionFileActions.menuItems}
-          />
+          <>
+            {activePanelSession ? (
+              <>
+                <div
+                  ref={setPanelToolbarContainer}
+                  {...stylex.props(detailStyles.panelToolbarHost)}
+                />
+                <Button
+                  icon
+                  size="small"
+                  variant="ghost"
+                  title={t('projectMode.panelSession.openFull', 'Open as a full conversation')}
+                  aria-label={t('projectMode.panelSession.openFull', 'Open as a full conversation')}
+                  onClick={() => handleNavigateSession({ sessionId: activePanelSession.id })}
+                >
+                  <SquareArrowOutUpRight size={14} aria-hidden="true" />
+                </Button>
+              </>
+            ) : null}
+            <SessionFileActionsMenu
+              filePath={activeViewerFilePath}
+              items={activeSessionFileActions.menuItems}
+            />
+          </>
         }
         endSlot={sidebarToggleButton}
         className={cn(

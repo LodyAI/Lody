@@ -11,8 +11,8 @@ import {
   type SessionId,
 } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
+import { control, corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   ArrowUp,
@@ -69,9 +69,9 @@ interface PendingChildPermission {
 }
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
-const REGION_BLOCK = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
+const REGION_BLOCK = colors.wellBackground;
 const WARNING_BADGE_BG = `color-mix(in oklab, transparent, ${colors.warning} 15%)`;
-const WARNING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 34%)`;
+const WARNING_RING = `color-mix(in oklab, transparent, ${colors.warning} 22%)`;
 
 const KIND_FALLBACK_LABELS: Record<PermissionQuestionKind, [key: string, fallback: string]> = {
   command: ['projectMode.childAttention.kindCommand', 'Run terminal command?'],
@@ -110,14 +110,13 @@ const styles = stylex.create({
     gap: space[2],
     width: '100%',
     minWidth: 0,
-    padding: space[3],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: WARNING_BORDER,
+    paddingBlock: space[3],
+    paddingInline: 14,
     borderRadius: radius.large,
+    borderStartStartRadius: radius.mini,
     cornerShape: corner.shape,
     backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+    boxShadow: `0 0 0 1px ${WARNING_RING}, ${shadow.card}`,
     color: colors.label,
   },
   topBar: {
@@ -245,7 +244,7 @@ const styles = stylex.create({
     paddingInline: space[3],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    backgroundColor: REGION_BLOCK,
+    backgroundColor: colors.wellBackground,
     fontFamily: MONO,
     fontSize: text.footnoteSize,
     lineHeight: '18px',
@@ -287,15 +286,20 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: space[1.5],
-    minHeight: 30,
+    minHeight: 28,
     paddingBlock: 4,
     paddingInline: space[3],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    backgroundColor: { default: colors.background, ':hover': colors.hoverFill },
+    borderWidth: 0,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: {
+      default: colors.raisedBackground,
+      ':hover': `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 5%)`,
+    },
+    backgroundImage: sheen.raised,
+    boxShadow: shadow.raised,
     color: colors.label,
+    fontFamily: 'inherit',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 500,
@@ -305,27 +309,30 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
   },
   btnPrimary: {
-    backgroundColor: { default: colors.accent, ':hover': colors.accent },
-    borderColor: colors.accent,
-    color: colors.onAccent,
-    opacity: { default: 1, ':hover': 0.9 },
+    backgroundColor: {
+      default: colors.label,
+      ':hover': `color-mix(in oklab, ${colors.label}, ${colors.background} 12%)`,
+    },
+    backgroundImage: sheen.ink,
+    boxShadow: shadow.inkEdge,
+    color: colors.background,
   },
   btnReject: {
     color: colors.secondaryLabel,
   },
   btnDisabled: {
-    opacity: 0.55,
+    opacity: control.disabledOpacity,
     cursor: 'not-allowed',
   },
   feedbackToggleBtn: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    minHeight: 30,
+    minHeight: 28,
     paddingBlock: 4,
     paddingInline: space[2],
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: radius.full,
     backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
@@ -339,12 +346,11 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     padding: 4,
-    paddingLeft: space[2],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
+    paddingLeft: space[3],
     borderRadius: radius.medium,
-    backgroundColor: colors.background,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.inset,
   },
   composerInput: {
     flex: 1,
@@ -366,9 +372,9 @@ const styles = stylex.create({
     height: 28,
     padding: 0,
     borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: colors.accent,
-    color: colors.onAccent,
+    borderRadius: radius.full,
+    backgroundColor: colors.label,
+    color: colors.background,
     cursor: 'pointer',
     flexShrink: 0,
   },

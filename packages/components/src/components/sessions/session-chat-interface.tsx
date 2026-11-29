@@ -11,7 +11,6 @@ import {
   type CoordinatorThreadDirectoryIndex,
 } from '@/components/project-mode/coordinator-thread-model';
 import {
-  CoordinatorNeedsYouHeaderButton,
   CoordinatorNeedsYouIslandBanner,
   useCoordinatorNeedsYouController,
 } from '@/components/project-mode/coordinator-needs-you-island';
@@ -7827,9 +7826,6 @@ export const SessionChatInterface = memo(
       history: sessionHistory,
       hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
-    const coordinatorNeedsYouNode = coordinatorConversation ? (
-      <CoordinatorNeedsYouHeaderButton controller={coordinatorNeedsYouController} />
-    ) : null;
     const coordinatorTriggersNode = isCoordinatorHeader ? (
       <CoordinatorTriggersHeaderButton
         coordinatorSessionId={session.id}
@@ -7848,7 +7844,6 @@ export const SessionChatInterface = memo(
     const toolbarNode = (
       <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
         <div {...stylex.props(styles.toolbarHeader)}>
-          {coordinatorNeedsYouNode}
           {coordinatorTriggersNode}
           {coordinatorObservabilityNode}
           {headerLauncherActions}
@@ -7947,7 +7942,6 @@ export const SessionChatInterface = memo(
                           isMobile && styles.hiddenHeaderActions
                         )}
                       >
-                        {coordinatorNeedsYouNode}
                         {coordinatorTriggersNode}
                         {coordinatorObservabilityNode}
                         {headerLauncherActions}

@@ -5,7 +5,7 @@
  * synthetic session metadata, so its grouping is the real one.
  */
 import type { Meta, StoryObj } from '@storybook/react';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import {
@@ -39,6 +39,10 @@ import {
 import { ProjectWorkspace } from '@/components/project-mode/project-workspace';
 import { CoordinatorConversationPreviewProvider } from '@/components/project-mode/coordinator-conversation';
 import { CoordinatorComposerReplyBanner } from '@/components/project-mode/coordinator-reply-ui';
+import {
+  CoordinatorNeedsYouIslandBanner,
+  useCoordinatorNeedsYouController,
+} from '@/components/project-mode/coordinator-needs-you-island';
 import { getCoordinatorThreadPanelTabId } from '@/components/project-mode/coordinator-thread-model';
 import { CoordinatorThreadPanel } from '@/components/project-mode/coordinator-thread-panel';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
@@ -409,6 +413,56 @@ const streamItems: ChatStreamItem[] = [
   ),
 ].map((item, turnIndex) => ({ ...item, turnIndex }));
 
+/** A decision that arrives after the page is open, so the island springs open to announce it. */
+const arrivingDecisionStreamItems: ChatStreamItem[] = [
+  ...streamItems,
+  turnItem('turn-arrive', 'assistant', 0, [
+    {
+      type: 'coordinator_message',
+      id: 'msg-arrive',
+      body: '**T2 修复 Android 提及列表排序** 改完了，单测全部通过。要合进这周的发布分支吗？',
+      linkedSessionIds: ['permission' as SessionId],
+      card: {
+        kind: 'decision',
+        title: '是否合入本周发布',
+        actions: [
+          {
+            id: 'act-ship',
+            label: '合入本周发布',
+            description: '创建 PR 指向 release/11.13，并在合并后通知你。',
+            tone: 'primary',
+            source: 'agent',
+            intent: { kind: 'coordinator_prompt', prompt: '合入本周发布。', mode: 'send' },
+          },
+          {
+            id: 'act-next',
+            label: '留到下个版本',
+            description: '保留分支，下周一再合入 main。',
+            tone: 'default',
+            source: 'agent',
+            intent: { kind: 'coordinator_prompt', prompt: '留到下个版本。', mode: 'send' },
+          },
+        ],
+      },
+    },
+  ]),
+].map((item, turnIndex) => ({ ...item, turnIndex }));
+
+function StoryNeedsYouIsland({
+  sessionId,
+  items,
+}: {
+  sessionId: SessionId;
+  items: ChatStreamItem[];
+}) {
+  const history = useMemo(
+    () => items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
+    [items]
+  );
+  const controller = useCoordinatorNeedsYouController({ enabled: true, sessionId, history });
+  return <CoordinatorNeedsYouIslandBanner controller={controller} onJumpToTurn={() => {}} />;
+}
+
 const storyReplyCountByRootId = new Map<string, number>([[STORY_THREAD_ROOT_ID, 2]]);
 
 const startingStreamItems: ChatStreamItem[] = [
@@ -447,9 +501,11 @@ function ConversationPage({
   replyDraft = null,
   onClearReplyDraft,
   onOpenReplyThread,
+  island = false,
 }: {
   sessionId: SessionId;
   title: string;
+  island?: boolean;
   items: ChatStreamItem[];
   placeholder: string;
   agentActivityLabel?: string | null;
@@ -464,6 +520,9 @@ function ConversationPage({
       headerSlot={<SessionConversationPageHeader titleSlot={title} />}
       bodySlot={
         <SessionConversationPageBody
+          searchSlot={
+            island ? <StoryNeedsYouIsland sessionId={sessionId} items={items} /> : undefined
+          }
           streamSlot={
             <SessionChatStreamView
               sessionId={sessionId}
@@ -561,9 +620,15 @@ function CoordinatorPage({
   mode = 'idle',
   initialThreadOpen = false,
 }: {
-  mode?: 'idle' | 'starting' | 'working';
+  mode?: 'idle' | 'starting' | 'working' | 'arriving';
   initialThreadOpen?: boolean;
 }) {
+  const [decisionArrived, setDecisionArrived] = useState(false);
+  useEffect(() => {
+    if (mode !== 'arriving') return undefined;
+    const timer = setTimeout(() => setDecisionArrived(true), 900);
+    return () => clearTimeout(timer);
+  }, [mode]);
   const [openedChild, setOpenedChild] = useState(true);
   const [openedThreadRootId, setOpenedThreadRootId] = useState<string | null>(
     initialThreadOpen ? STORY_THREAD_ROOT_ID : null
@@ -571,7 +636,9 @@ function CoordinatorPage({
   const [replyDraft, setReplyDraft] = useState<CoordinatorReplyRef | null>(null);
   const [activeTab, setActiveTab] = useState(initialThreadOpen ? STORY_THREAD_TAB : BOARD_TAB);
   const currentStreamItems =
-    mode === 'working'
+    mode === 'arriving' && decisionArrived
+      ? arrivingDecisionStreamItems
+      : mode === 'working'
       ? workingStreamItems
       : mode === 'starting'
         ? startingStreamItems
@@ -676,6 +743,7 @@ function CoordinatorPage({
           <ConversationPage
             sessionId={coordinatorId}
             title="项目协调者 · lody"
+            island
             items={currentStreamItems}
             agentActivityLabel={mode === 'idle' ? null : '正在看…'}
             placeholder="告诉协调者你想做什么"
@@ -750,15 +818,21 @@ function CoordinatorPage({
 function ProjectModePage({
   page = 'coordinator',
 }: {
-  page?: 'coordinator' | 'thread' | 'starting' | 'working' | 'start';
+  page?: 'coordinator' | 'thread' | 'starting' | 'working' | 'arriving' | 'start';
 }) {
   const [view, setView] = useState<SidebarProjectView>('projects');
   const [selectedId, setSelectedId] = useState<string | null>(coordinatorProjectKeyId(project));
   const content = useMemo(
     () =>
-      page === 'coordinator' || page === 'thread' || page === 'starting' || page === 'working' ? (
+      page === 'coordinator' ||
+      page === 'thread' ||
+      page === 'starting' ||
+      page === 'working' ||
+      page === 'arriving' ? (
         <CoordinatorPage
-          mode={page === 'working' ? 'working' : page === 'starting' ? 'starting' : 'idle'}
+          mode={
+            page === 'working' || page === 'starting' || page === 'arriving' ? page : 'idle'
+          }
           initialThreadOpen={page === 'thread'}
         />
       ) : (
@@ -831,6 +905,11 @@ export const DarkZhCn: Story = { globals: { theme: 'dark', locale: 'zh_CN' } };
 export const LightEn: Story = { globals: { theme: 'light', locale: 'en' } };
 export const StartingZhCn: Story = {
   args: { page: 'starting' },
+  globals: { theme: 'light', locale: 'zh_CN' },
+};
+/** A new decision arrives: the Needs-You island springs open, then settles into its capsule. */
+export const DecisionArrivesZhCn: Story = {
+  args: { page: 'arriving' },
   globals: { theme: 'light', locale: 'zh_CN' },
 };
 export const WorkingZhCn: Story = {

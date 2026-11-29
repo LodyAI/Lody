@@ -22,7 +22,7 @@ import { resolveSenderDisplayName } from '@/lib/workspace-sender-identity';
 import * as stylex from '@stylexjs/stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
-import { colors } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { control, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import {
   messageActionButtonTheme,
@@ -1666,6 +1666,8 @@ type AssistantVirtualContent =
       kind: 'coordinator_bubble';
       entry: Extract<MessageContent, { type: 'coordinator_message' }>;
       itemIndex: number;
+      /** First bubble of this turn: carries the avatar, name and time. */
+      isRunStart: boolean;
     }
   /** Coordinator conversation: standalone proactive next-step or decision card. */
   | {
@@ -2550,6 +2552,7 @@ export const buildChatVirtualRows = ({
           { kind: 'coordinator_bubble' | 'coordinator_card' | 'coordinator_notice' }
         >;
       }> = [];
+      let hasRunStart = false;
       message.items.forEach((entry, itemIndex) => {
         if (entry.type === 'coordinator_message') {
           const hasBubbleBody =
@@ -2561,8 +2564,9 @@ export const buildChatVirtualRows = ({
             coordinatorEntries.push({
               key: `assistant:${message.id}:bubble:${entry.id}`,
               itemIndex,
-              content: { kind: 'coordinator_bubble', entry, itemIndex },
+              content: { kind: 'coordinator_bubble', entry, itemIndex, isRunStart: !hasRunStart },
             });
+            hasRunStart = true;
           }
           if (hasCardPayload) {
             coordinatorEntries.push({
@@ -8061,6 +8065,7 @@ const areAssistantVirtualContentsEqual = (
       return (
         b.kind === 'coordinator_bubble' &&
         a.itemIndex === b.itemIndex &&
+        a.isRunStart === b.isRunStart &&
         a.entry.id === b.entry.id &&
         a.entry.body === b.entry.body &&
         a.entry.images === b.entry.images &&
@@ -8207,6 +8212,8 @@ const AssistantChatItem = memo(function AssistantChatItem({
             messageId={message.id}
             entry={content.entry}
             itemIndex={content.itemIndex}
+            isRunStart={content.isRunStart}
+            fallbackTimestamp={message.timestamp}
             sessionId={row.item.sessionId}
             onFilePathClick={onFilePathClick}
             conversationFontSize={conversationFontSize}
@@ -8664,6 +8671,8 @@ function CoordinatorReplyBubble({
   messageId,
   entry,
   itemIndex,
+  isRunStart,
+  fallbackTimestamp,
   sessionId,
   onFilePathClick,
   conversationFontSize,
@@ -8671,13 +8680,21 @@ function CoordinatorReplyBubble({
   messageId: string;
   entry: Extract<MessageContent, { type: 'coordinator_message' }>;
   itemIndex: number;
+  isRunStart: boolean;
+  fallbackTimestamp?: string;
   sessionId: SessionId;
   onFilePathClick?: (filePath: string) => void;
   conversationFontSize: ConversationFontSize;
 }) {
   const coordinator = useCoordinatorConversation();
+  const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const [isBubbleHovered, setIsBubbleHovered] = useState(false);
+  const timestampLabel = isRunStart
+    ? formatConversationTimestamp(entry.createdAt ?? fallbackTimestamp, {
+        locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
+      })
+    : null;
   const bubbleRef = useRef<HTMLDivElement>(null);
   const sideActionsRef = useRef<HTMLDivElement>(null);
   const hasBody = entry.body.trim().length > 0;
@@ -8736,13 +8753,27 @@ function CoordinatorReplyBubble({
       }
     >
       <div {...stylex.props(coordinatorBubbleStyles.row)}>
-        <CoordinatorBubbleAvatar
-          scopeKey={avatarScopeKey}
-          bubbleKey={bubbleKey}
-          entry={entry}
-          createdAt={entry.createdAt}
-        />
+        {isRunStart ? (
+          <CoordinatorBubbleAvatar
+            scopeKey={avatarScopeKey}
+            bubbleKey={bubbleKey}
+            entry={entry}
+            createdAt={entry.createdAt}
+          />
+        ) : (
+          <span {...stylex.props(coordinatorBubbleStyles.avatarSpacer)} aria-hidden="true" />
+        )}
         <div {...stylex.props(coordinatorBubbleStyles.contentColumn)}>
+          {isRunStart ? (
+            <div {...stylex.props(coordinatorBubbleStyles.runMeta)}>
+              <span {...stylex.props(coordinatorBubbleStyles.runName)}>
+                {t('projectMode.coordinator.name', 'Coordinator')}
+              </span>
+              {timestampLabel ? (
+                <span {...stylex.props(coordinatorBubbleStyles.runTime)}>{timestampLabel}</span>
+              ) : null}
+            </div>
+          ) : null}
           <div {...stylex.props(coordinatorBubbleStyles.bubbleRow)}>
             <div
               ref={bubbleRef}
@@ -8751,6 +8782,7 @@ function CoordinatorReplyBubble({
               {...stylex.props(
                 conversationSurface.bubble,
                 coordinatorBubbleStyles.bubble,
+                isRunStart && coordinatorBubbleStyles.bubbleRunStart,
                 hasCardPayload && coordinatorBubbleStyles.bubbleWithOptions
               )}
             >
@@ -9030,7 +9062,10 @@ function CoordinatorWorkingRow({
       className={stylex.props(viewStyles.agentActivityRow).className}
       data-coordinator-working-row=""
     >
-      <div style={conversationTextFontSizeStyle(conversationFontSize)}>
+      <div
+        style={conversationTextFontSizeStyle(conversationFontSize)}
+        {...stylex.props(coordinatorBubbleStyles.workingRail)}
+      >
         <div
           role="status"
           aria-live="polite"
@@ -9097,24 +9132,24 @@ const coordinatorBubbleStyles = stylex.create({
     paddingBottom: 0,
   },
   cardGap: {
-    paddingTop: 6,
-    paddingBottom: 2,
+    paddingTop: space[2],
+    paddingBottom: 0,
   },
   supersededCardGap: {
     paddingBlock: 0,
   },
   firstRow: {
-    paddingTop: 4,
+    paddingTop: space[3],
   },
   lastRow: {
-    paddingBottom: 4,
+    paddingBottom: space[2],
   },
   roundLastRow: {
-    paddingBottom: 10,
+    paddingBottom: 20,
   },
   userMessage: {
-    paddingTop: space[2],
-    paddingBottom: space[2],
+    paddingTop: space[3],
+    paddingBottom: space[3],
   },
   userReplyPillRow: {
     display: 'flex',
@@ -9138,6 +9173,10 @@ const coordinatorBubbleStyles = stylex.create({
     gap: 10,
     width: '100%',
   },
+  avatarSpacer: {
+    width: 32,
+    flexShrink: 0,
+  },
   contentColumn: {
     display: 'flex',
     flexDirection: 'column',
@@ -9145,6 +9184,24 @@ const coordinatorBubbleStyles = stylex.create({
     gap: 4,
     minWidth: 0,
     flex: '1 1 0%',
+  },
+  runMeta: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: space[1.5],
+    minHeight: 18,
+    paddingInlineStart: 2,
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  runName: {
+    fontWeight: 500,
+    color: colors.label,
+  },
+  runTime: {
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
   },
   bubbleRow: {
     display: 'flex',
@@ -9165,6 +9222,11 @@ const coordinatorBubbleStyles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: 8,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+  },
+  bubbleRunStart: {
+    borderStartStartRadius: radius.mini,
   },
   bubbleWithOptions: {
     flex: '1 1 0%',
@@ -9185,15 +9247,16 @@ const coordinatorBubbleStyles = stylex.create({
     alignItems: 'center',
     paddingInline: 2,
   },
+  workingRail: {
+    paddingInlineStart: 42,
+  },
   statusPill: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[2],
     maxWidth: '88%',
-    paddingBlock: 6,
-    paddingInline: space[3],
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
+    paddingBlock: 4,
+    paddingInline: 2,
   },
   dots: {
     display: 'inline-flex',

@@ -13,13 +13,14 @@ import {
   type ProjectBoardRow,
 } from './project-board-model';
 import { ProjectBoardPrMenu } from './project-board-pr-menu';
+import { themeColors } from '../../style/theme-colors.stylex';
 
 const MAX_STACKED_PR_AVATARS = 4;
 
-const SUCCESS_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.success} 16%)`;
+const OPEN_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${themeColors.githubOpen} 16%)`;
+const MERGED_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${themeColors.githubMerged} 16%)`;
 const WARNING_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.warning} 18%)`;
 const DESTRUCTIVE_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.destructive} 16%)`;
-const ACCENT_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.accent} 14%)`;
 
 const styles = stylex.create({
   clusterTrigger: {
@@ -28,14 +29,14 @@ const styles = stylex.create({
     gap: space[1.5],
     maxWidth: '100%',
     minWidth: 0,
-    paddingBlock: 2,
-    paddingInlineStart: 3,
+    height: 22,
+    paddingBlock: 0,
+    paddingInlineStart: 2,
     paddingInlineEnd: space[2],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
+    borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.hoverFill },
+    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    fontFamily: 'inherit',
     color: colors.label,
     cursor: 'pointer',
     flexShrink: 0,
@@ -52,22 +53,23 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 22,
-    height: 22,
+    width: 18,
+    height: 18,
     borderRadius: radius.full,
-    borderWidth: 2,
-    borderStyle: 'solid',
-    borderColor: colors.elevatedBackground,
+    boxShadow: `0 0 0 1.5px ${colors.elevatedBackground}`,
     backgroundColor: colors.wellBackground,
     flexShrink: 0,
     transitionProperty: 'transform',
     transitionDuration: '120ms',
   },
   avatarOverlap: {
-    marginInlineStart: -9,
+    marginInlineStart: -6,
   },
-  avatarSuccess: {
-    backgroundColor: SUCCESS_SOFT,
+  avatarOpen: {
+    backgroundColor: OPEN_SOFT,
+  },
+  avatarMerged: {
+    backgroundColor: MERGED_SOFT,
   },
   avatarWarning: {
     backgroundColor: WARNING_SOFT,
@@ -75,9 +77,7 @@ const styles = stylex.create({
   avatarDanger: {
     backgroundColor: DESTRUCTIVE_SOFT,
   },
-  avatarAccent: {
-    backgroundColor: ACCENT_SOFT,
-  },
+
   avatarOverflow: {
     fontSize: 10,
     fontWeight: 600,
@@ -98,8 +98,12 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
-  summarySuccess: {
-    color: colors.success,
+  summaryOpen: {
+    color: themeColors.githubOpen,
+    fontWeight: 500,
+  },
+  summaryMerged: {
+    color: themeColors.githubMerged,
     fontWeight: 500,
   },
   summaryDanger: {
@@ -148,18 +152,20 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     flexShrink: 0,
   },
-  ciPass: { color: colors.success },
+  ciPass: { color: themeColors.githubOpen },
+  ciMerged: { color: themeColors.githubMerged },
   ciFail: { color: colors.destructive },
   ciPending: { color: colors.warning },
 });
 
 function resolvePrAvatarTone(
   pr: SessionPullRequestView
-): 'success' | 'danger' | 'warning' | 'accent' | 'default' {
+): 'open' | 'merged' | 'danger' | 'warning' | 'default' {
+  if (pr.status === 'merged') return 'merged';
+  if (pr.status === 'closed') return 'danger';
   if (pr.state?.m === 'd' || pr.state?.s === 'f' || pr.state?.s === 'e') return 'danger';
   if (pr.state?.s === 'p') return 'warning';
-  if (pr.status === 'merged' || pr.readiness === 'y') return 'success';
-  if (pr.status === 'open') return 'accent';
+  if (pr.status === 'open') return 'open';
   return 'default';
 }
 
@@ -182,7 +188,7 @@ function PrCiStatusChip({ pr }: { pr: SessionPullRequestView }) {
   const { t } = useTranslation();
   if (pr.status === 'merged') {
     return (
-      <span {...stylex.props(styles.popoverCiChip, styles.ciPass)}>
+      <span {...stylex.props(styles.popoverCiChip, styles.ciMerged)}>
         <GitMerge size={11} aria-hidden="true" />
         {t('projectMode.board.prMergedShort', 'Merged')}
       </span>
@@ -261,9 +267,11 @@ export function ProjectBoardPrStack({
       ? 'danger'
       : summary.pendingCi > 0
         ? 'warning'
-        : summary.mergeable === summary.total || summary.merged === summary.total
-          ? 'success'
-          : 'default';
+        : summary.merged === summary.total
+          ? 'merged'
+          : summary.mergeable === summary.total
+            ? 'open'
+            : 'default';
 
   const summaryText =
     summary.conflicts > 0
@@ -318,10 +326,10 @@ export function ProjectBoardPrStack({
                     {...stylex.props(
                       styles.avatarCircle,
                       index > 0 && styles.avatarOverlap,
-                      tone === 'success' && styles.avatarSuccess,
+                      tone === 'open' && styles.avatarOpen,
+                      tone === 'merged' && styles.avatarMerged,
                       tone === 'warning' && styles.avatarWarning,
-                      tone === 'danger' && styles.avatarDanger,
-                      tone === 'accent' && styles.avatarAccent
+                      tone === 'danger' && styles.avatarDanger
                     )}
                   >
                     <SessionPrIcon prStatus={pr.status} prCiState={pr.state?.s} compact />
@@ -344,7 +352,8 @@ export function ProjectBoardPrStack({
             <span
               {...stylex.props(
                 styles.clusterSummary,
-                summaryTone === 'success' && styles.summarySuccess,
+                summaryTone === 'open' && styles.summaryOpen,
+                summaryTone === 'merged' && styles.summaryMerged,
                 summaryTone === 'danger' && styles.summaryDanger,
                 summaryTone === 'warning' && styles.summaryWarning
               )}

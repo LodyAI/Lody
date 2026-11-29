@@ -5,15 +5,16 @@ import {
   type CoordinatorCardKind,
   type SessionPullRequestView,
 } from '@lody/shared';
+import { Badge } from '@lody/ui/badge';
+import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
-import { colors } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
 import { conversation } from '@/components/ai-gui/conversation.tokens.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   ArrowRight,
   Check,
   ChevronDown,
-  ChevronUp,
   Clock,
   ExternalLink,
   GitMerge,
@@ -31,13 +32,8 @@ import type {
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const COLLAPSE_EASE = 'cubic-bezier(0.2, 0, 0, 1)';
-const REGION_SUBTLE = `color-mix(in oklab, transparent, ${colors.label} 3.5%)`;
-const REGION_HOVER = `color-mix(in oklab, transparent, ${colors.label} 7.5%)`;
-const ACCENT_TINT = `color-mix(in oklab, transparent, ${colors.accent} 7.5%)`;
-const ACCENT_TINT_HOVER = `color-mix(in oklab, transparent, ${colors.accent} 12.5%)`;
-const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 32%)`;
-const ACCENT_BADGE_BG = `color-mix(in oklab, transparent, ${colors.accent} 14%)`;
-const SUCCESS_BADGE_BG = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
+const SUCCESS_FILM = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
+const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 14%)`;
 
 const styles = stylex.create({
   outerPresenceGrid: {
@@ -72,17 +68,25 @@ const styles = stylex.create({
     minWidth: 0,
     overflow: 'hidden',
   },
+  /* Room for the chips' raised shadow inside the clipping grid cell. */
+  collapsePad: {
+    paddingBlock: 3,
+    paddingInline: 2,
+  },
 
   fallbackBubble: {
     boxSizing: 'border-box',
     display: 'flex',
     flexDirection: 'column',
     gap: 4,
-    width: '100%',
+    width: 'fit-content',
+    maxWidth: '100%',
     minWidth: 0,
-    marginBottom: space[1.5],
+    marginBottom: space[2],
     borderRadius: conversation.bubbleRadius,
-    backgroundColor: conversation.bubbleFill,
+    borderStartStartRadius: radius.mini,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
     paddingInline: conversation.bubblePaddingInline,
     paddingBlock: conversation.bubblePaddingBlock,
     color: conversation.reading,
@@ -103,261 +107,221 @@ const styles = stylex.create({
     overflowWrap: 'anywhere',
   },
 
-  collapsedBar: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-    maxWidth: '100%',
-    minWidth: 0,
-    paddingBlock: 5,
-    paddingInline: 10,
-    borderRadius: radius.large,
-    backgroundColor: REGION_SUBTLE,
-  },
-  collapsedMain: {
+  receipt: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 6,
+    maxWidth: '100%',
     minWidth: 0,
-    overflow: 'hidden',
+    height: 26,
+    paddingInline: space[2],
+    marginInlineStart: -2,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: colors.secondaryLabel,
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    textAlign: 'start',
+    cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
-  collapsedStatusIcon: {
+  receiptMark: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
+    width: 16,
+    height: 16,
     flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: SUCCESS_FILM,
     color: colors.success,
   },
-  collapsedStatusIconMuted: {
+  receiptMarkBusy: {
+    backgroundColor: 'transparent',
+    color: colors.accent,
+  },
+  receiptMarkMuted: {
+    backgroundColor: 'transparent',
     color: colors.tertiaryLabel,
   },
-  collapsedStatusLabel: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    color: colors.secondaryLabel,
+  receiptStatus: {
     flexShrink: 0,
+    fontWeight: 500,
   },
-  collapsedActionTitle: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 600,
-    color: colors.label,
-    whiteSpace: 'nowrap',
+  receiptTitle: {
+    minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
-    minWidth: 0,
-  },
-  collapsedActionTitleMuted: {
+    whiteSpace: 'nowrap',
     fontWeight: 500,
-    color: colors.secondaryLabel,
+    color: colors.label,
   },
-  expandToggleBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 20,
-    height: 20,
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
-    color: colors.tertiaryLabel,
-    cursor: 'pointer',
+  receiptChevron: {
     flexShrink: 0,
+    color: colors.tertiaryLabel,
+    transitionProperty: 'transform',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  receiptChevronOpen: {
+    transform: 'rotate(180deg)',
   },
 
-  optionsStack: {
+  chipsStack: {
     display: 'flex',
     flexDirection: 'column',
     gap: 6,
     width: '100%',
     minWidth: 0,
   },
-  optionsHeaderRow: {
+  chipsRow: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    justifyContent: 'flex-end',
+    gap: 6,
     minWidth: 0,
   },
-  optionRow: {
+  chipInner: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  chipLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    maxWidth: '22rem',
+  },
+  chipHint: {
+    minHeight: text.footnoteLeading,
+    paddingInlineStart: 4,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
+  chipCompletedMark: {
+    color: colors.success,
+  },
+
+  listStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    width: '100%',
+    minWidth: 0,
+  },
+  listRow: {
     boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
-    gap: space[2],
+    gap: 10,
     width: '100%',
     minWidth: 0,
-    paddingBlock: 8,
+    paddingBlock: 9,
     paddingInline: 12,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.large,
+    borderWidth: 0,
+    borderRadius: radius.medium,
     cornerShape: corner.shape,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': REGION_HOVER },
+    backgroundColor: {
+      default: colors.raisedBackground,
+      ':hover': `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 4%)`,
+    },
+    boxShadow: shadow.raised,
+    backgroundImage: sheen.raised,
     color: colors.label,
-    textAlign: 'left',
+    fontFamily: 'inherit',
+    textAlign: 'start',
     cursor: 'pointer',
-    transitionProperty: 'background-color, border-color, opacity',
+    transitionProperty: 'background-color, opacity, transform',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
+    ':active': { transform: 'translateY(1px)' },
   },
-  optionRowPrimary: {
-    backgroundColor: { default: ACCENT_TINT, ':hover': ACCENT_TINT_HOVER },
-    borderColor: ACCENT_BORDER,
+  listRowPrimary: {
+    boxShadow: `0 0 0 1.5px ${colors.accent}, ${shadow.raised}`,
   },
-  optionRowDanger: {
-    color: colors.destructive,
-  },
-  optionRowPassive: {
-    backgroundColor: { default: REGION_SUBTLE, ':hover': REGION_HOVER },
-    borderColor: colors.separator,
+  listRowPassive: {
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    backgroundImage: 'none',
+    boxShadow: 'none',
     color: colors.secondaryLabel,
   },
-  optionRowCompleted: {
-    backgroundColor: REGION_SUBTLE,
-    borderColor: colors.separator,
+  listRowStatic: {
     cursor: 'default',
+    ':active': { transform: 'none' },
   },
-  optionRowRunning: {
-    backgroundColor: REGION_SUBTLE,
-    borderColor: colors.separator,
-    cursor: 'default',
-  },
-  optionRowDisabled: {
-    backgroundColor: REGION_SUBTLE,
-    borderColor: 'transparent',
-    opacity: 0.58,
+  listRowDisabled: {
+    opacity: control.disabledOpacity,
     cursor: 'not-allowed',
   },
-  optionLead: {
+  listLead: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    width: 22,
-    height: 22,
+    width: 24,
+    height: 24,
     borderRadius: radius.small,
     backgroundColor: colors.wellBackground,
     color: colors.secondaryLabel,
   },
-  optionLeadPrimary: {
-    backgroundColor: ACCENT_BADGE_BG,
+  listLeadPrimary: {
+    backgroundColor: ACCENT_FILM,
     color: colors.accent,
   },
-  optionLeadCompleted: {
-    backgroundColor: SUCCESS_BADGE_BG,
+  listLeadCompleted: {
+    backgroundColor: SUCCESS_FILM,
     color: colors.success,
   },
-  optionLeadPassive: {
+  listLeadPassive: {
     backgroundColor: 'transparent',
     color: colors.tertiaryLabel,
   },
-  optionBody: {
+  listBody: {
     display: 'flex',
     flexDirection: 'column',
     gap: 1,
     flex: 1,
     minWidth: 0,
   },
-  optionTitleRow: {
+  listTitleRow: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[1.5],
     minWidth: 0,
   },
-  optionLabel: {
+  listLabel: {
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 500,
     overflowWrap: 'anywhere',
   },
-  optionLabelPassive: {
-    color: colors.secondaryLabel,
-  },
-  recommendedBadge: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: 18,
-    paddingInline: 6,
-    borderRadius: radius.full,
-    backgroundColor: ACCENT_BADGE_BG,
-    color: colors.accent,
-    fontSize: '11px',
-    lineHeight: '16px',
-    fontWeight: 600,
-    flexShrink: 0,
-  },
-  optionStatePill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: 18,
-    paddingInline: 6,
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
-    color: colors.secondaryLabel,
-    fontSize: '11px',
-    lineHeight: '16px',
-    fontWeight: 500,
-    flexShrink: 0,
-  },
-  optionDescription: {
+  listDescription: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
   },
-  optionTrail: {
+  listTrail: {
     display: 'inline-flex',
     alignItems: 'center',
     flexShrink: 0,
     color: colors.tertiaryLabel,
   },
-  optionTrailPrimary: {
+  listTrailPrimary: {
     color: colors.accent,
-  },
-
-  legacyRow: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: space[1.5],
-    paddingTop: space[1],
-    minWidth: 0,
-  },
-  legacyButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1.5],
-    minHeight: 28,
-    maxWidth: '100%',
-    paddingBlock: 4,
-    paddingInline: 10,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    backgroundColor: { default: colors.background, ':hover': colors.hoverFill },
-    color: colors.label,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    cursor: 'pointer',
-  },
-  iconCompleted: {
-    flexShrink: 0,
-    color: colors.success,
   },
   iconSlot: {
     flexShrink: 0,
-  },
-  labelTruncate: {
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
   },
   spinner: {
     width: 12,
@@ -404,41 +368,124 @@ function ActionIcon({ icon, defaultKind }: { icon?: string; defaultKind?: string
   }
 }
 
+type DecisionOptionsLayout = 'chips' | 'list';
+
 /**
- * Equal-hierarchy option list shared by inline coordinator bubbles and the
- * Header "Needs Your Input" Dynamic Island. Positive and negative/defer choices
- * sit on the exact same visual level instead of hiding dismissal behind a tiny ×.
+ * The choices under a coordinator decision. Inline in the stream they are
+ * quick-reply chips: the recommended choice is the ink button, the others stand
+ * raised beside it, and the hovered choice's description reads underneath. The
+ * Needs-You island lists them as full rows with their descriptions.
  */
 export function CoordinatorDecisionOptionsList({
   actions,
   inFlightId,
   onSelectAction,
   onSkipForNow,
+  layout = 'chips',
 }: {
   actions: readonly ResolvedCoordinatorAction[];
   inFlightId?: string | null;
   onSelectAction?: (action: CoordinatorActionSpec) => void;
   onSkipForNow?: () => void;
+  layout?: DecisionOptionsLayout;
 }) {
   const { t } = useTranslation();
   const busyAny = Boolean(inFlightId);
+  const [hintId, setHintId] = useState<string | null>(null);
+  const skipLabel = t('projectMode.card.skipForNow', 'Not now');
+
+  const resolveState = (resolved: ResolvedCoordinatorAction) => {
+    const { spec, liveState } = resolved;
+    const isBusy = inFlightId === spec.id || liveState === 'running';
+    const isCompleted = liveState === 'completed';
+    const isDisabled = liveState === 'disabled' || !onSelectAction;
+    const interactive = !isBusy && !isCompleted && !isDisabled && !busyAny;
+    const isPrimary = spec.tone === 'primary' && liveState === 'ready';
+    return { isBusy, isCompleted, interactive, isPrimary };
+  };
+
+  if (layout === 'chips') {
+    const hinted =
+      actions.find((item) => item.spec.id === hintId) ??
+      actions.find((item) => item.spec.tone === 'primary' && item.liveState === 'ready') ??
+      null;
+    const hintText = hinted?.spec.description ?? hinted?.statusBadgeLabel ?? null;
+    return (
+      <div {...stylex.props(styles.chipsStack)} data-coordinator-action-bar="">
+        <div {...stylex.props(styles.chipsRow)} onPointerLeave={() => setHintId(null)}>
+          {actions.map((resolved) => {
+            const { spec, liveState } = resolved;
+            const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
+            return (
+              <Button
+                key={spec.id}
+                size="small"
+                shape="pill"
+                variant={isPrimary ? 'primary' : 'secondary'}
+                tone={spec.tone === 'danger' ? 'destructive' : 'neutral'}
+                disabled={!interactive && !isBusy && !isCompleted}
+                aria-disabled={!interactive || undefined}
+                title={spec.description}
+                data-coordinator-action-id={spec.id}
+                data-coordinator-action-state={isBusy ? 'running' : liveState}
+                onPointerEnter={() => setHintId(spec.id)}
+                onFocus={() => setHintId(spec.id)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (!interactive) return;
+                  onSelectAction?.(spec);
+                }}
+              >
+                <span {...stylex.props(styles.chipInner)}>
+                  {isBusy ? (
+                    <Spinner label={null} {...stylex.props(styles.spinner)} />
+                  ) : isCompleted ? (
+                    <Check
+                      size={13}
+                      aria-hidden="true"
+                      {...stylex.props(styles.iconSlot, styles.chipCompletedMark)}
+                    />
+                  ) : isPrimary ? (
+                    <Sparkles size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                  ) : null}
+                  <span {...stylex.props(styles.chipLabel)}>{spec.label}</span>
+                </span>
+              </Button>
+            );
+          })}
+          {onSkipForNow ? (
+            <Button
+              size="small"
+              shape="pill"
+              variant="ghost"
+              disabled={busyAny}
+              data-coordinator-card-dismiss=""
+              onClick={(event) => {
+                event.stopPropagation();
+                if (busyAny) return;
+                onSkipForNow();
+              }}
+            >
+              {skipLabel}
+            </Button>
+          ) : null}
+        </div>
+        {hintText ? <div {...stylex.props(styles.chipHint)}>{hintText}</div> : null}
+      </div>
+    );
+  }
 
   return (
-    <div {...stylex.props(styles.optionsStack)} data-coordinator-action-bar="">
+    <div {...stylex.props(styles.listStack)} data-coordinator-action-bar="">
       {actions.map((resolved) => {
         const { spec, liveState, statusBadgeLabel } = resolved;
-        const isBusy = inFlightId === spec.id || liveState === 'running';
-        const isCompleted = liveState === 'completed';
-        const isDisabled = liveState === 'disabled' || !onSelectAction;
-        const interactive = !isBusy && !isCompleted && !isDisabled && !busyAny;
-        const isPrimary = spec.tone === 'primary' && interactive;
+        const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
         const defaultIcon =
           spec.intent.kind === 'session_dispatch'
             ? 'play'
             : spec.intent.kind === 'client_command'
               ? 'check'
               : 'sparkles';
-
         return (
           <button
             key={spec.id}
@@ -449,51 +496,45 @@ export function CoordinatorDecisionOptionsList({
             onClick={(event) => {
               event.stopPropagation();
               if (!interactive) return;
-              onSelectAction(spec);
+              onSelectAction?.(spec);
             }}
             {...stylex.props(
-              styles.optionRow,
-              isPrimary && styles.optionRowPrimary,
-              interactive && spec.tone === 'danger' && styles.optionRowDanger,
-              isCompleted && styles.optionRowCompleted,
-              isBusy && styles.optionRowRunning,
-              liveState === 'disabled' && styles.optionRowDisabled
+              styles.listRow,
+              isPrimary && interactive && styles.listRowPrimary,
+              !interactive && styles.listRowStatic,
+              liveState === 'disabled' && styles.listRowDisabled
             )}
           >
             <span
               {...stylex.props(
-                styles.optionLead,
-                isPrimary && styles.optionLeadPrimary,
-                isCompleted && styles.optionLeadCompleted
+                styles.listLead,
+                isPrimary && styles.listLeadPrimary,
+                isCompleted && styles.listLeadCompleted
               )}
             >
               {isBusy ? (
-                <Spinner {...stylex.props(styles.spinner)} />
+                <Spinner label={null} {...stylex.props(styles.spinner)} />
               ) : isCompleted ? (
-                <Check size={13} {...stylex.props(styles.iconCompleted)} aria-hidden="true" />
+                <Check size={13} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
               ) : (
                 <ActionIcon icon={spec.icon} defaultKind={defaultIcon} />
               )}
             </span>
-            <span {...stylex.props(styles.optionBody)}>
-              <span {...stylex.props(styles.optionTitleRow)}>
-                <span {...stylex.props(styles.optionLabel)}>{spec.label}</span>
-                {spec.tone === 'primary' && liveState === 'ready' ? (
-                  <span {...stylex.props(styles.recommendedBadge)}>
-                    {t('projectMode.card.recommended', 'Recommended')}
-                  </span>
+            <span {...stylex.props(styles.listBody)}>
+              <span {...stylex.props(styles.listTitleRow)}>
+                <span {...stylex.props(styles.listLabel)}>{spec.label}</span>
+                {isPrimary ? (
+                  <Badge tone="running">{t('projectMode.card.recommended', 'Recommended')}</Badge>
                 ) : null}
-                {statusBadgeLabel ? (
-                  <span {...stylex.props(styles.optionStatePill)}>{statusBadgeLabel}</span>
-                ) : null}
+                {statusBadgeLabel ? <Badge tone="neutral">{statusBadgeLabel}</Badge> : null}
               </span>
               {spec.description ? (
-                <span {...stylex.props(styles.optionDescription)}>{spec.description}</span>
+                <span {...stylex.props(styles.listDescription)}>{spec.description}</span>
               ) : null}
             </span>
             {interactive ? (
               <span
-                {...stylex.props(styles.optionTrail, isPrimary && styles.optionTrailPrimary)}
+                {...stylex.props(styles.listTrail, isPrimary && styles.listTrailPrimary)}
                 aria-hidden="true"
               >
                 <ArrowRight size={14} />
@@ -512,17 +553,13 @@ export function CoordinatorDecisionOptionsList({
             if (busyAny) return;
             onSkipForNow();
           }}
-          {...stylex.props(styles.optionRow, styles.optionRowPassive)}
+          {...stylex.props(styles.listRow, styles.listRowPassive)}
         >
-          <span {...stylex.props(styles.optionLead, styles.optionLeadPassive)}>
-            <Clock size={13} {...stylex.props(styles.iconSlot)} aria-hidden="true" />
+          <span {...stylex.props(styles.listLead, styles.listLeadPassive)}>
+            <Clock size={13} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
           </span>
-          <span {...stylex.props(styles.optionBody)}>
-            <span {...stylex.props(styles.optionTitleRow)}>
-              <span {...stylex.props(styles.optionLabel, styles.optionLabelPassive)}>
-                {t('projectMode.card.skipForNow', 'Not now')}
-              </span>
-            </span>
+          <span {...stylex.props(styles.listBody)}>
+            <span {...stylex.props(styles.listLabel)}>{skipLabel}</span>
           </span>
         </button>
       ) : null}
@@ -531,9 +568,9 @@ export function CoordinatorDecisionOptionsList({
 }
 
 /**
- * Bubble-aligned equal-hierarchy decision options beneath a coordinator bubble.
- * Never repeats the bubble's title, summary, or task/PR chips when attached to a
- * bubble (`hasBubbleBody`), and collapses into a compact 1-line receipt once settled.
+ * Quick replies beneath a coordinator bubble. Never repeats the bubble's prose
+ * when attached to one (`hasBubbleBody`); once a choice is made it settles into
+ * a one-line receipt, and the whole receipt toggles the options back open.
  */
 export function CoordinatorProactiveCard({
   card,
@@ -599,7 +636,7 @@ export function CoordinatorProactiveCard({
         isBusy: false,
         isMuted: true,
         statusLabel: t('projectMode.card.statusSkipped', 'Skipped'),
-        actionTitle: t('projectMode.card.skipForNow', 'Not now'),
+        actionTitle: null,
       };
     }
     return null;
@@ -666,6 +703,10 @@ export function CoordinatorProactiveCard({
     void onDismiss?.();
   };
 
+  const toggleLabel = isCollapsed
+    ? t('projectMode.card.expandDetails', 'Show options')
+    : t('projectMode.card.collapseDetails', 'Collapse options');
+
   return (
     <div
       aria-hidden={shouldHideCard}
@@ -691,58 +732,45 @@ export function CoordinatorProactiveCard({
           data-coordinator-card-superseded={shouldHideCard ? '' : undefined}
           data-coordinator-card-dismissed={isCardDismissed ? '' : undefined}
         >
-          <div
-            aria-hidden={!isCollapsed}
-            inert={!isCollapsed}
-            {...stylex.props(styles.collapseGrid, isCollapsed && styles.collapseGridOpen)}
-          >
-            <div {...stylex.props(styles.collapseInner)}>
-              {activeSummary ? (
-                <div {...stylex.props(styles.collapsedBar)} data-coordinator-card-summary-bar="">
-                  <div {...stylex.props(styles.collapsedMain)}>
-                    <span
-                      {...stylex.props(
-                        styles.collapsedStatusIcon,
-                        activeSummary.isMuted && styles.collapsedStatusIconMuted
-                      )}
-                    >
-                      {activeSummary.isBusy ? (
-                        <Spinner {...stylex.props(styles.spinner)} />
-                      ) : activeSummary.isMuted ? (
-                        <Clock size={12} {...stylex.props(styles.iconSlot)} aria-hidden="true" />
-                      ) : (
-                        <Check size={12} {...stylex.props(styles.iconSlot)} aria-hidden="true" />
-                      )}
-                    </span>
-                    <span {...stylex.props(styles.collapsedStatusLabel)}>
-                      {activeSummary.statusLabel}
-                    </span>
-                    {!activeSummary.isMuted ? (
-                      <span
-                        title={activeSummary.actionTitle}
-                        {...stylex.props(
-                          styles.collapsedActionTitle,
-                          activeSummary.isMuted && styles.collapsedActionTitleMuted
-                        )}
-                      >
-                        {activeSummary.actionTitle}
-                      </span>
-                    ) : null}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setManualExpanded(true)}
-                    title={t('projectMode.card.expandDetails', 'Show options')}
-                    aria-label={t('projectMode.card.expandDetails', 'Show options')}
-                    data-coordinator-card-expand=""
-                    {...stylex.props(styles.expandToggleBtn)}
-                  >
-                    <ChevronDown size={13} aria-hidden="true" />
-                  </button>
-                </div>
+          {activeSummary ? (
+            <button
+              type="button"
+              aria-expanded={!isCollapsed}
+              title={toggleLabel}
+              onClick={() => setManualExpanded((prev) => !prev)}
+              data-coordinator-card-summary-bar=""
+              data-coordinator-card-expand={isCollapsed ? '' : undefined}
+              data-coordinator-card-collapse={isCollapsed ? undefined : ''}
+              {...stylex.props(styles.receipt)}
+            >
+              <span
+                {...stylex.props(
+                  styles.receiptMark,
+                  activeSummary.isBusy && styles.receiptMarkBusy,
+                  activeSummary.isMuted && styles.receiptMarkMuted
+                )}
+              >
+                {activeSummary.isBusy ? (
+                  <Spinner label={null} {...stylex.props(styles.spinner)} />
+                ) : activeSummary.isMuted ? (
+                  <Clock size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                ) : (
+                  <Check size={11} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                )}
+              </span>
+              <span {...stylex.props(styles.receiptStatus)}>{activeSummary.statusLabel}</span>
+              {activeSummary.actionTitle ? (
+                <span title={activeSummary.actionTitle} {...stylex.props(styles.receiptTitle)}>
+                  {activeSummary.actionTitle}
+                </span>
               ) : null}
-            </div>
-          </div>
+              <ChevronDown
+                size={13}
+                aria-hidden="true"
+                {...stylex.props(styles.receiptChevron, !isCollapsed && styles.receiptChevronOpen)}
+              />
+            </button>
+          ) : null}
 
           <div
             aria-hidden={isCollapsed}
@@ -750,56 +778,20 @@ export function CoordinatorProactiveCard({
             {...stylex.props(styles.collapseGrid, !isCollapsed && styles.collapseGridOpen)}
           >
             <div {...stylex.props(styles.collapseInner)}>
-              {activeSummary ? (
-                <div {...stylex.props(styles.optionsHeaderRow)}>
-                  <button
-                    type="button"
-                    onClick={() => setManualExpanded(false)}
-                    title={t('projectMode.card.collapseDetails', 'Collapse options')}
-                    aria-label={t('projectMode.card.collapseDetails', 'Collapse options')}
-                    data-coordinator-card-collapse=""
-                    {...stylex.props(styles.expandToggleBtn)}
-                  >
-                    <ChevronUp size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              ) : null}
-              <CoordinatorDecisionOptionsList
-                actions={card.actions}
-                inFlightId={inFlightId}
-                onSelectAction={onExecuteAction ? handleActionClick : undefined}
-                onSkipForNow={activeSummary === null && onDismiss ? handleDismissClick : undefined}
-              />
+              <div {...stylex.props(styles.collapsePad)}>
+                <CoordinatorDecisionOptionsList
+                  actions={card.actions}
+                  inFlightId={inFlightId}
+                  onSelectAction={onExecuteAction ? handleActionClick : undefined}
+                  onSkipForNow={
+                    activeSummary === null && onDismiss ? handleDismissClick : undefined
+                  }
+                />
+              </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-export function CoordinatorBubbleActionBar({
-  actions,
-  onExecuteAction,
-}: {
-  actions: readonly ResolvedCoordinatorAction[];
-  onExecuteAction?: (action: CoordinatorActionSpec) => Promise<void> | void;
-}) {
-  if (actions.length === 0) return null;
-  return (
-    <div {...stylex.props(styles.legacyRow)} data-coordinator-action-bar="">
-      {actions.map(({ spec, displayLabel }) => (
-        <button
-          key={spec.id}
-          type="button"
-          onClick={() => {
-            void onExecuteAction?.(spec);
-          }}
-          {...stylex.props(styles.legacyButton)}
-        >
-          <span {...stylex.props(styles.labelTruncate)}>{displayLabel}</span>
-        </button>
-      ))}
     </div>
   );
 }

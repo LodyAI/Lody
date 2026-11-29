@@ -16,6 +16,8 @@ import { useTranslation } from 'react-i18next';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { Tooltip } from '@/ui/armed-overlays';
 
+const QUOTE_BAR = `color-mix(in oklab, transparent, ${colors.accent} 70%)`;
+
 const styles = stylex.create({
   composerBanner: {
     display: 'flex',
@@ -27,13 +29,13 @@ const styles = stylex.create({
     maxWidth: '100%',
     overflow: 'hidden',
     paddingBlock: space[1.5],
-    paddingInline: space[2],
+    paddingInlineStart: space[3],
+    paddingInlineEnd: space[1.5],
     marginBottom: space[1.5],
     borderRadius: radius.medium,
+    cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
-    borderLeftWidth: 2,
-    borderLeftStyle: 'solid',
-    borderLeftColor: colors.accent,
+    boxShadow: `inset 2px 0 0 ${QUOTE_BAR}`,
   },
   composerBannerMain: {
     display: 'flex',
@@ -96,14 +98,17 @@ const styles = stylex.create({
     minWidth: 0,
     maxWidth: 'min(100%, 26rem)',
     overflow: 'hidden',
-    paddingBlock: 4,
-    paddingInline: space[2],
+    paddingBlock: 3,
+    paddingInlineStart: 10,
+    paddingInlineEnd: space[1.5],
     borderWidth: 0,
-    borderLeftWidth: 2,
-    borderLeftStyle: 'solid',
-    borderLeftColor: colors.accent,
     borderRadius: radius.small,
-    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    backgroundColor: {
+      default: colors.wellBackground,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 8%)`,
+    },
+    boxShadow: `inset 2px 0 0 ${QUOTE_BAR}`,
+    fontFamily: 'inherit',
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -141,13 +146,10 @@ const styles = stylex.create({
     flexShrink: 0,
     height: 28,
     marginTop: 4,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.raised,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: shadow.popover,
     overflow: 'hidden',
     opacity: {
       default: 0,
@@ -199,8 +201,9 @@ const styles = stylex.create({
     paddingInline: space[2],
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
     color: colors.accent,
+    fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 500,

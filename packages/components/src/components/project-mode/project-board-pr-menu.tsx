@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { radius, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import {
   getSessionPullRequestLegacyFields,
@@ -54,26 +54,35 @@ import { openExternalUrl } from '@/lib/native-browser';
 import { getDurationSinceMs, getPerformanceNowMs } from '@/lib/posthog-analytics';
 import { toast } from '@/lib/toast';
 import { Menu } from '@/ui/menu';
+import { themeColors } from '../../style/theme-colors.stylex';
 
 const styles = stylex.create({
   prButton: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: space[1],
+    gap: 5,
     flexShrink: 0,
-    paddingBlock: space[1],
-    paddingInline: space[2],
+    height: 22,
+    paddingInlineStart: 6,
+    paddingInlineEnd: 5,
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: radius.full,
     backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
     color: colors.label,
+    fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
   },
-  prStatus: { color: colors.secondaryLabel },
-  prMergeable: { color: colors.success },
+  prNumber: { fontWeight: 500 },
+  prStatus: { fontWeight: 500 },
+  prOpen: { color: themeColors.githubOpen },
+  prMerged: { color: themeColors.githubMerged },
+  prClosed: { color: themeColors.githubClosed },
+  prDraft: { color: themeColors.githubDraft },
+  prFailing: { color: colors.destructive },
+  prPending: { color: colors.warning },
   chevron: { flexShrink: 0, color: colors.tertiaryLabel },
   spinner: { width: '14px', height: '14px', flexShrink: 0 },
 });
@@ -178,9 +187,33 @@ export function ProjectBoardPrMenu({
     : pr.readiness === 'y' && pr.status !== 'merged' && pr.status !== 'closed';
 
   const statusMeta = PR_STATUS_META[effectiveStatus] ?? PR_STATUS_META.open;
-  const statusText = isMergeable
-    ? t('sessions.pr.mergeable', 'Mergeable')
-    : t(statusMeta.labelKey, statusMeta.labelFallback);
+  const isLiveOpen = effectiveStatus === 'open' || effectiveStatus === 'draft';
+  const hasConflict = isLiveOpen && (mergeKind === 'conflict' || pr.state?.m === 'd');
+  const ciFailing = isLiveOpen && (pr.state?.s === 'f' || pr.state?.s === 'e');
+  const ciPending = isLiveOpen && pr.state?.s === 'p';
+  const statusText = hasConflict
+    ? t('projectMode.board.prConflictShort', 'Conflict')
+    : ciFailing
+      ? t('projectMode.board.ciFailShort', 'CI failed')
+      : isMergeable
+        ? t('sessions.pr.mergeable', 'Mergeable')
+        : ciPending
+          ? t('projectMode.board.ciPendingShort', 'CI running')
+          : t(statusMeta.labelKey, statusMeta.labelFallback);
+  const statusTone =
+    hasConflict || ciFailing
+      ? styles.prFailing
+      : isMergeable
+        ? styles.prOpen
+        : ciPending
+          ? styles.prPending
+          : effectiveStatus === 'merged'
+            ? styles.prMerged
+            : effectiveStatus === 'closed'
+              ? styles.prClosed
+              : effectiveStatus === 'draft'
+                ? styles.prDraft
+                : styles.prOpen;
   const repoShortName = repoFullName.split('/')[1]?.trim() || repoFullName;
   const baseNumberLabel = prNumber !== null ? `#${prNumber}` : 'PR';
   const numberLabel =
@@ -362,10 +395,8 @@ export function ProjectBoardPrMenu({
         ) : (
           <SessionPrIcon prStatus={effectiveStatus} prCiState={pr.ci} />
         )}
-        <span>{numberLabel}</span>
-        <span {...stylex.props(styles.prStatus, isMergeable && styles.prMergeable)}>
-          {statusText}
-        </span>
+        <span {...stylex.props(styles.prNumber)}>{numberLabel}</span>
+        <span {...stylex.props(styles.prStatus, statusTone)}>{statusText}</span>
         <ChevronDown size={12} aria-hidden="true" {...stylex.props(styles.chevron)} />
       </Menu.Trigger>
       <Menu.Content align="end">

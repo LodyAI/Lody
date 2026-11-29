@@ -20,8 +20,8 @@ import { CoordinatorProactiveCard } from '../src/components/project-mode/coordin
 import { COORDINATOR_CARD_DISMISSED_ACTION_ID } from '../src/components/project-mode/coordinator-action-engine';
 import { CoordinatorConversationPreviewProvider } from '../src/components/project-mode/coordinator-conversation';
 import {
-  CoordinatorNeedsYouHeaderButton,
   CoordinatorNeedsYouIslandBanner,
+  NEEDS_YOU_PEEK_MS,
   useCoordinatorNeedsYouController,
 } from '../src/components/project-mode/coordinator-needs-you-island';
 import {
@@ -316,6 +316,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     await initI18n('zh_CN');
     const sentPrompts: string[] = [];
     const prefilledPrompts: string[] = [];
+    const openedSessions: string[] = [];
     const prs = [
       {
         url: 'https://github.com/LodyAI/Lody/pull/3270',
@@ -443,7 +444,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             accepted: [],
           },
           getSessionHref: (id) => `#${id}`,
-          onOpenSession: () => undefined,
+          onOpenSession: (id) => openedSessions.push(id),
           onSendCoordinatorPrompt: (prompt) => sentPrompts.push(prompt),
           onPrefillCoordinatorPrompt: (prompt) => prefilledPrompts.push(prompt),
           onAcceptTasks: () => undefined,
@@ -472,6 +473,16 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(sentPrompts[0]).toContain('[workItemId=wi-prop-1]');
     expect(prefilledPrompts[0]).toContain('T1 拆分认证中间件重构');
     expect(prefilledPrompts[0]).toContain('[workItemId=wi-prop-1]');
+
+    const reviewCard = container!.querySelector('[data-project-task-card="sess-multi-pr"]');
+    expect(reviewCard?.textContent).toContain('5 个仓库 PR 均已通过 CI 并处于可合并状态。');
+    const reviewTitle = Array.from(reviewCard!.querySelectorAll('button')).find(
+      (b) => b.textContent === '多仓库协议统一升级'
+    );
+    await act(async () => {
+      reviewTitle!.click();
+    });
+    expect(openedSessions).toEqual(['sess-multi-pr']);
   });
 
   it('opens the Coordinator Triggers & Integrations Hub with rounded brand cards and GitHub configurator', async () => {
@@ -581,7 +592,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(cleared).toBe(true);
   });
 
-  it('aggregates unresolved decisions in the Header Needs-You Dynamic Island, navigates prev/next, skips items, and submits custom replies quoting the original bubble', async () => {
+  it('rests the Needs-You island as a capsule, expands it to resolve decisions, and springs it open only for decisions that arrive later', async () => {
     await initI18n('zh_CN');
     const jumpedTurns: string[] = [];
     const dismissedBubbles: Array<{ turnId: string; bubbleId: string }> = [];
@@ -663,7 +674,6 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       return React.createElement(
         'div',
         null,
-        React.createElement(CoordinatorNeedsYouHeaderButton, { controller }),
         React.createElement(CoordinatorNeedsYouIslandBanner, {
           controller,
           onJumpToTurn: (turnId) => {
@@ -697,6 +707,44 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             },
           },
           'sync-dismiss'
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-test-append-q3': '',
+            onClick: () => {
+              setHistory((prev) => [
+                ...prev,
+                {
+                  id: 'turn-q3',
+                  role: 'assistant',
+                  timestamp: '2026-11-28T10:10:00.000Z',
+                  finished: true,
+                  items: [
+                    {
+                      type: 'coordinator_message',
+                      id: 'b-q3',
+                      body: '发布分支已经切好，要现在推送 TestFlight 吗？',
+                      card: {
+                        kind: 'decision',
+                        title: '推送 TestFlight',
+                        actions: [
+                          {
+                            id: 'act-push',
+                            label: '现在推送',
+                            tone: 'primary',
+                            intent: { kind: 'coordinator_prompt', prompt: '现在推送', mode: 'send' },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                } as unknown as SessionHistory,
+              ]);
+            },
+          },
+          'append-q3'
         )
       );
     }
@@ -729,32 +777,24 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       );
     });
 
-    const headerBtn = container!.querySelector<HTMLButtonElement>(
-      '[data-coordinator-needs-you-btn]'
-    );
-    expect(headerBtn).not.toBeNull();
-    expect(headerBtn!.textContent).toContain('需要你的任务');
-    expect(headerBtn!.textContent).toContain('2');
+    const capsule = () =>
+      container!.querySelector<HTMLButtonElement>('[data-coordinator-needs-you-btn]');
+    expect(capsule()).not.toBeNull();
+    expect(capsule()!.textContent).toContain('2 件事等你');
+    expect(container!.querySelector('[data-coordinator-needs-you-peek]')).toBeNull();
     expect(container!.querySelector('[data-coordinator-needs-you-island]')).toBeNull();
 
     await act(async () => {
-      headerBtn!.click();
+      capsule()!.click();
     });
 
     const island = container!.querySelector('[data-coordinator-needs-you-island]');
     expect(island).not.toBeNull();
+    expect(capsule()).toBeNull();
     expect(island!.textContent).toContain('1 / 2');
     expect(island!.querySelector('[data-coordinator-island-quote]')?.textContent).toContain(
       '三位交叉核对后的共识是：先让已经做好的八语内容在生产可访问'
     );
-
-    const jumpBtn = Array.from(island!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('定位原文')
-    );
-    await act(async () => {
-      jumpBtn?.click();
-    });
-    expect(jumpedTurns).toEqual(['turn-q1']);
 
     const nextBtn = island!.querySelector<HTMLButtonElement>('button[aria-label="下一个"]');
     await act(async () => {
@@ -771,8 +811,10 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       container!.querySelector<HTMLButtonElement>('[data-test-apply-dismiss-q2]')!.click();
     });
     expect(dismissedBubbles).toEqual([{ turnId: 'turn-q2', bubbleId: 'b-q2' }]);
-    expect(headerBtn!.textContent).toContain('1');
-    expect(island!.textContent).toContain('1 / 1');
+    expect(island!.textContent).not.toContain('/ 2');
+    expect(island!.querySelector('[data-coordinator-island-quote]')?.textContent).toContain(
+      '三位交叉核对后的共识是'
+    );
 
     const textarea = island!.querySelector<HTMLTextAreaElement>('textarea');
     expect(textarea).not.toBeNull();
@@ -801,5 +843,29 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         feedback: 'main 分支已经有多语言了不是吗',
       },
     ]);
+
+    const jumpBtn = Array.from(island!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('定位原文')
+    );
+    await act(async () => {
+      jumpBtn!.click();
+    });
+    expect(jumpedTurns).toEqual(['turn-q1']);
+    expect(container!.querySelector('[data-coordinator-needs-you-island]')).toBeNull();
+    expect(capsule()!.textContent).toContain('1 件事等你');
+
+    vi.useFakeTimers();
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-test-append-q3]')!.click();
+    });
+    const peek = container!.querySelector('[data-coordinator-needs-you-peek]');
+    expect(peek?.textContent).toContain('发布分支已经切好，要现在推送 TestFlight 吗？');
+
+    await act(async () => {
+      vi.advanceTimersByTime(NEEDS_YOU_PEEK_MS);
+    });
+    expect(container!.querySelector('[data-coordinator-needs-you-peek]')).toBeNull();
+    expect(capsule()!.textContent).toContain('2 件事等你');
+    vi.useRealTimers();
   });
 });
