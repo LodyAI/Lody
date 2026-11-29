@@ -7,10 +7,17 @@ import { withHistoryPort } from '../../../tests/history-port-fixture';
 import {
   ScheduleCommandSchema,
   ScheduleDefinitionSchema,
+  getMachineRoomId,
+  getSessionRoomId,
+  getWorkspaceFlockDocId,
   nextScheduleSlot,
   scheduleProposalRuleToTrigger,
+  workspaceFlockKeys,
+  type MachineId,
   type ScheduleCommand,
   type ScheduleRepositoryPort,
+  type SessionId,
+  type WorkspaceId,
 } from '@lody/shared';
 import {
   parseScheduleEvery,
@@ -781,5 +788,101 @@ describe('proposing a change to an existing schedule', () => {
     })) as { schedule: { prompt: string }; truncated: { promptCharsOmitted: number } };
     expect(shown.schedule.prompt).toBe(longPrompt);
     expect(shown.truncated.promptCharsOmitted).toBe(0);
+  });
+
+  it('canonicalizes Role @slugs, machine/agent names and Session mentions on schedule proposals', async () => {
+    const h = await fixture();
+    const sessionUuid = '480dd67d-92d3-441a-a5c1-95350c593042' as SessionId;
+    const roleUuid = '88776655-4433-4221-8111-aabbccddeeff';
+    const metaRows = new Map<string, { meta: Record<string, unknown> }>([
+      [
+        getSessionRoomId('session' as SessionId),
+        {
+          meta: {
+            id: 'session',
+            userId: 'owner',
+            machineId: 'machine',
+            processingUserMsgId: 'turn',
+          },
+        },
+      ],
+      [
+        getSessionRoomId(sessionUuid),
+        {
+          meta: {
+            id: sessionUuid,
+            userId: 'owner',
+            machineId: 'machine',
+            agentConfigId: 'agent',
+            title: 'Release Sync',
+            createdAt: 1,
+          },
+        },
+      ],
+      [
+        getMachineRoomId('machine' as MachineId),
+        {
+          meta: {
+            id: 'machine',
+            name: 'Studio Box',
+            ownerUserId: 'owner',
+            protocolCapabilities: { schedules: 2 },
+          },
+        },
+      ],
+    ]);
+    (h.context.manager.repo as unknown as Record<string, unknown>).getDocMeta = async (
+      id: string
+    ) => metaRows.get(id);
+    (h.context.manager.repo as unknown as Record<string, unknown>).getMeta = () => ({
+      scan: async () => [...metaRows.keys()].map((id) => ({ key: ['e', id], value: true })),
+    });
+    const workspaceFlock = await h.context.manager.repo.openFlockDoc(
+      getWorkspaceFlockDocId('workspace' as WorkspaceId)
+    );
+    workspaceFlock.flock.set(workspaceFlockKeys.agentRole(roleUuid as never), {
+      v: 1,
+      id: roleUuid,
+      ownerUserId: 'owner',
+      visibility: 'private',
+      name: 'Nightly Auditor',
+      machineId: 'machine',
+      agentConfigId: 'agent',
+      runConfig: { modeId: 'safe' },
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    h.context.requesterSessionId = 'session' as never;
+    const req = {
+      action: 'propose' as const,
+      requestId: 'human-selectors',
+      title: 'Audit nightly',
+      prompt: 'Audit recent commits.',
+      rule: { kind: 'daily' as const, hour: 8, minute: 30 },
+      destination: { kind: 'existing_session' as const, sessionId: '480dd67d' },
+      target: {
+        agentRoleId: '@Nightly-Auditor',
+        machineId: 'Studio Box',
+      },
+    };
+    await expect(executeScheduleCommand(h.context, req)).resolves.toMatchObject({
+      ok: true,
+      pending: true,
+    });
+    await expect(executeScheduleCommand(h.context, req)).resolves.toMatchObject({
+      ok: true,
+      pending: true,
+    });
+    const card = h.history().find((entry) => entry.id === 'schedule-proposal-human-selectors');
+    expect(card?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'schedule_proposal',
+      meta: {
+        destination: { kind: 'existing_session', sessionId: sessionUuid },
+        target: { agentRoleId: roleUuid, machineId: 'machine' },
+      },
+    });
   });
 });

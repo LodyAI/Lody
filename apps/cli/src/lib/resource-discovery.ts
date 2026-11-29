@@ -17,6 +17,13 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import type { RateLimit } from 'acp-extension-core';
+import {
+  formatDidYouMeanSuffix,
+  resolveMcpAgentConfigSelection,
+  resolveMcpAgentRoleSelection,
+  resolveMcpMachineSelection,
+  type TurnMentionLookup,
+} from '@/mcp/entity-selector';
 import { mapWithConcurrency } from './bounded-concurrency';
 import type { MachinePresenceView } from './loro/doc';
 import {
@@ -57,6 +64,7 @@ export type DiscoverySource = {
   userId: string;
   /** Undefined means there is no active Turn selection to report. */
   selectedMcpServerIds?: readonly string[];
+  turnMentions?: TurnMentionLookup;
   catalogReadiness?(): {
     metadata: boolean;
     workspace: boolean;
@@ -115,18 +123,20 @@ export class ResourceDiscovery {
     const visible: MachineMeta[] = [];
     for (const machine of await this.source.machines())
       if (await this.source.canAccess(machine.id)) visible.push(machine);
-    const exact = visible.find((machine) => machine.id === selector);
-    if (exact) return exact.id;
-    const matches = visible.filter((machine) => machine.name === selector);
-    if (matches.length !== 1)
-      throw new Error(
-        matches.length
-          ? 'Machine name is ambiguous; use its stable id.'
-          : 'Machine not found or not readable.'
-      );
-    const match = matches[0];
-    if (!match) throw new Error('Machine not found or not readable.');
-    return match.id;
+    try {
+      const resolved = resolveMcpMachineSelection(selector, visible);
+      if (resolved) return resolved.id;
+    } catch (error) {
+      if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS') {
+        throw new Error('Machine name is ambiguous; use its stable id.');
+      }
+      throw error;
+    }
+    const hints = formatDidYouMeanSuffix(
+      selector,
+      visible.map((machine) => ({ id: machine.id, name: machine.name }))
+    );
+    throw new Error(`Machine not found or not readable.${hints}`);
   }
 
   private catalogSyncing(resource: DiscoveryResource): boolean {
@@ -321,17 +331,27 @@ export class ResourceDiscovery {
     query = ResourceListSchemas[resource].parse(query);
     if (query.kind === 'github' && query.machineId)
       throw new Error('GitHub repository catalog entries are not bound to a machine.');
-    const rows = (await this.rows(resource, query)).filter(
+    let effectiveMachineId = query.machineId;
+    if (effectiveMachineId && resource !== 'mcp') {
+      const visible: MachineMeta[] = [];
+      for (const machine of await this.source.machines())
+        if (await this.source.canAccess(machine.id)) visible.push(machine);
+      const resolvedMachine = resolveMcpMachineSelection(effectiveMachineId, visible);
+      if (resolvedMachine) effectiveMachineId = resolvedMachine.id;
+    }
+    const effectiveQuery =
+      effectiveMachineId !== query.machineId ? { ...query, machineId: effectiveMachineId } : query;
+    const rows = (await this.rows(resource, effectiveQuery)).filter(
       (row) =>
         matchesDiscoveryQuery(
-          query.query,
+          effectiveQuery.query,
           row.id,
           row.name,
           row.description,
           typeof row.rootPath === 'string' ? row.rootPath : undefined
         ) &&
-        (!query.machineId || row.machineId === query.machineId) &&
-        (!query.onlineStatus || row.onlineStatus === query.onlineStatus)
+        (!effectiveQuery.machineId || row.machineId === effectiveQuery.machineId) &&
+        (!effectiveQuery.onlineStatus || row.onlineStatus === effectiveQuery.onlineStatus)
     );
     const page = discoveryPage(
       rows,
@@ -380,13 +400,82 @@ export class ResourceDiscovery {
   }
 
   async get(resource: 'agent_config' | 'agent_role', id: string, machineId?: string) {
-    const rows = (await this.rows(resource, machineId ? { machineId } : {}, id)).filter(
-      (candidate) => candidate.id === id
+    let resolvedMachineId = machineId;
+    const visibleMachines: MachineMeta[] = [];
+    for (const machine of await this.source.machines())
+      if (await this.source.canAccess(machine.id)) visibleMachines.push(machine);
+    if (resolvedMachineId) {
+      const resolved = resolveMcpMachineSelection(resolvedMachineId, visibleMachines);
+      if (resolved) resolvedMachineId = resolved.id;
+    }
+
+    let resolvedId = id;
+    let preferredMachineId: string | undefined;
+    if (resource === 'agent_role') {
+      const readableRoles = (await this.source.roles()).filter((role) =>
+        canReadAgentRole(role, this.source.userId)
+      );
+      if (!readableRoles.some((role) => role.id === id)) {
+        try {
+          const matched = await resolveMcpAgentRoleSelection({
+            agentRoleSelector: id,
+            ...(resolvedMachineId ? { agentRoleMachineSelector: resolvedMachineId } : {}),
+            roleCatalog: new Map(readableRoles.map((role) => [role.id, role])),
+            requesterUserId: this.source.userId,
+            machines: visibleMachines,
+            turnMentions: this.source.turnMentions,
+          });
+          resolvedId = matched.role.id;
+          preferredMachineId = matched.explicitOrImpliedMachineId;
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === 'AGENT_ROLE_MACHINE_REQUIRED') {
+            const byNameOrPrefix = readableRoles.filter(
+              (role) => role.name === id || role.id.startsWith(id)
+            );
+            if (byNameOrPrefix.length === 1) resolvedId = byNameOrPrefix[0]!.id;
+          } else if (code === 'AGENT_ROLE_AMBIGUOUS') {
+            throw error;
+          } else if (this.catalogSyncing(resource)) {
+            throw new CatalogSyncingError();
+          } else {
+            const hints = formatDidYouMeanSuffix(
+              id,
+              readableRoles.map((role) => ({ id: role.id, name: role.name }))
+            );
+            throw new Error(
+              `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${hints}`
+            );
+          }
+        }
+      }
+    }
+
+    const allRows = await this.rows(
+      resource,
+      resolvedMachineId ? { machineId: resolvedMachineId } : {},
+      resource === 'agent_role' ? resolvedId : undefined
     );
-    const [row] = rows;
+    if (resource === 'agent_config' && !allRows.some((candidate) => candidate.id === resolvedId)) {
+      const resolvedConfig = resolveMcpAgentConfigSelection(
+        resolvedId,
+        allRows as unknown as AgentConfigMeta[]
+      );
+      if (resolvedConfig) resolvedId = resolvedConfig.id;
+    }
+    const rows = allRows.filter((candidate) => candidate.id === resolvedId);
+    const [firstRow] = rows;
+    const row =
+      (preferredMachineId
+        ? rows.find((candidate) => candidate.machineId === preferredMachineId)
+        : undefined) ?? firstRow;
     if (!row) {
       if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
-      throw new Error('RESOURCE_NOT_FOUND: resource does not exist or is not readable.');
+      const hints = formatDidYouMeanSuffix(
+        id,
+        allRows.map((candidate) => ({ id: candidate.id, name: candidate.name }))
+      );
+      throw new Error(`RESOURCE_NOT_FOUND: resource does not exist or is not readable.${hints}`);
     }
     // A Role on several machines has one row per machine; all are returned.
     return {

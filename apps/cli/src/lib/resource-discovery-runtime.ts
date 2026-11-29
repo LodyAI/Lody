@@ -27,6 +27,7 @@ import { readMachineLocalProjects } from './local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from './workspace';
 import { listWorkspaceMcpCatalog } from './workspace-mcp-store';
 import { ResourceDiscovery } from './resource-discovery';
+import type { TurnMentionLookup } from '@/mcp/entity-selector';
 import { getCliPlatformKind } from './cli-platform';
 import { getDaemonWorkspace, getSessionCommandEnvironment } from './session-command-environment';
 
@@ -38,6 +39,7 @@ export async function createResourceDiscovery(args: {
   workspaceId: WorkspaceId;
   delegatedRequester?: DelegatedSessionRequester;
   selectedMcpServerIds?: readonly string[];
+  turnMentions?: TurnMentionLookup;
   offline?: boolean;
   requireFreshCatalogs?: boolean;
   initialCatalogWaitMs?: number;
@@ -106,6 +108,7 @@ export async function createResourceDiscovery(args: {
     workspaceId,
     userId: args.delegatedRequester?.userId ?? auth.userId,
     selectedMcpServerIds: args.selectedMcpServerIds,
+    turnMentions: args.turnMentions,
     machines: async () => {
       await baseline(undefined);
       return (await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)).map(

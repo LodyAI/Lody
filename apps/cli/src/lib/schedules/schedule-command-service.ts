@@ -10,11 +10,15 @@ import {
   getScheduleRoomId,
   getServerNow,
   getSessionRoomId,
+  getWorkspaceFlockDocId,
   isLoroRepoDocDeleted,
+  isMachineDocRoomId,
+  listWorkspaceAgentRoles,
   machineSupportsSchedulesProtocol,
   ScheduleRuntimeRowSchema,
   previewSchedule,
   readMachineFlockRowsFromFlock,
+  readWorkspaceFlockRowsFromFlock,
   ScheduleCommandSchema,
   scheduleContentRevision,
   scheduleProposalRuleToRecurrence,
@@ -29,12 +33,32 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
-import { ensureWorkspaceMetaSynced, type AuthContext } from '../command-runtime';
+import {
+  ensureWorkspaceMetaSynced,
+  listAliveDocMetas,
+  listAliveSessionMetas,
+  type AuthContext,
+} from '../command-runtime';
 import type { LoroDocumentManager } from '../loro/doc';
 import type { WorkspaceSummary } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
-import { readMergedAgentConfigById } from '../agent-config-machine-flock';
-import { publishScheduleEditProposal, publishScheduleProposal } from './schedule-proposal';
+import { listMergedAgentConfigs, readMergedAgentConfigById } from '../agent-config-machine-flock';
+import {
+  createMcpSessionResolver,
+  createSessionTurnMentionLookup,
+  formatAgentConfigNotFoundMessage,
+  formatLocalProjectNotFoundMessage,
+  formatMachineNotFoundMessage,
+  resolveMcpAgentConfigSelection,
+  resolveMcpAgentRoleSelection,
+  resolveMcpLocalProjectSelection,
+  resolveMcpMachineSelection,
+} from '@/mcp/entity-selector';
+import {
+  publishScheduleEditProposal,
+  publishScheduleProposal,
+  type ScheduleProposalDraft,
+} from './schedule-proposal';
 import {
   destinationSessionProblem,
   scheduleDestinationSessionId,
@@ -146,6 +170,150 @@ export async function executeScheduleCommand(
     scheduleProposalRuleToTrigger(command.rule, getServerNow());
     validateSchedulePrompt(command.prompt);
     const channel = await proposalChannel(requesterSessionId);
+    const canonicalizeProposalDraft = async (
+      draft: ScheduleProposalDraft
+    ): Promise<ScheduleProposalDraft> => {
+      if (!draft.target && draft.destination?.kind !== 'existing_session') return draft;
+      const turnMentions = createSessionTurnMentionLookup(manager, requesterSessionId);
+      const requesterRecord = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
+      const requesterMeta = requesterRecord?.meta as SessionMeta | undefined;
+      const allMachines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
+        .then((rows) => rows.map((row) => row.meta))
+        .catch(() => []);
+      const ownedMachines = allMachines.filter((machine) => machine.ownerUserId === auth.userId);
+      const listAliveSessions = () =>
+        listAliveSessionMetas(manager)
+          .then((rows) => rows.map((r) => r.meta))
+          .catch(() => []);
+
+      let destination = draft.destination;
+      if (destination?.kind === 'existing_session') {
+        const sessionResolver = createMcpSessionResolver({
+          manager,
+          workspaceId,
+          currentSessionId: requesterSessionId,
+          readSessionMeta: async (id) => {
+            const rec = await manager.repo.getDocMeta(getSessionRoomId(id));
+            return rec?.meta && !isLoroRepoDocDeleted(rec) ? (rec.meta as SessionMeta) : undefined;
+          },
+          listAliveSessions,
+          turnMentions,
+          canSuggestSession: (meta) => meta.userId === auth.userId,
+        });
+        const resolvedSessionId = await sessionResolver.resolve(destination.sessionId);
+        const foundSession = await manager.repo.getDocMeta(getSessionRoomId(resolvedSessionId));
+        if (!foundSession?.meta || isLoroRepoDocDeleted(foundSession)) {
+          const alive = await listAliveSessions();
+          if (alive.length > 0) {
+            throw await sessionResolver.buildNotFoundError(
+              destination.sessionId,
+              'Destination Session not found'
+            );
+          }
+        }
+        destination = { kind: 'existing_session', sessionId: resolvedSessionId };
+      }
+
+      let target = draft.target ? { ...draft.target } : undefined;
+      if (target?.machineId && ownedMachines.length > 0) {
+        const resolvedMachine = resolveMcpMachineSelection(target.machineId, ownedMachines);
+        if (!resolvedMachine) {
+          throw new Error(formatMachineNotFoundMessage(target.machineId, ownedMachines));
+        }
+        target.machineId = resolvedMachine.id;
+      }
+
+      if (target?.agentRoleId) {
+        const flock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+        const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock.flock));
+        if (roles.length > 0) {
+          try {
+            const roleSelection = await resolveMcpAgentRoleSelection({
+              agentRoleSelector: target.agentRoleId,
+              ...(target.machineId ? { agentRoleMachineSelector: target.machineId } : {}),
+              roleCatalog: new Map(roles.map((role) => [role.id, role])),
+              requesterUserId: auth.userId,
+              machines: allMachines,
+              turnMentions,
+            });
+            target.agentRoleId = roleSelection.role.id;
+            if (!target.machineId && roleSelection.explicitOrImpliedMachineId) {
+              target.machineId = roleSelection.explicitOrImpliedMachineId;
+            }
+          } catch (error) {
+            const code = (error as { code?: string }).code;
+            if (code === 'AGENT_ROLE_MACHINE_REQUIRED' && requesterMeta?.machineId) {
+              const fallback = await resolveMcpAgentRoleSelection({
+                agentRoleSelector: target.agentRoleId,
+                agentRoleMachineSelector: requesterMeta.machineId,
+                roleCatalog: new Map(roles.map((role) => [role.id, role])),
+                requesterUserId: auth.userId,
+                machines: allMachines,
+                turnMentions,
+              });
+              target.agentRoleId = fallback.role.id;
+            } else {
+              throw error;
+            }
+          }
+        }
+      }
+
+      const candidateMachineIds = target?.machineId
+        ? [target.machineId as MachineId]
+        : requesterMeta?.machineId
+          ? [requesterMeta.machineId]
+          : ownedMachines.map((m) => m.id);
+
+      if (target?.agentConfigId && candidateMachineIds.length > 0) {
+        const configs = await listMergedAgentConfigs(
+          manager.repo,
+          workspaceId,
+          candidateMachineIds
+        );
+        if (configs.length > 0) {
+          const resolvedConfig = resolveMcpAgentConfigSelection(target.agentConfigId, configs);
+          if (!resolvedConfig) {
+            throw new Error(formatAgentConfigNotFoundMessage(target.agentConfigId, configs));
+          }
+          target.agentConfigId = resolvedConfig.id;
+        }
+      }
+
+      if (target?.project?.kind === 'local' && candidateMachineIds.length > 0) {
+        const machineIdForProject = candidateMachineIds[0]!;
+        const flock = await manager.repo.openFlockDoc(
+          getMachineFlockDocId(workspaceId, machineIdForProject)
+        );
+        const projects = Object.values(
+          getMachineFlockLocalProjects(
+            readMachineFlockRowsFromFlock(flock.flock, { families: ['localProject'] })
+          )
+        );
+        if (projects.length > 0) {
+          const resolvedProject = resolveMcpLocalProjectSelection(
+            target.project.localProjectId,
+            projects
+          );
+          if (!resolvedProject) {
+            throw new Error(
+              formatLocalProjectNotFoundMessage(
+                target.project.localProjectId,
+                projects,
+                machineIdForProject
+              )
+            );
+          }
+          target.project = { ...target.project, localProjectId: resolvedProject.id };
+        }
+      }
+
+      return {
+        ...draft,
+        ...(destination ? { destination } : {}),
+        ...(target ? { target } : {}),
+      };
+    };
     const outcome = await publishScheduleProposal(
       channel.backend,
       {
@@ -156,7 +324,9 @@ export async function executeScheduleCommand(
         ...(command.destination ? { destination: command.destination } : {}),
         ...(command.target ? { target: command.target } : {}),
       },
-      channel.actor
+      channel.actor,
+      getServerNow,
+      canonicalizeProposalDraft
     );
     await channel.confirm();
     return { ok: true, requestId: command.requestId, enabled: false, ...outcome };
