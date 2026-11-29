@@ -14,14 +14,14 @@ Translation: current
 - **对齐 iOS 与 Android 的角色列表恢复生命周期（`CreateSessionController.swift`、`CreateSessionHostController.swift`、`SessionComposerModel.swift`、`CreateSessionRepository.kt`、`CreateSessionScreen.kt`、`ChatScreen.kt`）**：
   - *触发条件*：在 WebView 运行时仍处于 `starting`、从后台切回重连或正在同步工作区流时打开新建对话、已有会话或草稿子标签页。
   - *影响范围*：此前单次 `agentRoles` 失败会让 `roles` 在当前页面永久停留在 `nil`/`null`，而 `options` 随后通过 `live` / `READY` 事件自动恢复，导致运行配置面板只缺少角色行。
-  - *恢复与依赖边界*：未完成在线加载的角色列表会在运行时进入 `live` / `RuntimePhase.READY`、`creationOptionsChanged` / `Synced`、`agentRolesChanged` 以及用户手动点击重试时自动重拉（150 ms 防抖，无后台轮询定时器），任务归属页面或输入框并在视图/作用域销毁时取消。
+  - *恢复与依赖边界*：未完成在线加载的角色列表会在运行时进入 `live` / `RuntimePhase.READY`、`creationOptionsChanged` / `Synced`、`agentRolesChanged` 以及用户手动点击重试时自动重拉（150 ms 防抖，无后台轮询定时器），任务归属页面或输入框并在视图/作用域销毁时取消。新建对话与已有会话输入框（`CreateSessionHostController.swift`、`SessionController+Send.swift` / `SessionComposerModel.swift` 及 Android 的 `observeAgentRoles`）在收到 `creationOptionsChanged` 时即使此前已加载过角色也会重新读取，并在 150 ms 防抖窗口内锁存待刷新标记，避免机器流追平前读到的 `machineUnavailable` 长期滞留。
   - *结果与风险边界*：刷新偶发失败时保留缓存或已加载的角色列表而不重置为空；角色加载状态绝不阻塞 `canSend`，确保工作区设置流异常时仍可正常发起普通对话，且发送时仍由 `cloud-runtime` 重新校验最新 Role 记录与 `revision`。
 - **补齐明文工作区隔离的角色本地展示缓存（`CreateSessionService.swift`、`AtomicCatalogStore.kt`）**：
   - 按账号与工作区维度恢复最近一次可读角色列表（iOS `LocalStore` 的 `creation-roles:v1:` 受登出代数围栏保护；Android `AtomicCatalogStore` 的 `roles-` 限制最多 16 份快照并在账号切换或登出时清理），写入与读取均以明文工作区准入为前提，禁止加密工作区落盘明文角色数据。
   - 在 `NativeShareCoordinator.swift` 中将全局 `chat` 配置与 `roles` 预取排在最多 10 个项目的串行 `options` 读取之前，避免后台预取中途中断导致 iOS 分享扩展只有模型缓存而缺少 `roles.json`。
-- **`agentRoles` 列表读取对活跃无错的 `meta` 追平做最多 3 秒有界等待（`handlers/settings.ts`）**：
-  - 将[移动端提及追平就绪决策](2026-11-26-mobile-mention-catchup-readiness.zh.md)中的 `catchingUp.get('meta')` 有界等待扩展到只读的 `agentRoles`（`action === 'list'`），避免常规 `>= 12 ms` `meta` 导入分片让出事件循环时误报 `workspace_changed`。
-  - *基线行为与风险*：离线或报错的 `meta` 流会立即清理 `catchingUp` 并快速拒绝，不产生额外等待；角色写操作（`save` / `delete`）保持原有的即时作用域检查。
+- **`agentRoles` 列表读取对活跃无错的 `meta` 与机器流追平/首次引导做最多 3 秒有界等待（`index.ts`、`handlers/settings.ts`）**：
+  - 将机器流首次无错引导注册到 `state.catchingUp`（不标记 `unhealthy`），并将[移动端提及追平就绪决策](2026-11-26-mobile-mention-catchup-readiness.zh.md)中的有界等待扩展到只读 `agentRoles`（`action === 'list'`）的 `meta` 与机器流，避免常规 `>= 12 ms` 导入分片或 `meta` 就绪后的机器流首次引导导致误报 `workspace_changed` 或短暂将角色目标判为 `machineUnavailable`。
+  - *基线行为与风险*：离线或报错的流会立即清理 `catchingUp` 而不阻塞 `agentRoles`；角色写操作（`save` / `delete`）保持原有的即时作用域检查。
 
 ### 排除的备选方案
 
@@ -34,4 +34,4 @@ Translation: current
 - iOS 单测与原生校验：`apps/mobile/ios/packages/LodyKit/Tests/LodyKitTests/SessionComposerModelTests.swift` 与 `apps/mobile/ios/apps/ios/verification/kit/{create-session,session-roles,share}/main.swift`。
 - Android 单测：`apps/mobile/android/app/src/test/kotlin/app/lody/android/create/CreationRefreshTest.kt` 与 `apps/mobile/android/app/src/test/kotlin/app/lody/android/runtime/CreationJsonTest.kt`。
 - 局限：通过确定性宿主/JVM 测试夹具与合成运行时状态验证，未在真机实时云端弱网切换场景下重复压测。
-- Pull requests：[LodyAI/lody-ios#214](https://github.com/LodyAI/lody-ios/pull/214)、[LodyAI/lody-android#98](https://github.com/LodyAI/lody-android/pull/98)。
+- Pull requests：[LodyAI/lody-ios#214](https://github.com/LodyAI/lody-ios/pull/214)、[LodyAI/lody-android#98](https://github.com/LodyAI/lody-android/pull/98)、[LodyAI/lody-ios#222](https://github.com/LodyAI/lody-ios/pull/222)、[LodyAI/lody-android#104](https://github.com/LodyAI/lody-android/pull/104)。
