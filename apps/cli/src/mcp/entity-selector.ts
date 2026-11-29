@@ -318,22 +318,46 @@ export function createTurnMentionLookupFromReader(
   readHistory: () => Promise<SessionHistoryReader | undefined>,
   drivingTurnId?: string
 ): TurnMentionLookup {
-  let cached: Promise<readonly TurnMentionRecord[]> | undefined;
+  let cached:
+    | Promise<{
+        records: readonly TurnMentionRecord[];
+        drivingTurnUnready: boolean;
+      }>
+    | undefined;
 
-  const records = (): Promise<readonly TurnMentionRecord[]> => {
+  const load = (): Promise<{
+    records: readonly TurnMentionRecord[];
+    drivingTurnUnready: boolean;
+  }> => {
     cached ??= (async () => {
-      const history = await readHistory();
-      if (!history) return [];
+      let history: SessionHistoryReader | undefined;
+      try {
+        history = await readHistory();
+      } catch {
+        return { records: [], drivingTurnUnready: Boolean(drivingTurnId) };
+      }
+      if (!history) return { records: [], drivingTurnUnready: false };
       const turns: SessionTurn[] = [];
       const seenIds = new Set<string>();
-      if (drivingTurnId) {
+      const expectsHistoryDrivingTurn = Boolean(
+        drivingTurnId && !drivingTurnId.startsWith('inbox:')
+      );
+      let drivingTurnReadState: 'ready' | 'missing' | 'unready' = expectsHistoryDrivingTurn
+        ? 'missing'
+        : 'ready';
+      if (expectsHistoryDrivingTurn && drivingTurnId) {
         try {
           const direct = await history.readTurn(drivingTurnId);
           if (direct?.state === 'ready') {
             turns.push(direct.turn);
             seenIds.add(direct.turn.id);
+            drivingTurnReadState = 'ready';
+          } else if (direct && direct.state !== 'missing') {
+            drivingTurnReadState = 'unready';
           }
-        } catch {}
+        } catch {
+          drivingTurnReadState = 'unready';
+        }
       }
       let total = 0;
       try {
@@ -341,6 +365,7 @@ export function createTurnMentionLookupFromReader(
       } catch {
         total = 0;
       }
+      let sawOtherUserTurns = false;
       if (total > 0) {
         const start = Math.max(0, total - RECENT_MENTION_SCAN_WINDOW);
         let directory: Awaited<ReturnType<SessionHistoryReader['readDirectory']>> = [];
@@ -360,28 +385,47 @@ export function createTurnMentionLookupFromReader(
             recentUserTurnIds.push(scalar.id);
           }
         }
-        for (let idx = recentUserTurnIds.length - 1; idx >= 0; idx -= 1) {
-          const turnId = recentUserTurnIds[idx]!;
-          try {
-            const read = await history.readTurn(turnId);
-            if (read?.state === 'ready') {
-              turns.push(read.turn);
-              seenIds.add(read.turn.id);
-            }
-          } catch {}
+        sawOtherUserTurns = recentUserTurnIds.length > 0;
+        if (drivingTurnReadState === 'ready') {
+          for (let idx = recentUserTurnIds.length - 1; idx >= 0; idx -= 1) {
+            const turnId = recentUserTurnIds[idx]!;
+            try {
+              const read = await history.readTurn(turnId);
+              if (read?.state === 'ready') {
+                turns.push(read.turn);
+                seenIds.add(read.turn.id);
+              }
+            } catch {}
+          }
         }
       }
-      return collectTurnMentionRecords(turns, drivingTurnId);
+      const drivingTurnUnready =
+        drivingTurnReadState === 'unready' ||
+        (drivingTurnReadState === 'missing' && sawOtherUserTurns);
+      return {
+        records: collectTurnMentionRecords(turns, drivingTurnId),
+        drivingTurnUnready,
+      };
     })();
     return cached;
   };
+
+  const records = async (): Promise<readonly TurnMentionRecord[]> => (await load()).records;
 
   const resolveByKind = async (
     kind: 'session' | 'agent_role',
     selector: string,
     ambiguousErrorCode: 'SESSION_ID_AMBIGUOUS' | 'AGENT_ROLE_AMBIGUOUS'
   ): Promise<string | undefined> => {
-    const all = (await records()).filter(
+    const loaded = await load();
+    if (loaded.drivingTurnUnready) {
+      throw new LodyOperationStoreError(
+        'INVOKING_INPUT_NOT_READY',
+        'The invoking input is not synchronized yet. Retry this operation after synchronization.',
+        true
+      );
+    }
+    const all = loaded.records.filter(
       (record) => record.kind === kind && matchesMentionRecord(record, selector)
     );
     if (all.length === 0) return undefined;

@@ -4303,21 +4303,70 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         roleRunsElsewhere(catalogRole, currentSession.machineId)
       )
     );
-    const canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId!,
-        'session_create',
-        canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
-    );
-    if (retry) {
-      return await snapshotAcceptedCreate(retry, args.operationId!);
+    const applyValidatedTargets = (
+      targetResolved: ResolvedMcpSessionCreate,
+      targets: { machineId: MachineId; agentConfigId: string; localProjectId?: string },
+      mutableOptions?: CreateOptions
+    ): boolean => {
+      let changed = false;
+      let updated = targetResolved.input;
+      if (!targetResolved.role) {
+        if (updated.machineId && updated.machineId !== targets.machineId) {
+          updated = { ...updated, machineId: targets.machineId };
+          if (mutableOptions) mutableOptions.machine = targets.machineId;
+          changed = true;
+        }
+        if (updated.agentConfigId && updated.agentConfigId !== targets.agentConfigId) {
+          updated = { ...updated, agentConfigId: targets.agentConfigId };
+          if (mutableOptions) mutableOptions.agentConfig = targets.agentConfigId;
+          changed = true;
+        }
+      }
+      if (
+        updated.workContext?.kind === 'local' &&
+        targets.localProjectId &&
+        updated.workContext.projectId !== targets.localProjectId
+      ) {
+        updated = {
+          ...updated,
+          workContext: { ...updated.workContext, projectId: targets.localProjectId },
+        } as SessionCreateCommandInput;
+        if (mutableOptions) mutableOptions.localProject = targets.localProjectId;
+        changed = true;
+      }
+      if (changed) {
+        targetResolved.input = updated;
+      }
+      return changed;
+    };
+    let canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+    let preValidationRetryDeferred = false;
+    try {
+      const retry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId!,
+          'session_create',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (retry) {
+        return await snapshotAcceptedCreate(retry, args.operationId!);
+      }
+    } catch (error) {
+      if (
+        existingOp &&
+        error instanceof LodyOperationStoreError &&
+        error.code === 'OPERATION_ID_REUSED'
+      ) {
+        preValidationRetryDeferred = true;
+      } else {
+        throw error;
+      }
     }
-    const targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
+    let targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
     await ensureWorkspaceMetaSyncedForTargets({
       metaSynced,
       auth,
@@ -4333,6 +4382,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     bindAgentRoleCreateOptions(createOptions, resolved.role);
     createOptions.workspaceMetaPrewriteSatisfied = true;
     let effectiveDispatchConfig: ResolvedTurnDispatchConfig;
+    let targetsCanonicalizedDuringValidation = false;
     try {
       effectiveDispatchConfig = await validateSessionCreateOptions({
         auth,
@@ -4341,6 +4391,14 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         options: createOptions,
         dispatchConfig: resolved.dispatchConfig,
         skipMachineAvailabilityCheck: true,
+        onResolvedTargets: (targets) => {
+          targetsCanonicalizedDuringValidation = applyValidatedTargets(
+            resolved,
+            targets,
+            createOptions
+          );
+          targetMachineId = targets.machineId;
+        },
       });
     } catch (error) {
       if (
@@ -4358,7 +4416,26 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
           machineAccessError.retryable
         );
       }
+      if (preValidationRetryDeferred && existingOp) {
+        throwOperationIdReused(existingOp.operationId);
+      }
       throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
+    }
+    if (targetsCanonicalizedDuringValidation || preValidationRetryDeferred) {
+      canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+      const postValidationRetry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId!,
+          'session_create',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (postValidationRetry) {
+        return await snapshotAcceptedCreate(postValidationRetry, args.operationId!);
+      }
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
@@ -5494,7 +5571,7 @@ const startSessionCreateManyOperation = async (
         return { resolved: undefined, error };
       }
     });
-    const canonicalCommand = {
+    const buildBatchCanonicalCommand = () => ({
       items: expanded.map((item, index) => {
         const resolved = resolvedItems[index]?.resolved;
         return resolved
@@ -5505,19 +5582,33 @@ const startSessionCreateManyOperation = async (
           : item;
       }),
       ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-    };
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId,
-        'session_create_many',
-        canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
-    );
-    if (retry) {
-      return await withOperationStore((store) => store.snapshot(retry));
+    });
+    let canonicalCommand = buildBatchCanonicalCommand();
+    let batchPreValidationRetryDeferred = false;
+    try {
+      const retry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId,
+          'session_create_many',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (retry) {
+        return await withOperationStore((store) => store.snapshot(retry));
+      }
+    } catch (error) {
+      if (
+        existingBatchOp &&
+        error instanceof LodyOperationStoreError &&
+        error.code === 'OPERATION_ID_REUSED'
+      ) {
+        batchPreValidationRetryDeferred = true;
+      } else {
+        throw error;
+      }
     }
     await ensureWorkspaceMetaSyncedForTargets({
       metaSynced,
@@ -5531,6 +5622,7 @@ const startSessionCreateManyOperation = async (
       reason: `mcp.session_create_many:${ctx.sessionId}`,
     });
     const machineLiveness = makeMachineLivenessLookupForMcp(manager, ctx);
+    let batchTargetsCanonicalized = false;
     const validatedItems = await mapWithConcurrency(
       expanded,
       5,
@@ -5606,6 +5698,31 @@ const startSessionCreateManyOperation = async (
             options,
             dispatchConfig: resolved.dispatchConfig,
             skipMachineAvailabilityCheck: true,
+            onResolvedTargets: (targets) => {
+              let updated = resolved.input;
+              if (!resolved.role) {
+                if (updated.machineId && updated.machineId !== targets.machineId) {
+                  updated = { ...updated, machineId: targets.machineId };
+                  batchTargetsCanonicalized = true;
+                }
+                if (updated.agentConfigId && updated.agentConfigId !== targets.agentConfigId) {
+                  updated = { ...updated, agentConfigId: targets.agentConfigId };
+                  batchTargetsCanonicalized = true;
+                }
+              }
+              if (
+                updated.workContext?.kind === 'local' &&
+                targets.localProjectId &&
+                updated.workContext.projectId !== targets.localProjectId
+              ) {
+                updated = {
+                  ...updated,
+                  workContext: { ...updated.workContext, projectId: targets.localProjectId },
+                } as SessionCreateCommandInput;
+                batchTargetsCanonicalized = true;
+              }
+              resolved.input = updated;
+            },
           });
           return {
             operationItem: activeOperationItem(randomUUID() as SessionId, randomUUID(), label),
@@ -5654,6 +5771,22 @@ const startSessionCreateManyOperation = async (
         }
       }
     );
+    if (batchTargetsCanonicalized || batchPreValidationRetryDeferred) {
+      canonicalCommand = buildBatchCanonicalCommand();
+      const postBatchRetry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId,
+          'session_create_many',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (postBatchRetry) {
+        return await withOperationStore((store) => store.snapshot(postBatchRetry));
+      }
+    }
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
     await freezeInvokingAuthor(manager, requester, invoking);

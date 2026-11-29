@@ -127,10 +127,26 @@ export class ResourceDiscovery {
     const candidates = matchCandidateMachines(selector, allMachines);
     if (candidates.length === 0) return undefined;
     const visible: MachineMeta[] = [];
+    let hasUnknown = false;
     for (const machine of candidates) {
-      if (await this.source.canAccess(machine.id)) visible.push(machine);
+      try {
+        if (await this.source.canAccess(machine.id)) visible.push(machine);
+      } catch {
+        hasUnknown = true;
+      }
     }
     try {
+      if (visible.length > 1) {
+        return resolveMcpMachineSelection(selector, visible)?.id;
+      }
+      if (hasUnknown) {
+        throw Object.assign(
+          new Error(
+            'Machine authorization could not be confirmed for matching candidates; retry the request.'
+          ),
+          { code: 'SYNC_UNAVAILABLE', retryable: true }
+        );
+      }
       return resolveMcpMachineSelection(selector, visible)?.id;
     } catch (error) {
       if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS') {
@@ -458,13 +474,15 @@ export class ResourceDiscovery {
           preferredMachineId = matched.explicitOrImpliedMachineId;
         } catch (error) {
           const code = (error as { code?: string }).code;
+          const retryable = (error as { retryable?: unknown }).retryable === true;
+          if (retryable || code === 'AGENT_ROLE_AMBIGUOUS') {
+            throw error;
+          }
           if (code === 'AGENT_ROLE_MACHINE_REQUIRED') {
             const byNameOrPrefix = readableRoles.filter(
               (role) => role.name === id || role.id.startsWith(id)
             );
             if (byNameOrPrefix.length === 1) resolvedId = byNameOrPrefix[0]!.id;
-          } else if (code === 'AGENT_ROLE_AMBIGUOUS') {
-            throw error;
           } else if (this.catalogSyncing(resource)) {
             throw new CatalogSyncingError();
           } else {

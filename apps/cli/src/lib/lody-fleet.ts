@@ -1,7 +1,12 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
+import {
+  SessionActiveInvocationContextResultSchema,
+  type LodyPresenceStateMap,
+  type ManagedDaemonUpgradeOptions,
+} from '@lody/shared';
+import { LodyOperationStoreError } from '@/orchestration/operation-store';
 import { isCloudE2eeDeviceRevoked, isCloudE2eeMemberRemoved } from './cloud-e2ee-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
 import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
@@ -403,6 +408,37 @@ export class LodyFleet {
         const runtime = await this.resolveWorkspaceRuntime(message.workspaceId as WorkspaceId);
         const { executeScheduleCommand } = await import('./schedules/schedule-command-service');
         try {
+          let invokingUserId: string | undefined;
+          let invokingSourceTurnId: string | undefined;
+          if (message.requesterSessionId) {
+            const invResp = await runtime.lody.dispatchLocalMachineRpc({
+              method: 'session/get-active-invocation-context',
+              machineId: this.machineId,
+              workspaceId: message.workspaceId,
+              params: { sessionId: message.requesterSessionId as SessionId },
+            });
+            if (!invResp.ok) {
+              throw new LodyOperationStoreError('INVOKING_TURN_NOT_FOUND', invResp.error, false);
+            }
+            const inv = SessionActiveInvocationContextResultSchema.parse(invResp.result);
+            if (!inv.active) {
+              throw new LodyOperationStoreError(
+                'INVOKING_TURN_NOT_FOUND',
+                'The exact Turn driving this MCP invocation is no longer active.',
+                false
+              );
+            }
+            const activeUserId = inv.requesterUserId?.trim();
+            if (!activeUserId) {
+              throw new LodyOperationStoreError(
+                'INVOKING_USER_UNAVAILABLE',
+                `The driving Turn ${inv.sourceTurnId} has no authenticated human identity.`,
+                false
+              );
+            }
+            invokingUserId = activeUserId;
+            invokingSourceTurnId = inv.sourceTurnId;
+          }
           const result = await executeScheduleCommand(
             {
               manager: runtime.lody.documentManager,
@@ -417,6 +453,8 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              invokingUserId,
+              invokingSourceTurnId,
             },
             message.command
           );

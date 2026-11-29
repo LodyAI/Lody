@@ -3493,11 +3493,76 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       code: 'SYNC_UNAVAILABLE',
       retryable: true,
     });
+    const catalogRoleTimeoutRes = await call('lody_catalog', {
+      action: 'agent_roles',
+      arguments: { id: '@shared-gpu-alias' },
+    });
+    expect(catalogRoleTimeoutRes.isError).toBe(true);
+    expect(catalogRoleTimeoutRes.body).toMatchObject({
+      ok: false,
+      error: { code: 'SYNC_UNAVAILABLE', retryable: true },
+    });
     vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) =>
       args.machineId !== deniedMachineId && args.machineId !== deniedMachine2Id
         ? { allowed: true }
         : { allowed: false, reason: 'not_visible' }
     );
+
+    const coldCatchupProjId = 'coldproj-1111-4222-8333-444455556666' as LocalProjectId;
+    vi.spyOn(manager, 'syncFlockDocOrThrow').mockImplementation(async (docId) => {
+      if (docId === getMachineFlockDocId(workspaceId, machineId)) {
+        writeMachineFlockRowToFlock(daemonMachFlock.flock, {
+          key: machineFlockKeys.localProject(coldCatchupProjId),
+          value: {
+            id: coldCatchupProjId,
+            name: 'Cold Catchup Local Project',
+            rootPath: tempDir,
+            createdAtMs: 2,
+          },
+        });
+      }
+    });
+    const coldCatchupInitial = await call('lody_session_create', {
+      operationId: 'op-cold-catchup-role-proj',
+      prompt: 'Run after catchup',
+      agentRoleId: multiRoleId,
+      agentRoleMachineId: machineId,
+      workContext: { kind: 'local', projectId: 'Cold Catchup Local Project' },
+      mcpServerIds: [],
+    });
+    expect(coldCatchupInitial.isError, coldCatchupInitial.text).toBe(false);
+    const coldCatchupUuidRetry = await call('lody_session_create', {
+      operationId: 'op-cold-catchup-role-proj',
+      prompt: 'Run after catchup',
+      agentRoleId: multiRoleId,
+      agentRoleMachineId: machineId,
+      workContext: { kind: 'local', projectId: coldCatchupProjId },
+      mcpServerIds: [],
+    });
+    expect(coldCatchupUuidRetry.isError, coldCatchupUuidRetry.text).toBe(false);
+    vi.spyOn(manager, 'syncFlockDocOrThrow').mockResolvedValue();
+
+    const unreadyTurnDaemon: DaemonWorkspace = {
+      ...daemon,
+      readInvocation: (id) => ({
+        type: 'session/active-invocation-context',
+        active: true,
+        sessionId: id,
+        requesterUserId: 'synthetic-collaborator',
+        sourceTurnId: 'unsynced-driving-turn',
+        inputConfig: { cliType: 'custom', agentType: 'claude' },
+      }),
+    };
+    cancelledSessionIds.length = 0;
+    const unreadyCancel = await runWithDaemonWorkspace(unreadyTurnDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_cancel', { sessionId: '@Earlier-Spec' })
+    );
+    expect(unreadyCancel.isError).toBe(true);
+    expect(JSON.parse(unreadyCancel.content[0]?.text ?? '{}')).toMatchObject({
+      ok: false,
+      error: { code: 'INVOKING_INPUT_NOT_READY', retryable: true },
+    });
+    expect(cancelledSessionIds).toEqual([]);
 
     const ambigCancelA = 'ambigc11-aaaa-4111-8111-111111111111' as SessionId;
     const ambigCancelB = 'ambigc11-bbbb-4111-8111-111111111111' as SessionId;

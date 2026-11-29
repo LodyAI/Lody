@@ -40,6 +40,8 @@ import {
   WorkspaceSyncUnavailableError,
   type AuthContext,
 } from '../command-runtime';
+import { getDaemonWorkspace } from '../session-command-environment';
+import { LodyOperationStoreError } from '@/orchestration/operation-store';
 import type { LoroDocumentManager } from '../loro/doc';
 import { waitForMcpDefaultCatalog } from '../workspace-mcp-store';
 import type { WorkspaceSummary } from '../workspace';
@@ -75,6 +77,8 @@ export type ScheduleCommandContext = {
   auth: AuthContext;
   localOnly: boolean;
   requesterSessionId?: SessionId;
+  invokingUserId?: string;
+  invokingSourceTurnId?: string;
 };
 
 export function assertScheduleCommandAllowed(
@@ -88,7 +92,6 @@ export function assertScheduleCommandAllowed(
     throw new Error('Schedule enablement requires a human action');
 }
 
-/** Same domain operations for human CLI and the bounded MCP surface, on either transport. */
 export async function executeScheduleCommand(
   context: ScheduleCommandContext,
   input: ScheduleCommand
@@ -96,6 +99,31 @@ export async function executeScheduleCommand(
   const command = ScheduleCommandSchema.parse(input);
   assertScheduleCommandAllowed(command, context.requesterSessionId);
   const { manager, auth, localOnly, requesterSessionId } = context;
+  let effectiveInvokingUserId = context.invokingUserId;
+  let effectiveSourceTurnId = context.invokingSourceTurnId;
+  if (requesterSessionId && effectiveInvokingUserId === undefined) {
+    const daemon = getDaemonWorkspace();
+    if (daemon) {
+      const active = daemon.readInvocation(requesterSessionId);
+      if (!active.active) {
+        throw new LodyOperationStoreError(
+          'INVOKING_TURN_NOT_FOUND',
+          'The exact Turn driving this MCP invocation is no longer active.',
+          false
+        );
+      }
+      const trimmedUser = active.requesterUserId?.trim();
+      if (!trimmedUser) {
+        throw new LodyOperationStoreError(
+          'INVOKING_USER_UNAVAILABLE',
+          `The driving Turn ${active.sourceTurnId} has no authenticated human identity.`,
+          false
+        );
+      }
+      effectiveInvokingUserId = trimmedUser;
+      effectiveSourceTurnId = active.sourceTurnId;
+    }
+  }
   const workspaceId = context.workspace.id as WorkspaceId;
   const repository = new ScheduleRepository(manager.repo, workspaceId, {
     protectedContent: context.workspace.contentMode === 'e2ee',
@@ -106,6 +134,9 @@ export async function executeScheduleCommand(
     if (!localOnly) await manager.syncDocOrThrow(room, { reason: 'schedule:command' });
   };
   if (requesterSessionId) {
+    if (effectiveInvokingUserId !== undefined && effectiveInvokingUserId !== auth.userId) {
+      throw new Error('Schedule tools require the invoking Session owner');
+    }
     if (!localOnly) await ensureWorkspaceMetaSynced(manager, 'schedule:requester');
     const record = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
     const meta = record?.meta as SessionMeta | undefined;
@@ -116,8 +147,6 @@ export async function executeScheduleCommand(
       meta.machineId !== auth.machineId
     )
       throw new Error('Schedule tools require the invoking Session owner');
-    // Proposal and pause notices are idempotent by entry id; read them from a
-    // synced Session so a repeated call sees the notice it already published.
     const session = await manager.getOrCreateSessionDoc(requesterSessionId);
     await sync(session.roomId);
   }
@@ -182,7 +211,7 @@ export async function executeScheduleCommand(
       const turnMentions = createSessionTurnMentionLookup(
         manager,
         requesterSessionId,
-        requesterMeta?.processingUserMsgId
+        effectiveSourceTurnId ?? requesterMeta?.processingUserMsgId
       );
       const syncScheduleFlockDoc = async (docId: string, kind: 'workspace' | 'machine') => {
         if (!localOnly) {

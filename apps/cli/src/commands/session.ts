@@ -3876,23 +3876,18 @@ async function resolveCreateContext(args: {
   };
 }
 
-/** Validate every create selector and access rule without writing a Session or Turn. */
 export async function validateSessionCreateOptions(args: {
   auth: AuthContext;
   workspace: WorkspaceSummary;
   manager: LoroDocumentManager;
   options: CreateOptions;
-  /**
-   * Durable orchestration callers may validate selectors before accepting the
-   * Operation and defer the fallible availability probe to materialization.
-   */
   skipMachineAvailabilityCheck?: boolean;
-  /**
-   * Validated against the resolved target agent's ACP capabilities so an
-   * unsupported model/effort/fast/plan selection is rejected BEFORE a durable
-   * Operation is accepted, instead of failing after the target ids are fixed.
-   */
   dispatchConfig?: ResolvedTurnDispatchConfig;
+  onResolvedTargets?: (targets: {
+    machineId: MachineId;
+    agentConfigId: AgentConfigMeta['id'];
+    localProjectId?: LocalProjectId;
+  }) => void;
 }): Promise<ResolvedTurnDispatchConfig> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -3900,6 +3895,13 @@ export async function validateSessionCreateOptions(args: {
     args.options.delegatedRequester
   );
   const resolved = await resolveCreateContext({ ...args, requester });
+  args.onResolvedTargets?.({
+    machineId: resolved.targetMachine.id,
+    agentConfigId: resolved.agentConfig.id,
+    ...(resolved.project?.kind === 'local'
+      ? { localProjectId: resolved.project.localProjectId }
+      : {}),
+  });
   return await resolveEffectiveSessionCreateDispatchConfig({
     manager: args.manager,
     workspaceId: args.workspace.id as WorkspaceId,

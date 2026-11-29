@@ -1171,6 +1171,33 @@ describe('proposing a change to an existing schedule', () => {
       },
     });
 
+    let collabScheduleErr = '';
+    try {
+      await executeScheduleCommand(
+        {
+          ...crossH.context,
+          invokingUserId: 'collaborator',
+          invokingSourceTurnId: 'collab-turn-1',
+        },
+        {
+          action: 'propose',
+          requestId: 'collab-schedule-blocked',
+          title: 'Collaborator probe',
+          prompt: 'Probe',
+          rule: { kind: 'manual' },
+          target: {
+            project: { kind: 'local', localProjectId: 'Shared App Namx' },
+          },
+        }
+      );
+    } catch (error) {
+      collabScheduleErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(collabScheduleErr).toContain('Schedule tools require the invoking Session owner');
+    expect(collabScheduleErr).not.toContain('Shared App Name');
+    expect(collabScheduleErr).not.toContain('proj-caller-a');
+    expect(collabScheduleErr).not.toContain('/srv/caller-a');
+
     const { createToolHelpServer } = await import('@/mcp/tool-help');
     const { registerScheduleTool } = await import('@/mcp/schedule-tools');
     const { McpServer } = await import('@modelcontextprotocol/server');
