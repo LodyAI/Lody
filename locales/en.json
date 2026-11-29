@@ -2507,6 +2507,8 @@
   "sessions.fileError.permissionDenied.description": "Lody does not have permission to read this file. Check the file or workspace permissions and try again.",
   "sessions.fileError.protected.title": "Not available in this encrypted workspace",
   "sessions.fileError.permissionDenied.title": "Access denied",
+  "sessions.fileError.restrictedPath.description": "For security, Lody blocks remote preview for credential, key, and system security files.",
+  "sessions.fileError.restrictedPath.title": "Sensitive path cannot be previewed",
   "sessions.fileError.sessionMismatch.description": "This session is still connecting to its workspace. Try opening the file again in a moment.",
   "sessions.fileError.sessionMismatch.title": "File is not ready yet",
   "sessions.fileError.technicalDetails": "Technical details",

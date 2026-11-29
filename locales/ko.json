@@ -2506,6 +2506,8 @@
   "sessions.fileError.permissionDenied.description": "Lody에 이 파일을 읽을 권한이 없습니다. 파일 또는 워크스페이스 권한을 확인한 후 다시 시도해 주세요.",
   "sessions.fileError.protected.title": "이 암호화된 워크스페이스에서는 사용할 수 없음",
   "sessions.fileError.permissionDenied.title": "액세스 거부됨",
+  "sessions.fileError.restrictedPath.description": "보안을 위해 Lody는 자격 증명, 키 및 시스템 보안 파일에 대한 원격 미리보기를 차단합니다.",
+  "sessions.fileError.restrictedPath.title": "민감한 경로의 파일은 미리 볼 수 없음",
   "sessions.fileError.sessionMismatch.description": "이 세션이 아직 워크스페이스에 연결 중입니다. 잠시 후 파일을 다시 열어 주세요.",
   "sessions.fileError.sessionMismatch.title": "파일이 아직 준비되지 않음",
   "sessions.fileError.technicalDetails": "기술 세부 정보",

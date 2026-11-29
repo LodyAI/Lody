@@ -2506,6 +2506,8 @@
   "sessions.fileError.permissionDenied.description": "Lody n'a pas l'autorisation de lire ce fichier. Vérifiez les autorisations du fichier ou de l'espace de travail et réessayez.",
   "sessions.fileError.protected.title": "Indisponible dans cet espace de travail chiffré",
   "sessions.fileError.permissionDenied.title": "Accès refusé",
+  "sessions.fileError.restrictedPath.description": "Pour des raisons de sécurité, Lody bloque la prévisualisation à distance des identifiants, clés et fichiers de sécurité système.",
+  "sessions.fileError.restrictedPath.title": "Chemin sensible non prévisualisable",
   "sessions.fileError.sessionMismatch.description": "Cette session est toujours en cours de connexion à son espace de travail. Réessayez d'ouvrir le fichier dans un instant.",
   "sessions.fileError.sessionMismatch.title": "Le fichier n'est pas encore prêt",
   "sessions.fileError.technicalDetails": "Détails techniques",
