@@ -24,6 +24,10 @@ import {
   SessionHistoryReader,
   SessionHistoryView,
 } from '../src/components/sessions/session-history-reader';
+import {
+  WINDOW_DRAG_REGION_CLASS,
+  WINDOWS_CAPTION_PAD_CLASS,
+} from '../src/ui/window-drag-region';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -453,3 +457,40 @@ it.each([false, true])(
     expect(toggled).toBe(true);
   }
 );
+
+it('reserves the Windows caption inset on desktop read-only headers but not on native shells', async () => {
+  const prevElectron = window.__LODY_ELECTRON__;
+  const prevPlatform = window.__LODY_PLATFORM__;
+  window.__LODY_ELECTRON__ = true;
+  window.__LODY_PLATFORM__ = { os: 'win32' };
+  try {
+    const renderHeader = async (nativeApp: boolean) => {
+      await act(async () =>
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <SessionHistoryView
+                sessionId={sessionId}
+                title="Prior conversation"
+                history={view}
+                ready
+                nativeApp={nativeApp}
+              />
+            </Provider>
+          </PlatformContext.Provider>
+        )
+      );
+      return [...container.querySelector('header')!.classList];
+    };
+
+    const desktopClasses = await renderHeader(false);
+    expect(desktopClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    expect(desktopClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+
+    const nativeClasses = await renderHeader(true);
+    expect(nativeClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+  } finally {
+    window.__LODY_ELECTRON__ = prevElectron;
+    window.__LODY_PLATFORM__ = prevPlatform;
+  }
+});

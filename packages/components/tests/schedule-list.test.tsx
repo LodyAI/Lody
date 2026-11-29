@@ -27,7 +27,12 @@ import en from '../../../locales/en.json';
 import zh from '../../../locales/zh_CN.json';
 
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
+import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
+import {
+  WINDOW_DRAG_REGION_CLASS,
+  WINDOWS_CAPTION_PAD_CLASS,
+} from '../src/ui/window-drag-region';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -46,7 +51,12 @@ import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
 import { TestCloudPlatformProvider } from './test-platform';
 
-const layout = vi.hoisted(() => ({ mobile: false, macElectron: false }));
+const layout = vi.hoisted(() => ({
+  mobile: false,
+  macElectron: false,
+  windowsElectron: false,
+  fullscreen: false,
+}));
 const workspaceHarness = vi.hoisted(() => ({
   workspaceId: 'ws-test' as WorkspaceId,
   machines: new Map<MachineId, MachineViewMeta>(),
@@ -61,7 +71,10 @@ vi.mock('../src/lib/electron', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/electron')>();
   return {
     ...actual,
+    isElectronRenderer: () => layout.macElectron || layout.windowsElectron,
     isMacOSElectronRenderer: () => layout.macElectron,
+    isWindowsElectronRenderer: () => layout.windowsElectron,
+    useElectronFullscreen: () => layout.fullscreen,
   };
 });
 vi.mock('@tanstack/react-router', () => ({
@@ -1305,5 +1318,102 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(findDialog()).toBeNull();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('Disk write failed');
     expect(await manualRequestsFor('sched-detail')).toHaveLength(0);
+  });
+});
+
+describe('schedule header Windows caption clearance', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized)
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    layout.windowsElectron = false;
+    layout.fullscreen = false;
+    layout.mobile = false;
+  });
+
+  it('replaces the responsive header right padding with the Windows caption inset on ScheduleListView', () => {
+    const renderHeaderClasses = (fullscreen: boolean) => {
+      layout.windowsElectron = true;
+      layout.fullscreen = fullscreen;
+      act(() =>
+        root.render(
+          <I18nextProvider i18n={i18next}>
+            <ScheduleListView
+              rows={[timed]}
+              runtimes={[]}
+              ready
+              onOpen={vi.fn()}
+              onNew={vi.fn()}
+              onToggle={vi.fn()}
+              onRun={vi.fn()}
+              onDelete={vi.fn()}
+              onClearEnded={vi.fn()}
+              onOpenSession={vi.fn()}
+              contextForRow={context}
+              now={NOW}
+            />
+          </I18nextProvider>
+        )
+      );
+      return [...container.querySelector('header')!.classList];
+    };
+
+    const fullscreenClasses = renderHeaderClasses(true);
+    const windowedClasses = renderHeaderClasses(false);
+    const windowedSet = new Set(windowedClasses);
+
+    expect(fullscreenClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(windowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(windowedClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    const replacedClasses = fullscreenClasses.filter((cls) => !windowedSet.has(cls));
+    expect(replacedClasses).toHaveLength(2);
+  });
+
+  it('pads ScheduleDetailHeader on narrow Windows Electron panes but leaves desktop modals untouched', () => {
+    const renderDetailHeader = (mobile: boolean, fullscreen: boolean) => {
+      layout.windowsElectron = true;
+      layout.fullscreen = fullscreen;
+      act(() =>
+        root.render(
+          <I18nextProvider i18n={i18next}>
+            <ScheduleDetailHeader
+              kind="task"
+              title="Nightly review"
+              actions={[]}
+              onClose={vi.fn()}
+              mobile={mobile}
+            />
+          </I18nextProvider>
+        )
+      );
+      return [...container.firstElementChild!.classList];
+    };
+
+    const mobileFullscreenClasses = renderDetailHeader(true, true);
+    const mobileWindowedClasses = renderDetailHeader(true, false);
+    const mobileWindowedSet = new Set(mobileWindowedClasses);
+    expect(mobileWindowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(mobileWindowedClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    expect(mobileFullscreenClasses.filter((cls) => !mobileWindowedSet.has(cls))).toHaveLength(1);
+
+    const desktopModalClasses = renderDetailHeader(false, false);
+    expect(desktopModalClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
   });
 });
