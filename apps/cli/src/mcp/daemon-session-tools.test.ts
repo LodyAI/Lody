@@ -3022,5 +3022,212 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     expect(roleUpdateProposal.isError, JSON.stringify(roleUpdateProposal.body)).toBe(false);
     expect(roleUpdateProposal.body).toMatchObject({ pending: true, roleId: multiRoleId });
+
+    const unauthDupA = 'unauth99-aaaa-4111-8111-111111111111' as SessionId;
+    const unauthDupB = 'unauth99-bbbb-4111-8111-111111111111' as SessionId;
+    const unauthSolo = 'unauth88-cccc-4111-8111-111111111111' as SessionId;
+    for (const [id, title] of [
+      [unauthDupA, 'Secret Alpha'],
+      [unauthDupB, 'Secret Beta'],
+      [unauthSolo, 'Secret Solo'],
+    ] as const) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(id), {
+        id,
+        userId: 'another-owner',
+        machineId: deniedMachineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        title,
+        status: SessionStatusFactory.idle(),
+        createdAt: 11,
+      });
+    }
+    for (const prefix of ['unauth99', 'unauth88']) {
+      const res = await call('lody_session_history', { sessionId: prefix });
+      expect(res.isError).toBe(true);
+      expect(res.body.error.code).toBe('SESSION_NOT_FOUND');
+      expect(res.body.error.message).not.toContain('Secret Alpha');
+      expect(res.body.error.message).not.toContain('Secret Beta');
+      expect(res.body.error.message).not.toContain('Secret Solo');
+      expect(res.body.error.message).not.toContain(unauthDupA);
+    }
+
+    const deniedMachine2Id = 'deadbeef-8888-4888-8888-888888888888' as MachineId;
+    await manager.repo.upsertDocMeta(getMachineRoomId(deniedMachine2Id), {
+      id: deniedMachine2Id,
+      name: 'Secret Server',
+      ownerUserId: 'another-owner',
+    });
+    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) =>
+      args.machineId !== deniedMachineId && args.machineId !== deniedMachine2Id
+        ? { allowed: true }
+        : { allowed: false, reason: 'not_visible' }
+    );
+    const listDeniedName = await call('lody_session_list', { machineId: 'Secret Server' });
+    expect(listDeniedName.isError, JSON.stringify(listDeniedName.body)).toBe(false);
+    expect(listDeniedName.body.items).toEqual([]);
+    const listDeniedPrefix = await call('lody_session_list', { machineId: 'deadbeef' });
+    expect(listDeniedPrefix.isError, JSON.stringify(listDeniedPrefix.body)).toBe(false);
+    expect(listDeniedPrefix.body.items).toEqual([]);
+
+    for (const [tool, args] of [
+      ['lody_session_history', { sessionId: '480' }],
+      [
+        'lody_session_create',
+        { operationId: 'op-too-short-role', prompt: 'Hi', agentRoleId: '884' },
+      ],
+    ] as const) {
+      const shortRes = await call(tool, args);
+      expect(shortRes.isError).toBe(true);
+    }
+
+    const laterLink = `[@Design Sync](lody://session/${siblingSameTitleId}?workspace=${workspaceId})`;
+    await callerBackend.appendHistoryTurn({
+      id: 'later-queued-turn',
+      role: 'user',
+      timestamp: '2026-11-28T03:00:00.000Z',
+      items: [
+        {
+          type: 'text',
+          text: `Later ${laterLink}`,
+          spans: [
+            {
+              start: 6,
+              end: 6 + laterLink.length,
+              kind: 'session',
+              label: 'Design-Sync',
+              target: siblingSameTitleId,
+            },
+          ],
+        },
+      ],
+      fileDiff: [],
+      finished: true,
+    });
+    const cancelledSessionIds: string[] = [];
+    vi.spyOn(sessionCommands, 'cancelSessionTurn').mockImplementation(async (args) => {
+      cancelledSessionIds.push(args.sessionId);
+      return { ok: true, sessionId: args.sessionId, alreadyStopped: true } as never;
+    });
+    const cancelRes = await call('lody_session_cancel', { sessionId: '@Design-Sync' });
+    expect(cancelRes.isError, cancelRes.text).toBe(false);
+    expect(cancelledSessionIds).toEqual([chosenSessionId]);
+
+    const emptyReadyMcpChat = await call('lody_session_chat', {
+      operationId: 'op-empty-mcp-name',
+      sessionId: chosenSessionId,
+      prompt: 'Ping',
+      mcpServerIds: ['Nonexistent MCP'],
+    });
+    expect(emptyReadyMcpChat.isError).toBe(true);
+    expect(emptyReadyMcpChat.body.error.code).toBe('MCP_SERVER_NOT_FOUND');
+
+    const tempMcpId = 'temp-mcp-1111-2222-3333-444455556666' as McpServerId;
+    const keepMcpId = 'keep-mcp-aaaa-bbbb-cccc-ddddeeeeffff' as McpServerId;
+    for (const [id, name] of [
+      [tempMcpId, 'Temp MCP'],
+      [keepMcpId, 'Keep MCP'],
+    ] as const) {
+      writeWorkspaceMcpServerToFlock(wsFlock.flock, {
+        id,
+        name,
+        transport: 'stdio',
+        connection: { transport: 'stdio', command: 'echo' },
+        enabledByDefault: false,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    }
+    vi.spyOn(sessionCommands, 'validateSessionChatTarget').mockResolvedValue(
+      (await manager.repo.getDocMeta(getSessionRoomId(chosenSessionId)))!.meta as SessionMeta
+    );
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, targetSid, _p, _d, _o, _x, sendOpts) =>
+        ({
+          sessionId: targetSid,
+          workspaceId,
+          machineId,
+          userTurnId: sendOpts?.userTurnId ?? 'chat-u-1',
+          completionPromise: Promise.resolve({ assistantTurnId: 'chat-a-1', text: 'ok' }),
+        }) as never
+    );
+    const firstChat = await call('lody_session_chat', {
+      operationId: 'op-deleted-mcp-retry',
+      sessionId: '@Design-Sync',
+      prompt: 'Use temp mcp',
+      mcpServerIds: ['Temp MCP'],
+    });
+    expect(firstChat.isError, firstChat.text).toBe(false);
+    wsFlock.flock.delete(workspaceFlockKeys.mcpServer(tempMcpId));
+    const retryDeletedMcp = await call('lody_session_chat', {
+      operationId: 'op-deleted-mcp-retry',
+      sessionId: chosenSessionId,
+      prompt: 'Use temp mcp',
+      mcpServerIds: [tempMcpId],
+    });
+    expect(retryDeletedMcp.isError, retryDeletedMcp.text).toBe(false);
+    expect(retryDeletedMcp.body).toMatchObject({ id: 'op-deleted-mcp-retry' });
+
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (reference, args) => {
+      if (args?.machineId === remoteMachineId) {
+        throw new Error('Remote control-plane outage');
+      }
+      if (getFunctionName(reference) !== 'machines:canDelegateMachineUseFromCliToken') {
+        throw new Error(`Unexpected cloud query: ${getFunctionName(reference)}`);
+      }
+      return args?.machineId === machineId
+        ? { allowed: true }
+        : { allowed: false, reason: 'not_visible' };
+    });
+    const localIsolatedCreate = await call('lody_session_create', {
+      operationId: 'op-local-isolated',
+      prompt: 'Run locally despite remote outage',
+      machineId,
+      mcpServerIds: [],
+    });
+    expect(localIsolatedCreate.isError, localIsolatedCreate.text).toBe(false);
+  });
+
+  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog', async () => {
+    const targetId = await manager.createSession(machineId, 'custom', 'claude');
+    await manager.repo.flush();
+    await manager.cleanUp({ fast: true });
+    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+      keepWorkspaceCatalogJoined: true,
+      streamsTokens: {} as never,
+    });
+    daemon.manager = manager;
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'member',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    vi.useFakeTimers();
+    const pending = settleCatalogWait(() =>
+      runWithDaemonWorkspace(daemon, () =>
+        executeDaemonSessionTool(context(), 'lody_session_chat', {
+          operationId: 'cold-mcp-name',
+          sessionId: targetId,
+          prompt: 'Run with named MCP',
+          mcpServerIds: ['Cold Named MCP'],
+        })
+      )
+    );
+    const res = await pending;
+    expect(res.isError).toBe(true);
+    expect(JSON.parse(res.content[0]?.text ?? '{}')).toMatchObject({
+      ok: false,
+      error: { code: 'SYNC_UNAVAILABLE', retryable: true },
+    });
+    const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
+    try {
+      expect(() => store.get(sessionId, 'cold-mcp-name')).toThrow('Operation not found');
+    } finally {
+      store.close();
+    }
   });
 });

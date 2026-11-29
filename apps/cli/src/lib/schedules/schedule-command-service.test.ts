@@ -884,5 +884,60 @@ describe('proposing a change to an existing schedule', () => {
         target: { agentRoleId: roleUuid, machineId: 'machine' },
       },
     });
+
+    for (const [otherId, otherTitle] of [
+      ['99887766-aaaa-4111-8111-111111111111', 'Teammate Private A'],
+      ['99887766-bbbb-4111-8111-111111111111', 'Teammate Private B'],
+    ] as const) {
+      metaRows.set(getSessionRoomId(otherId as SessionId), {
+        meta: {
+          id: otherId,
+          userId: 'teammate',
+          machineId: 'machine',
+          agentConfigId: 'agent',
+          title: otherTitle,
+          createdAt: 2,
+        },
+      });
+    }
+    let prefixErr = '';
+    try {
+      await executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'teammate-prefix',
+        title: 'Should fail',
+        prompt: 'Check',
+        rule: { kind: 'manual' },
+        destination: { kind: 'existing_session', sessionId: '99887766' },
+      });
+    } catch (error) {
+      prefixErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(prefixErr).toContain('Destination Session not found');
+    expect(prefixErr).not.toContain('Teammate Private A');
+    expect(prefixErr).not.toContain('99887766-aaaa');
+
+    const emptyH = await fixture();
+    emptyH.context.requesterSessionId = 'session' as never;
+    (emptyH.context.manager.repo as unknown as Record<string, unknown>).getMeta = () => ({
+      scan: async () => [],
+    });
+    for (const badTarget of [
+      { agentRoleId: '@unseeded-role' },
+      { agentConfigId: 'Unseeded Config' },
+      { project: { kind: 'local' as const, localProjectId: 'Unseeded Project' } },
+    ]) {
+      await expect(
+        executeScheduleCommand(emptyH.context, {
+          action: 'propose',
+          requestId: 'empty-catalog-reject',
+          title: 'Daily',
+          prompt: 'Check',
+          rule: { kind: 'manual' },
+          target: badTarget,
+        })
+      ).rejects.toThrow(/does not exist|not found/i);
+    }
+    expect(emptyH.history()).toEqual([]);
   });
 });

@@ -3246,6 +3246,26 @@ async function resolveTargetMachineForCreate(args: {
   if (machines.length === 0) {
     throw new Error('No machines are registered in this workspace.');
   }
+  const parent = args.parentSessionId
+    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
+    : undefined;
+  const effectiveSelector =
+    normalizeCliValue(args.machineSelector) ??
+    parent?.machineId ??
+    normalizeCliValue(args.defaultMachineId) ??
+    args.auth.machineId;
+  const exactMachine = machines.find((machine) => machine.id === effectiveSelector);
+  if (exactMachine && (!parent || exactMachine.id === parent.machineId)) {
+    const exactAccess = await readResolvedSessionMachineAccess({
+      auth: args.auth,
+      workspaceId: args.workspaceId,
+      machineId: exactMachine.id,
+      requester: args.requester,
+    });
+    if (exactAccess.allowed) {
+      return exactMachine;
+    }
+  }
   const authorizedMachines = await listAuthorizedMachineMetasForCreate({
     auth: args.auth,
     workspaceId: args.workspaceId,
@@ -3255,9 +3275,6 @@ async function resolveTargetMachineForCreate(args: {
   if (authorizedMachines.length === 0) {
     throw new Error('No authorized machines are available in this workspace.');
   }
-  const parent = args.parentSessionId
-    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
-    : undefined;
   return selectTargetMachineForCreate({
     authorizedMachines,
     authMachineId: args.auth.machineId,

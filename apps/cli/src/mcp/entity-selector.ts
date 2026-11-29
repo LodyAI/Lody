@@ -515,7 +515,13 @@ const prefixMatches = <T>(
   idOf: (item: T) => string,
   selector: string
 ): T[] => {
-  if (!/^[A-Za-z0-9_-]+$/u.test(selector) || selector.length >= FULL_UUID_LENGTH) return [];
+  if (
+    selector.length < MIN_PREFIX_LENGTH ||
+    selector.length >= FULL_UUID_LENGTH ||
+    !/^[A-Za-z0-9_-]+$/u.test(selector)
+  ) {
+    return [];
+  }
   const exactCase = items.filter((item) => idOf(item).startsWith(selector));
   if (exactCase.length > 0) return exactCase;
   if (looksHexIdentifier(selector)) {
@@ -573,11 +579,11 @@ export function createMcpSessionResolver(args: {
         return normalized as SessionId;
       }
       if (normalized.length < FULL_UUID_LENGTH) {
-        const matches = prefixMatches(await getAlive(), (meta) => meta.id, normalized);
+        const visibleAlive = await filterAuthorized(await getAlive());
+        const matches = prefixMatches(visibleAlive, (meta) => meta.id, normalized);
         if (matches.length === 1) return matches[0]!.id;
         if (matches.length > 1) {
-          const visibleMatches = await filterAuthorized(matches);
-          const candidates = (visibleMatches.length > 0 ? visibleMatches : matches)
+          const candidates = matches
             .slice(0, 8)
             .map((meta) =>
               withShortId({ id: meta.id, ...(meta.title ? { title: meta.title } : {}) })
@@ -993,6 +999,19 @@ export async function resolveMcpAgentRoleSelection(args: {
     boundRole,
     ...(resolvedMachineId ? { explicitOrImpliedMachineId: resolvedMachineId } : {}),
   };
+}
+
+export function matchCandidateMachines(
+  rawSelector: string,
+  machines: readonly MachineMeta[]
+): MachineMeta[] {
+  const selector = normalizeCliValue(rawSelector);
+  if (!selector) return [];
+  const exactId = machines.filter((machine) => machine.id === selector);
+  if (exactId.length > 0) return exactId;
+  const byName = uniqueCaseInsensitiveMatches(machines, (machine) => machine.name, selector);
+  if (byName.length > 0) return byName;
+  return prefixMatches(machines, (machine) => machine.id, selector);
 }
 
 export function resolveMcpMachineSelection(

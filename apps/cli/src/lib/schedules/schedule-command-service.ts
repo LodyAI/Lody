@@ -37,9 +37,11 @@ import {
   ensureWorkspaceMetaSynced,
   listAliveDocMetas,
   listAliveSessionMetas,
+  WorkspaceSyncUnavailableError,
   type AuthContext,
 } from '../command-runtime';
 import type { LoroDocumentManager } from '../loro/doc';
+import { waitForMcpDefaultCatalog } from '../workspace-mcp-store';
 import type { WorkspaceSummary } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { listMergedAgentConfigs, readMergedAgentConfigById } from '../agent-config-machine-flock';
@@ -174,9 +176,62 @@ export async function executeScheduleCommand(
       draft: ScheduleProposalDraft
     ): Promise<ScheduleProposalDraft> => {
       if (!draft.target && draft.destination?.kind !== 'existing_session') return draft;
-      const turnMentions = createSessionTurnMentionLookup(manager, requesterSessionId);
       const requesterRecord = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
       const requesterMeta = requesterRecord?.meta as SessionMeta | undefined;
+      const turnMentions = createSessionTurnMentionLookup(
+        manager,
+        requesterSessionId,
+        requesterMeta?.processingUserMsgId
+      );
+      const syncScheduleFlockDoc = async (docId: string, kind: 'workspace' | 'machine') => {
+        if (!localOnly) {
+          const syncFlock = (
+            manager as {
+              syncFlockDocOrThrow?: (
+                id: string,
+                opts: { reason: string; requireRemoteConfirmation: boolean }
+              ) => Promise<void>;
+            }
+          ).syncFlockDocOrThrow;
+          if (typeof syncFlock === 'function') {
+            try {
+              await syncFlock.call(manager, docId, {
+                reason: `schedule:proposal:${kind}`,
+                requireRemoteConfirmation: true,
+              });
+            } catch (cause) {
+              throw new WorkspaceSyncUnavailableError({
+                message: `Schedule ${kind} catalog synchronization is unavailable; retry with the same requestId.`,
+                cause,
+              });
+            }
+            return;
+          }
+          const handle = await manager.repo.openFlockDoc(docId);
+          await handle.syncOnce();
+          return;
+        }
+        const baselineReady = (
+          manager as {
+            catalogBaselineReady?: (id: string, timeoutMs: number) => Promise<boolean>;
+            hasPersistedWorkspaceCatalog?: () => boolean;
+          }
+        ).catalogBaselineReady;
+        if (typeof baselineReady === 'function') {
+          if (kind === 'workspace') {
+            await waitForMcpDefaultCatalog(
+              manager as Parameters<typeof waitForMcpDefaultCatalog>[0],
+              workspaceId
+            );
+          } else if (!(await baselineReady.call(manager, docId, 1_000))) {
+            throw new WorkspaceSyncUnavailableError({
+              message:
+                'Schedule target machine catalog is still syncing; retry with the same requestId.',
+            });
+          }
+        }
+      };
+
       const allMachines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
         .then((rows) => rows.map((row) => row.meta))
         .catch(() => []);
@@ -194,7 +249,11 @@ export async function executeScheduleCommand(
           currentSessionId: requesterSessionId,
           readSessionMeta: async (id) => {
             const rec = await manager.repo.getDocMeta(getSessionRoomId(id));
-            return rec?.meta && !isLoroRepoDocDeleted(rec) ? (rec.meta as SessionMeta) : undefined;
+            return rec?.meta &&
+              !isLoroRepoDocDeleted(rec) &&
+              (rec.meta as SessionMeta).userId === auth.userId
+              ? (rec.meta as SessionMeta)
+              : undefined;
           },
           listAliveSessions,
           turnMentions,
@@ -202,20 +261,21 @@ export async function executeScheduleCommand(
         });
         const resolvedSessionId = await sessionResolver.resolve(destination.sessionId);
         const foundSession = await manager.repo.getDocMeta(getSessionRoomId(resolvedSessionId));
-        if (!foundSession?.meta || isLoroRepoDocDeleted(foundSession)) {
-          const alive = await listAliveSessions();
-          if (alive.length > 0) {
-            throw await sessionResolver.buildNotFoundError(
-              destination.sessionId,
-              'Destination Session not found'
-            );
-          }
+        if (
+          !foundSession?.meta ||
+          isLoroRepoDocDeleted(foundSession) ||
+          (foundSession.meta as SessionMeta).userId !== auth.userId
+        ) {
+          throw await sessionResolver.buildNotFoundError(
+            destination.sessionId,
+            'Destination Session not found'
+          );
         }
         destination = { kind: 'existing_session', sessionId: resolvedSessionId };
       }
 
       let target = draft.target ? { ...draft.target } : undefined;
-      if (target?.machineId && ownedMachines.length > 0) {
+      if (target?.machineId) {
         const resolvedMachine = resolveMcpMachineSelection(target.machineId, ownedMachines);
         if (!resolvedMachine) {
           throw new Error(formatMachineNotFoundMessage(target.machineId, ownedMachines));
@@ -224,37 +284,37 @@ export async function executeScheduleCommand(
       }
 
       if (target?.agentRoleId) {
-        const flock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+        const wsFlockDocId = getWorkspaceFlockDocId(workspaceId);
+        await syncScheduleFlockDoc(wsFlockDocId, 'workspace');
+        const flock = await manager.repo.openFlockDoc(wsFlockDocId);
         const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock.flock));
-        if (roles.length > 0) {
-          try {
-            const roleSelection = await resolveMcpAgentRoleSelection({
+        try {
+          const roleSelection = await resolveMcpAgentRoleSelection({
+            agentRoleSelector: target.agentRoleId,
+            ...(target.machineId ? { agentRoleMachineSelector: target.machineId } : {}),
+            roleCatalog: new Map(roles.map((role) => [role.id, role])),
+            requesterUserId: auth.userId,
+            machines: allMachines,
+            turnMentions,
+          });
+          target.agentRoleId = roleSelection.role.id;
+          if (!target.machineId && roleSelection.explicitOrImpliedMachineId) {
+            target.machineId = roleSelection.explicitOrImpliedMachineId;
+          }
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === 'AGENT_ROLE_MACHINE_REQUIRED' && requesterMeta?.machineId) {
+            const fallback = await resolveMcpAgentRoleSelection({
               agentRoleSelector: target.agentRoleId,
-              ...(target.machineId ? { agentRoleMachineSelector: target.machineId } : {}),
+              agentRoleMachineSelector: requesterMeta.machineId,
               roleCatalog: new Map(roles.map((role) => [role.id, role])),
               requesterUserId: auth.userId,
               machines: allMachines,
               turnMentions,
             });
-            target.agentRoleId = roleSelection.role.id;
-            if (!target.machineId && roleSelection.explicitOrImpliedMachineId) {
-              target.machineId = roleSelection.explicitOrImpliedMachineId;
-            }
-          } catch (error) {
-            const code = (error as { code?: string }).code;
-            if (code === 'AGENT_ROLE_MACHINE_REQUIRED' && requesterMeta?.machineId) {
-              const fallback = await resolveMcpAgentRoleSelection({
-                agentRoleSelector: target.agentRoleId,
-                agentRoleMachineSelector: requesterMeta.machineId,
-                roleCatalog: new Map(roles.map((role) => [role.id, role])),
-                requesterUserId: auth.userId,
-                machines: allMachines,
-                turnMentions,
-              });
-              target.agentRoleId = fallback.role.id;
-            } else {
-              throw error;
-            }
+            target.agentRoleId = fallback.role.id;
+          } else {
+            throw error;
           }
         }
       }
@@ -265,47 +325,54 @@ export async function executeScheduleCommand(
           ? [requesterMeta.machineId]
           : ownedMachines.map((m) => m.id);
 
-      if (target?.agentConfigId && candidateMachineIds.length > 0) {
+      if (target?.agentConfigId) {
+        if (candidateMachineIds.length === 0) {
+          throw new Error(formatAgentConfigNotFoundMessage(target.agentConfigId, []));
+        }
+        for (const mId of candidateMachineIds) {
+          await syncScheduleFlockDoc(getMachineFlockDocId(workspaceId, mId), 'machine');
+        }
         const configs = await listMergedAgentConfigs(
           manager.repo,
           workspaceId,
           candidateMachineIds
         );
-        if (configs.length > 0) {
-          const resolvedConfig = resolveMcpAgentConfigSelection(target.agentConfigId, configs);
-          if (!resolvedConfig) {
-            throw new Error(formatAgentConfigNotFoundMessage(target.agentConfigId, configs));
-          }
-          target.agentConfigId = resolvedConfig.id;
+        const resolvedConfig = resolveMcpAgentConfigSelection(target.agentConfigId, configs);
+        if (!resolvedConfig) {
+          throw new Error(formatAgentConfigNotFoundMessage(target.agentConfigId, configs));
         }
+        target.agentConfigId = resolvedConfig.id;
       }
 
-      if (target?.project?.kind === 'local' && candidateMachineIds.length > 0) {
-        const machineIdForProject = candidateMachineIds[0]!;
-        const flock = await manager.repo.openFlockDoc(
-          getMachineFlockDocId(workspaceId, machineIdForProject)
-        );
+      if (target?.project?.kind === 'local') {
+        const machineIdForProject = candidateMachineIds[0];
+        if (!machineIdForProject) {
+          throw new Error(
+            formatLocalProjectNotFoundMessage(target.project.localProjectId, [], auth.machineId)
+          );
+        }
+        const machineFlockId = getMachineFlockDocId(workspaceId, machineIdForProject);
+        await syncScheduleFlockDoc(machineFlockId, 'machine');
+        const flock = await manager.repo.openFlockDoc(machineFlockId);
         const projects = Object.values(
           getMachineFlockLocalProjects(
             readMachineFlockRowsFromFlock(flock.flock, { families: ['localProject'] })
           )
         );
-        if (projects.length > 0) {
-          const resolvedProject = resolveMcpLocalProjectSelection(
-            target.project.localProjectId,
-            projects
+        const resolvedProject = resolveMcpLocalProjectSelection(
+          target.project.localProjectId,
+          projects
+        );
+        if (!resolvedProject) {
+          throw new Error(
+            formatLocalProjectNotFoundMessage(
+              target.project.localProjectId,
+              projects,
+              machineIdForProject
+            )
           );
-          if (!resolvedProject) {
-            throw new Error(
-              formatLocalProjectNotFoundMessage(
-                target.project.localProjectId,
-                projects,
-                machineIdForProject
-              )
-            );
-          }
-          target.project = { ...target.project, localProjectId: resolvedProject.id };
         }
+        target.project = { ...target.project, localProjectId: resolvedProject.id };
       }
 
       return {
