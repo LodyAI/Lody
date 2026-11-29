@@ -172,15 +172,18 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   memberSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
+  memberMobile: { marginTop: 2 },
   // Mobile: the same inline flow as desktop, so a long title wraps with the
   // sentence instead of jumping to a line of its own. A light tint marks it as
-  // one tappable entity; every line fragment keeps its own padding and radius.
+  // one tappable entity; every line fragment keeps its own padding and radius,
+  // with zero vertical padding so wrapped lines keep clear breathing space and
+  // never overlap backgrounds.
   mobileMention: {
     display: 'inline',
     boxDecorationBreak: 'clone',
     WebkitBoxDecorationBreak: 'clone',
     paddingInline: 4,
-    paddingBlock: 1,
+    paddingBlock: 0,
     borderRadius: radius.mini,
     backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
     color: colors.accent,
@@ -364,13 +367,18 @@ export function TodayMention(props: {
 function TodayMemberMention(props: { userId: string; selected: boolean }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
   const member = useTodayMembers().get(props.userId);
   const name = member?.name ?? t('today.memberUnknown', 'Unknown member');
   return (
     <button
       type="button"
       tabIndex={-1}
-      {...stylex.props(styles.member, props.selected && styles.memberSelected)}
+      {...stylex.props(
+        styles.member,
+        mobile && styles.memberMobile,
+        props.selected && styles.memberSelected
+      )}
       data-today-mention=""
       data-today-member={props.userId}
       contentEditable={false}
