@@ -252,32 +252,35 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   - Opening Today lands in clean browse mode (no automatic keyboard popup and no persistent bottom quick-add bar);
     tapping any line's text edits at that point, and tapping empty space at the end of today starts a new node.
 - **Narrow-screen row geometry and indentation**:
-  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile uses one compact indent
-    step per level (20px, the narrowest that fits a fold chevron between the parent's guide line and the row's
-    marker) with faint vertical guide lines through each parent's marker; deeper reading goes through Focus view.
-  - A to-do node replaces the leading bullet with its checkbox (single leading gutter slot).
-  - Folding follows the desktop and Workflowy grammar: every row with children, plain or to-do, shows an
-    always-visible chevron hung left of its marker, `▸` folded and `▾` open; nothing marks folding at the row's end
-    (no count pill, no ringed marker). The chevron and the marker have separate touch targets side by side: the
-    chevron folds, a regular node's bullet zooms straight into Focus view, a checkbox steps the to-do.
+  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile indents 20px per level
+    with faint vertical guide lines through each parent's tree marker; deeper reading goes through Focus view.
+  - Column 1 of every row is its tree slot, starting on the page margin (clear of the iOS edge-back swipe): a leaf,
+    plain or to-do, shows `•` (tap = Focus view); a node with children shows `▸` folded or `▾` open in the dot's
+    place (tap = fold or unfold). Nothing else marks folding: no row-end control, count pill or ringed marker.
+  - A to-do adds column 2, its own checkbox after the tree slot, as on desktop. The two have separate 40px-tall
+    targets whose centres are 34px apart, so a fold tap never ticks the box; a to-do leaf that gains children only
+    turns `•` into `▾`, and its checkbox and text do not move. (User decision, superseding the trailing fold button
+    and `▸ n` pill.)
 - **Focus view and breadcrumbs**:
-  - Tapping a date heading or bullet pushes a Focus view onto the navigation stack: the top bar becomes a single-row
+  - Tapping a date heading or a leaf's `•`, choosing Zoom in (first in the node menu), or the keyboard bar's Focus
+    key pushes a Focus view onto the navigation stack: the top bar becomes a single-row
     `< Parent` bar, while the full-width tappable breadcrumb sits in the scroll canvas right above the editable hero
     title (scrolling away during editing instead of stacking two pinned bars). Long-pressing `< Back` on iOS jumps
     to any ancestor.
 - **Keyboard accessory bar and editing top bar**:
   - While editing, the top bar's trailing controls swap to Undo, Redo and Done, freeing the keyboard accessory bar's
     primary slots for high-frequency outline actions: Indent, Outdent, to-do cycle, `@` mention, Move up and Move
-    down; scrolling horizontally reveals line break (replacing `Shift+Enter`), Fold/Unfold, Convert to task and the
-    node menu `⋯`.
+    down; scrolling horizontally reveals line break (replacing `Shift+Enter`), Focus (zoom into the node being
+    edited without dismissing the keyboard), Fold/Unfold, Convert to task and the node menu `⋯`.
   - iOS pins a Dismiss Keyboard button at the bar's trailing edge (and native iOS supports interactive scroll-to-dismiss);
     Android omits that button and relies on system Back / IME dismiss. Tapping toolbar buttons never steals focus.
 - **Touch drag, node menu and multi-block selection**:
-  - In browse mode, long-pressing anywhere on a row (~300ms with light haptic) lifts it: releasing in place opens
+  - In browse mode, long-pressing anywhere on a row, its text or its tree slot (~300ms with light haptic) lifts it: releasing in place opens
     the node menu (Zoom in, to-do step, Convert to task, Select, Copy, Delete), while dragging past threshold enters
     same-day reorder and dismisses the keyboard. Grabbing the row body keeps the left indent ladder uncovered by the
     thumb; a dragged subtree collapses into an offset compact card with a child-count badge, paired with a
-    full-width insertion line, highlighted parent guide line and per-depth haptic ticks.
+    full-width insertion line, highlighted parent guide line and per-depth haptic ticks. Selecting part of a node's
+    text uses the native text selection of edit mode (tap the text first).
   - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
     Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
     up/down, Convert to task when single-selected, Copy and Delete).

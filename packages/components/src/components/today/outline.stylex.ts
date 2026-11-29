@@ -20,10 +20,9 @@ export function todayMobileMarkerX(depth: number): number {
 }
 
 /**
- * Mobile indentation: one 20px step per level. 20px is the narrowest step that
- * fits a child's fold chevron between its parent's guide line and its own
- * checkbox with 2px of air on each side (see {@link TODAY_MOBILE}); deeper
- * reading goes through the Focus view rather than narrower steps.
+ * Mobile indentation: one 20px step per level, so a child's tree marker sits
+ * just past its parent's first letter and 16px clear of the parent's guide
+ * (see {@link TODAY_MOBILE}); deeper reading goes through the Focus view.
  */
 export function todayMobileIndentPx(depth: number): number {
   return depth <= 0 ? 0 : depth * TODAY_MOBILE.indent;
@@ -33,27 +32,27 @@ export function todayMobileIndentPx(depth: number): number {
  * Mobile row geometry, in px. One grid serves every row, guide line and the
  * chrome around them:
  * - the page gutter (`page`) is the left edge of date headings, the hero title,
- *   breadcrumbs and depth-0 leading slots, and the right edge of row content;
- * - a row's leading slot (`slot` wide) centres its dot or checkbox on
+ *   breadcrumbs and depth-0 tree slots: no control starts inside it, so the
+ *   iOS edge-back swipe never lands on one;
+ * - column 1 of every row is its tree slot (`slot` wide, a 40px-tall target):
+ *   `•` for a leaf (tap = Focus), `▸`/`▾` for a parent (tap = fold), centred on
  *   `markerX` and on the first text line (`lineHeight` + `padBlock` above);
- * - text starts `slot + slotGap` in; a child's marker centre lands just past
- *   its parent's first letter (`indent + markerX`);
+ * - a to-do adds column 2, its own `todoSlot`-wide checkbox target after
+ *   `slotGap`: the two marker centres are `slot / 2 + slotGap + todoSlot / 2`
+ *   = 34px apart, so neither tap can land on the other, and a leaf that gains
+ *   children only turns `•` into `▾` in place;
+ * - text starts after the last slot and `slotGap`;
  * - a guide for ancestor level L runs at `todayMobileIndentPx(L) + markerX`,
- *   through that ancestor's marker centre;
- * - a row with children hangs its fold chevron left of its slot, centred at
- *   `foldX` (negative: in the parent's indent, or the page gutter at depth 0).
- *   Its glyph spans foldX ± 3, so it clears the parent's guide
- *   (`markerX - indent` = -8) and a checkbox's left edge (`markerX - 9` = 3) by
- *   2px each; the marker never moves, so leaf and parent text stay aligned;
+ *   through that ancestor's `▾`;
  * - the top bar's icon buttons centre `chromeIconInset` from either edge.
  */
 export const TODAY_MOBILE = {
   page: 16,
-  slot: 24,
-  markerX: 12,
+  slot: 30,
+  markerX: 15,
+  todoSlot: 30,
   slotGap: 4,
   indent: 20,
-  foldX: -2,
   lineHeight: 26,
   padBlock: 7,
   hitSize: 40,
@@ -73,7 +72,8 @@ export const todayOutline = stylex.defineConsts({
   foldOverhang: '17px',
   // `TODAY_MOBILE` as style values (StyleX reads only `.stylex` constants).
   mobilePage: '16px',
-  mobileSlot: '24px',
+  mobileSlot: '30px',
+  mobileTodoSlot: '30px',
   mobileSlotGap: '4px',
   mobileLineHeight: '26px',
   mobilePadBlock: '7px',

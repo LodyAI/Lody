@@ -35,7 +35,6 @@ import {
   todayMobileIndentPx,
   todayMobileMarkerX,
   todayOutline,
-  TODAY_MOBILE,
   todaySurfaceMarker,
 } from './outline.stylex';
 
@@ -297,7 +296,8 @@ const styles = stylex.create({
     marginLeft: '-1px',
     backgroundColor: colors.accent,
   },
-  // One slot for the dot, the checkbox and the selection circle; one first-line
+  // Column 1, the tree slot (`•` / `▸` / `▾`, or the selection circle), and
+  // column 2, a to-do's checkbox: each its own 30x40 target, one first-line
   // box tall so every marker centres on the first line of text.
   mobileGutterBtn: {
     position: 'relative',
@@ -312,17 +312,15 @@ const styles = stylex.create({
     background: 'none',
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
-    // A 40px touch target over the 24px slot, reaching into the empty space left of it.
-    '::before': {
-      content: '""',
-      position: 'absolute',
-      top: 0,
-      bottom: 0,
-      left: -12,
-      right: -4,
-    },
   },
+  mobileTodoSlot: { width: todayOutline.mobileTodoSlot },
   mobileDot: { width: 6, height: 6 },
+  // A parent's `▸` / `▾` takes the dot's place and ink.
+  mobileTreeGlyph: {
+    color: colors.secondaryLabel,
+    transitionProperty: 'transform',
+    transitionDuration: { default: '150ms', '@media (prefers-reduced-motion: reduce)': '0s' },
+  },
   mobileCheckBox: {
     boxSizing: 'border-box',
     width: 18,
@@ -354,31 +352,6 @@ const styles = stylex.create({
     paddingTop: space[2],
     paddingBottom: space[2],
   },
-  // A parent's fold chevron hangs left of its marker (`TODAY_MOBILE.foldX`),
-  // one first-line box tall. The box runs from 16px left of the slot to 4px
-  // into it, where the marker's own target begins; the glyph sits at its end.
-  mobileFold: {
-    position: 'absolute',
-    top: 0,
-    width: 20,
-    height: todayOutline.mobileHit,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    padding: 0,
-    borderWidth: 0,
-    background: 'none',
-    color: { default: colors.tertiaryLabel, ':active': colors.label },
-    cursor: 'pointer',
-    WebkitTapHighlightColor: 'transparent',
-  },
-  mobileFoldGlyph: {
-    flexShrink: 0,
-    transitionProperty: 'transform',
-    transitionDuration: { default: '150ms', '@media (prefers-reduced-motion: reduce)': '0s' },
-  },
-  // A parent's marker target starts where its fold target ends.
-  mobileGutterBtnParent: { '::before': { left: 4 } },
   mobileAppendZone: {
     width: '100%',
     minHeight: todayOutline.mobileHit,
@@ -810,6 +783,12 @@ const TodayRow = memo(function TodayRow(props: {
     pointerId: number;
   } | null>(null);
   const suppressNextClickRef = useRef(false);
+  // A long press ends in a click on whatever it started on: that click is not a tap.
+  const consumeHoldClick = () => {
+    if (!suppressNextClickRef.current) return false;
+    suppressNextClickRef.current = false;
+    return true;
+  };
 
   const clearHold = useCallback(() => {
     const state = holdRef.current;
@@ -858,7 +837,12 @@ const TodayRow = memo(function TodayRow(props: {
           if (active || title || !node || selectionMode || !controller) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
           const target = event.target as HTMLElement | null;
-          if (target?.closest('button, [role="checkbox"], [data-today-mention]')) return;
+          // The tree slot lifts like the row body; the checkbox, selection circle and mentions do not.
+          if (
+            target?.closest('[role="checkbox"], [data-today-mobile-select], [data-today-mention]')
+          ) {
+            return;
+          }
           clearHold();
           const rowEl = event.currentTarget;
           const startX = event.clientX;
@@ -929,36 +913,12 @@ const TodayRow = memo(function TodayRow(props: {
             ))
           : null}
 
-        {/* A parent's fold chevron, hung left of its marker: ▸ folded, ▾ open. */}
-        {parent && node ? (
-          <button
-            type="button"
-            {...stylex.props(styles.mobileFold)}
-            style={{ left: indentPx + TODAY_MOBILE.foldX + 6 - 20 }}
-            data-today-mobile-fold=""
-            aria-expanded={!node.collapsed}
-            aria-label={
-              node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
-            }
-            onClick={(event) => {
-              event.stopPropagation();
-              store.outline.setCollapsed(node.id, !node.collapsed);
-            }}
-          >
-            <ChevronRight
-              size={12}
-              strokeWidth={2.5}
-              aria-hidden
-              {...stylex.props(styles.mobileFoldGlyph, !node.collapsed && styles.foldOpen)}
-            />
-          </button>
-        ) : null}
-
-        {/* Single leading slot: selection circle | to-do checkbox | bullet */}
+        {/* Column 1, the tree slot: selection circle | ▸ / ▾ (parent, folds) | • (leaf, Focus). */}
         {title ? null : selectionMode && node ? (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
+            {...stylex.props(styles.mobileGutterBtn)}
+            data-today-mobile-select=""
             aria-label={
               selected
                 ? t('today.mobile.deselect', 'Deselect')
@@ -975,31 +935,38 @@ const TodayRow = memo(function TodayRow(props: {
               <Circle size={18} style={{ color: 'var(--muted-foreground)' }} />
             )}
           </button>
-        ) : node?.todo ? (
-          <span
-            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
-            role="checkbox"
-            aria-checked={done}
-            aria-label={t('today.todo.done', 'Done')}
-            data-today-mobile-todo-gutter=""
+        ) : parent && node ? (
+          <button
+            type="button"
+            {...stylex.props(styles.mobileGutterBtn)}
+            data-today-mobile-fold=""
+            aria-expanded={!node.collapsed}
+            aria-label={
+              node.collapsed ? t('today.expand', 'Expand') : t('today.collapse', 'Collapse')
+            }
             onClick={(event) => {
               event.stopPropagation();
-              controller?.toggleDone(store, node.id);
+              if (consumeHoldClick()) return;
+              store.outline.setCollapsed(node.id, !node.collapsed);
             }}
           >
-            <span {...stylex.props(styles.mobileCheckBox, done && styles.mobileCheckBoxDone)}>
-              {done ? <Check size={12} strokeWidth={3} /> : null}
-            </span>
-          </span>
+            <ChevronRight
+              size={16}
+              strokeWidth={2.25}
+              aria-hidden
+              {...stylex.props(styles.mobileTreeGlyph, !node.collapsed && styles.foldOpen)}
+            />
+          </button>
         ) : (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn, parent && styles.mobileGutterBtnParent)}
+            {...stylex.props(styles.mobileGutterBtn)}
             data-today-bullet=""
             aria-label={t('today.zoomIn', 'Zoom in')}
             disabled={!node}
             onClick={(event) => {
               event.stopPropagation();
+              if (consumeHoldClick()) return;
               if (node) controller?.onZoom?.(store, node.id);
             }}
           >
@@ -1013,6 +980,25 @@ const TodayRow = memo(function TodayRow(props: {
             />
           </button>
         )}
+
+        {/* Column 2, a to-do's own checkbox, 34px from the tree marker. */}
+        {!title && node?.todo ? (
+          <span
+            {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}
+            role="checkbox"
+            aria-checked={done}
+            aria-label={t('today.todo.done', 'Done')}
+            data-today-mobile-todo-gutter=""
+            onClick={(event) => {
+              event.stopPropagation();
+              controller?.toggleDone(store, node.id);
+            }}
+          >
+            <span {...stylex.props(styles.mobileCheckBox, done && styles.mobileCheckBoxDone)}>
+              {done ? <Check size={12} strokeWidth={3} /> : null}
+            </span>
+          </span>
+        ) : null}
 
         {/* Editable or static text body (16px prevents iOS Safari auto-zoom) */}
         {active && controller ? (
@@ -1048,10 +1034,7 @@ const TodayRow = memo(function TodayRow(props: {
               done && styles.mobileTextDone
             )}
             onClick={(event) => {
-              if (suppressNextClickRef.current) {
-                suppressNextClickRef.current = false;
-                return;
-              }
+              if (consumeHoldClick()) return;
               if (selectionMode && node) {
                 controller?.toggleBlockSelection(store, node.id);
                 return;

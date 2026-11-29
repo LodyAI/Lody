@@ -2085,40 +2085,52 @@ describe('Today mobile surface', () => {
     return { store, controller, host, events, done };
   }
 
-  it('replaces the bullet with a single checkbox gutter on to-do rows and hangs fold chevrons left of parents', async () => {
-    const ctx = await renderMobile('- [ ] parent task\n  child one\n  child two\nplain item');
-    const rows = [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')];
-    expect(rows).toHaveLength(4);
-    // To-do parent uses single checkbox gutter (no separate bullet) and an open fold chevron.
-    expect(rows[0]!.querySelector('[data-today-bullet]')).toBeNull();
-    expect(rows[0]!.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
-    expect(rows[0]!.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')).toBe(
+  it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
+    const ctx = await renderMobile(
+      '- [ ] parent task\n  child one\n  child two\n- [ ] leaf task\nplain item'
+    );
+    const rows = () => [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')];
+    expect(rows()).toHaveLength(5);
+    // A to-do parent: ▾ in the tree slot instead of a dot, then its own checkbox.
+    const parent = rows()[0]!;
+    expect(parent.querySelector('[data-today-bullet]')).toBeNull();
+    expect(parent.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')).toBe(
       'true'
     );
-    // Leaf node has bullet and no fold chevron or hover "..." button.
-    expect(rows[3]!.querySelector('[data-today-bullet]')).not.toBeNull();
-    expect(rows[3]!.querySelector('[data-today-mobile-fold]')).toBeNull();
-    expect(rows[3]!.querySelector('[data-today-more]')).toBeNull();
+    expect(parent.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
+    // A to-do leaf keeps both: a dot that focuses and a checkbox that steps the to-do.
+    const leafTodo = rows()[3]!;
+    expect(leafTodo.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-mobile-fold]')).toBeNull();
+    // A plain leaf: dot only, no fold control, no checkbox, no hover "..." button.
+    const plain = rows()[4]!;
+    expect(plain.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(plain.querySelector('[data-today-mobile-fold]')).toBeNull();
+    expect(plain.querySelector('[data-today-mobile-todo-gutter]')).toBeNull();
+    expect(plain.querySelector('[data-today-more]')).toBeNull();
 
-    // Tapping checkbox swaps to-do -> done without opening the editor.
-    await act(async () => rows[0]!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    // The checkbox steps the to-do without opening the editor or folding.
+    await act(async () => parent.querySelector<HTMLElement>('[role="checkbox"]')!.click());
     expect(ctx.store.getSnapshot().visible[0]?.todo).toBe('done');
+    expect(ctx.store.getSnapshot().visible).toHaveLength(5);
     expect(ctx.controller.getActive()).toBeNull();
 
-    // Tapping the chevron folds the children away and turns it to the folded state.
-    await act(async () => rows[0]!.querySelector<HTMLElement>('[data-today-mobile-fold]')!.click());
-    expect(ctx.store.getSnapshot().visible).toHaveLength(2);
+    // ▾ folds the children away and turns into ▸; it never zooms.
+    await act(async () =>
+      rows()[0]!.querySelector<HTMLElement>('[data-today-mobile-fold]')!.click()
+    );
+    expect(ctx.store.getSnapshot().visible).toHaveLength(3);
     expect(
-      ctx.host
-        .querySelectorAll<HTMLElement>('[data-today-node]')[0]!
-        .querySelector('[data-today-mobile-fold]')
-        ?.getAttribute('aria-expanded')
+      rows()[0]!.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')
     ).toBe('false');
+    expect(ctx.events).toEqual([]);
 
-    // Tapping a regular node's bullet zooms straight into Focus view.
-    const plainRow = ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')[1]!;
-    await act(async () => plainRow.querySelector<HTMLElement>('[data-today-bullet]')!.click());
-    expect(ctx.events).toEqual([`zoom:${ctx.store.getSnapshot().visible[1]!.id}`]);
+    // A leaf's dot, to-do or plain, zooms straight into Focus view.
+    await act(async () => rows()[1]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    await act(async () => rows()[2]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    const visible = ctx.store.getSnapshot().visible;
+    expect(ctx.events).toEqual([`zoom:${visible[1]!.id}`, `zoom:${visible[2]!.id}`]);
     ctx.done();
   });
 
@@ -2143,6 +2155,12 @@ describe('Today mobile surface', () => {
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-todo"]')!.click()
     );
     expect(ctx.store.outline.getNode(betaId)?.todo).toBe('todo');
+
+    // The bar's Focus key zooms into the node being edited, keyboard still up.
+    await act(async () =>
+      ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-zoom"]')!.click()
+    );
+    expect(ctx.events.at(-1)).toBe(`zoom:${betaId}`);
 
     // Undo via header button reverts to-do, then reverts indent.
     await act(async () => {

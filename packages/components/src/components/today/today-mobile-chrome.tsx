@@ -794,7 +794,8 @@ export function TodayMobileHeader(props: {
 /**
  * Keyboard-attached outline toolbar (Decision 5A):
  * Primary 6 slots: Indent, Outdent, Todo, @, Move Up, Move Down.
- * Scrollable secondary slots: Newline, Fold/Unfold, Convert to task, Select, Node menu.
+ * Scrollable secondary slots: Newline, Focus (zoom into this node), Fold/Unfold, Convert to task,
+ * Select, Node menu.
  * Conditional leading slots when a @Session mention is selected in edit mode: Open, Status.
  * Pinned trailing Dismiss Keyboard button on iOS (omitted on Android).
  */
@@ -946,6 +947,16 @@ export function TodayMobileKeyboardBar(props: {
           onClick={() => controller.insertNewline()}
         >
           <CornerDownLeft size={20} strokeWidth={1.75} />
+        </button>
+        <button
+          type="button"
+          {...stylex.props(styles.toolBtn)}
+          aria-label={t('today.zoomIn', 'Zoom in')}
+          data-testid="today-mobile-zoom"
+          onMouseDown={keepFocus}
+          onClick={() => controller.onZoom?.(active.store, active.nodeId)}
+        >
+          <Maximize2 size={20} strokeWidth={1.75} />
         </button>
         {node?.hasChildren ? (
           <button

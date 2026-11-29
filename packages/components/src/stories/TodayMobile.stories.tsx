@@ -128,7 +128,8 @@ const MEMBERS_BY_ID = new Map(MEMBERS.map((member) => [member.userId, member] as
 const TODAY_PAGE: TodayFragment[] = [
   line(['上午优先推进 ', { m: 'demo-running' }, '，确认窄屏布局与交互']),
   line(['等待审批：', { m: 'demo-waiting' }, '，通过后合并主干']),
-  // The four parent states: plain folded (here), plain open, to-do open, to-do folded (below).
+  // Every row shape: plain leaf (above), plain folded parent (here), to-do open parent with a
+  // plain open parent and a deep chain inside, to-do folded parent, to-do leaf and done leaf.
   line(['竞品折叠交互笔记'], {
     collapsed: true,
     children: [line(['Workflowy：箭头在圆点左侧']), line(['OmniOutliner：展开三角'])],
@@ -138,7 +139,17 @@ const TODAY_PAGE: TodayFragment[] = [
     children: [
       line(['检查 iOS Safari visualViewport 偏移']),
       line(['验证 Android 返回键逐级关闭菜单与聚焦视图'], {
-        children: [line(['节点菜单 Sheet → 聚焦栈 → 返回首页']), line(['确认无横向滚动溢出'])],
+        children: [
+          line(['节点菜单 Sheet → 聚焦栈 → 返回首页']),
+          line(['确认无横向滚动溢出'], {
+            children: [
+              line(['第 4 层：深层嵌套'], {
+                todo: 'todo',
+                children: [line(['第 5 层叶子'])],
+              }),
+            ],
+          }),
+        ],
       }),
     ],
   }),
