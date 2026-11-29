@@ -37,13 +37,11 @@ import {
   ensureWorkspaceMetaSynced,
   listAliveDocMetas,
   listAliveSessionMetas,
-  WorkspaceSyncUnavailableError,
   type AuthContext,
 } from '../command-runtime';
 import { getDaemonWorkspace } from '../session-command-environment';
 import { LodyOperationStoreError } from '@/orchestration/operation-store';
 import type { LoroDocumentManager } from '../loro/doc';
-import { waitForMcpDefaultCatalog } from '../workspace-mcp-store';
 import type { WorkspaceSummary } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { listMergedAgentConfigs, readMergedAgentConfigById } from '../agent-config-machine-flock';
@@ -213,53 +211,10 @@ export async function executeScheduleCommand(
         requesterSessionId,
         effectiveSourceTurnId ?? requesterMeta?.processingUserMsgId
       );
-      const syncScheduleFlockDoc = async (docId: string, kind: 'workspace' | 'machine') => {
-        if (!localOnly) {
-          const syncFlock = (
-            manager as {
-              syncFlockDocOrThrow?: (
-                id: string,
-                opts: { reason: string; requireRemoteConfirmation: boolean }
-              ) => Promise<void>;
-            }
-          ).syncFlockDocOrThrow;
-          if (typeof syncFlock === 'function') {
-            try {
-              await syncFlock.call(manager, docId, {
-                reason: `schedule:proposal:${kind}`,
-                requireRemoteConfirmation: true,
-              });
-            } catch (cause) {
-              throw new WorkspaceSyncUnavailableError({
-                message: `Schedule ${kind} catalog synchronization is unavailable; retry with the same requestId.`,
-                cause,
-              });
-            }
-            return;
-          }
-          const handle = await manager.repo.openFlockDoc(docId);
-          await handle.syncOnce();
-          return;
-        }
-        const baselineReady = (
-          manager as {
-            catalogBaselineReady?: (id: string, timeoutMs: number) => Promise<boolean>;
-            hasPersistedWorkspaceCatalog?: () => boolean;
-          }
-        ).catalogBaselineReady;
-        if (typeof baselineReady === 'function') {
-          if (kind === 'workspace') {
-            await waitForMcpDefaultCatalog(
-              manager as Parameters<typeof waitForMcpDefaultCatalog>[0],
-              workspaceId
-            );
-          } else if (!(await baselineReady.call(manager, docId, 1_000))) {
-            throw new WorkspaceSyncUnavailableError({
-              message:
-                'Schedule target machine catalog is still syncing; retry with the same requestId.',
-            });
-          }
-        }
+      const openSyncedScheduleFlock = async (docId: string) => {
+        const handle = await manager.repo.openFlockDoc(docId);
+        if (!localOnly) await handle.syncOnce();
+        return handle;
       };
 
       const allMachines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
@@ -321,9 +276,7 @@ export async function executeScheduleCommand(
 
       let resolvedRoleMachineId: MachineId | undefined;
       if (target?.agentRoleId) {
-        const wsFlockDocId = getWorkspaceFlockDocId(workspaceId);
-        await syncScheduleFlockDoc(wsFlockDocId, 'workspace');
-        const flock = await manager.repo.openFlockDoc(wsFlockDocId);
+        const flock = await openSyncedScheduleFlock(getWorkspaceFlockDocId(workspaceId));
         const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock.flock));
         try {
           const roleSelection = await resolveMcpAgentRoleSelection({
@@ -391,7 +344,7 @@ export async function executeScheduleCommand(
           throw new Error(formatAgentConfigNotFoundMessage(target.agentConfigId, []));
         }
         for (const mId of candidateMachineIds) {
-          await syncScheduleFlockDoc(getMachineFlockDocId(workspaceId, mId), 'machine');
+          await openSyncedScheduleFlock(getMachineFlockDocId(workspaceId, mId));
         }
         const allowedMachineIds = new Set<string>(candidateMachineIds);
         const configs = (
@@ -411,9 +364,9 @@ export async function executeScheduleCommand(
             formatLocalProjectNotFoundMessage(target.project.localProjectId, [], auth.machineId)
           );
         }
-        const machineFlockId = getMachineFlockDocId(workspaceId, machineIdForProject);
-        await syncScheduleFlockDoc(machineFlockId, 'machine');
-        const flock = await manager.repo.openFlockDoc(machineFlockId);
+        const flock = await openSyncedScheduleFlock(
+          getMachineFlockDocId(workspaceId, machineIdForProject)
+        );
         const projects = Object.values(
           getMachineFlockLocalProjects(
             readMachineFlockRowsFromFlock(flock.flock, { families: ['localProject'] })

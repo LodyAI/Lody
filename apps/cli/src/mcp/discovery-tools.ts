@@ -61,28 +61,6 @@ export function discoveryCatalogActions(
             },
           ],
         };
-      if (
-        error instanceof Error &&
-        typeof (error as { code?: unknown }).code === 'string' &&
-        (error as { retryable?: unknown }).retryable === true
-      ) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                ok: false,
-                error: {
-                  code: (error as unknown as { code: string }).code,
-                  message: error.message,
-                  retryable: true,
-                },
-              }),
-            },
-          ],
-        };
-      }
       return {
         isError: true,
         content: [

@@ -3126,22 +3126,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(emptyReadyMcpChat.isError).toBe(true);
     expect(emptyReadyMcpChat.body.error.code).toBe('MCP_SERVER_NOT_FOUND');
 
-    const tempMcpId = 'temp-mcp-1111-2222-3333-444455556666' as McpServerId;
     const keepMcpId = 'keep-mcp-aaaa-bbbb-cccc-ddddeeeeffff' as McpServerId;
-    for (const [id, name] of [
-      [tempMcpId, 'Temp MCP'],
-      [keepMcpId, 'Keep MCP'],
-    ] as const) {
-      writeWorkspaceMcpServerToFlock(wsFlock.flock, {
-        id,
-        name,
-        transport: 'stdio',
-        connection: { transport: 'stdio', command: 'echo' },
-        enabledByDefault: false,
-        createdAt: 1,
-        updatedAt: 1,
-      });
-    }
+    writeWorkspaceMcpServerToFlock(wsFlock.flock, {
+      id: keepMcpId,
+      name: 'Keep MCP',
+      transport: 'stdio',
+      connection: { transport: 'stdio', command: 'echo' },
+      enabledByDefault: false,
+      createdAt: 1,
+      updatedAt: 1,
+    });
     vi.spyOn(sessionCommands, 'validateSessionChatTarget').mockResolvedValue(
       (await manager.repo.getDocMeta(getSessionRoomId(chosenSessionId)))!.meta as SessionMeta
     );
@@ -3155,22 +3149,21 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           completionPromise: Promise.resolve({ assistantTurnId: 'chat-a-1', text: 'ok' }),
         }) as never
     );
-    const firstChat = await call('lody_session_chat', {
-      operationId: 'op-deleted-mcp-retry',
+    const namedMcpChat = await call('lody_session_chat', {
+      operationId: 'op-named-mcp-retry',
       sessionId: '@Design-Sync',
-      prompt: 'Use temp mcp',
-      mcpServerIds: ['Temp MCP'],
+      prompt: 'Use keep mcp',
+      mcpServerIds: ['Keep MCP'],
     });
-    expect(firstChat.isError, firstChat.text).toBe(false);
-    wsFlock.flock.delete(workspaceFlockKeys.mcpServer(tempMcpId));
-    const retryDeletedMcp = await call('lody_session_chat', {
-      operationId: 'op-deleted-mcp-retry',
+    expect(namedMcpChat.isError, namedMcpChat.text).toBe(false);
+    const retryCanonicalChat = await call('lody_session_chat', {
+      operationId: 'op-named-mcp-retry',
       sessionId: chosenSessionId,
-      prompt: 'Use temp mcp',
-      mcpServerIds: [tempMcpId],
+      prompt: 'Use keep mcp',
+      mcpServerIds: [keepMcpId],
     });
-    expect(retryDeletedMcp.isError, retryDeletedMcp.text).toBe(false);
-    expect(retryDeletedMcp.body).toMatchObject({ id: 'op-deleted-mcp-retry' });
+    expect(retryCanonicalChat.isError, retryCanonicalChat.text).toBe(false);
+    expect(retryCanonicalChat.body).toMatchObject({ id: 'op-named-mcp-retry' });
 
     vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (reference, args) => {
       if (args?.machineId === remoteMachineId) {
@@ -3427,176 +3420,9 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       mcpServerIds: [],
     });
     expect(roleWithUuidProjRetry.isError, roleWithUuidProjRetry.text).toBe(false);
-
-    const ambigAliasRoleA = 'ambigrl1-1111-4222-8333-444455556666' as AgentRoleId;
-    const ambigAliasRoleB = 'ambigrl2-1111-4222-8333-444455556666' as AgentRoleId;
-    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
-      v: 1,
-      id: ambigAliasRoleA,
-      ownerUserId: 'another-owner',
-      visibility: 'workspace',
-      name: 'GPU Pool A',
-      machineId,
-      agentConfigId: configDaemonId,
-      alias: 'shared-gpu-alias',
-      runConfig: {},
-      additionalTargets: [
-        {
-          machineId: deniedMachineId,
-          agentConfigId: 'denied-cfg-1111' as AgentConfigId,
-          alias: 'pool-a-denied',
-          runConfig: {},
-        },
-      ],
-      revision: 1,
-      createdAt: 1,
-      updatedAt: 1,
-    });
-    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
-      v: 1,
-      id: ambigAliasRoleB,
-      ownerUserId: 'another-owner',
-      visibility: 'workspace',
-      name: 'GPU Pool B',
-      machineId: remoteMachineId,
-      agentConfigId: configLinuxId,
-      alias: 'shared-gpu-alias',
-      runConfig: {},
-      additionalTargets: [
-        {
-          machineId: deniedMachineId,
-          agentConfigId: 'denied-cfg-1111' as AgentConfigId,
-          alias: 'pool-b-denied',
-          runConfig: {},
-        },
-      ],
-      revision: 1,
-      createdAt: 1,
-      updatedAt: 1,
-    });
-    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) => {
-      if (args.machineId === remoteMachineId) {
-        throw new Error('Machine authorization timed out');
-      }
-      return args.machineId !== deniedMachineId
-        ? { allowed: true }
-        : { allowed: false, reason: 'not_visible' };
-    });
-    const roleAliasTimeoutRes = await call('lody_session_create', {
-      operationId: 'op-role-alias-auth-timeout',
-      prompt: 'Should fail retryably instead of picking Pool A',
-      agentRoleId: '@shared-gpu-alias',
-      mcpServerIds: [],
-    });
-    expect(roleAliasTimeoutRes.isError).toBe(true);
-    expect(roleAliasTimeoutRes.body.error).toMatchObject({
-      code: 'SYNC_UNAVAILABLE',
-      retryable: true,
-    });
-    const catalogRoleTimeoutRes = await call('lody_catalog', {
-      action: 'agent_roles',
-      arguments: { id: '@shared-gpu-alias' },
-    });
-    expect(catalogRoleTimeoutRes.isError).toBe(true);
-    expect(catalogRoleTimeoutRes.body).toMatchObject({
-      ok: false,
-      error: { code: 'SYNC_UNAVAILABLE', retryable: true },
-    });
-    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) =>
-      args.machineId !== deniedMachineId && args.machineId !== deniedMachine2Id
-        ? { allowed: true }
-        : { allowed: false, reason: 'not_visible' }
-    );
-
-    const coldCatchupProjId = 'coldproj-1111-4222-8333-444455556666' as LocalProjectId;
-    vi.spyOn(manager, 'syncFlockDocOrThrow').mockImplementation(async (docId) => {
-      if (docId === getMachineFlockDocId(workspaceId, machineId)) {
-        writeMachineFlockRowToFlock(daemonMachFlock.flock, {
-          key: machineFlockKeys.localProject(coldCatchupProjId),
-          value: {
-            id: coldCatchupProjId,
-            name: 'Cold Catchup Local Project',
-            rootPath: tempDir,
-            createdAtMs: 2,
-          },
-        });
-      }
-    });
-    const coldCatchupInitial = await call('lody_session_create', {
-      operationId: 'op-cold-catchup-role-proj',
-      prompt: 'Run after catchup',
-      agentRoleId: multiRoleId,
-      agentRoleMachineId: machineId,
-      workContext: { kind: 'local', projectId: 'Cold Catchup Local Project' },
-      mcpServerIds: [],
-    });
-    expect(coldCatchupInitial.isError, coldCatchupInitial.text).toBe(false);
-    const coldCatchupUuidRetry = await call('lody_session_create', {
-      operationId: 'op-cold-catchup-role-proj',
-      prompt: 'Run after catchup',
-      agentRoleId: multiRoleId,
-      agentRoleMachineId: machineId,
-      workContext: { kind: 'local', projectId: coldCatchupProjId },
-      mcpServerIds: [],
-    });
-    expect(coldCatchupUuidRetry.isError, coldCatchupUuidRetry.text).toBe(false);
-    vi.spyOn(manager, 'syncFlockDocOrThrow').mockResolvedValue();
-
-    const unreadyTurnDaemon: DaemonWorkspace = {
-      ...daemon,
-      readInvocation: (id) => ({
-        type: 'session/active-invocation-context',
-        active: true,
-        sessionId: id,
-        requesterUserId: 'synthetic-collaborator',
-        sourceTurnId: 'unsynced-driving-turn',
-        inputConfig: { cliType: 'custom', agentType: 'claude' },
-      }),
-    };
-    cancelledSessionIds.length = 0;
-    const unreadyCancel = await runWithDaemonWorkspace(unreadyTurnDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_cancel', { sessionId: '@Earlier-Spec' })
-    );
-    expect(unreadyCancel.isError).toBe(true);
-    expect(JSON.parse(unreadyCancel.content[0]?.text ?? '{}')).toMatchObject({
-      ok: false,
-      error: { code: 'INVOKING_INPUT_NOT_READY', retryable: true },
-    });
-    expect(cancelledSessionIds).toEqual([]);
-
-    const ambigCancelA = 'ambigc11-aaaa-4111-8111-111111111111' as SessionId;
-    const ambigCancelB = 'ambigc11-bbbb-4111-8111-111111111111' as SessionId;
-    for (const id of [ambigCancelA, ambigCancelB]) {
-      await manager.repo.upsertDocMeta(getSessionRoomId(id), {
-        id,
-        userId: 'another-owner',
-        machineId: remoteMachineId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        title: 'Prod Deploy',
-        status: SessionStatusFactory.idle(),
-        createdAt: 20,
-      });
-    }
-    vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockImplementation(async (reqArgs) => {
-      if (reqArgs.sessionId === ambigCancelB) {
-        throw new Error('Authorization backend timed out');
-      }
-      return (
-        reqArgs.machineId !== deniedMachineId && reqArgs.localProjectId !== 'unshared-local-proj'
-      );
-    });
-    cancelledSessionIds.length = 0;
-    const timeoutAmbigCancel = await call('lody_session_cancel', { sessionId: '@Prod-Deploy' });
-    expect(timeoutAmbigCancel.isError).toBe(true);
-    expect(timeoutAmbigCancel.body.error).toMatchObject({
-      code: 'SYNC_UNAVAILABLE',
-      retryable: true,
-    });
-    expect(cancelledSessionIds).toEqual([]);
   });
 
-  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog, while returning an already-accepted Role and batch create snapshot', async () => {
+  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog', async () => {
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
       id: workspaceId,
@@ -3604,73 +3430,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       slug: 'synthetic',
       role: 'member',
     });
-    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
-    vi.spyOn(manager, 'syncFlockDocOrThrow').mockResolvedValue();
-    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
-    await persistRemoteCatalogReceipt();
-    vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({ allowed: true });
-    const cfgId = await manager.createAgentConfig('builtin', 'codex', machineId, 'Batch Agent');
-    const cfgFlock = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
-    writeMachineFlockRowToFlock(cfgFlock.flock, {
-      key: machineFlockKeys.acpCapability(cfgId),
-      value: {
-        cliType: 'builtin',
-        agentType: 'codex',
-        fetchedAt: 1,
-        modes: [{ id: 'code', name: 'Code' }],
-        models: [{ modelId: 'gpt-5', name: 'GPT-5' }],
-      },
-    });
-    const wsFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    const coldRoleId = 'coldrole-1111-4222-8333-444455556666' as AgentRoleId;
-    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
-      v: 1,
-      id: coldRoleId,
-      ownerUserId,
-      visibility: 'workspace',
-      name: 'Cold Role',
-      machineId,
-      agentConfigId: cfgId,
-      runConfig: { modeId: 'code' },
-      promptPrefix: 'Stay concise.',
-      revision: 3,
-      createdAt: 1,
-      updatedAt: 1,
-    });
-    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
-      async (_auth, _ws, _mgr, _prompt, opts) =>
-        ({
-          sessionId: (opts.sessionId ?? 'b-1') as SessionId,
-          workspaceId,
-          machineId,
-          agentConfigId: cfgId,
-          userTurnId: opts.userTurnId ?? 'bu-1',
-          completionPromise: Promise.resolve({ assistantTurnId: 'ba-1', text: 'ok' }),
-        }) as never
-    );
-    const singleRoleArgs = {
-      operationId: 'accepted-role-single-before-cold-restart',
-      prompt: 'Single role work',
-      agentRoleId: coldRoleId,
-      mcpServerIds: [],
-    };
-    const initialRoleSingle = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_create', singleRoleArgs)
-    );
-    expect(initialRoleSingle.isError, initialRoleSingle.content[0]?.text).not.toBe(true);
-
-    const batchArgs = {
-      operationId: 'accepted-batch-before-cold-restart',
-      items: [
-        { prompt: 'Batch item 1', machineId, agentConfigId: cfgId, mcpServerIds: [] },
-        { prompt: 'Batch role item 2', agentRoleId: coldRoleId, mcpServerIds: [] },
-      ],
-    };
-    const initialBatch = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_create', batchArgs)
-    );
-    expect(initialBatch.isError, initialBatch.content[0]?.text).not.toBe(true);
-
     const targetId = await manager.createSession(machineId, 'custom', 'claude');
     await manager.repo.flush();
     await manager.cleanUp({ fast: true });
@@ -3690,35 +3449,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
     vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
-
-    const retriedSingleRoleOnCold = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_create', singleRoleArgs)
-    );
-    expect(retriedSingleRoleOnCold.isError, retriedSingleRoleOnCold.content[0]?.text).not.toBe(
-      true
-    );
-    expect(JSON.parse(retriedSingleRoleOnCold.content[0]?.text ?? '{}')).toMatchObject({
-      id: 'accepted-role-single-before-cold-restart',
-    });
-
-    const tamperedRoleRetry = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_create', {
-        ...singleRoleArgs,
-        prompt: 'Tampered prompt on cold restart',
-      })
-    );
-    expect(tamperedRoleRetry.isError).toBe(true);
-    expect(JSON.parse(tamperedRoleRetry.content[0]?.text ?? '{}').error.code).toBe(
-      'OPERATION_ID_REUSED'
-    );
-
-    const retriedBatchOnCold = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_session_create', batchArgs)
-    );
-    expect(retriedBatchOnCold.isError, retriedBatchOnCold.content[0]?.text).not.toBe(true);
-    expect(JSON.parse(retriedBatchOnCold.content[0]?.text ?? '{}')).toMatchObject({
-      id: 'accepted-batch-before-cold-restart',
-    });
 
     vi.useFakeTimers();
     const pending = settleCatalogWait(() =>

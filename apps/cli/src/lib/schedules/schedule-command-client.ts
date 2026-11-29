@@ -5,7 +5,6 @@ import {
   ScheduleTriggerSchema,
   applyScheduleRecurrence,
   type ScheduleCommand,
-  type ScheduleControlResponse,
   type ScheduleTrigger,
   type SessionId,
 } from '@lody/shared';
@@ -16,10 +15,7 @@ import {
   getAuthContextOrThrow,
   resolveWorkspaceOrThrow,
   withWorkspaceManager,
-  WorkspaceSyncUnavailableError,
 } from '../command-runtime';
-import { FlockSyncUnavailableError } from '../loro/flock-sync-errors';
-import { LodyOperationStoreError } from '@/orchestration/operation-store';
 import { assertScheduleCommandAllowed, executeScheduleCommand } from './schedule-command-service';
 import { LODY_AUTH_URL } from '@/utils/const';
 
@@ -74,42 +70,6 @@ export async function sendScheduleCommand(
   });
 }
 
-export function buildScheduleControlErrorResponse(
-  error: unknown
-): Extract<ScheduleControlResponse, { ok: false }> {
-  if (
-    error instanceof WorkspaceSyncUnavailableError ||
-    error instanceof FlockSyncUnavailableError
-  ) {
-    return {
-      ok: false,
-      error: error.message,
-      code: 'SYNC_UNAVAILABLE',
-      retryable: true,
-    };
-  }
-  const code =
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code
-      : undefined;
-  const retryable =
-    typeof error === 'object' &&
-    error !== null &&
-    'retryable' in error &&
-    typeof (error as { retryable?: unknown }).retryable === 'boolean'
-      ? (error as { retryable: boolean }).retryable
-      : undefined;
-  return {
-    ok: false,
-    error: error instanceof Error ? error.message : 'Schedule command failed',
-    ...(code ? { code } : {}),
-    ...(retryable !== undefined ? { retryable } : {}),
-  };
-}
-
 /** Execute against the running daemon's workspace replica, in any composition. */
 export async function sendDaemonScheduleCommand(
   command: ScheduleCommand,
@@ -133,19 +93,7 @@ export async function sendDaemonScheduleCommand(
       .pipe(Effect.result)
   );
   if (response._tag === 'Failure') throw classifyLocalDaemonIpcError(response.failure);
-  if (!response.success.ok) {
-    if (response.success.code === 'SYNC_UNAVAILABLE') {
-      throw new WorkspaceSyncUnavailableError({ message: response.success.error });
-    }
-    if (response.success.code) {
-      throw new LodyOperationStoreError(
-        response.success.code,
-        response.success.error,
-        response.success.retryable ?? false
-      );
-    }
-    throw new Error(response.success.error);
-  }
+  if (!response.success.ok) throw new Error(response.success.error);
   return response.success.result;
 }
 

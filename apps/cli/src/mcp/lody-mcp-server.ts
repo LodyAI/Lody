@@ -156,7 +156,6 @@ import {
   selectDefaultAgentConfigForCreate,
   resolveTurnDispatchConfig,
   readSessionMcpIdsForAuthoring,
-  selectLocalProjectsBySelector,
   sendSessionChatResult,
   type SessionChatDelivery,
   toSessionTranscriptEntry,
@@ -204,14 +203,10 @@ import {
   createMcpSessionResolver,
   createSessionTurnMentionLookup,
   formatMachineNotFoundMessage,
-  matchCandidateMachines,
   normalizeMcpSessionReference,
-  resolveMcpAgentConfigSelection,
   resolveMcpAgentRoleSelection,
-  resolveMcpLocalProjectSelection,
   resolveMcpMachineSelection,
   resolveMcpServerIdsSelection,
-  type SessionAccessDecision,
   type TurnMentionLookup,
 } from './entity-selector';
 import { createResourceDiscovery } from '@/lib/resource-discovery-runtime';
@@ -2357,70 +2352,6 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
         parent: await sessionResolver.resolve(input.parent),
       };
     }
-    const workspaceMachines = input.machineId
-      ? await safeListWorkspaceMachines(manager)
-      : undefined;
-    if (
-      input.machineId &&
-      workspaceMachines &&
-      workspaceMachines.length > 0 &&
-      !workspaceMachines.some((machine) => machine.id === input.machineId)
-    ) {
-      const candidateMachines = matchCandidateMachines(input.machineId, workspaceMachines);
-      if (candidateMachines.length > 0) {
-        const matchedMachine = await resolveAuthorizedCandidateMachine(
-          input.machineId,
-          auth,
-          workspace.id as WorkspaceId,
-          candidateMachines,
-          { userId: effectiveUserId }
-        );
-        if (matchedMachine) {
-          resolvedInput = { ...resolvedInput, machineId: matchedMachine.id };
-        }
-      }
-    }
-    if (
-      input.agentRoleId &&
-      typeof (manager.repo as { openFlockDoc?: unknown }).openFlockDoc === 'function'
-    ) {
-      const flock = await manager.repo.openFlockDoc(
-        getWorkspaceFlockDocId(workspace.id as WorkspaceId)
-      );
-      const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock.flock));
-      if (roles.length > 0 && !roles.some((role) => role.id === input.agentRoleId)) {
-        const matchedRole = await resolveMcpAgentRoleSelection({
-          agentRoleSelector: input.agentRoleId,
-          roleCatalog: new Map(roles.map((role) => [role.id, role])),
-          requesterUserId: effectiveUserId,
-          machines: workspaceMachines ?? (await safeListWorkspaceMachines(manager)),
-          canAccessMachine: (mId) =>
-            (effectiveUserId === auth.userId && mId === auth.machineId) ||
-            canUseMachineForOptions({
-              auth,
-              workspaceId: workspace.id as WorkspaceId,
-              machineId: mId,
-              delegatedRequester: { userId: effectiveUserId },
-            }),
-          turnMentions: createSessionTurnMentionLookup(
-            manager,
-            ctx.sessionId,
-            requesterIdentity.sourceTurnId
-          ),
-        }).catch((error) => {
-          if (
-            (error as { code?: string }).code === 'AGENT_ROLE_AMBIGUOUS' ||
-            isRetryableCatalogResolutionError(error)
-          ) {
-            throw error;
-          }
-          return undefined;
-        });
-        if (matchedRole) {
-          resolvedInput = { ...resolvedInput, agentRoleId: matchedRole.role.id };
-        }
-      }
-    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
@@ -2908,52 +2839,6 @@ const safeListWorkspaceMachines = async (manager: LoroDocumentManager): Promise<
   }
 };
 
-const resolveAuthorizedCandidateMachine = async (
-  selector: string,
-  auth: AuthContext,
-  workspaceId: WorkspaceId,
-  candidateMachines: readonly MachineMeta[],
-  delegatedRequester: DelegatedSessionRequester
-): Promise<MachineMeta | undefined> => {
-  const rows = await Promise.all(
-    candidateMachines.map(
-      async (machine): Promise<{ machine: MachineMeta; decision: SessionAccessDecision }> => {
-        if (delegatedRequester.userId === auth.userId && machine.id === auth.machineId) {
-          return { machine, decision: 'allowed' };
-        }
-        return await canUseMachineForOptions({
-          auth,
-          workspaceId,
-          machineId: machine.id,
-          delegatedRequester,
-        }).then(
-          (allowed): { machine: MachineMeta; decision: SessionAccessDecision } => ({
-            machine,
-            decision: allowed ? 'allowed' : 'denied',
-          }),
-          (): { machine: MachineMeta; decision: SessionAccessDecision } => ({
-            machine,
-            decision: 'unknown',
-          })
-        );
-      }
-    )
-  );
-  const allowed = rows.filter((row) => row.decision === 'allowed').map((row) => row.machine);
-  const hasUnknown = rows.some((row) => row.decision === 'unknown');
-  if (allowed.length > 1) {
-    return resolveMcpMachineSelection(selector, allowed);
-  }
-  if (hasUnknown) {
-    throw new LodyOperationStoreError(
-      'SYNC_UNAVAILABLE',
-      'Machine authorization could not be confirmed for matching candidates; retry the request.',
-      true
-    );
-  }
-  return resolveMcpMachineSelection(selector, allowed);
-};
-
 const resolveMcpToolRequesterIdentity = async (
   ctx: ReturnType<typeof getSessionContext>,
   auth: AuthContext
@@ -2969,22 +2854,6 @@ const resolveMcpToolRequesterIdentity = async (
     return { userId: identity.userId, sourceTurnId: identity.sourceTurnId };
   }
   return { userId: auth.userId, sourceTurnId: undefined };
-};
-
-const readLocalWorkspaceRoleMap = async (
-  manager: LoroDocumentManager,
-  workspaceId: WorkspaceId
-): Promise<ReadonlyMap<string, AgentRole>> => {
-  if (typeof (manager.repo as { openFlockDoc?: unknown }).openFlockDoc !== 'function') {
-    return new Map();
-  }
-  try {
-    const handle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
-    return new Map(roles.map((role) => [role.id, role]));
-  } catch {
-    return new Map();
-  }
 };
 
 const isRetryableCatalogResolutionError = (error: unknown): boolean =>
@@ -3012,18 +2881,16 @@ const createMcpBoundSessionResolver = (
   const turnMentions = canReadHistory
     ? createSessionTurnMentionLookup(manager, ctx.sessionId, options?.sourceTurnId)
     : undefined;
-  const sessionReadCache = new Map<string, Promise<SessionAccessDecision>>();
-  const checkCandidateSessionAccess = (session: SessionMeta): Promise<SessionAccessDecision> => {
+  const sessionReadCache = new Map<string, Promise<boolean>>();
+  const canSuggestSession = (session: SessionMeta): Promise<boolean> => {
     const auth = options?.auth;
     const effectiveUserId = options?.requesterUserId ?? auth?.userId;
     if (effectiveUserId !== undefined && session.userId === effectiveUserId) {
-      return Promise.resolve('allowed');
+      return Promise.resolve(true);
     }
     if (!auth || !effectiveUserId) {
       return Promise.resolve(
         options?.authMachineId !== undefined && session.machineId === options.authMachineId
-          ? 'allowed'
-          : 'denied'
       );
     }
     let pending = sessionReadCache.get(session.id);
@@ -3034,10 +2901,7 @@ const createMcpBoundSessionResolver = (
         manager,
         session,
         requester: { userId: effectiveUserId, machineId: auth.machineId },
-      }).then(
-        (allowed): SessionAccessDecision => (allowed ? 'allowed' : 'denied'),
-        (): SessionAccessDecision => 'unknown'
-      );
+      }).catch(() => false);
       sessionReadCache.set(session.id, pending);
     }
     return pending;
@@ -3050,30 +2914,9 @@ const createMcpBoundSessionResolver = (
     listAliveSessions: () => safeListAliveSessionMetas(manager),
     turnMentions,
     ...(options?.requesterUserId || options?.authMachineId || options?.auth
-      ? {
-          checkSessionAccess: (session) => checkCandidateSessionAccess(session),
-        }
+      ? { canSuggestSession }
       : {}),
   });
-};
-
-/**
- * One resolver per request: the workspace Session list and Turn mention spans are read
- * at most once and only when an exact id misses.
- */
-const createSessionIdResolver = (
-  manager: LoroDocumentManager,
-  options?: {
-    ctx?: ReturnType<typeof getSessionContext>;
-    sourceTurnId?: string;
-    requesterUserId?: string;
-    authMachineId?: string;
-    auth?: AuthContext;
-  }
-) => {
-  const ctx = options?.ctx ?? getSessionContext();
-  const resolver = createMcpBoundSessionResolver(manager, ctx, options);
-  return async (sessionId: string): Promise<string> => await resolver.resolve(sessionId);
 };
 
 const canonicalizeExplicitMcpServerIds = async (
@@ -3108,7 +2951,6 @@ const canonicalizeMcpCreateInput = async (args: {
   manager: LoroDocumentManager;
   auth: AuthContext;
   workspaceId: WorkspaceId;
-  requester: Pick<SessionMeta, 'id' | 'machineId'>;
   requesterUserId: string;
   delegatedRequester: DelegatedSessionRequester;
   roleCatalog?: ReadonlyMap<string, AgentRole>;
@@ -3126,171 +2968,37 @@ const canonicalizeMcpCreateInput = async (args: {
       nextInput = { ...nextInput, mcpServerIds: resolvedMcpIds };
     }
   }
-
-  const allMachines = args.machines ?? [];
-  const hasFlock =
-    typeof (args.manager.repo as { openFlockDoc?: unknown }).openFlockDoc === 'function';
-  const canonicalizeLocalProjectForMachine = async (
-    currentInput: SessionCreateCommandInput,
-    targetMachineId: MachineId
-  ): Promise<SessionCreateCommandInput> => {
-    if (
-      !hasFlock ||
-      currentInput.useCurrentSessionAsParent === true ||
-      currentInput.workContext?.kind !== 'local'
-    ) {
-      return currentInput;
-    }
-    const requestedProjectId = currentInput.workContext.projectId;
-    const knownTarget =
-      allMachines.length === 0 || allMachines.some((machine) => machine.id === targetMachineId);
-    if (!knownTarget) return currentInput;
-    const canReadMachine =
-      (args.delegatedRequester.userId === args.auth.userId &&
-        targetMachineId === args.auth.machineId) ||
-      (await canUseMachineForOptions({
+  if (!nextInput.agentRoleId) {
+    return { input: nextInput };
+  }
+  const selection = await resolveMcpAgentRoleSelection({
+    agentRoleSelector: nextInput.agentRoleId,
+    ...(nextInput.agentRoleMachineId
+      ? { agentRoleMachineSelector: nextInput.agentRoleMachineId }
+      : {}),
+    roleCatalog: args.roleCatalog ?? new Map<string, AgentRole>(),
+    requesterUserId: args.requesterUserId,
+    machines: args.machines,
+    canAccessMachine: (mId) =>
+      (args.delegatedRequester.userId === args.auth.userId && mId === args.auth.machineId) ||
+      canUseMachineForOptions({
         auth: args.auth,
         workspaceId: args.workspaceId,
-        machineId: targetMachineId,
+        machineId: mId,
         delegatedRequester: args.delegatedRequester,
-      }).catch(() => false));
-    if (!canReadMachine) return currentInput;
-    const localProjects = Object.values(
-      await readMachineLocalProjects(args.manager.repo, args.workspaceId, targetMachineId).catch(
-        () => ({})
-      )
-    );
-    if (
-      localProjects.length === 0 ||
-      localProjects.some((project) => project.id === requestedProjectId)
-    ) {
-      return currentInput;
-    }
-    const projectRows = await Promise.all(
-      localProjects.map(
-        async (
-          project
-        ): Promise<{ project: LocalProjectMeta; decision: SessionAccessDecision }> => ({
-          project,
-          decision: await canUseMachineForOptions({
-            auth: args.auth,
-            workspaceId: args.workspaceId,
-            machineId: targetMachineId,
-            delegatedRequester: args.delegatedRequester,
-            localProjectId: project.id,
-          }).then(
-            (allowed): SessionAccessDecision => (allowed ? 'allowed' : 'denied'),
-            (): SessionAccessDecision => 'unknown'
-          ),
-        })
-      )
-    );
-    if (projectRows.some((row) => row.decision === 'unknown')) {
-      throw new LodyOperationStoreError(
-        'SYNC_UNAVAILABLE',
-        'Local project authorization could not be confirmed; retry the request.',
-        true
-      );
-    }
-    const authorizedProjects = projectRows
-      .filter((row) => row.decision === 'allowed')
-      .map((row) => row.project);
-    const matchedProject = resolveMcpLocalProjectSelection(
-      currentInput.workContext.projectId,
-      authorizedProjects,
-      selectLocalProjectsBySelector(authorizedProjects, currentInput.workContext.projectId)
-    );
-    if (matchedProject && matchedProject.id !== currentInput.workContext.projectId) {
-      return {
-        ...currentInput,
-        workContext: { ...currentInput.workContext, projectId: matchedProject.id },
-      };
-    }
-    return currentInput;
-  };
-
-  if (nextInput.agentRoleId) {
-    const roleCatalog = args.roleCatalog ?? new Map<string, AgentRole>();
-    const selection = await resolveMcpAgentRoleSelection({
-      agentRoleSelector: nextInput.agentRoleId,
-      ...(nextInput.agentRoleMachineId
-        ? { agentRoleMachineSelector: nextInput.agentRoleMachineId }
-        : {}),
-      roleCatalog,
-      requesterUserId: args.requesterUserId,
-      machines: args.machines,
-      canAccessMachine: (mId) =>
-        (args.delegatedRequester.userId === args.auth.userId && mId === args.auth.machineId) ||
-        canUseMachineForOptions({
-          auth: args.auth,
-          workspaceId: args.workspaceId,
-          machineId: mId,
-          delegatedRequester: args.delegatedRequester,
-        }),
-      turnMentions: args.turnMentions,
-    });
-    nextInput = {
+      }),
+    turnMentions: args.turnMentions,
+  });
+  return {
+    input: {
       ...nextInput,
       agentRoleId: selection.role.id,
       ...(selection.explicitOrImpliedMachineId
         ? { agentRoleMachineId: selection.explicitOrImpliedMachineId }
         : {}),
-    };
-    nextInput = await canonicalizeLocalProjectForMachine(nextInput, selection.boundRole.machineId);
-    return { input: nextInput, catalogRole: selection.role };
-  }
-
-  if (
-    nextInput.machineId &&
-    allMachines.length > 0 &&
-    !allMachines.some((machine) => machine.id === nextInput.machineId)
-  ) {
-    const candidateMachines = matchCandidateMachines(nextInput.machineId, allMachines);
-    if (candidateMachines.length > 0) {
-      const matchedMachine = await resolveAuthorizedCandidateMachine(
-        nextInput.machineId,
-        args.auth,
-        args.workspaceId,
-        candidateMachines,
-        args.delegatedRequester
-      );
-      if (matchedMachine && matchedMachine.id !== nextInput.machineId) {
-        nextInput = { ...nextInput, machineId: matchedMachine.id };
-      }
-    }
-  }
-
-  const effectiveMachineId = (nextInput.machineId ?? args.requester.machineId) as MachineId;
-  const knownMachine =
-    allMachines.length === 0 || allMachines.some((machine) => machine.id === effectiveMachineId);
-  if (hasFlock && knownMachine && nextInput.agentConfigId) {
-    const canReadTargetMachine =
-      (args.delegatedRequester.userId === args.auth.userId &&
-        effectiveMachineId === args.auth.machineId) ||
-      (await canUseMachineForOptions({
-        auth: args.auth,
-        workspaceId: args.workspaceId,
-        machineId: effectiveMachineId,
-        delegatedRequester: args.delegatedRequester,
-      }).catch(() => false));
-    if (canReadTargetMachine) {
-      const localConfigs = (
-        await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [
-          effectiveMachineId,
-        ]).catch(() => [])
-      ).filter((config) => config.machineId === effectiveMachineId);
-      if (localConfigs.length > 0) {
-        const matchedConfig = resolveMcpAgentConfigSelection(nextInput.agentConfigId, localConfigs);
-        if (matchedConfig && matchedConfig.id !== nextInput.agentConfigId) {
-          nextInput = { ...nextInput, agentConfigId: matchedConfig.id };
-        }
-      }
-    }
-  }
-
-  nextInput = await canonicalizeLocalProjectForMachine(nextInput, effectiveMachineId);
-
-  return { input: nextInput };
+    },
+    catalogRole: selection.role,
+  };
 };
 
 const bindMcpCreateContext = (
@@ -4068,86 +3776,6 @@ const handoffAcceptedItemForReplay = async (args: {
   getDaemonWorkspace()?.wakeOperations?.();
 };
 
-const readStoredOperationIfPresent = (
-  requesterSessionId: SessionId,
-  operationId: string
-): Promise<StoredLodyOperation | undefined> =>
-  withOperationStore((store) => {
-    try {
-      return store.get(requesterSessionId, operationId);
-    } catch (error) {
-      if (error instanceof LodyOperationStoreError && error.code === 'OPERATION_NOT_FOUND') {
-        return undefined;
-      }
-      throw error;
-    }
-  });
-
-const throwOperationIdReused = (operationId: string): never => {
-  throw new LodyOperationStoreError(
-    'OPERATION_ID_REUSED',
-    `Operation id ${operationId} is already bound to different input.`,
-    false
-  );
-};
-
-const assertStoredOperationScopeMatches = (
-  existing: StoredLodyOperation | undefined,
-  expectedKind: StoredLodyOperation['kind'],
-  requesterUserId: string,
-  sourceTurnId: string | undefined
-): void => {
-  if (!existing) return;
-  if (
-    existing.kind !== expectedKind ||
-    existing.requesterUserId !== requesterUserId ||
-    existing.frozenContinuationConfig.sourceTurnId !== sourceTurnId
-  ) {
-    throwOperationIdReused(existing.operationId);
-  }
-};
-
-const reconstructFrozenRoleFromStoredCreateCommand = (
-  storedItem: unknown,
-  snapshot?: { id: string; revision: number; name: string; emoji: string } | null
-): { role: AgentRole; inferredCloneableRepo?: string } | undefined => {
-  if (!storedItem || typeof storedItem !== 'object') return undefined;
-  const rec = storedItem as Record<string, unknown>;
-  if (
-    typeof rec.agentRoleId !== 'string' ||
-    typeof rec.machineId !== 'string' ||
-    typeof rec.agentConfigId !== 'string' ||
-    typeof rec.agentRoleRevision !== 'number' ||
-    !rec.agentRoleRunConfig ||
-    typeof rec.agentRoleRunConfig !== 'object'
-  ) {
-    return undefined;
-  }
-  const workCtx = rec.workContext as { kind?: unknown; repo?: unknown } | undefined;
-  return {
-    role: {
-      v: 1,
-      id: rec.agentRoleId as AgentRole['id'],
-      ownerUserId: '',
-      visibility: 'workspace',
-      name: snapshot?.name ?? rec.agentRoleId,
-      ...(snapshot?.emoji ? { emoji: snapshot.emoji } : {}),
-      machineId: rec.machineId as MachineId,
-      agentConfigId: rec.agentConfigId as AgentRole['agentConfigId'],
-      runConfig: rec.agentRoleRunConfig as AgentRole['runConfig'],
-      ...(typeof rec.agentRolePromptPrefix === 'string'
-        ? { promptPrefix: rec.agentRolePromptPrefix }
-        : {}),
-      revision: rec.agentRoleRevision,
-      createdAt: 0,
-      updatedAt: 0,
-    },
-    ...(workCtx?.kind === 'github' && typeof workCtx.repo === 'string'
-      ? { inferredCloneableRepo: workCtx.repo }
-      : {}),
-  };
-};
-
 const startSessionCreateOperation = async (args: SessionCreateCommandInput): Promise<unknown> => {
   if (!args.operationId) {
     throw new Error('operationId is required');
@@ -4166,126 +3794,25 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       );
     const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
     const delegatedRequester = toDelegatedSessionRequester(invoking.identity);
-    const existingOp = await readStoredOperationIfPresent(
-      ctx.sessionId as SessionId,
-      args.operationId!
-    );
-    assertStoredOperationScopeMatches(
-      existingOp,
-      'session_create',
-      invoking.identity.userId,
-      invoking.identity.sourceTurnId
-    );
-    if (
-      existingOp &&
-      existingOp.canonicalCommand &&
-      typeof existingOp.canonicalCommand === 'object'
-    ) {
-      const existingRec = existingOp.canonicalCommand as Record<string, unknown>;
-      if (
-        existingRec.prompt !== args.prompt ||
-        existingRec.deadlineSeconds !== args.deadlineSeconds ||
-        Boolean(existingRec.agentRoleId) !== Boolean(args.agentRoleId)
-      ) {
-        throwOperationIdReused(existingOp.operationId);
-      }
-    }
-    const frozenRoleEntry = existingOp
-      ? reconstructFrozenRoleFromStoredCreateCommand(
-          existingOp.canonicalCommand,
-          existingOp.targetRoleSnapshots?.[0]
-        )
-      : undefined;
-    try {
-      const matchedFrozenRole =
-        args.agentRoleId && frozenRoleEntry?.role.id === args.agentRoleId
-          ? frozenRoleEntry
-          : undefined;
-      const localRoles =
-        args.agentRoleId && !matchedFrozenRole
-          ? await readLocalWorkspaceRoleMap(manager, workspace.id as WorkspaceId)
-          : undefined;
-      const preRole = args.agentRoleId
-        ? (matchedFrozenRole?.role ?? localRoles?.get(args.agentRoleId))
-        : undefined;
-      if (!args.agentRoleId || preRole) {
-        const preCloneable = matchedFrozenRole
-          ? matchedFrozenRole.inferredCloneableRepo
-          : await resolveRoleCloneableRepo(
-              auth,
-              workspace.id as WorkspaceId,
-              currentSession,
-              invoking.identity.userId,
-              roleRunsElsewhere(preRole, currentSession.machineId)
-            ).catch(() => undefined);
-        const preResolved = resolveMcpSessionCreate(
-          args,
-          invoking,
-          currentSession,
-          preRole,
-          preCloneable
-        );
-        const preCommand = buildResolvedMcpCreateCanonicalCommand(
-          preResolved,
-          args.deadlineSeconds
-        );
-        const fastRetry = await withOperationStore((store) =>
-          store.findMatchingRetry(
-            ctx.sessionId as SessionId,
-            args.operationId!,
-            'session_create',
-            preCommand,
-            invoking.identity.userId,
-            invoking.identity.sourceTurnId
-          )
-        );
-        if (fastRetry) {
-          return await snapshotAcceptedCreate(fastRetry, args.operationId!);
-        }
-      }
-    } catch (error) {
-      if (
-        !existingOp &&
-        error instanceof LodyOperationStoreError &&
-        error.code === 'OPERATION_ID_REUSED'
-      ) {
-        throw error;
-      }
-    }
     const machines = await safeListWorkspaceMachines(manager);
-    let roleCatalog: ReadonlyMap<string, AgentRole> | undefined;
-    let canonicalized: { input: SessionCreateCommandInput; catalogRole?: AgentRole };
-    try {
-      roleCatalog = args.agentRoleId
-        ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
+    const roleCatalog = args.agentRoleId
+      ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
+      : undefined;
+    const turnMentions =
+      typeof (manager as { getOrCreateSessionDoc?: unknown }).getOrCreateSessionDoc === 'function'
+        ? createSessionTurnMentionLookup(manager, ctx.sessionId, invoking.identity.sourceTurnId)
         : undefined;
-      if (frozenRoleEntry && roleCatalog && !roleCatalog.has(frozenRoleEntry.role.id)) {
-        const augmented = new Map(roleCatalog);
-        augmented.set(frozenRoleEntry.role.id, frozenRoleEntry.role);
-        roleCatalog = augmented;
-      }
-      const turnMentions =
-        typeof (manager as { getOrCreateSessionDoc?: unknown }).getOrCreateSessionDoc === 'function'
-          ? createSessionTurnMentionLookup(manager, ctx.sessionId, invoking.identity.sourceTurnId)
-          : undefined;
-      canonicalized = await canonicalizeMcpCreateInput({
-        input: args,
-        manager,
-        auth,
-        workspaceId: workspace.id as WorkspaceId,
-        requester: currentSession,
-        requesterUserId: invoking.identity.userId,
-        delegatedRequester,
-        roleCatalog,
-        machines,
-        turnMentions,
-      });
-    } catch (error) {
-      if (existingOp && !isRetryableCatalogResolutionError(error)) {
-        throwOperationIdReused(existingOp.operationId);
-      }
-      throw error;
-    }
+    const canonicalized = await canonicalizeMcpCreateInput({
+      input: args,
+      manager,
+      auth,
+      workspaceId: workspace.id as WorkspaceId,
+      requesterUserId: invoking.identity.userId,
+      delegatedRequester,
+      roleCatalog,
+      machines,
+      turnMentions,
+    });
     args = canonicalized.input;
     const catalogRole =
       canonicalized.catalogRole ??
@@ -4340,6 +3867,10 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       return changed;
     };
     let canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+    const hasDeferredTargetSelector = Boolean(
+      (!resolved.role && (resolved.input.machineId || resolved.input.agentConfigId)) ||
+      resolved.input.workContext?.kind === 'local'
+    );
     let preValidationRetryDeferred = false;
     try {
       const retry = await withOperationStore((store) =>
@@ -4357,7 +3888,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       }
     } catch (error) {
       if (
-        existingOp &&
+        hasDeferredTargetSelector &&
         error instanceof LodyOperationStoreError &&
         error.code === 'OPERATION_ID_REUSED'
       ) {
@@ -4416,8 +3947,12 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
           machineAccessError.retryable
         );
       }
-      if (preValidationRetryDeferred && existingOp) {
-        throwOperationIdReused(existingOp.operationId);
+      if (preValidationRetryDeferred) {
+        throw new LodyOperationStoreError(
+          'OPERATION_ID_REUSED',
+          `Operation id ${args.operationId} is already bound to different input.`,
+          false
+        );
       }
       throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
     }
@@ -4665,104 +4200,14 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
     let metaSynced = initial.synced;
     const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
     const rawRequestedSessionId = args.sessionId;
-    const buildRetryLookupCommandFor = (
-      sessionId: string,
-      mcpServerIds: readonly string[] | undefined,
-      quotes: typeof args.quotes
-    ) => {
-      const canonical = {
-        sessionId,
-        prompt: args.prompt,
-        ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
-        ...(args.attachments?.length ? { attachments: args.attachments } : {}),
-        ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-      };
-      const quoteRefs = quotes?.map((quote) => ({
-        sessionId: quote.sessionId ?? ctx.sessionId,
-        messageId: quote.messageId,
-      }));
-      return {
-        canonical,
-        fingerprint: quoteRefs?.length ? { ...canonical, quotes: quoteRefs } : undefined,
-      };
-    };
-    const findRetryFor = (
-      sessionId: string,
-      mcpServerIds: readonly string[] | undefined,
-      quotes: typeof args.quotes
-    ) => {
-      const lookup = buildRetryLookupCommandFor(sessionId, mcpServerIds, quotes);
-      return withOperationStore((store) =>
-        store.findMatchingRetry(
-          ctx.sessionId as SessionId,
-          args.operationId!,
-          'session_chat',
-          lookup.fingerprint ?? lookup.canonical,
-          invoking.identity.userId,
-          invoking.identity.sourceTurnId
-        )
-      );
-    };
-    const existingChatOp = await readStoredOperationIfPresent(
-      ctx.sessionId as SessionId,
-      args.operationId!
-    );
-    assertStoredOperationScopeMatches(
-      existingChatOp,
-      'session_chat',
-      invoking.identity.userId,
-      invoking.identity.sourceTurnId
-    );
-    try {
-      const preSessionId = normalizeMcpSessionReference(
-        rawRequestedSessionId,
-        workspace.id,
-        ctx.sessionId as SessionId
-      );
-      const preQuotes = args.quotes?.map((quote) => ({
-        ...quote,
-        ...(quote.sessionId
-          ? {
-              sessionId: normalizeMcpSessionReference(
-                quote.sessionId,
-                workspace.id,
-                ctx.sessionId as SessionId
-              ),
-            }
-          : {}),
-      }));
-      const fastRetry = await findRetryFor(
-        preSessionId,
-        args.mcpServerIds !== undefined ? [...new Set(args.mcpServerIds)] : undefined,
-        preQuotes
-      );
-      if (fastRetry) {
-        return await withOperationStore((store) => store.snapshot(fastRetry));
-      }
-    } catch (error) {
-      if (
-        !existingChatOp &&
-        error instanceof LodyOperationStoreError &&
-        error.code === 'OPERATION_ID_REUSED'
-      ) {
-        throw error;
-      }
-    }
     if (args.mcpServerIds !== undefined) {
-      try {
-        const canonicalMcpIds = await canonicalizeExplicitMcpServerIds(
-          manager,
-          workspace.id as WorkspaceId,
-          args.mcpServerIds
-        );
-        if (canonicalMcpIds) {
-          args = { ...args, mcpServerIds: canonicalMcpIds };
-        }
-      } catch (error) {
-        if (existingChatOp && !isRetryableCatalogResolutionError(error)) {
-          throwOperationIdReused(existingChatOp.operationId);
-        }
-        throw error;
+      const canonicalMcpIds = await canonicalizeExplicitMcpServerIds(
+        manager,
+        workspace.id as WorkspaceId,
+        args.mcpServerIds
+      );
+      if (canonicalMcpIds) {
+        args = { ...args, mcpServerIds: canonicalMcpIds };
       }
     }
     const makeSessionResolver = () =>
@@ -4784,10 +4229,36 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       );
       args = { ...args, quotes: resolvedQuotes };
     }
-    const buildRetryLookupCommand = (sessionId: string) =>
-      buildRetryLookupCommandFor(sessionId, args.mcpServerIds, args.quotes);
-    const findRetry = (sessionId: string) =>
-      findRetryFor(sessionId, args.mcpServerIds, args.quotes);
+    const buildRetryLookupCommand = (sessionId: string) => {
+      const canonical = {
+        sessionId,
+        prompt: args.prompt,
+        ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
+        ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+        ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
+      };
+      const quoteRefs = args.quotes?.map((quote) => ({
+        sessionId: quote.sessionId ?? ctx.sessionId,
+        messageId: quote.messageId,
+      }));
+      return {
+        canonical,
+        fingerprint: quoteRefs?.length ? { ...canonical, quotes: quoteRefs } : undefined,
+      };
+    };
+    const findRetry = (sessionId: string) => {
+      const lookup = buildRetryLookupCommand(sessionId);
+      return withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId!,
+          'session_chat',
+          lookup.fingerprint ?? lookup.canonical,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+    };
     const initialRetry = await findRetry(resolvedSessionId);
     if (initialRetry) {
       return await withOperationStore((store) => store.snapshot(initialRetry));
@@ -5345,163 +4816,14 @@ const startSessionCreateManyOperation = async (
     const expanded = args.items.map((item) => ({ ...(args.defaults ?? {}), ...item }));
     const invoking = await resolveInvokingTurnContext(requester, manager, 'dispatch');
     const delegatedRequester = toDelegatedSessionRequester(invoking.identity);
-    const existingBatchOp = await readStoredOperationIfPresent(
-      ctx.sessionId as SessionId,
-      args.operationId
-    );
-    assertStoredOperationScopeMatches(
-      existingBatchOp,
-      'session_create_many',
-      invoking.identity.userId,
-      invoking.identity.sourceTurnId
-    );
-    const existingStoredItems =
-      existingBatchOp &&
-      existingBatchOp.canonicalCommand &&
-      typeof existingBatchOp.canonicalCommand === 'object' &&
-      Array.isArray((existingBatchOp.canonicalCommand as { items?: unknown }).items)
-        ? (existingBatchOp.canonicalCommand as { items: unknown[] }).items
-        : undefined;
-    if (existingBatchOp && existingStoredItems) {
-      const existingRec = existingBatchOp.canonicalCommand as { deadlineSeconds?: unknown };
-      if (
-        existingStoredItems.length !== expanded.length ||
-        existingRec.deadlineSeconds !== args.deadlineSeconds ||
-        expanded.some((item, idx) => {
-          const stored = existingStoredItems[idx];
-          if (!stored || typeof stored !== 'object') return true;
-          return (stored as { prompt?: unknown }).prompt !== item.prompt;
-        })
-      ) {
-        throwOperationIdReused(existingBatchOp.operationId);
-      }
-    }
-    const frozenBatchRoles = expanded.map((_, index) =>
-      existingBatchOp
-        ? reconstructFrozenRoleFromStoredCreateCommand(
-            existingStoredItems?.[index],
-            existingBatchOp.targetRoleSnapshots?.[index]
-          )
-        : undefined
-    );
-    try {
-      const needsLocalRoleLookup = expanded.some(
-        (item, index) =>
-          Boolean(item.prompt && item.agentRoleId) &&
-          frozenBatchRoles[index]?.role.id !== item.agentRoleId
-      );
-      const localRoles = needsLocalRoleLookup
-        ? await readLocalWorkspaceRoleMap(manager, workspace.id as WorkspaceId)
-        : undefined;
-      const canFastCheck = expanded.every((item, index) => {
-        if (!item.prompt || !item.agentRoleId) return true;
-        if (frozenBatchRoles[index]?.role.id === item.agentRoleId) return true;
-        if (
-          existingBatchOp &&
-          existingStoredItems?.[index] &&
-          typeof existingStoredItems[index] === 'object' &&
-          !('agentRoleRevision' in (existingStoredItems[index] as Record<string, unknown>))
-        ) {
-          return true;
-        }
-        return Boolean(localRoles?.has(item.agentRoleId));
-      });
-      if (canFastCheck) {
-        const preCloneable = await resolveRoleCloneableRepo(
-          auth,
-          workspace.id as WorkspaceId,
-          requester,
-          invoking.identity.userId,
-          expanded.some(
-            (item, index) =>
-              Boolean(item.agentRoleId) &&
-              frozenBatchRoles[index]?.role.id !== item.agentRoleId &&
-              roleRunsElsewhere(localRoles?.get(item.agentRoleId!), requester.machineId)
-          )
-        ).catch(() => undefined);
-        const preCommand = {
-          items: expanded.map((item, index) => {
-            if (!item.prompt) return item;
-            const frozenEntry =
-              item.agentRoleId && frozenBatchRoles[index]?.role.id === item.agentRoleId
-                ? frozenBatchRoles[index]
-                : undefined;
-            const preRole = item.agentRoleId
-              ? (frozenEntry?.role ?? localRoles?.get(item.agentRoleId))
-              : undefined;
-            if (item.agentRoleId && !preRole) {
-              return item;
-            }
-            const single = {
-              operationId: args.operationId,
-              prompt: item.prompt,
-              ...(item.mcpServerIds !== undefined
-                ? { mcpServerIds: [...new Set(item.mcpServerIds)] }
-                : {}),
-              ...(item.agentRoleId ? { agentRoleId: item.agentRoleId } : {}),
-              ...(item.agentRoleMachineId ? { agentRoleMachineId: item.agentRoleMachineId } : {}),
-              ...(item.machineId ? { machineId: item.machineId } : {}),
-              ...(item.agentConfigId ? { agentConfigId: item.agentConfigId } : {}),
-              ...buildMcpRunConfigCanonicalCommand(item),
-              ...(item.useCurrentSessionAsParent !== undefined
-                ? { useCurrentSessionAsParent: item.useCurrentSessionAsParent }
-                : {}),
-              ...(item.workContext ? { workContext: item.workContext } : {}),
-            } as SessionCreateCommandInput;
-            const preResolved = resolveMcpSessionCreate(
-              single,
-              invoking,
-              requester,
-              preRole,
-              frozenEntry ? frozenEntry.inferredCloneableRepo : preCloneable
-            );
-            return {
-              ...buildResolvedMcpCreateCanonicalCommand(preResolved),
-              ...(item.label ? { label: item.label } : {}),
-            };
-          }),
-          ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-        };
-        const fastBatchRetry = await withOperationStore((store) =>
-          store.findMatchingRetry(
-            ctx.sessionId as SessionId,
-            args.operationId,
-            'session_create_many',
-            preCommand,
-            invoking.identity.userId,
-            invoking.identity.sourceTurnId
-          )
-        );
-        if (fastBatchRetry) {
-          return await withOperationStore((store) => store.snapshot(fastBatchRetry));
-        }
-      }
-    } catch (error) {
-      if (
-        !existingBatchOp &&
-        error instanceof LodyOperationStoreError &&
-        error.code === 'OPERATION_ID_REUSED'
-      ) {
-        throw error;
-      }
-    }
     const machines = await safeListWorkspaceMachines(manager);
     const turnMentions =
       typeof (manager as { getOrCreateSessionDoc?: unknown }).getOrCreateSessionDoc === 'function'
         ? createSessionTurnMentionLookup(manager, ctx.sessionId, invoking.identity.sourceTurnId)
         : undefined;
-    let roleCatalog = expanded.some((item) => Boolean(item.agentRoleId))
+    const roleCatalog = expanded.some((item) => Boolean(item.agentRoleId))
       ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
       : undefined;
-    if (existingBatchOp && roleCatalog) {
-      const augmented = new Map(roleCatalog);
-      for (const entry of frozenBatchRoles) {
-        if (entry && !augmented.has(entry.role.id)) {
-          augmented.set(entry.role.id, entry.role);
-        }
-      }
-      roleCatalog = augmented;
-    }
     const canonicalizedItems = await Promise.all(
       expanded.map(async (item) => {
         if (!item.prompt) return { input: undefined, catalogRole: undefined, error: undefined };
@@ -5525,7 +4847,6 @@ const startSessionCreateManyOperation = async (
             manager,
             auth,
             workspaceId: workspace.id as WorkspaceId,
-            requester,
             requesterUserId: invoking.identity.userId,
             delegatedRequester,
             roleCatalog,
@@ -5584,6 +4905,13 @@ const startSessionCreateManyOperation = async (
       ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
     });
     let canonicalCommand = buildBatchCanonicalCommand();
+    const hasDeferredBatchTargetSelector = resolvedItems.some(({ resolved }) =>
+      Boolean(
+        resolved &&
+        ((!resolved.role && (resolved.input.machineId || resolved.input.agentConfigId)) ||
+          resolved.input.workContext?.kind === 'local')
+      )
+    );
     let batchPreValidationRetryDeferred = false;
     try {
       const retry = await withOperationStore((store) =>
@@ -5601,7 +4929,7 @@ const startSessionCreateManyOperation = async (
       }
     } catch (error) {
       if (
-        existingBatchOp &&
+        hasDeferredBatchTargetSelector &&
         error instanceof LodyOperationStoreError &&
         error.code === 'OPERATION_ID_REUSED'
       ) {
@@ -5935,53 +5263,6 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           invoking.identity.sourceTurnId
         )
       );
-    const existingBatchChatOp = await readStoredOperationIfPresent(
-      ctx.sessionId as SessionId,
-      args.operationId
-    );
-    assertStoredOperationScopeMatches(
-      existingBatchChatOp,
-      'session_chat_many',
-      invoking.identity.userId,
-      invoking.identity.sourceTurnId
-    );
-    try {
-      const preItems = args.items.map((item) => {
-        const merged = { ...(args.defaults ?? {}), ...item };
-        let sessionId = merged.sessionId;
-        if (sessionId) {
-          try {
-            sessionId = normalizeMcpSessionReference(
-              sessionId,
-              workspace.id,
-              ctx.sessionId as SessionId
-            );
-          } catch {}
-        }
-        return {
-          ...merged,
-          ...(sessionId ? { sessionId } : {}),
-          ...(merged.mcpServerIds !== undefined
-            ? { mcpServerIds: [...new Set(merged.mcpServerIds)] }
-            : {}),
-        };
-      });
-      const fastBatchRetry = await findBatchRetry({
-        items: preItems,
-        ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-      });
-      if (fastBatchRetry) {
-        return await withOperationStore((store) => store.snapshot(fastBatchRetry));
-      }
-    } catch (error) {
-      if (
-        !existingBatchChatOp &&
-        error instanceof LodyOperationStoreError &&
-        error.code === 'OPERATION_ID_REUSED'
-      ) {
-        throw error;
-      }
-    }
     const makeBatchSessionResolver = () =>
       createMcpBoundSessionResolver(manager, ctx, {
         sourceTurnId: invoking.identity.sourceTurnId,
@@ -6937,7 +6218,6 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
             manager,
             auth,
             workspaceId: workspace.id as WorkspaceId,
-            requester: currentSession,
             requesterUserId: invoking.identity.userId,
             delegatedRequester,
             roleCatalog,

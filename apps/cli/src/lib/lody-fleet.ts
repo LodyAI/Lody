@@ -23,7 +23,6 @@ import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
-import { buildScheduleControlErrorResponse } from '@/lib/schedules/schedule-command-client';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -460,7 +459,10 @@ export class LodyFleet {
           );
           return { ok: true, result };
         } catch (error) {
-          return buildScheduleControlErrorResponse(error);
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : 'Schedule command failed',
+          };
         }
       },
       dispatchMachineRpc: async (message, signal) =>

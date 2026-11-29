@@ -127,26 +127,13 @@ export class ResourceDiscovery {
     const candidates = matchCandidateMachines(selector, allMachines);
     if (candidates.length === 0) return undefined;
     const visible: MachineMeta[] = [];
-    let hasUnknown = false;
     for (const machine of candidates) {
-      try {
-        if (await this.source.canAccess(machine.id)) visible.push(machine);
-      } catch {
-        hasUnknown = true;
-      }
+      const allowed = await Promise.resolve()
+        .then(() => this.source.canAccess(machine.id))
+        .catch(() => false);
+      if (allowed) visible.push(machine);
     }
     try {
-      if (visible.length > 1) {
-        return resolveMcpMachineSelection(selector, visible)?.id;
-      }
-      if (hasUnknown) {
-        throw Object.assign(
-          new Error(
-            'Machine authorization could not be confirmed for matching candidates; retry the request.'
-          ),
-          { code: 'SYNC_UNAVAILABLE', retryable: true }
-        );
-      }
       return resolveMcpMachineSelection(selector, visible)?.id;
     } catch (error) {
       if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS') {
