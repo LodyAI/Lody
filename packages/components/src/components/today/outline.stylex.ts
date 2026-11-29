@@ -20,42 +20,49 @@ export function todayMobileMarkerX(depth: number): number {
 }
 
 /**
- * Mobile indentation: one 20px step per level, so a child's tree marker sits
- * just past its parent's first letter and 16px clear of the parent's guide
- * (see {@link TODAY_MOBILE}); deeper reading goes through the Focus view.
+ * Mobile indentation: one 18px step per level, so a child's tree mark lands
+ * just past its parent's first letter (see {@link TODAY_MOBILE}); deeper
+ * reading goes through the Focus view.
  */
 export function todayMobileIndentPx(depth: number): number {
   return depth <= 0 ? 0 : depth * TODAY_MOBILE.indent;
 }
 
 /**
- * Mobile row geometry, in px. One grid serves every row, guide line and the
- * chrome around them:
- * - the page gutter (`page`) is the left edge of date headings, the hero title,
- *   breadcrumbs and depth-0 tree slots: no control starts inside it, so the
- *   iOS edge-back swipe never lands on one;
- * - column 1 of every row is its tree slot (`slot` wide, a 40px-tall target):
- *   `•` for a leaf (tap = Focus), `▸`/`▾` for a parent (tap = fold), centred on
- *   `markerX` and on the first text line (`lineHeight` + `padBlock` above);
- * - a to-do adds column 2, its own `todoSlot`-wide checkbox target after
- *   `slotGap`: the two marker centres are `slot / 2 + slotGap + todoSlot / 2`
- *   = 34px apart, so neither tap can land on the other, and a leaf that gains
- *   children only turns `•` into `▾` in place;
- * - text starts after the last slot and `slotGap`;
+ * Mobile row geometry, in px. Visual spacing stays tight (mark, checkbox and
+ * text read as one unit); touch targets grow invisibly instead of the gaps.
+ * - `page` is the left edge of date headings, the hero title and breadcrumbs.
+ *   A depth-0 tree mark centres `markerX` past it, so its dot starts 4px in:
+ *   the optical edge of the outline meets the heading's;
+ * - column 1, the tree slot (`slot` wide): `•` on a leaf (tap = Focus), `▸`/`▾`
+ *   on a parent (tap = fold); text follows after `slotGap`;
+ * - a to-do inserts its `checkbox` after the slot and `slotGap`, then
+ *   `checkboxGap` before the text; a leaf gaining children only turns `•` into
+ *   `▾`, so nothing moves;
+ * - each first line is `lineHeight` with `padBlock` above and below; marks
+ *   centre on it and a single-line row is `row` tall;
+ * - targets are `hitSize` tall (2px past the row each way). The tree target
+ *   reaches `treeHitStart` left of the slot (`treeHitStartEdge` at depth 0,
+ *   clear of the iOS edge-back swipe) to `hitSplit`; the checkbox target runs
+ *   from `hitSplit` to where the text starts. They never overlap;
  * - a guide for ancestor level L runs at `todayMobileIndentPx(L) + markerX`,
- *   through that ancestor's `▾`;
- * - the top bar's icon buttons centre `chromeIconInset` from either edge.
+ *   through that ancestor's mark.
  */
 export const TODAY_MOBILE = {
   page: 16,
-  slot: 30,
-  markerX: 15,
-  todoSlot: 30,
-  slotGap: 4,
-  indent: 20,
+  slot: 14,
+  markerX: 7,
+  slotGap: 6,
+  checkbox: 18,
+  checkboxGap: 8,
+  indent: 18,
   lineHeight: 26,
-  padBlock: 7,
+  padBlock: 5,
+  row: 36,
   hitSize: 40,
+  treeHitStart: -12,
+  treeHitStartEdge: -8,
+  hitSplit: 16,
   chromeInset: 6,
   chromeIconInset: 26,
 } as const;
@@ -72,11 +79,13 @@ export const todayOutline = stylex.defineConsts({
   foldOverhang: '17px',
   // `TODAY_MOBILE` as style values (StyleX reads only `.stylex` constants).
   mobilePage: '16px',
-  mobileSlot: '30px',
-  mobileTodoSlot: '30px',
-  mobileSlotGap: '4px',
+  mobileSlot: '14px',
+  mobileSlotGap: '6px',
+  mobileCheckbox: '18px',
+  mobileCheckboxGap: '8px',
   mobileLineHeight: '26px',
-  mobilePadBlock: '7px',
+  mobilePadBlock: '5px',
+  mobileRow: '36px',
   mobileHit: '40px',
   mobileChromeInset: '6px',
 });

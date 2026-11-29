@@ -265,19 +265,20 @@ const styles = stylex.create({
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
   // Mobile touch geometry: every length comes from `TODAY_MOBILE` (outline.stylex.ts).
-  sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: space[4], paddingBottom: space[2] },
+  // 20px above a date, 6px under it to the first row's own padding.
+  sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: '20px', paddingBottom: space[1] },
   headerMobile: {
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
-    paddingBottom: space[1],
+    paddingBottom: space[1.5],
     letterSpacing: '-0.01em',
   },
   headerMetaMobile: { fontSize: text.headlineSize, letterSpacing: 0 },
   rowMobile: {
     marginInlineStart: 0,
-    minHeight: todayOutline.mobileHit,
+    minHeight: todayOutline.mobileRow,
     alignItems: 'flex-start',
-    gap: todayOutline.mobileSlotGap,
+    gap: 0,
     borderRadius: radius.small,
     WebkitTouchCallout: 'none',
   },
@@ -296,13 +297,15 @@ const styles = stylex.create({
     marginLeft: '-1px',
     backgroundColor: colors.accent,
   },
-  // Column 1, the tree slot (`•` / `▸` / `▾`, or the selection circle), and
-  // column 2, a to-do's checkbox: each its own 30x40 target, one first-line
-  // box tall so every marker centres on the first line of text.
+  // Column 1, the tree slot (`•` / `▸` / `▾`, or the selection circle): a
+  // narrow mark one first line tall. Its target is wider and 2px taller than
+  // it, reaching left into the indent (less into the page gutter at depth 0)
+  // and right to the split with the checkbox's target (`TODAY_MOBILE`).
   mobileGutterBtn: {
     position: 'relative',
     width: todayOutline.mobileSlot,
-    height: todayOutline.mobileHit,
+    height: todayOutline.mobileRow,
+    marginInlineEnd: todayOutline.mobileSlotGap,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -312,8 +315,22 @@ const styles = stylex.create({
     background: 'none',
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
+    '::before': {
+      content: '""',
+      position: 'absolute',
+      top: -2,
+      bottom: -2,
+      left: -12,
+      right: -2,
+    },
   },
-  mobileTodoSlot: { width: todayOutline.mobileTodoSlot },
+  mobileGutterBtnEdge: { '::before': { left: -8 } },
+  // Column 2, a to-do's checkbox: its target runs from the split to the text.
+  mobileTodoSlot: {
+    width: todayOutline.mobileCheckbox,
+    marginInlineEnd: todayOutline.mobileCheckboxGap,
+    '::before': { left: -4, right: `calc(-1 * ${todayOutline.mobileCheckboxGap})` },
+  },
   mobileDot: { width: 6, height: 6 },
   // A parent's `▸` / `▾` takes the dot's place and ink.
   mobileTreeGlyph: {
@@ -340,6 +357,8 @@ const styles = stylex.create({
   },
   mobileText: {
     fontSize: '16px',
+    minHeight: todayOutline.mobileRow,
+    boxSizing: 'border-box',
     lineHeight: todayOutline.mobileLineHeight,
     paddingBlock: todayOutline.mobilePadBlock,
   },
@@ -917,7 +936,7 @@ const TodayRow = memo(function TodayRow(props: {
         {title ? null : selectionMode && node ? (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
             data-today-mobile-select=""
             aria-label={
               selected
@@ -930,15 +949,15 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {selected ? (
-              <CheckCircle2 size={18} style={{ color: 'var(--accent)' }} />
+              <CheckCircle2 size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             ) : (
-              <Circle size={18} style={{ color: 'var(--muted-foreground)' }} />
+              <Circle size={16} style={{ color: 'var(--muted-foreground)', flexShrink: 0 }} />
             )}
           </button>
         ) : parent && node ? (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
             data-today-mobile-fold=""
             aria-expanded={!node.collapsed}
             aria-label={
@@ -951,7 +970,7 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             <ChevronRight
-              size={16}
+              size={14}
               strokeWidth={2.25}
               aria-hidden
               {...stylex.props(styles.mobileTreeGlyph, !node.collapsed && styles.foldOpen)}
@@ -960,7 +979,7 @@ const TodayRow = memo(function TodayRow(props: {
         ) : (
           <button
             type="button"
-            {...stylex.props(styles.mobileGutterBtn)}
+            {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
             data-today-bullet=""
             aria-label={t('today.zoomIn', 'Zoom in')}
             disabled={!node}
@@ -981,7 +1000,7 @@ const TodayRow = memo(function TodayRow(props: {
           </button>
         )}
 
-        {/* Column 2, a to-do's own checkbox, 34px from the tree marker. */}
+        {/* Column 2, a to-do's own checkbox, right after the tree mark. */}
         {!title && node?.todo ? (
           <span
             {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}

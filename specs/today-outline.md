@@ -252,14 +252,16 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   - Opening Today lands in clean browse mode (no automatic keyboard popup and no persistent bottom quick-add bar);
     tapping any line's text edits at that point, and tapping empty space at the end of today starts a new node.
 - **Narrow-screen row geometry and indentation**:
-  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile indents 20px per level
+  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile indents 18px per level
     with faint vertical guide lines through each parent's tree marker; deeper reading goes through Focus view.
-  - Column 1 of every row is its tree slot, starting on the page margin (clear of the iOS edge-back swipe): a leaf,
+  - Column 1 of every row is its tree slot, whose mark's left edge meets the date heading's: a leaf,
     plain or to-do, shows `•` (tap = Focus view); a node with children shows `▸` folded or `▾` open in the dot's
     place (tap = fold or unfold). Nothing else marks folding: no row-end control, count pill or ringed marker.
-  - A to-do adds column 2, its own checkbox after the tree slot, as on desktop. The two have separate 40px-tall
-    targets whose centres are 34px apart, so a fold tap never ticks the box; a to-do leaf that gains children only
-    turns `•` into `▾`, and its checkbox and text do not move. (User decision, superseding the trailing fold button
+  - A to-do adds column 2, its own checkbox after the tree slot, as on desktop. Mark, checkbox and text sit close
+    as one unit; the touch targets grow invisibly instead (40px tall, the tree target reaching into the indent
+    but stopping 8px short of the screen edge for the iOS edge-back swipe), and the two targets meet without
+    overlapping, so a fold tap never ticks the box. A to-do leaf that gains children only turns `•` into `▾`, and
+    its checkbox and text do not move. (User decision, superseding the trailing fold button
     and `▸ n` pill.)
 - **Focus view and breadcrumbs**:
   - Tapping a date heading or a leaf's `•`, choosing Zoom in (first in the node menu), or the keyboard bar's Focus

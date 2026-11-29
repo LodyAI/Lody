@@ -2282,7 +2282,7 @@ describe('Today mobile surface', () => {
     const { appendSessionToToday } = await import('../src/lib/today/append-session-to-today');
     const { todayMobileIndentPx } = await import('../src/components/today/outline.stylex');
     expect([0, 1, 2, 3, 4, 5, 6, 7].map(todayMobileIndentPx)).toEqual([
-      0, 20, 40, 60, 80, 100, 120, 140,
+      0, 18, 36, 54, 72, 90, 108, 126,
     ]);
 
     const store = createTodayPageStore({
