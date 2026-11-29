@@ -1,6 +1,5 @@
 import {
   bindAgentRoleTarget,
-  canManageAgentRole,
   canReadAgentRole,
   getAgentRoleMentionSlug,
   getAgentRoleTargetMentionSlug,
@@ -14,7 +13,6 @@ import {
   type LocalProjectMeta,
   type MachineId,
   type MachineMeta,
-  type MessageTextSpan,
   type SessionId,
   type SessionMeta,
   type WorkspaceMcpServerMeta,
@@ -25,288 +23,108 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { LodyOperationStoreError } from '@/orchestration/operation-store';
 import { createSessionBackend } from '@/session/session-backend';
 
-const normalizeCliValue = (value: string | undefined): string | undefined => {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-};
-
-export const SHORT_ENTITY_ID_LENGTH = 8;
+const normalizeCliValue = (v: string | undefined): string | undefined => v?.trim() || undefined;
 const FULL_UUID_LENGTH = 36;
 const MIN_PREFIX_LENGTH = 4;
-const MAX_HINT_CANDIDATES = 5;
-const MAX_RECENT_MENTION_USER_TURNS = 25;
-const RECENT_MENTION_SCAN_WINDOW = 80;
-
-export type SelectorHintCandidate = {
-  id: string;
-  shortId?: string;
-  name?: string;
-  slug?: string;
-  alias?: string;
-  title?: string;
-  machineId?: string;
-  machineName?: string;
-  rootPath?: string;
-};
-
-export const shortEntityId = (id: string): string =>
-  id.length > 12 ? id.slice(0, SHORT_ENTITY_ID_LENGTH) : id;
-
-const withShortId = <T extends SelectorHintCandidate>(candidate: T): T => {
-  const shortId = shortEntityId(candidate.id);
-  return shortId !== candidate.id ? { ...candidate, shortId } : candidate;
-};
-
-const stripLeadingAt = (value: string): string => value.trim().replace(/^@+/u, '');
-
-const looksHexIdentifier = (value: string): boolean => /^[0-9a-f-]{8,}$/iu.test(value);
-
-const normalizeHexComparison = (value: string): string => value.replace(/-/gu, '').toLowerCase();
-
-export function damerauLevenshteinWithin(
-  left: string,
-  right: string,
-  maxDistance: number
-): number | undefined {
-  if (left === right) return 0;
-  const n = left.length;
-  const m = right.length;
-  if (Math.abs(n - m) > maxDistance) return undefined;
-  if (n === 0) return m <= maxDistance ? m : undefined;
-  if (m === 0) return n <= maxDistance ? n : undefined;
-
-  let prevPrev = new Array<number>(m + 1).fill(0);
-  let prev = Array.from({ length: m + 1 }, (_, j) => j);
-  let curr = new Array<number>(m + 1).fill(0);
-
-  for (let i = 1; i <= n; i += 1) {
-    curr[0] = i;
-    let rowMin = curr[0];
-    const leftChar = left.charCodeAt(i - 1);
-    for (let j = 1; j <= m; j += 1) {
-      const rightChar = right.charCodeAt(j - 1);
-      const cost = leftChar === rightChar ? 0 : 1;
-      let best = Math.min((prev[j] ?? i) + 1, (curr[j - 1] ?? j) + 1, (prev[j - 1] ?? 0) + cost);
-      if (
-        i > 1 &&
-        j > 1 &&
-        leftChar === right.charCodeAt(j - 2) &&
-        left.charCodeAt(i - 2) === rightChar
-      ) {
-        best = Math.min(best, (prevPrev[j - 2] ?? 0) + 1);
-      }
-      curr[j] = best;
-      if (best < rowMin) rowMin = best;
-    }
-    if (rowMin > maxDistance) return undefined;
-    const tmp = prevPrev;
-    prevPrev = prev;
-    prev = curr;
-    curr = tmp;
-  }
-
-  const distance = prev[m] ?? maxDistance + 1;
-  return distance <= maxDistance ? distance : undefined;
+const MAX_HINTS = 5;
+type HintCandidate = Record<string, string | undefined> & { id: string };
+function fail(code: string, msg: string): never {
+  throw new LodyOperationStoreError(code, msg, false);
 }
+const withShortId = <T extends HintCandidate>(c: T): T =>
+  c.id.length > 12 ? { ...c, shortId: c.id.slice(0, 8) } : c;
+const stripAt = (v: string): string => v.trim().replace(/^@+/u, '');
+const isHexId = (v: string): boolean => /^[0-9a-f-]{8,}$/iu.test(v);
+const slugOf = (v: string): string => normalizeAgentRoleMentionSlug(v).toLowerCase();
+const sameLabel = (field: string | undefined, tok: string, lt: string, st: string): boolean => {
+  const f = field?.trim();
+  return Boolean(f && (f === tok || f.toLowerCase() === lt || (st && slugOf(f) === st)));
+};
 
-const scoreCandidateSimilarity = (
-  query: string,
-  candidate: SelectorHintCandidate
-): number | undefined => {
-  const trimmed = stripLeadingAt(query);
-  if (!trimmed) return undefined;
-  const lowerQuery = trimmed.toLowerCase();
-  const slugQuery = normalizeAgentRoleMentionSlug(trimmed).toLowerCase();
+const editDist = (a: string, b: string, max: number): number | undefined => {
+  if (Math.abs(a.length - b.length) > max) return undefined;
+  let p = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i += 1) {
+    const c = [i];
+    let min = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const v = Math.min(
+        (p[j] ?? i) + 1,
+        (c[j - 1] ?? j) + 1,
+        (p[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+      c[j] = v;
+      if (v < min) min = v;
+    }
+    if (min > max) return undefined;
+    p = c;
+  }
+  return (p[b.length] ?? max + 1) <= max ? p[b.length] : undefined;
+};
 
-  let bestScore: number | undefined;
-  const record = (score: number) => {
-    if (bestScore === undefined || score < bestScore) bestScore = score;
+const scoreCandidate = (query: string, cand: HintCandidate): number | undefined => {
+  const tok = stripAt(query);
+  if (!tok) return undefined;
+  const lq = tok.toLowerCase();
+  const sq = slugOf(tok);
+  let best: number | undefined;
+  const hit = (s: number) => {
+    if (best === undefined || s < best) best = s;
   };
-
-  const textFields = [
-    candidate.id,
-    shortEntityId(candidate.id),
-    candidate.slug ? stripLeadingAt(candidate.slug) : undefined,
-    candidate.alias,
-    candidate.name,
-    candidate.title,
-  ].filter((field): field is string => typeof field === 'string' && field.length > 0);
-
-  for (const field of textFields) {
-    const lowerField = field.toLowerCase();
-    if (
-      lowerField === lowerQuery ||
-      (slugQuery && normalizeAgentRoleMentionSlug(field).toLowerCase() === slugQuery)
-    ) {
-      record(0);
-      continue;
+  for (const f of [
+    cand.id,
+    cand.id.slice(0, 8),
+    cand.slug ? stripAt(cand.slug) : undefined,
+    cand.alias,
+    cand.name,
+    cand.title,
+  ]) {
+    if (!f) continue;
+    const lf = f.toLowerCase();
+    if (sameLabel(f, tok, lq, sq)) hit(0);
+    else if (lf.startsWith(lq) || (lq.length >= MIN_PREFIX_LENGTH && lq.startsWith(lf))) hit(0.5);
+    else {
+      if (lq.length >= 3 && lf.includes(lq)) hit(1.5);
+      const d = editDist(
+        lq,
+        lf,
+        Math.min(4, Math.max(2, Math.floor(Math.min(lq.length, lf.length) * 0.25)))
+      );
+      if (d !== undefined) hit(1 + d);
     }
-    if (
-      lowerField.startsWith(lowerQuery) ||
-      (lowerQuery.length >= MIN_PREFIX_LENGTH && lowerQuery.startsWith(lowerField))
-    ) {
-      record(0.5);
-      continue;
-    }
-    if (lowerQuery.length >= 3 && lowerField.includes(lowerQuery)) {
-      record(1.5);
-    }
-    const maxDist = Math.min(
-      4,
-      Math.max(2, Math.floor(Math.min(lowerQuery.length, lowerField.length) * 0.25))
+  }
+  if (isHexId(tok) && isHexId(cand.id)) {
+    const cq = lq.replace(/-/gu, '');
+    const ct = cand.id.replace(/-/gu, '').toLowerCase();
+    const d = editDist(
+      cq,
+      cq.length < ct.length && cq.length >= 6 ? ct.slice(0, cq.length) : ct,
+      Math.min(4, Math.max(2, Math.floor(cq.length * 0.15)))
     );
-    const editDist = damerauLevenshteinWithin(lowerQuery, lowerField, maxDist);
-    if (editDist !== undefined) {
-      record(1 + editDist);
-    }
+    if (d !== undefined) hit(0.5 + d);
   }
-
-  if (looksHexIdentifier(trimmed) && looksHexIdentifier(candidate.id)) {
-    const cleanQuery = normalizeHexComparison(trimmed);
-    const cleanTarget = normalizeHexComparison(candidate.id);
-    if (cleanTarget.startsWith(cleanQuery) && cleanQuery.length >= MIN_PREFIX_LENGTH) {
-      record(0.25);
-    } else {
-      const targetSlice =
-        cleanQuery.length < cleanTarget.length && cleanQuery.length >= 6
-          ? cleanTarget.slice(0, cleanQuery.length)
-          : cleanTarget;
-      const maxHexDist = Math.min(4, Math.max(2, Math.floor(cleanQuery.length * 0.15)));
-      const hexDist = damerauLevenshteinWithin(cleanQuery, targetSlice, maxHexDist);
-      if (hexDist !== undefined) {
-        record(0.5 + hexDist);
-      }
-    }
-  }
-
-  return bestScore;
+  return best;
 };
 
-export function selectHintCandidates<T extends SelectorHintCandidate>(
-  query: string,
-  candidates: readonly T[],
-  options?: { includeSmallCatalogFallback?: boolean }
-): T[] {
-  if (candidates.length === 0) return [];
-  const scored = candidates
-    .map((candidate) => ({
-      candidate: withShortId(candidate),
-      score: scoreCandidateSimilarity(query, candidate),
-    }))
-    .filter((entry): entry is { candidate: T; score: number } => entry.score !== undefined)
-    .sort(
-      (left, right) =>
-        left.score - right.score || left.candidate.id.localeCompare(right.candidate.id)
-    );
-
-  if (scored.length > 0) {
-    return scored.slice(0, MAX_HINT_CANDIDATES).map((entry) => entry.candidate);
-  }
-  if (options?.includeSmallCatalogFallback !== false && candidates.length <= MAX_HINT_CANDIDATES) {
-    return candidates.map((candidate) => withShortId(candidate));
-  }
-  return [];
-}
-
-export function formatDidYouMeanSuffix<T extends SelectorHintCandidate>(
+export function formatDidYouMeanSuffix<T extends HintCandidate>(
   query: string,
   candidates: readonly T[],
   options?: { includeSmallCatalogFallback?: boolean }
 ): string {
-  const hints = selectHintCandidates(query, candidates, options);
-  if (hints.length === 0) return '';
-  return ` Did you mean: ${JSON.stringify(hints)}`;
+  if (!candidates.length) return '';
+  const scored = candidates
+    .map((c) => ({ c: withShortId(c), s: scoreCandidate(query, c) }))
+    .filter((e): e is { c: T; s: number } => e.s !== undefined)
+    .sort((a, b) => a.s - b.s || a.c.id.localeCompare(b.c.id));
+  const picked = scored.length
+    ? scored.slice(0, MAX_HINTS).map((e) => e.c)
+    : options?.includeSmallCatalogFallback !== false && candidates.length <= MAX_HINTS
+      ? candidates.map(withShortId)
+      : [];
+  return picked.length ? ` Did you mean: ${JSON.stringify(picked)}` : '';
 }
-
-const unescapeMarkdownLinkLabel = (label: string): string =>
-  label
-    .replace(/\\([[\]\\])/gu, '$1')
-    .replace(/^@+/u, '')
-    .trim();
-
-const extractInlineExpandedTitle = (
-  kind: MessageTextSpan['kind'],
-  slice: string
-): string | undefined => {
-  if (kind === 'session') {
-    const match = /^\[((?:\\.|[^[\]])+)\]\([^()]+\)$/u.exec(slice.trim());
-    return match?.[1] ? unescapeMarkdownLinkLabel(match[1]) : undefined;
-  }
-  if (kind === 'agent_role') {
-    const match = /^\[Agent Role:\s*(.+?)\s*\(agentRoleId:/u.exec(slice.trim());
-    return match?.[1]?.trim();
-  }
-  return undefined;
-};
-
-export type TurnMentionRecord = {
-  turnId: string;
-  isDrivingTurn: boolean;
-  kind: 'session' | 'agent_role';
-  label: string;
-  inlineTitle?: string;
-  target: string;
-};
-
-export function collectTurnMentionRecords(
-  turns: readonly Pick<SessionTurn, 'id' | 'role' | 'items'>[],
-  drivingTurnId?: string
-): TurnMentionRecord[] {
-  const driving: TurnMentionRecord[] = [];
-  const recent: TurnMentionRecord[] = [];
-  for (let t = turns.length - 1; t >= 0; t -= 1) {
-    const turn = turns[t];
-    if (!turn || turn.role !== 'user' || !Array.isArray(turn.items)) continue;
-    const isDrivingTurn = drivingTurnId !== undefined && turn.id === drivingTurnId;
-    const bucket = isDrivingTurn ? driving : recent;
-    for (const item of turn.items) {
-      if (
-        typeof item !== 'object' ||
-        item === null ||
-        !('type' in item) ||
-        item.type !== 'text' ||
-        typeof (item as { text?: unknown }).text !== 'string'
-      ) {
-        continue;
-      }
-      const text = (item as { text: string }).text;
-      const spans = sanitizeMessageTextSpans(text, (item as { spans?: unknown }).spans);
-      if (!spans) continue;
-      for (const span of spans) {
-        if ((span.kind !== 'session' && span.kind !== 'agent_role') || !span.target) continue;
-        bucket.push({
-          turnId: turn.id,
-          isDrivingTurn,
-          kind: span.kind,
-          label: stripLeadingAt(span.label),
-          inlineTitle: extractInlineExpandedTitle(span.kind, text.slice(span.start, span.end)),
-          target: span.target,
-        });
-      }
-    }
-  }
-  return [...driving, ...recent];
-}
-
-const matchesMentionRecord = (record: TurnMentionRecord, rawSelector: string): boolean => {
-  const token = stripLeadingAt(rawSelector);
-  if (!token) return false;
-  const lowerToken = token.toLowerCase();
-  const slugToken = normalizeAgentRoleMentionSlug(token).toLowerCase();
-
-  const candidates = [record.label, record.inlineTitle].filter(
-    (entry): entry is string => typeof entry === 'string' && entry.length > 0
-  );
-  return candidates.some(
-    (entry) =>
-      entry === token ||
-      entry.toLowerCase() === lowerToken ||
-      (slugToken.length > 0 && normalizeAgentRoleMentionSlug(entry).toLowerCase() === slugToken)
-  );
-};
 
 export type TurnMentionLookup = {
-  records(): Promise<readonly TurnMentionRecord[]>;
   resolveSessionMention(selector: string): Promise<string | undefined>;
   resolveAgentRoleMention(
     selector: string
@@ -314,412 +132,252 @@ export type TurnMentionLookup = {
   mentionedSessionIds(): Promise<ReadonlySet<string>>;
 };
 
-export function createTurnMentionLookupFromReader(
-  readHistory: () => Promise<SessionHistoryReader | undefined>,
-  drivingTurnId?: string
-): TurnMentionLookup {
-  let cached: Promise<readonly TurnMentionRecord[]> | undefined;
-
-  const records = (): Promise<readonly TurnMentionRecord[]> => {
-    cached ??= (async () => {
-      const history = await readHistory().catch(() => undefined);
-      if (!history) return [];
-      const turns: SessionTurn[] = [];
-      const seenIds = new Set<string>();
-      if (drivingTurnId && !drivingTurnId.startsWith('inbox:')) {
-        try {
-          const direct = await history.readTurn(drivingTurnId);
-          if (direct?.state === 'ready') {
-            turns.push(direct.turn);
-            seenIds.add(direct.turn.id);
-          }
-        } catch {}
-      }
-      let total = 0;
-      try {
-        total = await history.count();
-      } catch {}
-      if (total > 0) {
-        const start = Math.max(0, total - RECENT_MENTION_SCAN_WINDOW);
-        let directory: Awaited<ReturnType<SessionHistoryReader['readDirectory']>> = [];
-        try {
-          directory = await history.readDirectory(start, total);
-        } catch {}
-        const recentUserTurnIds: string[] = [];
-        for (
-          let idx = directory.length - 1;
-          idx >= 0 && recentUserTurnIds.length < MAX_RECENT_MENTION_USER_TURNS;
-          idx -= 1
-        ) {
-          const scalar = directory[idx]?.scalars;
-          if (scalar?.role === 'user' && !seenIds.has(scalar.id)) {
-            recentUserTurnIds.push(scalar.id);
-          }
-        }
-        for (let idx = recentUserTurnIds.length - 1; idx >= 0; idx -= 1) {
-          try {
-            const read = await history.readTurn(recentUserTurnIds[idx]!);
-            if (read?.state === 'ready') {
-              turns.push(read.turn);
-              seenIds.add(read.turn.id);
-            }
-          } catch {}
-        }
-      }
-      return collectTurnMentionRecords(turns, drivingTurnId);
-    })();
-    return cached;
-  };
-
-  const resolveByKind = async (
-    kind: 'session' | 'agent_role',
-    selector: string,
-    ambiguousErrorCode: 'SESSION_ID_AMBIGUOUS' | 'AGENT_ROLE_AMBIGUOUS'
-  ): Promise<string | undefined> => {
-    const all = (await records()).filter(
-      (record) => record.kind === kind && matchesMentionRecord(record, selector)
-    );
-    if (all.length === 0) return undefined;
-
-    const inDriving = all.filter((record) => record.isDrivingTurn);
-    const scope = inDriving.length > 0 ? inDriving : all;
-
-    if (inDriving.length === 0) {
-      const newestTurnId = scope[0]!.turnId;
-      const newestTurnMatches = scope.filter((record) => record.turnId === newestTurnId);
-      const uniqueNewest = [...new Set(newestTurnMatches.map((record) => record.target))];
-      if (uniqueNewest.length === 1) return uniqueNewest[0];
-    }
-
-    const uniqueTargets = [...new Set(scope.map((record) => record.target))];
-    if (uniqueTargets.length === 1) return uniqueTargets[0];
-
-    const candidates = uniqueTargets.slice(0, MAX_HINT_CANDIDATES).map((target) => {
-      const sample = scope.find((record) => record.target === target);
-      return withShortId({
-        id: target,
-        ...(sample?.inlineTitle ? { name: sample.inlineTitle } : {}),
-        ...(sample?.label ? { slug: `@${sample.label}` } : {}),
-      });
-    });
-    throw new LodyOperationStoreError(
-      ambiguousErrorCode,
-      `Mention selector ${selector} matches multiple targets: ${JSON.stringify(candidates)}`,
-      false
-    );
-  };
-
-  return {
-    records,
-    resolveSessionMention: (selector) => resolveByKind('session', selector, 'SESSION_ID_AMBIGUOUS'),
-    resolveAgentRoleMention: async (selector) => {
-      const target = await resolveByKind('agent_role', selector, 'AGENT_ROLE_AMBIGUOUS');
-      if (!target) return undefined;
-      const parsed = parseAgentRoleMentionValue(target);
-      return {
-        roleId: parsed.roleId,
-        ...(parsed.machineId ? { machineId: parsed.machineId } : {}),
-      };
-    },
-    mentionedSessionIds: async () =>
-      new Set(
-        (await records())
-          .filter((record) => record.kind === 'session')
-          .map((record) => record.target)
-      ),
-  };
-}
-
 export function createSessionTurnMentionLookup(
   manager: LoroDocumentManager,
   sessionId: SessionId,
   drivingTurnId?: string
 ): TurnMentionLookup {
-  return createTurnMentionLookupFromReader(async () => {
-    const doc = await manager.getOrCreateSessionDoc(sessionId);
-    const backend = await createSessionBackend(doc);
-    return backend.history;
-  }, drivingTurnId);
+  type Row = [
+    turnId: string,
+    driving: boolean,
+    kind: 'session' | 'agent_role',
+    label: string,
+    title: string | undefined,
+    target: string,
+  ];
+  let cached: Promise<Row[]> | undefined;
+  const load = (): Promise<Row[]> =>
+    (cached ??= (async () => {
+      let history: SessionHistoryReader | undefined;
+      try {
+        history = (await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId)))
+          .history;
+      } catch {
+        return [];
+      }
+      const turns: SessionTurn[] = [];
+      const seen = new Set<string>();
+      const pushTurn = async (id: string) => {
+        try {
+          const r = await history!.readTurn(id);
+          if (r?.state === 'ready' && !seen.has(r.turn.id)) {
+            turns.push(r.turn);
+            seen.add(r.turn.id);
+          }
+        } catch {}
+      };
+      if (drivingTurnId && !drivingTurnId.startsWith('inbox:')) await pushTurn(drivingTurnId);
+      try {
+        const total = await history.count();
+        if (total > 0) {
+          const dir = await history.readDirectory(Math.max(0, total - 80), total);
+          const ids = dir
+            .map((d) => d?.scalars)
+            .filter((s): s is NonNullable<typeof s> => s?.role === 'user' && !seen.has(s.id))
+            .slice(-25);
+          for (const s of ids) await pushTurn(s.id);
+        }
+      } catch {}
+      const driving: Row[] = [];
+      const recent: Row[] = [];
+      for (let t = turns.length - 1; t >= 0; t -= 1) {
+        const turn = turns[t];
+        if (!turn || turn.role !== 'user' || !Array.isArray(turn.items)) continue;
+        const isDrv = drivingTurnId !== undefined && turn.id === drivingTurnId;
+        for (const item of turn.items) {
+          const text =
+            typeof item === 'object' && item && 'type' in item && item.type === 'text'
+              ? (item as { text?: unknown }).text
+              : undefined;
+          if (typeof text !== 'string') continue;
+          for (const sp of sanitizeMessageTextSpans(text, (item as { spans?: unknown }).spans) ??
+            []) {
+            if ((sp.kind !== 'session' && sp.kind !== 'agent_role') || !sp.target) continue;
+            const sl = text.slice(sp.start, sp.end).trim();
+            const title =
+              sp.kind === 'session'
+                ? /^\[((?:\\.|[^[\]])+)\]\([^()]+\)$/u
+                    .exec(sl)?.[1]
+                    ?.replace(/\\([[\]\\])/gu, '$1')
+                    .replace(/^@+/u, '')
+                    .trim()
+                : /^\[Agent Role:\s*(.+?)\s*\(agentRoleId:/u.exec(sl)?.[1]?.trim();
+            (isDrv ? driving : recent).push([
+              turn.id,
+              isDrv,
+              sp.kind,
+              stripAt(sp.label),
+              title,
+              sp.target,
+            ]);
+          }
+        }
+      }
+      return [...driving, ...recent];
+    })());
+
+  const resolveKind = async (kind: 'session' | 'agent_role', selector: string, code: string) => {
+    const tok = stripAt(selector);
+    if (!tok) return undefined;
+    const lt = tok.toLowerCase();
+    const st = slugOf(tok);
+    const all = (await load()).filter(
+      (r) => r[2] === kind && (sameLabel(r[3], tok, lt, st) || sameLabel(r[4], tok, lt, st))
+    );
+    if (!all.length) return undefined;
+    const drv = all.filter((r) => r[1]);
+    const scope = drv.length ? drv : all;
+    if (!drv.length) {
+      const newest = [...new Set(scope.filter((r) => r[0] === scope[0]![0]).map((r) => r[5]))];
+      if (newest.length === 1) return newest[0];
+    }
+    const uniq = [...new Set(scope.map((r) => r[5]))];
+    if (uniq.length === 1) return uniq[0];
+    const cands = uniq.slice(0, MAX_HINTS).map((t) => {
+      const s = scope.find((r) => r[5] === t);
+      return withShortId({ id: t, name: s?.[4], slug: s?.[3] ? `@${s[3]}` : undefined });
+    });
+    return fail(
+      code,
+      `Mention selector ${selector} matches multiple targets: ${JSON.stringify(cands)}`
+    );
+  };
+
+  return {
+    resolveSessionMention: (s) => resolveKind('session', s, 'SESSION_ID_AMBIGUOUS'),
+    resolveAgentRoleMention: async (s) => {
+      const t = await resolveKind('agent_role', s, 'AGENT_ROLE_AMBIGUOUS');
+      if (!t) return undefined;
+      const p = parseAgentRoleMentionValue(t);
+      return { roleId: p.roleId, ...(p.machineId ? { machineId: p.machineId } : {}) };
+    },
+    mentionedSessionIds: async () =>
+      new Set((await load()).filter((r) => r[2] === 'session').map((r) => r[5])),
+  };
 }
 
 export function normalizeMcpSessionReference(
-  rawSessionId: string | undefined,
+  raw: string | undefined,
   workspaceId: string,
   currentSessionId: SessionId
 ): string {
-  const normalized = normalizeCliValue(rawSessionId);
-  if (!normalized || normalized === 'current') {
-    return currentSessionId;
-  }
-  const markdownLinkMatch = /^\[(?:\\.|[^[\]])*\]\(([^()\s]+)\)$/u.exec(normalized);
-  const candidate = markdownLinkMatch?.[1] ?? normalized;
-  if (candidate.includes('://')) {
-    return resolveSessionLinkId(candidate, workspaceId);
-  }
-  if (/^@[^\s/\\?#\p{Cc}]{1,120}$/u.test(candidate)) {
-    return candidate;
-  }
-  return resolveSessionLinkId(candidate, workspaceId);
+  const norm = normalizeCliValue(raw);
+  if (!norm || norm === 'current') return currentSessionId;
+  const cand = /^\[(?:\\.|[^[\]])*\]\(([^()\s]+)\)$/u.exec(norm)?.[1] ?? norm;
+  return !cand.includes('://') && /^@[^\s/\\?#\p{Cc}]{1,120}$/u.test(cand)
+    ? cand
+    : resolveSessionLinkId(cand, workspaceId);
 }
 
-export function extractAgentRoleReferenceInput(raw: string): {
-  roleSelector: string;
-  inlineMachineSelector?: string;
-} {
-  const trimmed = raw.trim();
-  const bracketMatch =
-    /^\[Agent Role:\s*.+?\(\s*agentRoleId:\s*([^,)\s]+)(?:\s*,\s*agentRoleMachineId:\s*([^)\s]+))?\s*\)\s*\]$/u.exec(
-      trimmed
-    );
-  if (bracketMatch?.[1]) {
-    return {
-      roleSelector: bracketMatch[1].trim(),
-      ...(bracketMatch[2] ? { inlineMachineSelector: bracketMatch[2].trim() } : {}),
-    };
-  }
-  const atIndex = trimmed.indexOf('@');
-  if (atIndex > 0) {
-    const rolePart = trimmed.slice(0, atIndex).trim();
-    const machinePart = trimmed.slice(atIndex + 1).trim();
-    if (rolePart && machinePart) {
-      return { roleSelector: rolePart, inlineMachineSelector: machinePart };
-    }
-  }
-  return { roleSelector: trimmed };
-}
-
-const uniqueCaseInsensitiveMatches = <T>(
+const ciMatches = <T>(
   items: readonly T[],
-  valueOf: (item: T) => string | undefined,
-  selector: string
+  valueOf: (i: T) => string | undefined,
+  sel: string
 ): T[] => {
-  const exact = items.filter((item) => {
-    const value = normalizeCliValue(valueOf(item));
-    return value !== undefined && value === selector;
-  });
-  if (exact.length > 0) return exact;
-  const lower = selector.toLowerCase();
-  return items.filter((item) => {
-    const value = normalizeCliValue(valueOf(item));
-    return value !== undefined && value.toLowerCase() === lower;
-  });
+  const exact = items.filter((i) => normalizeCliValue(valueOf(i)) === sel);
+  return exact.length
+    ? exact
+    : items.filter((i) => normalizeCliValue(valueOf(i))?.toLowerCase() === sel.toLowerCase());
 };
 
-const prefixMatches = <T>(
-  items: readonly T[],
-  idOf: (item: T) => string,
-  selector: string
-): T[] => {
+const prefixMatches = <T>(items: readonly T[], idOf: (i: T) => string, sel: string): T[] => {
   if (
-    selector.length < MIN_PREFIX_LENGTH ||
-    selector.length >= FULL_UUID_LENGTH ||
-    !/^[A-Za-z0-9_-]+$/u.test(selector)
-  ) {
+    sel.length < MIN_PREFIX_LENGTH ||
+    sel.length >= FULL_UUID_LENGTH ||
+    !/^[A-Za-z0-9_-]+$/u.test(sel)
+  )
     return [];
-  }
-  const exactCase = items.filter((item) => idOf(item).startsWith(selector));
-  if (exactCase.length > 0) return exactCase;
-  if (looksHexIdentifier(selector)) {
-    const lower = selector.toLowerCase();
-    return items.filter((item) => idOf(item).toLowerCase().startsWith(lower));
-  }
-  return [];
+  const exact = items.filter((i) => idOf(i).startsWith(sel));
+  return exact.length
+    ? exact
+    : isHexId(sel)
+      ? items.filter((i) => idOf(i).toLowerCase().startsWith(sel.toLowerCase()))
+      : [];
 };
 
 export function createMcpSessionResolver(args: {
-  manager: LoroDocumentManager;
   workspaceId: string;
   currentSessionId: SessionId;
   readSessionMeta: (sessionId: SessionId) => Promise<SessionMeta | undefined>;
   listAliveSessions: () => Promise<SessionMeta[]>;
   turnMentions?: TurnMentionLookup;
-  canSuggestSession?: (session: SessionMeta) => Promise<boolean> | boolean;
+  canSuggestSession?: (session: SessionMeta, mentionedIds: ReadonlySet<string>) => boolean;
 }) {
-  let alivePromise: Promise<SessionMeta[]> | undefined;
-  const getAlive = () => {
-    alivePromise ??= args.listAliveSessions();
-    return alivePromise;
+  let alive: Promise<SessionMeta[]> | undefined;
+  const getAlive = () => (alive ??= args.listAliveSessions());
+  const visible = async (list: readonly SessionMeta[]) => {
+    if (!args.canSuggestSession || !list.length) return [...list];
+    const mentioned = args.turnMentions
+      ? await args.turnMentions.mentionedSessionIds()
+      : new Set<string>();
+    return list.filter((s) => args.canSuggestSession!(s, mentioned));
   };
-  const filterVisible = async (sessions: readonly SessionMeta[]): Promise<SessionMeta[]> => {
-    if (!args.canSuggestSession || sessions.length === 0) return [...sessions];
-    const flags = await Promise.all(
-      sessions.map((session) =>
-        Promise.resolve()
-          .then(() => args.canSuggestSession!(session))
-          .catch(() => false)
-      )
-    );
-    return sessions.filter((_, idx) => Boolean(flags[idx]));
-  };
+  const sessionCand = (s: SessionMeta) => withShortId({ id: s.id, title: s.title });
 
-  const resolve = async (rawSessionId: string | undefined): Promise<SessionId> => {
-    const normalized = normalizeMcpSessionReference(
-      rawSessionId,
-      args.workspaceId,
-      args.currentSessionId
-    );
-    if (normalized === args.currentSessionId) return args.currentSessionId;
-
-    const isExplicitAtMention = normalized.startsWith('@');
-    if (!isExplicitAtMention) {
-      if (await args.readSessionMeta(normalized as SessionId)) {
-        return normalized as SessionId;
-      }
-      if (normalized.length < FULL_UUID_LENGTH) {
-        const matches = await filterVisible(
-          prefixMatches(await getAlive(), (meta) => meta.id, normalized)
-        );
-        if (matches.length === 1) return matches[0]!.id;
-        if (matches.length > 1) {
-          const candidates = matches
-            .slice(0, 8)
-            .map((meta) =>
-              withShortId({ id: meta.id, ...(meta.title ? { title: meta.title } : {}) })
+  return {
+    resolve: async (rawSessionId: string | undefined): Promise<SessionId> => {
+      const norm = normalizeMcpSessionReference(
+        rawSessionId,
+        args.workspaceId,
+        args.currentSessionId
+      );
+      if (norm === args.currentSessionId) return args.currentSessionId;
+      const isAt = norm.startsWith('@');
+      if (!isAt) {
+        if (await args.readSessionMeta(norm as SessionId)) return norm as SessionId;
+        if (norm.length < FULL_UUID_LENGTH) {
+          const m = await visible(prefixMatches(await getAlive(), (s) => s.id, norm));
+          if (m.length === 1) return m[0]!.id;
+          if (m.length > 1)
+            fail(
+              'SESSION_ID_AMBIGUOUS',
+              `Session id prefix ${norm} matches ${m.length} Sessions: ${JSON.stringify(m.slice(0, 8).map(sessionCand))}`
             );
-          throw new LodyOperationStoreError(
-            'SESSION_ID_AMBIGUOUS',
-            `Session id prefix ${normalized} matches ${matches.length} Sessions: ${JSON.stringify(candidates)}`,
-            false
-          );
         }
       }
-    }
-
-    if (args.turnMentions) {
-      const fromMention = await args.turnMentions.resolveSessionMention(normalized);
-      if (fromMention) return fromMention as SessionId;
-    }
-
-    if (isExplicitAtMention) {
-      const slugTarget = normalizeAgentRoleMentionSlug(stripLeadingAt(normalized)).toLowerCase();
-      if (slugTarget) {
-        const slugMatches = await filterVisible(
-          (await getAlive()).filter(
-            (meta) =>
-              meta.id !== args.currentSessionId &&
-              meta.isArchived !== true &&
-              meta.title &&
-              normalizeAgentRoleMentionSlug(meta.title).toLowerCase() === slugTarget
-          )
-        );
-        if (slugMatches.length === 1) return slugMatches[0]!.id;
-        if (slugMatches.length > 1) {
-          const candidates = slugMatches
-            .slice(0, MAX_HINT_CANDIDATES)
-            .map((meta) =>
-              withShortId({ id: meta.id, ...(meta.title ? { title: meta.title } : {}) })
-            );
-          throw new LodyOperationStoreError(
-            'SESSION_ID_AMBIGUOUS',
-            `Session mention ${normalized} matches ${slugMatches.length} Sessions: ${JSON.stringify(candidates)}`,
-            false
+      const hit = args.turnMentions
+        ? await args.turnMentions.resolveSessionMention(norm)
+        : undefined;
+      if (hit) return hit as SessionId;
+      if (isAt) {
+        const sq = slugOf(stripAt(norm));
+        if (sq) {
+          const m = await visible(
+            (await getAlive()).filter(
+              (s) =>
+                s.id !== args.currentSessionId &&
+                s.isArchived !== true &&
+                s.title &&
+                slugOf(s.title) === sq
+            )
           );
+          if (m.length === 1) return m[0]!.id;
+          if (m.length > 1)
+            fail(
+              'SESSION_ID_AMBIGUOUS',
+              `Session mention ${norm} matches ${m.length} Sessions: ${JSON.stringify(m.slice(0, MAX_HINTS).map(sessionCand))}`
+            );
         }
       }
-    }
-
-    return normalized as SessionId;
+      return norm as SessionId;
+    },
+    buildNotFoundError: async (rawInput: string, prefix = 'Session not found') => {
+      const allowed = await visible(
+        (await getAlive()).filter((s) => s.id !== args.currentSessionId)
+      );
+      const suffix = formatDidYouMeanSuffix(
+        rawInput,
+        allowed.map((s) => ({ id: s.id, title: s.title, name: s.title })),
+        { includeSmallCatalogFallback: false }
+      );
+      return new LodyOperationStoreError(
+        'SESSION_NOT_FOUND',
+        `${prefix}: ${rawInput}${suffix}`,
+        false
+      );
+    },
   };
-
-  const buildNotFoundError = async (
-    rawInput: string,
-    prefix = 'Session not found'
-  ): Promise<LodyOperationStoreError> => {
-    const scoredSessions = (await getAlive())
-      .filter((meta) => meta.id !== args.currentSessionId)
-      .map((meta) => ({
-        meta,
-        score: scoreCandidateSimilarity(rawInput, {
-          id: meta.id,
-          ...(meta.title ? { title: meta.title, name: meta.title } : {}),
-        }),
-      }))
-      .filter((entry): entry is { meta: SessionMeta; score: number } => entry.score !== undefined)
-      .sort((left, right) => left.score - right.score || left.meta.id.localeCompare(right.meta.id))
-      .slice(0, MAX_HINT_CANDIDATES * 4);
-    const authorized = await filterVisible(scoredSessions.map((entry) => entry.meta));
-    const hintSuffix = formatDidYouMeanSuffix(
-      rawInput,
-      authorized.map((meta) => ({
-        id: meta.id,
-        ...(meta.title ? { title: meta.title, name: meta.title } : {}),
-      })),
-      { includeSmallCatalogFallback: false }
-    );
-    return new LodyOperationStoreError(
-      'SESSION_NOT_FOUND',
-      `${prefix}: ${rawInput}${hintSuffix}`,
-      false
-    );
-  };
-
-  return { resolve, buildNotFoundError };
 }
-
-const buildRoleHintCandidates = (
-  roles: readonly AgentRole[],
-  machineNamesById: ReadonlyMap<string, string>,
-  allowedMachineIds: ReadonlySet<string>,
-  includeRoleWithoutTargets: boolean
-): SelectorHintCandidate[] =>
-  roles.flatMap((role) => {
-    const allTargets = getAgentRoleTargets(role);
-    const multi = allTargets.length > 1;
-    const visibleTargets = allTargets.filter((target) => allowedMachineIds.has(target.machineId));
-    if (visibleTargets.length === 0) {
-      return includeRoleWithoutTargets
-        ? [
-            withShortId({
-              id: role.id,
-              name: role.name,
-              slug: `@${getAgentRoleMentionSlug(role)}`,
-            }),
-          ]
-        : [];
-    }
-    if (!multi) {
-      const onlyTarget = visibleTargets[0]!;
-      return [
-        withShortId({
-          id: role.id,
-          name: role.name,
-          slug: `@${getAgentRoleMentionSlug(role)}`,
-          machineId: onlyTarget.machineId,
-          ...(machineNamesById.get(onlyTarget.machineId)
-            ? { machineName: machineNamesById.get(onlyTarget.machineId) }
-            : {}),
-        }),
-      ];
-    }
-    return visibleTargets.map((target) => {
-      const machineName = machineNamesById.get(target.machineId) ?? target.machineId;
-      const slug = getAgentRoleTargetMentionSlug({
-        roleName: role.name,
-        alias: target.alias,
-        machineName,
-        multiTarget: true,
-      });
-      return withShortId({
-        id: role.id,
-        name: role.name,
-        ...(target.alias ? { alias: target.alias } : {}),
-        slug: `@${slug}`,
-        machineId: target.machineId,
-        ...(machineNamesById.get(target.machineId) ? { machineName } : {}),
-      });
-    });
-  });
-
-const formatRoleMachineNotFoundMessage = (
-  roleId: string,
-  selector: string | undefined,
-  targets: readonly SelectorHintCandidate[]
-): string =>
-  targets.length > 0
-    ? `Agent Role ${roleId} does not run on machine ${selector} (machines: ${targets
-        .map((t) => t.id)
-        .join(', ')}). Did you mean: ${JSON.stringify(targets)}`
-    : `Agent Role ${roleId} does not run on machine ${selector}.`;
 
 export async function resolveMcpAgentRoleSelection(args: {
   agentRoleSelector: string;
@@ -729,387 +387,170 @@ export async function resolveMcpAgentRoleSelection(args: {
   machines?: readonly MachineMeta[];
   canAccessMachine?: (machineId: MachineId) => Promise<boolean> | boolean;
   turnMentions?: TurnMentionLookup;
-  requireManageAccess?: boolean;
-}): Promise<{ role: AgentRole; boundRole: AgentRole; explicitOrImpliedMachineId?: MachineId }> {
-  const rawMachineNamesById = new Map(
-    (args.machines ?? []).map((machine) => [machine.id, machine.name])
-  );
-  const machineAccessCache = new Map<string, Promise<boolean>>();
-  const isMachineAllowed = (machineId: MachineId): Promise<boolean> => {
-    let pending = machineAccessCache.get(machineId);
-    if (!pending) {
-      pending = args.canAccessMachine
+}): Promise<{ role: AgentRole; explicitOrImpliedMachineId?: MachineId }> {
+  const rawNames = new Map((args.machines ?? []).map((m) => [m.id, m.name]));
+  const accessCache = new Map<string, Promise<boolean>>();
+  const canUse = (mId: MachineId): Promise<boolean> => {
+    let p = accessCache.get(mId);
+    if (!p) {
+      p = args.canAccessMachine
         ? Promise.resolve()
-            .then(() => args.canAccessMachine!(machineId))
-            .then(
-              (allowed) => Boolean(allowed),
-              () => false
-            )
-        : Promise.resolve(args.machines ? rawMachineNamesById.has(machineId) : true);
-      machineAccessCache.set(machineId, pending);
+            .then(() => args.canAccessMachine!(mId))
+            .then(Boolean, () => false)
+        : Promise.resolve(args.machines ? rawNames.has(mId) : true);
+      accessCache.set(mId, p);
     }
-    return pending;
-  };
-  const resolveAllowedMachinesForRoles = async (roles: readonly AgentRole[]) => {
-    const ids = [
-      ...new Set(roles.flatMap((role) => getAgentRoleTargets(role).map((t) => t.machineId))),
-    ];
-    const allowedFlags = await Promise.all(ids.map((id) => isMachineAllowed(id)));
-    const allowedMachineIds = new Set(ids.filter((_, idx) => allowedFlags[idx]));
-    const machineNamesById = new Map<string, string>();
-    for (const [id, name] of rawMachineNamesById) {
-      if (allowedMachineIds.has(id)) machineNamesById.set(id, name);
-    }
-    return { allowedMachineIds, machineNamesById };
+    return p;
   };
 
-  const { roleSelector, inlineMachineSelector } = extractAgentRoleReferenceInput(
-    args.agentRoleSelector
-  );
-  const normalizedRoleSelector = normalizeCliValue(roleSelector);
-  if (!normalizedRoleSelector) {
-    throw new LodyOperationStoreError(
-      'AGENT_ROLE_NOT_FOUND',
-      'Missing Agent Role selector.',
-      false
+  const trimmed = args.agentRoleSelector.trim();
+  const bm =
+    /^\[Agent Role:\s*.+?\(\s*agentRoleId:\s*([^,)\s]+)(?:\s*,\s*agentRoleMachineId:\s*([^)\s]+))?\s*\)\s*\]$/u.exec(
+      trimmed
     );
-  }
-
-  const readableRoles = [...args.roleCatalog.values()].filter((role) =>
-    args.requireManageAccess
-      ? canManageAgentRole(role, args.requesterUserId)
-      : canReadAgentRole(role, args.requesterUserId)
+  const at = !bm ? trimmed.indexOf('@') : -1;
+  const normRole = normalizeCliValue(
+    bm?.[1] ?? (at > 0 && trimmed.slice(at + 1).trim() ? trimmed.slice(0, at) : trimmed)
   );
+  const inlineMach = normalizeCliValue(bm?.[2] ?? (at > 0 ? trimmed.slice(at + 1) : undefined));
+  if (!normRole) fail('AGENT_ROLE_NOT_FOUND', 'Missing Agent Role selector.');
 
-  let matchedRole: AgentRole | undefined;
-  let impliedMachineId: MachineId | undefined;
+  const readable = [...args.roleCatalog.values()].filter((r) =>
+    canReadAgentRole(r, args.requesterUserId)
+  );
+  const roleHint = (r: AgentRole): HintCandidate =>
+    withShortId({ id: r.id, name: r.name, slug: `@${getAgentRoleMentionSlug(r)}` });
+  let matched = args.roleCatalog.get(normRole);
+  let impliedMach: MachineId | undefined;
 
-  const exactRole = args.roleCatalog.get(normalizedRoleSelector);
-  if (
-    exactRole &&
-    (!args.requireManageAccess || canManageAgentRole(exactRole, args.requesterUserId))
-  ) {
-    matchedRole = exactRole;
-  }
-
-  if (!matchedRole && args.turnMentions) {
-    const spanHit = await args.turnMentions.resolveAgentRoleMention(normalizedRoleSelector);
-    if (spanHit) {
-      const spanRole = args.roleCatalog.get(spanHit.roleId);
-      if (
-        spanRole &&
-        (args.requireManageAccess
-          ? canManageAgentRole(spanRole, args.requesterUserId)
-          : canReadAgentRole(spanRole, args.requesterUserId))
-      ) {
-        matchedRole = spanRole;
-        impliedMachineId = spanHit.machineId;
-      }
+  if (!matched && args.turnMentions) {
+    const span = await args.turnMentions.resolveAgentRoleMention(normRole);
+    const sr = span ? args.roleCatalog.get(span.roleId) : undefined;
+    if (span && sr && canReadAgentRole(sr, args.requesterUserId)) {
+      matched = sr;
+      impliedMach = span.machineId;
     }
   }
 
-  if (!matchedRole) {
-    const stripped = stripLeadingAt(normalizedRoleSelector);
-    const lowerStripped = stripped.toLowerCase();
-    const slugQuery = normalizeAgentRoleMentionSlug(stripped).toLowerCase();
-
-    const syntacticTargetMatches = readableRoles.flatMap((role) => {
+  if (!matched) {
+    const tok = stripAt(normRole);
+    const lt = tok.toLowerCase();
+    const st = slugOf(tok);
+    const rawTargetHits = readable.flatMap((role) => {
       const targets = getAgentRoleTargets(role);
-      const multi = targets.length > 1;
       return targets
-        .filter((target) => {
-          const machineName = rawMachineNamesById.get(target.machineId) ?? target.machineId;
-          const targetSlug = getAgentRoleTargetMentionSlug({
+        .filter((t) => {
+          const ts = getAgentRoleTargetMentionSlug({
             roleName: role.name,
-            alias: target.alias,
-            machineName,
-            multiTarget: multi,
+            alias: t.alias,
+            machineName: rawNames.get(t.machineId) ?? t.machineId,
+            multiTarget: targets.length > 1,
           });
           return (
-            (target.alias !== undefined &&
-              (normalizeCliValue(target.alias) === stripped ||
-                normalizeCliValue(target.alias)?.toLowerCase() === lowerStripped ||
-                (slugQuery.length > 0 &&
-                  normalizeAgentRoleMentionSlug(target.alias).toLowerCase() === slugQuery))) ||
-            (multi &&
-              (targetSlug === stripped ||
-                targetSlug.toLowerCase() === lowerStripped ||
-                (slugQuery.length > 0 && targetSlug.toLowerCase() === slugQuery)))
+            sameLabel(t.alias, tok, lt, st) || (targets.length > 1 && sameLabel(ts, tok, lt, st))
           );
         })
-        .map((target) => ({ role, machineId: target.machineId }));
+        .map((t) => ({ role, machineId: t.machineId }));
     });
-    const targetAllowedFlags = await Promise.all(
-      syntacticTargetMatches.map((entry) => isMachineAllowed(entry.machineId))
+    const flags = await Promise.all(rawTargetHits.map((h) => canUse(h.machineId)));
+    const targetHits = rawTargetHits.filter((_, i) => flags[i]);
+    const nameHits = readable.filter(
+      (r) => sameLabel(r.name, tok, lt, st) || sameLabel(getAgentRoleMentionSlug(r), tok, lt, st)
     );
-    const targetMatches = syntacticTargetMatches.filter((_, idx) => targetAllowedFlags[idx]);
-
-    const roleNameOrSlugMatches = readableRoles.filter((role) => {
-      const roleSlug = getAgentRoleMentionSlug(role);
-      return (
-        normalizeCliValue(role.name) === stripped ||
-        normalizeCliValue(role.name)?.toLowerCase() === lowerStripped ||
-        roleSlug === stripped ||
-        roleSlug.toLowerCase() === lowerStripped ||
-        (slugQuery.length > 0 && roleSlug.toLowerCase() === slugQuery)
-      );
-    });
-
-    const distinctMatchedRoleIds = new Set([
-      ...roleNameOrSlugMatches.map((r) => r.id),
-      ...targetMatches.map((entry) => entry.role.id),
-    ]);
-
-    if (
-      distinctMatchedRoleIds.size > 1 ||
-      roleNameOrSlugMatches.length > 1 ||
-      targetMatches.length > 1
-    ) {
-      const ambiguousRoles = [
-        ...new Map(
-          [...roleNameOrSlugMatches, ...targetMatches.map((entry) => entry.role)].map((role) => [
-            role.id,
-            role,
-          ])
-        ).values(),
+    const ids = new Set([...nameHits.map((r) => r.id), ...targetHits.map((h) => h.role.id)]);
+    if (ids.size > 1 || nameHits.length > 1 || targetHits.length > 1) {
+      const ambig = [
+        ...new Map([...nameHits, ...targetHits.map((h) => h.role)].map((r) => [r.id, r])).values(),
       ];
-      const { allowedMachineIds, machineNamesById } =
-        await resolveAllowedMachinesForRoles(ambiguousRoles);
-      throw new LodyOperationStoreError(
+      fail(
         'AGENT_ROLE_AMBIGUOUS',
-        `Agent Role selector ${args.agentRoleSelector} matches multiple Roles: ${JSON.stringify(
-          buildRoleHintCandidates(
-            ambiguousRoles,
-            machineNamesById,
-            allowedMachineIds,
-            Boolean(args.requireManageAccess)
-          ).slice(0, MAX_HINT_CANDIDATES)
-        )}`,
-        false
+        `Agent Role selector ${args.agentRoleSelector} matches multiple Roles: ${JSON.stringify(ambig.slice(0, MAX_HINTS).map(roleHint))}`
       );
     }
     if (
-      targetMatches.length === 1 &&
-      (roleNameOrSlugMatches.length === 0 ||
-        (roleNameOrSlugMatches.length === 1 &&
-          roleNameOrSlugMatches[0]!.id === targetMatches[0]!.role.id))
+      targetHits.length === 1 &&
+      (!nameHits.length || nameHits[0]!.id === targetHits[0]!.role.id)
     ) {
-      matchedRole = targetMatches[0]!.role;
-      impliedMachineId = targetMatches[0]!.machineId;
-    } else if (roleNameOrSlugMatches.length === 1 && targetMatches.length === 0) {
-      matchedRole = roleNameOrSlugMatches[0];
-    }
-
-    if (!matchedRole) {
-      const byPrefix = prefixMatches(readableRoles, (role) => role.id, normalizedRoleSelector);
-      if (byPrefix.length === 1) {
-        matchedRole = byPrefix[0];
-      } else if (byPrefix.length > 1) {
-        const { allowedMachineIds, machineNamesById } =
-          await resolveAllowedMachinesForRoles(byPrefix);
-        throw new LodyOperationStoreError(
+      matched = targetHits[0]!.role;
+      impliedMach = targetHits[0]!.machineId;
+    } else if (nameHits.length === 1) matched = nameHits[0];
+    else {
+      const pre = prefixMatches(readable, (r) => r.id, normRole);
+      if (pre.length === 1) matched = pre[0];
+      else if (pre.length > 1)
+        fail(
           'AGENT_ROLE_AMBIGUOUS',
-          `Agent Role id prefix ${normalizedRoleSelector} matches ${byPrefix.length} Roles: ${JSON.stringify(
-            buildRoleHintCandidates(
-              byPrefix,
-              machineNamesById,
-              allowedMachineIds,
-              Boolean(args.requireManageAccess)
-            ).slice(0, MAX_HINT_CANDIDATES)
-          )}`,
-          false
+          `Agent Role id prefix ${normRole} matches ${pre.length} Roles: ${JSON.stringify(pre.slice(0, MAX_HINTS).map(roleHint))}`
         );
-      }
     }
   }
 
-  if (!matchedRole) {
-    const scoredRoles =
-      readableRoles.length <= MAX_HINT_CANDIDATES
-        ? readableRoles
-        : readableRoles
-            .map((role) => ({
-              role,
-              score: scoreCandidateSimilarity(normalizedRoleSelector, {
-                id: role.id,
-                name: role.name,
-                slug: `@${getAgentRoleMentionSlug(role)}`,
-              }),
-            }))
-            .filter(
-              (entry): entry is { role: AgentRole; score: number } => entry.score !== undefined
-            )
-            .sort((a, b) => a.score - b.score || a.role.id.localeCompare(b.role.id))
-            .slice(0, MAX_HINT_CANDIDATES * 4)
-            .map((entry) => entry.role);
-    const { allowedMachineIds, machineNamesById } =
-      await resolveAllowedMachinesForRoles(scoredRoles);
-    const hints = formatDidYouMeanSuffix(
-      normalizedRoleSelector,
-      buildRoleHintCandidates(
-        scoredRoles,
-        machineNamesById,
-        allowedMachineIds,
-        Boolean(args.requireManageAccess)
+  if (!matched)
+    fail(
+      'AGENT_ROLE_NOT_FOUND',
+      `Agent Role ${args.agentRoleSelector} does not exist in the workspace catalog.${formatDidYouMeanSuffix(normRole, readable.map(roleHint))}`
+    );
+
+  const canDisclose = canReadAgentRole(matched, args.requesterUserId);
+  const allTargets = getAgentRoleTargets(matched);
+  const resolveTarget = async (raw: string | undefined): Promise<MachineId | undefined> => {
+    const sel = normalizeCliValue(raw);
+    if (!sel) return undefined;
+    const exact = allTargets.find((t) => t.machineId === sel);
+    if (exact) return exact.machineId;
+    if (!canDisclose) return undefined;
+    const flags = await Promise.all(allTargets.map((t) => canUse(t.machineId)));
+    const allowed = allTargets.filter((_, i) => flags[i]);
+    const tok = stripAt(sel);
+    const byLabel = allowed.filter((t) =>
+      [t.alias, rawNames.get(t.machineId)].some(
+        (f) => f && (f === tok || f.toLowerCase() === tok.toLowerCase())
       )
     );
-    throw new LodyOperationStoreError(
-      'AGENT_ROLE_NOT_FOUND',
-      `Agent Role ${args.agentRoleSelector} does not exist in the workspace catalog.${hints}`,
-      false
-    );
-  }
-
-  const canDiscloseRoleTargets = args.requireManageAccess
-    ? canManageAgentRole(matchedRole, args.requesterUserId)
-    : canReadAgentRole(matchedRole, args.requesterUserId);
-
-  const resolveRoleTargetSelector = async (rawSelector: string): Promise<MachineId | undefined> => {
-    const selector = normalizeCliValue(rawSelector);
-    if (!selector) return undefined;
-    const allTargets = getAgentRoleTargets(matchedRole!);
-    const exactId = allTargets.find((target) => target.machineId === selector);
-    if (exactId) return exactId.machineId;
-    if (!canDiscloseRoleTargets) return undefined;
-
-    const { allowedMachineIds, machineNamesById } = await resolveAllowedMachinesForRoles([
-      matchedRole!,
-    ]);
-    const allowedTargets = allTargets.filter((target) => allowedMachineIds.has(target.machineId));
-    const stripped = stripLeadingAt(selector);
-    const lower = stripped.toLowerCase();
-    const slugQuery = normalizeAgentRoleMentionSlug(stripped).toLowerCase();
-    const multi = allTargets.length > 1;
-    const byLabel = allowedTargets.filter((target) => {
-      const machineName = machineNamesById.get(target.machineId) ?? target.machineId;
-      const targetSlug = getAgentRoleTargetMentionSlug({
-        roleName: matchedRole!.name,
-        alias: target.alias,
-        machineName,
-        multiTarget: multi,
-      });
-      const fields = [target.alias, machineNamesById.get(target.machineId), targetSlug].filter(
-        (field): field is string => Boolean(field)
-      );
-      return fields.some(
-        (field) =>
-          field === stripped ||
-          field.toLowerCase() === lower ||
-          (slugQuery.length > 0 && normalizeAgentRoleMentionSlug(field).toLowerCase() === slugQuery)
-      );
-    });
     if (byLabel.length === 1) return byLabel[0]!.machineId;
     if (byLabel.length > 1) return undefined;
-
-    const byPrefix = prefixMatches(allowedTargets, (target) => target.machineId, selector);
-    return byPrefix.length === 1 ? byPrefix[0]!.machineId : undefined;
+    const pre = prefixMatches(allowed, (t) => t.machineId, sel);
+    return pre.length === 1 ? pre[0]!.machineId : undefined;
+  };
+  const failTarget = async (
+    code: 'AGENT_ROLE_MACHINE_NOT_FOUND' | 'AGENT_ROLE_MACHINE_REQUIRED',
+    sel?: string
+  ): Promise<never> => {
+    const flags = canDisclose ? await Promise.all(allTargets.map((t) => canUse(t.machineId))) : [];
+    const vis = allTargets
+      .filter((_, i) => flags[i])
+      .map((t) =>
+        withShortId({ id: t.machineId, name: rawNames.get(t.machineId), alias: t.alias })
+      );
+    return fail(
+      code,
+      code === 'AGENT_ROLE_MACHINE_REQUIRED'
+        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${vis.length ? ` (one of: ${vis.map((x) => x.id).join(', ')})` : ''}.`
+        : `Agent Role ${matched!.id} does not run on machine ${sel}${vis.length ? ` (machines: ${vis.map((x) => x.id).join(', ')}). Did you mean: ${JSON.stringify(vis)}` : '.'}`
+    );
   };
 
-  const getDisclosableTargets = async (): Promise<SelectorHintCandidate[]> => {
-    if (!canDiscloseRoleTargets) return [];
-    const { allowedMachineIds, machineNamesById } = await resolveAllowedMachinesForRoles([
-      matchedRole!,
-    ]);
-    const allTargets = getAgentRoleTargets(matchedRole!);
-    const multi = allTargets.length > 1;
-    return allTargets
-      .filter((target) => allowedMachineIds.has(target.machineId))
-      .map((target) => {
-        const machineName = machineNamesById.get(target.machineId) ?? target.machineId;
-        return withShortId({
-          id: target.machineId,
-          ...(machineNamesById.get(target.machineId) ? { name: machineName } : {}),
-          ...(target.alias ? { alias: target.alias } : {}),
-          slug: `@${getAgentRoleTargetMentionSlug({
-            roleName: matchedRole!.name,
-            alias: target.alias,
-            machineName,
-            multiTarget: multi,
-          })}`,
-        });
-      });
-  };
-
-  const explicitMachineSelector = normalizeCliValue(args.agentRoleMachineSelector);
-  const inlineMachine = normalizeCliValue(inlineMachineSelector);
   let resolvedMachineId: MachineId | undefined;
-
-  if (explicitMachineSelector) {
-    resolvedMachineId = await resolveRoleTargetSelector(explicitMachineSelector);
-    if (!resolvedMachineId) {
-      throw new LodyOperationStoreError(
-        'AGENT_ROLE_MACHINE_NOT_FOUND',
-        formatRoleMachineNotFoundMessage(
-          matchedRole.id,
-          explicitMachineSelector,
-          await getDisclosableTargets()
-        ),
-        false
-      );
-    }
+  const explicitSel = normalizeCliValue(args.agentRoleMachineSelector);
+  for (const sel of [explicitSel, inlineMach]) {
+    if (!sel) continue;
+    const hit = await resolveTarget(sel);
+    if (!hit || (resolvedMachineId && resolvedMachineId !== hit))
+      await failTarget('AGENT_ROLE_MACHINE_NOT_FOUND', explicitSel ?? sel);
+    resolvedMachineId = hit;
   }
-
-  if (inlineMachine) {
-    const resolvedInline = await resolveRoleTargetSelector(inlineMachine);
-    if (!resolvedInline || (resolvedMachineId && resolvedMachineId !== resolvedInline)) {
-      throw new LodyOperationStoreError(
-        'AGENT_ROLE_MACHINE_NOT_FOUND',
-        formatRoleMachineNotFoundMessage(
-          matchedRole.id,
-          explicitMachineSelector ?? inlineMachine,
-          await getDisclosableTargets()
-        ),
-        false
-      );
-    }
-    resolvedMachineId = resolvedInline;
+  if (impliedMach) {
+    if (resolvedMachineId && resolvedMachineId !== impliedMach)
+      await failTarget('AGENT_ROLE_MACHINE_NOT_FOUND', explicitSel);
+    resolvedMachineId = impliedMach;
   }
-
-  if (impliedMachineId) {
-    if (resolvedMachineId && resolvedMachineId !== impliedMachineId) {
-      const targets = await getDisclosableTargets();
-      const machinesSuffix =
-        targets.length > 0 ? ` (machines: ${targets.map((t) => t.id).join(', ')})` : '';
-      throw new LodyOperationStoreError(
-        'AGENT_ROLE_MACHINE_NOT_FOUND',
-        `Agent Role ${matchedRole.id} mention target conflicts with agentRoleMachineId ${explicitMachineSelector}${machinesSuffix}.`,
-        false
-      );
-    }
-    resolvedMachineId = impliedMachineId;
-  }
-
-  if (!resolvedMachineId && isMultiTargetAgentRole(matchedRole)) {
-    const targets = await getDisclosableTargets();
-    const detail =
-      targets.length > 0
-        ? ` (one of: ${targets.map((t) => t.id).join(', ')}; targets: ${JSON.stringify(targets)})`
-        : '';
-    throw new LodyOperationStoreError(
-      'AGENT_ROLE_MACHINE_REQUIRED',
-      `Agent Role ${matchedRole.id} runs on several machines; pass agentRoleMachineId${detail}.`,
-      false
-    );
-  }
-
-  const boundRole = resolvedMachineId
-    ? bindAgentRoleTarget(matchedRole, resolvedMachineId)
-    : matchedRole;
-  if (!boundRole) {
-    throw new LodyOperationStoreError(
-      'AGENT_ROLE_MACHINE_NOT_FOUND',
-      formatRoleMachineNotFoundMessage(
-        matchedRole.id,
-        resolvedMachineId ?? explicitMachineSelector,
-        await getDisclosableTargets()
-      ),
-      false
-    );
-  }
+  if (!resolvedMachineId && isMultiTargetAgentRole(matched))
+    await failTarget('AGENT_ROLE_MACHINE_REQUIRED');
+  if (resolvedMachineId && !bindAgentRoleTarget(matched, resolvedMachineId))
+    await failTarget('AGENT_ROLE_MACHINE_NOT_FOUND', resolvedMachineId);
 
   return {
-    role: matchedRole,
-    boundRole,
+    role: matched,
     ...(resolvedMachineId ? { explicitOrImpliedMachineId: resolvedMachineId } : {}),
   };
 }
@@ -1118,234 +559,78 @@ export function matchCandidateMachines(
   rawSelector: string,
   machines: readonly MachineMeta[]
 ): MachineMeta[] {
-  const selector = normalizeCliValue(rawSelector);
-  if (!selector) return [];
-  const exactId = machines.filter((machine) => machine.id === selector);
-  if (exactId.length > 0) return exactId;
-  const byName = uniqueCaseInsensitiveMatches(machines, (machine) => machine.name, selector);
-  if (byName.length > 0) return byName;
-  return prefixMatches(machines, (machine) => machine.id, selector);
+  const sel = normalizeCliValue(rawSelector);
+  if (!sel) return [];
+  const exact = machines.filter((m) => m.id === sel);
+  if (exact.length) return exact;
+  const byName = ciMatches(machines, (m) => m.name, sel);
+  return byName.length ? byName : prefixMatches(machines, (m) => m.id, sel);
 }
 
-export function resolveMcpMachineSelection(
-  rawSelector: string,
-  authorizedMachines: readonly MachineMeta[]
-): MachineMeta | undefined {
-  const selector = normalizeCliValue(rawSelector);
-  if (!selector) return undefined;
-
-  const exactId = authorizedMachines.find((machine) => machine.id === selector);
-  if (exactId) return exactId;
-
-  const byName = uniqueCaseInsensitiveMatches(
-    authorizedMachines,
-    (machine) => machine.name,
-    selector
-  );
-  if (byName.length === 1) return byName[0];
-  if (byName.length > 1) {
-    throw new LodyOperationStoreError(
-      'MACHINE_AMBIGUOUS',
-      `Machine selector ${selector} matches multiple machines: ${JSON.stringify(
-        byName.slice(0, MAX_HINT_CANDIDATES).map((m) => withShortId({ id: m.id, name: m.name }))
-      )}`,
-      false
+const resolveNamedOrPrefixed = <T extends { id: string; name: string }>(
+  raw: string,
+  items: readonly T[],
+  code: string,
+  label: string,
+  toCand: (i: T) => HintCandidate = (i) => withShortId({ id: i.id, name: i.name }),
+  pre?: readonly T[]
+): T | undefined => {
+  const sel = normalizeCliValue(raw);
+  if (!sel) return undefined;
+  const exact = items.find((i) => i.id === sel);
+  if (exact) return exact;
+  for (const group of [
+    pre,
+    ciMatches(items, (i) => i.name, sel),
+    prefixMatches(items, (i) => i.id, sel),
+  ]) {
+    if (!group?.length) continue;
+    if (group.length === 1) return group[0];
+    fail(
+      code,
+      `${label} selector ${sel} matches multiple items: ${JSON.stringify(group.slice(0, MAX_HINTS).map(toCand))}`
     );
   }
-
-  const byPrefix = prefixMatches(authorizedMachines, (machine) => machine.id, selector);
-  if (byPrefix.length === 1) return byPrefix[0];
-  if (byPrefix.length > 1) {
-    throw new LodyOperationStoreError(
-      'MACHINE_AMBIGUOUS',
-      `Machine id prefix ${selector} matches ${byPrefix.length} machines: ${JSON.stringify(
-        byPrefix.slice(0, MAX_HINT_CANDIDATES).map((m) => withShortId({ id: m.id, name: m.name }))
-      )}`,
-      false
-    );
-  }
-
   return undefined;
-}
+};
 
-export function formatMachineNotFoundMessage(
-  rawSelector: string,
-  authorizedMachines: readonly MachineMeta[],
-  prefix = 'Machine not found'
-): string {
-  const hints = formatDidYouMeanSuffix(
-    rawSelector,
-    authorizedMachines.map((machine) => ({ id: machine.id, name: machine.name }))
-  );
-  return `${prefix}: ${rawSelector}.${hints}`;
-}
-
-export function resolveMcpAgentConfigSelection(
-  rawSelector: string,
-  configs: readonly AgentConfigMeta[]
-): AgentConfigMeta | undefined {
-  const selector = normalizeCliValue(rawSelector);
-  if (!selector) return undefined;
-
-  const exactId = configs.find((config) => config.id === selector);
-  if (exactId) return exactId;
-
-  const byName = uniqueCaseInsensitiveMatches(configs, (config) => config.name, selector);
-  if (byName.length === 1) return byName[0];
-  if (byName.length > 1) {
-    throw new LodyOperationStoreError(
-      'AGENT_CONFIG_AMBIGUOUS',
-      `Agent config selector ${selector} matches multiple configs: ${JSON.stringify(
-        byName.slice(0, MAX_HINT_CANDIDATES).map((c) => withShortId({ id: c.id, name: c.name }))
-      )}`,
-      false
-    );
-  }
-
-  const byPrefix = prefixMatches(configs, (config) => config.id, selector);
-  if (byPrefix.length === 1) return byPrefix[0];
-  if (byPrefix.length > 1) {
-    throw new LodyOperationStoreError(
-      'AGENT_CONFIG_AMBIGUOUS',
-      `Agent config id prefix ${selector} matches ${byPrefix.length} configs: ${JSON.stringify(
-        byPrefix.slice(0, MAX_HINT_CANDIDATES).map((c) => withShortId({ id: c.id, name: c.name }))
-      )}`,
-      false
-    );
-  }
-
-  return undefined;
-}
-
-export function formatAgentConfigNotFoundMessage(
-  rawSelector: string,
-  configs: readonly AgentConfigMeta[],
-  prefix = 'Agent config not found'
-): string {
-  const hints = formatDidYouMeanSuffix(
-    rawSelector,
-    configs.map((config) => ({ id: config.id, name: config.name }))
-  );
-  return `${prefix}: ${rawSelector}.${hints}`;
-}
-
-export function resolveMcpLocalProjectSelection(
-  rawSelector: string,
+export const resolveMcpMachineSelection = (raw: string, machines: readonly MachineMeta[]) =>
+  resolveNamedOrPrefixed(raw, machines, 'MACHINE_AMBIGUOUS', 'Machine');
+export const resolveMcpAgentConfigSelection = (raw: string, configs: readonly AgentConfigMeta[]) =>
+  resolveNamedOrPrefixed(raw, configs, 'AGENT_CONFIG_AMBIGUOUS', 'Agent config');
+export const resolveMcpLocalProjectSelection = (
+  raw: string,
   projects: readonly LocalProjectMeta[],
-  exactOrPathMatches?: readonly LocalProjectMeta[]
-): LocalProjectMeta | undefined {
-  const selector = normalizeCliValue(rawSelector);
-  if (!selector) return undefined;
-
-  const exactId = projects.find((project) => project.id === selector);
-  if (exactId) return exactId;
-
-  if (exactOrPathMatches && exactOrPathMatches.length === 1) return exactOrPathMatches[0];
-  if (exactOrPathMatches && exactOrPathMatches.length > 1) {
-    throw new LodyOperationStoreError(
-      'PROJECT_AMBIGUOUS',
-      `Local project selector ${selector} matches multiple projects: ${JSON.stringify(
-        exactOrPathMatches
-          .slice(0, MAX_HINT_CANDIDATES)
-          .map((p) => withShortId({ id: p.id, name: p.name, rootPath: p.rootPath }))
-      )}`,
-      false
-    );
-  }
-
-  const byName = uniqueCaseInsensitiveMatches(projects, (project) => project.name, selector);
-  if (byName.length === 1) return byName[0];
-  if (byName.length > 1) {
-    throw new LodyOperationStoreError(
-      'PROJECT_AMBIGUOUS',
-      `Local project selector ${selector} matches multiple projects: ${JSON.stringify(
-        byName
-          .slice(0, MAX_HINT_CANDIDATES)
-          .map((p) => withShortId({ id: p.id, name: p.name, rootPath: p.rootPath }))
-      )}`,
-      false
-    );
-  }
-
-  const byPrefix = prefixMatches(projects, (project) => project.id, selector);
-  if (byPrefix.length === 1) return byPrefix[0];
-  if (byPrefix.length > 1) {
-    throw new LodyOperationStoreError(
-      'PROJECT_AMBIGUOUS',
-      `Local project id prefix ${selector} matches ${byPrefix.length} projects: ${JSON.stringify(
-        byPrefix
-          .slice(0, MAX_HINT_CANDIDATES)
-          .map((p) => withShortId({ id: p.id, name: p.name, rootPath: p.rootPath }))
-      )}`,
-      false
-    );
-  }
-
-  return undefined;
-}
-
-export function formatLocalProjectNotFoundMessage(
-  rawSelector: string,
-  projects: readonly LocalProjectMeta[],
-  machineId: string
-): string {
-  const hints = formatDidYouMeanSuffix(
-    rawSelector,
-    projects.map((project) => ({ id: project.id, name: project.name, rootPath: project.rootPath }))
+  pre?: readonly LocalProjectMeta[]
+) =>
+  resolveNamedOrPrefixed(
+    raw,
+    projects,
+    'PROJECT_AMBIGUOUS',
+    'Local project',
+    (p) => withShortId({ id: p.id, name: p.name, rootPath: p.rootPath }),
+    pre
   );
-  return `Local project not found on ${machineId}: ${rawSelector}.${hints}`;
-}
 
 export function resolveMcpServerIdsSelection(
   rawIds: readonly string[],
   servers: readonly WorkspaceMcpServerMeta[]
 ): string[] {
-  if (rawIds.length === 0) return [];
-  const resolved = rawIds.map((rawSelector) => {
-    const selector = normalizeCliValue(rawSelector);
-    if (!selector) {
-      throw new LodyOperationStoreError(
-        'MCP_SERVER_NOT_FOUND',
-        'Empty MCP server selector.',
-        false
-      );
-    }
-    const exact = servers.find((server) => server.id === selector);
-    if (exact) return exact.id;
-
-    const byName = uniqueCaseInsensitiveMatches(servers, (server) => server.name, selector);
-    if (byName.length === 1) return byName[0]!.id;
-    if (byName.length > 1) {
-      throw new LodyOperationStoreError(
-        'MCP_SERVER_AMBIGUOUS',
-        `MCP server selector ${selector} matches multiple servers: ${JSON.stringify(
-          byName.slice(0, MAX_HINT_CANDIDATES).map((s) => withShortId({ id: s.id, name: s.name }))
-        )}`,
-        false
-      );
-    }
-
-    const byPrefix = prefixMatches(servers, (server) => server.id, selector);
-    if (byPrefix.length === 1) return byPrefix[0]!.id;
-    if (byPrefix.length > 1) {
-      throw new LodyOperationStoreError(
-        'MCP_SERVER_AMBIGUOUS',
-        `MCP server id prefix ${selector} matches ${byPrefix.length} servers: ${JSON.stringify(
-          byPrefix.slice(0, MAX_HINT_CANDIDATES).map((s) => withShortId({ id: s.id, name: s.name }))
-        )}`,
-        false
-      );
-    }
-
-    const hints = formatDidYouMeanSuffix(
-      selector,
-      servers.map((server) => ({ id: server.id, name: server.name }))
-    );
-    throw new LodyOperationStoreError(
-      'MCP_SERVER_NOT_FOUND',
-      `Workspace MCP server not found: ${selector}.${hints}`,
-      false
-    );
-  });
-  return [...new Set(resolved)];
+  return [
+    ...new Set(
+      rawIds.map((raw) => {
+        const sel = normalizeCliValue(raw);
+        if (!sel) fail('MCP_SERVER_NOT_FOUND', 'Empty MCP server selector.');
+        const hit = resolveNamedOrPrefixed(sel, servers, 'MCP_SERVER_AMBIGUOUS', 'MCP server');
+        if (hit) return hit.id;
+        return fail(
+          'MCP_SERVER_NOT_FOUND',
+          `Workspace MCP server not found: ${sel}.${formatDidYouMeanSuffix(
+            sel,
+            servers.map((s) => ({ id: s.id, name: s.name }))
+          )}`
+        );
+      })
+    ),
+  ];
 }

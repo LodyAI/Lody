@@ -9,7 +9,6 @@ import {
   getWorkspaceFlockDocId,
   listWorkspaceAgentRoles,
   readWorkspaceFlockRowsFromFlock,
-  type AgentRole,
   type AgentRoleProposalCommand,
   type AgentRoleProposalMeta,
   type SessionId,
@@ -26,8 +25,7 @@ export async function publishAgentRoleProposal(
   command: AgentRoleProposalCommand,
   userId: string,
   prepare: () => Promise<AgentRoleProposalMeta>,
-  now: () => number = getServerNow,
-  matchesPriorCommand?: (priorCommand: AgentRoleProposalCommand) => Promise<boolean>
+  now: () => number = getServerNow
 ) {
   const entryId = `agent-role-proposal-${command.requestId}`;
   const read = await backend.readTurn(entryId);
@@ -42,12 +40,7 @@ export async function publishAgentRoleProposal(
       return parsed.success ? [parsed.data.meta] : [];
     })[0];
     if (!prior) throw new Error('Idempotency key conflict');
-    const sameCommand =
-      isDeepStrictEqual(prior.command, command) ||
-      (prior.requesterUserId === userId && matchesPriorCommand
-        ? await matchesPriorCommand(prior.command)
-        : false);
-    if (prior.requesterUserId !== userId || !sameCommand)
+    if (prior.requesterUserId !== userId || !isDeepStrictEqual(prior.command, command))
       throw new Error('Idempotency key conflict');
     return { pending: !prior.outcome, outcome: prior.outcome, roleId: prior.roleId };
   }
@@ -72,21 +65,14 @@ export async function proposeAgentRole(args: {
   userId: string;
   command: AgentRoleProposalCommand;
   localOnly: boolean;
-  validateTarget: (
-    machineId: string,
-    agentConfigId: string
-  ) => Promise<{ machineId: string; agentConfigId: string } | void>;
-  resolveRoleId?: (roleId: string, roles: readonly AgentRole[]) => Promise<string> | string;
+  validateTarget: (machineId: string, agentConfigId: string) => Promise<void>;
 }) {
   const { manager, workspaceId, sessionId, userId, command } = args;
   const session = await manager.getOrCreateSessionDoc(sessionId);
   if (!args.localOnly)
     await manager.syncDocOrThrow(session.roomId, { reason: 'agent-role:proposal' });
   const backend = await createSessionBackend(session);
-  const canonicalize = async (): Promise<{
-    canonicalCommand: AgentRoleProposalCommand;
-    roles: AgentRole[];
-  }> => {
+  const result = await publishAgentRoleProposal(backend, command, userId, async () => {
     const docId = getWorkspaceFlockDocId(workspaceId);
     if (!args.localOnly) {
       try {
@@ -107,62 +93,31 @@ export async function proposeAgentRole(args: {
     }
     const handle = await manager.repo.openFlockDoc(docId);
     const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
-    if (command.action === 'create') {
-      const target = await args.validateTarget(command.machineId, command.agentConfigId);
-      return {
-        roles,
-        canonicalCommand: target
-          ? { ...command, machineId: target.machineId, agentConfigId: target.agentConfigId }
-          : command,
-      };
-    }
-    const resolvedRoleId = args.resolveRoleId
-      ? await args.resolveRoleId(command.roleId, roles)
-      : command.roleId;
-    return {
-      roles,
-      canonicalCommand:
-        resolvedRoleId === command.roleId ? command : { ...command, roleId: resolvedRoleId },
+    const existing =
+      command.action === 'update' ? roles.find((role) => role.id === command.roleId) : undefined;
+    if (command.action === 'create')
+      await args.validateTarget(command.machineId, command.agentConfigId);
+    const meta: AgentRoleProposalMeta = {
+      command,
+      requesterUserId: userId,
+      roleId: command.action === 'update' ? command.roleId : randomUUID(),
+      ...(existing && command.action === 'update'
+        ? {
+            before: {
+              name: existing.name,
+              ...(command.patch.description !== undefined
+                ? { description: existing.description }
+                : {}),
+              ...(command.patch.promptPrefix !== undefined
+                ? { promptPrefix: existing.promptPrefix }
+                : {}),
+            },
+          }
+        : {}),
     };
-  };
-  const result = await publishAgentRoleProposal(
-    backend,
-    command,
-    userId,
-    async () => {
-      const { canonicalCommand, roles } = await canonicalize();
-      const existing =
-        canonicalCommand.action === 'update'
-          ? roles.find((role) => role.id === canonicalCommand.roleId)
-          : undefined;
-      const meta: AgentRoleProposalMeta = {
-        command: canonicalCommand,
-        requesterUserId: userId,
-        roleId: canonicalCommand.action === 'update' ? canonicalCommand.roleId : randomUUID(),
-        ...(existing && canonicalCommand.action === 'update'
-          ? {
-              before: {
-                name: existing.name,
-                ...(canonicalCommand.patch.description !== undefined
-                  ? { description: existing.description }
-                  : {}),
-                ...(canonicalCommand.patch.promptPrefix !== undefined
-                  ? { promptPrefix: existing.promptPrefix }
-                  : {}),
-              },
-            }
-          : {}),
-      };
-      applyAgentRoleProposal(meta, roles, userId, getServerNow());
-      return meta;
-    },
-    getServerNow,
-    async (priorCommand) => {
-      if (priorCommand.action !== command.action) return false;
-      const { canonicalCommand } = await canonicalize();
-      return isDeepStrictEqual(priorCommand, canonicalCommand);
-    }
-  );
+    applyAgentRoleProposal(meta, roles, userId, getServerNow());
+    return meta;
+  });
   await manager.repo.flush();
   const confirm = { timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS };
   if (

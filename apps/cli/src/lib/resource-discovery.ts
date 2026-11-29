@@ -120,12 +120,7 @@ export function summarizeDiscoveryMcp(
 export class ResourceDiscovery {
   constructor(private readonly source: DiscoverySource) {}
 
-  private async resolveMachineCandidates(
-    selector: string,
-    allMachines: readonly MachineMeta[]
-  ): Promise<string | undefined> {
-    const candidates = matchCandidateMachines(selector, allMachines);
-    if (candidates.length === 0) return undefined;
+  private async filterVisibleMachines(candidates: readonly MachineMeta[]): Promise<MachineMeta[]> {
     const visible: MachineMeta[] = [];
     for (const machine of candidates) {
       const allowed = await Promise.resolve()
@@ -133,12 +128,20 @@ export class ResourceDiscovery {
         .catch(() => false);
       if (allowed) visible.push(machine);
     }
+    return visible;
+  }
+
+  private async resolveMachineCandidates(
+    selector: string,
+    allMachines: readonly MachineMeta[]
+  ): Promise<string | undefined> {
+    const candidates = matchCandidateMachines(selector, allMachines);
+    if (!candidates.length) return undefined;
     try {
-      return resolveMcpMachineSelection(selector, visible)?.id;
+      return resolveMcpMachineSelection(selector, await this.filterVisibleMachines(candidates))?.id;
     } catch (error) {
-      if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS') {
+      if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS')
         throw new Error('Machine name is ambiguous; use its stable id.');
-      }
       throw error;
     }
   }
@@ -146,21 +149,13 @@ export class ResourceDiscovery {
   async resolveMachine(selector: string): Promise<string> {
     const allMachines = await this.source.machines();
     const exact = allMachines.find((machine) => machine.id === selector);
-    if (exact && (await this.source.canAccess(exact.id))) {
-      return exact.id;
-    }
+    if (exact && (await this.source.canAccess(exact.id))) return exact.id;
     const resolved = await this.resolveMachineCandidates(selector, allMachines);
     if (resolved) return resolved;
-    const visible: MachineMeta[] = [];
-    for (const machine of allMachines) {
-      const allowed = await Promise.resolve()
-        .then(() => this.source.canAccess(machine.id))
-        .catch(() => false);
-      if (allowed) visible.push(machine);
-    }
+    const visible = await this.filterVisibleMachines(allMachines);
     const hints = formatDidYouMeanSuffix(
       selector,
-      visible.map((machine) => ({ id: machine.id, name: machine.name }))
+      visible.map((m) => ({ id: m.id, name: m.name }))
     );
     throw new Error(`Machine not found or not readable.${hints}`);
   }
@@ -428,30 +423,33 @@ export class ResourceDiscovery {
   async get(resource: 'agent_config' | 'agent_role', id: string, machineId?: string) {
     let resolvedMachineId = machineId;
     let cachedMachines: MachineMeta[] | undefined;
-    const getMachines = async () => {
-      cachedMachines ??= await this.source.machines();
-      return cachedMachines;
-    };
+    const getMachines = async () => (cachedMachines ??= await this.source.machines());
     if (resolvedMachineId) {
       const allMachines = await getMachines();
-      if (!allMachines.some((machine) => machine.id === resolvedMachineId)) {
-        const resolved = await this.resolveMachineCandidates(resolvedMachineId, allMachines);
-        if (resolved) resolvedMachineId = resolved;
-      }
+      if (!allMachines.some((m) => m.id === resolvedMachineId))
+        resolvedMachineId =
+          (await this.resolveMachineCandidates(resolvedMachineId, allMachines)) ??
+          resolvedMachineId;
     }
 
     let resolvedId = id;
     let preferredMachineId: string | undefined;
-    if (resource === 'agent_role') {
-      const readableRoles = (await this.source.roles()).filter((role) =>
-        canReadAgentRole(role, this.source.userId)
+    const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
+      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
+      throw new Error(
+        `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
       );
-      if (!readableRoles.some((role) => role.id === id)) {
+    };
+    if (resource === 'agent_role') {
+      const readable = (await this.source.roles()).filter((r) =>
+        canReadAgentRole(r, this.source.userId)
+      );
+      if (!readable.some((r) => r.id === id)) {
         try {
           const matched = await resolveMcpAgentRoleSelection({
             agentRoleSelector: id,
             ...(resolvedMachineId ? { agentRoleMachineSelector: resolvedMachineId } : {}),
-            roleCatalog: new Map(readableRoles.map((role) => [role.id, role])),
+            roleCatalog: new Map(readable.map((r) => [r.id, r])),
             requesterUserId: this.source.userId,
             machines: await getMachines(),
             canAccessMachine: (mId) => this.source.canAccess(mId),
@@ -461,26 +459,17 @@ export class ResourceDiscovery {
           preferredMachineId = matched.explicitOrImpliedMachineId;
         } catch (error) {
           const code = (error as { code?: string }).code;
-          const retryable = (error as { retryable?: unknown }).retryable === true;
-          if (retryable || code === 'AGENT_ROLE_AMBIGUOUS') {
+          if (
+            (error as { retryable?: unknown }).retryable === true ||
+            code === 'AGENT_ROLE_AMBIGUOUS'
+          )
             throw error;
-          }
-          if (code === 'AGENT_ROLE_MACHINE_REQUIRED') {
-            const byNameOrPrefix = readableRoles.filter(
-              (role) => role.name === id || role.id.startsWith(id)
-            );
-            if (byNameOrPrefix.length === 1) resolvedId = byNameOrPrefix[0]!.id;
-          } else if (this.catalogSyncing(resource)) {
-            throw new CatalogSyncingError();
-          } else {
-            const hints = formatDidYouMeanSuffix(
-              id,
-              readableRoles.map((role) => ({ id: role.id, name: role.name }))
-            );
-            throw new Error(
-              `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${hints}`
-            );
-          }
+          const byNameOrPrefix =
+            code === 'AGENT_ROLE_MACHINE_REQUIRED'
+              ? readable.filter((r) => r.name === id || r.id.startsWith(id))
+              : [];
+          if (byNameOrPrefix.length === 1) resolvedId = byNameOrPrefix[0]!.id;
+          else failNotFound(readable.map((r) => ({ id: r.id, name: r.name })));
         }
       }
     }
@@ -490,32 +479,20 @@ export class ResourceDiscovery {
       resolvedMachineId ? { machineId: resolvedMachineId } : {},
       resource === 'agent_role' ? resolvedId : undefined
     );
-    if (resource === 'agent_config' && !allRows.some((candidate) => candidate.id === resolvedId)) {
-      const resolvedConfig = resolveMcpAgentConfigSelection(
-        resolvedId,
-        allRows as unknown as AgentConfigMeta[]
-      );
-      if (resolvedConfig) resolvedId = resolvedConfig.id;
-    }
-    const rows = allRows.filter((candidate) => candidate.id === resolvedId);
-    const [firstRow] = rows;
+    if (resource === 'agent_config' && !allRows.some((c) => c.id === resolvedId))
+      resolvedId =
+        resolveMcpAgentConfigSelection(resolvedId, allRows as unknown as AgentConfigMeta[])?.id ??
+        resolvedId;
+    const rows = allRows.filter((c) => c.id === resolvedId);
     const row =
-      (preferredMachineId
-        ? rows.find((candidate) => candidate.machineId === preferredMachineId)
-        : undefined) ?? firstRow;
-    if (!row) {
-      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
-      const hints = formatDidYouMeanSuffix(
-        id,
-        allRows.map((candidate) => ({ id: candidate.id, name: candidate.name }))
-      );
-      throw new Error(`RESOURCE_NOT_FOUND: resource does not exist or is not readable.${hints}`);
-    }
+      (preferredMachineId ? rows.find((c) => c.machineId === preferredMachineId) : undefined) ??
+      rows[0];
+    if (!row) failNotFound(allRows.map((c) => ({ id: c.id, name: c.name })));
     // A Role on several machines has one row per machine; all are returned.
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      item: row,
+      item: row!,
       ...(this.catalogSyncing(resource)
         ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
         : {}),

@@ -41,27 +41,21 @@ export async function publishScheduleProposal(
   backend: ProposalBackend,
   draft: ScheduleProposalDraft,
   actor: ScheduleProposalActor,
-  now: () => number = getServerNow,
-  prepareDraft?: (draft: ScheduleProposalDraft) => Promise<ScheduleProposalDraft>
+  now: () => number = getServerNow
 ): Promise<ScheduleProposalPublishResult> {
-  const buildDesired = (resolved: ScheduleProposalDraft): ScheduleProposalMeta => ({
-    ...resolved,
+  const desired: ScheduleProposalMeta = {
+    ...draft,
     proposedBy: {
       kind: 'agent',
       ...(actor.agentConfigId ? { agentConfigId: actor.agentConfigId } : {}),
       ...(actor.name ? { name: actor.name } : {}),
     },
-  });
+  };
+  const item: MessageContent = { type: 'system_notice', name: 'schedule_proposal', meta: desired };
   const entryId = `schedule-proposal-${draft.proposalId}`;
   const read = await backend.readTurn(entryId);
   const existing = read.state === 'ready' ? read.turn : undefined;
   if (!existing) {
-    const resolvedDraft = prepareDraft ? await prepareDraft(draft) : draft;
-    const item: MessageContent = {
-      type: 'system_notice',
-      name: 'schedule_proposal',
-      meta: buildDesired(resolvedDraft),
-    };
     await backend.appendHistoryTurn({
       id: entryId,
       role: 'system',
@@ -79,11 +73,7 @@ export async function publishScheduleProposal(
     prior?.type === 'system_notice' && prior.name === 'schedule_proposal'
       ? (prior.meta as ScheduleProposalMeta | undefined)
       : undefined;
-  const matchesPrior =
-    current !== undefined &&
-    (sameDraft(current, buildDesired(draft)) ||
-      (prepareDraft ? sameDraft(current, buildDesired(await prepareDraft(draft))) : false));
-  if (!current || !matchesPrior) throw new Error('Idempotency key conflict');
+  if (!current || !sameDraft(current, desired)) throw new Error('Idempotency key conflict');
   if (current.outcome === 'created')
     return { pending: false, outcome: 'created', scheduleId: current.scheduleId };
   if (current.outcome === 'dismissed') return { pending: false, outcome: 'dismissed' };

@@ -3586,20 +3586,17 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   let localProjects = Object.values(
     await readMachineLocalProjects(manager.repo, workspaceId, machineId)
   );
-  const matchesProjectSelector = (candidates: LocalProjectMeta[], raw: string): boolean => {
+  const matchesProject = (cands: LocalProjectMeta[], raw: string): boolean => {
     try {
       return (
-        resolveMcpLocalProjectSelection(
-          raw,
-          candidates,
-          selectLocalProjectsBySelector(candidates, raw)
-        ) !== undefined
+        resolveMcpLocalProjectSelection(raw, cands, selectLocalProjectsBySelector(cands, raw)) !==
+        undefined
       );
     } catch {
       return true;
     }
   };
-  if (localProjects.length === 0 || !matchesProjectSelector(localProjects, normalizedSelector)) {
+  if (!localProjects.length || !matchesProject(localProjects, normalizedSelector)) {
     const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
       manager,
       workspaceId,
@@ -3614,7 +3611,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       );
     }
   }
-  if (localProjects.length === 0) {
+  if (!localProjects.length) {
     assertMachineFlockCacheSufficient(freshness, 'Local project catalog is unavailable.', {
       kind: 'project',
       id: normalizedSelector,
@@ -3628,9 +3625,8 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     localProjects,
     requester,
   });
-  if (authorizedLocalProjects.length === 0) {
+  if (!authorizedLocalProjects.length)
     throw new Error('No authorized local projects are available on the target machine.');
-  }
   let project: LocalProjectMeta | undefined;
   try {
     project = resolveMcpLocalProjectSelection(
@@ -3644,25 +3640,18 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     );
   }
   if (!project) {
-    if (!matchesProjectSelector(localProjects, normalizedSelector)) {
+    if (!matchesProject(localProjects, normalizedSelector))
       assertMachineFlockCacheSufficient(
         freshness,
         `Local project is absent from the local replica: ${normalizedSelector}.`,
         { kind: 'project', id: normalizedSelector }
       );
-    }
     const hints = formatDidYouMeanSuffix(
       normalizedSelector,
-      authorizedLocalProjects.map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        rootPath: entry.rootPath,
-      }))
+      authorizedLocalProjects.map((e) => ({ id: e.id, name: e.name, rootPath: e.rootPath }))
     );
     throw new Error(
-      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects
-        .map((entry) => `${entry.name} (${entry.id})`)
-        .join(', ')}${hints}`
+      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
   const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
@@ -3876,12 +3865,22 @@ async function resolveCreateContext(args: {
   };
 }
 
+/** Validate every create selector and access rule without writing a Session or Turn. */
 export async function validateSessionCreateOptions(args: {
   auth: AuthContext;
   workspace: WorkspaceSummary;
   manager: LoroDocumentManager;
   options: CreateOptions;
+  /**
+   * Durable orchestration callers may validate selectors before accepting the
+   * Operation and defer the fallible availability probe to materialization.
+   */
   skipMachineAvailabilityCheck?: boolean;
+  /**
+   * Validated against the resolved target agent's ACP capabilities so an
+   * unsupported model/effort/fast/plan selection is rejected BEFORE a durable
+   * Operation is accepted, instead of failing after the target ids are fixed.
+   */
   dispatchConfig?: ResolvedTurnDispatchConfig;
   onResolvedTargets?: (targets: {
     machineId: MachineId;
