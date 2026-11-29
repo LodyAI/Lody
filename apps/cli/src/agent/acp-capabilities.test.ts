@@ -59,6 +59,7 @@ function createSuccessfulStartupResult(
       supportsSessionTitleGeneration: () => false,
       getRateLimitsCapability: () => undefined,
       supportsAcknowledgedSteer: () => false,
+      supportsImagePrompts: () => true,
       getGoalCapability: () => undefined,
       getAuthMethods: () => authMethods,
       waitForAvailableCommands: async () => undefined,
@@ -110,6 +111,20 @@ describe('fetchAcpCapabilities', () => {
     vi.resetAllMocks();
     mocks.probeBuiltinAuthentication.mockResolvedValue({ status: 'unknown' });
     mocks.startLocalAcpAgent.mockImplementation(async () => createSuccessfulStartupResult());
+  });
+
+  it('reports an explicit image prompt refusal from initialize', async () => {
+    mocks.startLocalAcpAgent.mockImplementation(async () => {
+      const startup = createSuccessfulStartupResult();
+      (startup.client as { supportsImagePrompts: () => boolean }).supportsImagePrompts = () =>
+        false;
+      return startup;
+    });
+    const refused = await fetchAcpCapabilities('builtin', 'deepseek', createSilentLogger());
+    expect(refused.imagePrompts).toBe(false);
+    mocks.startLocalAcpAgent.mockImplementation(async () => createSuccessfulStartupResult());
+    const supported = await fetchAcpCapabilities('builtin', 'deepseek', createSilentLogger());
+    expect(supported.imagePrompts).toBe(true);
   });
 
   it('does not project Antigravity quota capability when the runtime omits Core rateLimits', async () => {

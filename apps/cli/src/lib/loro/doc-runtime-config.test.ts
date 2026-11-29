@@ -46,6 +46,28 @@ const createDocument = () => {
 };
 
 describe('SessionDocument ACP runtime config', () => {
+  it('keeps each session’s image declaration across turns and updates it on reconnect', async () => {
+    const doc = createDocument();
+    const otherDoc = createDocument();
+    const acpSessionId = 'acp-1' as never;
+    await doc.applyAcpRuntimeConfigPatch('turn-1', { acpSessionId, imagePrompts: false });
+    await otherDoc.applyAcpRuntimeConfigPatch('turn-1', {
+      acpSessionId: 'acp-2' as never,
+      imagePrompts: true,
+    });
+    await updateTestHistory(doc, (history) => [...history, historyEntry('turn-2', 'user')]);
+    await doc.applyAcpRuntimeConfigPatch('turn-2', { acpSessionId, modelId: 'new-model' });
+    expect(doc.mirror?.getState().acpRuntimeConfig?.imagePrompts).toBe(false);
+    expect(otherDoc.mirror?.getState().acpRuntimeConfig?.imagePrompts).toBe(true);
+
+    expect(
+      await doc.applyAcpRuntimeConfigPatch('turn-2', { acpSessionId, imagePrompts: true })
+    ).toBe(true);
+    expect(doc.mirror?.getState().acpRuntimeConfig?.imagePrompts).toBe(true);
+    await doc.applyAcpRuntimeConfigPatch('turn-2', { acpSessionId: 'acp-3' as never });
+    expect(doc.mirror?.getState().acpRuntimeConfig?.imagePrompts).toBeUndefined();
+  });
+
   it('keeps commands within one runtime across turns, clears them, and replaces the runtime', async () => {
     const doc = createDocument();
     await doc.applyAcpRuntimeConfigPatch('turn-1', {

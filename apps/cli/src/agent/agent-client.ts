@@ -594,6 +594,19 @@ export type AcpWriteTextFileEvidence = {
   readonly newText: string;
 };
 
+/**
+ * Image prompt support from an ACP `initialize` response. Only an explicit
+ * `false` disables input: adapters that predate the field keep their existing
+ * image handling instead of being turned off by omission.
+ */
+export function readAcpImagePromptSupport(response: {
+  agentCapabilities?: {
+    promptCapabilities?: { image?: boolean | null } | null;
+  } | null;
+}): boolean {
+  return response.agentCapabilities?.promptCapabilities?.image !== false;
+}
+
 export class AgentClient implements acp.Client {
   private connection: acp.ClientSideConnection | null = null;
   private lastSessionUpdateAtMs = Date.now();
@@ -608,6 +621,8 @@ export class AgentClient implements acp.Client {
   private supportsDelete = false;
   private supportsFork = false;
   private supportsForkAtTurn = false;
+  /** Explicit `false` from initialize; omission keeps image input available. */
+  private imagePromptCapability = true;
   private agentInfo: acp.Implementation | undefined;
   /** `realpath` of the workdir, negotiated with Antigravity as the ACP `cwd`. */
   private antigravitySessionCwd: string | null = null;
@@ -1960,6 +1975,7 @@ export class AgentClient implements acp.Client {
     this.agentInfo = initResponse.agentInfo ?? undefined;
     this.authMethods = [...(initResponse.authMethods ?? [])];
     this.agentMcpCapabilities = initResponse.agentCapabilities?.mcpCapabilities;
+    this.imagePromptCapability = readAcpImagePromptSupport(initResponse);
 
     const loadSessionCapability = initResponse.agentCapabilities?.loadSession;
     this.supportsLoadSession = !!loadSessionCapability;
@@ -2443,6 +2459,10 @@ export class AgentClient implements acp.Client {
 
   supportsSessionFork(): boolean {
     return this.supportsFork;
+  }
+
+  supportsImagePrompts(): boolean {
+    return this.imagePromptCapability;
   }
 
   supportsActiveTurnFork(): boolean {

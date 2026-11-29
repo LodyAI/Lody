@@ -79,6 +79,7 @@ workspace-shared runtime baseline. It must remove every option id matched by
 `isSensitiveAcpConfigOptionId`, even when an upstream caller already filtered the
 ACP response; otherwise a future agent can persist and broadcast credential-like
 selector values to collaborators.
+Store negotiated image support in each Session's ACP runtime snapshot.
 
 One-shot command managers disable cloud ephemeral sinks while keeping durable Streams sync.
 

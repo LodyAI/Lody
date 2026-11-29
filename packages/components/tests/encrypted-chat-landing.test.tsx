@@ -34,6 +34,7 @@ import {
 } from '../src/atoms/doc-meta';
 import { LoroRepo } from 'loro-repo';
 import {
+  ACP_CAPABILITY_CACHE_VERSION,
   getMachineRoomId,
   getSessionRoomId,
   readSessionOperationTargets,
@@ -85,6 +86,8 @@ vi.mock('../src/components/chat/chat-landing-view', () => ({
         id={props.promptId}
         value={props.submissionPending ? '' : props.promptValue}
         onChange={(event) => props.onPromptChange(event.target.value)}
+        onPaste={props.onPromptPaste}
+        onDrop={(event) => props.onImageDrop?.(Array.from(event.dataTransfer.files))}
       />
       <button
         type="button"
@@ -105,6 +108,7 @@ vi.mock('../src/components/chat/chat-landing-view', () => ({
         </button>
       ) : null}
       <p data-composer-status>{props.composerStatusMessage}</p>
+      <p data-image-unsupported>{props.imageUnsupportedReason}</p>
     </div>
   ),
 }));
@@ -584,6 +588,84 @@ it('an embedded landing hands the accepted session to its host instead of naviga
     expect(landing.pending.at(-1)).toBe(false);
     expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe('');
     landing.expectPageDraftUntouched();
+  } finally {
+    await landing.repo.destroy();
+  }
+});
+
+it('blocks images on the first turn when the selected Provider refused them', async () => {
+  const turns: SessionId[] = [];
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      turns.push(sessionId as SessionId);
+    },
+    (store) => {
+      const room = getMachineRoomId(TOUR_MACHINE_ID);
+      store.set(machineMetaCacheAtom, (previous) => ({
+        ...previous,
+        [room]: {
+          ...previous[room]!,
+          acpCapabilities: {
+            [TOUR_AGENT_CONFIG_ID]: {
+              cliType: 'builtin',
+              agentType: DEFAULT_TOUR_IDENTITY.agentType,
+              modes: [],
+              models: [],
+              fetchedAt: 1,
+              sourceVersion: 'synthetic-acp',
+              cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+              provenance: 'runtime',
+              imagePrompts: false,
+            },
+          },
+        },
+      }));
+    }
+  );
+  try {
+    expect(container.querySelector('[data-image-unsupported]')?.textContent).toContain(
+      'does not support image input'
+    );
+    const image = new File(['synthetic'], 'sample.png', { type: 'image/png' });
+    const prompt = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="New chat"]')!;
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [image] } });
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', {
+      value: {
+        getData: () => '',
+        items: [{ kind: 'file', type: image.type, getAsFile: () => image }],
+      },
+    });
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(picker).not.toBeNull();
+    Object.defineProperty(picker, 'files', { value: [image] });
+    await act(async () => {
+      prompt.dispatchEvent(drop);
+      prompt.dispatchEvent(paste);
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(landing.store.get(chatLandingPendingImagesAtomFamily(SURFACE_DRAFT_KEY))).toEqual([]);
+
+    await act(async () => {
+      landing.store.set(chatLandingPendingImagesAtomFamily(SURFACE_DRAFT_KEY), [
+        {
+          localId: 'existing-image',
+          previewUrl: 'blob:existing-image',
+          file: image,
+          status: 'uploaded',
+          progress: 1,
+        },
+      ]);
+    });
+    await landing.send();
+    expect(turns).toEqual([]);
+    expect(container.querySelector('[data-composer-status]')?.textContent).toContain(
+      'does not support image input'
+    );
+    expect(landing.store.get(chatLandingPendingImagesAtomFamily(SURFACE_DRAFT_KEY))).toHaveLength(
+      1
+    );
   } finally {
     await landing.repo.destroy();
   }

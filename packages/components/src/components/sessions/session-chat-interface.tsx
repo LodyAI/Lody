@@ -3088,6 +3088,7 @@ export const SessionChatInterface = memo(
       () => agentConfigs.find((config) => config.id === session.agentConfigId),
       [agentConfigs, session.agentConfigId]
     );
+    const imageInputUnsupported = sessionDoc?.acpRuntimeConfig?.imagePrompts === false;
     // Same guard as the rate limits below: wait for the config to resolve, then
     // judge on the full provider identity. `cliType`/`agentType` alone would let
     // a Codex-compatible provider behind a custom key show OpenAI's forecast.
@@ -8500,6 +8501,7 @@ export const SessionChatInterface = memo(
                             canStopAgent={canStopAgent}
                             isExternalHistoryRefreshing={isExternalHistoryRefreshing}
                             externalHistorySyncLabel={externalHistorySyncLabel}
+                            imageInputUnsupported={imageInputUnsupported}
                             isDark={isDark}
                             isEmptyConversation={isEmptyConversation}
                             {...(queuedEdit

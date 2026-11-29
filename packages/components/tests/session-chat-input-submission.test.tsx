@@ -1306,6 +1306,68 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.textContent).not.toContain('report.pdf');
   });
 
+  it('skips pasted and dropped images when the runtime refused image prompts', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const textarea = await renderComposer({
+      composerRef,
+      onSendMessage: async () => true,
+      overrides: { imageInputUnsupported: true },
+    });
+    const notify = vi.spyOn(toast, 'error').mockImplementation(() => 'toast');
+    try {
+      const paste = createPasteEvent('', [
+        new File(['png'], 'blocked-paste.png', { type: 'image/png' }),
+      ]);
+      await act(async () => {
+        textarea.dispatchEvent(paste);
+      });
+      expect(notify).toHaveBeenCalledWith('This Agent or model does not support image input.');
+      expect(container!.textContent).not.toContain('blocked-paste.png');
+
+      await act(async () =>
+        composerRef.current!.handleImageDrop([
+          new File(['png'], 'blocked-drop.png', { type: 'image/png' }),
+        ])
+      );
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(container!.textContent).not.toContain('blocked-drop.png');
+
+      await act(async () =>
+        composerRef.current!.handleImageDrop([
+          new File(['notes'], 'notes.txt', { type: 'text/plain' }),
+        ])
+      );
+      expect(container!.textContent).toContain('notes.txt');
+    } finally {
+      notify.mockRestore();
+    }
+  });
+
+  it('keeps an attached image in the draft if a replacement runtime refuses images', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submissions: SessionInputBlock[][] = [];
+    const props = {
+      composerRef,
+      sessionId: 'image-draft-reconnect',
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submissions.push(blocks);
+        return true;
+      },
+    };
+    await renderComposer(props);
+    await attachDrafts(composerRef);
+    await renderComposer({ ...props, overrides: { imageInputUnsupported: true } });
+    const notify = vi.spyOn(toast, 'error').mockImplementation(() => 'toast');
+    try {
+      await submit('keyboard');
+      expect(notify).toHaveBeenCalledWith('This Agent or model does not support image input.');
+      expect(submissions).toEqual([]);
+      expect(container!.querySelector('img[alt="sample.png"]')).not.toBeNull();
+    } finally {
+      notify.mockRestore();
+    }
+  });
+
   it('hands annotated pixels and source context to the same send without starting uploads', async () => {
     const composerRef = createRef<SessionChatInputAreaHandle>();
     const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];

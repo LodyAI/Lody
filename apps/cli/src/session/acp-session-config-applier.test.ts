@@ -47,9 +47,10 @@ describe('applyAcpSessionRunConfig', () => {
         config: {},
         logger: createLogger(),
       });
-    expect((await apply()).runtimeConfigPatch?.availableCommands).toEqual([
-      { name: 'review', description: 'Review' },
-    ]);
+    expect((await apply()).runtimeConfigPatch).toMatchObject({
+      availableCommands: [{ name: 'review', description: 'Review' }],
+      imagePrompts: true,
+    });
     await agentClient.sessionUpdate({
       sessionId: 'acp-commands',
       update: {

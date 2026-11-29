@@ -3,7 +3,16 @@ import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { WorkspaceFeatureReasonText } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
 import { useRef, useState } from 'react';
-import { Clock, ChevronLeft, ChevronRight, Paperclip, Plug, Plus, Settings2 } from 'lucide-react';
+import {
+  Clock,
+  ChevronLeft,
+  ChevronRight,
+  ImageOff,
+  Paperclip,
+  Plug,
+  Plus,
+  Settings2,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { describeMcpConnection, type McpServerId, type WorkspaceMcpServerMeta } from '@lody/shared';
@@ -52,6 +61,11 @@ export interface AttachmentAddMenuProps {
    * intentionally unfiltered; its owner routes the selected files by MIME. */
   onAddAttachment?: () => void;
   attachmentDisabled?: boolean;
+  /**
+   * Why this runtime refuses image prompts. Shown as a disabled menu row with
+   * a tooltip; non-image files remain attachable through the same picker.
+   */
+  imageUnsupportedReason?: string;
   onScheduleSend?: () => void;
   scheduleDisabledReason?: string;
   /** Omit (or pass an empty catalog with no overrides) to hide the MCP entry entirely. */
@@ -186,6 +200,7 @@ export function AttachmentAddMenu({
   disabled,
   onAddAttachment,
   attachmentDisabled,
+  imageUnsupportedReason,
   onScheduleSend,
   scheduleDisabledReason,
   mcp,
@@ -229,6 +244,16 @@ export function AttachmentAddMenu({
       : t('session.mcp.loadNone'));
 
   const scheduleDisabled = Boolean(scheduleFeatureReason || scheduleDisabledReason);
+  const imageUnsupportedEntry = imageUnsupportedReason ? (
+    <Tooltip.Root>
+      <Tooltip.Trigger delay={0} render={<div />}>
+        <Menu.Item disabled icon={ImageOff} xstyle={[styles.item, isMobile && styles.itemMobile]}>
+          {imageUnsupportedReason}
+        </Menu.Item>
+      </Tooltip.Trigger>
+      <Tooltip.Content side="right">{imageUnsupportedReason}</Tooltip.Content>
+    </Tooltip.Root>
+  ) : null;
   const scheduleItem = onScheduleSend ? (
     <Menu.Item
       icon={Clock}
@@ -346,6 +371,7 @@ export function AttachmentAddMenu({
                 )}
               </Menu.Item>
             ) : null}
+            {imageUnsupportedEntry}
             {scheduleEntry}
             {hasMcp && mcp ? (
               <>
