@@ -46,8 +46,7 @@ function TodayRoute() {
   if (outcome !== 'page') {
     return <Navigate to="/$workspaceName/chat" params={{ workspaceName }} replace />;
   }
-  // On mobile, `MobileWorkspaceStack` owns the Today surface so opening a
-  // conversation keeps Today mounted underneath with its scroll and focus stack.
+  // Mobile keeps Today mounted in MobileWorkspaceStack beneath open sessions.
   if (isMobile) {
     return null;
   }

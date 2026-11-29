@@ -47,7 +47,6 @@ export type MobileWorkspaceBaseContext = {
   project?: string;
   repo?: string;
   group?: string;
-  /** Remembered Today target while a session opened from Today sits on top of it. */
   returnToToday?: MobileTodayBaseTarget;
 };
 

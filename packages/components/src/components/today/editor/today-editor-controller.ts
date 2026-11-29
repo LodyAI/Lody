@@ -70,9 +70,7 @@ export type TodayDropIndicator =
       top: number;
       left: number;
       width: number;
-      /** Prospective parent node id (used on mobile to highlight its vertical guide). */
       parentId?: string | null;
-      /** Target nesting depth (used for haptic ticks when depth snaps). */
       depth?: number;
     }
   | { kind: 'blocked'; x: number; y: number };
@@ -81,16 +79,13 @@ export type TodayDragGhost = {
   y: number;
   label: string;
   count: number;
-  /** Number of folded/carried descendants for the mobile `+N` badge. */
   descendantCount?: number;
-  /** Offset upward above the thumb on touch drags so the insertion line stays visible. */
   touch?: boolean;
   /** Released: gliding to where it landed, or back home (~100ms), then gone. */
   settling?: boolean;
 };
 /** Indentation per outline level; matches the rows' padding. */
 export const TODAY_INDENT_PX = 22;
-/** Compact indentation step used for touch drag projection on narrow screens. */
 export const TODAY_MOBILE_INDENT_PX = 16;
 
 function isElement(target: EventTarget | null): target is Element {
@@ -189,13 +184,9 @@ export class TodayEditorController {
   private dropIndicator: TodayDropIndicator | null = null;
   private dragGhost: TodayDragGhost | null = null;
   private cancelSettle: (() => void) | null = null;
-  /** Touch drag lock: tells the mount-time non-passive `touchmove` listener to prevent scroll. */
   private touchDragging = false;
-  /** Single mention currently selected in the active editor (drives mobile contextual toolbar). */
   private selectedMention: { kind: string; id: string; start: number } | null = null;
-  /** Whether this controller serves the mobile touch layout. */
   mobile = false;
-  /** Mobile tap handler for session mentions (browse micro-sheet vs edit highlight). */
   onSessionMentionTap:
     | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
     | null = null;
@@ -236,10 +227,7 @@ export class TodayEditorController {
         (event) => this.onKeyDown(event),
         COMMAND_PRIORITY_HIGH
       ),
-      // Mobile soft keyboards (notably Android Gboard) route Enter and Backspace
-      // through `beforeinput` with `keyCode === 229` on `keydown`. Catch those
-      // high-level Lexical commands when not composing so split/merge/mention
-      // deletion work reliably on touch keyboards too.
+      // Android Gboard routes Enter/Backspace via beforeinput (keydown keyCode 229).
       this.editor.registerCommand(
         INSERT_PARAGRAPH_COMMAND,
         () => this.onSoftEnter(),
@@ -400,7 +388,6 @@ export class TodayEditorController {
   redo(): boolean {
     return this.history('redo');
   }
-  /** Select a mention chip atomically inside the active editor (mobile edit-mode tap). */
   selectMentionInEditor(sessionId: string): boolean {
     if (!this.active) return false;
     const mention = this.editor
@@ -414,7 +401,6 @@ export class TodayEditorController {
     });
     return true;
   }
-  /** Trigger an outline action from the mobile keyboard bar without losing focus. */
   runActiveIntent(
     type:
       | 'indent'
@@ -437,12 +423,10 @@ export class TodayEditorController {
     this.run(active, { type }, offset, 0, offset);
     this.notify();
   }
-  /** Insert a newline inside the active node (mobile equivalent of Shift+Enter). */
   insertNewline() {
     if (!this.active) return;
     this.editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
   }
-  /** Insert `@` at the active caret to open the mention picker from the mobile toolbar. */
   triggerMentionPicker() {
     const active = this.active;
     const root = this.root;
@@ -461,7 +445,6 @@ export class TodayEditorController {
     this.pickerDismissedFor = null;
     this.activate(active.store, active.nodeId, start + prefix.length);
   }
-  /** Toggle one node in or out of block selection (mobile multi-select). */
   toggleBlockSelection(store: TodayPageStore, nodeId: TodayNodeId) {
     if (this.selection?.store !== store) {
       this.selectBlocks(store, [nodeId]);
@@ -474,7 +457,6 @@ export class TodayEditorController {
     if (next.length === 0) this.clearBlockSelection();
     else this.selectBlocks(store, next);
   }
-  /** Select every top-level visible row in `store` (or the zoomed subtree). */
   selectAllInDay(store: TodayPageStore) {
     const zoomRoot = this.zoomRoot(store);
     const ids = this.rowsOf(store)
@@ -482,7 +464,6 @@ export class TodayEditorController {
       .map((node) => node.id);
     if (ids.length > 0) this.selectBlocks(store, ids);
   }
-  /** Run an indent/outdent/move structural op on the current block selection. */
   runSelectionMove(type: 'indent' | 'outdent' | 'move-up' | 'move-down') {
     const selection = this.selection;
     if (!selection) return;
@@ -726,12 +707,6 @@ export class TodayEditorController {
     this.stopPointer = () => finish(false);
   }
 
-  /**
-   * Touch long-press drag from anywhere on a browse-mode row: dismisses the
-   * keyboard, locks scroller touchmove, offsets the lifted card above the thumb,
-   * pulses haptics on depth snaps, and auto-scrolls near viewport edges.
-   * Behavior: specs/today-outline.md (Mobile and native iOS).
-   */
   beginTouchNodeDrag(
     store: TodayPageStore,
     nodeId: TodayNodeId,
@@ -848,9 +823,7 @@ export class TodayEditorController {
           lastDepth = target.depth;
           try {
             view.navigator?.vibrate?.(10);
-          } catch {
-            // Vibration is optional on unsupported browsers.
-          }
+          } catch {}
         }
       } else {
         target = null;
@@ -1631,7 +1604,6 @@ export class TodayEditorController {
     return true;
   }
 
-  // --- soft keyboard commands (Android Gboard / mobile WebView) -----------
   private onSoftEnter(): boolean {
     if (!this.mobile) return false;
     const active = this.active;
@@ -1664,7 +1636,6 @@ export class TodayEditorController {
     const state = this.liveSelection(root);
     const collapsed = state.anchor === state.focus;
     if (!collapsed) return false;
-    // Two-step atomic mention deletion on soft keyboards.
     const mentions = this.editor.read(() => $readTodayEditorRich().mentions);
     if (mentions.some((m) => m.start === state.anchor - 1)) {
       event?.preventDefault();

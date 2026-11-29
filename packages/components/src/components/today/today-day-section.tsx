@@ -264,8 +264,6 @@ const styles = stylex.create({
   blockSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)` },
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
-  // Mobile touch geometry: every length comes from `TODAY_MOBILE` (outline.stylex.ts).
-  // 20px above a date, 6px under it to the first row's own padding.
   sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: '20px', paddingBottom: space[1] },
   headerMobile: {
     fontSize: text.titleSize,
@@ -287,7 +285,6 @@ const styles = stylex.create({
     top: 0,
     bottom: 0,
     width: 1,
-    // Centred on the ancestor's marker: the inline `left` is that centre.
     marginLeft: '-0.5px',
     backgroundColor: colors.separator,
     pointerEvents: 'none',
@@ -297,10 +294,6 @@ const styles = stylex.create({
     marginLeft: '-1px',
     backgroundColor: colors.accent,
   },
-  // Column 1, the tree slot (`•` / `▸` / `▾`, or the selection circle): a
-  // narrow mark one first line tall. Its target is wider and 2px taller than
-  // it, reaching left into the indent (less into the page gutter at depth 0)
-  // and right to the split with the checkbox's target (`TODAY_MOBILE`).
   mobileGutterBtn: {
     position: 'relative',
     width: todayOutline.mobileSlot,
@@ -325,14 +318,12 @@ const styles = stylex.create({
     },
   },
   mobileGutterBtnEdge: { '::before': { left: -8 } },
-  // Column 2, a to-do's checkbox: its target runs from the split to the text.
   mobileTodoSlot: {
     width: todayOutline.mobileCheckbox,
     marginInlineEnd: todayOutline.mobileCheckboxGap,
     '::before': { left: -4, right: `calc(-1 * ${todayOutline.mobileCheckboxGap})` },
   },
   mobileDot: { width: 6, height: 6 },
-  // A parent's `▸` / `▾` takes the dot's place and ink.
   mobileTreeGlyph: {
     color: colors.secondaryLabel,
     transitionProperty: 'transform',
@@ -790,9 +781,6 @@ const TodayRow = memo(function TodayRow(props: {
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
 
-  // Mobile browse-mode long-press on row body (Decision 6.2A):
-  // ~300ms hold lifts: moving >8px starts touch drag reorder; releasing in place
-  // opens the node menu. Cancels if the finger scrolls >10px before 300ms.
   const holdRef = useRef<{
     timer: ReturnType<typeof setTimeout> | null;
     lifted: boolean;
@@ -856,7 +844,6 @@ const TodayRow = memo(function TodayRow(props: {
           if (active || title || !node || selectionMode || !controller) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
           const target = event.target as HTMLElement | null;
-          // The tree slot lifts like the row body; the checkbox, selection circle and mentions do not.
           if (
             target?.closest('[role="checkbox"], [data-today-mobile-select], [data-today-mention]')
           ) {
@@ -874,9 +861,7 @@ const TodayRow = memo(function TodayRow(props: {
               suppressNextClickRef.current = true;
               try {
                 rowEl.ownerDocument.defaultView?.navigator?.vibrate?.(15);
-              } catch {
-                // Vibration optional
-              }
+              } catch {}
             }, 300),
             lifted: false,
             startX,
@@ -915,7 +900,6 @@ const TodayRow = memo(function TodayRow(props: {
         }}
         onPointerCancel={clearHold}
       >
-        {/* Faint vertical tree guide lines for nested rows */}
         {!title && depth > 0
           ? Array.from({ length: depth }, (_, level) => (
               <span
@@ -932,7 +916,6 @@ const TodayRow = memo(function TodayRow(props: {
             ))
           : null}
 
-        {/* Column 1, the tree slot: selection circle | ▸ / ▾ (parent, folds) | • (leaf, Focus). */}
         {title ? null : selectionMode && node ? (
           <button
             type="button"
@@ -1000,7 +983,6 @@ const TodayRow = memo(function TodayRow(props: {
           </button>
         )}
 
-        {/* Column 2, a to-do's own checkbox, right after the tree mark. */}
         {!title && node?.todo ? (
           <span
             {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}
@@ -1019,7 +1001,6 @@ const TodayRow = memo(function TodayRow(props: {
           </span>
         ) : null}
 
-        {/* Editable or static text body (16px prevents iOS Safari auto-zoom) */}
         {active && controller ? (
           <>
             <div

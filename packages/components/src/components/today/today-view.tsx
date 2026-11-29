@@ -201,7 +201,6 @@ const styles = stylex.create({
   scrollerAtWindowEdge: {
     paddingInlineStart: 'calc(30px - 3px - 5px)',
   },
-  // The page gutter of the mobile grid (`TODAY_MOBILE.page`); prose never scrolls sideways.
   scrollerMobile: {
     paddingInlineStart: todayOutline.mobilePage,
     paddingInlineEnd: todayOutline.mobilePage,
@@ -288,7 +287,6 @@ export function TodayView(props: {
   ownerWindow?: Window;
   onDayReady?: () => void;
   onOpenSession?: TodayOpenSession;
-  /** Mobile top-level back action (leaves Today back to Home). */
   onMobileBack?: () => void;
 }) {
   const { t, i18n } = useTranslation();

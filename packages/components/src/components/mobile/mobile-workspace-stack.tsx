@@ -117,7 +117,6 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
   const rememberedBase = useAtomValue(mobileWorkspaceBaseContextAtom);
   const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
 
-  // Live chat search when on `/chat`; undefined on a session or Today route.
   const liveChatSearch = useSearch({ from: CHAT_ROUTE_ID, shouldThrow: false });
   const base = liveChatSearch ?? rememberedBase;
 
@@ -199,12 +198,8 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
   };
 
   const handleClose = () => {
-    // Do not use raw history.back() here. PR/browser drawers can push then
-    // replace same-session history entries; popping one keeps `sessionId`
-    // present, so Vaul has already written a half-open transform but controlled
-    // `open` never becomes false. Replace the session entry with the remembered
-    // base route (Today when the session was opened from Today, else chat) so
-    // the drawer always leaves the session route cleanly.
+    // Do not use raw history.back(): same-session drawer entries keep sessionId
+    // active, leaving Vaul half-open. Replace with the remembered base route.
     if (todayEnabled && rememberedBase.returnToToday) {
       void router.navigate({
         to: '/$workspaceName/today',

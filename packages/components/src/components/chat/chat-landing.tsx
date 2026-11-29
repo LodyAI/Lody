@@ -942,7 +942,6 @@ function WorkspaceChatLanding({
   /** An encrypted workspace's read role cannot seal a pin either; elsewhere pins are preferences. */
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
-  // An embedded landing stays in embedded composer form (desktop dialog and mobile Convert sheet).
   const isMobile = viewportIsMobile && !isEmbedded;
   const todayFeatureEnabled = useAtomValue(todayFeatureEnabledAtom);
   const openToday = useOpenToday();

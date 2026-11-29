@@ -43,9 +43,6 @@ const styles = stylex.create({
   },
   separator: { flexShrink: 0, width: 12, height: 12, color: colors.tertiaryLabel },
   more: { flexShrink: 0, color: colors.tertiaryLabel, paddingInline: space[1] },
-  // Mobile: one line that scrolls sideways instead of clipping every label, its
-  // first label on the page gutter and the current node scrolled into view.
-  // It bleeds across the page gutter, so it scrolls edge to edge.
   crumbsMobile: {
     gap: space[1],
     overflowX: 'auto',
@@ -79,14 +76,12 @@ export type TodayCrumb = { key: string; label: string; onSelect?: () => void };
  */
 export function TodayBreadcrumb(props: {
   crumbs: readonly TodayCrumb[];
-  /** When provided (mobile Focus view), tapping the folded "…" opens an ancestor picker. */
   onOpenEllipsis?: () => void;
 }) {
   const { t } = useTranslation();
   const { onOpenEllipsis } = props;
   const mobile = useContext(TodayMobileContext);
   const navRef = useRef<HTMLElement | null>(null);
-  // On mobile the hero title right below names the current node: crumbs list only the way back.
   const crumbs =
     mobile && props.crumbs.length > 1 && !props.crumbs.at(-1)?.onSelect
       ? props.crumbs.slice(0, -1)

@@ -2091,32 +2091,27 @@ describe('Today mobile surface', () => {
     );
     const rows = () => [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')];
     expect(rows()).toHaveLength(5);
-    // A to-do parent: ▾ in the tree slot instead of a dot, then its own checkbox.
     const parent = rows()[0]!;
     expect(parent.querySelector('[data-today-bullet]')).toBeNull();
     expect(parent.querySelector('[data-today-mobile-fold]')?.getAttribute('aria-expanded')).toBe(
       'true'
     );
     expect(parent.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
-    // A to-do leaf keeps both: a dot that focuses and a checkbox that steps the to-do.
     const leafTodo = rows()[3]!;
     expect(leafTodo.querySelector('[data-today-bullet]')).not.toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-fold]')).toBeNull();
-    // A plain leaf: dot only, no fold control, no checkbox, no hover "..." button.
     const plain = rows()[4]!;
     expect(plain.querySelector('[data-today-bullet]')).not.toBeNull();
     expect(plain.querySelector('[data-today-mobile-fold]')).toBeNull();
     expect(plain.querySelector('[data-today-mobile-todo-gutter]')).toBeNull();
     expect(plain.querySelector('[data-today-more]')).toBeNull();
 
-    // The checkbox steps the to-do without opening the editor or folding.
     await act(async () => parent.querySelector<HTMLElement>('[role="checkbox"]')!.click());
     expect(ctx.store.getSnapshot().visible[0]?.todo).toBe('done');
     expect(ctx.store.getSnapshot().visible).toHaveLength(5);
     expect(ctx.controller.getActive()).toBeNull();
 
-    // ▾ folds the children away and turns into ▸; it never zooms.
     await act(async () =>
       rows()[0]!.querySelector<HTMLElement>('[data-today-mobile-fold]')!.click()
     );
@@ -2126,7 +2121,6 @@ describe('Today mobile surface', () => {
     ).toBe('false');
     expect(ctx.events).toEqual([]);
 
-    // A leaf's dot, to-do or plain, zooms straight into Focus view.
     await act(async () => rows()[1]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
     await act(async () => rows()[2]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
     const visible = ctx.store.getSnapshot().visible;
@@ -2136,7 +2130,6 @@ describe('Today mobile surface', () => {
 
   it('drives structural edits from the keyboard bar and undo/redo/done from the editing header', async () => {
     const ctx = await renderMobile('alpha\nbeta');
-    // Cold start is browse mode: keyboard bar is not mounted yet.
     expect(ctx.host.querySelector('[data-testid="today-mobile-keyboard-bar"]')).toBeNull();
 
     const betaId = ctx.store.getSnapshot().visible[1]!.id;
@@ -2144,32 +2137,27 @@ describe('Today mobile surface', () => {
     expect(ctx.host.querySelector('[data-testid="today-mobile-keyboard-bar"]')).not.toBeNull();
     expect(ctx.host.querySelector('[data-testid="today-mobile-done"]')).not.toBeNull();
 
-    // Indent beta under alpha via keyboard bar.
     await act(async () =>
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-indent"]')!.click()
     );
     expect(ctx.store.outline.getNode(betaId)?.depth).toBe(1);
 
-    // Cycle to-do via keyboard bar.
     await act(async () =>
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-todo"]')!.click()
     );
     expect(ctx.store.outline.getNode(betaId)?.todo).toBe('todo');
 
-    // The bar's Focus key zooms into the node being edited, keyboard still up.
     await act(async () =>
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-zoom"]')!.click()
     );
     expect(ctx.events.at(-1)).toBe(`zoom:${betaId}`);
 
-    // Undo via header button reverts to-do, then reverts indent.
     await act(async () => {
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-undo"]')!.click();
       await Promise.resolve();
     });
     expect(ctx.store.outline.getNode(betaId)?.todo).toBeUndefined();
 
-    // Done button exits editing and hides the keyboard bar.
     await act(async () =>
       ctx.host.querySelector<HTMLElement>('[data-testid="today-mobile-done"]')!.click()
     );

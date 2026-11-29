@@ -75,11 +75,6 @@ import type { TodayMentionStatusActions } from './today-mention-status-menu';
 import type { TodayCrumb } from './today-breadcrumb';
 import { todayOutline } from './outline.stylex';
 
-/**
- * Live software-keyboard bottom inset for non-Capacitor mobile browsers
- * (Mobile Safari). Native iOS Capacitor uses `--native-keyboard-height`;
- * Android resizes the viewport natively so both return 0 here.
- */
 export function useMobileVisualViewportInset(): number {
   const [inset, setInset] = useState(0);
   useEffect(() => {
@@ -126,8 +121,6 @@ const styles = stylex.create({
     paddingTop: 'var(--safe-area-top, 0px)',
     zIndex: 20,
   },
-  // Icon buttons are 40px squares on a 6px inset, so every icon centres 26px
-  // from its edge; the outline's row-end fold shares that axis (`TODAY_MOBILE`).
   headerRow: {
     display: 'flex',
     alignItems: 'center',
@@ -153,14 +146,11 @@ const styles = stylex.create({
     flexShrink: 0,
     WebkitTapHighlightColor: 'transparent',
   },
-  // A text button (Done, Cancel, Select all): the same 40px box, padded to its label.
   navTextBtn: { paddingInline: 10 },
-  // Focus view: `< Parent` takes the bar's free width; its label truncates last.
   backWithLabel: {
     flex: 1,
     minWidth: 0,
     justifyContent: 'flex-start',
-    // The chevron keeps the 26px icon axis of every other screen.
     paddingInlineStart: 8,
     paddingInlineEnd: space[2],
     color: colors.accent,
@@ -245,7 +235,6 @@ const styles = stylex.create({
     fontWeight: 600,
     cursor: 'pointer',
   },
-  // Keyboard accessory toolbar (44px height)
   keyboardBar: {
     position: 'fixed',
     left: 0,
@@ -260,8 +249,6 @@ const styles = stylex.create({
     borderTopColor: colors.separator,
     boxShadow: '0 -2px 10px rgb(0 0 0 / 0.08)',
   },
-  // Keys that do not fit scroll; whichever edge hides more fades out over 40px
-  // so a key never reads as cut in half.
   keyboardScroll: {
     flex: 1,
     minWidth: 0,
@@ -288,7 +275,6 @@ const styles = stylex.create({
     WebkitMaskImage:
       'linear-gradient(to right, transparent, black 40px, black calc(100% - 40px), transparent)',
   },
-  // One 44px key per action, 20px icons at one stroke.
   toolBtn: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -308,7 +294,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     WebkitTapHighlightColor: 'transparent',
   },
-  // A labelled key (the selected mention's Open / Status).
   toolBtnLabelled: { width: 'auto', paddingInline: 10, height: 30, borderRadius: radius.full },
   toolBtnAccent: {
     backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)`,
@@ -331,7 +316,6 @@ const styles = stylex.create({
     borderLeftStyle: 'solid',
     borderLeftColor: colors.separator,
   },
-  // Multi-select bottom batch bar
   batchBar: {
     position: 'fixed',
     left: 0,
@@ -379,7 +363,6 @@ const styles = stylex.create({
     opacity: 0.35,
     pointerEvents: 'none',
   },
-  // Sheets
   sheetContent: {
     height: 'auto',
     maxHeight: '85dvh',
@@ -391,7 +374,6 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingBottom: 'calc(16px + var(--safe-area-bottom, 0px))',
   },
-  // Sheet titles share the body's 16px inset and one weight.
   sheetTitle: {
     paddingInline: space[4],
     paddingTop: space[1],
@@ -425,7 +407,6 @@ const styles = stylex.create({
     fontWeight: 600,
     backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
   },
-  // The month label sits on the grid's first column; the arrows on its last two.
   calendarHead: {
     display: 'flex',
     alignItems: 'center',
@@ -453,7 +434,6 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     textAlign: 'center',
   },
-  // A 40px round cell: the number centred, the registered dot 6px under it.
   dayCell: {
     position: 'relative',
     width: 40,
@@ -496,8 +476,6 @@ const styles = stylex.create({
     backgroundColor: colors.tertiaryLabel,
   },
   dayMarkSelected: { backgroundColor: colors.onAccent, opacity: 0.85 },
-  // Session mention micro-sheet: status line, full title, a row of equal
-  // status cards, then the two actions at one height and radius.
   mentionHead: { display: 'flex', flexDirection: 'column', gap: space[1] },
   mentionStatusLine: {
     display: 'flex',
@@ -611,7 +589,6 @@ export function TodayMobileHeader(props: {
   const controller = useTodayEditor();
   const active = controller?.getActive() ?? null;
   const selection = controller?.getBlockSelection() ?? null;
-  // Re-evaluate undo/redo availability as the active page commits text edits.
   useSyncExternalStore(
     active?.store.subscribe ?? noopSubscribe,
     active?.store.getSnapshot ?? noSnapshot
@@ -689,7 +666,6 @@ export function TodayMobileHeader(props: {
             ) : null}
           </button>
 
-          {/* Focus view names its node in the hero title below, not twice in the bar. */}
           {props.isFocus ? null : (
             <button
               type="button"
@@ -791,14 +767,6 @@ export function TodayMobileHeader(props: {
   );
 }
 
-/**
- * Keyboard-attached outline toolbar (Decision 5A):
- * Primary 6 slots: Indent, Outdent, Todo, @, Move Up, Move Down.
- * Scrollable secondary slots: Newline, Focus (zoom into this node), Fold/Unfold, Convert to task,
- * Select, Node menu.
- * Conditional leading slots when a @Session mention is selected in edit mode: Open, Status.
- * Pinned trailing Dismiss Keyboard button on iOS (omitted on Android).
- */
 export function TodayMobileKeyboardBar(props: {
   onConvert: (store: TodayPageStore, nodeId: TodayNodeId) => void;
   onOpenNodeMenu: (store: TodayPageStore, nodeId: TodayNodeId, anchor: HTMLElement) => void;
@@ -1026,7 +994,6 @@ export function TodayMobileKeyboardBar(props: {
   );
 }
 
-/** Bottom safe-area batch action bar while multi-block selection is active on mobile. */
 export function TodayMobileBatchBar(props: {
   onConvert: (store: TodayPageStore, nodeId: TodayNodeId) => void;
 }) {
@@ -1126,7 +1093,6 @@ export function TodayMobileBatchBar(props: {
   );
 }
 
-/** Mobile half-height month calendar sheet with Yesterday / Today / Tomorrow quick jumps. */
 export function TodayMobileCalendarSheet(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -1260,7 +1226,6 @@ export function TodayMobileCalendarSheet(props: {
   );
 }
 
-/** Mobile More sheet (member switcher disclosure + Copy link). */
 export function TodayMobileMoreSheet(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -1303,7 +1268,6 @@ export function TodayMobileMoreSheet(props: {
   );
 }
 
-/** Mobile Node Actions sheet (Zoom, Todo step, Convert to task, Select, Copy, Delete). */
 export function TodayMobileNodeMenuSheet(props: {
   store: TodayPageStore;
   nodeId: TodayNodeId;
@@ -1411,11 +1375,6 @@ export function TodayMobileNodeMenuSheet(props: {
   );
 }
 
-/**
- * Compact mobile micro-sheet for a `@Session` mention (Decision 4A):
- * full untruncated title, 44px quick status actions (with MobileLaterSheet),
- * primary Open conversation button, and Copy link.
- */
 export function TodayMobileSessionMentionSheet(props: {
   sessionId: SessionId | null;
   workspaceId: string | null;
@@ -1596,7 +1555,6 @@ export function TodayMobileSessionMentionSheet(props: {
   );
 }
 
-/** Ancestor jump sheet opened by tapping `…` in Focus breadcrumb or long-pressing `< Back`. */
 export function TodayMobileAncestorSheet(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;

@@ -65,13 +65,8 @@ export function MobileWorkspaceLayout({
   const workspaceName = params.workspaceName;
   const matchRoute = useMatchRoute();
 
-  /* The home/project landing, Today and the session detail page form a single
-     navigation *stack* on mobile: the landing stays mounted as the base, Today
-     slides in over it when opened, and the session slides in on top (see
-     `MobileWorkspaceStack`). For those routes we render the stack instead of
-     the route `<Outlet/>` (those routes render `null` on mobile and let the
-     stack own them). Every other route (settings, archive, …) renders its
-     `<Outlet/>` content as usual. */
+  /* Mobile renders chat, Today, and session routes inside MobileWorkspaceStack
+     instead of <Outlet/> so the base stays mounted underneath. */
   const onStackRoute =
     workspaceName != null &&
     (matchRoute({ to: '/$workspaceName/chat' }) !== false ||

@@ -11,7 +11,6 @@ export function TodayPage(props: {
   memberId?: string;
   anchorDate?: string;
   focus?: string;
-  /** Mobile top-level back action (closes Today back to Home). */
   onMobileBack?: () => void;
 }) {
   const navigate = useNavigate();

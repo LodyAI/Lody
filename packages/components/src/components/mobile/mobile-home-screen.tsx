@@ -1502,7 +1502,6 @@ export type MobileHomeScreenLabels = {
   schedulesTab?: string;
   /** aria-label for the header plus button on the Schedules tab. */
   newSchedule?: string;
-  /** aria-label for the header shortcut button opening experimental Today notes. */
   todayEntry?: string;
   settingsTab?: string;
   /** aria-label for the archive-toggle chip in the header. Toggles the
@@ -1675,7 +1674,6 @@ export type MobileHomeScreenProps = {
   /** Archive a chat from the swipe-to-reveal drawer (or from the
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
-  /** Append a mention of this chat to Today's outline. */
   onChatAddToToday?: (chatId: string) => void;
   /** Restore (un-archive) a chat from the swipe-to-reveal drawer shown
      on rows of the *archived* Chat list. */
@@ -1686,7 +1684,6 @@ export type MobileHomeScreenProps = {
      confirmation UX; this prop only carries out the destructive
      action. */
   onChatPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
-  /** Fires when the experimental Today shortcut chip in the top header is tapped. */
   onTodayOpen?: () => void;
   /** Fires when the gear chip in the top header is tapped. Navigates to
      the settings surface. */

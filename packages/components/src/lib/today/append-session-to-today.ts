@@ -2,11 +2,6 @@ import { getTodayDocId, type SessionId } from '@lody/shared';
 import type { TodayPageStoreCache } from '../../providers/today-page-store-cache';
 import { localTodayDate } from '../../components/today/today-stream';
 
-/**
- * Append a session mention node to the bottom of the viewer's Today page.
- * Used by mobile session menus as the touch-native equivalent of dragging a
- * sidebar conversation into Today.
- */
 export async function appendSessionToToday(input: {
   todayPages: TodayPageStoreCache;
   userId: string;

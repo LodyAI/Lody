@@ -173,11 +173,6 @@ const styles = stylex.create({
   },
   memberSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
   memberMobile: { marginTop: 2 },
-  // Mobile: the same inline flow as desktop, so a long title wraps with the
-  // sentence instead of jumping to a line of its own. A light tint marks it as
-  // one tappable entity; every line fragment keeps its own padding and radius,
-  // with zero vertical padding so wrapped lines keep clear breathing space and
-  // never overlap backgrounds.
   mobileMention: {
     display: 'inline',
     boxDecorationBreak: 'clone',
@@ -192,8 +187,6 @@ const styles = stylex.create({
     WebkitTouchCallout: 'none',
     WebkitTapHighlightColor: 'transparent',
   },
-  // Text touching the chip (CJK has no spaces) gets a hair of room; a space or
-  // punctuation beside it already separates it.
   mobileGapStart: { marginInlineStart: 2 },
   mobileGapEnd: { marginInlineEnd: 2 },
   mobileMentionDone: {
@@ -203,10 +196,7 @@ const styles = stylex.create({
   mobileMentionSelected: {
     backgroundColor: `color-mix(in srgb, ${colors.accent} 26%, transparent)`,
   },
-  // The status glyph, the Later countdown and the title's first character never
-  // break apart, so the icon always starts the line its title starts on.
   mobileLead: { whiteSpace: 'nowrap' },
-  // One mobile text line tall and top-aligned: the glyph centres on the line.
   mobileGlyph: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -239,7 +229,6 @@ export function TodayStatusGlyph(props: { status: TodaySessionState }) {
   return <StatusGlyph status={props.status} />;
 }
 
-/** The status's name, as the sidebar and the status menu say it. */
 export function todayStatusLabel(
   t: (key: string, fallback: string) => string,
   status: TodaySessionState
