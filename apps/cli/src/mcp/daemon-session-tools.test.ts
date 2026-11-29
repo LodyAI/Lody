@@ -3287,9 +3287,89 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
     expect(midFlightCancel.isError).not.toBe(true);
     expect(cancelledSessionIds).toEqual([chosenSessionId]);
+
+    const mixedTargetRoleId = 'mixed-role-1111-4222-8333-444455556666' as AgentRoleId;
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      v: 1,
+      id: mixedTargetRoleId,
+      ownerUserId: 'another-owner',
+      visibility: 'workspace',
+      name: 'Hybrid Runner',
+      machineId,
+      agentConfigId: configDaemonId,
+      alias: 'mac-runner',
+      runConfig: {},
+      additionalTargets: [
+        {
+          machineId: deniedMachineId,
+          agentConfigId: 'denied-cfg-1111' as AgentConfigId,
+          alias: 'secret-gpu-target',
+          runConfig: {},
+        },
+      ],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (reference, args) => {
+      if (getFunctionName(reference) !== 'machines:canDelegateMachineUseFromCliToken') {
+        throw new Error(`Unexpected cloud query: ${getFunctionName(reference)}`);
+      }
+      return args?.machineId !== deniedMachineId
+        ? { allowed: true }
+        : { allowed: false, reason: 'not_visible' };
+    });
+    for (const badArgs of [
+      { operationId: 'op-role-typo-leak', prompt: 'x', agentRoleId: '@Hybrid-Runnex' },
+      { operationId: 'op-role-req-leak', prompt: 'x', agentRoleId: mixedTargetRoleId },
+      {
+        operationId: 'op-role-mach-leak',
+        prompt: 'x',
+        agentRoleId: mixedTargetRoleId,
+        agentRoleMachineId: 'nonexistent-target',
+      },
+    ]) {
+      const roleErrRes = await call('lody_session_create', badArgs);
+      expect(roleErrRes.isError).toBe(true);
+      expect(roleErrRes.body.error.message).toContain(machineId);
+      expect(roleErrRes.body.error.message).not.toContain(deniedMachineId);
+      expect(roleErrRes.body.error.message).not.toContain('Secret Server');
+      expect(roleErrRes.body.error.message).not.toContain('secret-gpu-target');
+    }
+
+    const ambigCancelA = 'ambigc11-aaaa-4111-8111-111111111111' as SessionId;
+    const ambigCancelB = 'ambigc11-bbbb-4111-8111-111111111111' as SessionId;
+    for (const id of [ambigCancelA, ambigCancelB]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(id), {
+        id,
+        userId: 'another-owner',
+        machineId: remoteMachineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        title: 'Prod Deploy',
+        status: SessionStatusFactory.idle(),
+        createdAt: 20,
+      });
+    }
+    vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockImplementation(async (reqArgs) => {
+      if (reqArgs.sessionId === ambigCancelB) {
+        throw new Error('Authorization backend timed out');
+      }
+      return (
+        reqArgs.machineId !== deniedMachineId && reqArgs.localProjectId !== 'unshared-local-proj'
+      );
+    });
+    cancelledSessionIds.length = 0;
+    const timeoutAmbigCancel = await call('lody_session_cancel', { sessionId: '@Prod-Deploy' });
+    expect(timeoutAmbigCancel.isError).toBe(true);
+    expect(timeoutAmbigCancel.body.error).toMatchObject({
+      code: 'SYNC_UNAVAILABLE',
+      retryable: true,
+    });
+    expect(cancelledSessionIds).toEqual([]);
   });
 
-  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog, while returning an already-accepted batch create snapshot', async () => {
+  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog, while returning an already-accepted Role and batch create snapshot', async () => {
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
       id: workspaceId,
@@ -3303,6 +3383,33 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     await persistRemoteCatalogReceipt();
     vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({ allowed: true });
     const cfgId = await manager.createAgentConfig('builtin', 'codex', machineId, 'Batch Agent');
+    const cfgFlock = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+    writeMachineFlockRowToFlock(cfgFlock.flock, {
+      key: machineFlockKeys.acpCapability(cfgId),
+      value: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        fetchedAt: 1,
+        modes: [{ id: 'code', name: 'Code' }],
+        models: [{ modelId: 'gpt-5', name: 'GPT-5' }],
+      },
+    });
+    const wsFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const coldRoleId = 'coldrole-1111-4222-8333-444455556666' as AgentRoleId;
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      v: 1,
+      id: coldRoleId,
+      ownerUserId,
+      visibility: 'workspace',
+      name: 'Cold Role',
+      machineId,
+      agentConfigId: cfgId,
+      runConfig: { modeId: 'code' },
+      promptPrefix: 'Stay concise.',
+      revision: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    });
     vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
       async (_auth, _ws, _mgr, _prompt, opts) =>
         ({
@@ -3314,11 +3421,22 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           completionPromise: Promise.resolve({ assistantTurnId: 'ba-1', text: 'ok' }),
         }) as never
     );
+    const singleRoleArgs = {
+      operationId: 'accepted-role-single-before-cold-restart',
+      prompt: 'Single role work',
+      agentRoleId: coldRoleId,
+      mcpServerIds: [],
+    };
+    const initialRoleSingle = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_create', singleRoleArgs)
+    );
+    expect(initialRoleSingle.isError, initialRoleSingle.content[0]?.text).not.toBe(true);
+
     const batchArgs = {
       operationId: 'accepted-batch-before-cold-restart',
       items: [
         { prompt: 'Batch item 1', machineId, agentConfigId: cfgId, mcpServerIds: [] },
-        { prompt: 'Batch item 2', machineId, agentConfigId: cfgId, mcpServerIds: [] },
+        { prompt: 'Batch role item 2', agentRoleId: coldRoleId, mcpServerIds: [] },
       ],
     };
     const initialBatch = await runWithDaemonWorkspace(daemon, () =>
@@ -3345,6 +3463,27 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
     vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+
+    const retriedSingleRoleOnCold = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_create', singleRoleArgs)
+    );
+    expect(retriedSingleRoleOnCold.isError, retriedSingleRoleOnCold.content[0]?.text).not.toBe(
+      true
+    );
+    expect(JSON.parse(retriedSingleRoleOnCold.content[0]?.text ?? '{}')).toMatchObject({
+      id: 'accepted-role-single-before-cold-restart',
+    });
+
+    const tamperedRoleRetry = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_create', {
+        ...singleRoleArgs,
+        prompt: 'Tampered prompt on cold restart',
+      })
+    );
+    expect(tamperedRoleRetry.isError).toBe(true);
+    expect(JSON.parse(tamperedRoleRetry.content[0]?.text ?? '{}').error.code).toBe(
+      'OPERATION_ID_REUSED'
+    );
 
     const retriedBatchOnCold = await runWithDaemonWorkspace(daemon, () =>
       executeDaemonSessionTool(context(), 'lody_session_create', batchArgs)

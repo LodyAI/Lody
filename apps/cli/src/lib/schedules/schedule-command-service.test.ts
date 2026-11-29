@@ -8,12 +8,15 @@ import {
   ScheduleCommandSchema,
   ScheduleControlResponseSchema,
   ScheduleDefinitionSchema,
+  getAgentConfigRoomId,
+  getMachineFlockDocId,
   getMachineRoomId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   nextScheduleSlot,
   scheduleProposalRuleToTrigger,
   workspaceFlockKeys,
+  type AgentConfigId,
   type MachineId,
   type ScheduleCommand,
   type ScheduleRepositoryPort,
@@ -990,6 +993,181 @@ describe('proposing a change to an existing schedule', () => {
     expect(roleMachineErr).toContain('not owned by the current user');
     expect(roleMachineErr).not.toContain('Secret Teammate Repo');
     expect(roleMachineErr).not.toContain('/Users/teammate/secret-repo');
+
+    let roleTypoErr = '';
+    try {
+      await executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'role-typo-unowned-target',
+        title: 'Typo',
+        prompt: 'Check',
+        rule: { kind: 'manual' },
+        target: { agentRoleId: '@Teammate-Shared-Rolx' },
+      });
+    } catch (error) {
+      roleTypoErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(roleTypoErr).not.toContain(teammateMachineId);
+    expect(roleTypoErr).not.toContain('Teammate Box');
+
+    metaRows.set(getAgentConfigRoomId('teammate-legacy-cfg' as AgentConfigId), {
+      meta: {
+        id: 'teammate-legacy-cfg',
+        machineId: teammateMachineId,
+        name: 'Teammate Legacy Claude',
+        cliType: 'custom',
+        agentType: 'claude',
+      },
+    });
+    metaRows.set(getAgentConfigRoomId('own-legacy-cfg' as AgentConfigId), {
+      meta: {
+        id: 'own-legacy-cfg',
+        machineId: 'machine',
+        name: 'Own Legacy Codex',
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    });
+    let legacyCfgErr = '';
+    try {
+      await executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'legacy-unowned-cfg',
+        title: 'Check cfg',
+        prompt: 'Check',
+        rule: { kind: 'manual' },
+        target: { machineId: 'machine', agentConfigId: 'Teammate Legacy Claudx' },
+      });
+    } catch (error) {
+      legacyCfgErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(legacyCfgErr).not.toContain('teammate-legacy-cfg');
+    expect(legacyCfgErr).not.toContain('Teammate Legacy Claude');
+
+    const perDocFlock = new Map<string, Map<string, unknown>>();
+    const getDocFlock = (docId: string) => {
+      let map = perDocFlock.get(docId);
+      if (!map) {
+        map = new Map();
+        perDocFlock.set(docId, map);
+      }
+      return {
+        syncOnce: async () => {},
+        flock: {
+          get: (key: unknown) => map!.get(JSON.stringify(key)),
+          set: (key: unknown, value: unknown) => map!.set(JSON.stringify(key), value),
+          scan: () => [...map!].map(([key, value]) => ({ key: JSON.parse(key), value })),
+        },
+      };
+    };
+    const crossH = await fixture();
+    crossH.context.requesterSessionId = 'session' as never;
+    const secondMachineId = 'machine-b' as MachineId;
+    const remoteRoleUuid = '66554433-2211-4111-8111-112233445566';
+    const crossMeta = new Map<string, { meta: Record<string, unknown> }>([
+      [
+        getSessionRoomId('session' as SessionId),
+        {
+          meta: {
+            id: 'session',
+            userId: 'owner',
+            machineId: 'machine',
+            processingUserMsgId: 'turn',
+          },
+        },
+      ],
+      [
+        getMachineRoomId('machine' as MachineId),
+        {
+          meta: {
+            id: 'machine',
+            name: 'Caller Box',
+            ownerUserId: 'owner',
+            protocolCapabilities: { schedules: 2 },
+          },
+        },
+      ],
+      [
+        getMachineRoomId(secondMachineId),
+        {
+          meta: {
+            id: secondMachineId,
+            name: 'Builder Box',
+            ownerUserId: 'owner',
+            protocolCapabilities: { schedules: 2 },
+          },
+        },
+      ],
+    ]);
+    (crossH.context.manager.repo as unknown as Record<string, unknown>).getDocMeta = async (
+      id: string
+    ) => crossMeta.get(id);
+    (crossH.context.manager.repo as unknown as Record<string, unknown>).getMeta = () => ({
+      scan: async () => [...crossMeta.keys()].map((id) => ({ key: ['m', id], value: true })),
+    });
+    (crossH.context.manager.repo as unknown as Record<string, unknown>).openFlockDoc = async (
+      docId: string
+    ) => getDocFlock(docId);
+    getDocFlock(getWorkspaceFlockDocId('workspace' as WorkspaceId)).flock.set(
+      workspaceFlockKeys.agentRole(remoteRoleUuid as never),
+      {
+        v: 1,
+        id: remoteRoleUuid,
+        ownerUserId: 'owner',
+        visibility: 'private',
+        name: 'Remote Builder',
+        machineId: secondMachineId,
+        agentConfigId: 'agent-b',
+        runConfig: {},
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      }
+    );
+    getDocFlock(getMachineFlockDocId('workspace' as WorkspaceId, 'machine' as MachineId)).flock.set(
+      ['localProject', 'proj-caller-a'],
+      {
+        id: 'proj-caller-a',
+        name: 'Shared App Name',
+        rootPath: '/srv/caller-a',
+        createdAtMs: 1,
+      }
+    );
+    getDocFlock(getMachineFlockDocId('workspace' as WorkspaceId, secondMachineId)).flock.set(
+      ['localProject', 'proj-builder-b'],
+      {
+        id: 'proj-builder-b',
+        name: 'Shared App Name',
+        rootPath: '/srv/builder-b',
+        createdAtMs: 1,
+      }
+    );
+    await expect(
+      executeScheduleCommand(crossH.context, {
+        action: 'propose',
+        requestId: 'cross-machine-role-proj',
+        title: 'Build on B',
+        prompt: 'Run build',
+        rule: { kind: 'manual' },
+        target: {
+          agentRoleId: '@Remote-Builder',
+          project: { kind: 'local', localProjectId: 'Shared App Name' },
+        },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true });
+    const crossCard = crossH
+      .history()
+      .find((entry) => entry.id === 'schedule-proposal-cross-machine-role-proj');
+    expect(crossCard?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'schedule_proposal',
+      meta: {
+        target: {
+          agentRoleId: remoteRoleUuid,
+          project: { kind: 'local', localProjectId: 'proj-builder-b' },
+        },
+      },
+    });
 
     const { createToolHelpServer } = await import('@/mcp/tool-help');
     const { registerScheduleTool } = await import('@/mcp/schedule-tools');

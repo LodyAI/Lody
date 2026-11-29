@@ -417,12 +417,14 @@ export class ResourceDiscovery {
       );
       if (!readableRoles.some((role) => role.id === id)) {
         try {
+          const visibleMachineIds = new Set<string>(visibleMachines.map((m) => m.id));
           const matched = await resolveMcpAgentRoleSelection({
             agentRoleSelector: id,
             ...(resolvedMachineId ? { agentRoleMachineSelector: resolvedMachineId } : {}),
             roleCatalog: new Map(readableRoles.map((role) => [role.id, role])),
             requesterUserId: this.source.userId,
             machines: visibleMachines,
+            canAccessMachine: (machineId) => visibleMachineIds.has(machineId),
             turnMentions: this.source.turnMentions,
           });
           resolvedId = matched.role.id;

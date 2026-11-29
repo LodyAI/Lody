@@ -142,7 +142,9 @@ export async function createResourceDiscovery(args: {
         machineId,
         baselines.get(getMachineFlockDocId(workspaceId, machineId)) !== false
       );
-      return listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+      return (await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+        (config) => config.machineId === machineId
+      );
     },
     capabilities: async (machineId: MachineId) => {
       const rows = await readMachineFlockRows(machineId);

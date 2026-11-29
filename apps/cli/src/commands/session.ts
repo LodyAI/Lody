@@ -3295,7 +3295,9 @@ async function listAgentConfigsForMachine(
     [machineId],
     'session.agent-configs'
   );
-  const configs = await listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+  const configs = (await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+    (config) => config.machineId === machineId
+  );
   configs.sort((left, right) => {
     const nameCompare = left.name.localeCompare(right.name);
     if (nameCompare !== 0) {
@@ -3373,7 +3375,9 @@ async function resolveAgentConfigForCreate(args: {
     freshness = confirmedMiss.freshness;
     if (confirmedMiss.retried) {
       configs = sortAgentConfigsForCreate(
-        await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        (
+          await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        ).filter((config) => config.machineId === args.machineId)
       );
     }
   }
