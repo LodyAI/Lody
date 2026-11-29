@@ -90,7 +90,11 @@ import { collectScheduleSaveIssues, type ScheduleIssueField } from './schedule-s
 import { ScheduleDestinationRows, type PickableSession } from './schedule-destination-rows';
 import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
-import { pickScheduleAgent, seedScheduleAgentRunRef } from './schedule-agent-defaults';
+import {
+  pickScheduleAgent,
+  reconcileScheduleAgentRunRef,
+  seedScheduleAgentRunRef,
+} from './schedule-agent-defaults';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -1151,6 +1155,7 @@ function ScheduleEditor({
     setError(undefined);
     try {
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+      const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
       await runtime.withScheduleStore(
         identity.scheduleId,
         () =>
@@ -1167,7 +1172,7 @@ function ScheduleEditor({
               prompt: value.prompt,
               trigger: value.trigger,
               machineId: selected.machineId,
-              agent,
+              agent: savedAgent,
               ...(project && destination.kind === 'new_session' ? { project } : {}),
               destination,
               misfirePolicy: { kind: value.misfire },

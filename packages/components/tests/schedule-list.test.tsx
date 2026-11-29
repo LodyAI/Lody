@@ -8,10 +8,15 @@ import { Provider, createStore } from 'jotai';
 import { LoroRepo } from 'loro-repo';
 
 import {
+  ACP_CAPABILITY_CACHE_VERSION,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getAcpCapabilityCacheKey,
+  getAgentConfigRoomId,
   getScheduleRegistryFlockDocId,
+  getServerNow,
   getSessionRoomId,
   scheduleOwnSessionId,
+  type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
   type ScheduleDocument,
@@ -47,7 +52,7 @@ import {
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
-import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { agentConfigMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
 import { TestCloudPlatformProvider } from './test-platform';
 
@@ -967,6 +972,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     scheduleId: string;
     title: string;
     destination: ScheduleRegistryRow['destination'];
+    agent?: ScheduleDocument['definition']['agent'];
   }) => {
     const repository = new ScheduleRepository(repo, workspaceId);
     const saved = await repository.save({
@@ -981,7 +987,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         prompt: 'Run check',
         trigger: { kind: 'manual' },
         machineId,
-        agent: { agentConfigId: 'agent-1' },
+        agent: args.agent ?? { agentConfigId: 'agent-1' },
         destination: args.destination,
         misfirePolicy: { kind: 'run_once' },
         overlapPolicy: 'queue_one',
@@ -1318,6 +1324,117 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(findDialog()).toBeNull();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('Disk write failed');
     expect(await manualRequestsFor('sched-detail')).toHaveLength(0);
+  });
+
+  it('repairs stale persisted Pi options when re-saving under authoritative capabilities, and preserves them when capabilities are unavailable', async () => {
+    const piAgent: AgentConfigMeta = {
+      id: 'pi-agent' as never,
+      machineId,
+      name: 'Pi',
+      cliType: 'builtin',
+      agentType: 'pi',
+    } as AgentConfigMeta;
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId(piAgent.id)]: piAgent,
+    });
+    const staleAgent = {
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'max' },
+    };
+
+    const offlineDoc = await seedSchedule({
+      scheduleId: 'sched-offline',
+      title: 'Offline Pi Task',
+      destination: { kind: 'new_session' },
+      agent: staleAgent,
+    });
+    workspaceHarness.detailDoc = offlineDoc;
+    await mountWorkspace('sched-offline');
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    const repository = new ScheduleRepository(repo, workspaceId);
+    expect((await repository.read('sched-offline'))?.definition.agent).toEqual(staleAgent);
+
+    workspaceHarness.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'MacBook Pro',
+          ownerUserId: 'owner',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          acpCapabilities: {
+            [getAcpCapabilityCacheKey('pi-agent')]: {
+              modes: [],
+              models: [
+                { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                { modelId: 'openai/o3-mini', name: 'o3-mini' },
+              ],
+              configOptions: [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: 'anthropic/claude-opus-4-6',
+                  options: [
+                    { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                    { value: 'openai/o3-mini', name: 'o3-mini' },
+                  ],
+                },
+                {
+                  id: 'thinking',
+                  name: 'Thinking',
+                  category: 'thought_level',
+                  type: 'select',
+                  currentValue: 'high',
+                  options: [
+                    { value: 'low', name: 'Low' },
+                    { value: 'high', name: 'High' },
+                    { value: 'max', name: 'Max' },
+                  ],
+                },
+              ],
+              declaredModelControls: {
+                'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+                'openai/o3-mini': { effortValues: ['off', 'high'] },
+              },
+              cliType: 'builtin',
+              agentType: 'pi',
+              cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+              provenance: 'runtime',
+              updatedAt: getServerNow(),
+            },
+          },
+        } as unknown as MachineViewMeta,
+      ],
+    ]);
+    const brokenDoc = await seedSchedule({
+      scheduleId: 'sched-broken',
+      title: 'Broken Pi Task',
+      destination: { kind: 'new_session' },
+      agent: staleAgent,
+    });
+    workspaceHarness.detailDoc = brokenDoc;
+    await mountWorkspace('sched-broken');
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    expect((await repository.read('sched-broken'))?.definition.agent).toEqual({
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
   });
 });
 
