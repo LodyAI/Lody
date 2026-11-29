@@ -291,6 +291,33 @@ describe('a new schedule starts from the chat landing’s choices', () => {
       modelId: 'openai/o3-mini',
       configOptionValues: { thinking: 'high' },
     });
+
+    const piWithRawPins = {
+      ...piConfig,
+      sessionDefaults: {
+        configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'max' },
+      },
+    } as AgentConfigMeta;
+    localStorage.clear();
+    expect(seedScheduleAgentRunRef(piWithRawPins, machine('macbook', piCapability('high')))).toEqual(
+      {
+        agentConfigId: 'pi',
+        configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
+      }
+    );
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'pi' as never,
+          configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'max' },
+        },
+        piConfig,
+        machine('macbook', piCapability('high'))
+      )
+    ).toEqual({
+      agentConfigId: 'pi',
+      configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
+    });
   });
 
   it('reconciles observed custom ACP models, preserves borrowed/offline values, and never rewrites permissions', () => {

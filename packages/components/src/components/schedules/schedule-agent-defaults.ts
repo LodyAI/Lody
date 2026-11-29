@@ -22,18 +22,15 @@ import {
   isSpeedTierSelector,
   isThoughtLevelSelector,
   resolveConfigOptionValue,
-  type AcpConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import { resolvePreferredChatLandingAgentSelection } from '@/lib/chat-landing-defaults';
 
-const isPermissionOrApprovalOption = (
-  configId: string,
-  selector: AcpConfigOptionSelector | undefined
-): boolean =>
-  selector?.category === 'mode' ||
-  selector?.category === '_permission' ||
+const isPermissionOrApprovalOption = (configId: string, category: string | undefined): boolean =>
+  (category === 'mode' && configId !== 'interaction_mode') ||
+  configId === 'mode' ||
+  category === '_permission' ||
   /(permission|approval|sandbox)/i.test(configId);
 
 export function reconcileScheduleAgentRunRef(
@@ -54,12 +51,27 @@ export function reconcileScheduleAgentRunRef(
   ).configOptionValues;
   if (!normalizedValues) return agent;
 
+  const isAcpProbed = config.cliType === 'registry' || config.cliType === 'custom';
+  const modelOption = capability?.configOptions?.find(
+    (option) => option.category === 'model' && option.type === 'select'
+  );
+  const rawModelOptionValue = modelOption ? normalizedValues[modelOption.id] : undefined;
+  const explicitModelId = isAcpProbed
+    ? typeof rawModelOptionValue === 'string'
+      ? rawModelOptionValue
+      : undefined
+    : (agent.modelId ??
+      (typeof rawModelOptionValue === 'string' ? rawModelOptionValue : undefined));
+  const selectedModelId =
+    explicitModelId ??
+    (typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined);
+
   const options = buildAcpSelectorOptions({
     configId: config.id,
     cliType: config.cliType,
     agentType: config.agentType,
     selectedModeId: agent.modeId,
-    selectedModelId: agent.modelId,
+    selectedModelId: explicitModelId,
     configOptionValues: normalizedValues,
     runtimeOverrides: config.runtimeOverrides,
     machine: machine ?? null,
@@ -67,20 +79,6 @@ export function reconcileScheduleAgentRunRef(
   if (options.capabilityAuthority !== 'authoritative' || !capability) {
     return agent;
   }
-
-  const isAcpProbed = config.cliType === 'registry' || config.cliType === 'custom';
-  const modelOption = capability.configOptions?.find(
-    (option) => option.category === 'model' && option.type === 'select'
-  );
-  const rawModelOptionValue = modelOption ? normalizedValues[modelOption.id] : undefined;
-  const selectedModelId = isAcpProbed
-    ? typeof rawModelOptionValue === 'string'
-      ? rawModelOptionValue
-      : typeof modelOption?.currentValue === 'string'
-        ? modelOption.currentValue
-        : undefined
-    : (agent.modelId ??
-      (typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined));
 
   const forModel = resolveAcpConfigOptionsForModel(
     capability.configOptions,
@@ -108,6 +106,12 @@ export function reconcileScheduleAgentRunRef(
       .filter(isAcpThoughtLevelConfigOption)
       .map((option) => option.id)
   );
+  const capabilityOptionsById = new Map(
+    [...(capability.configOptions ?? []), ...(forModel.configOptions ?? [])].map((option) => [
+      option.id,
+      option,
+    ])
+  );
   const selectorsById = new Map(
     options.configOptionSelectors.map((selector) => [selector.configId, selector])
   );
@@ -118,8 +122,13 @@ export function reconcileScheduleAgentRunRef(
   for (const [configId, rawValue] of Object.entries(agent.configOptionValues)) {
     const normalizedValue = normalizedValues[configId] ?? rawValue;
     const selector = selectorsById.get(configId);
+    const category = selector?.category ?? capabilityOptionsById.get(configId)?.category;
 
-    if (selector?.category === 'model' || isPermissionOrApprovalOption(configId, selector)) {
+    if (
+      category === 'model' ||
+      configId === 'model' ||
+      isPermissionOrApprovalOption(configId, category)
+    ) {
       nextValues[configId] = rawValue;
       continue;
     }
