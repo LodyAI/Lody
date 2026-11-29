@@ -2911,6 +2911,7 @@
   "sessions.history": "History",
   "sessions.historyLoadFailed": "Failed to load {{provider}} conversation",
   "sessions.imageCountLimit": "At most {{count}} images are allowed",
+  "sessions.imageInputUnsupported": "This Agent or model does not support image input.",
   "sessions.imageLoadFailed": "Failed to load image",
   "sessions.imageLoadUnavailable": "Unable to load image",
   "sessions.imagePreview": "Image preview",

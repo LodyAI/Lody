@@ -2910,6 +2910,7 @@
   "sessions.history": "Historique",
   "sessions.historyLoadFailed": "Échec du chargement de la conversation {{provider}}",
   "sessions.imageCountLimit": "{{count}} images maximum autorisées",
+  "sessions.imageInputUnsupported": "Cet Agent ou ce modèle ne prend pas en charge les images en entrée.",
   "sessions.imageLoadFailed": "Échec du chargement de l'image",
   "sessions.imageLoadUnavailable": "Impossible de charger l'image",
   "sessions.imagePreview": "Aperçu de l'image",
