@@ -534,5 +534,34 @@ describe('resource discovery across MCP and CLI', () => {
     await expect(
       discovery.get('agent_role', '11223344-5566-4777-8888-99aabbccddef')
     ).rejects.not.toThrow(/Secret Private Role/);
+
+    const isolatedDiscovery = new ResourceDiscovery(
+      source({
+        machines: async () => [
+          { id: macId, name: 'MacBook Pro' } as MachineMeta,
+          { id: linuxId, name: 'Linux Studio' } as MachineMeta,
+        ],
+        canAccess: async (id) => {
+          if (id === linuxId) {
+            throw new Error('Unrelated remote machine auth outage');
+          }
+          return id === macId;
+        },
+        configs: async (id) => (id === macId ? [config(cfgId, macId)] : []),
+        roles: async () => [
+          role(roleId, {
+            name: 'Mac Only Role',
+            machineId: macId,
+            agentConfigId: cfgId as never,
+          }),
+        ],
+      })
+    );
+    expect(await isolatedDiscovery.resolveMachine(macId)).toBe(macId);
+    expect(
+      (await isolatedDiscovery.list('agent_config', { machineId: macId })).items.map((r) => r.id)
+    ).toEqual([cfgId]);
+    expect((await isolatedDiscovery.get('agent_config', cfgId, macId)).item.id).toBe(cfgId);
+    expect((await isolatedDiscovery.get('agent_role', roleId, macId)).item.id).toBe(roleId);
   });
 });

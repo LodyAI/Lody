@@ -19,6 +19,7 @@ import {
 import type { RateLimit } from 'acp-extension-core';
 import {
   formatDidYouMeanSuffix,
+  matchCandidateMachines,
   resolveMcpAgentConfigSelection,
   resolveMcpAgentRoleSelection,
   resolveMcpMachineSelection,
@@ -119,18 +120,40 @@ export function summarizeDiscoveryMcp(
 export class ResourceDiscovery {
   constructor(private readonly source: DiscoverySource) {}
 
-  async resolveMachine(selector: string): Promise<string> {
+  private async resolveMachineCandidates(
+    selector: string,
+    allMachines: readonly MachineMeta[]
+  ): Promise<string | undefined> {
+    const candidates = matchCandidateMachines(selector, allMachines);
+    if (candidates.length === 0) return undefined;
     const visible: MachineMeta[] = [];
-    for (const machine of await this.source.machines())
+    for (const machine of candidates) {
       if (await this.source.canAccess(machine.id)) visible.push(machine);
+    }
     try {
-      const resolved = resolveMcpMachineSelection(selector, visible);
-      if (resolved) return resolved.id;
+      return resolveMcpMachineSelection(selector, visible)?.id;
     } catch (error) {
       if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS') {
         throw new Error('Machine name is ambiguous; use its stable id.');
       }
       throw error;
+    }
+  }
+
+  async resolveMachine(selector: string): Promise<string> {
+    const allMachines = await this.source.machines();
+    const exact = allMachines.find((machine) => machine.id === selector);
+    if (exact && (await this.source.canAccess(exact.id))) {
+      return exact.id;
+    }
+    const resolved = await this.resolveMachineCandidates(selector, allMachines);
+    if (resolved) return resolved;
+    const visible: MachineMeta[] = [];
+    for (const machine of allMachines) {
+      const allowed = await Promise.resolve()
+        .then(() => this.source.canAccess(machine.id))
+        .catch(() => false);
+      if (allowed) visible.push(machine);
     }
     const hints = formatDidYouMeanSuffix(
       selector,
@@ -333,11 +356,11 @@ export class ResourceDiscovery {
       throw new Error('GitHub repository catalog entries are not bound to a machine.');
     let effectiveMachineId = query.machineId;
     if (effectiveMachineId && resource !== 'mcp') {
-      const visible: MachineMeta[] = [];
-      for (const machine of await this.source.machines())
-        if (await this.source.canAccess(machine.id)) visible.push(machine);
-      const resolvedMachine = resolveMcpMachineSelection(effectiveMachineId, visible);
-      if (resolvedMachine) effectiveMachineId = resolvedMachine.id;
+      const allMachines = await this.source.machines();
+      if (!allMachines.some((machine) => machine.id === effectiveMachineId)) {
+        const resolved = await this.resolveMachineCandidates(effectiveMachineId, allMachines);
+        if (resolved) effectiveMachineId = resolved;
+      }
     }
     const effectiveQuery =
       effectiveMachineId !== query.machineId ? { ...query, machineId: effectiveMachineId } : query;
@@ -401,12 +424,17 @@ export class ResourceDiscovery {
 
   async get(resource: 'agent_config' | 'agent_role', id: string, machineId?: string) {
     let resolvedMachineId = machineId;
-    const visibleMachines: MachineMeta[] = [];
-    for (const machine of await this.source.machines())
-      if (await this.source.canAccess(machine.id)) visibleMachines.push(machine);
+    let cachedMachines: MachineMeta[] | undefined;
+    const getMachines = async () => {
+      cachedMachines ??= await this.source.machines();
+      return cachedMachines;
+    };
     if (resolvedMachineId) {
-      const resolved = resolveMcpMachineSelection(resolvedMachineId, visibleMachines);
-      if (resolved) resolvedMachineId = resolved.id;
+      const allMachines = await getMachines();
+      if (!allMachines.some((machine) => machine.id === resolvedMachineId)) {
+        const resolved = await this.resolveMachineCandidates(resolvedMachineId, allMachines);
+        if (resolved) resolvedMachineId = resolved;
+      }
     }
 
     let resolvedId = id;
@@ -417,14 +445,13 @@ export class ResourceDiscovery {
       );
       if (!readableRoles.some((role) => role.id === id)) {
         try {
-          const visibleMachineIds = new Set<string>(visibleMachines.map((m) => m.id));
           const matched = await resolveMcpAgentRoleSelection({
             agentRoleSelector: id,
             ...(resolvedMachineId ? { agentRoleMachineSelector: resolvedMachineId } : {}),
             roleCatalog: new Map(readableRoles.map((role) => [role.id, role])),
             requesterUserId: this.source.userId,
-            machines: visibleMachines,
-            canAccessMachine: (machineId) => visibleMachineIds.has(machineId),
+            machines: await getMachines(),
+            canAccessMachine: (mId) => this.source.canAccess(mId),
             turnMentions: this.source.turnMentions,
           });
           resolvedId = matched.role.id;

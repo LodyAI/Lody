@@ -1684,13 +1684,10 @@ const resolveMcpSessionCreate = (
   }
   // The target is named, never chosen: a Role on several machines needs
   // agentRoleMachineId, and a named machine must be one the Role runs on.
-  const targetMachines = getAgentRoleTargets(catalogRole)
-    .map((target) => target.machineId)
-    .join(', ');
   if (!input.agentRoleMachineId && isMultiTargetAgentRole(catalogRole)) {
     throw new LodyOperationStoreError(
       'AGENT_ROLE_MACHINE_REQUIRED',
-      `Agent Role ${catalogRole.id} runs on several machines; pass agentRoleMachineId (one of: ${targetMachines}).`,
+      `Agent Role ${catalogRole.id} runs on several machines; pass agentRoleMachineId.`,
       false
     );
   }
@@ -1700,7 +1697,7 @@ const resolveMcpSessionCreate = (
   if (!role) {
     throw new LodyOperationStoreError(
       'AGENT_ROLE_MACHINE_NOT_FOUND',
-      `Agent Role ${catalogRole.id} does not run on machine ${input.agentRoleMachineId} (machines: ${targetMachines}).`,
+      `Agent Role ${catalogRole.id} does not run on machine ${input.agentRoleMachineId}.`,
       false
     );
   }
@@ -2371,13 +2368,13 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
     ) {
       const candidateMachines = matchCandidateMachines(input.machineId, workspaceMachines);
       if (candidateMachines.length > 0) {
-        const authorizedCandidates = await filterAuthorizedMachinesSafe(
+        const matchedMachine = await resolveAuthorizedCandidateMachine(
+          input.machineId,
           auth,
           workspace.id as WorkspaceId,
           candidateMachines,
           { userId: effectiveUserId }
         );
-        const matchedMachine = resolveMcpMachineSelection(input.machineId, authorizedCandidates);
         if (matchedMachine) {
           resolvedInput = { ...resolvedInput, machineId: matchedMachine.id };
         }
@@ -2411,7 +2408,12 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
             requesterIdentity.sourceTurnId
           ),
         }).catch((error) => {
-          if ((error as { code?: string }).code === 'AGENT_ROLE_AMBIGUOUS') throw error;
+          if (
+            (error as { code?: string }).code === 'AGENT_ROLE_AMBIGUOUS' ||
+            isRetryableCatalogResolutionError(error)
+          ) {
+            throw error;
+          }
           return undefined;
         });
         if (matchedRole) {
@@ -2906,27 +2908,50 @@ const safeListWorkspaceMachines = async (manager: LoroDocumentManager): Promise<
   }
 };
 
-const filterAuthorizedMachinesSafe = async (
+const resolveAuthorizedCandidateMachine = async (
+  selector: string,
   auth: AuthContext,
   workspaceId: WorkspaceId,
-  machines: readonly MachineMeta[],
+  candidateMachines: readonly MachineMeta[],
   delegatedRequester: DelegatedSessionRequester
-): Promise<MachineMeta[]> => {
+): Promise<MachineMeta | undefined> => {
   const rows = await Promise.all(
-    machines.map(async (machine) => ({
-      machine,
-      allowed:
-        delegatedRequester.userId === auth.userId && machine.id === auth.machineId
-          ? true
-          : await canUseMachineForOptions({
-              auth,
-              workspaceId,
-              machineId: machine.id,
-              delegatedRequester,
-            }).catch(() => false),
-    }))
+    candidateMachines.map(
+      async (machine): Promise<{ machine: MachineMeta; decision: SessionAccessDecision }> => {
+        if (delegatedRequester.userId === auth.userId && machine.id === auth.machineId) {
+          return { machine, decision: 'allowed' };
+        }
+        return await canUseMachineForOptions({
+          auth,
+          workspaceId,
+          machineId: machine.id,
+          delegatedRequester,
+        }).then(
+          (allowed): { machine: MachineMeta; decision: SessionAccessDecision } => ({
+            machine,
+            decision: allowed ? 'allowed' : 'denied',
+          }),
+          (): { machine: MachineMeta; decision: SessionAccessDecision } => ({
+            machine,
+            decision: 'unknown',
+          })
+        );
+      }
+    )
   );
-  return rows.filter((row) => row.allowed).map((row) => row.machine);
+  const allowed = rows.filter((row) => row.decision === 'allowed').map((row) => row.machine);
+  const hasUnknown = rows.some((row) => row.decision === 'unknown');
+  if (allowed.length > 1) {
+    return resolveMcpMachineSelection(selector, allowed);
+  }
+  if (hasUnknown) {
+    throw new LodyOperationStoreError(
+      'SYNC_UNAVAILABLE',
+      'Machine authorization could not be confirmed for matching candidates; retry the request.',
+      true
+    );
+  }
+  return resolveMcpMachineSelection(selector, allowed);
 };
 
 const resolveMcpToolRequesterIdentity = async (
@@ -3102,6 +3127,88 @@ const canonicalizeMcpCreateInput = async (args: {
     }
   }
 
+  const allMachines = args.machines ?? [];
+  const hasFlock =
+    typeof (args.manager.repo as { openFlockDoc?: unknown }).openFlockDoc === 'function';
+  const canonicalizeLocalProjectForMachine = async (
+    currentInput: SessionCreateCommandInput,
+    targetMachineId: MachineId
+  ): Promise<SessionCreateCommandInput> => {
+    if (
+      !hasFlock ||
+      currentInput.useCurrentSessionAsParent === true ||
+      currentInput.workContext?.kind !== 'local'
+    ) {
+      return currentInput;
+    }
+    const requestedProjectId = currentInput.workContext.projectId;
+    const knownTarget =
+      allMachines.length === 0 || allMachines.some((machine) => machine.id === targetMachineId);
+    if (!knownTarget) return currentInput;
+    const canReadMachine =
+      (args.delegatedRequester.userId === args.auth.userId &&
+        targetMachineId === args.auth.machineId) ||
+      (await canUseMachineForOptions({
+        auth: args.auth,
+        workspaceId: args.workspaceId,
+        machineId: targetMachineId,
+        delegatedRequester: args.delegatedRequester,
+      }).catch(() => false));
+    if (!canReadMachine) return currentInput;
+    const localProjects = Object.values(
+      await readMachineLocalProjects(args.manager.repo, args.workspaceId, targetMachineId).catch(
+        () => ({})
+      )
+    );
+    if (
+      localProjects.length === 0 ||
+      localProjects.some((project) => project.id === requestedProjectId)
+    ) {
+      return currentInput;
+    }
+    const projectRows = await Promise.all(
+      localProjects.map(
+        async (
+          project
+        ): Promise<{ project: LocalProjectMeta; decision: SessionAccessDecision }> => ({
+          project,
+          decision: await canUseMachineForOptions({
+            auth: args.auth,
+            workspaceId: args.workspaceId,
+            machineId: targetMachineId,
+            delegatedRequester: args.delegatedRequester,
+            localProjectId: project.id,
+          }).then(
+            (allowed): SessionAccessDecision => (allowed ? 'allowed' : 'denied'),
+            (): SessionAccessDecision => 'unknown'
+          ),
+        })
+      )
+    );
+    if (projectRows.some((row) => row.decision === 'unknown')) {
+      throw new LodyOperationStoreError(
+        'SYNC_UNAVAILABLE',
+        'Local project authorization could not be confirmed; retry the request.',
+        true
+      );
+    }
+    const authorizedProjects = projectRows
+      .filter((row) => row.decision === 'allowed')
+      .map((row) => row.project);
+    const matchedProject = resolveMcpLocalProjectSelection(
+      currentInput.workContext.projectId,
+      authorizedProjects,
+      selectLocalProjectsBySelector(authorizedProjects, currentInput.workContext.projectId)
+    );
+    if (matchedProject && matchedProject.id !== currentInput.workContext.projectId) {
+      return {
+        ...currentInput,
+        workContext: { ...currentInput.workContext, projectId: matchedProject.id },
+      };
+    }
+    return currentInput;
+  };
+
   if (nextInput.agentRoleId) {
     const roleCatalog = args.roleCatalog ?? new Map<string, AgentRole>();
     const selection = await resolveMcpAgentRoleSelection({
@@ -3129,10 +3236,10 @@ const canonicalizeMcpCreateInput = async (args: {
         ? { agentRoleMachineId: selection.explicitOrImpliedMachineId }
         : {}),
     };
+    nextInput = await canonicalizeLocalProjectForMachine(nextInput, selection.boundRole.machineId);
     return { input: nextInput, catalogRole: selection.role };
   }
 
-  const allMachines = args.machines ?? [];
   if (
     nextInput.machineId &&
     allMachines.length > 0 &&
@@ -3140,20 +3247,12 @@ const canonicalizeMcpCreateInput = async (args: {
   ) {
     const candidateMachines = matchCandidateMachines(nextInput.machineId, allMachines);
     if (candidateMachines.length > 0) {
-      const authorizedCandidates = await Promise.all(
-        candidateMachines.map(async (machine) => ({
-          machine,
-          allowed: await canUseMachineForOptions({
-            auth: args.auth,
-            workspaceId: args.workspaceId,
-            machineId: machine.id,
-            delegatedRequester: args.delegatedRequester,
-          }),
-        }))
-      );
-      const matchedMachine = resolveMcpMachineSelection(
+      const matchedMachine = await resolveAuthorizedCandidateMachine(
         nextInput.machineId,
-        authorizedCandidates.filter((row) => row.allowed).map((row) => row.machine)
+        args.auth,
+        args.workspaceId,
+        candidateMachines,
+        args.delegatedRequester
       );
       if (matchedMachine && matchedMachine.id !== nextInput.machineId) {
         nextInput = { ...nextInput, machineId: matchedMachine.id };
@@ -3161,73 +3260,35 @@ const canonicalizeMcpCreateInput = async (args: {
     }
   }
 
-  const hasFlock =
-    typeof (args.manager.repo as { openFlockDoc?: unknown }).openFlockDoc === 'function';
   const effectiveMachineId = (nextInput.machineId ?? args.requester.machineId) as MachineId;
   const knownMachine =
     allMachines.length === 0 || allMachines.some((machine) => machine.id === effectiveMachineId);
-  const needsTargetMachineCatalog = Boolean(
-    hasFlock &&
-    knownMachine &&
-    (nextInput.agentConfigId ||
-      (nextInput.useCurrentSessionAsParent !== true && nextInput.workContext?.kind === 'local'))
-  );
-  const canReadTargetMachine = needsTargetMachineCatalog
-    ? (args.delegatedRequester.userId === args.auth.userId &&
+  if (hasFlock && knownMachine && nextInput.agentConfigId) {
+    const canReadTargetMachine =
+      (args.delegatedRequester.userId === args.auth.userId &&
         effectiveMachineId === args.auth.machineId) ||
       (await canUseMachineForOptions({
         auth: args.auth,
         workspaceId: args.workspaceId,
         machineId: effectiveMachineId,
         delegatedRequester: args.delegatedRequester,
-      }).catch(() => false))
-    : false;
-
-  if (canReadTargetMachine && nextInput.agentConfigId) {
-    const localConfigs = (
-      await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [effectiveMachineId]).catch(
-        () => []
-      )
-    ).filter((config) => config.machineId === effectiveMachineId);
-    if (localConfigs.length > 0) {
-      const matchedConfig = resolveMcpAgentConfigSelection(nextInput.agentConfigId, localConfigs);
-      if (matchedConfig && matchedConfig.id !== nextInput.agentConfigId) {
-        nextInput = { ...nextInput, agentConfigId: matchedConfig.id };
+      }).catch(() => false));
+    if (canReadTargetMachine) {
+      const localConfigs = (
+        await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [
+          effectiveMachineId,
+        ]).catch(() => [])
+      ).filter((config) => config.machineId === effectiveMachineId);
+      if (localConfigs.length > 0) {
+        const matchedConfig = resolveMcpAgentConfigSelection(nextInput.agentConfigId, localConfigs);
+        if (matchedConfig && matchedConfig.id !== nextInput.agentConfigId) {
+          nextInput = { ...nextInput, agentConfigId: matchedConfig.id };
+        }
       }
     }
   }
 
-  if (
-    canReadTargetMachine &&
-    nextInput.useCurrentSessionAsParent !== true &&
-    nextInput.workContext?.kind === 'local'
-  ) {
-    const localProjects = Object.values(
-      await readMachineLocalProjects(args.manager.repo, args.workspaceId, effectiveMachineId).catch(
-        () => ({})
-      )
-    );
-    if (localProjects.length > 0) {
-      const authorizedProjects = await filterAuthorizedLocalProjectsForOptions(
-        args.auth,
-        args.workspaceId,
-        effectiveMachineId,
-        localProjects,
-        args.delegatedRequester
-      );
-      const matchedProject = resolveMcpLocalProjectSelection(
-        nextInput.workContext.projectId,
-        authorizedProjects,
-        selectLocalProjectsBySelector(authorizedProjects, nextInput.workContext.projectId)
-      );
-      if (matchedProject && matchedProject.id !== nextInput.workContext.projectId) {
-        nextInput = {
-          ...nextInput,
-          workContext: { ...nextInput.workContext, projectId: matchedProject.id },
-        };
-      }
-    }
-  }
+  nextInput = await canonicalizeLocalProjectForMachine(nextInput, effectiveMachineId);
 
   return { input: nextInput };
 };

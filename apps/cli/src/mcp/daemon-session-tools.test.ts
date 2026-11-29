@@ -3337,6 +3337,152 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(roleErrRes.body.error.message).not.toContain('secret-gpu-target');
     }
 
+    const privateMultiRoleId = 'privmult-1111-4222-8333-444455556666' as AgentRoleId;
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      v: 1,
+      id: privateMultiRoleId,
+      ownerUserId: 'someone-else',
+      visibility: 'private',
+      name: 'Private Stealth Role',
+      machineId,
+      agentConfigId: configDaemonId,
+      alias: 'stealth-mac-alias',
+      runConfig: {},
+      additionalTargets: [
+        {
+          machineId: remoteMachineId,
+          agentConfigId: configLinuxId,
+          alias: 'stealth-linux-alias',
+          runConfig: {},
+        },
+      ],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    for (const privProbe of [
+      { operationId: 'op-priv-req', prompt: 'x', agentRoleId: privateMultiRoleId },
+      {
+        operationId: 'op-priv-bad-mach',
+        prompt: 'x',
+        agentRoleId: privateMultiRoleId,
+        agentRoleMachineId: 'wrong-machine',
+      },
+    ]) {
+      const privRes = await call('lody_session_create', privProbe);
+      expect(privRes.isError).toBe(true);
+      expect(privRes.body.error.message).not.toContain('Private Stealth Role');
+      expect(privRes.body.error.message).not.toContain('stealth-mac-alias');
+      expect(privRes.body.error.message).not.toContain('stealth-linux-alias');
+      expect(privRes.body.error.message).not.toContain(machineId);
+      expect(privRes.body.error.message).not.toContain(remoteMachineId);
+    }
+    const privAliasProbe = await call('lody_session_create', {
+      operationId: 'op-priv-alias-probe',
+      prompt: 'x',
+      agentRoleId: privateMultiRoleId,
+      agentRoleMachineId: 'stealth-mac-alias',
+    });
+    expect(privAliasProbe.isError).toBe(true);
+    expect(privAliasProbe.body.error.code).toBe('AGENT_ROLE_MACHINE_NOT_FOUND');
+    expect(privAliasProbe.body.error.message).not.toContain('Did you mean');
+    expect(privAliasProbe.body.error.message).not.toContain(machineId);
+    const exactPrivateCreate = await call('lody_session_create', {
+      operationId: 'op-priv-exact-ok',
+      prompt: 'Exact UUID create allowed',
+      agentRoleId: privateMultiRoleId,
+      agentRoleMachineId: machineId,
+      mcpServerIds: [],
+    });
+    expect(exactPrivateCreate.isError, exactPrivateCreate.text).toBe(false);
+
+    const roleLocalProjId = 'roleproj-1111-4222-8333-444455556666' as LocalProjectId;
+    const daemonMachFlock = await manager.repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, machineId)
+    );
+    writeMachineFlockRowToFlock(daemonMachFlock.flock, {
+      key: machineFlockKeys.localProject(roleLocalProjId),
+      value: {
+        id: roleLocalProjId,
+        name: 'Role Bound Local Project',
+        rootPath: tempDir,
+        createdAtMs: 1,
+      },
+    });
+    const roleWithNamedProj = await call('lody_session_create', {
+      operationId: 'op-role-local-proj-canonical',
+      prompt: 'Run Role in named local project',
+      agentRoleId: multiRoleId,
+      agentRoleMachineId: machineId,
+      workContext: { kind: 'local', projectId: 'Role Bound Local Project' },
+      mcpServerIds: [],
+    });
+    expect(roleWithNamedProj.isError, roleWithNamedProj.text).toBe(false);
+    const roleWithUuidProjRetry = await call('lody_session_create', {
+      operationId: 'op-role-local-proj-canonical',
+      prompt: 'Run Role in named local project',
+      agentRoleId: multiRoleId,
+      agentRoleMachineId: machineId,
+      workContext: { kind: 'local', projectId: roleLocalProjId },
+      mcpServerIds: [],
+    });
+    expect(roleWithUuidProjRetry.isError, roleWithUuidProjRetry.text).toBe(false);
+
+    const ambigAliasRoleA = 'ambigrl1-1111-4222-8333-444455556666' as AgentRoleId;
+    const ambigAliasRoleB = 'ambigrl2-1111-4222-8333-444455556666' as AgentRoleId;
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      v: 1,
+      id: ambigAliasRoleA,
+      ownerUserId: 'another-owner',
+      visibility: 'workspace',
+      name: 'GPU Pool A',
+      machineId,
+      agentConfigId: configDaemonId,
+      alias: 'shared-gpu-alias',
+      runConfig: {},
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      v: 1,
+      id: ambigAliasRoleB,
+      ownerUserId: 'another-owner',
+      visibility: 'workspace',
+      name: 'GPU Pool B',
+      machineId: remoteMachineId,
+      agentConfigId: configLinuxId,
+      alias: 'shared-gpu-alias',
+      runConfig: {},
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) => {
+      if (args.machineId === remoteMachineId) {
+        throw new Error('Machine authorization timed out');
+      }
+      return args.machineId !== deniedMachineId
+        ? { allowed: true }
+        : { allowed: false, reason: 'not_visible' };
+    });
+    const roleAliasTimeoutRes = await call('lody_session_create', {
+      operationId: 'op-role-alias-auth-timeout',
+      prompt: 'Should fail retryably instead of picking Pool A',
+      agentRoleId: '@shared-gpu-alias',
+      mcpServerIds: [],
+    });
+    expect(roleAliasTimeoutRes.isError).toBe(true);
+    expect(roleAliasTimeoutRes.body.error).toMatchObject({
+      code: 'SYNC_UNAVAILABLE',
+      retryable: true,
+    });
+    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) =>
+      args.machineId !== deniedMachineId && args.machineId !== deniedMachine2Id
+        ? { allowed: true }
+        : { allowed: false, reason: 'not_visible' }
+    );
+
     const ambigCancelA = 'ambigc11-aaaa-4111-8111-111111111111' as SessionId;
     const ambigCancelB = 'ambigc11-bbbb-4111-8111-111111111111' as SessionId;
     for (const id of [ambigCancelA, ambigCancelB]) {

@@ -49,6 +49,7 @@ import {
   createMcpSessionResolver,
   createSessionTurnMentionLookup,
   formatAgentConfigNotFoundMessage,
+  formatDidYouMeanSuffix,
   formatLocalProjectNotFoundMessage,
   formatMachineNotFoundMessage,
   resolveMcpAgentConfigSelection,
@@ -331,12 +332,15 @@ export async function executeScheduleCommand(
           }
         }
         if (resolvedRoleMachineId && !isOwnedScheduleMachine(resolvedRoleMachineId)) {
+          const callerSelector = draft.target?.machineId ?? draft.target?.agentRoleId ?? 'target';
+          const hints = draft.target?.machineId
+            ? formatDidYouMeanSuffix(
+                draft.target.machineId,
+                ownedMachines.map((machine) => ({ id: machine.id, name: machine.name }))
+              )
+            : '';
           throw new Error(
-            formatMachineNotFoundMessage(
-              resolvedRoleMachineId,
-              ownedMachines,
-              'Schedule target machine is not owned by the current user'
-            )
+            `Schedule target machine for ${callerSelector} is not owned by the current user.${hints}`
           );
         }
       }

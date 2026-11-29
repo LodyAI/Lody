@@ -991,6 +991,8 @@ describe('proposing a change to an existing schedule', () => {
       roleMachineErr = error instanceof Error ? error.message : String(error);
     }
     expect(roleMachineErr).toContain('not owned by the current user');
+    expect(roleMachineErr).toContain('@Teammate-Shared-Role');
+    expect(roleMachineErr).not.toContain(teammateMachineId);
     expect(roleMachineErr).not.toContain('Secret Teammate Repo');
     expect(roleMachineErr).not.toContain('/Users/teammate/secret-repo');
 
