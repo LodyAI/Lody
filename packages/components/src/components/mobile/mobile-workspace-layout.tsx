@@ -1,8 +1,9 @@
 import { lazy, Suspense, type ReactNode } from 'react';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
 import { useLocation, useMatchRoute, useParams } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { mobileDrawerOpenAtom } from '../../atoms';
+import { todayFeatureEnabledAtom } from '../../atoms/settings';
 import { ErrorBoundary } from '../error-boundary';
 import { LoroAppSidebar } from '../loro-app-sidebar';
 import { MobileSidebarDrawer } from './mobile-sidebar-drawer';
@@ -59,20 +60,23 @@ export function MobileWorkspaceLayout({
   // search-only navigations don't re-render the whole mobile shell.
   const pathname = useLocation({ select: (l) => l.pathname });
   const [drawerOpen, setDrawerOpen] = useAtom(mobileDrawerOpenAtom);
+  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
   const params = useParams({ strict: false });
   const workspaceName = params.workspaceName;
   const matchRoute = useMatchRoute();
 
-  /* The home/project landing and the session detail page form a single
-     navigation *stack* on mobile: the landing stays mounted as the base and
-     the session slides in on top (see `MobileWorkspaceStack`). For those two
-     routes we render the stack instead of the route `<Outlet/>` (those routes
-     render `null` on mobile and let the stack own them). Every other route
-     (settings, archive, …) renders its `<Outlet/>` content as usual. */
+  /* The home/project landing, Today and the session detail page form a single
+     navigation *stack* on mobile: the landing stays mounted as the base, Today
+     slides in over it when opened, and the session slides in on top (see
+     `MobileWorkspaceStack`). For those routes we render the stack instead of
+     the route `<Outlet/>` (those routes render `null` on mobile and let the
+     stack own them). Every other route (settings, archive, …) renders its
+     `<Outlet/>` content as usual. */
   const onStackRoute =
     workspaceName != null &&
     (matchRoute({ to: '/$workspaceName/chat' }) !== false ||
-      matchRoute({ to: '/$workspaceName/sessions/$sessionId' }) !== false);
+      matchRoute({ to: '/$workspaceName/sessions/$sessionId' }) !== false ||
+      (todayEnabled && matchRoute({ to: '/$workspaceName/today' }) !== false));
 
   return (
     <div className={getMobileMainLayoutRootClassName()}>

@@ -7,6 +7,23 @@ import { createContext } from 'react';
  */
 export const TodayMoreAtEndContext = createContext(false);
 
+/**
+ * True when Today renders its touch-first mobile surface (mobile browsers,
+ * Capacitor and Android). Desktop pages, pinned columns and standalone windows
+ * stay false. Behavior: specs/today-outline.md (Mobile and native iOS).
+ */
+export const TodayMobileContext = createContext(false);
+
+/** Mobile indentation per nesting level: compact and diminishing at deep levels so 375pt stays readable. */
+export function todayMobileIndentPx(depth: number): number {
+  if (depth <= 0) return 0;
+  let total = 0;
+  for (let level = 1; level <= depth; level += 1) {
+    total += level <= 3 ? 16 : level <= 5 ? 12 : 10;
+  }
+  return total;
+}
+
 /** Today outline geometry shared by the rows and the surface around them. */
 export const todayOutline = stylex.defineConsts({
   /**

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { useRef } from 'react';
+import { useContext, useRef } from 'react';
 import type React from 'react';
 import { Hand } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -11,6 +11,7 @@ import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atom
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
+import { TodayMobileContext } from './outline.stylex';
 import {
   todaySessionDisplay,
   type TodaySessionDisplay,
@@ -171,6 +172,52 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   memberSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
+  // Mobile single-line atomic session pill (Decision 4A): status icon and
+  // countdown never shrink; only long titles ellipsize within the narrow row.
+  mobilePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: '100%',
+    verticalAlign: 'middle',
+    boxSizing: 'border-box',
+    paddingInline: 7,
+    paddingBlock: 2,
+    marginInline: 1,
+    borderRadius: radius.small,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: `color-mix(in srgb, ${colors.accent} 24%, transparent)`,
+    backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
+    color: colors.accent,
+    font: 'inherit',
+    lineHeight: 1.3,
+    whiteSpace: 'nowrap',
+    cursor: 'pointer',
+    userSelect: 'none',
+    WebkitTouchCallout: 'none',
+  },
+  mobilePillDone: {
+    borderColor: colors.separator,
+    backgroundColor: colors.hoverFill,
+    color: colors.tertiaryLabel,
+  },
+  mobilePillSelected: {
+    borderColor: colors.accent,
+    backgroundColor: `color-mix(in srgb, ${colors.accent} 24%, transparent)`,
+  },
+  mobilePillIcon: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 2,
+    flexShrink: 0,
+  },
+  mobilePillTitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 });
 
 /**
@@ -338,6 +385,7 @@ function TodaySessionMention(props: {
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
   const sessionId = props.sessionId as SessionId;
   const display = useTodaySessionDisplay(sessionId);
   const pressedStatus = useRef(false);
@@ -377,6 +425,55 @@ function TodaySessionMention(props: {
     unread: t('today.status.unread', 'Unread'),
     idle: t('today.status.idle', 'Idle'),
   }[display.status];
+  if (mobile) {
+    return (
+      <button
+        type="button"
+        tabIndex={-1}
+        {...stylex.props(
+          styles.mobilePill,
+          display.status === 'done' && styles.mobilePillDone,
+          props.selected && styles.mobilePillSelected
+        )}
+        data-today-mention=""
+        data-today-session={sessionId}
+        data-today-status={display.status}
+        contentEditable={false}
+        aria-label={t('today.mentionLabel', 'Session: {{title}}, {{status}}', {
+          title,
+          status: statusLabel,
+        })}
+        onPointerDown={(event) => {
+          event.stopPropagation();
+        }}
+        onClick={(event) => {
+          event.stopPropagation();
+          const inEditor = event.currentTarget.closest('[contenteditable="true"]') !== null;
+          if (controller?.onSessionMentionTap) {
+            controller.onSessionMentionTap(
+              sessionId,
+              event.currentTarget,
+              inEditor ? 'edit' : 'browse'
+            );
+          } else {
+            controller?.onOpenSession?.(sessionId, event);
+          }
+        }}
+      >
+        <span {...stylex.props(styles.mobilePillIcon)}>
+          <StatusGlyph status={display.status} />
+          {display.snoozeCountdown ? (
+            <span {...stylex.props(styles.countdown)}>{display.snoozeCountdown}</span>
+          ) : null}
+        </span>
+        <span
+          {...stylex.props(styles.mobilePillTitle, display.status === 'done' && styles.titleDone)}
+        >
+          {title}
+        </span>
+      </button>
+    );
+  }
   return (
     <span
       {...stylex.props(

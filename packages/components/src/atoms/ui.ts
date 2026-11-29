@@ -35,12 +35,20 @@ export const toggleMobileDrawerAtom = atom(null, (get, set) => {
  * session there is no origin page, so the base should default to home rather
  * than resurrect a stale context from a previous visit.
  */
+export type MobileTodayBaseTarget = {
+  member?: string;
+  date?: string;
+  focus?: string;
+};
+
 export type MobileWorkspaceBaseContext = {
   context?: 'local' | 'github' | 'chat' | 'group';
   machine?: string;
   project?: string;
   repo?: string;
   group?: string;
+  /** Remembered Today target while a session opened from Today sits on top of it. */
+  returnToToday?: MobileTodayBaseTarget;
 };
 
 export const mobileWorkspaceBaseContextAtom = atom<MobileWorkspaceBaseContext>({});

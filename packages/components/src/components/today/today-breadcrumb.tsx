@@ -51,9 +51,13 @@ export type TodayCrumb = { key: string; label: string; onSelect?: () => void };
  * back. Middle ancestors fold into "…" so the first and the nearest two stay.
  * Behavior: specs/today-outline.md (Focus view).
  */
-export function TodayBreadcrumb(props: { crumbs: readonly TodayCrumb[] }) {
+export function TodayBreadcrumb(props: {
+  crumbs: readonly TodayCrumb[];
+  /** When provided (mobile Focus view), tapping the folded "…" opens an ancestor picker. */
+  onOpenEllipsis?: () => void;
+}) {
   const { t } = useTranslation();
-  const { crumbs } = props;
+  const { crumbs, onOpenEllipsis } = props;
   const folded = crumbs.length > 5;
   const shown = folded ? [...crumbs.slice(0, 2), null, ...crumbs.slice(-2)] : crumbs;
   return (
@@ -62,7 +66,18 @@ export function TodayBreadcrumb(props: { crumbs: readonly TodayCrumb[] }) {
         <Fragment key={crumb?.key ?? 'more'}>
           {index > 0 ? <ChevronRight aria-hidden {...stylex.props(styles.separator)} /> : null}
           {crumb === null ? (
-            <span {...stylex.props(styles.more)}>…</span>
+            onOpenEllipsis ? (
+              <button
+                type="button"
+                aria-label={t('today.breadcrumb', 'Location')}
+                {...stylex.props(styles.link, styles.more)}
+                onClick={onOpenEllipsis}
+              >
+                …
+              </button>
+            ) : (
+              <span {...stylex.props(styles.more)}>…</span>
+            )
           ) : crumb.onSelect ? (
             <button
               type="button"
