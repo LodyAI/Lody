@@ -59,10 +59,10 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { withClassName } from '@/lib/stylex';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -802,39 +802,32 @@ export function TodayToolbar(props: {
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const showSidebar = useSetAtom(showNavigationSidebarAtom);
   const fullscreen = useElectronFullscreen();
-  const dragClass = useWindowDragRegionClass();
-  const captionPadClass = useWindowsCaptionPadClass();
-  const captionRowPadClass = useWindowsCaptionRowPadClass();
-  const trafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const dragStyle = useWindowDragRegionStyle();
+  const captionPadStyle = useWindowsCaptionPadStyle();
+  const captionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const trafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
   const surface = props.surface ?? 'page';
   const standalone = surface === 'standalone';
-  const exemptClassName = dragClass ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
+  const exemptClassName = dragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
   const besideTrafficLights =
     (standalone || !sidebarVisible) &&
     !isNativeAppShell() &&
     isMacOSElectronRenderer() &&
     !fullscreen;
-  const chromeClassName = [
-    dragClass,
-    surface === 'pinned' ? undefined : captionPadClass,
-    captionRowPadClass,
-    trafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
   return (
     <div
-      {...withClassName(
-        stylex.props(
-          styles.toolbar,
-          styles.windowRowToolbar,
-          besideTrafficLights && styles.toolbarBesideTrafficLights,
-          trafficLightRowPadClass !== undefined && styles.toolbarOnTrafficLightLine
-        ),
-        chromeClassName
+      {...stylex.props(
+        styles.toolbar,
+        styles.windowRowToolbar,
+        besideTrafficLights && styles.toolbarBesideTrafficLights,
+        trafficLightRowPadStyle !== undefined && styles.toolbarOnTrafficLightLine,
+        dragStyle,
+        surface === 'pinned' ? undefined : captionPadStyle,
+        captionRowPadStyle,
+        trafficLightRowPadStyle
       )}
       data-testid="today-toolbar"
     >

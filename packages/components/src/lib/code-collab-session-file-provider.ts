@@ -1410,8 +1410,8 @@ function filePreviewErrorCodeToUnavailableReason(
     case 'not_a_file':
       return 'unsupported-special';
     // `path_not_allowed` deliberately maps to permission-denied rather than a new
-    // reason: to the user it is "Lody is not allowed to read that", which is the
-    // existing `outside-workspace` presentation in `session-file-error-state.tsx`.
+    // reason: `session-file-error-state.tsx` inspects the message before reason
+    // mapping to present restricted-path or legacy outside-workspace guidance.
     case 'path_not_allowed':
     case 'invalid_path':
       return 'permission-denied';

@@ -19,6 +19,7 @@ import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
+import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   Suspense,
@@ -4108,7 +4109,9 @@ function WorkspaceChatLanding({
           });
         }
       } else {
-        const errMsg = error instanceof Error ? error.message : String(error);
+        const errMsg =
+          formatAttachmentWorkspaceAccessError(error, t) ??
+          (error instanceof Error ? error.message : String(error));
         toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {

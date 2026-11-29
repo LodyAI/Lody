@@ -669,7 +669,23 @@ export function CloudPlatformProvider({
     ]
   );
 
-  useEffect(() => installAttachmentWorkspaceAccess(provider), [provider]);
+  useLayoutEffect(
+    () =>
+      installAttachmentWorkspaceAccess(provider, {
+        pendingAccountId: () => {
+          const live = telemetryLive.current.session;
+          if (live.confirmedUnauthenticated) return null;
+          return live.data?.user?.id ?? null;
+        },
+        refreshSession: () => {
+          const live = telemetryLive.current.session;
+          if (!live.isPending && (live.isOptimistic || live.isRetrying)) {
+            void Promise.resolve(live.refetch?.()).catch(() => {});
+          }
+        },
+      }),
+    [provider]
+  );
 
   return (
     <PlatformContext.Provider value={provider}>

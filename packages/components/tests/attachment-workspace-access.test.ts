@@ -1,10 +1,18 @@
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createStore, type PlatformSessionState } from '@lody/platform';
-import { installAttachmentWorkspaceAccess } from '../src/lib/attachment-workspace-access';
+import {
+  formatAttachmentWorkspaceAccessError,
+  installAttachmentWorkspaceAccess,
+  type AttachmentWorkspaceAccessOptions,
+} from '../src/lib/attachment-workspace-access';
 import { uploadSessionImage } from '../src/lib/session-image-upload';
 import { uploadSessionFile } from '../src/lib/session-file-upload';
-import { retainWorkspaceModeProof } from '../src/lib/e2ee-workspace-storage';
+import {
+  retainHostEncryptedEvidence,
+  retainWorkspaceModeProof,
+} from '../src/lib/e2ee-workspace-storage';
+import { WorkspaceModeAdmissionTimeoutError } from '../src/providers/workspace-mode-admission';
 import type { WorkspaceAdmissionDescriptor } from '@lody/cloud-api';
 import type { WorkspaceId, SessionId } from '@lody/shared';
 
@@ -31,21 +39,28 @@ const authenticated = (id: string): PlatformSessionState => ({
   user: { id } as never,
 });
 
-function fixture(describe: () => Promise<WorkspaceAdmissionDescriptor> = async () => plain) {
-  const session = createStore(authenticated('account'));
-  remove = installAttachmentWorkspaceAccess({
-    identity: { session, signOut: async () => {} },
-    e2eeWorkspaces: {
-      describe,
-      create: unexpectedE2eeWorkspaceOperation,
-      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
-      history: unexpectedE2eeWorkspaceOperation,
+function fixture(
+  describe: () => Promise<WorkspaceAdmissionDescriptor> = async () => plain,
+  initialSession: PlatformSessionState = authenticated('account'),
+  options?: AttachmentWorkspaceAccessOptions
+) {
+  const session = createStore(initialSession);
+  remove = installAttachmentWorkspaceAccess(
+    {
+      identity: { session, signOut: async () => {} },
+      e2eeWorkspaces: {
+        describe,
+        create: unexpectedE2eeWorkspaceOperation,
+        deleteWorkspace: unexpectedE2eeWorkspaceOperation,
+        history: unexpectedE2eeWorkspaceOperation,
+      },
+      workspaces: {
+        state: createStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+        setActive: async () => {},
+      },
     },
-    workspaces: {
-      state: createStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
-      setActive: async () => {},
-    },
-  });
+    options
+  );
   const bodies: unknown[] = [];
   class Xhr {
     upload = {};
@@ -205,4 +220,102 @@ it('keeps retained legacy admission usable without another mode request', async 
   });
   await expect(upload('image')).resolves.toMatchObject({ imageId: 'image' });
   expect(await ((f.bodies[0] as FormData).get('file') as File).text()).toBe('secret');
+});
+
+it.each(['image', 'file'] as const)(
+  'admits %s uploads from a retained proof while the session is loading for the same account',
+  async (kind) => {
+    const f = fixture(
+      async () => {
+        throw new Error('offline');
+      },
+      { status: 'loading' },
+      { pendingAccountId: () => 'account' }
+    );
+    retainWorkspaceModeProof(localStorage, 'account', 'slug', plain);
+    await expect(upload(kind, 'account')).resolves.toMatchObject(
+      kind === 'image' ? { imageId: 'image' } : { fileId: 'file' }
+    );
+    expect(f.bodies).toHaveLength(1);
+  }
+);
+
+it('rejects a retained plaintext proof while loading when another account has encrypted evidence', async () => {
+  const f = fixture(
+    async () => plain,
+    { status: 'loading' },
+    { pendingAccountId: () => 'account' }
+  );
+  retainWorkspaceModeProof(localStorage, 'account', 'slug', plain);
+  retainHostEncryptedEvidence(localStorage, 'other-account', workspaceId, 'b'.repeat(64));
+  await expect(upload('image', 'account')).rejects.toThrow('e2ee_attachment_unprotected');
+  expect(f.bodies).toEqual([]);
+});
+
+it('waits for a loading session to authenticate before describing an unknown workspace', async () => {
+  const described = Promise.withResolvers<WorkspaceAdmissionDescriptor>();
+  const describeStarted = Promise.withResolvers<void>();
+  let refreshTriggered = false;
+  const f = fixture(
+    () => {
+      describeStarted.resolve();
+      return described.promise;
+    },
+    { status: 'loading' },
+    {
+      pendingAccountId: () => 'account',
+      refreshSession: () => {
+        refreshTriggered = true;
+      },
+    }
+  );
+  const sending = upload('image', 'account');
+  expect(refreshTriggered).toBe(true);
+  expect(f.bodies).toEqual([]);
+  f.session.set(authenticated('account'));
+  await describeStarted.promise;
+  expect(f.bodies).toEqual([]);
+  described.resolve(plain);
+  await expect(sending).resolves.toMatchObject({ imageId: 'image' });
+  expect(f.bodies).toHaveLength(1);
+});
+
+it.each([
+  ['unauthenticated', { status: 'unauthenticated' } as PlatformSessionState, 'attachment_workspace_mode_unverified'],
+  ['other-account', authenticated('other-account'), 'attachment_account_changed'],
+] as const)(
+  'aborts an unknown-workspace wait without sending bytes when a loading session resolves to %s',
+  async (_label, nextState, expectedError) => {
+    const f = fixture(async () => plain, { status: 'loading' });
+    const sending = upload('image', 'account');
+    const rejected = expect(sending).rejects.toThrow(expectedError);
+    f.session.set(nextState);
+    await rejected;
+    expect(f.bodies).toEqual([]);
+  }
+);
+
+it('refuses an old-account draft immediately when loading preserves a different account', async () => {
+  const f = fixture(
+    async () => plain,
+    { status: 'loading' },
+    { pendingAccountId: () => 'new-account' }
+  );
+  retainWorkspaceModeProof(localStorage, 'old-account', 'slug', plain);
+  await expect(upload('image', 'old-account')).rejects.toThrow('attachment_account_changed');
+  expect(f.bodies).toEqual([]);
+});
+
+it('maps attachment workspace access failures to localized copy without leaking raw codes', () => {
+  const translate = (key: string) => `translated:${key}`;
+  expect(
+    formatAttachmentWorkspaceAccessError(new Error('attachment_workspace_mode_unverified'), translate)
+  ).toBe('translated:sessions.sendError.attachmentConnectionRequired');
+  expect(
+    formatAttachmentWorkspaceAccessError(new WorkspaceModeAdmissionTimeoutError(), translate)
+  ).toBe('translated:sessions.sendError.attachmentConnectionRequired');
+  expect(
+    formatAttachmentWorkspaceAccessError(new Error('attachment_account_changed'), translate)
+  ).toBe('translated:sessions.sendError.attachmentAccountChanged');
+  expect(formatAttachmentWorkspaceAccessError(new Error('other_failure'), translate)).toBeNull();
 });
