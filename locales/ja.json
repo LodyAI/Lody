@@ -7318,5 +7318,7 @@
   "schedules.runNowBusyDetailHelp": "今すぐ「{{title}}」を実行すると、最後に保存されたスケジュール（未保存の変更は除く）を使用し、現在のキューまたはステア設定に従ってこのチャットに新しいターンが送信されます。実行しますか？",
   "schedules.runNowStatusUnknownTitle": "「{{chat}}」が実行中か確認できませんでした",
   "schedules.runNowStatusUnknownHelp": "現在このチャットのライブ状態を取得できません。今すぐ「{{title}}」を実行すると、進行中の作業とキューまたは並行して実行される場合があります。実行しますか？",
-  "schedules.runNowStatusUnknownDetailHelp": "現在このチャットのライブ状態を取得できません。「{{title}}」は最後に保存されたスケジュール（未保存の変更は除く）で実行され、進行中の作業とキューまたは並行して実行される場合があります。実行しますか？"
+  "schedules.runNowStatusUnknownDetailHelp": "現在このチャットのライブ状態を取得できません。「{{title}}」は最後に保存されたスケジュール（未保存の変更は除く）で実行され、進行中の作業とキューまたは並行して実行される場合があります。実行しますか？",
+  "sessions.sendError.attachmentConnectionRequired": "添付ファイルを送信するためのサインインと接続をまだ確認できないため、メッセージは送信されませんでした。下書きは保持されています。接続を確認して再試行してください。",
+  "sessions.sendError.attachmentAccountChanged": "サインイン中のアカウントが変更されたため、メッセージは送信されませんでした。下書きは保持されています。現在のアカウントで再試行してください。"
 }
