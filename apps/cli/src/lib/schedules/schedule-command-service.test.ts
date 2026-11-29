@@ -6,6 +6,7 @@ import { LoroDoc } from 'loro-crdt';
 import { withHistoryPort } from '../../../tests/history-port-fixture';
 import {
   ScheduleCommandSchema,
+  ScheduleControlResponseSchema,
   ScheduleDefinitionSchema,
   getMachineRoomId,
   getSessionRoomId,
@@ -20,6 +21,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import {
+  buildScheduleControlErrorResponse,
   parseScheduleEvery,
   scheduleEveryTrigger,
   scheduleRequesterSessionId,
@@ -939,5 +941,123 @@ describe('proposing a change to an existing schedule', () => {
       ).rejects.toThrow(/does not exist|not found/i);
     }
     expect(emptyH.history()).toEqual([]);
+
+    const teammateMachineId = 'teammate-machine-9999' as MachineId;
+    const sharedRoleOnTeammateMachine = '77665544-3322-4111-8111-ffeeddccbbaa';
+    metaRows.set(getMachineRoomId(teammateMachineId), {
+      meta: {
+        id: teammateMachineId,
+        name: 'Teammate Box',
+        ownerUserId: 'teammate',
+        protocolCapabilities: { schedules: 2 },
+      },
+    });
+    workspaceFlock.flock.set(workspaceFlockKeys.agentRole(sharedRoleOnTeammateMachine as never), {
+      v: 1,
+      id: sharedRoleOnTeammateMachine,
+      ownerUserId: 'teammate',
+      visibility: 'workspace',
+      name: 'Teammate Shared Role',
+      machineId: teammateMachineId,
+      agentConfigId: 'teammate-cfg',
+      runConfig: {},
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    workspaceFlock.flock.set(['localProject', 'secret-teammate-proj'], {
+      id: 'secret-teammate-proj',
+      name: 'Secret Teammate Repo',
+      rootPath: '/Users/teammate/secret-repo',
+      createdAtMs: 1,
+    });
+    let roleMachineErr = '';
+    try {
+      await executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'role-implied-unowned-machine',
+        title: 'Blocked',
+        prompt: 'Check',
+        rule: { kind: 'manual' },
+        target: {
+          agentRoleId: '@Teammate-Shared-Role',
+          project: { kind: 'local', localProjectId: 'Secret' },
+        },
+      });
+    } catch (error) {
+      roleMachineErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(roleMachineErr).toContain('not owned by the current user');
+    expect(roleMachineErr).not.toContain('Secret Teammate Repo');
+    expect(roleMachineErr).not.toContain('/Users/teammate/secret-repo');
+
+    const { createToolHelpServer } = await import('@/mcp/tool-help');
+    const { registerScheduleTool } = await import('@/mcp/schedule-tools');
+    const { McpServer } = await import('@modelcontextprotocol/server');
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const coldH = await fixture();
+    coldH.context.localOnly = false;
+    coldH.context.requesterSessionId = 'session' as never;
+    (coldH.context.manager as unknown as Record<string, unknown>).syncFlockDocOrThrow =
+      async () => {
+        throw new Error('Flock stream unreachable');
+      };
+    vi.spyOn(localIpc, 'makeLocalControlClientAuto').mockReturnValue({
+      scheduleControl: (request) =>
+        Effect.promise(async () => {
+          try {
+            return {
+              ok: true as const,
+              result: await executeScheduleCommand(
+                {
+                  ...coldH.context,
+                  requesterSessionId:
+                    request.requesterSessionId as ScheduleCommandContext['requesterSessionId'],
+                },
+                request.command
+              ),
+            };
+          } catch (error) {
+            return ScheduleControlResponseSchema.parse(buildScheduleControlErrorResponse(error));
+          }
+        }),
+    } as ReturnType<typeof localIpc.makeLocalControlClientAuto>);
+    const mcpServer = new McpServer({ name: 'test', version: '1.0.0' });
+    const helpServer = createToolHelpServer(mcpServer);
+    registerScheduleTool(helpServer, {
+      execute: (cmd) =>
+        sendDaemonScheduleCommand(cmd, {
+          machineId: 'machine',
+          workspaceId: 'workspace',
+          requesterSessionId: 'session' as SessionId,
+        }),
+    });
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(st), client.connect(ct)]);
+    try {
+      const mcpRes = await client.callTool({
+        name: 'lody_schedule',
+        arguments: {
+          action: 'propose',
+          arguments: {
+            requestId: 'cold-ipc-propose',
+            title: 'Cold schedule',
+            prompt: 'Run check',
+            rule: { kind: 'manual' },
+            target: { agentRoleId: '@Nightly-Auditor' },
+          },
+        },
+      });
+      expect(mcpRes.isError).toBe(true);
+      const parsed = JSON.parse((mcpRes.content as Array<{ text?: string }>)[0]?.text ?? '{}');
+      expect(parsed).toMatchObject({
+        ok: false,
+        error: { code: 'SYNC_UNAVAILABLE', retryable: true },
+      });
+    } finally {
+      await Promise.all([client.close(), mcpServer.close()]);
+    }
   });
 });

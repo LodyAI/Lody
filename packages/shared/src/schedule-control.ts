@@ -90,6 +90,11 @@ export const ScheduleControlRequestSchema = z
 export type ScheduleControlRequest = z.infer<typeof ScheduleControlRequestSchema>;
 export const ScheduleControlResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), result: z.unknown() }),
-  z.object({ ok: z.literal(false), error: z.string() }),
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+    code: z.string().min(1).optional(),
+    retryable: z.boolean().optional(),
+  }),
 ]);
 export type ScheduleControlResponse = z.infer<typeof ScheduleControlResponseSchema>;

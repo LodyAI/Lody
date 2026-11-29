@@ -579,8 +579,8 @@ export function createMcpSessionResolver(args: {
         return normalized as SessionId;
       }
       if (normalized.length < FULL_UUID_LENGTH) {
-        const visibleAlive = await filterAuthorized(await getAlive());
-        const matches = prefixMatches(visibleAlive, (meta) => meta.id, normalized);
+        const rawPrefixMatches = prefixMatches(await getAlive(), (meta) => meta.id, normalized);
+        const matches = rawPrefixMatches.length > 0 ? await filterAuthorized(rawPrefixMatches) : [];
         if (matches.length === 1) return matches[0]!.id;
         if (matches.length > 1) {
           const candidates = matches
@@ -603,16 +603,16 @@ export function createMcpSessionResolver(args: {
     }
 
     if (isExplicitAtMention) {
-      const alive = await filterAuthorized(await getAlive());
       const slugTarget = normalizeAgentRoleMentionSlug(stripLeadingAt(normalized)).toLowerCase();
       if (slugTarget) {
-        const slugMatches = alive.filter(
+        const rawSlugMatches = (await getAlive()).filter(
           (meta) =>
             meta.id !== args.currentSessionId &&
             meta.isArchived !== true &&
             meta.title &&
             normalizeAgentRoleMentionSlug(meta.title).toLowerCase() === slugTarget
         );
+        const slugMatches = rawSlugMatches.length > 0 ? await filterAuthorized(rawSlugMatches) : [];
         if (slugMatches.length === 1) return slugMatches[0]!.id;
         if (slugMatches.length > 1) {
           const candidates = slugMatches
@@ -637,15 +637,28 @@ export function createMcpSessionResolver(args: {
     rawInput: string,
     prefix = 'Session not found'
   ): Promise<LodyOperationStoreError> => {
-    const authorized = await filterAuthorized(await getAlive());
-    const hintSuffix = formatDidYouMeanSuffix(
-      rawInput,
-      authorized
-        .filter((meta) => meta.id !== args.currentSessionId)
-        .map((meta) => ({
+    const scoredSessions = (await getAlive())
+      .filter((meta) => meta.id !== args.currentSessionId)
+      .map((meta) => ({
+        meta,
+        score: scoreCandidateSimilarity(rawInput, {
           id: meta.id,
           ...(meta.title ? { title: meta.title, name: meta.title } : {}),
-        })),
+        }),
+      }))
+      .filter((entry): entry is { meta: SessionMeta; score: number } => entry.score !== undefined)
+      .sort((left, right) => left.score - right.score || left.meta.id.localeCompare(right.meta.id))
+      .slice(0, MAX_HINT_CANDIDATES * 4);
+    const authorized =
+      scoredSessions.length > 0
+        ? await filterAuthorized(scoredSessions.map((entry) => entry.meta))
+        : [];
+    const hintSuffix = formatDidYouMeanSuffix(
+      rawInput,
+      authorized.map((meta) => ({
+        id: meta.id,
+        ...(meta.title ? { title: meta.title, name: meta.title } : {}),
+      })),
       { includeSmallCatalogFallback: false }
     );
     return new LodyOperationStoreError(

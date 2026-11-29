@@ -274,13 +274,19 @@ export async function executeScheduleCommand(
         destination = { kind: 'existing_session', sessionId: resolvedSessionId };
       }
 
+      const isOwnedScheduleMachine = (mId: string): boolean =>
+        ownedMachines.some((machine) => machine.id === mId) ||
+        (allMachines.length === 0 && mId === auth.machineId);
+
       let target = draft.target ? { ...draft.target } : undefined;
       if (target?.machineId) {
-        const resolvedMachine = resolveMcpMachineSelection(target.machineId, ownedMachines);
-        if (!resolvedMachine) {
-          throw new Error(formatMachineNotFoundMessage(target.machineId, ownedMachines));
+        if (!isOwnedScheduleMachine(target.machineId)) {
+          const resolvedMachine = resolveMcpMachineSelection(target.machineId, ownedMachines);
+          if (!resolvedMachine) {
+            throw new Error(formatMachineNotFoundMessage(target.machineId, ownedMachines));
+          }
+          target.machineId = resolvedMachine.id;
         }
-        target.machineId = resolvedMachine.id;
       }
 
       if (target?.agentRoleId) {
@@ -288,16 +294,19 @@ export async function executeScheduleCommand(
         await syncScheduleFlockDoc(wsFlockDocId, 'workspace');
         const flock = await manager.repo.openFlockDoc(wsFlockDocId);
         const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock.flock));
+        let roleTargetMachineId: string | undefined;
         try {
           const roleSelection = await resolveMcpAgentRoleSelection({
             agentRoleSelector: target.agentRoleId,
             ...(target.machineId ? { agentRoleMachineSelector: target.machineId } : {}),
             roleCatalog: new Map(roles.map((role) => [role.id, role])),
             requesterUserId: auth.userId,
-            machines: allMachines,
+            machines: ownedMachines,
             turnMentions,
           });
           target.agentRoleId = roleSelection.role.id;
+          roleTargetMachineId =
+            roleSelection.explicitOrImpliedMachineId ?? roleSelection.boundRole.machineId;
           if (!target.machineId && roleSelection.explicitOrImpliedMachineId) {
             target.machineId = roleSelection.explicitOrImpliedMachineId;
           }
@@ -309,21 +318,35 @@ export async function executeScheduleCommand(
               agentRoleMachineSelector: requesterMeta.machineId,
               roleCatalog: new Map(roles.map((role) => [role.id, role])),
               requesterUserId: auth.userId,
-              machines: allMachines,
+              machines: ownedMachines,
               turnMentions,
             });
             target.agentRoleId = fallback.role.id;
+            roleTargetMachineId =
+              fallback.explicitOrImpliedMachineId ?? fallback.boundRole.machineId;
           } else {
             throw error;
           }
         }
+        if (roleTargetMachineId && !isOwnedScheduleMachine(roleTargetMachineId)) {
+          throw new Error(
+            formatMachineNotFoundMessage(
+              roleTargetMachineId,
+              ownedMachines,
+              'Schedule target machine is not owned by the current user'
+            )
+          );
+        }
       }
 
-      const candidateMachineIds = target?.machineId
+      const rawCandidateMachineIds = target?.machineId
         ? [target.machineId as MachineId]
         : requesterMeta?.machineId
           ? [requesterMeta.machineId]
           : ownedMachines.map((m) => m.id);
+      const candidateMachineIds = rawCandidateMachineIds.filter((mId) =>
+        isOwnedScheduleMachine(mId)
+      );
 
       if (target?.agentConfigId) {
         if (candidateMachineIds.length === 0) {

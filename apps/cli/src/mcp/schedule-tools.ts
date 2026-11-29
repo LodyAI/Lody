@@ -13,6 +13,9 @@ import {
   ScheduleProposalTargetSchema,
   type ScheduleCommand,
 } from '@lody/shared';
+import { LocalDaemonAvailabilityError, WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
+import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
+import { LodyOperationStoreError } from '@/orchestration/operation-store';
 
 type Dependencies = { execute: (command: ScheduleCommand) => Promise<unknown> };
 const id = z
@@ -78,6 +81,14 @@ const scheduleCall =
         content: [{ type: 'text' as const, text: JSON.stringify(await deps.execute(command)) }],
       };
     } catch (error) {
+      const structured =
+        error instanceof WorkspaceSyncUnavailableError || error instanceof FlockSyncUnavailableError
+          ? { code: 'SYNC_UNAVAILABLE', message: error.message, retryable: true }
+          : error instanceof LocalDaemonAvailabilityError
+            ? { code: error.code, message: error.message, retryable: true }
+            : error instanceof LodyOperationStoreError
+              ? { code: error.code, message: error.message, retryable: error.retryable }
+              : undefined;
       return {
         isError: true,
         content: [
@@ -85,7 +96,8 @@ const scheduleCall =
             type: 'text' as const,
             text: JSON.stringify({
               ok: false,
-              error: error instanceof Error ? error.message : 'Schedule request failed',
+              error:
+                structured ?? (error instanceof Error ? error.message : 'Schedule request failed'),
             }),
           },
         ],

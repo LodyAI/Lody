@@ -2697,6 +2697,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         ? { allowed: true }
         : { allowed: false, reason: 'not_visible' }
     );
+    vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockImplementation(
+      async (reqArgs) =>
+        reqArgs.machineId !== deniedMachineId && reqArgs.localProjectId !== 'unshared-local-proj'
+    );
     vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (reference, args) => {
       if (getFunctionName(reference) !== 'machines:canDelegateMachineUseFromCliToken') {
         throw new Error(`Unexpected cloud query: ${getFunctionName(reference)}`);
@@ -3186,17 +3190,106 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       mcpServerIds: [],
     });
     expect(localIsolatedCreate.isError, localIsolatedCreate.text).toBe(false);
+
+    const sharedMachPrivA = 'shpriv77-aaaa-4111-8111-111111111111' as SessionId;
+    const sharedMachPrivB = 'shpriv77-bbbb-4111-8111-111111111111' as SessionId;
+    for (const [id, title] of [
+      [sharedMachPrivA, 'Unshared Proj Alpha'],
+      [sharedMachPrivB, 'Unshared Proj Beta'],
+    ] as const) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(id), {
+        id,
+        userId: ownerUserId,
+        machineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        title,
+        project: { kind: 'local', localProjectId: 'unshared-local-proj' as LocalProjectId },
+        status: SessionStatusFactory.idle(),
+        createdAt: 12,
+      });
+    }
+    for (const selector of ['shpriv77', 'shpriv77-aaaa-4111-8111-11111111111f']) {
+      const privRes = await call('lody_session_history', { sessionId: selector });
+      expect(privRes.isError).toBe(true);
+      expect(privRes.body.error.code).toBe('SESSION_NOT_FOUND');
+      expect(privRes.body.error.message).not.toContain('Unshared Proj Alpha');
+      expect(privRes.body.error.message).not.toContain(sharedMachPrivA);
+    }
+
+    const deniedFlock = await manager.repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, deniedMachineId)
+    );
+    for (const cfgId of ['denied-cfg-1111', 'denied-cfg-2222'] as AgentConfigId[]) {
+      writeAgentConfigToFlock(deniedFlock.flock, {
+        id: cfgId,
+        machineId: deniedMachineId,
+        name: 'Denied Secret Config',
+        description: '',
+        cliType: 'builtin',
+        agentType: 'codex',
+        env: {},
+      });
+    }
+    const deniedCfgCreate = await call('lody_session_create', {
+      operationId: 'op-denied-cfg-no-leak',
+      prompt: 'Must not leak denied machine configs',
+      machineId: deniedMachineId,
+      agentConfigId: 'Denied Secret Config',
+      mcpServerIds: [],
+    });
+    expect(deniedCfgCreate.isError).toBe(true);
+    expect(deniedCfgCreate.body.error.code).not.toBe('AGENT_CONFIG_AMBIGUOUS');
+    expect(deniedCfgCreate.body.error.message).not.toContain('Denied Secret Config');
+    expect(deniedCfgCreate.body.error.message).not.toContain('denied-cfg-1111');
+
+    const ownerOnlyMachineId = 'ownerbox-5555-4555-8555-555555555555' as MachineId;
+    await manager.repo.upsertDocMeta(getMachineRoomId(ownerOnlyMachineId), {
+      id: ownerOnlyMachineId,
+      name: 'Owner Only Box',
+      ownerUserId,
+    });
+    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(async (args) =>
+      args.machineId === ownerOnlyMachineId
+        ? args.delegatedRequester?.userId === ownerUserId
+          ? { allowed: true }
+          : { allowed: false, reason: 'not_visible' }
+        : args.machineId !== deniedMachineId && args.machineId !== deniedMachine2Id
+          ? { allowed: true }
+          : { allowed: false, reason: 'not_visible' }
+    );
+    let reads = 0;
+    const stopMidFlightDaemon: DaemonWorkspace = {
+      ...daemon,
+      readInvocation: (id) => {
+        reads += 1;
+        return reads === 1
+          ? {
+              type: 'session/active-invocation-context',
+              active: true,
+              sessionId: id,
+              requesterUserId: 'synthetic-collaborator',
+              sourceTurnId: 'synthetic-turn',
+              inputConfig: { cliType: 'custom', agentType: 'claude' },
+            }
+          : { type: 'session/active-invocation-context', sessionId: id, active: false };
+      },
+    };
+    const midFlightList = await runWithDaemonWorkspace(stopMidFlightDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_list', { machineId: 'Owner Only Box' })
+    );
+    expect(JSON.parse(midFlightList.content[0]?.text ?? '{}').items).toEqual([]);
+
+    reads = 0;
+    cancelledSessionIds.length = 0;
+    const midFlightCancel = await runWithDaemonWorkspace(stopMidFlightDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_cancel', { sessionId: '@Design-Sync' })
+    );
+    expect(midFlightCancel.isError).not.toBe(true);
+    expect(cancelledSessionIds).toEqual([chosenSessionId]);
   });
 
-  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog', async () => {
-    const targetId = await manager.createSession(machineId, 'custom', 'claude');
-    await manager.repo.flush();
-    await manager.cleanUp({ fast: true });
-    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
-      keepWorkspaceCatalogJoined: true,
-      streamsTokens: {} as never,
-    });
-    daemon.manager = manager;
+  it('returns retryable SYNC_UNAVAILABLE before accepting a chat with an unresolved MCP name on a cold catalog, while returning an already-accepted batch create snapshot', async () => {
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
       id: workspaceId,
@@ -3205,7 +3298,62 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       role: 'member',
     });
     vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'syncFlockDocOrThrow').mockResolvedValue();
     vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    await persistRemoteCatalogReceipt();
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({ allowed: true });
+    const cfgId = await manager.createAgentConfig('builtin', 'codex', machineId, 'Batch Agent');
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_auth, _ws, _mgr, _prompt, opts) =>
+        ({
+          sessionId: (opts.sessionId ?? 'b-1') as SessionId,
+          workspaceId,
+          machineId,
+          agentConfigId: cfgId,
+          userTurnId: opts.userTurnId ?? 'bu-1',
+          completionPromise: Promise.resolve({ assistantTurnId: 'ba-1', text: 'ok' }),
+        }) as never
+    );
+    const batchArgs = {
+      operationId: 'accepted-batch-before-cold-restart',
+      items: [
+        { prompt: 'Batch item 1', machineId, agentConfigId: cfgId, mcpServerIds: [] },
+        { prompt: 'Batch item 2', machineId, agentConfigId: cfgId, mcpServerIds: [] },
+      ],
+    };
+    const initialBatch = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_create', batchArgs)
+    );
+    expect(initialBatch.isError, initialBatch.content[0]?.text).not.toBe(true);
+
+    const targetId = await manager.createSession(machineId, 'custom', 'claude');
+    await manager.repo.flush();
+    await manager.cleanUp({ fast: true });
+    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+      keepWorkspaceCatalogJoined: true,
+      streamsTokens: {} as never,
+    });
+    daemon.manager = manager;
+    await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+      id: sessionId,
+      userId: ownerUserId,
+      machineId,
+      cliType: 'custom',
+      agentType: 'claude',
+      status: SessionStatusFactory.idle(),
+      createdAt: 1,
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+
+    const retriedBatchOnCold = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_create', batchArgs)
+    );
+    expect(retriedBatchOnCold.isError, retriedBatchOnCold.content[0]?.text).not.toBe(true);
+    expect(JSON.parse(retriedBatchOnCold.content[0]?.text ?? '{}')).toMatchObject({
+      id: 'accepted-batch-before-cold-restart',
+    });
+
     vi.useFakeTimers();
     const pending = settleCatalogWait(() =>
       runWithDaemonWorkspace(daemon, () =>
