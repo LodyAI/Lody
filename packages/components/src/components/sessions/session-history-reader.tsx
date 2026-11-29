@@ -43,8 +43,11 @@ import SessionChatStream from '../ai-gui';
 import { WorkspaceUserImageBlock, WorkspaceSessionFileGroup } from '../ai-gui/view';
 import { SessionReadonlyContext } from '../ai-gui/session-readonly-context';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import { cn } from '@/lib/utils';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+} from '@/ui/window-drag-region';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { RoostHistorySyncIndicator } from './session-syncing-indicator';
@@ -176,17 +179,17 @@ export function SessionHistoryView({
   sharing?: SessionSharingState;
 }) {
   const { t } = useTranslation();
-  const windowDragClass = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   return (
     <section {...stylex.props(styles.page)}>
       <header
-        className={cn(
-          stylex.props(
-            styles.header,
-            nativeApp && styles.nativeHeader,
-            reserveMacTrafficLightInset && styles.trafficLightInset
-          ).className,
-          windowDragClass
+        {...stylex.props(
+          styles.header,
+          nativeApp && styles.nativeHeader,
+          reserveMacTrafficLightInset && styles.trafficLightInset,
+          windowDragStyle,
+          !nativeApp && windowsCaptionPadStyle
         )}
       >
         {onBack && (

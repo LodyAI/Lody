@@ -29,7 +29,7 @@
   an enable `Switch` or Run for a manual task, a ⋯ menu with delete, close),
   then Settings / Run history tabs; a scheduled message and a new schedule have
   no tabs. The form's footer is sticky inside the modal body. Top-of-pane
-  headers join the Electron drag strip (`useWindowDragRegionClass`) with
+  headers join the Electron drag strip (`useWindowDragRegionStyle`) with
   buttons `WINDOW_DRAG_EXEMPT_CLASS`, or the strip swallows their clicks.
   Hidden desktop nav: PanelLeft expand at 96px on macOS Electron.
 - Run history: a new chat per run lists Sessions with `SessionMeta.scheduleId`;
