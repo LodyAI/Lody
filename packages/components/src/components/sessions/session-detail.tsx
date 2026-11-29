@@ -2456,6 +2456,50 @@ const SessionDetail = ({
     navigateToSessionTab,
   ]);
 
+  useEffect(() => {
+    if (!docMetaCacheReady || !activeTabIsPendingChild || !runtime) return;
+    if (pendingTabRestoreNavigation?.tabSessionId === requestedTabSessionId) return;
+    if (
+      pendingSessionLink?.workspaceId === currentWorkspaceId &&
+      (pendingSessionLink.tabSessionId ?? pendingSessionLink.sessionId) === requestedTabSessionId
+    )
+      return;
+    let cancelled = false;
+    const targetTab = urlTab;
+    const fallbackTabId = getSessionTabFallback(
+      activeTabSessionId,
+      allOrderedSessionTabIds,
+      orderedSessionTabIds,
+      docMetaCacheReady
+    );
+    if (fallbackTabId === activeTabSessionId) return;
+    void runtime.repo
+      .getDocMeta(getSessionRoomId(activeTabSessionId as SessionId))
+      .then((entry) => {
+        if (cancelled || !isLoroRepoDocDeleted(entry)) return;
+        if (router.state.location.search.tab !== targetTab) return;
+        navigateToSessionTab(fallbackTabId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTabIsPendingChild,
+    activeTabSessionId,
+    allOrderedSessionTabIds,
+    currentWorkspaceId,
+    docMetaCacheReady,
+    navigateToSessionTab,
+    orderedSessionTabIds,
+    pendingSessionLink,
+    pendingTabRestoreNavigation,
+    requestedTabSessionId,
+    router,
+    runtime,
+    urlTab,
+  ]);
+
   const replaceSessionUrlPr = useCallback(
     (
       nextPrNumber: number | undefined,
