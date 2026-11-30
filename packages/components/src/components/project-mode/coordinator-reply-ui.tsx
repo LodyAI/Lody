@@ -6,7 +6,6 @@ import {
   Check,
   ChevronRight,
   Copy,
-  CornerDownRight,
   MessageSquareText,
   Reply,
   X,
@@ -29,18 +28,17 @@ const styles = stylex.create({
     maxWidth: '100%',
     overflow: 'hidden',
     paddingBlock: space[1.5],
-    paddingInlineStart: space[3],
+    paddingInlineStart: space[2],
     paddingInlineEnd: space[1.5],
     marginBottom: space[1.5],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
-    boxShadow: `inset 2px 0 0 ${QUOTE_BAR}`,
   },
   composerBannerMain: {
     display: 'flex',
-    alignItems: 'center',
-    gap: space[1.5],
+    alignItems: 'stretch',
+    gap: space[2],
     minWidth: 0,
     maxWidth: '100%',
     overflow: 'hidden',
@@ -60,21 +58,17 @@ const styles = stylex.create({
   composerBannerStatic: {
     cursor: 'default',
   },
-  composerBannerIcon: {
-    flexShrink: 0,
-    color: colors.accent,
-  },
   composerBannerAuthor: {
     flexShrink: 0,
     fontWeight: 500,
-    color: colors.label,
+    color: colors.secondaryLabel,
   },
   composerBannerPreview: {
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    color: colors.secondaryLabel,
+    color: colors.tertiaryLabel,
   },
   composerBannerClose: {
     display: 'inline-flex',
@@ -93,39 +87,47 @@ const styles = stylex.create({
 
   inlineQuote: {
     display: 'flex',
-    alignItems: 'center',
-    gap: space[1.5],
+    alignItems: 'stretch',
+    gap: space[2],
     minWidth: 0,
-    maxWidth: 'min(100%, 26rem)',
-    overflow: 'hidden',
-    paddingBlock: 3,
-    paddingInlineStart: 10,
-    paddingInlineEnd: space[1.5],
+    maxWidth: 'min(100%, 28rem)',
+    margin: 0,
+    paddingBlock: 1,
+    paddingInline: 0,
     borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: {
-      default: colors.wellBackground,
-      ':hover': `color-mix(in oklab, transparent, ${colors.label} 8%)`,
-    },
-    boxShadow: `inset 2px 0 0 ${QUOTE_BAR}`,
+    backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
-    textAlign: 'left',
+    textAlign: 'start',
     cursor: 'pointer',
+  },
+  inlineQuoteStatic: {
+    cursor: 'default',
+  },
+  quoteBar: {
+    width: 2,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: {
+      default: QUOTE_BAR,
+      [stylex.when.ancestor(':hover')]: colors.accent,
+    },
     transitionProperty: 'background-color',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  inlineQuoteStatic: {
-    backgroundColor: colors.wellBackground,
-    cursor: 'default',
+  quoteBody: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: 4,
+    minWidth: 0,
+    overflow: 'hidden',
   },
   inlineQuoteAuthor: {
     flexShrink: 0,
     fontWeight: 500,
-    color: colors.label,
+    color: colors.secondaryLabel,
   },
   inlineQuoteText: {
     flex: '0 1 auto',
@@ -133,11 +135,25 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    color: colors.secondaryLabel,
+    color: {
+      default: colors.tertiaryLabel,
+      [stylex.when.ancestor(':hover')]: colors.secondaryLabel,
+    },
+    transitionProperty: 'color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   inlineQuoteChevron: {
     flexShrink: 0,
+    alignSelf: 'center',
     color: colors.tertiaryLabel,
+    opacity: {
+      default: 0,
+      [stylex.when.ancestor(':hover')]: 1,
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
 
   sidePill: {
@@ -237,15 +253,13 @@ export function CoordinatorComposerReplyBanner({
           onOpenThread ? styles.composerBannerInteractive : styles.composerBannerStatic
         )}
       >
-        <CornerDownRight
-          size={13}
-          {...stylex.props(styles.composerBannerIcon)}
-          aria-hidden="true"
-        />
-        <span {...stylex.props(styles.composerBannerAuthor)}>{authorLabel}</span>
-        {reply.previewText ? (
-          <span {...stylex.props(styles.composerBannerPreview)}>{reply.previewText}</span>
-        ) : null}
+        <span {...stylex.props(styles.quoteBar)} aria-hidden="true" />
+        <span {...stylex.props(styles.quoteBody)}>
+          <span {...stylex.props(styles.composerBannerAuthor)}>{authorLabel}</span>
+          {reply.previewText ? (
+            <span {...stylex.props(styles.composerBannerPreview)}>{reply.previewText}</span>
+          ) : null}
+        </span>
       </button>
       {onClear ? (
         <button
@@ -289,11 +303,17 @@ export function CoordinatorInlineQuoteChip({
         (interactive ? t('projectMode.reply.openThread', 'Open thread') : undefined)
       }
       data-coordinator-inline-quote=""
-      {...stylex.props(styles.inlineQuote, !interactive && styles.inlineQuoteStatic)}
+      {...stylex.props(
+        stylex.defaultMarker(),
+        styles.inlineQuote,
+        !interactive && styles.inlineQuoteStatic
+      )}
     >
-      <CornerDownRight size={12} {...stylex.props(styles.composerBannerIcon)} aria-hidden="true" />
-      <span {...stylex.props(styles.inlineQuoteAuthor)}>{authorName}:</span>
-      <span {...stylex.props(styles.inlineQuoteText)}>{replyTo.previewText || '…'}</span>
+      <span {...stylex.props(styles.quoteBar)} aria-hidden="true" />
+      <span {...stylex.props(styles.quoteBody)}>
+        <span {...stylex.props(styles.inlineQuoteAuthor)}>{authorName}</span>
+        <span {...stylex.props(styles.inlineQuoteText)}>{replyTo.previewText || '…'}</span>
+      </span>
       {interactive ? (
         <ChevronRight size={12} {...stylex.props(styles.inlineQuoteChevron)} aria-hidden="true" />
       ) : null}
