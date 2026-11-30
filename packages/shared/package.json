@@ -12,6 +12,10 @@
       "types": "./src/automations/index.ts",
       "import": "./src/automations/index.ts"
     },
+    "./agent-domain": {
+      "types": "./src/agent-domain/index.ts",
+      "import": "./src/agent-domain/index.ts"
+    },
     "./node/e2ee-clock": "./src/node/e2ee-clock.ts",
     "./node/e2ee-identity": "./src/node/e2ee-identity.ts",
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
