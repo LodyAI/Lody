@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "Cambiar a un archivo de recuperación o añadirlo",
   "e2ee.recovery.switchDescription": "Elige si quieres reemplazar tu copia actual en un paso o añadir este método junto al actual.",
   "e2ee.recovery.switchChoiceReplaceTitle": "Reemplazar copia actual",
-  "e2ee.recovery.switchChoiceReplaceDesc": "Crea una copia nueva con este método y retira la anterior. No necesitas el archivo anterior.",
+  "e2ee.recovery.switchChoiceReplaceDesc": "Crea una copia nueva con este método y retira la anterior.",
   "e2ee.recovery.switchChoiceAddTitle": "Añadir junto al método actual",
   "e2ee.recovery.switchChoiceAddDesc": "Mantiene tu copia actual y añade otra forma de desbloquearla.",
   "e2ee.recovery.switchFileUnlockNotice": "Añadir a tu copia actual requiere seleccionar tu archivo .lodyrecovery actual en el siguiente paso.",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "Reemplazar copia",
   "e2ee.recovery.switchAddSubmit": "Añadir método",
   "e2ee.recovery.switchAddContinueFile": "Continuar y seleccionar archivo…",
-  "e2ee.recovery.replacingShell": "Un reemplazo anterior se detuvo antes de guardar el nuevo método de recuperación. Abandónalo para seguir usando tu copia actual."
+  "e2ee.recovery.replacingShell": "Un reemplazo anterior se detuvo antes de guardar el nuevo método de recuperación. Abandónalo para seguir usando tu copia actual.",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "Crea una copia nueva con este método y retira la anterior. No necesitas el archivo anterior."
 }

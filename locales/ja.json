@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "復元ファイルに切り替えまたは追加",
   "e2ee.recovery.switchDescription": "現在のバックアップを1ステップで置き換えるか、現在の方法と併用して追加するかを選択してください。",
   "e2ee.recovery.switchChoiceReplaceTitle": "現在のバックアップを置き換える",
-  "e2ee.recovery.switchChoiceReplaceDesc": "この方法で新しいバックアップを作成し、古いバックアップを無効化します。古い復元ファイルは不要です。",
+  "e2ee.recovery.switchChoiceReplaceDesc": "この方法で新しいバックアップを作成し、古いバックアップを無効化します。",
   "e2ee.recovery.switchChoiceAddTitle": "現在の方法と併用して追加",
   "e2ee.recovery.switchChoiceAddDesc": "既存のバックアップを保持したまま、新しいロック解除方法を追加します。",
   "e2ee.recovery.switchFileUnlockNotice": "既存のバックアップに追加するには、次のステップで現在の .lodyrecovery ファイルを選択する必要があります。",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "バックアップを置き換える",
   "e2ee.recovery.switchAddSubmit": "方法を追加",
   "e2ee.recovery.switchAddContinueFile": "続行してファイルを選択…",
-  "e2ee.recovery.replacingShell": "前回の置き換えは新しい復元方法の保存完了前に中断されました。既存のバックアップを使い続けるには置き換えを中止してください。"
+  "e2ee.recovery.replacingShell": "前回の置き換えは新しい復元方法の保存完了前に中断されました。既存のバックアップを使い続けるには置き換えを中止してください。",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "この方法で新しいバックアップを作成し、古いバックアップを無効化します。古い復元ファイルは不要です。"
 }

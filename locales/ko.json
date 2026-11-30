@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "복구 파일로 전환 또는 추가",
   "e2ee.recovery.switchDescription": "현재 백업을 한 번에 교체할지, 기존 방법과 함께 추가할지 선택하세요.",
   "e2ee.recovery.switchChoiceReplaceTitle": "현재 백업 교체",
-  "e2ee.recovery.switchChoiceReplaceDesc": "이 방법으로 새 백업을 만들고 기존 백업을 비활성화합니다. 기존 복구 파일이 필요하지 않습니다.",
+  "e2ee.recovery.switchChoiceReplaceDesc": "이 방법으로 새 백업을 만들고 기존 백업을 비활성화합니다.",
   "e2ee.recovery.switchChoiceAddTitle": "현재 방법과 함께 추가",
   "e2ee.recovery.switchChoiceAddDesc": "기존 백업을 유지하면서 잠금 해제 방법을 하나 더 추가합니다.",
   "e2ee.recovery.switchFileUnlockNotice": "기존 백업에 추가하려면 다음 단계에서 현재 .lodyrecovery 파일을 선택해야 합니다.",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "백업 교체",
   "e2ee.recovery.switchAddSubmit": "방법 추가",
   "e2ee.recovery.switchAddContinueFile": "계속하여 파일 선택…",
-  "e2ee.recovery.replacingShell": "이전 교체 작업이 새 복구 방법을 저장하기 전에 중단되었습니다. 기존 백업을 계속 사용하려면 교체를 포기하세요."
+  "e2ee.recovery.replacingShell": "이전 교체 작업이 새 복구 방법을 저장하기 전에 중단되었습니다. 기존 백업을 계속 사용하려면 교체를 포기하세요.",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "이 방법으로 새 백업을 만들고 기존 백업을 비활성화합니다. 기존 복구 파일이 필요하지 않습니다."
 }

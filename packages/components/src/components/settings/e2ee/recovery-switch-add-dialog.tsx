@@ -16,8 +16,8 @@ import type { RecoveryUnlockMethod } from './recovery-port';
 
 export type SwitchAddChoice = 'replace' | 'add';
 
-const MIN_PASSWORD_CHARS = 12;
-const validPasswordInput = (value: string) =>
+export const MIN_PASSWORD_CHARS = 12;
+export const validRecoveryPasswordInput = (value: string) =>
   [...value.normalize('NFC')].length >= MIN_PASSWORD_CHARS &&
   new TextEncoder().encode(value.normalize('NFC')).byteLength <= 1024;
 
@@ -26,11 +26,6 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
-  },
-  radioList: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
   },
   radioCard: {
     display: 'flex',
@@ -93,6 +88,7 @@ const styles = stylex.create({
 export interface RecoverySwitchAddDialogProps {
   open: boolean;
   targetMethod: RecoveryUnlockMethod | null;
+  canAdd: boolean;
   defaultChoice: SwitchAddChoice;
   recommendReplace: boolean;
   requiresFileToAdd: boolean;
@@ -112,6 +108,7 @@ export interface RecoverySwitchAddDialogProps {
 export function RecoverySwitchAddDialog({
   open,
   targetMethod,
+  canAdd,
   defaultChoice,
   recommendReplace,
   requiresFileToAdd,
@@ -123,14 +120,15 @@ export function RecoverySwitchAddDialog({
   onSubmit,
 }: RecoverySwitchAddDialogProps) {
   const { t } = useTranslation();
-  const [choice, setChoice] = useState<SwitchAddChoice>(defaultChoice);
+  const [choice, setChoice] = useState<SwitchAddChoice>(canAdd ? defaultChoice : 'replace');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [label, setLabel] = useState(defaultPasskeyLabel);
+  const effectiveChoice: SwitchAddChoice = canAdd ? choice : 'replace';
 
   useEffect(() => {
     if (open) {
-      setChoice(defaultChoice);
+      setChoice(canAdd ? defaultChoice : 'replace');
       setPassword('');
       setConfirmPassword('');
       setLabel(defaultPasskeyLabel);
@@ -138,7 +136,7 @@ export function RecoverySwitchAddDialog({
       setPassword('');
       setConfirmPassword('');
     }
-  }, [open, targetMethod, defaultChoice, defaultPasskeyLabel]);
+  }, [open, targetMethod, canAdd, defaultChoice, defaultPasskeyLabel]);
 
   useEffect(
     () => () => {
@@ -157,7 +155,7 @@ export function RecoverySwitchAddDialog({
     !busy &&
     targetMethod !== null &&
     (targetMethod === 'password'
-      ? validPasswordInput(password) && password === confirmPassword
+      ? validRecoveryPasswordInput(password) && password === confirmPassword
       : targetMethod === 'passkey'
         ? label.trim().length > 0
         : true);
@@ -169,8 +167,12 @@ export function RecoverySwitchAddDialog({
         ? t('e2ee.recovery.switchTitlePassword')
         : t('e2ee.recovery.switchTitleFile');
 
+  const replaceDescription = requiresFileToAdd
+    ? t('e2ee.recovery.switchChoiceReplaceDescNoFile')
+    : t('e2ee.recovery.switchChoiceReplaceDesc');
+
   const submitLabel =
-    choice === 'replace'
+    effectiveChoice === 'replace'
       ? t('e2ee.recovery.switchReplaceSubmit')
       : requiresFileToAdd
         ? t('e2ee.recovery.switchAddContinueFile')
@@ -199,7 +201,7 @@ export function RecoverySwitchAddDialog({
             setPassword('');
             setConfirmPassword('');
             onSubmit({
-              choice,
+              choice: effectiveChoice,
               method: targetMethod,
               ...(targetMethod === 'password' ? { password: chosenPassword } : {}),
               ...(targetMethod === 'passkey' ? { label: chosenLabel } : {}),
@@ -209,7 +211,7 @@ export function RecoverySwitchAddDialog({
           <AlertDialog.Header>
             <AlertDialog.Title>{title}</AlertDialog.Title>
             <AlertDialog.Description>
-              {t('e2ee.recovery.switchDescription')}
+              {canAdd ? t('e2ee.recovery.switchDescription') : replaceDescription}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <div {...stylex.props(styles.body)}>
@@ -227,57 +229,59 @@ export function RecoverySwitchAddDialog({
                 </Alert.Description>
               </Alert.Root>
             )}
-            <RadioGroup
-              value={choice}
-              onValueChange={(value) => {
-                if (value === 'replace' || value === 'add') setChoice(value);
-              }}
-              disabled={busy}
-              aria-label={title}
-              className={stylex.props(styles.radioList).className}
-            >
-              <label
-                {...stylex.props(
-                  styles.radioCard,
-                  choice === 'replace' && styles.radioCardSelected
-                )}
+            {canAdd && (
+              <RadioGroup
+                value={effectiveChoice}
+                onValueChange={(value) => {
+                  if (value === 'replace' || value === 'add') setChoice(value);
+                }}
+                disabled={busy}
+                aria-label={title}
               >
-                <span {...stylex.props(styles.radioControl)}>
-                  <Radio value="replace" data-testid="e2ee-recovery-choice-replace" />
-                </span>
-                <span {...stylex.props(styles.radioText)}>
-                  <span {...stylex.props(styles.radioTitleRow)}>
-                    <span {...stylex.props(styles.radioTitle)}>
-                      {t('e2ee.recovery.switchChoiceReplaceTitle')}
+                <label
+                  {...stylex.props(
+                    styles.radioCard,
+                    effectiveChoice === 'replace' && styles.radioCardSelected
+                  )}
+                >
+                  <span {...stylex.props(styles.radioControl)}>
+                    <Radio value="replace" data-testid="e2ee-recovery-choice-replace" />
+                  </span>
+                  <span {...stylex.props(styles.radioText)}>
+                    <span {...stylex.props(styles.radioTitleRow)}>
+                      <span {...stylex.props(styles.radioTitle)}>
+                        {t('e2ee.recovery.switchChoiceReplaceTitle')}
+                      </span>
+                      {recommendReplace && (
+                        <Badge tone="neutral">{t('e2ee.recovery.recommended')}</Badge>
+                      )}
                     </span>
-                    {recommendReplace && (
-                      <Badge tone="neutral">{t('e2ee.recovery.recommended')}</Badge>
-                    )}
+                    <span {...stylex.props(styles.radioDescription)}>{replaceDescription}</span>
                   </span>
-                  <span {...stylex.props(styles.radioDescription)}>
-                    {t('e2ee.recovery.switchChoiceReplaceDesc')}
+                </label>
+                <label
+                  {...stylex.props(
+                    styles.radioCard,
+                    effectiveChoice === 'add' && styles.radioCardSelected
+                  )}
+                >
+                  <span {...stylex.props(styles.radioControl)}>
+                    <Radio value="add" data-testid="e2ee-recovery-choice-add" />
                   </span>
-                </span>
-              </label>
-              <label
-                {...stylex.props(styles.radioCard, choice === 'add' && styles.radioCardSelected)}
-              >
-                <span {...stylex.props(styles.radioControl)}>
-                  <Radio value="add" data-testid="e2ee-recovery-choice-add" />
-                </span>
-                <span {...stylex.props(styles.radioText)}>
-                  <span {...stylex.props(styles.radioTitleRow)}>
-                    <span {...stylex.props(styles.radioTitle)}>
-                      {t('e2ee.recovery.switchChoiceAddTitle')}
+                  <span {...stylex.props(styles.radioText)}>
+                    <span {...stylex.props(styles.radioTitleRow)}>
+                      <span {...stylex.props(styles.radioTitle)}>
+                        {t('e2ee.recovery.switchChoiceAddTitle')}
+                      </span>
+                    </span>
+                    <span {...stylex.props(styles.radioDescription)}>
+                      {t('e2ee.recovery.switchChoiceAddDesc')}
                     </span>
                   </span>
-                  <span {...stylex.props(styles.radioDescription)}>
-                    {t('e2ee.recovery.switchChoiceAddDesc')}
-                  </span>
-                </span>
-              </label>
-            </RadioGroup>
-            {choice === 'add' && requiresFileToAdd && (
+                </label>
+              </RadioGroup>
+            )}
+            {effectiveChoice === 'add' && requiresFileToAdd && (
               <Alert.Root data-testid="e2ee-recovery-file-unlock-notice">
                 <Alert.Description>{t('e2ee.recovery.switchFileUnlockNotice')}</Alert.Description>
               </Alert.Root>
@@ -340,7 +344,9 @@ export function RecoverySwitchAddDialog({
             <Button
               type="submit"
               variant={
-                choice === 'replace' && uncoveredWorkspaces.length > 0 ? 'destructive' : 'primary'
+                effectiveChoice === 'replace' && uncoveredWorkspaces.length > 0
+                  ? 'destructive'
+                  : 'primary'
               }
               disabled={!canSubmit}
             >

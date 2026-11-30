@@ -46,7 +46,11 @@ import {
   type RecoveryUnlockOptions,
   type RecoveryWorkspaceStatus,
 } from './recovery-port';
-import { RecoverySwitchAddDialog, type SwitchAddChoice } from './recovery-switch-add-dialog';
+import {
+  RecoverySwitchAddDialog,
+  validRecoveryPasswordInput,
+  type SwitchAddChoice,
+} from './recovery-switch-add-dialog';
 
 /** When this device last opened the account's recovery file successfully. Display only:
  * it proves nothing about other devices and is cleared when the file is replaced. */
@@ -70,11 +74,6 @@ function writeChecked(accountId: string | null | undefined, at: number | null) {
   }
 }
 
-const MIN_PASSWORD_CHARS = 12;
-const validPasswordInput = (value: string) =>
-  [...value.normalize('NFC')].length >= MIN_PASSWORD_CHARS &&
-  new TextEncoder().encode(value.normalize('NFC')).byteLength <= 1024;
-
 const flushHeadingTheme = stylex.createTheme(settingsMaterial, {
   headingInset: '0px',
 });
@@ -92,14 +91,6 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
-  },
-  fieldHint: {
-    color: colors.secondaryLabel,
-    fontSize: text.footnoteSize,
-  },
-  fieldError: {
-    color: colors.destructive,
-    fontSize: text.footnoteSize,
   },
   actions: { display: 'flex', gap: space[2], flexWrap: 'wrap', alignItems: 'center' },
   methodRow: {
@@ -270,6 +261,18 @@ const styles = stylex.create({
   },
   progressStatusDanger: { color: colors.destructive },
   line: { display: 'block' },
+  drawerTrigger: {
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+    width: '100%',
+    minHeight: '52px',
+    paddingInline: space[4],
+    paddingBlock: '10px',
+    minWidth: 0,
+  },
   drawerTriggerBody: {
     display: 'flex',
     flexDirection: 'column',
@@ -554,9 +557,16 @@ export function RecoveryVaultSection({
   const openSwitchAdd = (method: RecoveryUnlockMethod) => {
     setDialogError(null);
     if (method === 'passkey') {
+      const ticket = operation.current;
       void port?.passkeyDefaultLabel().then(
-        (label) => setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: label }),
-        () => setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: '' })
+        (label) => {
+          if (operation.current === ticket)
+            setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: label });
+        },
+        () => {
+          if (operation.current === ticket)
+            setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: '' });
+        }
       );
       return;
     }
@@ -737,11 +747,8 @@ export function RecoveryVaultSection({
       });
       return settleReplacementOutcome(finished, null);
     };
-    if (
-      replacingMethods?.hasPassword &&
-      !replacingMethods.hasFile &&
-      replacingMethods.hasPasskey !== true
-    ) {
+    const method = preferredRecoveryUnlock(replacingMethods, passkey) ?? 'file';
+    if (method === 'password') {
       setUnlockPassword('');
       setDialogError(null);
       setUnlockPrompt({
@@ -749,11 +756,7 @@ export function RecoveryVaultSection({
       });
       return;
     }
-    if (replacingMethods?.hasPasskey === true && !replacingMethods.hasFile) {
-      void run(() => runContinue('passkey'), 'passkey');
-      return;
-    }
-    void run(() => runContinue('file'), 'file');
+    void run(() => runContinue(method), method);
   };
   const short = (vaultId: string) => vaultId.slice(0, 12);
   // Saved but not yet verified still needs its setup finished: a held receipt or an
@@ -1083,9 +1086,9 @@ export function RecoveryVaultSection({
   const passwordMismatch = confirmPassword.length > 0 && nextPassword !== confirmPassword;
   const canSubmitPasswordDialog =
     !busy &&
-    validPasswordInput(nextPassword) &&
+    validRecoveryPasswordInput(nextPassword) &&
     nextPassword === confirmPassword &&
-    (!changeNeedsCurrentPassword || validPasswordInput(currentPassword));
+    (!changeNeedsCurrentPassword || validRecoveryPasswordInput(currentPassword));
 
   // Until the first plan answers, nothing below would be accurate: say it is loading.
   if (mode === 'loading')
@@ -1109,11 +1112,63 @@ export function RecoveryVaultSection({
     );
 
   const activeFile = hasFile;
-  const activePasskey = hasPasskey === true;
+  const activePasskey = hasPasskey === true || (!hasFile && !hasPassword && hasPasskey !== false);
   const activePassword = hasPassword;
+  const fileCanRestore = canRestore && (mode === 'failed' || hasFile);
+  const passkeyCanRestore = passkey && canRestore && hasPasskey !== false;
+  const passwordCanRestore = canRestorePassword;
   const passwordLabels = {
     show: t('e2ee.recovery.passwordShow'),
     hide: t('e2ee.recovery.passwordHide'),
+  };
+
+  const runSaveFileAction = async (
+    unlockMethod?: RecoveryUnlockMethod,
+    options?: RecoveryUnlockOptions
+  ): Promise<Result | undefined> => {
+    if (!saveFile) return undefined;
+    const saved = await saveFile(unlockMethod ?? 'passkey', options);
+    if (saved.outcome !== 'saved') return undefined;
+    markChecked(Date.now());
+    return { kind: 'notice', key: 'e2ee.recovery.fileSavedNotice' };
+  };
+
+  const runAddPasskeyAction = async (
+    label: string,
+    unlockMethod?: RecoveryUnlockMethod,
+    options?: RecoveryUnlockOptions
+  ): Promise<Result | undefined> => {
+    const added =
+      unlockMethod === undefined && options === undefined
+        ? await port.addPasskey(label)
+        : options === undefined
+          ? await port.addPasskey(label, unlockMethod)
+          : await port.addPasskey(label, unlockMethod, options);
+    return added.outcome === 'added'
+      ? { kind: 'notice', key: 'e2ee.recovery.passkeyAdded' }
+      : undefined;
+  };
+
+  const runSetPasswordAction = (
+    password: string,
+    method: RecoveryUnlockMethod,
+    current?: string
+  ) => {
+    if (!setPassword) return Promise.resolve(false);
+    return run(
+      async () => {
+        const updated = await setPassword({
+          password,
+          method,
+          ...(current !== undefined ? { currentPassword: current } : {}),
+        });
+        return updated.outcome === 'updated'
+          ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
+          : undefined;
+      },
+      method,
+      { keepDialogOnError: true }
+    );
   };
 
   const fileLeadActions: MethodAction[] = [];
@@ -1128,12 +1183,7 @@ export function RecoveryVaultSection({
           return;
         }
         if (!saveFile) return;
-        triggerWithUnlock(async (unlockMethod, options) => {
-          const saved = await saveFile(unlockMethod ?? 'passkey', options);
-          if (saved.outcome !== 'saved') return undefined;
-          markChecked(Date.now());
-          return { kind: 'notice', key: 'e2ee.recovery.fileSavedNotice' };
-        });
+        triggerWithUnlock(runSaveFileAction);
       },
     });
   }
@@ -1213,7 +1263,7 @@ export function RecoveryVaultSection({
           : t('e2ee.recovery.offlineHint'),
     leadActions: fileLeadActions,
     secondaryActions: fileSecondaryActions,
-    restoreAction: canRestore && (mode === 'failed' || hasFile) ? makeRestoreAction('file') : null,
+    restoreAction: fileCanRestore ? makeRestoreAction('file') : null,
   });
 
   const passkeyLeadActions: MethodAction[] = [];
@@ -1282,7 +1332,7 @@ export function RecoveryVaultSection({
             mode === 'none' ? t('e2ee.recovery.passkeyNoneHelp') : t('e2ee.recovery.passkeyHelp'),
           leadActions: passkeyLeadActions,
           secondaryActions: passkeySecondaryActions,
-          restoreAction: canRestore && hasPasskey !== false ? makeRestoreAction('passkey') : null,
+          restoreAction: passkeyCanRestore ? makeRestoreAction('passkey') : null,
         })
       : null;
 
@@ -1343,20 +1393,26 @@ export function RecoveryVaultSection({
         })
       : null;
 
+  const showFileActive = activeFile || fileCanRestore;
+  const showPasskeyActive = activePasskey || passkeyCanRestore;
+  const showPasswordActive = activePassword || passwordCanRestore;
+
   const activeReadyRows =
     mode === 'ready'
       ? [
-          activeFile ? fileRow : null,
-          activePasskey ? passkeyRow : null,
-          activePassword ? passwordRow : null,
+          showFileActive ? fileRow : null,
+          showPasskeyActive ? passkeyRow : null,
+          showPasswordActive ? passwordRow : null,
         ].filter(Boolean)
       : [];
   const inactiveReadyRows =
     mode === 'ready'
       ? [
-          !activeFile && (saveFile || replacement) ? fileRow : null,
-          !activePasskey && passkey ? passkeyRow : null,
-          !activePassword && passwordSupported && (setPassword || replacement) ? passwordRow : null,
+          !showFileActive && (saveFile || replacement) ? fileRow : null,
+          !showPasskeyActive && passkey ? passkeyRow : null,
+          !showPasswordActive && passwordSupported && (setPassword || replacement)
+            ? passwordRow
+            : null,
         ].filter(Boolean)
       : [];
 
@@ -1586,7 +1642,7 @@ export function RecoveryVaultSection({
                   type="button"
                   data-testid="e2ee-recovery-other-methods-trigger"
                   {...stylex.props(
-                    settingsSurface.row,
+                    styles.drawerTrigger,
                     settingsSurface.pressableLine,
                     settingsSurface.linkRow
                   )}
@@ -1941,17 +1997,9 @@ export function RecoveryVaultSection({
                   }, 'passkey');
                   return;
                 }
-                triggerWithUnlock(async (unlockMethod, options) => {
-                  const added =
-                    unlockMethod === undefined && options === undefined
-                      ? await port.addPasskey(target.label)
-                      : options === undefined
-                        ? await port.addPasskey(target.label, unlockMethod)
-                        : await port.addPasskey(target.label, unlockMethod, options);
-                  return added.outcome === 'added'
-                    ? { kind: 'notice', key: 'e2ee.recovery.passkeyAdded' }
-                    : undefined;
-                });
+                triggerWithUnlock((unlockMethod, options) =>
+                  runAddPasskeyAction(target.label, unlockMethod, options)
+                );
               }}
             >
               {naming?.mode === 'create'
@@ -1996,51 +2044,17 @@ export function RecoveryVaultSection({
               }
               if (!setPassword) return;
               if (action === 'change') {
-                if (passkey && hasPasskey === true) {
-                  void run(
-                    async () => {
-                      const updated = await setPassword({ password: chosen, method: 'passkey' });
-                      return updated.outcome === 'updated'
-                        ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
-                        : undefined;
-                    },
-                    'passkey',
-                    { keepDialogOnError: true }
-                  ).then((ok) => {
-                    if (ok) closePasswordDialog();
-                  });
-                } else {
-                  void run(
-                    async () => {
-                      const updated = await setPassword({
-                        password: chosen,
-                        method: 'password',
-                        currentPassword: current,
-                      });
-                      return updated.outcome === 'updated'
-                        ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
-                        : undefined;
-                    },
-                    'password',
-                    { keepDialogOnError: true }
-                  ).then((ok) => {
-                    if (ok) closePasswordDialog();
-                  });
-                }
+                const promise =
+                  passkey && hasPasskey === true
+                    ? runSetPasswordAction(chosen, 'passkey')
+                    : runSetPasswordAction(chosen, 'password', current);
+                void promise.then((ok) => {
+                  if (ok) closePasswordDialog();
+                });
                 return;
               }
-              const setUnlock: RecoveryUnlockMethod =
-                passkey && hasPasskey === true ? 'passkey' : 'file';
-              void run(
-                async () => {
-                  const updated = await setPassword({ password: chosen, method: setUnlock });
-                  return updated.outcome === 'updated'
-                    ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
-                    : undefined;
-                },
-                setUnlock,
-                { keepDialogOnError: true }
-              ).then((ok) => {
+              const setUnlock: RecoveryUnlockMethod = preferredUnlock ?? 'file';
+              void runSetPasswordAction(chosen, setUnlock).then((ok) => {
                 if (ok) closePasswordDialog();
               });
             }}
@@ -2122,20 +2136,16 @@ export function RecoveryVaultSection({
                   type="button"
                   variant="secondary"
                   disabled={
-                    busy || !validPasswordInput(nextPassword) || nextPassword !== confirmPassword
+                    busy ||
+                    !validRecoveryPasswordInput(nextPassword) ||
+                    nextPassword !== confirmPassword
                   }
                   onClick={() => {
                     const chosen = nextPassword;
-                    void run(
-                      async () => {
-                        const updated = await setPassword({ password: chosen, method: 'file' });
-                        return updated.outcome === 'updated'
-                          ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
-                          : undefined;
-                      },
-                      'file',
-                      { keepDialogOnError: true }
-                    ).then((ok) => {
+                    setCurrentPassword('');
+                    setNextPassword('');
+                    setConfirmPassword('');
+                    void runSetPasswordAction(chosen, 'file').then((ok) => {
                       if (ok) closePasswordDialog();
                     });
                   }}
@@ -2165,7 +2175,7 @@ export function RecoveryVaultSection({
           <form
             onSubmit={(event) => {
               event.preventDefault();
-              if (busy || !validPasswordInput(unlockPassword) || !unlockPrompt) return;
+              if (busy || !validRecoveryPasswordInput(unlockPassword) || !unlockPrompt) return;
               const pendingAction = unlockPrompt;
               const entered = unlockPassword;
               setUnlockPassword('');
@@ -2207,7 +2217,7 @@ export function RecoveryVaultSection({
               <AlertDialog.Cancel type="button" disabled={busy}>
                 {t('common.cancel')}
               </AlertDialog.Cancel>
-              <Button type="submit" disabled={busy || !validPasswordInput(unlockPassword)}>
+              <Button type="submit" disabled={busy || !validRecoveryPasswordInput(unlockPassword)}>
                 {busy && <Spinner size="small" />}
                 {t('e2ee.lostAll.continue')}
               </Button>
@@ -2291,6 +2301,13 @@ export function RecoveryVaultSection({
       <RecoverySwitchAddDialog
         open={switchAdd !== undefined}
         targetMethod={switchAdd?.method ?? null}
+        canAdd={
+          switchAdd?.method === 'file'
+            ? Boolean(saveFile)
+            : switchAdd?.method === 'password'
+              ? Boolean(setPassword)
+              : true
+        }
         defaultChoice={
           ((plan?.uncovered.length ?? 0) === 0 && activeFile && !activePasskey && !activePassword
             ? 'replace'
@@ -2327,44 +2344,21 @@ export function RecoveryVaultSection({
           }
           if (method === 'password') {
             if (!setPassword || !password) return;
-            const setUnlock: RecoveryUnlockMethod =
-              passkey && hasPasskey === true ? 'passkey' : 'file';
-            void run(
-              async () => {
-                const updated = await setPassword({ password, method: setUnlock });
-                return updated.outcome === 'updated'
-                  ? { kind: 'notice', key: 'e2ee.recovery.passwordSetNotice' }
-                  : undefined;
-              },
-              setUnlock,
-              { keepDialogOnError: true }
-            ).then((ok) => {
+            const setUnlock: RecoveryUnlockMethod = preferredUnlock ?? 'file';
+            void runSetPasswordAction(password, setUnlock).then((ok) => {
               if (ok) closeSwitchAddDialog();
             });
             return;
           }
           closeSwitchAddDialog();
           if (method === 'passkey' && label) {
-            triggerWithUnlock(async (unlockMethod, options) => {
-              const added =
-                unlockMethod === undefined && options === undefined
-                  ? await port.addPasskey(label)
-                  : options === undefined
-                    ? await port.addPasskey(label, unlockMethod)
-                    : await port.addPasskey(label, unlockMethod, options);
-              return added.outcome === 'added'
-                ? { kind: 'notice', key: 'e2ee.recovery.passkeyAdded' }
-                : undefined;
-            });
+            triggerWithUnlock((unlockMethod, options) =>
+              runAddPasskeyAction(label, unlockMethod, options)
+            );
             return;
           }
           if (method === 'file' && saveFile) {
-            triggerWithUnlock(async (unlockMethod, options) => {
-              const saved = await saveFile(unlockMethod ?? 'passkey', options);
-              if (saved.outcome !== 'saved') return undefined;
-              markChecked(Date.now());
-              return { kind: 'notice', key: 'e2ee.recovery.fileSavedNotice' };
-            });
+            triggerWithUnlock(runSaveFileAction);
           }
         }}
       />

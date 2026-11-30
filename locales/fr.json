@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "Passer à un fichier de récupération ou en ajouter un",
   "e2ee.recovery.switchDescription": "Choisissez de remplacer votre sauvegarde actuelle en une étape ou d’ajouter cette méthode en complément.",
   "e2ee.recovery.switchChoiceReplaceTitle": "Remplacer la sauvegarde actuelle",
-  "e2ee.recovery.switchChoiceReplaceDesc": "Crée une nouvelle sauvegarde avec cette méthode et désactive l’ancienne. Aucun ancien fichier requis.",
+  "e2ee.recovery.switchChoiceReplaceDesc": "Crée une nouvelle sauvegarde avec cette méthode et désactive l’ancienne.",
   "e2ee.recovery.switchChoiceAddTitle": "Ajouter avec la méthode actuelle",
   "e2ee.recovery.switchChoiceAddDesc": "Conserve votre sauvegarde existante et ajoute une autre façon de la déverrouiller.",
   "e2ee.recovery.switchFileUnlockNotice": "L’ajout à votre sauvegarde existante nécessite de sélectionner votre fichier .lodyrecovery actuel à l’étape suivante.",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "Remplacer la sauvegarde",
   "e2ee.recovery.switchAddSubmit": "Ajouter la méthode",
   "e2ee.recovery.switchAddContinueFile": "Continuer et sélectionner le fichier…",
-  "e2ee.recovery.replacingShell": "Un remplacement précédent s’est arrêté avant la fin de l’enregistrement de la nouvelle méthode. Abandonnez-le pour continuer à utiliser votre sauvegarde actuelle."
+  "e2ee.recovery.replacingShell": "Un remplacement précédent s’est arrêté avant la fin de l’enregistrement de la nouvelle méthode. Abandonnez-le pour continuer à utiliser votre sauvegarde actuelle.",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "Crée une nouvelle sauvegarde avec cette méthode et désactive l’ancienne. Aucun ancien fichier requis."
 }

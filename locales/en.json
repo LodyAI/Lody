@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "Switch to or add a recovery file",
   "e2ee.recovery.switchDescription": "Choose whether to replace your current backup in one step or add this method alongside it.",
   "e2ee.recovery.switchChoiceReplaceTitle": "Replace current backup",
-  "e2ee.recovery.switchChoiceReplaceDesc": "Creates a fresh backup with this method and retires the old one. No old recovery file needed.",
+  "e2ee.recovery.switchChoiceReplaceDesc": "Creates a fresh backup with this method and retires the old one.",
   "e2ee.recovery.switchChoiceAddTitle": "Add alongside current method",
   "e2ee.recovery.switchChoiceAddDesc": "Keeps your existing backup and adds another way to unlock it.",
   "e2ee.recovery.switchFileUnlockNotice": "Adding to your existing backup requires selecting your current .lodyrecovery file in the next step.",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "Replace backup",
   "e2ee.recovery.switchAddSubmit": "Add method",
   "e2ee.recovery.switchAddContinueFile": "Continue and select file…",
-  "e2ee.recovery.replacingShell": "A previous replacement stopped before the new recovery method finished saving. Abandon it to keep using your existing backup."
+  "e2ee.recovery.replacingShell": "A previous replacement stopped before the new recovery method finished saving. Abandon it to keep using your existing backup.",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "Creates a fresh backup with this method and retires the old one. No old recovery file needed."
 }

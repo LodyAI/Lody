@@ -348,6 +348,17 @@ describe('recovery vault settings actions', () => {
     };
   };
   const workspace = (id: string, status: unknown) => ({ id, name: `Workspace ${id}`, status });
+  const typeInput = async (testId: string, value: string) => {
+    const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const dialogButton = (label: string) =>
+    [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent === label && b.closest('[role="alertdialog"]')
+    );
 
   it('recommends passkey creation when available and falls back to password otherwise', async () => {
     const withPasskey = await mount({
@@ -394,20 +405,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('creates with password, saves an offline recovery file later, and nudges removing password after passkey setup', async () => {
-    const typeInput = async (testId: string, value: string) => {
-      const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          value
-        );
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    };
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     let state = {
       hasVault: false,
       replaceable: false,
@@ -513,10 +510,8 @@ describe('recovery vault settings actions', () => {
     });
     try {
       expect(view.labels).not.toContain('e2ee.recovery.create');
-      expect(view.labels).toContain('e2ee.recovery.check');
-      expect(view.labels).not.toContain('e2ee.recovery.passkeyAdd');
-      await view.expandOtherMethods();
-      expect(view.labels).toContain('e2ee.recovery.passkeyAdd');
+      for (const label of ['e2ee.recovery.check', 'e2ee.recovery.passkeyAdd'])
+        expect(view.labels).toContain(label);
       const fileOverflow = await view.openMore('file');
       expect(fileOverflow).toEqual(['e2ee.recovery.replace', 'e2ee.recovery.restore']);
       expect(view.primary).toHaveLength(1);
@@ -936,20 +931,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('defaults file-only switch/add to one-step replace and shows file notice when switching to add', async () => {
-    const typeInput = async (testId: string, value: string) => {
-      const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          value
-        );
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    };
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     const replaceCalls: unknown[] = [];
     const view = await mount(
       {
@@ -1006,10 +987,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('warns about uncovered workspaces and defaults switch/add to add when uncovered is non-empty', async () => {
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     const view = await mount({
       hasVault: true,
       replaceable: true,
@@ -1033,20 +1010,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('prompts for password when continuing a password replacement and shows abandon-only for a shell vault', async () => {
-    const typeInput = async (testId: string, value: string) => {
-      const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          value
-        );
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    };
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     const continueCalls: unknown[] = [];
     const passwordReplacing = await mount(
       {
@@ -1097,6 +1060,41 @@ describe('recovery vault settings actions', () => {
       expect(shellReplacing.labels).toEqual(['e2ee.recovery.replaceAbandon']);
     } finally {
       shellReplacing.done();
+    }
+  });
+
+  it('keeps passkey restore directly visible on a fresh device with unknown passkey summary and hides it on non-PRF hosts', async () => {
+    const freshPasskey = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: null },
+      covered: [],
+      uncovered: [workspace('u1', { kind: 'notSet' })],
+    });
+    try {
+      expect(freshPasskey.text).toContain('e2ee.recovery.activeMethodTitle');
+      expect(freshPasskey.labels).toContain('e2ee.recovery.restorePasskey');
+      expect(freshPasskey.primary).toEqual(['e2ee.recovery.restorePasskey']);
+    } finally {
+      freshPasskey.done();
+    }
+
+    const nonPrf = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+        covered: [],
+        uncovered: [workspace('u1', { kind: 'notSet' })],
+      },
+      { 'e2ee.recoveryPasskeyAvailable': () => false }
+    );
+    try {
+      expect(nonPrf.labels).not.toContain('e2ee.recovery.restorePasskey');
+    } finally {
+      nonPrf.done();
     }
   });
 });

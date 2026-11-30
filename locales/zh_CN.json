@@ -7360,7 +7360,7 @@
   "e2ee.recovery.switchTitleFile": "切换或添加恢复文件",
   "e2ee.recovery.switchDescription": "选择一步替换当前备份，或将此方式添加为额外的解锁方式。",
   "e2ee.recovery.switchChoiceReplaceTitle": "替换当前备份",
-  "e2ee.recovery.switchChoiceReplaceDesc": "使用新方式创建备份并停用旧备份，无需旧恢复文件。",
+  "e2ee.recovery.switchChoiceReplaceDesc": "使用新方式创建备份并停用旧备份。",
   "e2ee.recovery.switchChoiceAddTitle": "与当前方式并存添加",
   "e2ee.recovery.switchChoiceAddDesc": "保留现有备份，并为其增加一种新的解锁方式。",
   "e2ee.recovery.switchFileUnlockNotice": "添加到现有备份需要在下一步选择当前的 .lodyrecovery 文件。",
@@ -7368,5 +7368,6 @@
   "e2ee.recovery.switchReplaceSubmit": "替换备份",
   "e2ee.recovery.switchAddSubmit": "添加方式",
   "e2ee.recovery.switchAddContinueFile": "继续并选择文件…",
-  "e2ee.recovery.replacingShell": "上一次替换在新恢复方式保存完成前中断。放弃此次替换即可继续使用现有备份。"
+  "e2ee.recovery.replacingShell": "上一次替换在新恢复方式保存完成前中断。放弃此次替换即可继续使用现有备份。",
+  "e2ee.recovery.switchChoiceReplaceDescNoFile": "使用新方式创建备份并停用旧备份，无需旧恢复文件。"
 }
