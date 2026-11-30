@@ -17,7 +17,14 @@ and main caches the last value in the same file, so offline starts keep it; a
 cloud desktop that never received one follows the setting. Local builds make no
 such request. Otherwise either environment variable, when set, wins over the
 setting, for tests and development. A remote "disabled" that reaches a running
-native engine asks the user to restart. Main hands the result, with its source, to
+native engine asks the user to restart. The machine bug report carries a
+`native-engine.json` section (`native-diagnostics.ts`): the switch and its
+source, engine version and connection state, this process's host lifecycle
+counts and migration or write-back failures with their latest times, the
+host's hardening records, and per namespace the live transport requested and
+each remote's outbox counts, blocked rooms and open failures. It holds counts,
+times, states and opaque IDs only; never add key material, plaintext, tokens,
+URLs, room or writer IDs, or the engine's free-text errors. Main hands the result, with its source, to
 every CLI process it launches, so the daemon never disagrees with main until the
 next start. A change therefore applies after a restart; turning the switch off
 takes the write-back path below on that start. A standalone CLI reads only the

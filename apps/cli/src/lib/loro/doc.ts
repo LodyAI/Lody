@@ -405,6 +405,7 @@ import {
 import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 import type { CloudBillingPort, CloudStreamsTokenPort } from '@lody/platform';
+import { recordNativeEvent } from '@lody/shared/node/native-diagnostics';
 
 /**
  * A local SQLite flush that finishes under this budget is routine; only a
@@ -1396,7 +1397,13 @@ export class LoroDocumentManager {
           cliSqliteRepoStore.storageAdapter,
           cliSqliteRepoStore.dbPath,
           logger
-        );
+        ).catch((error: unknown) => {
+          recordNativeEvent('writeBackFailure');
+          logger.warn(
+            `[${workspaceId}] Native Workspace Meta write-back failed; retrying on next start: ${formatErrorMessage(error)}`
+          );
+          throw error;
+        });
       logger.debug(`[${workspaceId}] LoroRepo created in ${Date.now() - createRepoStartMs}ms`);
       // Presence is produced locally regardless of remote sync so local-first
       // renderers get machine/session liveness over the data plane; the cloud

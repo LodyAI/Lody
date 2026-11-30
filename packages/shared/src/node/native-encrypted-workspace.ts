@@ -20,6 +20,7 @@ import { fileLocksLegacy } from './file-lock';
 import { nativeFlockDocIds } from '../native-workspace-meta-ipc';
 import { getMachineFlockDocId } from '../machine-flock';
 import type { MachineId, WorkspaceId } from '../ids';
+import { recordNativeNamespace } from './native-diagnostics';
 
 /**
  * Connects one encrypted workspace's native namespace to its encrypted content
@@ -437,6 +438,7 @@ export async function attachNativeEncryptedWorkspace(
       enabled: mayWrite,
     });
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
+    recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
     if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
     if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});
     if (!closed && remoteConfigured)

@@ -22,6 +22,7 @@ import type {
 } from '@loro-dev/loro-repo-client';
 import { startDetachedProcessLegacy } from './process';
 import { getLodyDataDir } from './installation-profile';
+import { recordNativeEvent } from './native-diagnostics';
 import type { PlatformKind } from '../platform-kind';
 
 /**
@@ -271,6 +272,7 @@ async function openTransport(dataDir: string) {
  */
 function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
   const launcher = resolveLauncher();
+  recordNativeEvent('hostLaunch');
   startDetachedProcessLegacy({
     command: launcher.command,
     args: [...launcher.args, dataDir],
@@ -310,6 +312,9 @@ export interface NativeRepoConnection {
 
 const connections = new Map<string, Promise<NativeRepoConnection>>();
 
+/** This process's connection to `dataDir`'s host, if it already opened one. */
+export const existingNativeRepoConnection = (dataDir: string) => connections.get(dataDir);
+
 export function connectNativeRepo(options: {
   /** Resolved only when a host must be started. */
   launcher: () => NativeRepoHostLauncher;
@@ -334,10 +339,19 @@ export function connectNativeRepo(options: {
     const clientOptions = { reconnect, queueWhileReconnecting: false };
     await connectOrLaunch(dataDir, options.launcher).then((transport) => transport.close());
     const running = await readEngineEndpoint(dataDir).catch(() => undefined);
-    if (running && engineIsOlder(running)) launchHost(dataDir, options.launcher);
+    if (running && engineIsOlder(running)) {
+      recordNativeEvent('hostTakeover');
+      launchHost(dataDir, options.launcher);
+    }
     const client = await connectEngine(dataDir, clientOptions).catch(() => {
       launchHost(dataDir, options.launcher);
       return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+    });
+    let lost = false;
+    client.onConnectionStateChange((state) => {
+      if (state === 'reconnecting' && !lost) recordNativeEvent('hostDisconnect');
+      if (state === 'connected' && lost) recordNativeEvent('hostReconnect');
+      lost = state !== 'connected';
     });
     const connection: NativeRepoConnection = {
       client,
