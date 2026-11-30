@@ -34,8 +34,11 @@ The PR poller's presence read is guarded, because it runs from timers with no
 caller to catch for it; a failed read now means "nobody viewing".
 
 `startWasmHeapMonitor` logs `[wasm-heap]` at debug level every 10 minutes and
-warns once at 75% and 90% of 4 GiB. Before this, the `[event-loop]` lag line was
-the only memory record, and it can be hours apart.
+warns once at 75% and 90% of each configured Loro limit. Before this, the
+`[event-loop]` lag line was the only memory record, and it can be hours apart.
+The limits, the metrics compared with them, and the reaction to crossing them
+are owned by the
+[budget recovery note](2026-11-30-loro-wasm-budget-recovery.md).
 
 Every `getOrCreateSessionDoc` caller adopts the doc into
 `LoroDocumentManager.sessions`, but GC took its candidates from
@@ -49,9 +52,9 @@ cannot keep its agent process alive. An untracked doc is idle from its last
 hand-out and unloads with `preserveStatus`, because it never ran a turn here.
 GC's own goal check peeks at the cache, since opening would count as an access.
 
-The idle sweep also reads the heap size. Past 3 GiB it collects sessions idle
-for 2 minutes instead of 20, with the same eligibility checks. WebAssembly
-memory never shrinks, so this mode lasts until restart.
+The idle sweep also reads Loro's memory. Near either limit it collects sessions
+idle for 2 minutes instead of 20, with the same eligibility checks (see the
+budget recovery note for the thresholds).
 
 Opening and releasing a cached doc logs the cache size at debug level, and an
 open names its caller.
@@ -64,22 +67,20 @@ open names its caller.
   a newly created document still works. So the instance is partially poisoned,
   and a probe on a fresh document cannot detect it.
 - `process.memoryUsage().external` did not include WebAssembly memory on Node
-  26, although the reporter's Node 22 logs suggested it did. The heap size is
-  therefore read from the instance's `WebAssembly.Memory`. The CJS `nodejs`
-  entry, used by dev builds and tests, exposes it as `__wasm`. The production
-  bundle uses the `bundler` entry, which does not, so the bundle
-  (`__LODY_BUNDLED_LORO_WASM__`) imports `loro-crdt/bundler/loro_wasm_bg.wasm`.
-  vite-plugin-wasm instantiates that module once, so the import sees the same
-  memory. This required the `loro-crdt` alias in `apps/cli/vite.config.ts` to
-  match the bare specifier only.
+  26, although the reporter's Node 22 logs suggested it did. Since loro-crdt
+  1.19.1 the daemon reads `globalMemoryStats()`, which reports live heap and
+  linear memory in every package entry. (Correction: this replaced an earlier
+  read of the instance's `WebAssembly.Memory` through a production-only
+  `loro-crdt/bundler/loro_wasm_bg.wasm` import.)
 
 ## Alternatives
 
 - **Read same-machine Sessions transiently in MCP.** Rejected for now: each read
   would re-import a snapshot of up to 80 MiB, and `lody_session_list` reads up
   to 100 Sessions per call. Caching with idle collection keeps polling cheap.
-- **A byte cap on loaded documents.** Not possible yet: neither Loro nor the
-  WebAssembly memory reports live allocation, only the high-water size.
+- **A byte cap on loaded documents.** Not possible when this note was written:
+  the loro-crdt release then in use reported no live allocation. 1.19.1 added
+  a global budget, which the budget recovery note covers.
 - **Keep running and guard every Loro call.** Rejected: after a trap the
   affected documents stay broken and the heap stays full, so the next
   allocation traps again. A restart is the only state that is known good.
@@ -91,7 +92,7 @@ open names its caller.
 
 - `apps/cli/src/lib/loro/wasm-runtime-health.test.ts`: the latch, its sources,
   delivery of a fault recorded before installation, the live Loro memory
-  growing with document data, and the heap warnings.
+  statistics, and the heap warnings.
 - `apps/cli/src/lib/pr-poller/pr-poll-scheduler.test.ts` ("keeps polling when a
   trapped Loro instance…"): fails with an uncaught `RuntimeError` without the
   guard.
@@ -101,7 +102,8 @@ open names its caller.
   unloads Session docs that only a reader cached…"): a real manager and GC
   unload a reader-cached doc by its last hand-out. It fails when candidates
   come only from tracked sessions.
-- `apps/cli/src/lib/session-gc-manager.test.ts` ("shortens the idle timeout…").
+- `apps/cli/src/lib/session-gc-manager.test.ts` ("collects sessions idle for 2
+  minutes once either Loro metric nears its own ceiling").
 - Daemon reproduction (isolated `LODY_DATA_DIR`/`HOME`, dev build, local
   platform): four seeded Sessions with pending turns were dispatched to the
   managed Claude runtime (nine child processes). A `--import` preload then

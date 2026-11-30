@@ -42,6 +42,7 @@ import {
   type SessionLaunchConfig,
   type SessionMeta,
 } from './schema';
+import { isAntigravityQuotaDisabledEntryType } from './subscription-quota';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -1130,6 +1131,23 @@ export function applyProviderSetupCancellationToFlock(
   return true;
 }
 
+export function deleteProviderRateLimitRowsFromFlock(
+  flock: MachineFlockWritableFlock,
+  agentConfigId: AgentConfigId,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, { families: ['rateLimit'] });
+  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
+  if (rateLimitKeys.length === 0) {
+    return false;
+  }
+  for (const rateLimitKey of rateLimitKeys) {
+    flock.delete(rateLimitKey, nowMs);
+  }
+  flock.commit();
+  return true;
+}
+
 export function getMachineFlockRateLimits(rows: MachineFlockRowMap): Record<string, RateLimit> {
   const rateLimits: Record<string, RateLimit> = {};
   for (const row of Object.values(rows)) {
@@ -1138,6 +1156,7 @@ export function getMachineFlockRateLimits(rows: MachineFlockRowMap): Record<stri
     }
     const parsed = parseMachineFlockKey(row.key);
     if (!parsed || parsed.kind !== 'rateLimit') continue;
+    if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) continue;
     rateLimits[getRateLimitEntryKey(parsed.cliType, parsed.limitId, parsed.agentConfigId)] =
       row.value;
   }

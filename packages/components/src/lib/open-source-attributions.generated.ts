@@ -2643,7 +2643,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       homepage: 'https://streams.loro.dev',
       author: 'Loro Team',
       description: 'Stream-scoped Durable Streams client for TypeScript.',
-      versions: ['0.15.0'],
+      versions: ['0.16.0', '0.17.0'],
     },
     {
       id: 'pkg-loro-dev-streams-crdt-mit',
@@ -2654,7 +2654,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       homepage: 'https://streams.loro.dev',
       author: 'Loro Team',
       description: 'Transport/runtime layer for synchronizing CRDT state over Durable Streams.',
-      versions: ['0.24.0'],
+      versions: ['0.26.1'],
     },
     {
       id: 'pkg-lydell-node-pty-mit',
@@ -8879,7 +8879,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       license: 'MIT',
       homepage: 'https://github.com/loro-dev/loro-repo#readme',
       description: 'Draft TypeScript definitions for the LoroRepo orchestrator.',
-      versions: ['0.29.0'],
+      versions: ['0.29.1'],
     },
     {
       id: 'pkg-loro-websocket-mit',

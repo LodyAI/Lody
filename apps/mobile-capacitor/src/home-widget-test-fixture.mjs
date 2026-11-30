@@ -343,6 +343,7 @@ export async function createWidgetFixture({
       HANDLED_SHORTCUT_TOKEN_ERROR: sharedAuth.HANDLED_SHORTCUT_TOKEN_ERROR,
       hashAnalyticsId: (value) => value,
       normalizePersistedRateLimit: rateLimits.normalizePersistedRateLimit,
+      isAntigravityQuotaDisabledEntryType: subscriptionQuota.isAntigravityQuotaDisabledEntryType,
       isSubscriptionQuotaEligible: subscriptionQuota.isSubscriptionQuotaEligible,
       CODEX_SPARK_LIMIT_ID: schema.CODEX_SPARK_LIMIT_ID,
       parseRateLimitEntryKey: schema.parseRateLimitEntryKey,

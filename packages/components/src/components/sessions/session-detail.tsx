@@ -5,6 +5,7 @@ import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
 import { machineSupportsAndroidEmulatorProtocol } from '@lody/shared';
 import { copyTextToClipboard, writeTextToClipboard } from '@/lib/clipboard';
+import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { SessionHistoryAccessBoundary } from './session-history-access-boundary';
 import { useSessionForkCapabilities } from '@/hooks/use-session-fork-capabilities';
 import { requireWorkspaceFeature } from '@/lib/workspace-feature';
@@ -1593,6 +1594,7 @@ const SessionDetail = ({
   } | null>(null);
   const detailLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireDetailNotFoundOnce = useFireOncePerKey<SessionId>();
+  const fireDraftPaywallShownOnce = useFireOncePerKey();
 
   if (localStateSessionId !== sessionId) {
     const nextInitialTabState = getSessionDetailInitialTabState(sessionId, urlTab, {
@@ -3072,6 +3074,18 @@ const SessionDetail = ({
           error_message: error instanceof Error ? error.message : String(error),
         });
         if (error instanceof SessionCreateBillingError) {
+          const wallKind =
+            error.code === 'workspace_payment_required' ? 'checkout_pending' : 'free_session_limit';
+          if (
+            postHog &&
+            fireDraftPaywallShownOnce(`${currentWorkspaceId ?? 'unknown'}:${wallKind}`)
+          ) {
+            capturePaywallShown(
+              postHog,
+              wallKind,
+              error.code !== 'workspace_payment_required' && !hidesBillingUi
+            );
+          }
           if (error.code === 'workspace_payment_required') {
             toast.error(
               t(
@@ -3103,7 +3117,10 @@ const SessionDetail = ({
                 : {
                     action: {
                       label: t('sessions.freeTurnLimitUpgrade'),
-                      onClick: () => openSettings('billing'),
+                      onClick: () => {
+                        capturePaywallUpgradeClicked(postHog, 'free_session_limit');
+                        openSettings('billing');
+                      },
                     },
                   }),
             });

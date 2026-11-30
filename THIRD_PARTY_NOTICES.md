@@ -1221,10 +1221,10 @@ This list covers shipped production dependencies plus vendored third-party asset
 - `@loro-dev/sqlite-riverrun @ 0.3.0` — https://streams.loro.dev
   - Author: Loro Team
   - Description: Single-node SQLite-backed Durable Streams dev server for local CRDT development.
-- `@loro-dev/streams-client @ 0.15.0` — https://streams.loro.dev
+- `@loro-dev/streams-client @ 0.16.0, 0.17.0` — https://streams.loro.dev
   - Author: Loro Team
   - Description: Stream-scoped Durable Streams client for TypeScript.
-- `@loro-dev/streams-crdt @ 0.24.0` — https://streams.loro.dev
+- `@loro-dev/streams-crdt @ 0.26.1` — https://streams.loro.dev
   - Author: Loro Team
   - Description: Transport/runtime layer for synchronizing CRDT state over Durable Streams.
 - `@lydell/node-pty @ 1.2.0-beta.14` — https://github.com/lydell/node-pty#readme
@@ -2437,7 +2437,7 @@ This list covers shipped production dependencies plus vendored third-party asset
 - `loro-protocol @ 0.3.0` — https://github.com/loro-dev/protocol/tree/main/packages/loro-protocol
   - Author: Loro Team
   - Description: Compact binary wire protocol for collaborative CRDTs (Loro/Yjs), with encoders/decoders and bytes utilities
-- `loro-repo @ 0.29.0` — https://github.com/loro-dev/loro-repo#readme
+- `loro-repo @ 0.29.1` — https://github.com/loro-dev/loro-repo#readme
   - Description: Draft TypeScript definitions for the LoroRepo orchestrator.
 - `loro-websocket @ 0.6.2` — https://github.com/loro-dev/protocol/tree/main/packages/loro-websocket
   - Author: Loro Team

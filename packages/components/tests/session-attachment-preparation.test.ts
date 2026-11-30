@@ -884,3 +884,16 @@ it('fails a held edit visibly when its row was already sent or removed', async (
   expect(send.error).toBe('This message was already sent or removed, so the edit was not saved.');
   expect(f.queue()).toEqual([]);
 });
+
+it('formats attachment workspace admission errors on held sends instead of exposing raw codes', async () => {
+  const f = fixture();
+  upload.run = async () => {
+    throw new Error('attachment_workspace_mode_unverified');
+  };
+  f.pending.enqueue(send('unverified-bg', ['photo.png']));
+  const held = await failed(f.pending, 'unverified-bg');
+  expect(held.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.attachments[0]?.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.error).toBeTruthy();
+  expect(held.attachments[0]?.error).toBe(held.error);
+});

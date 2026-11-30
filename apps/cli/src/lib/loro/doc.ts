@@ -2,6 +2,7 @@ import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
+import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
@@ -72,6 +73,9 @@ import {
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   getMachineFlockAgentConfigs,
+  deleteProviderRateLimitRowsFromFlock,
+  isAntigravityQuotaDisabledEntryType,
+  isAntigravityQuotaDisabledProvider,
   isBuiltinAgentType,
   resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
@@ -2079,6 +2083,11 @@ export class LoroDocumentManager {
     this.pendingSessionDocs.set(sessionId, initPromise);
     try {
       return await initPromise;
+    } catch (error) {
+      // Opening imports and syncs the doc; a global-budget rejection here starts
+      // an immediate idle eviction pass so the caller's retry can fit.
+      reportIfLoroMemoryLimit(error);
+      throw error;
     } finally {
       this.pendingSessionDocs.delete(sessionId);
     }
@@ -4540,6 +4549,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     shouldWrite: () => boolean = () => true,
     expectedConfig?: AgentConfigMeta
   ): Promise<void> {
+    if (
+      isAntigravityQuotaDisabledEntryType(cliType) ||
+      (expectedConfig && isAntigravityQuotaDisabledProvider(expectedConfig))
+    ) {
+      return;
+    }
     if (!agentConfigId && !isBuiltinAgentType(cliType)) return;
     return this.enqueueRateLimitsUpdate(async () => {
       const limitId = ((limits as { limitId?: string }).limitId ?? cliType).trim() || cliType;
@@ -4594,6 +4609,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       name: model.name ?? model.modelId,
       description: model.description ?? undefined,
     }));
+    const isAntigravityQuotaDisabled = isAntigravityQuotaDisabledProvider({ cliType, agentType });
     const entry: AcpCapabilityCacheEntry = {
       cliType,
       agentType,
@@ -4609,7 +4625,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       acknowledgedSteer,
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
-      rateLimits: options.rateLimits,
+      rateLimits: isAntigravityQuotaDisabled ? undefined : options.rateLimits,
       sessionForkWorktree: sessionFork,
       modelReasoningEfforts:
         modelReasoningEfforts && Object.keys(modelReasoningEfforts).length > 0
@@ -4680,13 +4696,16 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       // and then miss on every later request, re-probing forever.
       !shouldRenewAcpCapabilityFetchTime(existing, entry.fetchedAt);
     options.signal?.throwIfAborted();
+    const staleRateLimitsCleared =
+      isAntigravityQuotaDisabled &&
+      deleteProviderRateLimitRowsFromFlock(handle.flock, configId, entry.fetchedAt);
     const changed =
       !capabilityUnchanged &&
       writeMachineFlockRowToFlock(handle.flock, {
         key: machineFlockKeys.acpCapability(configId),
         value: entry,
       });
-    if (changed || modelCapabilitiesChanged || modelAnswersChanged) {
+    if (changed || modelCapabilitiesChanged || modelAnswersChanged || staleRateLimitsCleared) {
       await this.repo.flush();
       if (this.markMachineFlockDirty) {
         this.markMachineFlockDirty('acp-capability-update');
