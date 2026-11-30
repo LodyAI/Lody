@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.118.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.117.1...lody-mobile-v0.118.0) (2026-11-30)
+
+
+### Bug Fixes
+
+* **ci:** build active simulator arch and extend simctl install timeout ([#3544](https://github.com/LodyAI/Lody/issues/3544)) ([970661c](https://github.com/LodyAI/Lody/commit/970661cca165e7982d029f998bdfdedb83ddf7f4))
+* **ci:** repair mobile startup checks for Nightly ([#3530](https://github.com/LodyAI/Lody/issues/3530)) ([141fff2](https://github.com/LodyAI/Lody/commit/141fff2af2a5c400372563c63872aeb72305bbb8))
+* **ci:** separate iOS simulator launch and readiness deadlines ([#3539](https://github.com/LodyAI/Lody/issues/3539)) ([bddd59b](https://github.com/LodyAI/Lody/commit/bddd59b3f2e8f8725a29c770e8eb861258f9e252))
+* **mobile:** avoid Date comparison in iOS widget snapshots ([#3579](https://github.com/LodyAI/Lody/issues/3579)) ([85c66d3](https://github.com/LodyAI/Lody/commit/85c66d34d0658449d928553096ef88218ff1cb20))
+
+
+### Performance
+
+* **ci:** offload mobile smoke web builds from xcode-27 to ubuntu-24.04 ([#3552](https://github.com/LodyAI/Lody/issues/3552)) ([1e57a3c](https://github.com/LodyAI/Lody/commit/1e57a3c2dc54472133807cc64dba495666759857))
+
 ## [0.117.1](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.117.0...lody-mobile-v0.117.1) (2026-11-28)
 
 
