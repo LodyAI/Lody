@@ -272,7 +272,7 @@ export function MobileNewChatSheetContent({
   const { t } = useTranslation();
   const sheet = presentation === 'sheet';
   const headerInset =
-    !sheet && isNativeAppShell() ? 'calc(3rem + var(--safe-area-top, 0px))' : '3rem';
+    !sheet ? 'calc(3rem + var(--safe-area-top, 0px))' : '3rem';
   return (
     <div {...withClassName(stylex.props(styles.root, sheet && styles.flexFill, xstyle), className)}>
       <Coordinator>
