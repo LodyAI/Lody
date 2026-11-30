@@ -1,12 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { Monitor, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import type {
   McpMachineReadinessState,
   OfficialMcpTemplate,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { Avatar } from '@lody/ui/avatar';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -43,7 +42,7 @@ export type OfficialMcpCardModel = {
   machines: OfficialMcpMachineState[];
 };
 
-const MAX_AVATARS = 4;
+const MAX_MACHINES = 4;
 
 const styles = stylex.create({
   grid: {
@@ -88,33 +87,36 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     cursor: 'pointer',
   },
-  stack: { display: 'flex', alignItems: 'center', paddingInlineStart: '4px' },
-  face: {
+  machines: { display: 'flex', alignItems: 'center', gap: '2px' },
+  machine: {
     position: 'relative',
     display: 'inline-flex',
-    marginInlineStart: '-4px',
-    borderRadius: '999px',
-    boxShadow: `0 0 0 2px ${material.groupFill}`,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '22px',
+    height: '22px',
+    borderRadius: '6px',
+    color: colors.secondaryLabel,
     cursor: 'default',
     outline: 'none',
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
   },
-  /** Earlier faces sit on top, so each status dot overlaps its neighbour instead of hiding. */
-  layer: (zIndex: number) => ({ zIndex }),
-  faceDim: { opacity: 0.4 },
-  badge: {
+  machineUnknown: { color: colors.tertiaryLabel, opacity: 0.55 },
+  machineGlyph: { width: '16px', height: '16px' },
+  dot: {
     position: 'absolute',
-    insetInlineEnd: '-1px',
-    insetBlockEnd: '-1px',
-    width: '7px',
-    height: '7px',
+    insetInlineEnd: '1px',
+    insetBlockEnd: '2px',
+    width: '6px',
+    height: '6px',
     borderRadius: '999px',
     boxShadow: `0 0 0 1.5px ${material.groupFill}`,
   },
-  badgeReady: { backgroundColor: colors.success },
-  badgeAttention: { backgroundColor: colors.warning },
-  badgeError: { backgroundColor: colors.destructive },
+  dotReady: { backgroundColor: colors.success },
+  dotAttention: { backgroundColor: colors.warning },
+  dotError: { backgroundColor: colors.destructive },
   more: {
-    marginInlineStart: '4px',
+    marginInlineStart: '2px',
     fontSize: uiText.footnoteSize,
     color: colors.tertiaryLabel,
   },
@@ -123,13 +125,6 @@ const styles = stylex.create({
   tip: { display: 'flex', flexDirection: 'column', gap: '2px', maxWidth: '280px' },
   tipHint: { opacity: 0.75 },
 });
-
-function stringToHue(value: string): number {
-  let hash = 0;
-  for (let index = 0; index < value.length; index += 1)
-    hash = ((hash << 5) - hash + value.charCodeAt(index)) | 0;
-  return Math.abs(hash) % 360;
-}
 
 export function OfficialMcpCatalog({
   cards,
@@ -278,7 +273,7 @@ export function OfficialMcpCard({
   );
 }
 
-/** The viewer's machines as overlapping faces; each names itself and its state on hover. */
+/** The viewer's machines side by side; each names itself and its state on hover or focus. */
 function MachineStack({
   machines,
   command,
@@ -288,11 +283,15 @@ function MachineStack({
 }) {
   const { t } = useTranslation();
   if (machines.length === 0) return null;
-  const shown = machines.slice(0, MAX_AVATARS);
-  const hidden = machines.slice(MAX_AVATARS);
+  const shown = machines.slice(0, MAX_MACHINES);
+  const hidden = machines.slice(MAX_MACHINES);
   return (
-    <span {...stylex.props(styles.stack)} aria-label={t('settings.mcp.official.machinesLabel')}>
-      {shown.map((machine, index) => (
+    <span
+      role="group"
+      {...stylex.props(styles.machines)}
+      aria-label={t('settings.mcp.official.machinesLabel')}
+    >
+      {shown.map((machine) => (
         <Tooltip.Root key={machine.id}>
           <Tooltip.Trigger
             render={
@@ -301,31 +300,21 @@ function MachineStack({
                 aria-label={`${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`}
                 data-machine-state={machine.state}
                 {...stylex.props(
-                  styles.face,
-                  styles.layer(shown.length - index),
-                  machine.state === 'unknown' && styles.faceDim
+                  styles.machine,
+                  machine.state === 'unknown' && styles.machineUnknown
                 )}
               >
-                <Avatar.Root size="small">
-                  <Avatar.Fallback
-                    style={{
-                      backgroundColor: `hsl(${stringToHue(machine.name)} 55% 50%)`,
-                      color: 'hsl(0 0% 100%)',
-                      fontWeight: 600,
-                    }}
-                  >
-                    {Array.from(machine.name.trim())[0]?.toUpperCase() ?? '?'}
-                  </Avatar.Fallback>
-                </Avatar.Root>
+                <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
                 {machine.state === 'unknown' ? null : (
                   <span
+                    aria-hidden="true"
                     {...stylex.props(
-                      styles.badge,
+                      styles.dot,
                       machine.state === 'ready'
-                        ? styles.badgeReady
+                        ? styles.dotReady
                         : machine.state === 'unavailable'
-                          ? styles.badgeError
-                          : styles.badgeAttention
+                          ? styles.dotError
+                          : styles.dotAttention
                     )}
                   />
                 )}
@@ -341,7 +330,16 @@ function MachineStack({
         <Tooltip.Root>
           <Tooltip.Trigger
             render={
-              <span tabIndex={0} {...stylex.props(styles.more)}>
+              <span
+                tabIndex={0}
+                aria-label={hidden
+                  .map(
+                    (machine) =>
+                      `${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`
+                  )
+                  .join(', ')}
+                {...stylex.props(styles.more)}
+              >
                 +{hidden.length}
               </span>
             }
@@ -439,7 +437,7 @@ function LocalAction({
     case 'unchecked':
       return (
         <Button type="button" size="small" variant="ghost" onClick={onCheck}>
-          {t('settings.mcp.official.check')}
+          {t('settings.mcp.authentication.check')}
         </Button>
       );
   }

@@ -503,6 +503,7 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(catalog.openExternal).not.toHaveBeenCalled();
     await act(async () => button('Authorize', dialog).click());
     expect(catalog.openExternal).toHaveBeenCalledWith('https://issuer.example/authorize?state=s1');
+    expect(card().textContent).toContain('Waiting for sign-in');
 
     const pasted = document.querySelector<HTMLInputElement>('input[id$="-callback"]');
     if (!pasted) throw new Error('Missing callback field');
