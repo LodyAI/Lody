@@ -749,15 +749,15 @@ describe('encrypted Prompt Shortcuts', () => {
           grant: async () => ({ ...grant, bucketId }),
         });
         await expect(sync.acquire(resource, false)).rejects.toThrow();
-        await expect(sync.acquire({ kind: 'body', bodyDocId: 'legacy' }, false)).rejects.toThrow(
-          'workspace resources'
-        );
+        await expect(
+          sync.acquire({ kind: 'body', bodyDocId: 'legacy' } as never, false)
+        ).rejects.toThrow('workspace resources');
         await expect(
           sync.acquire(
             {
               kind: 'index',
               domain: { workspaceId: 'ws-1', ownerUserId: 'user-1', visibility: 'workspace' },
-            },
+            } as never,
             false
           )
         ).rejects.toThrow('workspace resources');

@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { useAtomValue } from 'jotai';
 import type { LoroRepo } from 'loro-repo';
-import type { LoroStreamsWebSocketAuthContext } from '@lody/shared';
+import { createLoroStreamsWebSocketAuth } from '@lody/shared';
 import type { PromptShortcutRuntime, ShortcutRuntimeSnapshot } from '@lody/shared/prompt-shortcuts';
 import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/access';
 import { usePlatform, usePlatformSession } from '@lody/platform/react';
@@ -211,21 +211,14 @@ export function PromptShortcutProvider({
       )
         throw new Error('Shortcut identity changed');
     };
-    let lastWsToken: string | undefined;
     const webSocketAuth = workspaceGrantProvider
-      ? async (context: LoroStreamsWebSocketAuthContext) => {
-          const priorToken = context.previousToken ?? lastWsToken;
-          let token = (
+      ? createLoroStreamsWebSocketAuth(async ({ reason }) =>
+          (
             await workspaceGrantProvider({
-              forceRefresh: context.reason === 'reauth',
+              forceRefresh: reason === 'unauthorized',
             })
-          ).token;
-          if (context.reason === 'renew' && token === priorToken) {
-            token = (await workspaceGrantProvider({ forceRefresh: true })).token;
-          }
-          lastWsToken = token;
-          return token;
-        }
+          ).token
+        )
       : undefined;
     const opening = (async () => {
       await previousClose;

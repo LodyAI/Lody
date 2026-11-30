@@ -69,6 +69,7 @@ import {
   type WorkspaceCloseStage,
 } from './workspace-close-diagnostics';
 import {
+  createLoroStreamsWebSocketAuth,
   isLoroStreamsWebSocketEnabled,
   loroStreamsWebSocketOptions,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -2030,13 +2031,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           streamsWebSocketEnabled,
           streamsBaseUrl,
           workspaceId,
-          wsAuthCallback
-            ? async ({ reason, previousToken }) =>
-                await wsAuthCallback({
-                  reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                  previousToken,
-                })
-            : undefined
+          wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
         ),
         // The live transport for the RPC response stream is chosen per read by
         // the dispatcher's `LoroStreamsLiveModePolicy`, not by this static
@@ -3803,10 +3798,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (invalidateTokenProvider) {
       streamsTokenAbort?.abort();
       streamsTokenAbort = null;
-      streamsTokenProvider?.invalidate();
-      await streamsTokenProvider?.close();
-      streamsTokenProvider = null;
-      eagerSyncAuthCallback = null;
     }
     detachMetaRoomStatusListener?.();
     detachMetaRoomStatusListener = null;
@@ -3844,6 +3835,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
       await removeCloudTransport();
       transportAttached = false;
+    }
+    if (invalidateTokenProvider) {
+      streamsTokenProvider?.invalidate();
+      await streamsTokenProvider?.close();
+      streamsTokenProvider = null;
+      eagerSyncAuthCallback = null;
     }
     localLoroTransport = null;
     promptSuggestions.detachLocal();

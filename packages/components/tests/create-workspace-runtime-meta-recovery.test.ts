@@ -42,6 +42,7 @@ const mocks = vi.hoisted(() => {
     delete: metaCheckpointDelete,
   }));
   const tokenProviderInvalidate = vi.fn();
+  const tokenProviderClose = vi.fn(async () => {});
   const presenceStart = vi.fn();
   const presenceStop = vi.fn(async () => {});
   const streamsConnect = vi.fn(async () => undefined);
@@ -101,6 +102,7 @@ const mocks = vi.hoisted(() => {
     metaCheckpointDelete,
     getReplicaCheckpointStore,
     tokenProviderInvalidate,
+    tokenProviderClose,
     presenceStart,
     presenceStop,
     streamsConnect,
@@ -377,7 +379,7 @@ vi.mock('@lody/shared', async (importOriginal) => {
       return {
         getToken: mocks.tokenReady,
         invalidate: mocks.tokenProviderInvalidate,
-        close: async () => {},
+        close: mocks.tokenProviderClose,
         retryCleanup: async () => {},
         getGatewayBaseUrl: vi.fn(() => actual.DEFAULT_LORO_STREAMS_BASE_URL),
         getShardHostSuffix: vi.fn(() => undefined),
@@ -455,6 +457,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     mocks.metaCheckpointDelete.mockClear();
     mocks.getReplicaCheckpointStore.mockClear();
     mocks.tokenProviderInvalidate.mockClear();
+    mocks.tokenProviderClose.mockClear();
     mocks.presenceStart.mockClear();
     mocks.presenceStop.mockClear();
     mocks.streamsConnect.mockReset();
@@ -1704,6 +1707,30 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       previousToken: 'stale-token',
     });
 
-    await runtime.dispose();
+    await rpcOpts.webSocket!.auth!({ reason: 'renew', previousToken: 'streams-token' });
+    expect(mocks.authInvocations.slice(-2).map((entry) => entry.context)).toEqual([
+      { reason: 'request', previousToken: 'streams-token' },
+      { reason: 'unauthorized', previousToken: 'streams-token' },
+    ]);
+
+    const teardownOrder: string[] = [];
+    mocks.removeTransport.mockImplementation(async (id: string) => {
+      teardownOrder.push(`removeTransport:${id}`);
+    });
+    mocks.tokenProviderClose.mockImplementation(async () => {
+      teardownOrder.push('tokenProviderClose');
+    });
+    try {
+      await runtime.setAuthToken(null);
+      expect(teardownOrder).toEqual([
+        'removeTransport:local',
+        'removeTransport:cloud',
+        'tokenProviderClose',
+      ]);
+    } finally {
+      mocks.removeTransport.mockImplementation(async () => {});
+      mocks.tokenProviderClose.mockImplementation(async () => {});
+      await runtime.dispose();
+    }
   });
 });
