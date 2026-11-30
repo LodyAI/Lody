@@ -432,7 +432,6 @@ for (const { locale, triggerName, onlineName, mineName } of [
   });
 }
 
-
 test('persists the external PR preference across desktop and mobile settings', async ({ page }) => {
   await page.setViewportSize({ width: 1180, height: 800 });
   await page.goto(
