@@ -1766,4 +1766,70 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       await runtime.dispose();
     }
   });
+
+  it('passes verifyLive on visibility/online wake only when Streams WebSocket is enabled', async () => {
+    const emitOnline = () => {
+      for (const listener of windowListeners.get('online') ?? []) {
+        listener(new Event('online'));
+      }
+    };
+    const emitVisibilityWake = () => {
+      for (const listener of documentListeners.get('visibilitychange') ?? []) {
+        listener(new Event('visibilitychange'));
+      }
+    };
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const wsRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-ws-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: true,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+
+      mocks.reconnect.mockClear();
+      emitVisibilityWake();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+    } finally {
+      await wsRuntime.dispose();
+    }
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const httpRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-http-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: false,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+    } finally {
+      await httpRuntime.dispose();
+    }
+  });
 });

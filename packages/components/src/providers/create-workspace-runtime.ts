@@ -4914,10 +4914,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (initialMetaSyncFailed && !initialMetaSyncCompleted && !electronLocalDataPlane) {
           await restartDurableTransportForMetaSyncRecovery(reason);
         } else {
+          const verifyLive =
+            !electronLocalDataPlane &&
+            force &&
+            streamsWebSocketEnabled &&
+            (triggerReason === 'visibility-wake' || triggerReason === 'network-online');
           await repo.reconnect(
             electronLocalDataPlane
               ? { transportIds: ['local'], resetBackoff: force }
-              : { resetBackoff: force }
+              : { resetBackoff: force, ...(verifyLive ? { verifyLive: true } : {}) }
           );
           // A failed repo-level meta attach leaves no subscription for
           // repo.reconnect() to revive. Rejoin it through the same recovery
@@ -4984,7 +4989,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   if (electronLocalDataPlane && cloudPlaneEnabled) {
     const cloudRoomRecovery = createCloudRoomRecovery({
       listRooms: () => repo.transportRooms('cloud'),
-      reconnect: (force) => repo.reconnect({ transportIds: ['cloud'], resetBackoff: force }),
+      reconnect: (force, verifyLive) =>
+        repo.reconnect({
+          transportIds: ['cloud'],
+          resetBackoff: force,
+          ...(verifyLive ? { verifyLive: true } : {}),
+        }),
       isClosing: () => !!disposePromise,
       rejoin: (entry) => {
         // Timeout ends this wait, not SDK work. Disposal joins raw attempts.
@@ -5044,7 +5054,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               promptSuggestions.shouldRestartOnExternalWake()));
 
         if (force || durableProblemRooms.length > 0 || cloudMemberProblemRooms.length > 0) {
-          await cloudRoomRecovery.recover(force);
+          const verifyLive =
+            force &&
+            streamsWebSocketEnabled &&
+            (triggerReason === 'visibility-wake' || triggerReason === 'network-online');
+          await cloudRoomRecovery.recover(force, verifyLive ? { verifyLive: true } : undefined);
         }
         if (
           (restartPresence || restartMachineMonitor) &&
