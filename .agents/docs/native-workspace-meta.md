@@ -403,10 +403,40 @@ then, after the caller's content-open admission:
 
 Opening never waits on the network. The engine persists the remote, and each
 install (attach, refresh or reconnect) configures it until a content token is
-issued; offline edits stay queued meanwhile.
+issued; offline edits stay queued meanwhile. The host connection stays up while
+the network is down, so no reconnect follows the network's return. An
+unconfigured remote is therefore retried on its own backoff from 1 s, doubling to
+five minutes, until it is configured or the attachment closes. A refresh restarts
+the backoff.
+
+The engine answers reads from its local copy, so a room only another device wrote
+reads empty until something pulls it. Once the remote is configured, the
+attachment holds room interest in Meta, the Workspace Flock, the Schedule registry
+and (on the daemon) its own Machine Flock (`nativeLiveRooms`), which keeps them
+replicated while nothing observes them. Every other room is pulled on its first read
+(`syncNativeColdRooms`), bounded at 5 s:
+
+- the first observation of a Meta, Flock or Loro room in a process, before its
+  first snapshot, after which the live observation keeps it current;
+- every remote Session port (`createNativeRemoteHistoryPort`), because the daemon's
+  idle reader has no observation.
+
+A failed or timed-out pull reads local state and is retried by the next read. So
+loro-repo's `firstSyncedWithRemote`, which an external owner resolves on open,
+follows a pull attempt rather than an empty local room. An offline cold read
+still sees only local state.
 
 The keyring and snapshot policy live in engine memory, so they are reinstalled on
-every reconnect (host restart or build handoff). `refresh()` reruns the install
+every reconnect (host restart or build handoff). Until that reinstall, the engine refuses
+a local write to an encrypted room that names this process's writer
+(`WRITER_NOT_BOUND`), because only the connection that installed a seed may write
+as it. The attachment therefore tracks whether its writer is bound
+(`setNativeWriterState`). Every write that names the writer goes through
+`withNativeWriter`: it waits, bounded at 30 s, until the writer is bound, and on a
+`WRITER_NOT_BOUND` refusal it waits for the next install and writes again. A
+streamed turn or a renderer patch in a host-restart window therefore lands once
+the seed is back, instead of failing. A read-only or retired writer has no seed to
+wait for and fails at once. `refresh()` reruns the install
 for the Spec's notification table. Daemon and main share the namespace, and each
 installs its own writer. The engine seals a writer's rows only for the connection
 that installed its seed (K1), so every local write names this process's writer
@@ -496,6 +526,15 @@ legacy path, so the switch never blocks opening a workspace.
 Each client and namespace registers one token provider, because the client
 replays registrations and cannot remove one. It serves the current attachment's
 tokens, and a closed attachment (an account switch or a wipe) serves none.
+The engine asks the matching connections in rank order, and a provider that fails
+(throws, drops or times out) passes the request to the next one (loro-repo
+#350). A closed attachment's provider throws, and a revoked device's token request
+fails with its revoked credential, so another process on the same host still
+serves the namespace. The client sends one rule per connection, the union of its
+domains at its highest priority, so a role change cannot lower a registered
+priority. That only matters when two different members share one host and one is
+downgraded: the personal device and machine identity of one installation
+normally belong to the same member and change role together.
 
 Limits: an encrypted namespace does not import the legacy local store. It
 bootstraps from the cloud, because re-uploading imported state would sign
