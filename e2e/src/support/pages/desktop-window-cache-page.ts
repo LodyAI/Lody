@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test';
+import { appUsesNativeWorkspaceMeta } from '../electron-harness.js';
 
 const REPO_DB_PREFIX = 'lody-loro-repo-db-';
 
@@ -29,7 +30,7 @@ export class DesktopWindowCachePage {
     const auxiliaryPage = this.requireAuxiliaryPage();
     await expect(auxiliaryPage.locator('#chat-prompt')).toBeEditable({ timeout: 60_000 });
 
-    const native = process.env.LODY_NATIVE_WORKSPACE_META === '1';
+    const native = appUsesNativeWorkspaceMeta();
     await expect
       .poll(
         async () => {

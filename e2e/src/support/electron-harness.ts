@@ -159,6 +159,23 @@ function readAppConfig(): AppConfig {
   return { env, args };
 }
 
+/**
+ * A variable as the app under test is launched with it: `LODY_E2E_APP_CONFIG`'s
+ * `env` wins over the inherited allowlist, as in `launch`. Steps that depend on
+ * the app's mode read it here, never from this test process's own environment,
+ * which a run may set differently.
+ */
+export function appLaunchEnv(name: string): string | undefined {
+  const configured = readAppConfig().env[name];
+  if (configured !== undefined) return configured;
+  return (INHERITED_ENV_ALLOWLIST as readonly string[]).includes(name)
+    ? process.env[name]
+    : undefined;
+}
+
+/** Whether the app under test runs native Workspace Meta. */
+export const appUsesNativeWorkspaceMeta = () => appLaunchEnv('LODY_NATIVE_WORKSPACE_META') === '1';
+
 export class ElectronHarness {
   app: ElectronApplication | null = null;
   page: Page | null = null;
