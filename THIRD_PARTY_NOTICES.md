@@ -8,7 +8,7 @@ This list covers shipped production dependencies plus vendored third-party asset
 
 ## Summary
 
-- Bundled assets: 16
+- Bundled assets: 20
 - Production dependencies: 1232
 - Unique license expressions: 25
 
@@ -28,6 +28,13 @@ This list covers shipped production dependencies plus vendored third-party asset
 - Assets: Catppuccin Mocha, Catppuccin Macchiato, Catppuccin Frappé, Catppuccin Latte
 - Notice file: `packages/components/src/lib/vscode-theme/bundled/themes/catppuccin/LICENSE`
 - Notes: Bundled VSCode color themes.
+### Context7
+- License: MIT
+- Author: Upstash, Inc.
+- Source: https://github.com/upstash/context7
+- Assets: Context7 icon
+- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/context7-LICENSE`
+- Notes: Official MCP catalog logo (inlined SVG).
 ### curve25519-dalek and subtle
 - License: BSD-3-Clause
 - Author: Isis Lovecruft, Henry de Valence and dalek-cryptography contributors
@@ -49,6 +56,13 @@ This list covers shipped production dependencies plus vendored third-party asset
 - Assets: GitHub Light Default, GitHub Dark Default
 - Notice file: `packages/components/src/lib/vscode-theme/bundled/themes/github/LICENSE`
 - Notes: Bundled VSCode color themes.
+### Lobe Icons
+- License: MIT
+- Author: LobeHub
+- Source: https://github.com/lobehub/lobe-icons
+- Assets: Cloudflare, Microsoft
+- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/lobe-icons-LICENSE`
+- Notes: Official MCP catalog logos (inlined SVG paths).
 ### Night Owl
 - License: MIT
 - Author: Sarah Drasner
@@ -63,6 +77,13 @@ This list covers shipped production dependencies plus vendored third-party asset
 - Assets: One Dark Pro
 - Notice file: `packages/components/src/lib/vscode-theme/bundled/themes/one-dark-pro/LICENSE.txt`
 - Notes: Bundled VSCode color theme.
+### Playwright logo (playwright.dev)
+- License: CC-BY-4.0
+- Author: Microsoft Corporation
+- Source: https://github.com/microsoft/playwright.dev
+- Assets: Playwright logo
+- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/playwright-dev-LICENSE`
+- Notes: Official MCP catalog logo (inlined SVG). Unmodified paths, resized for display.
 ### Rosé Pine
 - License: MIT
 - Author: Rosé Pine
@@ -77,6 +98,13 @@ This list covers shipped production dependencies plus vendored third-party asset
 - Assets: sha2 0.10.9, digest 0.10.7, block-buffer 0.10.4, crypto-common 0.1.7, cpufeatures 0.2.17, generic-array 0.14.7, typenum 1.20.1, cfg-if 1.0.5
 - Notice file: `packages/e2ee-core/wasm/ed25519-strict/licenses/MIT.txt`
 - Notes: Compiled into the strict Ed25519 WebAssembly verifier of @lody/e2ee-core.
+### Simple Icons
+- License: CC0-1.0
+- Author: Simple Icons Collaborators
+- Source: https://github.com/simple-icons/simple-icons
+- Assets: Linear, Sentry, Notion, Supabase, GitHub
+- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/simple-icons-LICENSE.md`
+- Notes: Official MCP catalog logos (inlined SVG paths).
 ### Tokyo Night
 - License: MIT
 - Author: Enkia

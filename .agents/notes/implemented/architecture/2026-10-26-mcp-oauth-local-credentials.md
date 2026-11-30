@@ -76,8 +76,10 @@ Browser codes/verifiers remain attempt-local; UI status contains no tokens.
 The official catalog ([templates](../../../../packages/shared/src/official-mcp-catalog.ts))
 seeds ordinary catalog rows, so sessions, defaults and authorization need no template
 awareness. Rows carry no template id; Settings and `lody_catalog` recognise an entry by its
-HTTPS host and path or stdio package. Icons are inline monogram SVGs, so the catalog makes
-no network request in local-only builds.
+HTTPS host and path or stdio package. Logos are inlined SVG paths from licensed sources
+(listed in THIRD_PARTY_NOTICES.md), so the catalog makes no network request in local-only
+builds; DeepWiki has no licensed mark yet and keeps a monogram. Cards show the viewer's
+machines as an avatar stack whose hover names each machine and its state.
 
 Machines without a reachable browser keep the same attempt, PKCE verifier and state. The
 loopback listener still runs; a `complete` action takes the browser's final

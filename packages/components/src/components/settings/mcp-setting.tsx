@@ -46,6 +46,7 @@ import {
   OfficialMcpCatalog,
   type OfficialMcpCardModel,
   type OfficialMcpLocalState,
+  type OfficialMcpMachineState,
 } from './mcp-official-catalog';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
@@ -324,26 +325,44 @@ export function McpSetting() {
     if (observed?.state === 'authorization_required') return { kind: 'authorization_required' };
     return { kind: 'unchecked' };
   };
+  /** This machine's face follows what this window just saw, ahead of its Flock row. */
+  const machineStates = (
+    entry: WorkspaceMcpServerMeta,
+    local: OfficialMcpLocalState
+  ): OfficialMcpMachineState[] =>
+    ownMachines.map((machine) => {
+      const observed = currentMcpMachineReadiness(
+        entry,
+        getMachineFlockMcpReadiness(readinessRows.get(machine.id) ?? {}).get(entry.id)
+      );
+      const isLocal = machine.id === localMachineId;
+      const live: Pick<OfficialMcpMachineState, 'state' | 'toolCount'> | undefined = !isLocal
+        ? undefined
+        : local.kind === 'ready'
+          ? { state: 'ready', toolCount: local.toolCount }
+          : local.kind === 'authorization_required'
+            ? { state: 'authorization_required' }
+            : local.kind === 'failed'
+              ? { state: 'unavailable' }
+              : undefined;
+      const state = live?.state ?? observed?.state ?? 'unknown';
+      const toolCount = live ? live.toolCount : observed?.toolCount;
+      return {
+        id: machine.id,
+        name: machine.name,
+        state,
+        ...(toolCount !== undefined ? { toolCount } : {}),
+        ...(isLocal ? { local: true } : {}),
+      };
+    });
   const cards: OfficialMcpCardModel[] = OFFICIAL_MCP_TEMPLATES.map((template) => {
     const entry = cardEntries.get(template.id);
+    const local: OfficialMcpLocalState = entry ? localState(entry) : { kind: 'unchecked' };
     return {
       template,
       ...(entry ? { entry } : {}),
-      local: entry ? localState(entry) : { kind: 'unchecked' },
-      machines: entry
-        ? ownMachines.map((machine) => {
-            const observed = currentMcpMachineReadiness(
-              entry,
-              getMachineFlockMcpReadiness(readinessRows.get(machine.id) ?? {}).get(entry.id)
-            );
-            return {
-              id: machine.id,
-              name: machine.name,
-              state: observed?.state ?? 'unknown',
-              ...(observed?.toolCount !== undefined ? { toolCount: observed.toolCount } : {}),
-            };
-          })
-        : [],
+      local,
+      machines: entry ? machineStates(entry, local) : [],
     };
   });
   const addFromTemplate = (template: OfficialMcpTemplate) => {

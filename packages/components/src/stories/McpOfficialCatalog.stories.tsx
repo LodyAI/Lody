@@ -40,6 +40,7 @@ const added = (
 const laptop = (state: OfficialMcpMachineState['state'], toolCount?: number) => ({
   id: 'laptop',
   name: 'Laptop',
+  local: true,
   state,
   ...(toolCount !== undefined ? { toolCount } : {}),
 });
@@ -62,6 +63,9 @@ const cards: OfficialMcpCardModel[] = OFFICIAL_MCP_TEMPLATES.map((entry) => {
       return added('linear', { kind: 'ready', toolCount: 23 }, [
         laptop('ready', 23),
         server('authorization_required'),
+        { id: 'studio', name: 'Studio Mac', state: 'ready', toolCount: 23 },
+        { id: 'devbox', name: 'Devbox', state: 'unknown' },
+        { id: 'ci', name: 'CI runner', state: 'unavailable' },
       ]);
     case 'notion':
       return added('notion', { kind: 'authorization_required' }, [

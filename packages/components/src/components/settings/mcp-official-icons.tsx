@@ -1,17 +1,37 @@
+import * as stylex from '@stylexjs/stylex';
 import type { OfficialMcpTemplateId } from '@lody/shared';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner } from '@lody/ui/tokens/scales.stylex';
+import { OFFICIAL_MCP_MARKS } from './mcp-official-marks';
 
-const MARKS: Record<OfficialMcpTemplateId, { fill: string; ink: string; glyph: string }> = {
-  context7: { fill: '#00C98D', ink: '#04281C', glyph: 'C7' },
-  deepwiki: { fill: '#3B5BDB', ink: '#FFFFFF', glyph: 'DW' },
-  'microsoft-learn': { fill: '#0078D4', ink: '#FFFFFF', glyph: 'ML' },
-  'cloudflare-docs': { fill: '#F38020', ink: '#2B1200', glyph: 'CF' },
-  linear: { fill: '#5E6AD2', ink: '#FFFFFF', glyph: 'Li' },
-  sentry: { fill: '#362D59', ink: '#FFFFFF', glyph: 'Se' },
-  notion: { fill: '#191919', ink: '#FFFFFF', glyph: 'N' },
-  supabase: { fill: '#3ECF8E', ink: '#0B2A1C', glyph: 'Sb' },
-  github: { fill: '#24292F', ink: '#FFFFFF', glyph: 'GH' },
-  playwright: { fill: '#2EAD33', ink: '#FFFFFF', glyph: 'Pw' },
-};
+const styles = stylex.create({
+  tile: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: '8px',
+    cornerShape: corner.shape,
+    overflow: 'hidden',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 6%)`,
+    color: colors.label,
+  },
+  bleed: { backgroundColor: 'transparent' },
+  size: (size: number) => ({ width: `${size}px`, height: `${size}px` }),
+  monogram: {
+    backgroundColor: '#3B5BDB',
+    color: '#FFFFFF',
+    fontWeight: 650,
+    letterSpacing: '-0.02em',
+  },
+  monogramText: (size: number) => ({ fontSize: `${Math.round(size * 0.4)}px` }),
+});
+
+/** Marks that already are a full tile are drawn edge to edge rather than inset. */
+const FULL_BLEED: ReadonlySet<OfficialMcpTemplateId> = new Set(['context7']);
+
+/** Services without a mark in a licensed source keep a monogram. */
+const MONOGRAMS: Partial<Record<OfficialMcpTemplateId, string>> = { deepwiki: 'DW' };
 
 export function OfficialMcpIcon({
   templateId,
@@ -20,24 +40,43 @@ export function OfficialMcpIcon({
   templateId: OfficialMcpTemplateId;
   size?: number;
 }) {
-  const mark = MARKS[templateId];
-  const fontSize = mark.glyph.length > 1 ? 12.5 : 16;
-  return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <rect width="32" height="32" rx="8" fill={mark.fill} />
-      <text
-        x="16"
-        y="16"
-        dy="0.36em"
-        textAnchor="middle"
-        fill={mark.ink}
-        fontSize={fontSize}
-        fontWeight={650}
-        fontFamily="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif"
-        letterSpacing="-0.3"
+  const mark = OFFICIAL_MCP_MARKS[templateId];
+  if (!mark)
+    return (
+      <span
+        aria-hidden="true"
+        {...stylex.props(
+          styles.tile,
+          styles.size(size),
+          styles.monogram,
+          styles.monogramText(size)
+        )}
       >
-        {mark.glyph}
-      </text>
-    </svg>
+        {MONOGRAMS[templateId] ?? templateId.slice(0, 2).toUpperCase()}
+      </span>
+    );
+  const bleed = FULL_BLEED.has(templateId);
+  const inner = bleed ? size : Math.round(size * 0.62);
+  return (
+    <span
+      aria-hidden="true"
+      {...stylex.props(styles.tile, styles.size(size), bleed && styles.bleed)}
+    >
+      <svg width={inner} height={inner} viewBox={mark.viewBox} focusable="false">
+        {mark.shapes.map((shape, index) =>
+          shape.kind === 'rect' ? (
+            <rect
+              key={index}
+              width={shape.width}
+              height={shape.height}
+              rx={shape.rx}
+              fill={shape.fill}
+            />
+          ) : (
+            <path key={index} d={shape.d} fill={shape.fill} />
+          )
+        )}
+      </svg>
+    </span>
   );
 }

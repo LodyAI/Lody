@@ -523,8 +523,16 @@ it('adds an official sign-in service from its card and finishes a remote browser
     await act(async () => button('Close').click());
 
     expect(card().getAttribute('data-added')).toBe('true');
-    expect(card().textContent).toContain('Ready on this machine · 1 tool');
-    expect(card().textContent).toContain('Ready on 1 of 2 of your machines');
+    expect(card().textContent).toContain('1 tool');
+    expect(
+      [...card().querySelectorAll('[data-machine-state]')].map((face) => [
+        face.getAttribute('aria-label'),
+        face.getAttribute('data-machine-state'),
+      ])
+    ).toEqual([
+      ['Build server: ready', 'ready'],
+      ['Laptop: ready', 'ready'],
+    ]);
     expect(JSON.stringify(sharedWrites)).not.toContain('state=s1');
   } finally {
     await act(async () => root.unmount());
