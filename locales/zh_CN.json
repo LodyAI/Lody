@@ -7125,7 +7125,6 @@
   "projectMode.board.adjustTask": "调整",
   "projectMode.board.adjustPromptPrefix": "关于任务 {{task}}：",
   "projectMode.board.markDone": "完成",
-  "projectMode.board.completeStandalonePrompt": "将任务 {{task}} 标记为已完成。",
   "projectMode.board.prMergedShort": "已合并",
   "projectMode.board.prConflictShort": "有冲突",
   "projectMode.board.ciFailShort": "CI 失败",

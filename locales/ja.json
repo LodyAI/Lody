@@ -7326,7 +7326,6 @@
   "projectMode.board.adjustTask": "調整",
   "projectMode.board.adjustPromptPrefix": "{{task}} について: ",
   "projectMode.board.markDone": "完了",
-  "projectMode.board.completeStandalonePrompt": "{{task}} を完了としてマークしてください。",
   "projectMode.board.prMergedShort": "マージ済み",
   "projectMode.board.prConflictShort": "コンフリクト",
   "projectMode.board.ciFailShort": "CI 失敗",

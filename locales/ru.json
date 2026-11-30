@@ -7466,7 +7466,6 @@
   "projectMode.board.adjustTask": "Скорректировать",
   "projectMode.board.adjustPromptPrefix": "По задаче {{task}}: ",
   "projectMode.board.markDone": "Готово",
-  "projectMode.board.completeStandalonePrompt": "Отметить {{task}} как выполненную.",
   "projectMode.board.prMergedShort": "Слит",
   "projectMode.board.prConflictShort": "Конфликт",
   "projectMode.board.ciFailShort": "Сбой CI",

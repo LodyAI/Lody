@@ -30,6 +30,7 @@ import { useTranslation } from 'react-i18next';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { allSessionsIncludingArchivedAtom } from '@/atoms/doc-meta';
+import { activeWorkspaceRuntimeAtom, type SessionDocDraft } from '@/atoms/runtime';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { buildChildSessionsByParent } from '@/components/sessions/session-list-rows';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
@@ -467,6 +468,38 @@ export function useAcceptCoordinatorTasks(): (sessionIds: readonly string[]) => 
   );
 }
 
+/**
+ * A standalone task (no member conversation) is finished on the coordinator's
+ * own work-item row, so marking it done is a local write the coordinator reads
+ * in its next project delta, never a message that wakes it.
+ */
+export function useCompleteStandaloneWorkItem(
+  coordinatorSessionId: string | null
+): (workItemId: string) => void {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { t } = useTranslation();
+  return useCallback(
+    (workItemId) => {
+      if (!runtime || !coordinatorSessionId) return;
+      const doneAt = getServerNow();
+      void runtime.sendResources
+        .withSessionStore(coordinatorSessionId as SessionId, (store) => {
+          store.setState((draft: SessionDocDraft) => {
+            const item = draft.workItems?.[workItemId];
+            if (!item) return;
+            item.stage = 'done';
+            item.acceptedAt = doneAt;
+            item.updatedAt = doneAt;
+          });
+        })
+        .catch(() => {
+          toast.error(t('projectMode.board.acceptFailed', 'Could not accept the task'));
+        });
+    },
+    [coordinatorSessionId, runtime, t]
+  );
+}
+
 function useProjectBoardDataInternal(
   coordinatorSessionId: string | null,
   project: CoordinatorProjectKey | null,
@@ -618,6 +651,7 @@ export function ProjectBoard({
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const board = useProjectBoardData(coordinatorSessionId, project);
   const acceptTasks = useAcceptCoordinatorTasks();
+  const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);
 
   const handleOpen = useCallback(
     (sessionId: string) => {
@@ -650,6 +684,7 @@ export function ProjectBoard({
       onOpenSession={handleOpen}
       onOpenPr={onOpenPr}
       onAcceptTasks={acceptTasks}
+      onCompleteStandalone={coordinatorSessionId ? completeStandalone : undefined}
       onSendCoordinatorPrompt={onSendCoordinatorPrompt}
       onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
       hideTitle={hideTitle}
@@ -664,6 +699,7 @@ export function ProjectBoardView({
   onOpenSession,
   onOpenPr,
   onAcceptTasks,
+  onCompleteStandalone,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
   hideTitle = false,
@@ -674,6 +710,8 @@ export function ProjectBoardView({
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   /** Marks finished tasks as reviewed; omitted where accepting is not offered. */
   onAcceptTasks?: (sessionIds: readonly string[]) => void;
+  /** Marks a standalone task (no conversation) done on the coordinator's work-item row. */
+  onCompleteStandalone?: (workItemId: string) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
   onPrefillCoordinatorPrompt?: (prompt: string) => void;
   hideTitle?: boolean;
@@ -785,6 +823,7 @@ export function ProjectBoardView({
                     onOpenSession={onOpenSession}
                     onOpenPr={onOpenPr}
                     onAcceptTasks={onAcceptTasks}
+                    onCompleteStandalone={onCompleteStandalone}
                     onSendCoordinatorPrompt={onSendCoordinatorPrompt}
                     onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
                   />
@@ -845,6 +884,7 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   onOpenSession,
   onOpenPr,
   onAcceptTasks,
+  onCompleteStandalone,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
 }: {
@@ -853,6 +893,7 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   onOpenSession: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   onAcceptTasks?: (sessionIds: readonly string[]) => void;
+  onCompleteStandalone?: (workItemId: string) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
   onPrefillCoordinatorPrompt?: (prompt: string) => void;
 }) {
@@ -894,13 +935,6 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     );
   };
 
-  const handleCompleteStandalone = () => {
-    onSendCoordinatorPrompt?.(
-      t('projectMode.board.completeStandalonePrompt', 'Mark {{task}} as done.', {
-        task: taskRefLabel,
-      })
-    );
-  };
 
   const statusGlyph =
     row.bucket === 'needsYou' ? (
@@ -936,8 +970,12 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
             <Check size={11} aria-hidden="true" />
             {t('projectMode.board.accept', 'Accept')}
           </Button>
-        ) : row.isStandalone && onSendCoordinatorPrompt ? (
-          <Button size="mini" variant="secondary" onClick={handleCompleteStandalone}>
+        ) : row.isStandalone && onCompleteStandalone ? (
+          <Button
+            size="mini"
+            variant="secondary"
+            onClick={() => onCompleteStandalone(row.workItemId)}
+          >
             <Check size={11} aria-hidden="true" />
             {t('projectMode.board.markDone', 'Done')}
           </Button>
@@ -958,7 +996,7 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     (!isProposed &&
       row.bucket === 'review' &&
       ((row.members.length > 0 && Boolean(onAcceptTasks)) ||
-        (row.isStandalone && Boolean(onSendCoordinatorPrompt))));
+        (row.isStandalone && Boolean(onCompleteStandalone))));
 
   return (
     <article

@@ -7326,7 +7326,6 @@
   "projectMode.board.adjustTask": "조정",
   "projectMode.board.adjustPromptPrefix": "{{task}} 관련: ",
   "projectMode.board.markDone": "완료",
-  "projectMode.board.completeStandalonePrompt": "{{task}} 작업을 완료로 표시해 주세요.",
   "projectMode.board.prMergedShort": "병합됨",
   "projectMode.board.prConflictShort": "충돌",
   "projectMode.board.ciFailShort": "CI 실패",

@@ -7125,7 +7125,6 @@
   "projectMode.board.adjustTask": "Adjust",
   "projectMode.board.adjustPromptPrefix": "About {{task}}: ",
   "projectMode.board.markDone": "Done",
-  "projectMode.board.completeStandalonePrompt": "Mark {{task}} as done.",
   "projectMode.board.prMergedShort": "Merged",
   "projectMode.board.prConflictShort": "Conflict",
   "projectMode.board.ciFailShort": "CI failed",

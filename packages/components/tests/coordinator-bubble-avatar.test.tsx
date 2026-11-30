@@ -317,6 +317,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     const sentPrompts: string[] = [];
     const prefilledPrompts: string[] = [];
     const openedSessions: string[] = [];
+    const completedWorkItems: string[] = [];
     const prs = [
       {
         url: 'https://github.com/LodyAI/Lody/pull/3270',
@@ -406,6 +407,29 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             working: [],
             review: [
               {
+                workItemId: 'wi-standalone-done',
+                workItemTitle: '整理发布说明',
+                stage: 'review',
+                summary: '发布说明草稿已经写好。',
+                progressNote: null,
+                pendingAction: null,
+                isStandalone: true,
+                collaborationMode: 'delegated',
+                externalRefs: [],
+                members: [],
+                session: null,
+                bucket: 'review',
+                taskNumber: 3,
+                createdManually: false,
+                isWorking: false,
+                isWaitingPermission: false,
+                hasUnreadMessages: false,
+                sendState: null,
+                latestMessageAt: Date.parse('2026-11-24T06:10:00.000Z'),
+                pullRequest: null,
+                pullRequests: [],
+              },
+              {
                 workItemId: 'sess-multi-pr',
                 workItemTitle: '多仓库协议统一升级',
                 stage: 'review',
@@ -448,6 +472,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
           onSendCoordinatorPrompt: (prompt) => sentPrompts.push(prompt),
           onPrefillCoordinatorPrompt: (prompt) => prefilledPrompts.push(prompt),
           onAcceptTasks: () => undefined,
+          onCompleteStandalone: (id) => completedWorkItems.push(id),
         })
       );
     });
@@ -483,6 +508,16 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       reviewTitle!.click();
     });
     expect(openedSessions).toEqual(['sess-multi-pr']);
+
+    const standaloneCard = container!.querySelector('[data-project-task-card="wi-standalone-done"]');
+    const doneBtn = Array.from(standaloneCard!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('完成')
+    );
+    await act(async () => {
+      doneBtn!.click();
+    });
+    expect(completedWorkItems).toEqual(['wi-standalone-done']);
+    expect(sentPrompts).toHaveLength(1);
   });
 
   it('opens the Coordinator Triggers & Integrations Hub with rounded brand cards and GitHub configurator', async () => {
