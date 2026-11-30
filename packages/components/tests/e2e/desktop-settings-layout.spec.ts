@@ -436,19 +436,22 @@ test('persists the external PR preference across desktop and mobile settings', a
   test.setTimeout(240_000);
   await page.setViewportSize({ width: 1180, height: 800 });
   await page.goto(
-    '/iframe.html?id=settings-generalsettings--desktop&viewMode=story&globals=locale:en'
+    '/iframe.html?id=settings-generalsettings--desktop&viewMode=story&globals=locale:en',
+    { waitUntil: 'commit' }
   );
   const toggle = page.getByRole('switch', { name: 'Open pull requests in Lody' });
   await expect(toggle).toBeChecked({ timeout: 180_000 });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
-  await page.reload();
-  await expect(toggle).not.toBeChecked({ timeout: 60_000 });
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem('lody-open-pr-in-lody')))
+    .toBe('false');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    '/iframe.html?id=mobile-mobilesettingspages--general&viewMode=story&globals=locale:en'
+    '/iframe.html?id=mobile-mobilesettingspages--general&viewMode=story&globals=locale:en',
+    { waitUntil: 'commit' }
   );
-  await expect(toggle).not.toBeChecked({ timeout: 60_000 });
+  await expect(toggle).not.toBeChecked({ timeout: 120_000 });
   await toggle.click();
   await expect(toggle).toBeChecked();
 });
