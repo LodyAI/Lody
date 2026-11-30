@@ -1775,3 +1775,75 @@ it('truncates ghost turns when a non-paged reader shrinks below a content notifi
     view.dispose();
   }
 });
+
+it('holds acquireDirectory behind recovery tail hydration so loadOlder and lease.ready wait for directoryReady', async () => {
+  vi.useFakeTimers();
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const readLatest = data.history.readLatestDirectoryPage!.bind(data.history);
+  const readOlder = data.history.readOlderDirectoryPage!.bind(data.history);
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let failInitial = true;
+  let olderReads = 0;
+  const tailEntered = Promise.withResolvers<void>();
+  const tailRelease = Promise.withResolvers<void>();
+  let gateTail = true;
+  data.history.readLatestDirectoryPage = async (limit) => {
+    if (failInitial) {
+      failInitial = false;
+      throw new Error('initial page failed');
+    }
+    return readLatest(limit);
+  };
+  data.history.readOlderDirectoryPage = async (cursor, limit) => {
+    olderReads += 1;
+    return readOlder(cursor, limit);
+  };
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === 'a-29' && gateTail) {
+      gateTail = false;
+      tailEntered.resolve();
+      await tailRelease.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  const lease = view.acquireDirectory!();
+  let leaseSettled = false;
+  void lease.ready.then(() => {
+    leaseSettled = true;
+  });
+  try {
+    await view.ready;
+    expect(view.directoryReady).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(50);
+    await tailEntered.promise;
+    for (let i = 0; i < 30; i += 1) await Promise.resolve();
+    expect(view.directoryReady).toBe(false);
+    expect(olderReads).toBe(0);
+    expect(leaseSettled).toBe(false);
+
+    tailRelease.resolve();
+    await lease.ready;
+    expect(view.directoryReady).toBe(true);
+    expect(view.loadedFrom).toBe(0);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(olderReads).toBeGreaterThan(0);
+    expect(leaseSettled).toBe(true);
+  } finally {
+    tailRelease.resolve();
+    lease.release();
+    view.dispose();
+    data.dispose();
+    vi.useRealTimers();
+  }
+});

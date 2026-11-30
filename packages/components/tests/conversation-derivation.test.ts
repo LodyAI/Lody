@@ -790,4 +790,73 @@ describe('createConversationDerivation', () => {
       data.dispose();
     }
   });
+
+  it('keeps directoryReady and derivation.complete false during structural fetch retry backoff', async () => {
+    vi.useFakeTimers();
+    const history = buildFixtureHistory(5);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const readLatest = data.history.readLatestDirectoryPage!.bind(data.history);
+    let failRefresh = false;
+    data.history.readLatestDirectoryPage = async (limit) => {
+      if (failRefresh) {
+        failRefresh = false;
+        throw new Error('transient structural refresh failure');
+      }
+      return readLatest(limit);
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 4,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 1000);
+      expect(view.directoryReady).toBe(true);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(10);
+
+      failRefresh = true;
+      turnMapAt(doc, 0).set('fileDiff', [
+        { filePath: 'src/retry-a.ts', add: 1, del: 0 },
+        { filePath: 'src/retry-b.ts', add: 2, del: 0 },
+      ] as never);
+      doc.getList('history').delete(8, 2);
+      doc.commit();
+
+      await drain(() => !view.directoryReady, 100);
+      derivation.setActive(false);
+      derivation.setActive(true);
+      await drain(() => false, 50);
+      expect(view.directoryReady).toBe(false);
+      expect(derivation.complete).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete && view.directoryReady === true;
+      }, 1000);
+      expect(view.directoryReady).toBe(true);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(8);
+      expect(derivation.facts.has(history[9]!.id)).toBe(false);
+      expect(derivation.facts.get(history[0]!.id)?.diffs).toBe(2);
+    } finally {
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

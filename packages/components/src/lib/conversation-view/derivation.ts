@@ -313,7 +313,7 @@ export function createConversationDerivation<F>(
       return facts;
     },
     get complete() {
-      return complete;
+      return complete && view.directoryReady !== false;
     },
     get version() {
       return version;

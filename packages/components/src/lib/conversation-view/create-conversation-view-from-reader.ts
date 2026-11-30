@@ -204,16 +204,19 @@ export function createConversationViewFromReader(
   let hasMoreOlder = false;
   let olderPageRequest: Promise<boolean> | undefined;
   let directoryInitialized = false;
-  let pendingStructureEmits = 0;
+  let structuralFlushing = false;
   const directoryLeases = new Set<{
     release: () => void;
     wakeParked: () => void;
-    wakeWaitingForInit: () => void;
+    wakeWaitingForReady: () => void;
   }>();
+  const isDirectoryReady = () =>
+    directoryInitialized && !structuralFlushing && dirtyFrom > dirtyTo;
   const wakeDirectoryLeases = () => {
+    if (!isDirectoryReady()) return;
     for (const lease of directoryLeases) {
-      if (directoryInitialized) lease.wakeWaitingForInit();
-      if (directoryInitialized && hasMoreOlder) lease.wakeParked();
+      lease.wakeWaitingForReady();
+      if (hasMoreOlder) lease.wakeParked();
     }
   };
   const indexById = new Map<string, number>();
@@ -757,9 +760,13 @@ export function createConversationViewFromReader(
         indexIds.push(row.id);
       }
       if (!touched) {
+        if (reportedIds === undefined) structuralFlushing = false;
         if (becameReady) {
           bump();
           emit({ kind: 'structure', from: 0, to: ids.length });
+          wakeDirectoryLeases();
+        } else if (reportedIds === undefined && isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
           wakeDirectoryLeases();
         }
         return;
@@ -773,7 +780,16 @@ export function createConversationViewFromReader(
       if (evictedChanges.length > 0)
         emit({ kind: 'changed', ids: evictedChanges.map((pos) => ids[pos]!) });
       if (toReRead.length > 0) await applyHydratedReplacement(toReRead);
-      if (becameReady) wakeDirectoryLeases();
+      if (disposed) return;
+      if (reportedIds === undefined) {
+        structuralFlushing = false;
+        if (isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
+          wakeDirectoryLeases();
+        }
+      } else if (becameReady) {
+        wakeDirectoryLeases();
+      }
       return;
     }
 
@@ -810,30 +826,23 @@ export function createConversationViewFromReader(
     evict();
     // Re-read the hydrated/pinned turns whose membership is still present but
     // whose position may have changed, plus the fresh tail.
-    pendingStructureEmits += 1;
-    let structureEmitted = false;
     let tailHydrationFailed = false;
     try {
-      try {
-        await ensureTailHydrated(hydrateItemBudget, false);
-      } catch {
-        tailHydrationFailed = true;
-        scheduleIdleRetry();
-      }
-      if (disposed) return;
-      if (touchedSurvivors.size > 0) {
-        await applyHydratedReplacement([...touchedSurvivors]);
-        if (disposed) return;
-      }
-      structureEmitted = true;
-      pendingStructureEmits -= 1;
-      bump();
-      emit({ kind: 'structure', from: fromIndex, to: ids.length });
-      wakeDirectoryLeases();
-      if (!tailHydrationFailed) scheduleIdlePass();
-    } finally {
-      if (!structureEmitted) pendingStructureEmits -= 1;
+      await ensureTailHydrated(hydrateItemBudget, false);
+    } catch {
+      tailHydrationFailed = true;
+      scheduleIdleRetry();
     }
+    if (disposed) return;
+    if (touchedSurvivors.size > 0) {
+      await applyHydratedReplacement([...touchedSurvivors]);
+      if (disposed) return;
+    }
+    structuralFlushing = false;
+    bump();
+    emit({ kind: 'structure', from: fromIndex, to: ids.length });
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
   };
 
   const mergeDirty = (from: number, to: number) => {
@@ -1061,44 +1070,33 @@ export function createConversationViewFromReader(
     hasMoreOlder = nextAbsoluteStart > 0 && nextOlderCursor !== null;
     rebuildLookups(0);
     evict();
-    if (structuralSignal) {
-      structureEpoch += 1;
-      pendingStructureEmits += 1;
-    }
-    let structureEmitted = false;
+    if (structuralSignal) structureEpoch += 1;
     let tailHydrationFailed = false;
-    try {
-      if (structuralSignal) {
-        try {
-          await ensureTailHydrated(hydrateItemBudget, false);
-        } catch {
-          tailHydrationFailed = true;
-          scheduleIdleRetry();
-        }
+    if (structuralSignal) {
+      try {
+        await ensureTailHydrated(hydrateItemBudget, false);
+      } catch {
+        tailHydrationFailed = true;
+        scheduleIdleRetry();
       }
-      if (disposed) return false;
-      if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
-      if (disposed) return false;
-      if (structuralSignal) {
-        structureEmitted = true;
-        pendingStructureEmits -= 1;
-      }
-      bump();
-      emit(
-        structuralSignal
-          ? { kind: 'structure', from: structureFrom, to: ids.length }
-          : {
-              kind: 'changed',
-              ids: touchedSurvivors,
-              indexIds: page.rows.map((row) => rowFromDirectory(row).id),
-            }
-      );
-      wakeDirectoryLeases();
-      if (!tailHydrationFailed) scheduleIdlePass();
-      return true;
-    } finally {
-      if (structuralSignal && !structureEmitted) pendingStructureEmits -= 1;
     }
+    if (disposed) return false;
+    if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
+    if (disposed) return false;
+    if (structuralSignal) structuralFlushing = false;
+    bump();
+    emit(
+      structuralSignal
+        ? { kind: 'structure', from: structureFrom, to: ids.length }
+        : {
+            kind: 'changed',
+            ids: touchedSurvivors,
+            indexIds: page.rows.map((row) => rowFromDirectory(row).id),
+          }
+    );
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
+    return true;
   };
 
   const flushStructural = async (from: number, to: number): Promise<void> => {
@@ -1183,6 +1181,7 @@ export function createConversationViewFromReader(
     // A content notification must not move membership. If the length changed
     // anyway, re-key structurally rather than splicing rows from a sparse read.
     if (count !== (pagedReader ? pageTotalCount : ids.length)) {
+      structureEpoch += 1;
       mergeDirty(
         count < ids.length ? 0 : lowest,
         pagedReader ? ids.length : Math.max(count, ids.length)
@@ -1219,9 +1218,14 @@ export function createConversationViewFromReader(
         if (dirtyFrom <= dirtyTo) {
           const from = dirtyFrom;
           const to = dirtyTo;
+          structuralFlushing = true;
           dirtyFrom = Infinity;
           dirtyTo = -1;
-          await flushStructural(from, to);
+          try {
+            await flushStructural(from, to);
+          } finally {
+            structuralFlushing = false;
+          }
           continue;
         }
         await flushContent();
@@ -1439,7 +1443,7 @@ export function createConversationViewFromReader(
     if (disposed) return { ready: Promise.resolve(), release: () => {} };
     let released = false;
     let retryWake: (() => void) | undefined;
-    let initWake: (() => void) | undefined;
+    let readyWake: (() => void) | undefined;
     let parkWake: (() => void) | undefined;
     let resolveLeaseReady: () => void = () => {};
     let leaseReadyResolved = false;
@@ -1454,7 +1458,7 @@ export function createConversationViewFromReader(
       release: () => {
         released = true;
         retryWake?.();
-        initWake?.();
+        readyWake?.();
         parkWake?.();
         resolveLeaseReady();
         directoryLeases.delete(entry);
@@ -1462,22 +1466,22 @@ export function createConversationViewFromReader(
       wakeParked: () => {
         parkWake?.();
       },
-      wakeWaitingForInit: () => {
-        initWake?.();
+      wakeWaitingForReady: () => {
+        readyWake?.();
       },
     };
     directoryLeases.add(entry);
-    const pause = (delay: number, waitForInit: boolean) =>
+    const pause = (delay: number, waitForReady: boolean) =>
       new Promise<void>((resolve) => {
         const timer = setTimeout(done, delay);
         function done() {
           clearTimeout(timer);
           retryWake = undefined;
-          initWake = undefined;
+          readyWake = undefined;
           resolve();
         }
         retryWake = done;
-        if (waitForInit) initWake = done;
+        if (waitForReady) readyWake = done;
       });
     const park = () =>
       new Promise<void>((resolve) => {
@@ -1493,8 +1497,9 @@ export function createConversationViewFromReader(
         let pageSize = DIRECTORY_LEASE_FIRST_PAGE;
         for (;;) {
           if (released || disposed) return;
+          const readyNow = isDirectoryReady();
           if (
-            directoryInitialized &&
+            readyNow &&
             (!hasMoreOlder || (throughTurnId !== undefined && indexById.has(throughTurnId)))
           ) {
             resolveLeaseReady();
@@ -1505,7 +1510,7 @@ export function createConversationViewFromReader(
             continue;
           }
           try {
-            const progressed = directoryInitialized && (await loadOlder(pageSize));
+            const progressed = readyNow && (await loadOlder(pageSize));
             if (released || disposed) return;
             if (progressed) {
               retryDelay = 50;
@@ -1519,7 +1524,7 @@ export function createConversationViewFromReader(
             // as a completed search or a missing saved anchor.
           }
           if (released || disposed) return;
-          await pause(retryDelay, !directoryInitialized);
+          await pause(retryDelay, !readyNow);
           retryDelay = Math.min(2_000, retryDelay * 2);
         }
       } finally {
@@ -1548,7 +1553,7 @@ export function createConversationViewFromReader(
       return hasMoreOlder;
     },
     get directoryReady() {
-      return directoryInitialized && pendingStructureEmits === 0;
+      return isDirectoryReady();
     },
     ready,
     get loadedFrom() {
