@@ -5193,8 +5193,6 @@
   "settings.experimental.enable": "启用实验功能",
   "settings.experimental.roostHistory": "Roost 历史",
   "settings.experimental.roostHistoryHelper": "新会话使用 Roost。加密工作区要求会话所在的机器支持加密 Roost。",
-  "settings.experimental.today": "每日笔记",
-  "settings.experimental.todayHelper": "按天记录笔记、待发 prompt 和对话的大纲。关闭只会隐藏它，笔记照常同步。",
   "mention.category.file.label": "文件",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

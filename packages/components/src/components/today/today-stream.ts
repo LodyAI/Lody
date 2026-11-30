@@ -47,11 +47,9 @@ export function todayDateToLocalDate(date: TodayDate): Date {
  * where the column cannot appear (compact layout) the page shows as usual.
  */
 export function todayRouteOutcome(input: {
-  enabled: boolean;
   pinned: boolean;
   compact: boolean;
-}): 'redirect' | 'to-column' | 'page' {
-  if (!input.enabled) return 'redirect';
+}): 'to-column' | 'page' {
   return input.pinned && !input.compact ? 'to-column' : 'page';
 }
 

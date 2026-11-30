@@ -5192,8 +5192,6 @@
   "settings.experimental.enable": "실험적 기능 활성화",
   "settings.experimental.roostHistory": "Roost 기록",
   "settings.experimental.roostHistoryHelper": "새 대화에 Roost를 사용합니다. 암호화된 워크스페이스에는 암호화된 Roost를 지원하는 머신이 필요합니다.",
-  "settings.experimental.today": "오늘",
-  "settings.experimental.todayHelper": "메모, 프롬프트 및 대화를 위한 일일 요약입니다. 꺼도 숨겨지기만 하며 메모는 계속 동기화됩니다.",
   "mention.category.file.label": "파일",
   "mention.category.issue.label": "이슈",
   "mention.category.pr.label": "Pull Request",

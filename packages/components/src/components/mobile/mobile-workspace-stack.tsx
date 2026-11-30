@@ -14,7 +14,6 @@ import {
   type MobileTodayBaseTarget,
   type MobileWorkspaceBaseContext,
 } from '@/atoms';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { consumeMobileBackNavigation } from '@/lib/mobile-back-navigation';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useTranslation } from 'react-i18next';
@@ -115,7 +114,6 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
   const router = useRouter();
   const matchRoute = useMatchRoute();
   const rememberedBase = useAtomValue(mobileWorkspaceBaseContextAtom);
-  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
 
   const liveChatSearch = useSearch({ from: CHAT_ROUTE_ID, shouldThrow: false });
   const base = liveChatSearch ?? rememberedBase;
@@ -136,14 +134,12 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
     : open
       ? rememberedBase.returnToToday
       : undefined;
-  const todayOpen = todayEnabled && todayTarget !== undefined;
+  const todayOpen = todayTarget !== undefined;
   const lastTodayTargetRef = useRef<MobileTodayBaseTarget | null>(null);
-  if (!todayEnabled) {
-    lastTodayTargetRef.current = null;
-  } else if (todayTarget !== undefined) {
+  if (todayTarget !== undefined) {
     lastTodayTargetRef.current = todayTarget;
   }
-  const renderedToday = todayEnabled ? lastTodayTargetRef.current : null;
+  const renderedToday = lastTodayTargetRef.current;
   const [suppressBackOpen, setSuppressBackOpen] = useState(() =>
     open ? consumeMobileBackNavigation() : false
   );
@@ -200,7 +196,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
   const handleClose = () => {
     // Do not use raw history.back(): same-session drawer entries keep sessionId
     // active, leaving Vaul half-open. Replace with the remembered base route.
-    if (todayEnabled && rememberedBase.returnToToday) {
+    if (rememberedBase.returnToToday) {
       void router.navigate({
         to: '/$workspaceName/today',
         params: { workspaceName },
@@ -227,39 +223,37 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
         preSelectedProject={base.project}
         preSelectedRepo={base.repo}
       />
-      {todayEnabled ? (
-        <Drawer
-          direction="right"
-          repositionInputs={false}
-          open={todayOpen}
-          onOpenChange={(next) => {
-            if (!next) handleCloseToday();
-          }}
+      <Drawer
+        direction="right"
+        repositionInputs={false}
+        open={todayOpen}
+        onOpenChange={(next) => {
+          if (!next) handleCloseToday();
+        }}
+      >
+        <DrawerContent
+          width="full"
+          xstyle={styles.sessionDrawer}
+          data-sidebar-swipe-open-disabled
+          data-lody-today-drawer
         >
-          <DrawerContent
-            width="full"
-            xstyle={styles.sessionDrawer}
-            data-sidebar-swipe-open-disabled
-            data-lody-today-drawer
-          >
-            <DrawerTitle visuallyHidden>{t('today.nav', 'Today')}</DrawerTitle>
-            <VaulDrawerBody topInset={TODAY_DRAWER_BODY_TOP_INSET}>
-              {renderedToday ? (
-                <AppThemeShell>
-                  <Suspense fallback={null}>
-                    <LazyTodayPage
-                      memberId={renderedToday.member}
-                      anchorDate={renderedToday.date}
-                      focus={renderedToday.focus}
-                      onMobileBack={handleCloseToday}
-                    />
-                  </Suspense>
-                </AppThemeShell>
-              ) : null}
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-      ) : null}
+          <DrawerTitle visuallyHidden>{t('today.nav', 'Today')}</DrawerTitle>
+          <VaulDrawerBody topInset={TODAY_DRAWER_BODY_TOP_INSET}>
+            {renderedToday ? (
+              <AppThemeShell>
+                <Suspense fallback={null}>
+                  <LazyTodayPage
+                    memberId={renderedToday.member}
+                    anchorDate={renderedToday.date}
+                    focus={renderedToday.focus}
+                    onMobileBack={handleCloseToday}
+                  />
+                </Suspense>
+              </AppThemeShell>
+            ) : null}
+          </VaulDrawerBody>
+        </DrawerContent>
+      </Drawer>
       {/* Enable the shared Drawer's native keyboard handling. ui/drawer.tsx
          uses a live viewport bottom inset on non-iOS side drawers, supporting
          both resizing WebViews and overlay keyboards without caching a shrunk

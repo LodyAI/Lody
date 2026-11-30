@@ -1,6 +1,6 @@
 # Today
 
-Experimental daily outline notes ([Spec](../../../../../specs/today-outline.md)).
+Daily outline notes ([Spec](../../../../../specs/today-outline.md)).
 
 | File                                                          | Role                                                                                                                        |
 | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -12,7 +12,6 @@ Experimental daily outline notes ([Spec](../../../../../specs/today-outline.md))
 | `today-breadcrumb.tsx`                                        | Focus view breadcrumb ("Today › date › ancestors"); the view and its node menu live in `today-view.tsx`                     |
 | `today-selection-bar.tsx`                                     | Floating actions of a block selection (to-do step, Convert to task, Copy, Delete); a bullet click selects, so also its menu |
 | `outline.stylex.ts`                                           | Outline geometry shared by rows and the surface (the fold toggle's overhang)                                                |
-| `today-command.tsx`                                           | "Open Today" command placeholder, listed only while the experiment is on                                                    |
 | `today-stream.ts`                                             | Which days show, local date and midnight math                                                                               |
 | `today-session-mention.tsx`, `today-session-status.ts`        | Inline conversation and member mentions; a conversation's sidebar-derived status                                            |
 | `today-mention-picker.tsx`, `today-members.ts`                | The `@` picker (All / People / Conversations) and the workspace members it and member mentions read                         |

@@ -5193,8 +5193,6 @@
   "settings.experimental.enable": "Enable experimental features",
   "settings.experimental.roostHistory": "Roost history",
   "settings.experimental.roostHistoryHelper": "Use Roost for new conversations. Encrypted workspaces require a machine with encrypted Roost support.",
-  "settings.experimental.today": "Today",
-  "settings.experimental.todayHelper": "A daily outline for notes, prompts and conversations. Turning it off only hides it; your notes keep syncing.",
   "mention.category.file.label": "Files",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

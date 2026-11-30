@@ -275,10 +275,6 @@ function traceTodayWindowBoot(window: BrowserWindow, requestedAt: number): void 
   })
 }
 
-export function closeTodayWindow(window: BrowserWindow): void {
-  lifecycle.close(window)
-}
-
 function findOpenTodayWindow(workspace?: string): { window: BrowserWindow; ready: boolean } | null {
   const companion = workspace ? companions.get(workspace) : companions.values().next().value
   return companion ?? lifecycle.getOpenWindow(workspace)

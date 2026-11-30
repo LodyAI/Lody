@@ -5192,8 +5192,6 @@
   "settings.experimental.enable": "啟用實驗性功能",
   "settings.experimental.roostHistory": "Roost 歷史紀錄",
   "settings.experimental.roostHistoryHelper": "新對話使用 Roost。加密工作區需要所在機器支援加密版 Roost。",
-  "settings.experimental.today": "每日筆記",
-  "settings.experimental.todayHelper": "依日期整理的筆記、Prompt 與對話大綱。關閉只會將其隱藏，您的筆記仍會持續同步。",
   "mention.category.file.label": "檔案",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

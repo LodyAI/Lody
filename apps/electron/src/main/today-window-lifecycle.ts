@@ -127,14 +127,6 @@ export function createTodayWindowLifecycle<W extends TodayLifecycleWindow>(
         return
       }
     },
-    close(window: W): void {
-      for (const entry of entries.values()) {
-        if (entry.window !== window) continue
-        entry.ready = false
-        window.close()
-        return
-      }
-    },
     hasWorkspace(workspace: string): boolean {
       const entry = entries.get(workspace)
       return !!entry && !entry.window.isDestroyed()

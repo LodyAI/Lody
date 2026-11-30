@@ -181,13 +181,9 @@ describe('Today toolbar window chrome', () => {
   it('hands the sidebar controls to pinned Today: the main page no longer owns the window edge', async () => {
     const { mainPageAtWindowEdgeAtom } = await import('../src/atoms/layout-state');
     const { todayPinnedAtom } = await import('../src/atoms/sidebar-state');
-    const { experimentalFeaturesEnabledAtom, todayExperimentEnabledAtom } =
-      await import('../src/atoms/settings');
     const store = createStore();
     store.set(sidebarCollapsedAtom, true);
     expect(store.get(mainPageAtWindowEdgeAtom)).toBe(true);
-    store.set(experimentalFeaturesEnabledAtom, true);
-    store.set(todayExperimentEnabledAtom, true);
     store.set(todayPinnedAtom, true);
     expect(store.get(mainPageAtWindowEdgeAtom)).toBe(false);
     store.set(sidebarCollapsedAtom, false);
