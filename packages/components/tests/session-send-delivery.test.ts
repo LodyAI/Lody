@@ -190,17 +190,7 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     };
   }
 
-  it('interrupts active turn after write before dispatching a deferred interrupt-and-send turn', async () => {
-    const entry = makeEntry('user-turn-2', 'pending');
-    const harness = makeDeliveryRuntime(entry);
-
-    await deliverUserTurn(harness.runtime, {
-      sessionId,
-      entry,
-      targetMachineId: machineId,
-      delivery: { kind: 'dispatch', interruptTurnId: 'assistant:turn-1' },
-    });
-
+  const expectInterruptCancellation = (harness: ReturnType<typeof makeDeliveryRuntime>) => {
     expect(harness.controlState.cancelRequest).toMatchObject({
       turnId: 'assistant:turn-1',
       pauseInbox: false,
@@ -215,32 +205,26 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     expect(harness.upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
       lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
     });
-    expect(harness.requestSessionDispatchTurn).toHaveBeenCalledOnce();
-    expect(harness.events.indexOf('cancel')).toBeLessThan(harness.events.indexOf('dispatch'));
-  });
+  };
 
-  it('dispatches the follow-up even when whole-Repo persistence fails', async () => {
-    const entry = makeEntry('user-turn-flush-independent', 'pending');
+  it('interrupts active turn after write before dispatching a deferred interrupt-and-send turn', async () => {
+    const entry = makeEntry('user-turn-2', 'pending');
     const harness = makeDeliveryRuntime(entry);
     const flush = vi.fn(async () => {
       throw new Error('indexeddb quota exceeded');
     });
     Object.assign(harness.runtime.repo, { flush });
 
-    await expect(
-      deliverUserTurn(harness.runtime, {
-        sessionId,
-        entry,
-        targetMachineId: machineId,
-        delivery: { kind: 'dispatch', interruptTurnId: 'assistant:turn-1' },
-      })
-    ).resolves.toBeUndefined();
+    await deliverUserTurn(harness.runtime, {
+      sessionId,
+      entry,
+      targetMachineId: machineId,
+      delivery: { kind: 'dispatch', interruptTurnId: 'assistant:turn-1' },
+    });
 
-    expect(harness.upsertDocMeta).toHaveBeenCalledWith(
-      getSessionRoomId(sessionId),
-      expect.objectContaining({ lastCanceledTurn: expect.any(String) })
-    );
+    expectInterruptCancellation(harness);
     expect(harness.requestSessionDispatchTurn).toHaveBeenCalledOnce();
+    expect(harness.events.indexOf('cancel')).toBeLessThan(harness.events.indexOf('dispatch'));
     expect(flush).not.toHaveBeenCalled();
   });
 
@@ -265,20 +249,7 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     );
 
     expect(harness.requestSessionSteer).toHaveBeenCalledOnce();
-    expect(harness.controlState.cancelRequest).toMatchObject({
-      turnId: 'assistant:turn-1',
-      pauseInbox: false,
-    });
-    const cancelId = harness.controlState.cancelRequest!.id;
-    expect(harness.requestSessionCancel).toHaveBeenCalledWith(
-      machineId,
-      sessionId,
-      'assistant:turn-1',
-      { timeoutMs: 2_000, cancelId, pauseInbox: false }
-    );
-    expect(harness.upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
-      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
-    });
+    expectInterruptCancellation(harness);
     expect(onGuideOutcome).toHaveBeenLastCalledWith(
       sessionId,
       'user-turn-3',

@@ -3570,20 +3570,14 @@ describe('SessionDispatchWatcher', () => {
         lastCanceledTurn: getSessionCancelRequestMarker('interrupt-one'),
       }),
       getDocState: async () => ({
-        cancelRequest: {
-          id: 'interrupt-one',
-          turnId: 'assistant-one',
-          pauseInbox: false,
-        },
+        cancelRequest: { id: 'interrupt-one', turnId: 'assistant-one', pauseInbox: false },
       }),
     };
     const watcher = createWatcher({
       logger: createSilentLogger(),
       machineId: 'machine-1',
       workspaceId: 'workspace-1' as WorkspaceId,
-      workspaceDocument: {
-        getOrCreateSessionDoc: async () => sessionDoc,
-      } as unknown as LoroDocumentManager,
+      workspaceDocument: { getOrCreateSessionDoc: async () => sessionDoc } as unknown as LoroDocumentManager,
       executionService: { cancelSession } as unknown as SessionExecutionService,
       canUseMachine: createAllowMachineAccess(),
     });
@@ -3592,21 +3586,17 @@ describe('SessionDispatchWatcher', () => {
       reconcileSessionWatch: (id: SessionId, trigger: string) => Promise<void>;
     };
     internal.reconcileSessionWatch = vi.fn(async () => {});
-    try {
-      await internal.maybeHandleCancelRequest(sessionId);
-      expect(cancelSession).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: 'session/cancel',
-          sessionId,
-          turnId: 'assistant-one',
-          cancelId: 'interrupt-one',
-          pauseInbox: false,
-        }),
-        { pendingInput: 'preserve', prePromptSession: 'discard' }
-      );
-    } finally {
-      watcher.stop();
-    }
+    await internal.maybeHandleCancelRequest(sessionId);
+    expect(cancelSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'session/cancel',
+        sessionId,
+        turnId: 'assistant-one',
+        cancelId: 'interrupt-one',
+        pauseInbox: false,
+      }),
+      { pendingInput: 'preserve', prePromptSession: 'discard' }
+    );
   });
 
   it('waits for Stop control data, deduplicates it after reopen, and honors a new Stop on the same turn', async () => {
