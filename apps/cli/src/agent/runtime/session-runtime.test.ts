@@ -10,7 +10,7 @@ import {
   type NegotiatedAgentCapabilities,
   type SessionActivitySnapshot,
 } from '@lody/shared/agent-domain';
-import { Deferred, Effect, Exit, Fiber, Layer, Ref, Stream } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Layer, Ref, Scope, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import {
@@ -19,6 +19,11 @@ import {
   resolveAuthoritativeSessionTitle,
 } from '../drivers/extensions/lody-meta-codec';
 import { upliftV1SessionNotification } from '../drivers/v1/v1-uplift-mapper';
+import {
+  ProtocolVersionCache,
+  createProtocolVersionCacheStore,
+  negotiateAgentProtocol,
+} from './negotiator';
 import { assembleSessionPorts } from './port-assembler';
 import {
   AgentOperationTimeoutError,
@@ -602,5 +607,104 @@ describe('CapabilityPortAssembler P1 > P2 > P3 routing and V1 uplift parity', ()
         agentType: 'any',
       })
     ).toBe('V2 Explicit Title');
+  });
+});
+
+describe('ProtocolNegotiator child Scope lifecycle and ProtocolVersionCache', () => {
+  it('closes V2 probe Scope before opening V1 fallback, caches V1 per versionKey, and re-probes on upgrade', async () => {
+    const events: string[] = [];
+    const backingStore = createProtocolVersionCacheStore();
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const first = yield* negotiateAgentProtocol({
+          cacheKey: { agentIdentityKey: 'builtin:legacy-agent', versionKey: '0.4.0' },
+          probeV2: Effect.gen(function* () {
+            events.push('v2-probe:acquire');
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                events.push('v2-probe:release');
+              })
+            );
+            return { kind: 'unsupported_v2' as const };
+          }),
+          connectV1Fresh: Effect.gen(function* () {
+            events.push('v1-fresh:acquire');
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                events.push('v1-fresh:release');
+              })
+            );
+            return 'v1-session-1';
+          }),
+        });
+
+        expect(first).toEqual({
+          protocolVersion: 1,
+          session: 'v1-session-1',
+          usedCachedVersion: false,
+        });
+        /** V2 probe resource MUST already be released before V1 session is acquired. */
+        expect(events).toEqual(['v2-probe:acquire', 'v2-probe:release', 'v1-fresh:acquire']);
+
+        /** Second connection on same versionKey skips V2 probe via ProtocolVersionCache. */
+        const second = yield* negotiateAgentProtocol({
+          cacheKey: { agentIdentityKey: 'builtin:legacy-agent', versionKey: '0.4.0' },
+          probeV2: Effect.gen(function* () {
+            events.push('unexpected-v2-probe');
+            return { kind: 'v2' as const, session: 'v2' };
+          }),
+          connectV1Fresh: Effect.succeed('v1-session-2'),
+        });
+        expect(second).toEqual({
+          protocolVersion: 1,
+          session: 'v1-session-2',
+          usedCachedVersion: true,
+        });
+
+        /** Upgrading versionKey to 0.5.0 re-probes V2 and retains V2 Scope until caller Scope closes. */
+        const upgraded = yield* negotiateAgentProtocol({
+          cacheKey: { agentIdentityKey: 'builtin:legacy-agent', versionKey: '0.5.0' },
+          probeV2: Effect.gen(function* () {
+            const scope = yield* Scope.Scope;
+            events.push('v2-upgraded:acquire');
+            yield* Scope.addFinalizer(
+              scope,
+              Effect.sync(() => {
+                events.push('v2-upgraded:release');
+              })
+            );
+            return { kind: 'v2' as const, session: 'v2-session-live' };
+          }),
+          connectV1Fresh: Effect.succeed('unused-v1'),
+        });
+        expect(upgraded).toEqual({
+          protocolVersion: 2,
+          session: 'v2-session-live',
+          usedCachedVersion: false,
+        });
+        /** While caller Scope is open, v2-upgraded resource stays alive. */
+        expect(events).toEqual([
+          'v2-probe:acquire',
+          'v2-probe:release',
+          'v1-fresh:acquire',
+          'v2-upgraded:acquire',
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(ProtocolVersionCache.layer(backingStore)))
+    );
+
+    /** Once caller Scope exits, both active sessions release cleanly. */
+    expect(events).toEqual([
+      'v2-probe:acquire',
+      'v2-probe:release',
+      'v1-fresh:acquire',
+      'v2-upgraded:acquire',
+      'v2-upgraded:release',
+      'v1-fresh:release',
+    ]);
+    expect(backingStore.exportSnapshot()).toEqual({
+      'builtin:legacy-agent@0.4.0': 1,
+      'builtin:legacy-agent@0.5.0': 2,
+    });
   });
 });
