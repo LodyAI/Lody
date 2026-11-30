@@ -28,6 +28,7 @@ import {
   PermissionOutcomeSchema,
   isSessionHistoryStatusAwaitingStart,
   createReplayPromptBuilder,
+  SESSION_HISTORY_READ_MAX_PAGE,
   type SessionHistoryChanges,
   type SessionHistoryInspectionQuery,
   type SessionHistoryReadResponse,
@@ -1245,7 +1246,11 @@ const createNodeServicesForLease = async (
       host = historyHost,
       generation = readGeneration;
     const cursor = await source.observedEventCursor();
-    const page = await source.readActiveBranchMembers(viewId, input);
+    const boundedInput =
+      input && input.limit !== undefined && input.limit > SESSION_HISTORY_READ_MAX_PAGE
+        ? { ...input, limit: SESSION_HISTORY_READ_MAX_PAGE }
+        : input;
+    const page = await source.readActiveBranchMembers(viewId, boundedInput);
     if (!page.complete) throw new Error('Roost active branch directory is incomplete');
     const selected = await readRoostSelectedEntries(host, source, page.members);
     await historyGeneration.resolve();

@@ -516,6 +516,39 @@ describe('conversation view React readers', () => {
     await act(async () => root.render(<Probe />));
     expect(buildSessionSearchResults(blocks, 'QA_RESUMED_OK')).toHaveLength(1);
   });
+
+  it('acquires only loaded positions when opening search on a paged view', async () => {
+    const { view } = await openView(5);
+    const loadedFrom = 6;
+    const acquired: Array<[number, number]> = [];
+    const pagedView: ConversationView = {
+      ...view,
+      get turnCount() {
+        return view.turnCount;
+      },
+      get loadedFrom() {
+        return loadedFrom;
+      },
+      get hasMoreOlder() {
+        return true;
+      },
+      acquireDirectory: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      acquireRange: (from, to) => {
+        acquired.push([from, to]);
+        return view.acquireRange(from, to);
+      },
+    };
+    let blocks: SessionSearchBlock[] = [];
+    function Probe() {
+      blocks = useIncrementalSearchBlocks(pagedView, true);
+      return null;
+    }
+    await act(async () => root.render(<Probe />));
+    await flush();
+    expect(acquired).toEqual([[loadedFrom, view.turnCount]]);
+    expect(blocks.every((block) => block.messageIndex >= loadedFrom)).toBe(true);
+    await act(async () => root.render(null));
+  });
 });
 
 vi.mock('../src/hooks/use-workspace-catalog', () => ({

@@ -1434,7 +1434,8 @@ export function createConversationViewFromReader(
     },
     acquireRange: (from, to) => {
       if (disposed) return { ready: Promise.resolve(), release: () => {} };
-      const a = Math.max(0, Math.min(from, ids.length));
+      const floor = pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+      const a = Math.max(floor, Math.min(from, ids.length));
       const b = Math.max(a, Math.min(to, ids.length));
       const capturedIds = ids.slice(a, b).filter((id) => !isUnloadedTurnId(id));
       let released = false;

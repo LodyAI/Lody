@@ -764,6 +764,15 @@ describe('createConversationViewFromReader over a paged reader', () => {
       expect(view.turnCount).toBe(50_000_001);
       expect(view.index(50_000_000)?.id).toBe('t-50000000');
       expect(view.index(view.turnCount - 4)).toBe(kept);
+
+      const range = view.acquireRange(0, view.turnCount);
+      try {
+        await range.ready;
+        expect(view.isHydrated(view.loadedFrom!)).toBe(true);
+        expect(view.isHydrated(7)).toBe(false);
+      } finally {
+        range.release();
+      }
     } finally {
       view.dispose();
     }

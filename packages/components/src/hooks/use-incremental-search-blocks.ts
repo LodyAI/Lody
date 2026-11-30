@@ -57,7 +57,7 @@ export function useIncrementalSearchBlocks(
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = undefined;
       // Pin the new set before releasing the old one, keeping unchanged turns cached.
-      const next = view.acquireRange(0, view.turnCount);
+      const next = view.acquireRange(loadedStart(view), view.turnCount);
       range?.release();
       range = next;
       void next.ready.then(
