@@ -259,7 +259,7 @@ export function MobileNewChatSheetContent({
   }, []);
   const fold = useHorizontalFoldLayout(scrollArea, true);
   useKeyboardAwareScrollIntoView(scrollRef);
-  const headerInset = isNativeAppShell() ? 'calc(3rem + var(--safe-area-top, 0px))' : '3rem';
+  const headerInset = 'calc(3rem + var(--safe-area-top, 0px))';
   return (
     <div {...withClassName(stylex.props(styles.root, xstyle), className)}>
       <Coordinator>

@@ -6658,9 +6658,7 @@ const SessionDetail = ({
     // and at 55% the transcript stayed sharp under the title. The
     // conversation scroll + viewer panels read `--conversation-top-inset` so
     // their content clears the header at rest (see ai-gui/view.tsx VList).
-    const mobileHeaderInset = isNativeAppShell()
-      ? 'calc(3rem + var(--safe-area-top, 0px))'
-      : '3rem';
+    const mobileHeaderInset = 'calc(3rem + var(--safe-area-top, 0px))';
     return (
       // The slide / swipe-to-dismiss and the base layer beneath are owned by
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
