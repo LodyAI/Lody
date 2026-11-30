@@ -49,6 +49,11 @@ export interface NativeEncryptedWorkspaceOptions {
    * which the notification table reinstalls; forged frames never trigger it.
    */
   readonly onOpenPending?: () => void;
+  /**
+   * `false` makes live rooms read over SSE (`LODY_LORO_STREAMS_WS_ENABLED` off, see
+   * `isNativeLoroStreamsWebSocketEnabled`); otherwise the engine keeps its WebSocket default.
+   */
+  readonly webSocket?: boolean;
 }
 
 /** Open holds a ledger or key catch-up can clear (not `invalid_frame`). */
@@ -241,6 +246,8 @@ export async function attachNativeEncryptedWorkspace(
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: mayWrite,
     });
+    // Memory only in the engine, like the snapshot policy: every install sets it again.
+    if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
     if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});
   };

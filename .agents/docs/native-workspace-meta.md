@@ -400,7 +400,14 @@ Opening never waits on the network. The engine persists the remote, and each
 install (attach, refresh or reconnect) configures it until a content token is
 issued; offline edits stay queued meanwhile.
 
-The keyring and snapshot policy live in engine memory, so they are reinstalled on
+Live rooms read their remote over the engine's default WebSocket transport. When
+`LODY_LORO_STREAMS_WS_ENABLED` is set and not `1`/`true`
+(`isNativeLoroStreamsWebSocketEnabled`), each install also selects SSE with
+`setLiveTransport`, so the switch that turns WebSocket off for the JS clients turns
+it off here too. Desktop main uses the value it hands the embedded daemon, because
+both share the namespace on one engine.
+
+The keyring, snapshot policy and live transport live in engine memory, so they are reinstalled on
 every reconnect (host restart or build handoff). `refresh()` reruns the install
 for the Spec's notification table. Daemon and main share the namespace, and each
 installs its own writer. The engine seals a writer's rows only for the connection
