@@ -3,6 +3,7 @@ import { readManagedOperation } from './managed-daemon-release';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   sessionHistoryWriteIntentDigest,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
@@ -4093,16 +4094,7 @@ export class MessageHandler {
                     enabled: true,
                     authPoolKey: this.workspaceId,
                     ...(wsAuthCallback
-                      ? {
-                          auth: async ({
-                            reason,
-                            previousToken,
-                          }: import('@lody/shared').LoroStreamsWebSocketAuthContext) =>
-                            await wsAuthCallback({
-                              reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                              previousToken,
-                            }),
-                        }
+                      ? { auth: createLoroStreamsWebSocketAuth(wsAuthCallback) }
                       : {}),
                   },
                 }

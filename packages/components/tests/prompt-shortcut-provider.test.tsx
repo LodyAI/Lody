@@ -3,7 +3,7 @@ import {
   promptShortcutDatabaseName,
 } from '../src/lib/prompt-shortcut-storage';
 import { PromptShortcutSync as ActualShortcutSync } from '../../shared/src/prompt-shortcuts/sync';
-import { getShortcutBodyStreamId } from '../../shared/src/prompt-shortcuts/access';
+import { getWorkspaceShortcutBodyStreamId } from '../../shared/src/prompt-shortcuts/access';
 import { LoroDoc } from 'loro-crdt';
 import type { LoroRepo } from 'loro-repo';
 import {
@@ -360,6 +360,7 @@ describe('PromptShortcutProvider lifecycle', () => {
 
     await render();
     expect(fixture.syncOptions?.webSocketEnabled).toBe(true);
+    expect(fixture.syncOptions?.authPoolKey).toBe('workspace-a:user-a');
     const webSocketAuth = fixture.syncOptions?.webSocketAuth;
     expect(webSocketAuth).toBeTypeOf('function');
 
@@ -518,11 +519,14 @@ describe('Shortcut token attempt ownership', () => {
           token: 'synthetic',
           expiresIn: 900,
           gatewayBaseUrl: 'https://gateway.test',
-          streamId: getShortcutBodyStreamId('body-a'),
+          streamId: getWorkspaceShortcutBodyStreamId('ws', 'body-a'),
         };
       },
     });
-    const lease = await sync.acquire({ kind: 'body', bodyDocId: 'body-a' }, false);
+    const lease = await sync.acquire(
+      { kind: 'workspace-body', workspaceId: 'ws', bodyDocId: 'body-a' },
+      false
+    );
     now = 900_000;
     try {
       await expect(lease.sync()).rejects.toBe(failure);

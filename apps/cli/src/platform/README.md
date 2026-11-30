@@ -41,11 +41,13 @@ the daemon's shared workspace WebSocket and response dispatcher) before falling
 back to a direct client.
 The main gateway and workspace pool key are separate from the retained presence
 HTTP shard.
-`presence-legacy.ts:createPresenceWebSocketAuthLegacy` is the SDK callback
-execution boundary: `reauth` maps to `unauthorized`, other reasons to `request`,
-and `previousToken` survives for exact rejected-token eviction. The actual token
-callback has no `status` parameter. Provider failures reject the callback and an
-absent token is an error, never an anonymous connection.
+`presence-legacy.ts:createPresenceWebSocketAuthLegacy` delegates to the shared
+`createLoroStreamsWebSocketAuth` bridge: `reauth` maps to `unauthorized`,
+proactive `renew` forces an `unauthorized` refresh whenever the cached token
+still equals `previousToken` (or the last issued token), other reasons map to
+`request`, and `previousToken` survives for exact rejected-token eviction. The
+actual token callback has no `status` parameter. Provider failures reject the
+callback and an absent token is an error, never an anonymous connection.
 
 The pinned `@loro-dev/streams-client` 0.14.0, `@loro-dev/streams-crdt` 0.22.1,
 and `loro-repo` 0.26.0 packages implement `webSocket.url` and Repo forwarding;
