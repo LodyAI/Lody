@@ -40,9 +40,6 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   both response stream naming schemes.
 - Method names live in `src/rpc.ts` `LoroStreamsRpcMethodSchema`; client convenience
   methods are on `LoroStreamsMachineRpcClient`.
-- `machine/sorbet-control` is a closed, capability-gated shared-workspace API. Its
-  prepare/execute handshake uses one-time target and response keys; only allowlisted
-  Sorbet DTOs may be decrypted by the target process. Do not add a generic method proxy.
 - `createLoroStreamsJsonStreamClient` append must select its shard **stably** per stream
   id (`selectStableShardUrl`), never randomly.
 - JSON append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 10000`; keep
