@@ -485,11 +485,7 @@ function SettingsModalStory({
     <SettingsStoryProviders
       multiMember={tab === 'machines' && !solo}
       capabilities={
-        tab === 'machines'
-          ? ['cloudAccount', 'remoteMachines', 'teamSharing']
-          : tab === 'preferences'
-            ? ['cloudAccount', 'githubIntegration']
-            : ['cloudAccount']
+        tab === 'machines' ? ['cloudAccount', 'remoteMachines', 'teamSharing'] : ['cloudAccount']
       }
     >
       <RoutedStory>
