@@ -5194,8 +5194,6 @@
   "settings.experimental.enable": "Включить экспериментальные функции",
   "settings.experimental.roostHistory": "История Roost",
   "settings.experimental.roostHistoryHelper": "Использовать Roost для новых диалогов. Для зашифрованных рабочих пространств требуется машина с поддержкой зашифрованного Roost.",
-  "settings.experimental.today": "Сегодня",
-  "settings.experimental.todayHelper": "Ежедневная сводка для заметок, промптов и диалогов. Отключение лишь скрывает её; ваши заметки продолжают синхронизироваться.",
   "mention.category.file.label": "Файлы",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

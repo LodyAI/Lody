@@ -52,6 +52,12 @@ repository now pins as the `ios/` submodule. Original licenses and copyright
 notices are preserved; [ChatKit](https://github.com/Innei/ChatKit) is a pinned
 submodule inside lody-ios.
 
+Android's glass material, glass menus and tab-bar lens follow the model and
+measured parameters of the Android liquid glass in
+[afk-surf/comma](https://github.com/afk-surf/comma), which fitted them against the
+iOS system glass; the Compose implementation is lody-android's own. See the
+[lody-android README](https://github.com/LodyAI/lody-android#appearance).
+
 ## Repository layout
 
 | Directory                     | Purpose                                                                          |

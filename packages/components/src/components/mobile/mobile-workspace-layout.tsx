@@ -1,9 +1,8 @@
 import { lazy, Suspense, type ReactNode } from 'react';
-import { useAtom, useAtomValue } from 'jotai';
+import { useAtom } from 'jotai';
 import { useLocation, useMatchRoute, useParams } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { mobileDrawerOpenAtom } from '../../atoms';
-import { todayFeatureEnabledAtom } from '../../atoms/settings';
 import { ErrorBoundary } from '../error-boundary';
 import { LoroAppSidebar } from '../loro-app-sidebar';
 import { MobileSidebarDrawer } from './mobile-sidebar-drawer';
@@ -60,7 +59,6 @@ export function MobileWorkspaceLayout({
   // search-only navigations don't re-render the whole mobile shell.
   const pathname = useLocation({ select: (l) => l.pathname });
   const [drawerOpen, setDrawerOpen] = useAtom(mobileDrawerOpenAtom);
-  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
   const params = useParams({ strict: false });
   const workspaceName = params.workspaceName;
   const matchRoute = useMatchRoute();
@@ -71,7 +69,7 @@ export function MobileWorkspaceLayout({
     workspaceName != null &&
     (matchRoute({ to: '/$workspaceName/chat' }) !== false ||
       matchRoute({ to: '/$workspaceName/sessions/$sessionId' }) !== false ||
-      (todayEnabled && matchRoute({ to: '/$workspaceName/today' }) !== false));
+      matchRoute({ to: '/$workspaceName/today' }) !== false);
 
   return (
     <div className={getMobileMainLayoutRootClassName()}>

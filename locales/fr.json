@@ -5194,8 +5194,6 @@
   "settings.experimental.enable": "Activer les fonctionnalités expérimentales",
   "settings.experimental.roostHistory": "Historique Roost",
   "settings.experimental.roostHistoryHelper": "Utiliser Roost pour les nouvelles conversations. Les espaces de travail chiffrés nécessitent une machine prenant en charge Roost chiffré.",
-  "settings.experimental.today": "Aujourd'hui",
-  "settings.experimental.todayHelper": "Un récapitulatif quotidien pour vos notes, prompts et conversations. La désactivation ne fait que le masquer ; vos notes continuent de se synchroniser.",
   "mention.category.file.label": "Fichiers",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

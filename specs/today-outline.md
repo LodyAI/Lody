@@ -1,4 +1,4 @@
-# Today outline notes (experimental)
+# Today outline notes
 
 Status: draft
 Translation: current
@@ -10,29 +10,26 @@ Translation: current
 When users open Lody each day they need a place to jot things down: prompts they plan to send later, memos,
 and the conversations they are driving. Today is a minimal outline note, paged by day for each member. A node
 can reference a Lody conversation and show its live status, and a node holding a written prompt can be
-converted into a task in one step. It mounts as an experimental feature that can be switched on and off at
-any time; when off it changes none of the app's existing behavior.
+converted into a task in one step.
 
 ## Behavior
 
-### Switch and entry
+### Entry and surfaces
 
-- Settings → "Experimental features" has its own "Today" row, stored on this device only. When on, a "Today"
-  entry appears in the sidebar's top navigation; when off, the entry, the page and every subscription unmount
-  immediately. The switch controls only the UI: data still syncs, exports and migrates.
+- A "Today" entry appears in the sidebar's top navigation on desktop and Web without requiring an experimental
+  toggle; any legacy device-local opt-out has no effect.
 - In the Chinese UI the feature is named 每日笔记 ("daily notes"; Obsidian likewise renders its "Today" short name
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
   bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It acts, and is listed in the shortcuts list and the command palette, only while the experiment is
-  on; when pinned it moves the column like the sidebar entry.
+  shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
-- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. Mobile and native iOS
-  expose the same device-local "Today" switch under Settings → "Experimental features"; when on, a shortcut button
-  appears in the home top bar and pushes Today (without taking a bottom tab), and when off the entry, page and
-  subscriptions unmount immediately.
+- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. On mobile Web,
+  Capacitor and native iOS, a shortcut button appears directly in the home top bar and pushes Today (without
+  taking a bottom tab).
 - Today can fill the main area, or be pinned with the pin button at its top as a column right of the left
   sidebar (layout: left sidebar | Today | main area). Pinned state and column width are stored on this device
   only; the width is resizable. The pinned column is a page card like the main area's (the darker
@@ -59,7 +56,7 @@ any time; when off it changes none of the app's existing behavior.
   stream, and its pin instead keeps the window above all other windows. Conversations its mentions open, by click
   or Enter, show in the primary window; Convert to task keeps Today in place. The window loads none of the workspace
   shell (sidebar, notifications, badges, command palette) and starts no background conversation prefetch: it
-  syncs only the pages, metadata and live status it shows. Turning the experiment off closes it.
+  syncs only the pages, metadata and live status it shows.
 
 ### Page stream and dates
 
@@ -379,7 +376,6 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - Doc metadata registration and reads: `packages/components/src/lib/doc-meta-batch.ts`,
   `packages/shared/src/repo-doc-meta.ts`
 - Encrypted room classification: `packages/shared/src/workspace-streams-content.ts`
-- Experimental switch: `packages/components/src/components/settings/experimental-features-setting.tsx`
 - Session mention source and links: `packages/components/src/components/mentions/mention-session-source.ts`,
   `packages/shared/src/session-link.ts`
 - New-conversation defaults and selectors: `packages/components/src/lib/chat-landing-defaults.ts`,

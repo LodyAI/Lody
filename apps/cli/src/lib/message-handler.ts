@@ -66,6 +66,7 @@ import {
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
+import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
 import { turnNotificationAudience } from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
@@ -6374,6 +6375,9 @@ export class MessageHandler {
       }
       span.end();
     } catch (error) {
+      // A global-budget rejection is recoverable: unload idle docs now so the
+      // retry below can fit, instead of waiting for the next idle sweep.
+      reportIfLoroMemoryLimit(error);
       // At-least-once: re-queue every update that was not persisted at the head
       // of the buffer (ahead of updates enqueued during this flush), so a later
       // flush — scheduled, forced, or the finalize drain — retries instead of

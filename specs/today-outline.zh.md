@@ -1,4 +1,4 @@
-# Today 大纲笔记（实验功能）
+# Today 大纲笔记
 
 Status: draft
 Translation: current
@@ -9,23 +9,21 @@ Translation: current
 
 用户每天打开 Lody，需要一个地方临时记点东西：准备稍后发出的 prompt、备忘、正在推进的对话。
 Today 是每个成员按天分页的极简大纲笔记。节点可以引用一个 Lody 对话并实时显示它的状态；
-写好的 prompt 节点可以一键转换为任务发出。它以实验功能的形式挂载，可随时开关，
-关闭后不影响主应用的任何既有行为。
+写好的 prompt 节点可以一键转换为任务发出。
 
 ## 行为
 
-### 开关与入口
+### 入口与形态
 
-- 设置 →「实验功能」下单独一行「Today」开关，只存本机。开启后侧栏顶部导航出现「Today」入口；
-  关闭后立即卸载入口、页面与所有订阅。开关只控制界面：数据照常同步、导出、迁移。
+- 桌面端和 Web 的侧栏顶部导航直接显示「Today / 每日笔记」入口，无需开启实验开关；旧的本机关闭偏好不再阻断访问。
 - 中文界面中功能名为「每日笔记」（对应英文 Today；参照 Obsidian 把短名 “Today” 译作「日记」，避开「今天」作名词的别扭和「日志」的 log 联想），
   当天的日期标题仍是「今天」，返回按钮仍是「回到今天」。
 - 快捷键「打开每日笔记」默认 `⌘⇧D`（Windows/Linux 为 `Ctrl+Shift+D`，D 取 Daily，与 Roam、Tana 的每日页一致），
-  桌面与网页相同，可在设置的键盘快捷键里改绑或解绑；只在实验开启时生效并出现在快捷键列表与命令面板中，
+  桌面与网页相同，可在设置的键盘快捷键里改绑或解绑；默认出现在快捷键列表与命令面板中，
   固定时与点击侧栏入口一样只切换 Today 栏。
   悬停侧栏的「新对话」「Today」「搜索」时，行尾浮现各自当前绑定的快捷键胶囊（与按住 ⌘ 显示的 ⌘1–9 同一样式），
   按住修饰键时也一并显示。
-- 覆盖桌面端、Web（含手机浏览器、Capacitor 与 Android）以及原生 iOS。手机端与原生 iOS 在设置 →「实验功能」下提供同样的本机「Today / 每日笔记」开关；开启后在首页顶栏出现快捷入口，点击推入 Today（不占用底部 Tab 栏），关闭后立即卸载入口、页面与所有订阅。
+- 覆盖桌面端、Web（含手机浏览器、Capacitor 与 Android）以及原生 iOS。手机 Web、Capacitor 与原生 iOS 在首页顶栏直接出现快捷入口，点击推入 Today（不占用底部 Tab 栏）。
 - Today 可以占满主区域，也可以用顶部图钉固定为左侧栏右边的一栏（布局为 左侧栏 | Today | 主区域）。
   固定栏是与主区域同样的内凹页面卡片（更深的底色、同样的圆角与描边），紧贴侧栏，与主区域卡片之间留 4px 窗口底色，
   两页分开而不连成一片（用户决定）。固定栏的顶栏与侧栏顶部、主区域标签栏同属窗口顶栏：按住空白处可拖动窗口，
@@ -41,7 +39,7 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 - 桌面端在图钉旁（整页或固定栏）有一个按钮，用独立窗口打开当前显示日期的 Today，每个工作区一个窗口（再次打开只把它提到前面），
   原窗口不变。该窗口只显示日期流，其图钉改为让窗口置顶于所有窗口之上。从其中的引用（单击或 Enter）打开的对话显示在主窗口；
   转为任务后 Today 留在原处。该窗口不加载工作区外壳（侧栏、通知、角标、命令面板），也不启动对话的后台预取：
-  只同步它显示的页面、元数据与实时状态。关闭实验功能时窗口随之关闭。
+  只同步它显示的页面、元数据与实时状态。
 
 ### 页面流与日期
 
@@ -250,7 +248,6 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
   `packages/shared/src/schedule-registry.ts`
 - 文档元数据登记与读取：`packages/components/src/lib/doc-meta-batch.ts`、`packages/shared/src/repo-doc-meta.ts`
 - 加密房间判定：`packages/shared/src/workspace-streams-content.ts`
-- 实验功能开关：`packages/components/src/components/settings/experimental-features-setting.tsx`
 - 会话 mention 数据源与链接：`packages/components/src/components/mentions/mention-session-source.ts`、
   `packages/shared/src/session-link.ts`
 - 新建对话默认值与选择器：`packages/components/src/lib/chat-landing-defaults.ts`、

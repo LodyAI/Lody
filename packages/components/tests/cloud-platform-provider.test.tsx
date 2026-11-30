@@ -131,7 +131,12 @@ import {
   createCloudE2eeWorkspaces,
 } from '@/providers/cloud-e2ee-workspaces';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
-import { readAuthBootstrapSnapshot, writeStoredAuthToken } from '@/lib/auth-bootstrap';
+import {
+  clearAuthBootstrapSnapshot,
+  readAuthBootstrapSnapshot,
+  writeAuthBootstrapSnapshot,
+  writeStoredAuthToken,
+} from '@/lib/auth-bootstrap';
 import { authorizePlaintextAttachmentUpload } from '@/lib/attachment-workspace-access';
 import { retainWorkspaceModeProof } from '@/lib/e2ee-workspace-storage';
 
@@ -939,6 +944,64 @@ describe('CloudPlatformProvider', () => {
       root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
     });
     await expect(uncached).resolves.toBeUndefined();
+
+    writeAuthBootstrapSnapshot({ id: user.id, email: user.email, name: user.name });
+    try {
+      let uncertainRefetchCalls = 0;
+      const uncachedUncertainRefetch = Promise.withResolvers<void>();
+      fixture.session = {
+        data: null,
+        error: new Error('network offline'),
+        hasLocalToken: true,
+        isPending: false,
+        isRetrying: false,
+        isOptimistic: false,
+        confirmedUnauthenticated: false,
+        refetch: async () => {
+          uncertainRefetchCalls += 1;
+          if (uncertainRefetchCalls >= 2) {
+            uncachedUncertainRefetch.resolve();
+          }
+        },
+      };
+      await act(async () => {
+        root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+      });
+      expect(seen.at(-1)!.identity.session.get()).toEqual({
+        status: 'unauthenticated',
+        uncertain: true,
+      });
+
+      await expect(
+        authorizePlaintextAttachmentUpload('workspace-cached', undefined, user.id)
+      ).resolves.toBeUndefined();
+
+      const uncachedUncertain = authorizePlaintextAttachmentUpload(
+        'workspace-uncached',
+        undefined,
+        user.id
+      );
+      await uncachedUncertainRefetch.promise;
+      fixture.cloudClient.query = async () => ({
+        workspaceId: 'workspace-uncached',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      });
+      fixture.session = {
+        data: { user },
+        hasLocalToken: true,
+        isPending: false,
+        isRetrying: false,
+        isOptimistic: false,
+        confirmedUnauthenticated: false,
+      };
+      await act(async () => {
+        root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+      });
+      await expect(uncachedUncertain).resolves.toBeUndefined();
+    } finally {
+      clearAuthBootstrapSnapshot();
+    }
   });
 });
 

@@ -59,6 +59,9 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               distinct_id: 'synthetic_123',
               cli_type: 'custom',
               agent_type: 'PRIVATE_CUSTOM_AGENT',
+              is_first_message: true,
+              project_kind: 'local',
+              workspace_id: 'private_ws',
             },
           },
           {
@@ -69,6 +72,16 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               is_new_user: true,
               outcome: 'success',
               provider: 'github',
+            },
+          },
+          {
+            event: 'billing/paywall_shown',
+            offset: 0,
+            properties: {
+              distinct_id: 'synthetic_123',
+              wall_kind: 'free_session_limit',
+              upgrade_cta_visible: false,
+              workspace_id: 'private_ws',
             },
           },
           { event: '$identify', offset: 0, properties: { distinct_id: 'me@example.test' } },
@@ -96,6 +109,8 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               platform: 'web',
               cli_type: 'custom',
               agent_type: 'other',
+              is_first_message: true,
+              project_kind: 'local',
             },
           },
           {
@@ -104,8 +119,19 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
             properties: {
               distinct_id: 'synthetic_123',
               platform: 'web',
+              provider: 'github',
               is_new_user: true,
               outcome: 'success',
+            },
+          },
+          {
+            event: 'billing/paywall_shown',
+            offset: 0,
+            properties: {
+              distinct_id: 'synthetic_123',
+              platform: 'web',
+              wall_kind: 'free_session_limit',
+              upgrade_cta_visible: false,
             },
           },
         ],
@@ -544,6 +570,105 @@ it('renders the web cookie consent banner only in European consent regions and u
     document.cookie = 'lody-consent-region=; Max-Age=0; path=/';
     mount.remove();
     window.localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('waits for in-flight account usage preference before consuming one-shot active and OAuth return milestones', async () => {
+  const { createElement, act, useEffect, useSyncExternalStore } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { PlatformContext } = await import('@lody/platform/react');
+  const { createStore: createPlatformStore } = await import('@lody/platform');
+  const { TEST_CLOUD_PLATFORM } = await import('./test-platform');
+  const { LodyPostHogProvider } = await import('../src/providers/posthog-provider');
+  const { usePostHog } = await import('../src/lib/posthog-context');
+  const { useFireOncePerKey } = await import('../src/hooks/use-fire-once');
+  const { capturePostHogActiveUser, capturePostHogOutcome } =
+    await import('../src/lib/posthog-analytics');
+  const { readAndClearPendingOAuth, writePendingOAuth } =
+    await import('../src/lib/oauth-return-analytics');
+
+  let queryState: { data: boolean | undefined; error: Error | null } = {
+    data: undefined,
+    error: null,
+  };
+  const listeners = new Set<() => void>();
+  const setQueryState = (next: { data: boolean | undefined; error: Error | null }) => {
+    queryState = next;
+    for (const listener of listeners) listener();
+  };
+
+  const session = createPlatformStore<import('@lody/platform').PlatformSessionState>({
+    status: 'authenticated',
+    user: { id: 'opaque_user_race' },
+  });
+  const platform = {
+    ...TEST_CLOUD_PLATFORM,
+    identity: { ...TEST_CLOUD_PLATFORM.identity, session },
+    cloudApi: {
+      ...TEST_CLOUD_PLATFORM.cloudApi!,
+      useOptionalAuthenticatedQuery: () => {
+        const snap = useSyncExternalStore(
+          (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          () => queryState,
+          () => queryState
+        );
+        return { ...snap, retry: () => {} };
+      },
+      useMutation: () => async () => null,
+    },
+  } as unknown as typeof TEST_CLOUD_PLATFORM;
+
+  const captured: Array<{ event: string; props: unknown }> = [];
+  function AuthProbe() {
+    const postHog = usePostHog();
+    const fireOnce = useFireOncePerKey();
+    useEffect(() => {
+      if (!postHog) return;
+      const pending = readAndClearPendingOAuth();
+      if (pending) {
+        captured.push({ event: 'auth/oauth_returned', props: { provider: pending.provider } });
+        capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+          provider: pending.provider,
+          is_new_user: true,
+        });
+      }
+      if (!fireOnce('opaque_user_race:ws_1')) return;
+      captured.push({ event: 'app/active', props: {} });
+      capturePostHogActiveUser(postHog, { user_id: 'opaque_user_race' });
+    }, [fireOnce, postHog]);
+    return null;
+  }
+
+  writePendingOAuth({ provider: 'github', login_surface: 'web', started_at_ms: Date.now() });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: platform },
+          createElement(LodyPostHogProvider, null, createElement(AuthProbe))
+        )
+      )
+    );
+    // While getUsageSharing is still loading, neither milestone fires nor consumes its marker.
+    expect(captured).toEqual([]);
+
+    // Once getUsageSharing resolves to true, both one-shot milestones fire exactly once.
+    await act(async () => setQueryState({ data: true, error: null }));
+    expect(captured).toEqual([
+      { event: 'auth/oauth_returned', props: { provider: 'github' } },
+      { event: 'app/active', props: {} },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.unstubAllGlobals();
   }
 });

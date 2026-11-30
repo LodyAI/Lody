@@ -2,7 +2,6 @@ import { Navigate, createFileRoute } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { lazy, useEffect } from 'react';
 import { mobileWorkspaceBaseContextAtom } from '@/atoms';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { todayRouteOutcome, validateTodaySearch } from '@/components/today/today-stream';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
@@ -19,7 +18,6 @@ export const Route = createFileRoute('/$workspaceName/_auth/today')({
 });
 
 function TodayRoute() {
-  const enabled = useAtomValue(todayFeatureEnabledAtom);
   const pinned = useAtomValue(todayPinnedAtom);
   const { workspaceName } = Route.useParams();
   const search = Route.useSearch();
@@ -27,7 +25,7 @@ function TodayRoute() {
   const isMobile = useIsMobile();
   const setPinnedTarget = useSetAtom(todayPinnedTargetAtom);
   const setMobileBaseContext = useSetAtom(mobileWorkspaceBaseContextAtom);
-  const outcome = todayRouteOutcome({ enabled, pinned, compact: compact || isMobile });
+  const outcome = todayRouteOutcome({ pinned, compact: compact || isMobile });
   useEffect(() => {
     // Pinned beside the sidebar: the column shows the requested day instead.
     if (outcome === 'to-column') setPinnedTarget({ member: search.member, date: search.date });

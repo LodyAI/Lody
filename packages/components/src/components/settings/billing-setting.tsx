@@ -12,6 +12,7 @@ import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { consumeBillingEntrySource } from '@/lib/billing-funnel-analytics';
 import { useCloudAction } from '@lody/platform/react';
 import { getBillingErrorCode } from './billing-errors';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -114,11 +115,6 @@ function CloudBillingSettings() {
   const overviewScope = workspaceId && authSessionId ? `${authSessionId}:${workspaceId}` : null;
   // Count visits, not reactive overview refreshes or StrictMode effect replay.
   const viewedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!overviewScope || !postHog || viewedScope.current === overviewScope) return;
-    viewedScope.current = overviewScope;
-    captureBillingEvent(postHog, 'billing/page_viewed', { workspace_id: workspaceId });
-  }, [overviewScope, postHog, workspaceId]);
 
   const trackBilling = (event: string, properties?: Record<string, unknown>) => {
     captureBillingEvent(postHog, event, { workspace_id: workspaceId, ...properties });
@@ -140,6 +136,24 @@ function CloudBillingSettings() {
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
   const canManageBillingKnown = overviewResolved || persistedOverview !== null;
+  useEffect(() => {
+    if (
+      !overviewScope ||
+      !postHog ||
+      !canManageBillingKnown ||
+      !overview ||
+      viewedScope.current === overviewScope
+    ) {
+      return;
+    }
+    viewedScope.current = overviewScope;
+    captureBillingEvent(postHog, 'billing/page_viewed', {
+      workspace_id: workspaceId,
+      can_manage_billing: overview.canManageBilling,
+      current_tier: overview.effectivePlanTier,
+      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+    });
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;

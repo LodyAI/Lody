@@ -5194,8 +5194,6 @@
   "settings.experimental.enable": "試験運用機能を有効にする",
   "settings.experimental.roostHistory": "Roost 履歴",
   "settings.experimental.roostHistoryHelper": "新しい会話に Roost を使用します。暗号化ワークスペースでは、暗号化 Roost に対応したマシンが必要です。",
-  "settings.experimental.today": "今日",
-  "settings.experimental.todayHelper": "メモ、プロンプト、会話の日次アウトラインです。オフにしても非表示になるだけで、メモの同期は継続されます。",
   "mention.category.file.label": "ファイル",
   "mention.category.issue.label": "Issue",
   "mention.category.pr.label": "Pull Request",

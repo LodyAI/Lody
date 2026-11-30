@@ -7,6 +7,7 @@ import { text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
+import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -116,7 +117,6 @@ import {
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
-  todayFeatureEnabledAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -943,7 +943,6 @@ function WorkspaceChatLanding({
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
   const isMobile = viewportIsMobile && !isEmbedded;
-  const todayFeatureEnabled = useAtomValue(todayFeatureEnabledAtom);
   const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
   const usesMobileKeyboardAction = isMobile || isNativeAppShell();
@@ -1589,6 +1588,7 @@ function WorkspaceChatLanding({
   });
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
+  const firePaywallShownOnce = useFireOncePerKey();
   const previousContextTypeRef = useRef(contextType);
   const preSelectionAppliedRef = useRef<string | null>(null);
   const previousPreSelectionKeyRef = useRef<string | null>(null);
@@ -4071,6 +4071,15 @@ function WorkspaceChatLanding({
       });
       console.error('Failed to start session', error);
       if (error instanceof SessionCreateBillingError) {
+        const wallKind =
+          error.code === 'workspace_payment_required' ? 'checkout_pending' : 'free_session_limit';
+        if (postHog && firePaywallShownOnce(`${workspaceId ?? 'unknown'}:${wallKind}`)) {
+          capturePaywallShown(
+            postHog,
+            wallKind,
+            error.code !== 'workspace_payment_required' && !hidesBillingUi
+          );
+        }
         if (error.code === 'workspace_payment_required') {
           toast.error(
             t(
@@ -4102,7 +4111,10 @@ function WorkspaceChatLanding({
               : {
                   action: {
                     label: t('sessions.freeTurnLimitUpgrade'),
-                    onClick: () => openSettings('billing'),
+                    onClick: () => {
+                      capturePaywallUpgradeClicked(postHog, 'free_session_limit');
+                      openSettings('billing');
+                    },
                   },
                 }),
           });
@@ -6833,6 +6845,11 @@ function WorkspaceChatLanding({
   });
   const sessionLimitReached =
     !sessionLimitAdmission.allowed && sessionLimitAdmission.reason === 'limit_reached';
+  useEffect(() => {
+    if (isEmbedded || !postHog || !workspaceId || !sessionLimitReached) return;
+    if (!firePaywallShownOnce(`${workspaceId}:free_session_limit`)) return;
+    capturePaywallShown(postHog, 'free_session_limit', !hidesBillingUi);
+  }, [firePaywallShownOnce, hidesBillingUi, isEmbedded, postHog, sessionLimitReached, workspaceId]);
   const sessionLimitNoticeNode = sessionLimitReached ? (
     <SessionLimitNotice
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
@@ -6840,11 +6857,7 @@ function WorkspaceChatLanding({
       })}
       actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
       onUpgrade={() => {
-        capturePostHogEvent(postHog, 'session/free_session_limit_upgrade_clicked', {
-          user_id: userId,
-          workspace_id: workspaceId,
-          entrypoint: 'chat_landing',
-        });
+        capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');
       }}
     />
@@ -7652,7 +7665,7 @@ function WorkspaceChatLanding({
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
           onChatAddToToday={
-            todayFeatureEnabled && runtime && currentUser?.id
+            runtime && currentUser?.id
               ? (chatId) => {
                   const userId = currentUser.id;
                   void appendSessionToToday({
@@ -7676,11 +7689,7 @@ function WorkspaceChatLanding({
           }
           onChatRestore={handleMobileChatRestore}
           onChatPermanentDelete={handleMobileChatPermanentDelete}
-          onTodayOpen={
-            todayFeatureEnabled
-              ? () => openToday({ workspaceSlug, sameWorkspace: true })
-              : undefined
-          }
+          onTodayOpen={() => openToday({ workspaceSlug, sameWorkspace: true })}
           onSettingsOpen={() => {
             void navigate({
               to: '/$workspaceName/settings',

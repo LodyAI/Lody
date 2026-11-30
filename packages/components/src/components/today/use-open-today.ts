@@ -1,7 +1,6 @@
 import { useNavigate } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useCallback } from 'react';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
 import { todayRouteOutcome } from './today-stream';
@@ -10,7 +9,7 @@ import { todayRouteOutcome } from './today-stream';
  * Opens a member's day. While Today is pinned beside the sidebar of this
  * workspace the column shows it and the main area stays where it is; otherwise
  * the Today page opens. An empty target means today, the viewer's own page.
- * Behavior: specs/today-outline.md (Switch and entry).
+ * Behavior: specs/today-outline.md (Entry and surfaces).
  */
 export function useOpenToday(): (input: {
   workspaceSlug: string;
@@ -20,7 +19,6 @@ export function useOpenToday(): (input: {
   date?: string;
 }) => void {
   const navigate = useNavigate();
-  const enabled = useAtomValue(todayFeatureEnabledAtom);
   const pinned = useAtomValue(todayPinnedAtom);
   const compact = useIsCompactDesktop();
   const isMobile = useIsMobile();
@@ -30,7 +28,7 @@ export function useOpenToday(): (input: {
       const target = { ...(member ? { member } : {}), ...(date ? { date } : {}) };
       if (
         sameWorkspace &&
-        todayRouteOutcome({ enabled, pinned, compact: compact || isMobile }) === 'to-column'
+        todayRouteOutcome({ pinned, compact: compact || isMobile }) === 'to-column'
       ) {
         setPinnedTarget(target);
         return;
@@ -41,6 +39,6 @@ export function useOpenToday(): (input: {
         search: target,
       });
     },
-    [compact, enabled, isMobile, navigate, pinned, setPinnedTarget]
+    [compact, isMobile, navigate, pinned, setPinnedTarget]
   );
 }

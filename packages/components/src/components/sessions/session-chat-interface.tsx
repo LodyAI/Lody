@@ -5,6 +5,8 @@ import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { tooltip, tooltip as searchTooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { field as searchFieldTokens } from '@lody/ui/field/field.tokens.stylex';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
+import { useFireOncePerKey } from '@/hooks/use-fire-once';
+import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { MessageQuoteAction } from '../ai-gui/message-quote-action';
 import { reportMcpDefaultsBlocked } from '../chat/mcp-defaults-recovery';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
@@ -4074,10 +4076,16 @@ export const SessionChatInterface = memo(
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [conversationVersion, conversationView, messageQueue]
     );
+    const fireTurnPaywallShownOnce = useFireOncePerKey();
     const handleOpenBillingSettings = useCallback(() => {
-      captureSessionEvent('session/free_turn_limit_upgrade_clicked');
+      capturePaywallUpgradeClicked(
+        postHog,
+        billableSessionTurnCount >= FREE_SESSION_TURN_LIMIT
+          ? 'free_turn_limit'
+          : 'free_turn_warning'
+      );
       openSettings('billing');
-    }, [captureSessionEvent, openSettings]);
+    }, [billableSessionTurnCount, openSettings, postHog]);
     const freeSessionTurnNotice = useMemo(() => {
       if (billingEntitlement?.effectivePlanTier !== 'free') {
         return null;
@@ -4097,6 +4105,16 @@ export const SessionChatInterface = memo(
       handleOpenBillingSettings,
       hidesBillingUi,
     ]);
+    const activeTurnWallKind = freeSessionTurnNotice
+      ? freeSessionTurnNotice.current >= freeSessionTurnNotice.limit
+        ? 'free_turn_limit'
+        : 'free_turn_warning'
+      : null;
+    useEffect(() => {
+      if (!postHog || !activeTurnWallKind) return;
+      if (!fireTurnPaywallShownOnce(`${session.id}:${activeTurnWallKind}`)) return;
+      capturePaywallShown(postHog, activeTurnWallKind, !hidesBillingUi);
+    }, [activeTurnWallKind, fireTurnPaywallShownOnce, hidesBillingUi, postHog, session.id]);
     const showTurnBlockToast = useCallback(
       (kind: 'turn_limit' | 'checkout_pending', current: number, limit: number) => {
         if (kind === 'checkout_pending') {
@@ -4146,6 +4164,9 @@ export const SessionChatInterface = memo(
         limit: FREE_SESSION_TURN_LIMIT,
       });
       if (!admission.allowed && admission.reason === 'checkout_pending') {
+        if (postHog && fireTurnPaywallShownOnce(`${session.id}:checkout_pending`)) {
+          capturePaywallShown(postHog, 'checkout_pending', false);
+        }
         captureSessionEvent('session/input_blocked', {
           reason: 'workspace_payment_required',
           entrypoint: 'session_chat',
@@ -4154,6 +4175,9 @@ export const SessionChatInterface = memo(
         return false;
       }
       if (!admission.allowed) {
+        if (postHog && fireTurnPaywallShownOnce(`${session.id}:free_turn_limit`)) {
+          capturePaywallShown(postHog, 'free_turn_limit', !hidesBillingUi);
+        }
         captureSessionEvent('session/input_blocked', {
           reason: 'free_session_turn_limit_reached',
           entrypoint: 'session_chat',
@@ -4169,6 +4193,10 @@ export const SessionChatInterface = memo(
       billingEntitlement?.checkoutPending,
       billingEntitlement?.effectivePlanTier,
       captureSessionEvent,
+      fireTurnPaywallShownOnce,
+      hidesBillingUi,
+      postHog,
+      session.id,
       showTurnBlockToast,
       t,
       workspaceId,
