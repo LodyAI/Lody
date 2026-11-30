@@ -32,6 +32,7 @@ import {
   ownDisplayName,
   type SessionAttachmentDraft,
 } from '@/lib/session-attachment-draft';
+import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { useSchedules } from '@/hooks/use-schedules';
 import { ScheduledMessageEditDialog } from '../schedules/scheduled-message-edit-dialog';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
@@ -914,6 +915,8 @@ function reportStatusActionError(error: unknown): void {
 }
 
 function getErrorMessage(err: unknown): string {
+  const attachmentError = formatAttachmentWorkspaceAccessError(err);
+  if (attachmentError) return attachmentError;
   const syncError = loroSyncErrorTools?.formatLoroSyncError(err);
   if (syncError) return syncError;
   if (err instanceof Error) return err.message;

@@ -28,7 +28,7 @@ import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
 import { cn } from '@/lib/utils';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
+import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 
 export type SessionSidePanelTabItem = {
   id: string;
@@ -856,7 +856,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   className,
   xstyle,
 }: SessionSidePanelTabBarProps) {
-  const windowDragClass = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
   const layoutGroupId = useId();
   const activeTabRef = useRef<HTMLDivElement | null>(null);
   const tabElementsRef = useRef(new Map<string, HTMLDivElement>());
@@ -933,10 +933,12 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
   };
 
+  const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
+
   return (
     <div
-      className={cn(stylex.props(styles.container, xstyle).className, windowDragClass, className)}
-      style={stylex.props(styles.container, xstyle).style}
+      className={cn(containerStyleProps.className, className)}
+      style={containerStyleProps.style}
     >
       <ScrollArea
         axis="horizontal"

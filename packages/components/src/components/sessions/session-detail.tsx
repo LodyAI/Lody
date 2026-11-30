@@ -125,9 +125,9 @@ import {
 } from '@/components/terminal/terminal-controller';
 import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import {
-  useMacTrafficLightRowPadClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import {
   getZenAwarePanelToggleState,
@@ -1208,16 +1208,16 @@ const SessionDetail = ({
   const hidesBillingUi = isMobile || isNativeAppShell();
   const { openSettings } = useOpenSettings();
   const isElectronFullscreen = useElectronFullscreen();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
-  const windowsCaptionBorderedRowPadClass = useWindowsCaptionRowPadClass({
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
     bottomBorder: true,
   });
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  const macTrafficLightBorderedRowPadClass = useMacTrafficLightRowPadClass({
+  const macTrafficLightBorderedRowPadStyle = useMacTrafficLightRowPadStyle({
     bottomBorder: true,
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
@@ -2454,6 +2454,50 @@ const SessionDetail = ({
     urlTab,
     router,
     navigateToSessionTab,
+  ]);
+
+  useEffect(() => {
+    if (!docMetaCacheReady || !activeTabIsPendingChild || !runtime) return;
+    if (pendingTabRestoreNavigation?.tabSessionId === requestedTabSessionId) return;
+    if (
+      pendingSessionLink?.workspaceId === currentWorkspaceId &&
+      (pendingSessionLink.tabSessionId ?? pendingSessionLink.sessionId) === requestedTabSessionId
+    )
+      return;
+    let cancelled = false;
+    const targetTab = urlTab;
+    const fallbackTabId = getSessionTabFallback(
+      activeTabSessionId,
+      allOrderedSessionTabIds,
+      orderedSessionTabIds,
+      docMetaCacheReady
+    );
+    if (fallbackTabId === activeTabSessionId) return;
+    void runtime.repo
+      .getDocMeta(getSessionRoomId(activeTabSessionId as SessionId))
+      .then((entry) => {
+        if (cancelled || !isLoroRepoDocDeleted(entry)) return;
+        if (router.state.location.search.tab !== targetTab) return;
+        navigateToSessionTab(fallbackTabId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTabIsPendingChild,
+    activeTabSessionId,
+    allOrderedSessionTabIds,
+    currentWorkspaceId,
+    docMetaCacheReady,
+    navigateToSessionTab,
+    orderedSessionTabIds,
+    pendingSessionLink,
+    pendingTabRestoreNavigation,
+    requestedTabSessionId,
+    router,
+    runtime,
+    urlTab,
   ]);
 
   const replaceSessionUrlPr = useCallback(
@@ -7445,21 +7489,19 @@ const SessionDetail = ({
       onMentionSession={handleInsertDroppedSessionMention}
       leftSlot={leftSidebarExpandButton}
       rightSlot={desktopHeaderToolbar}
-      className={cn(
-        stylex.props(
-          detailStyles.topBarHeight,
-          detailStyles.parentActiveScope,
-          isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset
-        ).className,
+      xstyle={[
+        detailStyles.topBarHeight,
+        detailStyles.parentActiveScope,
+        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
         // The macOS traffic lights sit over the LEFT sidebar (or, when it is
         // collapsed, over the horizontally-cleared `pl-[4.5rem]` gap below),
         // never over this top bar. The row begins below WorkspaceCard's thin
         // top rim, so its frame-aware pad lifts controls onto the same y=23
         // centreline without removing their visual clearance from the card.
-        macTrafficLightRowPadClass,
-        windowsCaptionRowPadClass,
-        !isSidebarVisible && windowsCaptionPadClass
-      )}
+        macTrafficLightRowPadStyle,
+        windowsCaptionRowPadStyle,
+        !isSidebarVisible && windowsCaptionPadStyle,
+      ]}
     />
   );
   // Props every mounted conversation surface needs, whether it renders as a top
@@ -7685,15 +7727,15 @@ const SessionDetail = ({
           />
         }
         endSlot={sidebarToggleButton}
-        className={cn(
-          stylex.props(detailStyles.sideTabBar).className,
+        xstyle={[
+          detailStyles.sideTabBar,
           // Right panel is never under the macOS traffic lights (top-left) —
           // it must not reserve the titlebar inset the left sidebar needs. It
           // still shares the traffic-light centerline with the main tab bar.
-          macTrafficLightBorderedRowPadClass,
-          windowsCaptionBorderedRowPadClass,
-          windowsCaptionPadClass
-        )}
+          macTrafficLightBorderedRowPadStyle,
+          windowsCaptionBorderedRowPadStyle,
+          windowsCaptionPadStyle,
+        ]}
       />
       <div {...stylex.props(detailStyles.sidebarBody)}>
         {openedSidebarTabs.length > 0 ? (

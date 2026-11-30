@@ -1,5 +1,5 @@
 import { AlarmClock, ArrowUpCircle, CheckCircle2, Mail, MailOpen, Timer } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { usePlatform } from '@lody/platform/react';
@@ -23,6 +23,8 @@ import { buildSnoozePresets, type SnoozePresetId } from '@lody/shared';
 import { toast } from '@/lib/toast';
 import { useTodayEditor } from './editor/today-editor-context';
 import { useTodaySessionDisplay } from './today-session-mention';
+import { TodayMobileContext } from './outline.stylex';
+import { TodayMobileSessionMentionSheet } from './today-mobile-chrome';
 
 /** What the status menu writes: the sidebar's own session metadata actions. */
 export type TodayMentionStatusActions = {
@@ -57,16 +59,41 @@ export function TodayMentionStatusMenuHost() {
  */
 export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActions }) {
   const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
   const [target, setTarget] = useState<{ sessionId: SessionId; anchor: HTMLElement } | null>(null);
+  const [mobileSessionId, setMobileSessionId] = useState<SessionId | null>(null);
   const [custom, setCustom] = useState<CustomSnoozeDialogTarget | null>(null);
   useEffect(() => {
     if (!controller) return undefined;
-    controller.onMentionMenu = (sessionId, anchor) =>
-      setTarget({ sessionId: sessionId as SessionId, anchor });
+    controller.onMentionMenu = (sessionId, anchor) => {
+      if (mobile) setMobileSessionId(sessionId as SessionId);
+      else setTarget({ sessionId: sessionId as SessionId, anchor });
+    };
+    controller.onSessionMentionTap = mobile
+      ? (sessionId, _anchor, mode) => {
+          if (mode === 'edit') {
+            controller.selectMentionInEditor(sessionId);
+          } else {
+            setMobileSessionId(sessionId as SessionId);
+          }
+        }
+      : null;
     return () => {
       controller.onMentionMenu = null;
+      controller.onSessionMentionTap = null;
     };
-  }, [controller]);
+  }, [controller, mobile]);
+  if (mobile) {
+    return mobileSessionId ? (
+      <TodayMobileSessionMentionHost
+        sessionId={mobileSessionId}
+        workspaceId={controller?.workspaceId ?? null}
+        actions={props.actions}
+        onOpenSession={(sessionId) => controller?.onOpenSession?.(sessionId)}
+        onClose={() => setMobileSessionId(null)}
+      />
+    ) : null;
+  }
   return (
     <>
       {target ? (
@@ -176,6 +203,17 @@ function TodayMentionStatusMenuContent(props: {
       </Menu.Content>
     </Menu.Root>
   );
+}
+
+function TodayMobileSessionMentionHost(props: {
+  sessionId: SessionId;
+  workspaceId: string | null;
+  actions: TodayMentionStatusActions;
+  onOpenSession: (sessionId: SessionId) => void;
+  onClose: () => void;
+}) {
+  const canManage = useCanManageSessionStatus(props.sessionId);
+  return <TodayMobileSessionMentionSheet {...props} canManage={canManage} />;
 }
 
 /**

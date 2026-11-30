@@ -18,13 +18,14 @@ Experimental daily outline notes ([Spec](../../../../../specs/today-outline.md))
 | `today-mention-picker.tsx`, `today-members.ts`                | The `@` picker (All / People / Conversations) and the workspace members it and member mentions read                         |
 | `today-mention-status-menu.tsx`                               | Status menu a mention's icon opens (`useSessionActions`)                                                                    |
 | `today-dnd.ts`                                                | Drop projection for node and sidebar drags                                                                                  |
-| `today-convert-dialog.tsx`, `today-convert-dialog-header.tsx` | Convert to task: the new-conversation surface in the landing's dialog layout, under a breadcrumb header                     |
+| `today-convert-dialog.tsx`, `today-convert-dialog-header.tsx` | Convert to task: desktop dialog or mobile Vaul sheet embedding the new-conversation surface under a breadcrumb header       |
+| `today-mobile-chrome.tsx`                                     | Mobile Today header (editing Undo/Redo/Done), keyboard accessory bar, batch bar, calendar/more/node/mention/ancestor sheets |
 | `editor/`                                                     | Single Lexical editor, rich LoroText binding, outline and mention keys, mention decorators, block selection, caret geometry |
 
 Data model and undo: `packages/shared/src/today-outline.ts` (a mention is one marked U+FFFC;
 [decision](../../../../../.agents/notes/implemented/architecture/2026-11-20-today-inline-mentions.md)); identity and links:
-`packages/shared/src/today-types.ts`, `packages/shared/src/session-link.ts`; page stores:
-`src/lib/today/today-page-store.ts`, `src/providers/today-page-store-cache.ts`.
+`packages/shared/src/today-types.ts`, `packages/shared/src/session-link.ts`; page stores and mobile append helper:
+`src/lib/today/today-page-store.ts`, `src/lib/today/append-session-to-today.ts`, `src/providers/today-page-store-cache.ts`.
 
 Desktop window cold-open phases: `src/lib/today/today-window-boot-timeline.ts`; main logs them with its own
 milestones as one `[today-window] boot timeline` JSON line per open.

@@ -47,9 +47,15 @@ import type { LoroDocumentManager } from '../loro/doc';
 import type { WorkspaceSummary } from '../workspace';
 import {
   buildScheduleRunTarget,
+  mapSchedulePrepareError,
   resolveScheduleAgentRunConfig,
   buildScheduleSessionCreateOptions,
 } from './schedule-run-preparation';
+import {
+  MachineFlockReadUnavailableError,
+  SessionRunConfigValidationError,
+} from '@/commands/session-catalog-read';
+import { ScheduleConfigurationError } from './schedule-engine';
 
 /**
  * The PRODUCTION `prepareSessionInput`, not a stand-in for it.
@@ -251,6 +257,303 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
       select_flag: 'false',
       ...expected,
     });
+  });
+
+  it('blocks deterministic run-config mismatches without consuming attempts, while transient failures retry with backoff', async () => {
+    const piConfig: AgentConfigMeta = {
+      ...agentConfig,
+      id: 'pi-agent' as never,
+      cliType: 'builtin',
+      agentType: 'pi',
+    };
+    const piCapability: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'pi',
+      modes: [{ id: 'safe', name: 'Safe' }],
+      models: [
+        { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+        { modelId: 'openai/o3-mini', name: 'o3-mini' },
+      ],
+      fetchedAt: 0,
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'anthropic/claude-opus-4-6',
+          options: [
+            { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+            { value: 'openai/o3-mini', name: 'o3-mini' },
+          ],
+        },
+        {
+          id: 'thinking',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+            { value: 'max', name: 'Max' },
+          ],
+        },
+      ],
+      declaredModelControls: {
+        'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+        'openai/o3-mini': { effortValues: ['off', 'high'] },
+      },
+    };
+    const piManager = {
+      syncMetaOrThrow: async () => {},
+      repo: {
+        getDocMeta: async () => undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({
+          flock: {
+            scan: () => [{ key: ['acpCapability', 'pi-agent'], value: piCapability }],
+          },
+        }),
+      },
+    } as unknown as LoroDocumentManager;
+
+    const runPrepare = async (
+      stored: ScheduleDefinition['agent'],
+      mgr: LoroDocumentManager = piManager
+    ) => {
+      try {
+        const resolved = await resolveScheduleAgentRunConfig(
+          mgr,
+          'workspace' as WorkspaceId,
+          targetMachine.id,
+          stored
+        );
+        return await prepareSessionInput(
+          auth,
+          workspace,
+          mgr,
+          'Synthetic scheduled prompt',
+          buildScheduleSessionCreateOptions({
+            sessionId: 'session-1' as SessionId,
+            userTurnId: 'turn-1',
+            agentConfigId: 'pi-agent',
+            title: 'Schedule',
+          }),
+          { ...resolveTurnDispatchConfig({}), ...resolved, inheritSessionDefaults: false },
+          buildScheduleRunTarget({ targetMachine, agentConfig: piConfig })
+        );
+      } catch (error) {
+        throw mapSchedulePrepareError(error);
+      }
+    };
+
+    // Deterministic model-effort mismatch -> OWNER_OR_AGENT_UNAVAILABLE.
+    await expect(
+      runPrepare({
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ScheduleConfigurationError && err.code === 'OWNER_OR_AGENT_UNAVAILABLE'
+    );
+
+    // Deterministic permission mode mismatch -> PERMISSION_UNAVAILABLE.
+    await expect(
+      runPrepare({
+        agentConfigId: 'pi-agent',
+        modeId: 'retired-mode',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'high' },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ScheduleConfigurationError && err.code === 'PERMISSION_UNAVAILABLE'
+    );
+
+    // Transient unconfirmed cache / missing capability -> remains retryable (not ScheduleConfigurationError).
+    const transientFlockError = new MachineFlockReadUnavailableError({
+      message: 'Unconfirmed flock read',
+      cause: new Error('timeout'),
+    });
+    expect(mapSchedulePrepareError(transientFlockError)).toBe(transientFlockError);
+    expect(
+      mapSchedulePrepareError(new SessionRunConfigValidationError('bad option', 'agent_config'))
+    ).toBeInstanceOf(ScheduleConfigurationError);
+
+    const missingCapManager = {
+      syncMetaOrThrow: async () => {},
+      repo: {
+        getDocMeta: async () => undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({ flock: { scan: () => [] } }),
+      },
+    } as unknown as LoroDocumentManager;
+    await expect(
+      runPrepare(
+        {
+          agentConfigId: 'pi-agent',
+          modelId: 'openai/o3-mini',
+          configOptionValues: { thinking: 'max' },
+        },
+        missingCapManager
+      )
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && !(err instanceof ScheduleConfigurationError)
+    );
+
+    // Verify ScheduleEngine retry semantics end-to-end:
+    // 1) Permanent configuration error blocks immediately with attempts === 0 and recovers once saved clean.
+    // 2) Transient failure consumes retry attempts and enters retrying -> terminal failed.
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'lody-schedule-prepare-classify-'));
+    const store = new ScheduleStore<PreparedSessionInput>(path.join(directory, 'schedules.sqlite'));
+    try {
+      const makeDoc = (
+        scheduleId: string,
+        activationId: string,
+        agent: ScheduleDefinition['agent']
+      ): ScheduleDocument => ({
+        definition: ScheduleDefinitionSchema.parse({
+          scheduleId,
+          title: scheduleId,
+          ownerId: 'owner',
+          machineId: 'machine',
+          enabled: true,
+          activationId,
+          activeFrom: 0,
+          trigger: { kind: 'once', at: '1970-01-01T00:01:00Z' },
+          misfirePolicy: { kind: 'run_once' },
+          overlapPolicy: 'queue_one',
+          agent,
+          retryPolicy: { dispatchMaxAttempts: 2, dispatchMaxAgeMs: 86_400_000 },
+          createdAt: 0,
+          updatedAt: 0,
+          createdBy: 'owner',
+        }),
+        prompt: 'Synthetic scheduled prompt',
+        timeline: [],
+      });
+
+      let now = 60_000;
+      let permanentDoc = makeDoc('permanent', 'act-1', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      });
+      const publishedPermanent: Array<{ queueState?: string; blockedCode?: string }> = [];
+      const permanentEngine = new ScheduleEngine<PreparedSessionInput>({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        userId: 'owner',
+        store,
+        now: () => now,
+        ready: () => true,
+        disabled: () => false,
+        list: async () => [buildScheduleRegistryRow(permanentDoc)],
+        read: async () => permanentDoc,
+        validateTarget: async () => {},
+        prepare: async (run) => runPrepare(run.definition.agent),
+        materialize: async () => {},
+        isDispatched: async () => false,
+        dispatch: async () => {},
+        isFinished: async () => false,
+        publish: async (runtime) => {
+          publishedPermanent.push({
+            queueState: runtime.queueState,
+            blockedCode: runtime.blockedCode,
+          });
+        },
+        onError: () => {},
+      });
+
+      await permanentEngine.evaluate();
+      now += 30_000;
+      await permanentEngine.evaluate();
+      expect(store.history('workspace', 'permanent')[0]).toMatchObject({
+        state: 'retry_wait',
+        attempts: 0,
+        errorCode: 'OWNER_OR_AGENT_UNAVAILABLE',
+      });
+      expect(publishedPermanent.at(-1)).toEqual({
+        queueState: 'blocked',
+        blockedCode: 'OWNER_OR_AGENT_UNAVAILABLE',
+      });
+
+      // Re-saving with reconciled thinking: 'high' rotates activation and dispatches cleanly.
+      permanentDoc = makeDoc('permanent', 'act-2', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'high' },
+      });
+      await permanentEngine.evaluate();
+      expect(store.history('workspace', 'permanent')[0]).toMatchObject({
+        activationId: 'act-2',
+        state: 'dispatched',
+        attempts: 1,
+      });
+      await permanentEngine.stop();
+
+      // Transient failure consumes retry attempts and transitions retrying -> failed.
+      const transientDoc = makeDoc('transient', 'act-t1', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      });
+      const publishedTransient: Array<{ queueState?: string; blockedCode?: string }> = [];
+      const transientEngine = new ScheduleEngine<PreparedSessionInput>({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        userId: 'owner',
+        store,
+        now: () => now,
+        ready: () => true,
+        disabled: () => false,
+        list: async () => [buildScheduleRegistryRow(transientDoc)],
+        read: async () => transientDoc,
+        validateTarget: async () => {},
+        prepare: async (run) => runPrepare(run.definition.agent, missingCapManager),
+        materialize: async () => {},
+        isDispatched: async () => false,
+        dispatch: async () => {},
+        isFinished: async () => false,
+        publish: async (runtime) => {
+          publishedTransient.push({
+            queueState: runtime.queueState,
+            blockedCode: runtime.blockedCode,
+          });
+        },
+        onError: () => {},
+      });
+
+      await transientEngine.evaluate();
+      expect(store.history('workspace', 'transient')[0]).toMatchObject({
+        state: 'retry_wait',
+        attempts: 1,
+        errorCode: 'DISPATCH_UNAVAILABLE',
+      });
+      expect(publishedTransient.at(-1)).toEqual({
+        queueState: 'retrying',
+        blockedCode: 'DISPATCH_UNAVAILABLE',
+      });
+
+      now += 30_000;
+      await transientEngine.evaluate();
+      expect(store.history('workspace', 'transient')[0]).toMatchObject({
+        state: 'failed',
+        attempts: 2,
+        errorCode: 'DISPATCH_UNAVAILABLE',
+      });
+      expect(publishedTransient.at(-1)).toEqual({
+        queueState: 'blocked',
+        blockedCode: 'DISPATCH_UNAVAILABLE',
+      });
+      await transientEngine.stop();
+    } finally {
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 

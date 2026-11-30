@@ -113,8 +113,8 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 - Cache resolved opens under BOTH `response.path` (the save identity) and the requested
   path (viewer/change-check identity). After save, refresh EVERY `cacheKeys` alias.
   Preview reads are case-tolerant; `save-text` writes are case-exact.
-- Before reason mapping in `session-file-error-state.tsx`, classify "outside the workspace"
-  as a policy rejection, not filesystem "Access denied"; CLI keeps that exact phrase.
+- Before reason mapping in `session-file-error-state.tsx`, classify restricted or outside-workspace
+  messages as policy rejections, not "Access denied"; CLI keeps "File path is restricted".
   Classify "owner session mismatch" as a startup race and advise "try again".
 - Known gaps and their repair constraints: [path provenance and skipped entries](../../../../.agents/docs/components-file-paths.md#known-gaps).
   When repairing skipped entries, distinguish directory read failures and account for

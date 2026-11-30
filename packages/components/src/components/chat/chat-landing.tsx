@@ -19,6 +19,7 @@ import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
+import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   Suspense,
@@ -115,9 +116,12 @@ import {
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
+  todayFeatureEnabledAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
+import { useOpenToday } from '@/components/today/use-open-today';
+import { appendSessionToToday } from '@/lib/today/append-session-to-today';
 import { docMetaCacheReadyAtom, sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
 import {
@@ -938,8 +942,9 @@ function WorkspaceChatLanding({
   /** An encrypted workspace's read role cannot seal a pin either; elsewhere pins are preferences. */
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
-  // An embedded landing is a desktop surface (Today has no mobile layout in v1).
   const isMobile = viewportIsMobile && !isEmbedded;
+  const todayFeatureEnabled = useAtomValue(todayFeatureEnabledAtom);
+  const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
   const usesMobileKeyboardAction = isMobile || isNativeAppShell();
   const hidesBillingUi = usesMobileKeyboardAction;
@@ -4103,7 +4108,9 @@ function WorkspaceChatLanding({
           });
         }
       } else {
-        const errMsg = error instanceof Error ? error.message : String(error);
+        const errMsg =
+          formatAttachmentWorkspaceAccessError(error, t) ??
+          (error instanceof Error ? error.message : String(error));
         toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
@@ -7513,6 +7520,7 @@ function WorkspaceChatLanding({
             schedulesTab: t('schedules.title', 'Schedules'),
             newSchedule: t('schedules.new', 'New schedule'),
             recentProjectsHeading: t('chat.mobileHome.recentProjectsHeading', '最近常用'),
+            todayEntry: t('today.nav', 'Today'),
             settingsTab: t('settings.title', 'Settings'),
             projectRemoving: t('sidebar.localProjects.remove.removing', 'Removing…'),
             projectRemovalWaiting: t(
@@ -7643,8 +7651,36 @@ function WorkspaceChatLanding({
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
+          onChatAddToToday={
+            todayFeatureEnabled && runtime && currentUser?.id
+              ? (chatId) => {
+                  const userId = currentUser.id;
+                  void appendSessionToToday({
+                    todayPages: runtime.todayPages,
+                    userId,
+                    sessionId: chatId as SessionId,
+                  })
+                    .then(() => {
+                      toast.success(t('today.mobile.addedToToday', 'Added to Today'), {
+                        action: {
+                          label: t('today.mobile.viewToday', 'View'),
+                          onClick: () => openToday({ workspaceSlug, sameWorkspace: true }),
+                        },
+                      });
+                    })
+                    .catch((error: unknown) => {
+                      toast.error(error instanceof Error ? error.message : String(error));
+                    });
+                }
+              : undefined
+          }
           onChatRestore={handleMobileChatRestore}
           onChatPermanentDelete={handleMobileChatPermanentDelete}
+          onTodayOpen={
+            todayFeatureEnabled
+              ? () => openToday({ workspaceSlug, sameWorkspace: true })
+              : undefined
+          }
           onSettingsOpen={() => {
             void navigate({
               to: '/$workspaceName/settings',

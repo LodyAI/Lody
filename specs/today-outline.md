@@ -29,7 +29,10 @@ any time; when off it changes none of the app's existing behavior.
   on; when pinned it moves the column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
-- v1 covers desktop and Web; mobile does not show it.
+- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. Mobile and native iOS
+  expose the same device-local "Today" switch under Settings → "Experimental features"; when on, a shortcut button
+  appears in the home top bar and pushes Today (without taking a bottom tab), and when off the entry, page and
+  subscriptions unmount immediately.
 - Today can fill the main area, or be pinned with the pin button at its top as a column right of the left
   sidebar (layout: left sidebar | Today | main area). Pinned state and column width are stored on this device
   only; the width is resizable. The pinned column is a page card like the main area's (the darker
@@ -236,6 +239,75 @@ any time; when off it changes none of the app's existing behavior.
   right; otherwise Today stays.
 - The new conversation is an ordinary conversation, listed in the sidebar with no extra marking.
 
+### Mobile and native iOS
+
+Mobile clients (mobile browsers, Capacitor, Android and native iOS) retain the full outline, day stream, member
+switching, live conversation mentions and Convert to task capabilities, adapted to touch ergonomics (user decision):
+
+- **Entry, navigation stack and cold start**:
+  - Today opens from a shortcut icon in the home top bar (no bottom tab) and pushes onto the navigation stack. The
+    day stream, Focus views and opened conversation details share one linear stack (Home → Today stream → Focus
+    level(s) → Session detail); iOS edge-swipe back and Android Back pop one level at a time. Opening a conversation
+    from Today and returning preserves Today's scroll position and focus stack.
+  - Opening Today lands in clean browse mode (no automatic keyboard popup and no persistent bottom quick-add bar);
+    tapping any line's text edits at that point, and tapping empty space at the end of today starts a new node.
+- **Narrow-screen row geometry and indentation**:
+  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile indents 18px per level
+    with faint vertical guide lines through each parent's tree marker; deeper reading goes through Focus view.
+  - Column 1 of every row is its tree slot, whose mark's left edge meets the date heading's: a leaf,
+    plain or to-do, shows `•` (tap = Focus view); a node with children shows `▸` folded or `▾` open in the dot's
+    place (tap = fold or unfold). Nothing else marks folding: no row-end control, count pill or ringed marker.
+  - A to-do adds column 2, its own checkbox after the tree slot, as on desktop. Mark, checkbox and text sit close
+    as one unit; the touch targets grow invisibly instead (40px tall, the tree target reaching into the indent
+    but stopping 8px short of the screen edge for the iOS edge-back swipe), and the two targets meet without
+    overlapping, so a fold tap never ticks the box. A to-do leaf that gains children only turns `•` into `▾`, and
+    its checkbox and text do not move. (User decision, superseding the trailing fold button
+    and `▸ n` pill.)
+- **Focus view and breadcrumbs**:
+  - Tapping a date heading or a leaf's `•`, choosing Zoom in (first in the node menu), or the keyboard bar's Focus
+    key pushes a Focus view onto the navigation stack: the top bar becomes a single-row
+    `< Parent` bar, while the full-width tappable breadcrumb sits in the scroll canvas right above the editable hero
+    title (scrolling away during editing instead of stacking two pinned bars). Long-pressing `< Back` on iOS jumps
+    to any ancestor.
+- **Keyboard accessory bar and editing top bar**:
+  - While editing, the top bar's trailing controls swap to Undo, Redo and Done, freeing the keyboard accessory bar's
+    primary slots for high-frequency outline actions: Indent, Outdent, to-do cycle, `@` mention, Move up and Move
+    down; scrolling horizontally reveals line break (replacing `Shift+Enter`), Focus (zoom into the node being
+    edited without dismissing the keyboard), Fold/Unfold, Convert to task and the node menu `⋯`.
+  - iOS pins a Dismiss Keyboard button at the bar's trailing edge (and native iOS supports interactive scroll-to-dismiss);
+    Android omits that button and relies on system Back / IME dismiss. Tapping toolbar buttons never steals focus.
+- **Touch drag, node menu and multi-block selection**:
+  - In browse mode, long-pressing anywhere on a row, its text or its tree slot (~300ms with light haptic) lifts it: releasing in place opens
+    the node menu (Zoom in, to-do step, Convert to task, Select, Copy, Delete), while dragging past threshold enters
+    same-day reorder and dismisses the keyboard. Grabbing the row body keeps the left indent ladder uncovered by the
+    thumb; a dragged subtree collapses into an offset compact card with a child-count badge, paired with a
+    full-width insertion line, highlighted parent guide line and per-depth haptic ticks. Selecting part of a node's
+    text uses the native text selection of edit mode (tap the text first).
+  - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
+    Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
+    up/down, Convert to task when single-selected, Copy and Delete).
+- **Inline mentions, calendar, member switching and Convert to task**:
+  - A conversation mention flows inline and wraps naturally across lines with surrounding prose (never forced onto
+    its own truncated line with orphaned punctuation); its leading status icon and Later countdown stay attached
+    to the start of the title, preserving atomic two-step highlight-then-delete backspace.
+  - In browse mode, tapping a conversation mention opens a compact popover/sheet (full untruncated title, 44px
+    status action row reusing the mobile Later sheet, primary "Open conversation" button and Copy link) without
+    raising the keyboard; in active edit mode, tapping it selects the pill atomically (keeping the keyboard open)
+    and surfaces contextual "Open" and "Status" buttons at the start of the keyboard bar.
+  - The `@` picker docks directly above the keyboard without dismissing it, keeping the All / People / Sessions tabs
+    with ≥44px rows.
+  - The header date/calendar button opens a half-height month calendar sheet (Yesterday / Today / Tomorrow shortcuts
+    and registered-date dots); viewing another member's Today pins a compact "Viewing <member>'s Today" strip with
+    a one-tap "My Today" button.
+  - Without a persistent sidebar, sessions enter Today via a session-list "Add to Today" action, pasting
+    `lody://session` links, or the `@` picker; Convert to task opens the mobile new-chat sheet in place (with parent
+    breadcrumb and "Include parent nodes" toggle), replaces the node on success and shows a non-blocking "Converted
+    to task · Open" toast.
+  - Native iOS reuses the `loro-crdt` WASM already bundled in `DataRuntime` together with the shared `today-outline`
+    rich-text, tree and undo logic, paired with a single active editor and generation-fenced SQLite page snapshots
+    for offline read/write; until native E2EE ships, it stays gated to verified plaintext workspaces (Web and
+    Capacitor support encrypted workspaces automatically).
+
 ## Data ownership
 
 - One LoroDoc per page. Its docId is `today-<userId>-<YYYY-MM-DD>`, mapped to the Loro Stream
@@ -293,7 +365,7 @@ any time; when off it changes none of the app's existing behavior.
 - Inline formatting, images. Hiding or archiving done nodes; completing a parent does not touch its children.
 - Dragging across dates, a "move to date" action.
 - Remote cursors and presence, restricting edits to the page owner.
-- Agents reading or writing Today, mobile and native clients.
+- Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 
