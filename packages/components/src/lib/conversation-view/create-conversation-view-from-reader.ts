@@ -211,7 +211,10 @@ export function createConversationViewFromReader(
     wakeWaitingForReady: () => void;
   }>();
   const isDirectoryReady = () =>
-    directoryInitialized && !structuralFlushing && dirtyFrom > dirtyTo;
+    directoryInitialized &&
+    !structuralFlushing &&
+    dirtyFrom > dirtyTo &&
+    !pendingChanges.some((change) => change.kind === 'structure');
   const wakeDirectoryLeases = () => {
     if (!isDirectoryReady()) return;
     for (const lease of directoryLeases) {
@@ -1657,6 +1660,7 @@ export function createConversationViewFromReader(
       flushRetryPending = false;
       rows.length = 0;
       ids.length = 0;
+      pendingChanges.length = 0;
       sentinels.clear();
       indexById.clear();
       pagedDirectoryRows.clear();

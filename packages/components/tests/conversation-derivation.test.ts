@@ -859,4 +859,77 @@ describe('createConversationDerivation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps directoryReady false and holds acquireDirectory and derivation while structural changes wait in pendingChanges', async () => {
+    const history = buildFixtureHistory(2);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const tailEntered = Promise.withResolvers<void>();
+    const tailRelease = Promise.withResolvers<void>();
+    const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+    let gateFirst = true;
+    data.history.readTurnForDisplay = async (turnId) => {
+      if (turnId === 'a-1' && gateFirst) {
+        gateFirst = false;
+        tailEntered.resolve();
+        await tailRelease.promise;
+      }
+      return readForDisplay(turnId);
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 8,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const lease = view.acquireDirectory!('focus-turn');
+    let leaseSettled = false;
+    void lease.ready.then(() => {
+      leaseSettled = true;
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 8,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await tailEntered.promise;
+      doc.getList('history').push({
+        id: 'focus-turn',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'focused' }],
+        fileDiff: [{ filePath: 'src/focus.ts', add: 1, del: 0 }],
+      } as never);
+      doc.commit();
+
+      idle.runAll();
+      await view.ready;
+      await drain(() => false, 50);
+      expect(view.directoryReady).toBe(false);
+      expect(leaseSettled).toBe(false);
+      expect(derivation.complete).toBe(false);
+
+      tailRelease.resolve();
+      await lease.ready;
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete && view.directoryReady === true;
+      }, 1000);
+      expect(view.directoryReady).toBe(true);
+      expect(view.indexOf('focus-turn')).toBe(4);
+      expect(leaseSettled).toBe(true);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(5);
+      expect(derivation.facts.get('focus-turn')?.diffs).toBe(1);
+    } finally {
+      tailRelease.resolve();
+      lease.release();
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+    }
+  });
 });
