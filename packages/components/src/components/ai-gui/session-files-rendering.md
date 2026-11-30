@@ -162,10 +162,13 @@ rendering remains supported.
 The pending image and
 `view.tsx`'s delivered image read that workspace/session/image-scoped cache
 synchronously, so history publication needs no fresh thumbnail request or
-loading frame. Native iOS seeds a data URL before readiness for small images
-(≤ 512 KiB) to preserve its long-press sharing behavior, and skips seeding larger
-raw originals so delivered rows load the server-resized thumbnail without
-Base64-encoding or full-resolution decoding multi-megabyte photos in WKWebView.
+loading frame. Native iOS seeds a bounded share-safe `data:` URL (≤ 768 px
+longest edge, ≤ 512 KiB) before readiness so long-press saving keeps working on
+a real `data:` URL without Base64-encoding or full-resolution decoding raw
+multi-megapixel originals in WKWebView; larger or high-resolution originals
+(both plaintext and encrypted, at send handoff and on later `getSessionImageDataUrl`
+reads) are downscaled via `createImageBitmap` + `<canvas>` while keeping the
+original `blob:` entry cached for fullscreen preview and offline handoff.
 Browsers supporting `decode()` warm that URL before
 it becomes ready, avoiding a local decode flash. The existing 200 MiB memory bound and object URL
 cleanup remain; eviction/restart uses the image's local or uploaded transport. Cancelled or cache-cleared
