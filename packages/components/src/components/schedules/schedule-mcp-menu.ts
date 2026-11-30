@@ -3,13 +3,10 @@ import type { McpServerId, WorkspaceMcpServerMeta } from '@lody/shared';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
 
 export type BuildScheduleMcpMenuOptions = {
-  /** `undefined` inherits defaults; `[]` disables all external MCPs; non-empty pins explicit servers. */
   value: readonly McpServerId[] | undefined;
   onChange: (next: McpServerId[] | undefined) => void;
   servers: readonly WorkspaceMcpServerMeta[];
-  /** Effective default IDs when `value === undefined` for a fresh chat (`new_session` / uncreated `own_session`). */
   defaultIds: readonly McpServerId[];
-  /** True when runs go into an existing chat, so `undefined` follows that chat's MCP selection. */
   inheritsChatSelection?: boolean;
   catalogLoaded: boolean;
   catalogSynced: boolean;
@@ -19,7 +16,6 @@ export type BuildScheduleMcpMenuOptions = {
   t: TFunction;
 };
 
-/** Selected IDs that no longer exist in the synced workspace catalog. */
 export function getMissingScheduleMcpIds(
   value: readonly McpServerId[] | undefined,
   servers: readonly WorkspaceMcpServerMeta[],
@@ -30,11 +26,6 @@ export function getMissingScheduleMcpIds(
   return value.filter((id) => !available.has(id));
 }
 
-/**
- * Builds the `AttachmentAddMenuMcp` model for the schedule editor's composer "+"
- * menu, preserving the three-state persistence contract (`undefined` follow
- * default, `[]` disable external MCP, `[...ids]` explicit pin).
- */
 export function buildScheduleMcpMenu({
   value,
   onChange,
@@ -57,8 +48,6 @@ export function buildScheduleMcpMenu({
   }
 
   const serverById = new Map(servers.map((server) => [server.id, server]));
-  // When inheriting defaults, toggling any server starts from the effective
-  // default list (or empty for an existing chat) and becomes an explicit pin.
   const selectedIds = value !== undefined ? value : inheritsChatSelection ? [] : defaultIds;
 
   const menuLabel = (() => {

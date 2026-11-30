@@ -20,26 +20,19 @@ export interface AttachmentAddMenuMcp {
   servers: readonly WorkspaceMcpServerMeta[];
   selectedIds: readonly McpServerId[];
   onSelectedIdsChange: (ids: McpServerId[]) => void;
-  /** Selected IDs that no longer exist in the synced catalog, kept visible so the user can remove them. */
   missingServerIds?: readonly McpServerId[];
-  /** Existing conversation: the change applies the next time the agent starts. */
   existingSession?: boolean;
-  /** Optional custom label for the MCP entry row in the "+" menu. */
   menuLabel?: string;
-  /** Optional "Follow default" row at the top of the MCP server list (for scheduled tasks). */
   followDefault?: {
     active: boolean;
     detail?: string;
     onSelect: () => void;
   };
-  /** Optional explicit-none row right under "Follow default" (for scheduled tasks). */
   disableAll?: {
     active: boolean;
     onSelect: () => void;
   };
-  /** Optional footnote below the server list (overrides the `existingSession` hint when set). */
   footerHint?: string;
-  /** Optional shortcut item at the bottom of the MCP list. */
   onManageMcp?: () => void;
   disabled?: boolean;
 }
