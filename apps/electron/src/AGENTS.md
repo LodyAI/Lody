@@ -17,6 +17,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 - Put domain services in `src/main/services/*`, IPC handlers and input validation in
   `src/main/ipc/*`, and local-project worker/storage code in
   `src/main/local-project/*`.
+- Exported helpers in `src/main/services/e2ee-recovery-vault.mts` are also consumed across repository boundaries by private self-host E2E harnesses; retain backward-compatible parameter overloads until external callers migrate.
 - Main starts, awaits and signals processes only through `@lody/shared/node/process`
   (never `child_process` or `kill`); `check:cli-process-boundary` enforces it.
   Rules: [process layer](../../../packages/shared/src/node/AGENTS.md).
