@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod automation_runner;
+pub mod pr_poller_runner;
 pub mod schedule_runner;
 pub mod workspace;
 
@@ -28,12 +29,14 @@ use lody_kernel::{
 use lody_ports::{
     AcpLauncherPort, AdmittedTurnInput, ArtifactRegistryPort, AutomationProgramContext,
     AutomationSandboxPort, AutomationStorePort, AutomationWaitRecord, AutomationWorkspaceScope,
-    BackendPort, DiffStorePort, EnginePort, HistoryPort, InboxCategory, InboxStorePort,
-    MachineIdentityPort, McpServerMount, PrPollerStorePort, ProjectStorePort, PtyPort,
-    ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort, SessionRunStatus,
-    StorageLeasePort, TerminalOpenSpec, WorktreePort, validate_schedule_identifier,
-    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
+    BackendPort, DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, InboxCategory,
+    InboxStorePort, MachineIdentityPort, McpServerMount, PrPollerStorePort, PreviewCandidateRecord,
+    ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
+    SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
+pub use pr_poller_runner::{PrPollPassSummary, PrPollTargetSpec, poll_github_targets};
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -68,6 +71,7 @@ pub struct DaemonDependencies {
     pub automation_store: Arc<dyn AutomationStorePort>,
     pub automation_sandbox: Arc<dyn AutomationSandboxPort>,
     pub pr_poller_store: Arc<dyn PrPollerStorePort>,
+    pub github_poller: Arc<dyn GithubPollerClientPort>,
     pub diff_store: Arc<dyn DiffStorePort>,
     pub artifacts: Arc<dyn ArtifactRegistryPort>,
     pub acp: Arc<dyn AcpLauncherPort>,
@@ -83,6 +87,7 @@ pub struct DaemonRuntime {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
+    preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
 }
@@ -131,6 +136,7 @@ impl DaemonRuntime {
             mcp_stdio_mount_builder: None,
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
             workspaces: Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
             owned_tokio,
         }
@@ -1598,6 +1604,44 @@ impl DaemonRuntime {
                 self.deps.pty.close_session_terminals(&session_id);
                 Ok(AppResponse::TerminalAck)
             }
+            AppCommand::WithdrawQueuedInput {
+                workspace_id,
+                session_id,
+                turn_id,
+            } => {
+                let withdrawn = self.deps.inbox.withdraw_pending_inbox_input(
+                    &workspace_id,
+                    &session_id,
+                    &turn_id,
+                )?;
+                Ok(AppResponse::QueuedInputWithdrawn {
+                    session_id,
+                    turn_id,
+                    withdrawn,
+                })
+            }
+            AppCommand::ReportPreviewCandidate {
+                workspace_id,
+                mut candidate,
+            } => {
+                if candidate.host.trim().is_empty() || candidate.port == 0 {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "preview candidate requires valid host and port",
+                    ));
+                }
+                if candidate.reported_at_ms <= 0 {
+                    candidate.reported_at_ms = current_epoch_ms_i64();
+                }
+                self.preview_candidates
+                    .write()
+                    .expect("preview candidates lock")
+                    .insert(
+                        (workspace_id, candidate.session_id.clone()),
+                        candidate.clone(),
+                    );
+                Ok(AppResponse::PreviewCandidateReported(candidate))
+            }
         }
     }
 
@@ -2235,6 +2279,49 @@ impl DaemonRuntime {
                     session_id,
                     terminals,
                 })
+            }
+            AppQuery::ListOperations {
+                workspace_id,
+                parent_session_id,
+                limit,
+            } => {
+                let operations = self.deps.inbox.list_delegated_results(
+                    &workspace_id,
+                    parent_session_id.as_ref(),
+                    limit,
+                )?;
+                Ok(AppResponse::OperationsListed { operations })
+            }
+            AppQuery::GetOperation {
+                workspace_id,
+                operation_id,
+            } => {
+                let operation = self
+                    .deps
+                    .inbox
+                    .get_delegated_result_by_operation(&workspace_id, &operation_id)?;
+                Ok(AppResponse::OperationRead { operation })
+            }
+            AppQuery::ListSessionQueue {
+                workspace_id,
+                session_id,
+            } => {
+                let items = self
+                    .deps
+                    .inbox
+                    .list_pending_inbox_inputs(&workspace_id, &session_id)?;
+                Ok(AppResponse::SessionQueueListed { session_id, items })
+            }
+            AppQuery::ListPreviewCandidates { workspace_id } => {
+                let candidates = self
+                    .preview_candidates
+                    .read()
+                    .expect("preview candidates lock")
+                    .iter()
+                    .filter(|((ws, _), _)| ws == &workspace_id)
+                    .map(|(_, rec)| rec.clone())
+                    .collect();
+                Ok(AppResponse::PreviewCandidatesListed { candidates })
             }
         }
     }

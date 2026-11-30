@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+pub mod github_poller;
 pub mod pty;
+
+pub use github_poller::HttpGithubPollerClient;
 
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveMode,

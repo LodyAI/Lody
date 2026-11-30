@@ -5,12 +5,13 @@ pub use lody_ports::{
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    CustomCommandSpec, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, FileSearchResult, HistoryBlock, HistoryTurnRecord, LocalProjectGitSummary,
-    LocalProjectId, LocalProjectRecord, MAX_SCHEDULE_PROMPT_BYTES, MachineId,
-    MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport,
-    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
-    PreparedProjectAdd, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
+    CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry,
+    DirectoryListPage, EntitlementStatus, FileSearchResult, HistoryBlock, HistoryTurnRecord,
+    InboxCategory, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
+    McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
+    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
     ProjectSkillGroupEntry, ProjectSkillsListing, ScannedFileEntry, ScannedFileIndex,
     ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionId, SessionMetaSnapshot,
     SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
@@ -191,6 +192,15 @@ pub enum AppCommand {
     TerminalCloseSession {
         session_id: SessionId,
     },
+    WithdrawQueuedInput {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    ReportPreviewCandidate {
+        workspace_id: WorkspaceId,
+        candidate: PreviewCandidateRecord,
+    },
 }
 
 impl AppCommand {
@@ -213,7 +223,9 @@ impl AppCommand {
             | Self::AutomationConfigure { workspace_id, .. }
             | Self::AutomationCancel { workspace_id, .. }
             | Self::TickWorkspaceSchedulers { workspace_id, .. }
-            | Self::CheckoutProjectBranch { workspace_id, .. } => Some(workspace_id),
+            | Self::CheckoutProjectBranch { workspace_id, .. }
+            | Self::WithdrawQueuedInput { workspace_id, .. }
+            | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
             Self::ConfigureBackendProfile { .. }
             | Self::ClearBackendProfile
             | Self::RestoreMachineId { .. }
@@ -402,6 +414,22 @@ pub enum AppQuery {
     ListTerminals {
         session_id: SessionId,
     },
+    ListOperations {
+        workspace_id: WorkspaceId,
+        parent_session_id: Option<SessionId>,
+        limit: usize,
+    },
+    GetOperation {
+        workspace_id: WorkspaceId,
+        operation_id: String,
+    },
+    ListSessionQueue {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+    },
+    ListPreviewCandidates {
+        workspace_id: WorkspaceId,
+    },
 }
 
 impl AppQuery {
@@ -425,7 +453,11 @@ impl AppQuery {
             | Self::AutomationSettings { workspace_id, .. }
             | Self::AutomationList { workspace_id, .. }
             | Self::AutomationShow { workspace_id, .. }
-            | Self::AutomationActivities { workspace_id, .. } => Some(workspace_id),
+            | Self::AutomationActivities { workspace_id, .. }
+            | Self::ListOperations { workspace_id, .. }
+            | Self::GetOperation { workspace_id, .. }
+            | Self::ListSessionQueue { workspace_id, .. }
+            | Self::ListPreviewCandidates { workspace_id } => Some(workspace_id),
             Self::DaemonStatus
             | Self::MachineIdentity
             | Self::ListAttachedWorkspaces
@@ -554,6 +586,25 @@ pub enum AppResponse {
     TerminalOpened(TerminalOpenOutcome),
     TerminalAttached(TerminalAttachReplay),
     TerminalAck,
+    OperationsListed {
+        operations: Vec<DelegatedResultRecord>,
+    },
+    OperationRead {
+        operation: Option<DelegatedResultRecord>,
+    },
+    SessionQueueListed {
+        session_id: SessionId,
+        items: Vec<PendingInboxInputSummary>,
+    },
+    QueuedInputWithdrawn {
+        session_id: SessionId,
+        turn_id: TurnId,
+        withdrawn: bool,
+    },
+    PreviewCandidateReported(PreviewCandidateRecord),
+    PreviewCandidatesListed {
+        candidates: Vec<PreviewCandidateRecord>,
+    },
 }
 
 pub fn enforce_command_policy(

@@ -702,3 +702,89 @@ fn automation_and_pr_poller_stores_match_node_v4_layout_recover_orphan_runs_and_
             .unwrap()
     );
 }
+
+#[test]
+fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::new(temp.path());
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    let ws = WorkspaceId("ws_q".to_string());
+    let sid = SessionId("sess_q".to_string());
+    let uid = UserId("u_q".to_string());
+
+    let t1 = TurnId("turn_q_1".to_string());
+    let t2 = TurnId("turn_q_2".to_string());
+    store
+        .admit_turn(&AdmittedTurnInput {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: t1.clone(),
+            verified_requester: uid.clone(),
+            category: InboxCategory::Human,
+            adapter_id: "claude".to_string(),
+            prompt_text: "first queued prompt".to_string(),
+            custom_acp: None,
+            signed_intent_verified: false,
+            signature_hex: None,
+        })
+        .unwrap();
+    store
+        .admit_turn(&AdmittedTurnInput {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: t2.clone(),
+            verified_requester: uid.clone(),
+            category: InboxCategory::Human,
+            adapter_id: "claude".to_string(),
+            prompt_text: "second queued prompt".to_string(),
+            custom_acp: None,
+            signed_intent_verified: false,
+            signature_hex: None,
+        })
+        .unwrap();
+
+    let pending = store.list_pending_inbox_inputs(&ws, &sid).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].turn_id, t1);
+    assert_eq!(pending[1].turn_id, t2);
+
+    assert!(store.withdraw_pending_inbox_input(&ws, &sid, &t1).unwrap());
+    assert!(!store.withdraw_pending_inbox_input(&ws, &sid, &t1).unwrap());
+
+    let after_withdraw = store.list_pending_inbox_inputs(&ws, &sid).unwrap();
+    assert_eq!(after_withdraw.len(), 1);
+    assert_eq!(after_withdraw[0].turn_id, t2);
+
+    let claimed = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+    assert_eq!(claimed.turn_id, t2);
+    assert!(store.claim_next_runnable(&ws, &sid).unwrap().is_none());
+
+    store
+        .record_delegated_result(&lody_ports::DelegatedResultRecord {
+            workspace_id: ws.clone(),
+            operation_id: "op_101".to_string(),
+            parent_session_id: sid.clone(),
+            user_id: uid,
+            child_session_id: SessionId("child_1".to_string()),
+            source_turn_id: Some(t2),
+            chain_depth: 1,
+            succeeded: true,
+            summary_preview: "child done".to_string(),
+        })
+        .unwrap();
+
+    drop(store);
+    let reopened = SqliteStore::open(layout).unwrap();
+    let got = reopened
+        .get_delegated_result_by_operation(&ws, "op_101")
+        .unwrap()
+        .expect("delegated op persisted");
+    assert_eq!(got.child_session_id, SessionId("child_1".to_string()));
+    assert_eq!(got.summary_preview, "child done");
+
+    let listed = reopened
+        .list_delegated_results(&ws, Some(&sid), 10)
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].operation_id, "op_101");
+}

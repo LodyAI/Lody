@@ -93,6 +93,16 @@ pub trait ProjectStorePort: Send + Sync {
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInboxInputSummary {
+    pub turn_id: TurnId,
+    pub category: InboxCategory,
+    pub requester: UserId,
+    pub prompt_preview: String,
+    pub adapter_id: String,
+}
+
 pub trait InboxStorePort: Send + Sync {
     fn store_name(&self) -> &'static str;
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict>;
@@ -131,6 +141,36 @@ pub trait InboxStorePort: Send + Sync {
     }
     fn record_delegated_result(&self, _record: &DelegatedResultRecord) -> PortResult<bool> {
         Ok(true)
+    }
+    fn list_pending_inbox_inputs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<Vec<PendingInboxInputSummary>> {
+        Ok(Vec::new())
+    }
+    fn withdraw_pending_inbox_input(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    fn list_delegated_results(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _parent_session_id: Option<&SessionId>,
+        _limit: usize,
+    ) -> PortResult<Vec<DelegatedResultRecord>> {
+        Ok(Vec::new())
+    }
+    fn get_delegated_result_by_operation(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _operation_id: &str,
+    ) -> PortResult<Option<DelegatedResultRecord>> {
+        Ok(None)
     }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())

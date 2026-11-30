@@ -663,6 +663,7 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(DeterministicSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {
@@ -1073,6 +1074,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(HostReadingSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {
@@ -1467,6 +1469,226 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         .expect("detach signaled mid-pass must not lose shutdown notification or hang")
         .unwrap();
     assert!(detach_res.is_ok());
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_rate_limit() {
+    use lody_ports::{
+        AutomationWorkspaceScope, GithubPollError, GithubPollerClientPort,
+        GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
+        PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort,
+    };
+    use lody_runtime::{PrPollTargetSpec, poll_github_targets};
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct MemoryPrPollerStore {
+        last_success: Mutex<HashMap<String, i64>>,
+        buckets: Mutex<HashMap<String, PrPollerScopeBucket>>,
+        cooldowns: Mutex<HashMap<String, PrPollerRepoCooldown>>,
+    }
+
+    impl PrPollerStorePort for MemoryPrPollerStore {
+        fn read_target_last_success(&self, target_key: &str) -> PortResult<Option<i64>> {
+            Ok(self.last_success.lock().unwrap().get(target_key).copied())
+        }
+
+        fn write_target_last_success(&self, target_key: &str, at_ms: i64) -> PortResult<()> {
+            self.last_success
+                .lock()
+                .unwrap()
+                .insert(target_key.to_string(), at_ms);
+            Ok(())
+        }
+
+        fn read_scope(&self, scope_key: &str) -> PortResult<Option<PrPollerScopeBucket>> {
+            Ok(self.buckets.lock().unwrap().get(scope_key).cloned())
+        }
+
+        fn write_scope(&self, scope_key: &str, bucket: &PrPollerScopeBucket) -> PortResult<()> {
+            self.buckets
+                .lock()
+                .unwrap()
+                .insert(scope_key.to_string(), bucket.clone());
+            Ok(())
+        }
+
+        fn read_repo_cooldown(&self, repo_lane: &str) -> PortResult<Option<PrPollerRepoCooldown>> {
+            Ok(self.cooldowns.lock().unwrap().get(repo_lane).cloned())
+        }
+
+        fn write_repo_cooldown(
+            &self,
+            repo_lane: &str,
+            cooldown: &PrPollerRepoCooldown,
+        ) -> PortResult<()> {
+            self.cooldowns
+                .lock()
+                .unwrap()
+                .insert(repo_lane.to_string(), cooldown.clone());
+            Ok(())
+        }
+
+        fn clear_repo_cooldown(&self, repo_lane: &str) -> PortResult<()> {
+            self.cooldowns.lock().unwrap().remove(repo_lane);
+            Ok(())
+        }
+
+        fn read_discovery_fingerprint(&self, _scope_key: &str) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+
+        fn write_discovery_fingerprint(&self, _scope_key: &str, _fp: &str) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn clear_workspace_state(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeGithubClient {
+        rate_limit_next: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl GithubPollerClientPort for FakeGithubClient {
+        fn fetch_pull_request(
+            &self,
+            repository: &str,
+            pr_number: u64,
+            _token: Option<&str>,
+        ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.rate_limit_next.load(Ordering::SeqCst) {
+                return Err(GithubPollError {
+                    kind: "rate_limited".to_string(),
+                    retry_after_ms: Some(120_000),
+                    message: "API rate limit exceeded".to_string(),
+                });
+            }
+            Ok(GithubPullRequestSnapshot {
+                url: format!("https://github.com/{repository}/pull/{pr_number}"),
+                repository: repository.to_string(),
+                pr_number,
+                state: "open".to_string(),
+                merged: false,
+                head_sha: "deadbeef1234".to_string(),
+                updated_at_ms: 1_000_000,
+            })
+        }
+
+        fn fetch_workflow_runs(
+            &self,
+            repository: &str,
+            head_sha: &str,
+            _token: Option<&str>,
+        ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+            Ok(GithubWorkflowRunsSnapshot {
+                repository: repository.to_string(),
+                head_sha: head_sha.to_string(),
+                revision: "rev_1".to_string(),
+                gap: None,
+                runs: vec![GithubWorkflowRunItem {
+                    id: 77,
+                    name: "ci".to_string(),
+                    status: "completed".to_string(),
+                    conclusion: Some("success".to_string()),
+                    head_sha: head_sha.to_string(),
+                    html_url: Some("https://github.com/LodyAI/Lody/actions/runs/77".to_string()),
+                }],
+                observed_at_ms: 1_000_000,
+            })
+        }
+    }
+
+    let mid = MachineId("m_gh".to_string());
+    let ws = WorkspaceId("ws_gh".to_string());
+    let sid = SessionId("sess_gh".to_string());
+    let auto_store = Arc::new(MemoryAutomationStore::default());
+    let pr_store = Arc::new(MemoryPrPollerStore::default());
+    let client = Arc::new(FakeGithubClient {
+        rate_limit_next: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(TestEngine::default()),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::clone(&pr_store) as Arc<dyn PrPollerStorePort>,
+            github_poller: Arc::clone(&client) as Arc<dyn GithubPollerClientPort>,
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+        },
+        Duration::from_millis(100),
+    );
+
+    let target = PrPollTargetSpec {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        pr_url: "https://github.com/LodyAI/Lody/pull/3066".to_string(),
+        scope_key: "scope_gh".to_string(),
+        interval_ms: 10_000,
+        token: Some("ghp_test".to_string()),
+    };
+
+    let pass1 = poll_github_targets(&runtime, std::slice::from_ref(&target), 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(pass1.polled, 1);
+    assert_eq!(pass1.failed, 0);
+
+    let auto_scope = AutomationWorkspaceScope {
+        workspace_id: ws.clone(),
+        machine_id: mid.clone(),
+    };
+    let wf_id = lody_kernel::workflow_checkpoint_id(&sid.0, "LodyAI/Lody", "deadbeef1234");
+    let wf_json = auto_store
+        .read_source_checkpoint(&auto_scope, &wf_id)
+        .unwrap()
+        .expect("workflow checkpoint written");
+    assert_eq!(wf_json["observedAt"], 1_000_000);
+    assert_eq!(wf_json["data"]["runs"][0]["conclusion"], "success");
+
+    client.rate_limit_next.store(true, Ordering::SeqCst);
+    let pass2 = poll_github_targets(&runtime, std::slice::from_ref(&target), 1_020_000)
+        .await
+        .unwrap();
+    assert_eq!(pass2.failed, 1);
+    let calls_after_rl = client.calls.load(Ordering::SeqCst);
+
+    let pass3 = poll_github_targets(&runtime, std::slice::from_ref(&target), 1_030_000)
+        .await
+        .unwrap();
+    assert_eq!(pass3.polled, 0);
+    assert_eq!(
+        client.calls.load(Ordering::SeqCst),
+        calls_after_rl,
+        "cooled-down repo must not hit GitHub again before backoff expires"
+    );
 
     runtime.shutdown().await;
 }

@@ -537,6 +537,247 @@ impl InboxStorePort for SqliteStore {
         Ok(inserted > 0)
     }
 
+    fn list_pending_inbox_inputs(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Vec<lody_ports::PendingInboxInputSummary>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.input_id, i.kind, i.user_id, b.config_json
+                 FROM inbox_inputs i
+                 JOIN inbox_batches b
+                   ON b.workspace_id = i.workspace_id
+                  AND b.session_id = i.session_id
+                  AND b.input_id = i.input_id
+                 WHERE i.workspace_id = ?1
+                   AND i.session_id = ?2
+                   AND i.canceled = 0
+                   AND i.finished = 0
+                   AND b.state = 'prepared'
+                 ORDER BY i.rowid ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![&workspace_id.0, &session_id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (input_id, kind_raw, uid, cfg_json) = item.map_err(map_sql_err)?;
+            let cfg =
+                serde_json::from_str::<StoredBatchConfig>(&cfg_json).unwrap_or(StoredBatchConfig {
+                    adapter_id: "default".to_string(),
+                    prompt_text: String::new(),
+                    custom_acp: None,
+                    signed_intent_verified: false,
+                    signature_hex: None,
+                });
+            let preview: String = cfg.prompt_text.chars().take(160).collect();
+            out.push(lody_ports::PendingInboxInputSummary {
+                turn_id: TurnId(input_id),
+                category: category_from_wire(&kind_raw),
+                requester: UserId(uid),
+                prompt_preview: preview,
+                adapter_id: cfg.adapter_id,
+            });
+        }
+        Ok(out)
+    }
+
+    fn withdraw_pending_inbox_input(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+    ) -> PortResult<bool> {
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE inbox_batches SET state = 'retired', cause = 'withdrawn'
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'prepared'",
+                params![&workspace_id.0, &session_id.0, &turn_id.0],
+            )
+            .map_err(map_sql_err)?;
+        if updated > 0 {
+            tx.execute(
+                "UPDATE inbox_inputs SET canceled = 1, cancellation_reason = 'withdrawn'
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
+                params![&workspace_id.0, &session_id.0, &turn_id.0],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(updated > 0)
+    }
+
+    fn list_delegated_results(
+        &self,
+        workspace_id: &WorkspaceId,
+        parent_session_id: Option<&SessionId>,
+        limit: usize,
+    ) -> PortResult<Vec<DelegatedResultRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let bounded = limit.clamp(1, 100) as i64;
+        let mut out = Vec::new();
+        let mut collect_row = |ws: String,
+                               parent_sid: String,
+                               uid: String,
+                               op_id: String,
+                               src_turn: Option<String>,
+                               depth: i64,
+                               comp_json: String| {
+            let val: serde_json::Value =
+                serde_json::from_str(&comp_json).unwrap_or_else(|_| serde_json::json!({}));
+            let child_sid = val
+                .get("childSessionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let succeeded = val
+                .get("succeeded")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let summary_preview = val
+                .get("summaryPreview")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push(DelegatedResultRecord {
+                workspace_id: WorkspaceId(ws),
+                parent_session_id: SessionId(parent_sid),
+                user_id: UserId(uid),
+                operation_id: op_id,
+                child_session_id: SessionId(child_sid),
+                source_turn_id: src_turn.map(TurnId),
+                chain_depth: u8::try_from(depth.max(0)).unwrap_or(u8::MAX),
+                succeeded,
+                summary_preview,
+            });
+        };
+
+        if let Some(parent_sid) = parent_session_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
+                     FROM inbox_results
+                     WHERE workspace_id = ?1 AND session_id = ?2
+                     ORDER BY rowid DESC LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&workspace_id.0, &parent_sid.0, bounded], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (ws, ps, u, op, st, d, cj) = item.map_err(map_sql_err)?;
+                collect_row(ws, ps, u, op, st, d, cj);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
+                     FROM inbox_results
+                     WHERE workspace_id = ?1
+                     ORDER BY rowid DESC LIMIT ?2",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&workspace_id.0, bounded], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (ws, ps, u, op, st, d, cj) = item.map_err(map_sql_err)?;
+                collect_row(ws, ps, u, op, st, d, cj);
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_delegated_result_by_operation(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation_id: &str,
+    ) -> PortResult<Option<DelegatedResultRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let row = conn
+            .query_row(
+                "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
+                 FROM inbox_results
+                 WHERE workspace_id = ?1 AND operation_id = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![&workspace_id.0, operation_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(row.map(|(ws, ps, u, op, st, d, cj)| {
+            let val: serde_json::Value =
+                serde_json::from_str(&cj).unwrap_or_else(|_| serde_json::json!({}));
+            DelegatedResultRecord {
+                workspace_id: WorkspaceId(ws),
+                parent_session_id: SessionId(ps),
+                user_id: UserId(u),
+                operation_id: op,
+                child_session_id: SessionId(
+                    val.get("childSessionId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                source_turn_id: st.map(TurnId),
+                chain_depth: u8::try_from(d.max(0)).unwrap_or(u8::MAX),
+                succeeded: val
+                    .get("succeeded")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                summary_preview: val
+                    .get("summaryPreview")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            }
+        }))
+    }
+
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let mut conn = self.conn.lock().expect("sqlite lock");
         let tx = conn

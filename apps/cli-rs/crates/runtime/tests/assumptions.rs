@@ -516,6 +516,7 @@ fn build_test_runtime(
             automation_store: Arc::new(UnavailableAutomationStore),
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher { cancel_calls }),
@@ -954,6 +955,7 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
             automation_store: Arc::new(UnavailableAutomationStore),
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {
@@ -1015,6 +1017,7 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
             automation_store: Arc::new(UnavailableAutomationStore),
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::clone(&diff_store) as Arc<dyn DiffStorePort>,
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {

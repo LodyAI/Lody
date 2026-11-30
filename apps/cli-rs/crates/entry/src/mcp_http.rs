@@ -9,8 +9,8 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AutomationActivityCursor,
     AutomationRegistrationInput, AutomationRunInput, MachineId, McpHttpEndpointConfig, PortError,
-    PortErrorKind, PortResult, ScheduleEditPatch, SessionId, TurnId, VerifiedPrincipal,
-    WorkspaceId,
+    PortErrorKind, PortResult, PreviewCandidateRecord, ScheduleEditPatch, SessionId, TurnId,
+    VerifiedPrincipal, WorkspaceId,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -404,6 +404,53 @@ fn builtin_mcp_tool_definitions() -> Value {
                 "required": ["command"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "lody_operation",
+            "description": "Inspect delegated asynchronous operations: get one by operationId or list recent results.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "list"] },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_session_queue",
+            "description": "Inspect or withdraw pending queued inputs without cancelling an active turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "withdraw"] },
+                    "sessionId": { "type": "string", "minLength": 1 },
+                    "userTurnId": { "type": "string" }
+                },
+                "required": ["action", "sessionId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_report_preview_candidate",
+            "description": "Report the current local web dev server so Lody can prepare its Browser preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "minLength": 1 },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "protocol": { "type": "string" },
+                    "path": { "type": "string" },
+                    "devServerType": { "type": "string" },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "pid": { "type": "integer" }
+                },
+                "required": ["host", "port"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -451,17 +498,46 @@ async fn execute_tool_call(
 
     match tool_name {
         "lody_help" => {
-            let cmd = args
+            let all_tools = builtin_mcp_tool_definitions();
+            match args
                 .get("command")
                 .and_then(Value::as_str)
-                .unwrap_or("index");
-            mcp_tool_result(
-                &json!({
-                    "command": cmd,
-                    "tools": builtin_mcp_tool_definitions(),
-                }),
-                false,
-            )
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "index")
+            {
+                Some(target) => {
+                    let found = all_tools.as_array().and_then(|items| {
+                        items
+                            .iter()
+                            .find(|t| t.get("name").and_then(Value::as_str) == Some(target))
+                            .cloned()
+                    });
+                    match found {
+                        Some(tool) => mcp_tool_result(
+                            &json!({
+                                "command": target,
+                                "tool": tool,
+                            }),
+                            false,
+                        ),
+                        None => mcp_tool_result(
+                            &json!({
+                                "ok": false,
+                                "code": "NOT_FOUND",
+                                "error": format!("unknown Lody MCP command '{target}'"),
+                            }),
+                            true,
+                        ),
+                    }
+                }
+                None => mcp_tool_result(
+                    &json!({
+                        "command": "index",
+                        "tools": all_tools,
+                    }),
+                    false,
+                ),
+            }
         }
         "lody_session_create" => {
             let Some(prompt) = args
@@ -922,6 +998,233 @@ async fn execute_tool_call(
                     }),
                     true,
                 ),
+            }
+        }
+        "lody_operation" => {
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "action is required" }),
+                    true,
+                );
+            };
+            let sub = args.get("arguments").unwrap_or(&Value::Null);
+            match action {
+                "get" => {
+                    let Some(operation_id) = sub
+                        .get("operationId")
+                        .or_else(|| args.get("operationId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        return mcp_tool_result(
+                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "operationId is required" }),
+                            true,
+                        );
+                    };
+                    let q = AppQuery::GetOperation {
+                        workspace_id: ctx.workspace_id.clone(),
+                        operation_id: operation_id.to_string(),
+                    };
+                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
+                        Ok(Ok(AppResponse::OperationRead { operation })) => {
+                            mcp_tool_result(&json!({ "ok": true, "operation": operation }), false)
+                        }
+                        Ok(Ok(_)) => {
+                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
+                        }
+                        Ok(Err(err)) => mcp_tool_result(
+                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            true,
+                        ),
+                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
+                    }
+                }
+                "list" => {
+                    let limit = sub
+                        .get("limit")
+                        .or_else(|| args.get("limit"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(50)
+                        .clamp(1, 200);
+                    let q = AppQuery::ListOperations {
+                        workspace_id: ctx.workspace_id.clone(),
+                        parent_session_id: Some(ctx.session_id.clone()),
+                        limit,
+                    };
+                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
+                        Ok(Ok(AppResponse::OperationsListed { operations })) => {
+                            mcp_tool_result(&json!({ "ok": true, "operations": operations }), false)
+                        }
+                        Ok(Ok(_)) => {
+                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
+                        }
+                        Ok(Err(err)) => mcp_tool_result(
+                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            true,
+                        ),
+                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
+                    }
+                }
+                other => mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": format!("unknown operation action '{other}'") }),
+                    true,
+                ),
+            }
+        }
+        "lody_session_queue" => {
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "action is required" }),
+                    true,
+                );
+            };
+            let Some(target_sid) = args
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "sessionId is required" }),
+                    true,
+                );
+            };
+            let session_id = SessionId(target_sid.to_string());
+            match action {
+                "list" => {
+                    let q = AppQuery::ListSessionQueue {
+                        workspace_id: ctx.workspace_id.clone(),
+                        session_id,
+                    };
+                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
+                        Ok(Ok(AppResponse::SessionQueueListed { items, .. })) => {
+                            mcp_tool_result(&json!({ "ok": true, "items": items }), false)
+                        }
+                        Ok(Ok(_)) => {
+                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
+                        }
+                        Ok(Err(err)) => mcp_tool_result(
+                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            true,
+                        ),
+                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
+                    }
+                }
+                "withdraw" => {
+                    let Some(user_turn_id) = args
+                        .get("userTurnId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        return mcp_tool_result(
+                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "userTurnId is required" }),
+                            true,
+                        );
+                    };
+                    let cmd = AppCommand::WithdrawQueuedInput {
+                        workspace_id: ctx.workspace_id.clone(),
+                        session_id,
+                        turn_id: TurnId(user_turn_id.to_string()),
+                    };
+                    match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
+                        Ok(Ok(AppResponse::QueuedInputWithdrawn {
+                            turn_id, withdrawn, ..
+                        })) => mcp_tool_result(
+                            &json!({
+                                "ok": true,
+                                "userTurnId": turn_id.0,
+                                "withdrawn": withdrawn,
+                            }),
+                            false,
+                        ),
+                        Ok(Ok(_)) => {
+                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
+                        }
+                        Ok(Err(err)) => mcp_tool_result(
+                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            true,
+                        ),
+                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
+                    }
+                }
+                other => mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": format!("unknown session_queue action '{other}'") }),
+                    true,
+                ),
+            }
+        }
+        "lody_report_preview_candidate" => {
+            let Some(host) = args
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "host is required" }),
+                    true,
+                );
+            };
+            let Some(port) = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+            else {
+                return mcp_tool_result(
+                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "port must be 1..=65535" }),
+                    true,
+                );
+            };
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let candidate = PreviewCandidateRecord {
+                session_id: ctx.session_id.clone(),
+                host: host.to_string(),
+                port,
+                protocol: args
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http")
+                    .to_string(),
+                path: args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                dev_server_type: args
+                    .get("devServerType")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                command: args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                cwd: args
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                pid: args
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok()),
+                reported_at_ms: now_ms,
+            };
+            let cmd = AppCommand::ReportPreviewCandidate {
+                workspace_id: ctx.workspace_id.clone(),
+                candidate,
+            };
+            match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
+                Ok(Ok(AppResponse::PreviewCandidateReported(candidate))) => {
+                    mcp_tool_result(&json!({ "ok": true, "candidate": candidate }), false)
+                }
+                Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
+                Ok(Err(err)) => mcp_tool_result(
+                    &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                    true,
+                ),
+                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
             }
         }
         unknown => mcp_tool_result(

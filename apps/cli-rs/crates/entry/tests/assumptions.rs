@@ -586,3 +586,286 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         "QuickJS automation condition must match in background supervisor and resume session turn"
     );
 }
+
+#[test]
+fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate() {
+    use lody_entry::{
+        DispatchPlan, PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord,
+        SwitchPolicy, UpgradeOutcomeKind, compute_file_sha256_hex, execute_managed_upgrade_step,
+        load_runner_state, parse_cli_args, save_runner_state, verify_release_binary,
+    };
+
+    assert_eq!(
+        parse_cli_args(&["daemon".to_string(), "runner".to_string()]).unwrap(),
+        DispatchPlan::RunDaemonRunner
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "login".to_string(),
+            "--server".to_string(),
+            "https://cloud.example.com".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap(),
+        DispatchPlan::Login {
+            server: "https://cloud.example.com".to_string(),
+            json: true,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&["logout".to_string()]).unwrap(),
+        DispatchPlan::Logout { json: false }
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let good_bin = PathBuf::from("/bin/sleep");
+    let bad_bin = PathBuf::from("/usr/bin/false");
+    let good_sha = compute_file_sha256_hex(&good_bin).unwrap();
+    let bad_sha = compute_file_sha256_hex(&bad_bin).unwrap();
+
+    let tampered = ReleaseSpec {
+        version: "0.2.0-tampered".to_string(),
+        executable_path: bad_bin.clone(),
+        sha256_hex: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+    };
+    assert!(verify_release_binary(&tampered).is_err());
+
+    let mut state = RunnerStateRecord {
+        current_release: ReleaseSpec {
+            version: "0.1.0".to_string(),
+            executable_path: good_bin.clone(),
+            sha256_hex: good_sha.clone(),
+        },
+        last_healthy_release: Some(ReleaseSpec {
+            version: "0.1.0".to_string(),
+            executable_path: good_bin,
+            sha256_hex: good_sha,
+        }),
+        pending_upgrade: Some(PendingUpgradeOp {
+            operation_id: "upg_tampered".to_string(),
+            candidate: tampered,
+            switch_policy: SwitchPolicy::Immediate,
+        }),
+        last_outcome: None,
+    };
+    save_runner_state(&data_dir, &state).unwrap();
+
+    let cfg = RunnerLaunchConfig {
+        data_dir: data_dir.clone(),
+        extra_args: vec!["5".to_string()],
+        extra_env: Vec::new(),
+        drain_timeout: Duration::from_millis(100),
+        health_timeout: Duration::from_millis(150),
+    };
+    let mut child: Option<Child> = None;
+    let tampered_op = state.pending_upgrade.clone().unwrap();
+    let prep_outcome =
+        execute_managed_upgrade_step(&cfg, &mut state, &mut child, tampered_op).unwrap();
+    assert_eq!(prep_outcome.outcome, UpgradeOutcomeKind::PreparationFailed);
+    assert_eq!(state.current_release.version, "0.1.0");
+    assert!(state.pending_upgrade.is_none());
+
+    let bad_op = PendingUpgradeOp {
+        operation_id: "upg_bad_exit".to_string(),
+        candidate: ReleaseSpec {
+            version: "0.2.0-crash".to_string(),
+            executable_path: bad_bin,
+            sha256_hex: bad_sha,
+        },
+        switch_policy: SwitchPolicy::Immediate,
+    };
+    let rollback_outcome =
+        execute_managed_upgrade_step(&cfg, &mut state, &mut child, bad_op).unwrap();
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(matches!(
+        rollback_outcome.outcome,
+        UpgradeOutcomeKind::RolledBack | UpgradeOutcomeKind::RollbackFailed
+    ));
+    assert_eq!(state.current_release.version, "0.1.0");
+    let reloaded = load_runner_state(&data_dir).unwrap().unwrap();
+    assert!(reloaded.pending_upgrade.is_none());
+    assert_eq!(reloaded.current_release.version, "0.1.0");
+    assert_eq!(reloaded.last_outcome.unwrap().operation_id, "upg_bad_exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_operations() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, DelegatedResultRecord,
+        InboxCategory, PendingInboxInputSummary, PortError, PortErrorKind, PortResult,
+        PreviewCandidateRecord, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, McpRequestContext};
+    use std::sync::{Arc, Mutex};
+
+    struct StubService {
+        previews: Mutex<Vec<PreviewCandidateRecord>>,
+        withdrawn: Mutex<Vec<TurnId>>,
+    }
+
+    impl ApplicationService for StubService {
+        fn execute(&self, _caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+            match cmd {
+                AppCommand::ReportPreviewCandidate { candidate, .. } => {
+                    self.previews.lock().unwrap().push(candidate.clone());
+                    Ok(AppResponse::PreviewCandidateReported(candidate))
+                }
+                AppCommand::WithdrawQueuedInput {
+                    session_id,
+                    turn_id,
+                    ..
+                } => {
+                    self.withdrawn.lock().unwrap().push(turn_id.clone());
+                    Ok(AppResponse::QueuedInputWithdrawn {
+                        session_id,
+                        turn_id,
+                        withdrawn: true,
+                    })
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+
+        fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            match query {
+                AppQuery::ListSessionQueue { session_id, .. } => {
+                    Ok(AppResponse::SessionQueueListed {
+                        session_id,
+                        items: vec![PendingInboxInputSummary {
+                            turn_id: TurnId("t_queued_1".to_string()),
+                            category: InboxCategory::Human,
+                            requester: UserId("u_1".to_string()),
+                            prompt_preview: "queued work".to_string(),
+                            adapter_id: "claude".to_string(),
+                        }],
+                    })
+                }
+                AppQuery::ListOperations { workspace_id, .. } => {
+                    Ok(AppResponse::OperationsListed {
+                        operations: vec![DelegatedResultRecord {
+                            workspace_id,
+                            operation_id: "op_9".to_string(),
+                            parent_session_id: SessionId("sess_p".to_string()),
+                            user_id: UserId("u_1".to_string()),
+                            child_session_id: SessionId("sess_c".to_string()),
+                            source_turn_id: None,
+                            chain_depth: 1,
+                            succeeded: true,
+                            summary_preview: "ok".to_string(),
+                        }],
+                    })
+                }
+                AppQuery::GetOperation {
+                    workspace_id,
+                    operation_id,
+                } => Ok(AppResponse::OperationRead {
+                    operation: Some(DelegatedResultRecord {
+                        workspace_id,
+                        operation_id,
+                        parent_session_id: SessionId("sess_p".to_string()),
+                        user_id: UserId("u_1".to_string()),
+                        child_session_id: SessionId("sess_c".to_string()),
+                        source_turn_id: None,
+                        chain_depth: 1,
+                        succeeded: true,
+                        summary_preview: "ok".to_string(),
+                    }),
+                }),
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+    }
+
+    let stub = Arc::new(StubService {
+        previews: Mutex::new(Vec::new()),
+        withdrawn: Mutex::new(Vec::new()),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&stub) as Arc<dyn ApplicationService>, "0.1.0");
+    let ctx = McpRequestContext {
+        session_id: SessionId("sess_p".to_string()),
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        machine_id: "m_1".to_string(),
+        workdir: "/tmp".to_string(),
+    };
+
+    let help_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "lody_help", "arguments": { "command": "lody_operation" } }
+            }),
+        )
+        .await
+        .unwrap();
+    let help_text = help_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let help_payload: Value = serde_json::from_str(help_text).unwrap();
+    assert_eq!(help_payload["tool"]["name"], "lody_operation");
+
+    let preview_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_report_preview_candidate",
+                    "arguments": { "host": "127.0.0.1", "port": 5173, "devServerType": "vite" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_resp["result"]["isError"], false);
+    assert_eq!(stub.previews.lock().unwrap().len(), 1);
+    assert_eq!(stub.previews.lock().unwrap()[0].port, 5173);
+
+    let queue_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_session_queue",
+                    "arguments": { "action": "withdraw", "sessionId": "sess_p", "userTurnId": "t_queued_1" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queue_resp["result"]["isError"], false);
+    assert_eq!(
+        stub.withdrawn.lock().unwrap().as_slice(),
+        &[TurnId("t_queued_1".to_string())]
+    );
+
+    let op_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_operation",
+                    "arguments": { "action": "get", "arguments": { "operationId": "op_9" } }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let op_text = op_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let op_payload: Value = serde_json::from_str(op_text).unwrap();
+    assert_eq!(op_payload["operation"]["operation_id"], "op_9");
+}

@@ -1097,9 +1097,14 @@ dependencies = [
 name = "lody-backend"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "lody-ports",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

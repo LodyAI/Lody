@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
 
-use lody_acp::{ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher};
+use lody_acp::{
+    HttpGithubPollerClient, ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher,
+};
 use lody_app::ApplicationService;
 use lody_engine::{EngineScheduleRepo, FlockProjectStore, RepoEngineClient, RoostHistoryStore};
 use lody_entry::{
     DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
     format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
-    probe_live_daemon, run_mcp_stdio_bridge, serve_local_daemon, start_daemon_detached,
-    stop_running_daemon, try_execute_via_live_daemon,
+    probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon,
+    start_daemon_detached, stop_running_daemon, try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
-    AutomationSandboxPort, AutomationStorePort, BackendPort, MachineIdentityPort,
-    ManagedArtifactSource, McpEnvVar, McpServerMount, McpServerTransport, PortErrorKind,
-    PortResult, PrPollerStorePort, ScheduleLedgerPort, ScheduleRepoPort, SessionId,
+    AutomationSandboxPort, AutomationStorePort, BackendPort, GithubPollerClientPort,
+    MachineIdentityPort, ManagedArtifactSource, McpEnvVar, McpServerMount, McpServerTransport,
+    PortErrorKind, PortResult, PrPollerStorePort, ScheduleLedgerPort, ScheduleRepoPort, SessionId,
     StorageLeaseMode, StorageLeasePort, WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
@@ -155,6 +157,9 @@ fn compose_runtime(
         automation_store,
         automation_sandbox,
         pr_poller_store,
+        github_poller: Arc::new(
+            HttpGithubPollerClient::default().with_proxy_url(host_env.https_proxy.clone()),
+        ) as Arc<dyn GithubPollerClientPort>,
         diff_store,
         artifacts: Arc::new(
             ManagedArtifactInstaller::with_install_root(artifact_source, runtimes_root)
@@ -234,6 +239,121 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        DispatchPlan::RunDaemonRunner => {
+            let current_exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("resolve current_exe: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match run_daemon_runner_foreground(
+                &effective_data_dir,
+                &current_exe,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        DispatchPlan::Login { server, json } => {
+            #[cfg(feature = "connected")]
+            {
+                let network = lody_ports::BackendNetworkPolicy {
+                    custom_ca_bundle_path: None,
+                    https_proxy: host_env.https_proxy.clone(),
+                    no_proxy: Vec::new(),
+                    connect_timeout_ms: Some(10_000),
+                };
+                match lody_backend::discover_backend_profile(&server, network).and_then(|profile| {
+                    lody_backend::save_backend_profile(&host_env.data_dir, &profile)?;
+                    Ok(profile)
+                }) {
+                    Ok(profile) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "profileId": profile.profile_id.0,
+                                    "origin": profile.server_origin,
+                                    "isolatedDataDir": profile.isolated_data_dir(&host_env.data_dir),
+                                })
+                            );
+                        } else {
+                            println!(
+                                "Configured backend profile {} for {}",
+                                profile.profile_id.0, profile.server_origin
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "ok": false, "error": err.message })
+                            );
+                        } else {
+                            eprintln!("{}", err.message);
+                        }
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "connected"))]
+            {
+                let _ = &server;
+                let msg = "connected backend feature is disabled in this local-only build";
+                if json {
+                    println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+                } else {
+                    eprintln!("{msg}");
+                }
+                ExitCode::FAILURE
+            }
+        }
+        DispatchPlan::Logout { json } => {
+            #[cfg(feature = "connected")]
+            {
+                match lody_backend::clear_backend_profile(&host_env.data_dir) {
+                    Ok(removed) => {
+                        if json {
+                            println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
+                        } else if removed {
+                            println!("Cleared configured backend profile.");
+                        } else {
+                            println!("No backend profile configured.");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "ok": false, "error": err.message })
+                            );
+                        } else {
+                            eprintln!("{}", err.message);
+                        }
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "connected"))]
+            {
+                let msg = "connected backend feature is disabled in this local-only build";
+                if json {
+                    println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+                } else {
+                    eprintln!("{msg}");
+                }
+                ExitCode::FAILURE
+            }
+        }
         DispatchPlan::RunDaemonForeground => {
             if probe_live_daemon(&effective_data_dir).is_some() {
                 eprintln!("a live lody daemon already owns {:?}", effective_data_dir);

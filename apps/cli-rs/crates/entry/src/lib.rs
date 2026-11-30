@@ -2,6 +2,7 @@
 
 pub mod ipc;
 pub mod mcp_http;
+pub mod runner;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};
@@ -18,6 +19,12 @@ pub use mcp_http::{
     MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpRequestContext, encode_mcp_context_headers,
     find_peer_uid_in_proc_net_tcp, ip_to_proc_net_hexes, parse_mcp_context_headers,
     start_mcp_http_server, timing_safe_token_equal,
+};
+pub use runner::{
+    PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
+    UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
+    execute_managed_upgrade_step, load_runner_state, run_daemon_runner_foreground,
+    save_runner_state, verify_release_binary,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -39,6 +46,16 @@ enum CliCommand {
     Version,
     Status,
     McpStdio,
+    Login {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Logout {
+        #[arg(long)]
+        json: bool,
+    },
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonSubcommand>,
@@ -126,7 +143,10 @@ pub enum DispatchPlan {
     PrintVersion,
     StartDaemonBackground,
     RunDaemonForeground,
+    RunDaemonRunner,
     StopDaemon,
+    Login { server: String, json: bool },
+    Logout { json: bool },
     OneShot(OneShotAction),
 }
 
@@ -179,13 +199,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<DispatchPlan, String> {
         None | Some(CliCommand::Status) => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
+        Some(CliCommand::Login { server, json }) => Ok(DispatchPlan::Login { server, json }),
+        Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start { .. }) => Ok(DispatchPlan::StartDaemonBackground),
-            Some(
-                DaemonSubcommand::Run
-                | DaemonSubcommand::StartForeground
-                | DaemonSubcommand::Runner,
-            ) => Ok(DispatchPlan::RunDaemonForeground),
+            Some(DaemonSubcommand::Run | DaemonSubcommand::StartForeground) => {
+                Ok(DispatchPlan::RunDaemonForeground)
+            }
+            Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
             Some(DaemonSubcommand::Status) | None => {
                 Ok(DispatchPlan::OneShot(OneShotAction::Status))

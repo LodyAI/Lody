@@ -716,3 +716,113 @@ impl AutomationSandboxPort for UnavailableAutomationSandbox {
         ))
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubPullRequestSnapshot {
+    pub url: String,
+    pub repository: String,
+    pub pr_number: u64,
+    pub state: String,
+    pub merged: bool,
+    pub head_sha: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubWorkflowRunItem {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    pub head_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubWorkflowRunsSnapshot {
+    pub repository: String,
+    pub head_sha: String,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
+    pub runs: Vec<GithubWorkflowRunItem>,
+    pub observed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubPollError {
+    pub kind: String,
+    pub retry_after_ms: Option<i64>,
+    pub message: String,
+}
+
+pub trait GithubPollerClientPort: Send + Sync {
+    fn fetch_pull_request(
+        &self,
+        repository: &str,
+        pr_number: u64,
+        token: Option<&str>,
+    ) -> Result<GithubPullRequestSnapshot, GithubPollError>;
+    fn fetch_workflow_runs(
+        &self,
+        repository: &str,
+        head_sha: &str,
+        token: Option<&str>,
+    ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError>;
+}
+
+#[derive(Default)]
+pub struct UnavailableGithubPollerClient;
+
+impl GithubPollerClientPort for UnavailableGithubPollerClient {
+    fn fetch_pull_request(
+        &self,
+        _repository: &str,
+        _pr_number: u64,
+        _token: Option<&str>,
+    ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+        Err(GithubPollError {
+            kind: "unavailable".to_string(),
+            retry_after_ms: None,
+            message: "github poller client unavailable".to_string(),
+        })
+    }
+
+    fn fetch_workflow_runs(
+        &self,
+        _repository: &str,
+        _head_sha: &str,
+        _token: Option<&str>,
+    ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+        Err(GithubPollError {
+            kind: "unavailable".to_string(),
+            retry_after_ms: None,
+            message: "github poller client unavailable".to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCandidateRecord {
+    pub session_id: SessionId,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_server_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub reported_at_ms: i64,
+}
