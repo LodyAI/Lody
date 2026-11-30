@@ -80,7 +80,7 @@ export function createConversationDerivation<F>(
    * stale fact and request backfill. A speculative tail window preserves it. */
   const deriveRange = (from: number, to: number, dropStale = false): boolean => {
     let changed = false;
-    for (let i = Math.max(0, from); i < Math.min(to, view.turnCount); i += 1) {
+    for (let i = Math.max(view.loadedFrom ?? 0, from); i < Math.min(to, view.turnCount); i += 1) {
       const row = view.index(i);
       if (!row) continue;
       // Reverse-paged views keep absolute slots with sentinel rows until the
@@ -172,8 +172,9 @@ export function createConversationDerivation<F>(
       // Next chunk of turns (from the tail backwards) that still lack a fact.
       const pending: number[] = [];
       let cursor = end;
+      const floor = view.loadedFrom ?? 0;
       let items = 0;
-      while (cursor > 0 && pending.length < chunkSize) {
+      while (cursor > floor && pending.length < chunkSize) {
         const position = cursor - 1;
         const row = view.index(position);
         if (row && !isUnloadedTurnId(row.id) && !facts.has(row.id)) {
@@ -187,7 +188,7 @@ export function createConversationDerivation<F>(
         }
         cursor = position;
       }
-      end = cursor;
+      end = cursor > floor ? cursor : 0;
       if (pending.length === 0) continue;
       const lo = pending[pending.length - 1]!;
       const hi = pending[0]! + 1;
