@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CSSProperties,
   type KeyboardEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -22,12 +23,26 @@ import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { Spinner } from '@lody/ui/spinner';
 import { colors, media } from '@lody/ui/tokens/colors.stylex';
-import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { control, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { SessionFileNoticeCard } from '../sessions/session-file-error-state';
 
 export const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const SEEK_STEP_SECONDS = 5;
+
+const TRACK_HEIGHT = '4px';
+const THUMB_SIZE = '12px';
+const PLAYED_VAR = '--lody-video-played';
+const LOADED_VAR = '--lody-video-loaded';
+const SLIDER_TRACK_IMAGE = `linear-gradient(to right, ${colors.label} 0 var(${PLAYED_VAR}, 0%), color-mix(in oklab, ${colors.label} 18%, transparent) var(${PLAYED_VAR}, 0%) var(${LOADED_VAR}, 0%), transparent var(${LOADED_VAR}, 0%))`;
+
+function sliderFill(playedPercent: number, loadedPercent = playedPercent): CSSProperties {
+  return {
+    [PLAYED_VAR]: `${playedPercent}%`,
+    [LOADED_VAR]: `${Math.max(playedPercent, loadedPercent)}%`,
+  } as CSSProperties;
+}
 
 export function formatVideoTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -93,74 +108,92 @@ const styles = stylex.create({
     backgroundColor: media.scrim,
     color: media.label,
   },
+  // The bar is the host pane's own surface, like the preview toolbar above it:
+  // no fill, rule or radius of its own.
   controls: {
     display: 'flex',
     flexDirection: 'column',
     flexShrink: 0,
-    rowGap: space[1.5],
-    paddingBlock: space[2],
-    paddingInline: space[3],
-    backgroundColor: colors.secondaryBackground,
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
+    rowGap: 0,
+    paddingTop: space[1.5],
+    paddingBottom: space[1],
+    paddingInline: space[2],
+    backgroundColor: colors.background,
   },
   scrubberRow: {
-    position: 'relative',
     display: 'flex',
     alignItems: 'center',
-    height: '18px',
-    width: '100%',
+    paddingInline: space[1],
+    minWidth: 0,
   },
-  track: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    height: '4px',
-    borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: `color-mix(in srgb, ${colors.label} 16%, transparent)`,
-    overflow: 'hidden',
-    pointerEvents: 'none',
-  },
-  bufferedFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    backgroundColor: `color-mix(in srgb, ${colors.label} 24%, transparent)`,
-  },
-  playedFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    backgroundColor: colors.accent,
-  },
-  rangeInput: {
-    position: 'relative',
-    width: '100%',
-    height: '18px',
+  // A value the person sets sits in the one recessed well; what is played is ink,
+  // what is loaded is a quieter ink, and the thumb is raised like a switch's.
+  slider: {
+    flex: 1,
+    minWidth: 0,
+    height: space[4],
     margin: 0,
     padding: 0,
+    appearance: 'none',
     backgroundColor: 'transparent',
-    accentColor: colors.accent,
     cursor: { default: 'pointer', ':disabled': 'not-allowed' },
-    opacity: { default: 1, ':disabled': 0.45 },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
     outline: 'none',
-    boxShadow: {
-      default: 'none',
-      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    // The product shell paints an inset ring on any focused input; the ring
+    // belongs on the thumb.
+    boxShadow: 'none',
+    '::-webkit-slider-runnable-track': {
+      height: TRACK_HEIGHT,
+      borderRadius: radius.full,
+      backgroundColor: field.background,
+      backgroundImage: SLIDER_TRACK_IMAGE,
+      boxShadow: field.well,
     },
-    borderRadius: radius.mini,
+    '::-moz-range-track': {
+      height: TRACK_HEIGHT,
+      borderRadius: radius.full,
+      backgroundColor: field.background,
+      backgroundImage: SLIDER_TRACK_IMAGE,
+      boxShadow: field.well,
+    },
+    '::-webkit-slider-thumb': {
+      appearance: 'none',
+      width: THUMB_SIZE,
+      height: THUMB_SIZE,
+      marginTop: `calc((${TRACK_HEIGHT} - ${THUMB_SIZE}) / 2)`,
+      borderRadius: radius.full,
+      borderWidth: 0,
+      backgroundColor: field.thumb,
+      backgroundImage: field.thumbSheen,
+      boxShadow: field.thumbShadow,
+    },
+    '::-moz-range-thumb': {
+      appearance: 'none',
+      width: THUMB_SIZE,
+      height: THUMB_SIZE,
+      borderRadius: radius.full,
+      borderWidth: 0,
+      backgroundColor: field.thumb,
+      backgroundImage: field.thumbSheen,
+      boxShadow: field.thumbShadow,
+    },
+    ':focus-visible': {
+      '::-webkit-slider-thumb': {
+        boxShadow: `0 0 0 ${focus.ringWidth} ${colors.accent}, ${field.thumbShadow}`,
+      },
+      '::-moz-range-thumb': {
+        boxShadow: `0 0 0 ${focus.ringWidth} ${colors.accent}, ${field.thumbShadow}`,
+      },
+    },
   },
   actionRow: {
     display: 'flex',
     alignItems: 'center',
-    columnGap: space[1.5],
+    columnGap: space[1],
     minWidth: 0,
   },
   timeLabel: {
+    paddingInline: space[1],
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
@@ -178,14 +211,15 @@ const styles = stylex.create({
     columnGap: space[1],
   },
   volumeSlider: {
+    flex: 'none',
     width: '64px',
-    height: '16px',
-    margin: 0,
-    accentColor: colors.accent,
-    cursor: 'pointer',
+    marginInlineEnd: space[1],
   },
   rateLabel: {
     fontVariantNumeric: 'tabular-nums',
+  },
+  rateTriggerLabel: {
+    fontSize: text.footnoteSize,
   },
   errorState: {
     display: 'flex',
@@ -531,10 +565,6 @@ export function VideoPlayer({
 
       <div {...stylex.props(styles.controls)}>
         <div {...stylex.props(styles.scrubberRow)}>
-          <div {...stylex.props(styles.track)} aria-hidden="true">
-            <div {...stylex.props(styles.bufferedFill)} style={{ width: `${bufferedPercent}%` }} />
-            <div {...stylex.props(styles.playedFill)} style={{ width: `${playedPercent}%` }} />
-          </div>
           <input
             type="range"
             min={0}
@@ -552,7 +582,8 @@ export function VideoPlayer({
             onPointerCancel={() => setIsScrubbing(false)}
             onBlur={() => setIsScrubbing(false)}
             onChange={handleScrubChange}
-            {...stylex.props(styles.rangeInput)}
+            {...stylex.props(styles.slider)}
+            style={sliderFill(playedPercent, bufferedPercent)}
           />
         </div>
 
@@ -609,7 +640,8 @@ export function VideoPlayer({
               value={muted ? 0 : volume}
               aria-label={t('sessions.videoPreview.volume', 'Volume')}
               onChange={handleVolumeChange}
-              {...stylex.props(styles.volumeSlider)}
+              {...stylex.props(styles.slider, styles.volumeSlider)}
+              style={sliderFill((muted ? 0 : volume) * 100)}
             />
           </div>
 
@@ -628,7 +660,9 @@ export function VideoPlayer({
                 />
               }
             >
-              <span {...stylex.props(styles.rateLabel)}>{playbackRate}×</span>
+              <span {...stylex.props(styles.rateLabel, styles.rateTriggerLabel)}>
+                {playbackRate}×
+              </span>
             </Menu.Trigger>
             <Menu.Content
               side="top"
