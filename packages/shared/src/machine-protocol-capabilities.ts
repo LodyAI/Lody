@@ -27,6 +27,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
+  sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
   builtinPi: 'builtinPi',
@@ -121,6 +122,8 @@ export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCO
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
+/** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
+export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 1;

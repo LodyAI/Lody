@@ -56,13 +56,15 @@ context/message-flow.md "Upstream".
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
   and model catalog reads directly through `@sorbetai/control@alpha` against the same
-  `<LodyDataDir>/sorbet` directory. The existing protected Machine RPC interaction stream carries
-  prompts and progress, but no temporary ACP process or duplicate management abstraction sits
-  between the handler and Sorbet. The daemon still verifies the local Provider identity and
-  ignores stored launch overrides. Account management is also available through signed E2EE
-  owned execution when the target advertises `sorbetCredentialsRemote`; the target verifies the
-  signer belongs to its owner's membership. Metadata lists saved credential types, not account
-  identities, remote validity or environment-provided credentials.
+  `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
+  Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
+  sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
+  stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
+  execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
+  belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
+  the explicit `machine/sorbet-control` allowlist. Its DTOs are sealed to one-time target keys before
+  entering the shared stream. Metadata lists saved credential types, not account identities,
+  remote validity or environment-provided credentials.
 - `deepseek-harness-runtime.ts` — Provider-scoped Harness homes, atomic host bundles,
   and npx launch wrapper around the `packages/acp-extension-dsh` submodule. DSH uses
   a supported standalone Node from the final launch PATH in the target working directory.
