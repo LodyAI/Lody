@@ -671,20 +671,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           protectedContent
         )
       : null;
-  const repo = nativeMeta
-    ? await LoroRepo.createWithExternalMetadata(
-        {
-          ...repoOptions,
-          externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId),
-          externalDocs: createRendererNativeDocs(
-            deps.workspaceId,
-            repoStorage,
-            cacheIdentity.repoDbName
-          ),
-        },
-        nativeMeta
-      )
-    : await LoroRepo.create(repoOptions);
+  const nativeFlockDocs = nativeMeta ? createRendererNativeFlockDocs(deps.workspaceId) : null;
+  const repo =
+    nativeMeta && nativeFlockDocs
+      ? await LoroRepo.createWithExternalMetadata(
+          {
+            ...repoOptions,
+            externalFlockDocs: nativeFlockDocs,
+            externalDocs: createRendererNativeDocs(
+              deps.workspaceId,
+              repoStorage,
+              cacheIdentity.repoDbName
+            ),
+          },
+          nativeMeta
+        )
+      : await LoroRepo.create(repoOptions);
   // Bound to this replica's immutable account/workspace/content admission.
   // Cloud adapter replacement must not renew its incomplete-recovery budget.
   const incompleteRecoveryScope = {};
@@ -6175,6 +6177,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     releaseSessionStoreRef: sessionStoreCache.releaseRef,
     acquirePreviewVisualCommentStore: previewVisualCommentStoreCache.acquire,
     releasePreviewVisualCommentStoreRef: previewVisualCommentStoreCache.releaseRef,
+    ...(nativeFlockDocs ? { engineOwnsFlockDoc: nativeFlockDocs.owns } : {}),
   });
 
   releaseIdleDocumentStoresBeforeReconnect = async () => {
