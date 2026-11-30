@@ -80,9 +80,13 @@ global-budget `MemoryLimitExceeded` from a doc open or an ACP flush starts the s
 immediately, followed by `tryReclaimGlobalToBudget`. None of this refuses a turn.
 
 Two states cannot recover inside the process: linear memory past 2 GiB, and a live heap still
-over 512 MiB after the pass. Either one requests a restart. `start.ts` stops admitting turns,
-waits for running turns (5 minutes past the linear ceiling, 30 seconds over the heap limit),
-and then runs the ordinary shutdown with exit code 1. The idle clock for a doc that only a
+over 512 MiB after the pass. Either one requests a restart, once per process. When a supervisor
+will relaunch the Worker (daemon runner, which systemd and launchd start, or Electron),
+`start.ts` stops admitting turns, waits for running turns (5 minutes past the linear ceiling,
+30 seconds over the heap limit), and then runs the ordinary shutdown with exit code 1. A
+foreground `lody start` has nothing to relaunch it, so it records the
+`loro_wasm_memory_degraded` warning and keeps running on later passes. Passes continue after a
+restart request in both cases. The idle clock for a doc that only a
 reader cached is its last hand-out from `getOrCreateSessionDoc`. Rationale:
 [the heap-exhaustion note](../notes/implemented/bug-fix/2026-11-09-loro-wasm-heap-exhaustion.md)
 and [the budget recovery note](../notes/implemented/bug-fix/2026-11-30-loro-wasm-budget-recovery.md).

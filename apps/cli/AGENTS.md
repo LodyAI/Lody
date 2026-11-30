@@ -23,7 +23,9 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   ([decision](../../.agents/notes/implemented/bug-fix/2026-11-09-loro-wasm-heap-exhaustion.md)).
   A global-budget `MemoryLimitExceeded` leaves documents intact; catch sites call
   `reportIfLoroMemoryLimit`. Linear memory past its ceiling, or a heap still over budget after
-  eviction, drains turns and then restarts the same way
+  eviction, drains turns and then restarts the same way when a supervisor will relaunch the
+  Worker; foreground `lody start` keeps running degraded. Internal shutdown requests join one
+  in flight; only a repeated signal forces exit
   ([decision](../../.agents/notes/implemented/bug-fix/2026-11-30-loro-wasm-budget-recovery.md)).
 
 - Every daemon process pays for each module it evaluates, so keep the bundle graph narrow.

@@ -247,8 +247,8 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   at 200 MiB of live allocations and aims for 160 MiB. Loro checks a 512 MiB
   hard limit on live allocations and a separate 2 GiB limit on linear memory,
   which stays reserved until exit. The daemon logs both. Pressure and
-  global-budget rejections unload idle docs at once; past either hard limit the
-  daemon drains turns and restarts
+  global-budget rejections unload idle docs at once; past either hard limit a
+  supervised daemon drains turns and restarts, and foreground `lody start` keeps running degraded
   ([memory pressure](../../../../.agents/docs/cli-lib-memory-pressure.md#loros-webassembly-heap)).
   Loro and LoroRepo preserve received remote updates that are still
   waiting for causal dependencies through the existing SQLite journal. A durable

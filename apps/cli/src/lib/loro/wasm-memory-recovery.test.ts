@@ -67,7 +67,6 @@ describe('Loro WebAssembly memory recovery', () => {
     expect(recovery.reportIfMemoryLimit(new Error('commit', { cause: globalBudgetError() }))).toBe(
       true
     );
-    // Shares the pass the report started.
     await expect(recovery.recover('memory_limit')).resolves.toBe('recovered');
 
     // One workspace failing to evict does not stop the others or the reclaim.
@@ -95,14 +94,17 @@ describe('Loro WebAssembly memory recovery', () => {
     const restarts: LoroMemoryRestartRequest[] = [];
     recovery.onRestartRequired((request) => restarts.push(request));
     await Promise.resolve();
+    // Later passes still reclaim, but the restart is delivered once.
+    instance.calls.length = 0;
     await expect(recovery.recover('memory_limit')).resolves.toBe('restart');
+    expect(instance.calls).toEqual(['reclaim:160', 'reclaimToBudget']);
 
     expect(restarts).toHaveLength(1);
     expect(restarts[0]?.reason).toBe('heap_budget');
     expect(restarts[0]?.detail).toContain('live heap 700MiB of 512MiB');
   });
 
-  it('restarts without evicting once linear memory has passed its ceiling', async () => {
+  it('requests a restart once linear memory has passed its ceiling, after still evicting', async () => {
     const instance = fakeInstance({
       liveHeapBytes: 100 * MIB,
       linearBytes: 2100 * MIB,
@@ -114,11 +116,10 @@ describe('Loro WebAssembly memory recovery', () => {
     const restarts: LoroMemoryRestartRequest[] = [];
     recovery.onRestartRequired((request) => restarts.push(request));
 
-    // The periodic sampler notices it between sweeps too.
     recovery.observe(instance.reclaimer.readStats() as LoroWasmMemoryStats);
     await expect(recovery.recover('pressure')).resolves.toBe('restart');
 
-    expect(evict).not.toHaveBeenCalled();
+    expect(evict).toHaveBeenCalledTimes(1);
     expect(restarts.map((request) => request.reason)).toEqual(['linear_ceiling']);
     expect(restarts[0]?.detail).toContain('linear 2100MiB of 2048MiB');
   });

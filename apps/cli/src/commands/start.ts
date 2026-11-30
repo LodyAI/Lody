@@ -35,7 +35,7 @@ import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
-import { createStartShutdownController } from './start-shutdown';
+import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
 import { getOrCreateMachineId } from '@/lib/machine-identity';
 import {
@@ -787,36 +787,19 @@ async function startAgentService(
     );
     void shutdownController.shutdown({ exitCode: 1, reason: 'WebAssembly runtime fault' });
   });
-  // Unlike a trap, Loro's memory limit leaves documents intact, so running turns
-  // may finish first. Linear memory never shrinks, though, so only a new process
-  // recovers: stop admitting turns, wait a bounded time, then shut down as above.
+  // Loro memory limits leave documents intact: drain first, and only restart when supervised.
   const stopObservingLoroMemoryLimits = observeUnhandledLoroMemoryLimits();
   const uninstallLoroMemoryRestart = loroWasmMemoryRecovery.onRestartRequired((request) => {
-    const drainMs = loroMemoryRestartDrainMs(request.reason);
-    logger.error(
-      `${request.detail}; draining ${activeMachineTurnCount()} active turns for up to ` +
-        `${Math.round(drainMs / 1000)}s, then restarting`
-    );
-    runtimeStateReporter.upsertIssue({
-      code: 'loro_wasm_memory_restart',
-      severity: 'error',
-      recoverable: true,
-      message: `Restarting to recover Loro memory: ${request.detail}`,
+    handleLoroMemoryRestart(request, loroMemoryRestartDrainMs(request.reason), {
+      supervised: supervisorIdentity !== null,
+      logger,
+      runtimeState: runtimeStateReporter,
+      shutdown: (shutdownRequest) => shutdownController.shutdown(shutdownRequest),
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    }).catch((error: unknown) => {
+      logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
     });
-    void drainMachineTurnsForRestart(drainMs)
-      .then(async (drained) => {
-        if (drained === 'timeout') {
-          logger.warn(
-            `${activeMachineTurnCount()} turns still running after the drain; stopping them for restart`
-          );
-        }
-        // A fault or signal may have started shutdown during the drain.
-        if (shutdownController.isShuttingDown()) return;
-        await shutdownController.shutdown({ exitCode: 1, reason: 'Loro WebAssembly memory' });
-      })
-      .catch((error: unknown) => {
-        logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
-      });
   });
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,

@@ -21,8 +21,9 @@ import {
  * every hosted workspace and asking Loro to reclaim, immediately rather than at
  * the next idle sweep. Only two states are unrecoverable inside this process:
  * linear memory past its ceiling, and a live heap still over its limit after that
- * pass. Both request a restart. This module never shuts down itself; the process
- * boundary (`commands/start.ts`) drains turns and runs the ordinary shutdown.
+ * pass. Both request a restart. This module never shuts down itself: the process
+ * boundary (`commands/start.ts`) drains turns and runs the ordinary shutdown when a
+ * supervisor will relaunch it, and otherwise keeps running degraded.
  */
 
 export type LoroMemoryRecoveryTrigger = 'pressure' | 'memory_limit';
@@ -128,9 +129,8 @@ export class LoroWasmMemoryRecovery {
     if (stats.linearExceeded) this.requestRestart('linear_ceiling', stats);
   }
 
-  /** One pass at a time; concurrent requests share it. */
+  /** One pass at a time; passes continue after a restart request (unsupervised processes stay up). */
   recover(trigger: LoroMemoryRecoveryTrigger): Promise<LoroMemoryRecoveryOutcome> {
-    if (this.restartRequest) return Promise.resolve('restart');
     this.inFlight ??= this.runRecovery(trigger).finally(() => {
       this.inFlight = null;
       this.lastPassEndedAtMs = this.now();
@@ -141,9 +141,6 @@ export class LoroWasmMemoryRecovery {
   private async runRecovery(
     trigger: LoroMemoryRecoveryTrigger
   ): Promise<LoroMemoryRecoveryOutcome> {
-    const before = this.reclaimer.readStats();
-    if (before?.linearExceeded) return this.requestRestart('linear_ceiling', before);
-
     let evicted = 0;
     const evictions = Promise.allSettled([...this.evictors].map((evict) => evict()));
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -168,6 +165,7 @@ export class LoroWasmMemoryRecovery {
         );
     }
 
+    let heapOverBudget = false;
     try {
       this.reclaimer.reclaim(LORO_WASM_TARGET_WATERMARK_BYTES);
       const reclaimed = this.reclaimer.readStats();
@@ -183,11 +181,12 @@ export class LoroWasmMemoryRecovery {
         this.logger?.warn(`[wasm-heap] Loro reclamation failed: ${formatErrorMessage(error)}`);
         return 'unavailable';
       }
-      return this.requestRestart('heap_budget', this.reclaimer.readStats());
+      heapOverBudget = true;
     }
 
     const after = this.reclaimer.readStats();
     if (after?.linearExceeded) return this.requestRestart('linear_ceiling', after);
+    if (heapOverBudget) return this.requestRestart('heap_budget', after);
     this.logger?.debug(
       `[wasm-heap] Recovered from ${trigger}: unloaded ${evicted} idle Session docs` +
         (after ? `; ${describeLoroWasmMemory(after)}` : '')
