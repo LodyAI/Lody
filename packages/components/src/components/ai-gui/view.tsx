@@ -8425,13 +8425,21 @@ export const WorkspaceUserImageBlock = ({
     entry.fileName || entry.alt || t('sessions.uploadedImage', 'Uploaded image');
   const imageLoadUnavailableLabel = t('sessions.imageLoadUnavailable', 'Unable to load image');
   const imageLoadFailedLabel = t('sessions.imageLoadFailed', 'Failed to load image');
-  const cachedThumbnailUrl =
+  const canLoadImage = Boolean(
     workspaceId && (authToken || entry.transport === 'local' || entry.localImageId)
-      ? peekSessionImageUrl(
-          { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId },
-          useNativeIOSShareSafeImageUrl
-        )
+  );
+  const imageIdentity =
+    canLoadImage && workspaceId
+      ? { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId }
       : null;
+  const cachedThumbnailUrl = imageIdentity
+    ? peekSessionImageUrl(imageIdentity, useNativeIOSShareSafeImageUrl)
+    : null;
+  const hasCachedOriginal =
+    useNativeIOSShareSafeImageUrl &&
+    !cachedThumbnailUrl &&
+    imageIdentity !== null &&
+    peekSessionImageUrl(imageIdentity, false) !== null;
   const displayedThumbnailUrl = cachedThumbnailUrl ?? thumbnailBlobUrl;
 
   useEffect(() => {
@@ -8461,6 +8469,7 @@ export const WorkspaceUserImageBlock = ({
       };
     }
 
+    setThumbnailBlobUrl(null);
     setIsThumbnailLoading(true);
     setThumbnailLoadingError(null);
 
@@ -8546,7 +8555,7 @@ export const WorkspaceUserImageBlock = ({
         isThumbnail ? thumbnailFrameStyle : viewStyles.imageBlockFull
       )}
     >
-      {!cachedThumbnailUrl && isThumbnailLoading && (
+      {!displayedThumbnailUrl && !hasCachedOriginal && isThumbnailLoading && (
         <Skeleton
           shape="block"
           className={
@@ -8557,38 +8566,39 @@ export const WorkspaceUserImageBlock = ({
           }
         />
       )}
-      {!cachedThumbnailUrl && !isThumbnailLoading && thumbnailLoadingError && (
-        <div
-          {...stylex.props(
-            activityTypography.footnote,
-            viewStyles.imageErrorBox,
-            isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
-            isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
-          )}
-        >
-          <span>{thumbnailLoadingError}</span>
-          <button
-            type="button"
-            onClick={() => setRetryNonce((nonce) => nonce + 1)}
-            style={{
-              marginTop: 4,
-              textDecoration: 'underline',
-              cursor: 'pointer',
-              background: 'none',
-              border: 'none',
-              color: 'inherit',
-              font: 'inherit',
-              padding: 0,
-            }}
-          >
-            {t('common.retry', 'Retry')}
-          </button>
-        </div>
-      )}
-      {!cachedThumbnailUrl &&
+      {!displayedThumbnailUrl &&
+        !hasCachedOriginal &&
         !isThumbnailLoading &&
-        !thumbnailLoadingError &&
-        !displayedThumbnailUrl && (
+        thumbnailLoadingError && (
+          <div
+            {...stylex.props(
+              activityTypography.footnote,
+              viewStyles.imageErrorBox,
+              isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
+              isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
+            )}
+          >
+            <span>{thumbnailLoadingError}</span>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((nonce) => nonce + 1)}
+              style={{
+                marginTop: 4,
+                textDecoration: 'underline',
+                cursor: 'pointer',
+                background: 'none',
+                border: 'none',
+                color: 'inherit',
+                font: 'inherit',
+                padding: 0,
+              }}
+            >
+              {t('common.retry', 'Retry')}
+            </button>
+          </div>
+        )}
+      {!displayedThumbnailUrl &&
+        (hasCachedOriginal || (!isThumbnailLoading && !thumbnailLoadingError)) && (
           <button
             type="button"
             aria-label={t('sessions.messageQueue.previewImage', { name: previewImageAlt })}

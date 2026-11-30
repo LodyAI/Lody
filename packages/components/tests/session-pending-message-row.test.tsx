@@ -684,4 +684,73 @@ describe('SessionPendingMessages', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('shows a clickable placeholder immediately on native iOS when the original is cached even if the thumbnail body hangs', async () => {
+    const win = window as unknown as {
+      Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+    };
+    const previousCapacitor = win.Capacitor;
+    win.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios' };
+    const stalledBody = Promise.withResolvers<Blob>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        blob: () => stalledBody.promise,
+      }))
+    );
+
+    const workspaceId = 'pending-row-workspace' as WorkspaceId;
+    const largeBlob = new Blob([new Uint8Array(MAX_SHARE_SAFE_DATA_URL_BYTES + 512)], {
+      type: 'image/jpeg',
+    });
+    const identity = {
+      workspaceId,
+      sessionId,
+      imageId: 'stalled-thumb-ios-photo',
+    };
+    await seedSessionImageCache(identity, largeBlob, true);
+
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(authTokenAtom, 'synthetic-preview-token');
+    const onPreviewRequest = vi.fn();
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(WorkspaceUserImageBlock, {
+              entry: {
+                key: 'msg-stalled:0:0',
+                sessionId,
+                imageId: identity.imageId,
+                mimeType: 'image/jpeg',
+                sizeBytes: largeBlob.size,
+                fileName: 'stalled.jpg',
+              },
+              onPreviewRequest,
+            })
+          )
+        );
+      });
+      const placeholderButton = container.querySelector('button[aria-label*="stalled.jpg"]');
+      expect(placeholderButton).not.toBeNull();
+      await act(async () => {
+        placeholderButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(onPreviewRequest).toHaveBeenCalledWith('msg-stalled:0:0');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearSessionImageCache();
+      win.Capacitor = previousCapacitor;
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -173,15 +173,17 @@ encrypted images) for fullscreen preview and offline availability, and the
 pending row reads `peekSessionImageUrl` with the same iOS flag so it does not
 switch to a second raw `blob:` URL when upload finishes. Plaintext inline
 renders on iOS constrain both width and height (≤ 768 px) on `variant: 'thumbnail'`
-so portrait photos stay within bounds and convert to a `data:` URL; if thumbnail
-fetch or body reads fail, fallback shares the single in-flight `originalKey`
-loader so concurrent fullscreen reads never have their `blob:` URL revoked. When
-only an oversized, high-resolution, or unconfirmed original is available
-(encrypted images, offline handoff, or thumbnail fallback),
+so portrait photos stay within bounds and convert to a `data:` URL; when the
+original is already cached locally, `WorkspaceUserImageBlock` renders the
+clickable preview placeholder immediately while the server thumbnail loads in
+the background so a stalled request never blocks opening the local original. If
+thumbnail fetch or body reads fail, fallback shares the single in-flight
+`originalKey` loader so concurrent fullscreen reads never have their `blob:` URL
+revoked. When only an oversized, high-resolution, or unconfirmed original is
+available (encrypted images, offline handoff, or thumbnail fallback),
 `getSessionImageDataUrl` returns `null` instead of falling back to a raw `blob:`
-or full-resolution `data:` URL, and `WorkspaceUserImageBlock` renders a
-clickable preview placeholder that opens the cached original in the fullscreen
-viewer. Browsers supporting `decode()` warm that URL before
+or full-resolution `data:` URL, keeping the clickable preview placeholder so
+tapping opens the cached original in the fullscreen viewer. Browsers supporting `decode()` warm that URL before
 it becomes ready, avoiding a local decode flash. The existing 200 MiB memory bound and object URL
 cleanup remain; eviction/restart uses the image's local or uploaded transport. Cancelled or cache-cleared
 native conversions cannot publish late previews. Preview caching failures do
