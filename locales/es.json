@@ -7347,5 +7347,12 @@
   "today.mobile.converted": "Convertido en tarea",
   "today.mobile.addToToday": "Añadir a Hoy",
   "today.mobile.addedToToday": "Añadido a Hoy",
-  "today.mobile.viewToday": "Ver"
+  "today.mobile.viewToday": "Ver",
+  "settings.nativeEngine.label": "Experimental: motor nativo",
+  "settings.nativeEngine.helperCloud": "Los espacios de trabajo cifrados se sincronizan con el motor nativo en este ordenador.",
+  "settings.nativeEngine.helperLocal": "Los datos del espacio de trabajo de este ordenador los guarda el motor nativo.",
+  "settings.nativeEngine.environment": "Definido por una variable de entorno.",
+  "settings.nativeEngine.restartPending": "Reinicia Lody para aplicar este cambio.",
+  "settings.nativeEngine.restartNote": "Los cambios se aplican al reiniciar Lody.",
+  "settings.nativeEngine.restart": "Reiniciar ahora"
 }

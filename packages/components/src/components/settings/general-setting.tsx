@@ -26,6 +26,7 @@ import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { ExperimentalFeatureRows } from './experimental-features-setting';
+import { NativeEngineSettingRow } from './native-engine-setting-row';
 import {
   getPushPermissionState,
   getPushSubscriptionOptedIn,
@@ -853,6 +854,7 @@ export function GeneralSettingsComponent() {
         {/* Clear local cache stays last in General settings. */}
         <CompactSection title={t('settings.general.sections.advanced', 'Advanced')}>
           <ExperimentalFeatureRows />
+          {isElectron ? <NativeEngineSettingRow /> : null}
           <CompactRow
             label={t('settings.cache.clearCache.label')}
             info={t('settings.cache.clearCache.description')}

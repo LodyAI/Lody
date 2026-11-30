@@ -7347,5 +7347,12 @@
   "today.mobile.converted": "タスクに変換しました",
   "today.mobile.addToToday": "今日のノートに追加",
   "today.mobile.addedToToday": "今日のノートに追加しました",
-  "today.mobile.viewToday": "表示"
+  "today.mobile.viewToday": "表示",
+  "settings.nativeEngine.label": "実験的機能：ネイティブエンジン",
+  "settings.nativeEngine.helperCloud": "このコンピューターの暗号化ワークスペースをネイティブエンジンで同期します。",
+  "settings.nativeEngine.helperLocal": "このコンピューターのワークスペースデータをネイティブエンジンで保存します。",
+  "settings.nativeEngine.environment": "環境変数で設定されています。",
+  "settings.nativeEngine.restartPending": "変更を適用するには Lody を再起動してください。",
+  "settings.nativeEngine.restartNote": "変更は Lody の再起動後に適用されます。",
+  "settings.nativeEngine.restart": "今すぐ再起動"
 }

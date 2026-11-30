@@ -7487,5 +7487,12 @@
   "today.mobile.converted": "Преобразовано в задачу",
   "today.mobile.addToToday": "Добавить в «Сегодня»",
   "today.mobile.addedToToday": "Добавлено в «Сегодня»",
-  "today.mobile.viewToday": "Открыть"
+  "today.mobile.viewToday": "Открыть",
+  "settings.nativeEngine.label": "Эксперимент: нативный движок",
+  "settings.nativeEngine.helperCloud": "Зашифрованные рабочие пространства синхронизируются через нативный движок на этом компьютере.",
+  "settings.nativeEngine.helperLocal": "Данные рабочего пространства на этом компьютере хранит нативный движок.",
+  "settings.nativeEngine.environment": "Задано переменной окружения.",
+  "settings.nativeEngine.restartPending": "Перезапустите Lody, чтобы применить изменение.",
+  "settings.nativeEngine.restartNote": "Изменения вступят в силу после перезапуска Lody.",
+  "settings.nativeEngine.restart": "Перезапустить сейчас"
 }

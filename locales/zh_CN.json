@@ -7347,5 +7347,12 @@
   "today.mobile.converted": "已转为任务",
   "today.mobile.addToToday": "添加到每日笔记",
   "today.mobile.addedToToday": "已添加到每日笔记",
-  "today.mobile.viewToday": "查看"
+  "today.mobile.viewToday": "查看",
+  "settings.nativeEngine.label": "实验：原生引擎",
+  "settings.nativeEngine.helperCloud": "这台电脑上的加密工作区通过原生引擎同步。",
+  "settings.nativeEngine.helperLocal": "这台电脑上的工作区数据由原生引擎存储。",
+  "settings.nativeEngine.environment": "已由环境变量设置。",
+  "settings.nativeEngine.restartPending": "重启 Lody 后生效。",
+  "settings.nativeEngine.restartNote": "更改在重启 Lody 后生效。",
+  "settings.nativeEngine.restart": "立即重启"
 }

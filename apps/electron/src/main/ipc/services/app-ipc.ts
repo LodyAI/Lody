@@ -79,6 +79,7 @@ import {
   resolveNativeWindowTheme
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
+import { nativeEngineSwitchView, setNativeEngineSetting } from '../../native-engine-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -768,6 +769,25 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async getPreventSleepEnabled() {
     return { enabled: getIpcServiceDeps().cliService.getPreventSleepEnabled() }
+  }
+
+  @IpcMethod()
+  async getNativeEngineSwitch() {
+    return nativeEngineSwitchView()
+  }
+
+  /** Stores the choice; it applies after Lody restarts. */
+  @IpcMethod()
+  async setNativeEngineEnabled(enabledRaw: boolean) {
+    if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return setNativeEngineSetting(enabledRaw)
+  }
+
+  /** Applies a changed native engine switch through the normal quit barrier. */
+  @IpcMethod()
+  async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
   }
 
   @IpcMethod()
