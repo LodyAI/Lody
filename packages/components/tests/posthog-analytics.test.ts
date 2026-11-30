@@ -73,6 +73,8 @@ describe('PostHog analytics helpers', () => {
       failure_reason: 'unknown',
     });
 
-    expect(capture).toHaveBeenCalledWith('session/start_failed', {});
+    expect(capture).toHaveBeenCalledWith('session/start_failed', {
+      failure_reason: 'unknown',
+    });
   });
 });

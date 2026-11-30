@@ -27,6 +27,7 @@ import {
 } from '../style/theme-scale.stylex';
 import { usePostHog } from '@/lib/posthog-context';
 import {
+  consumePendingOAuthLastMethod,
   inferIsNewUser,
   readAndClearPendingOAuth,
   writePendingOAuth,
@@ -718,6 +719,16 @@ export function LoginPage({
   // resolve the pending marker into a single oauth_succeeded event and identify
   // the now-authenticated user (spec §4.2/§4.3). is_new_user is a best-effort
   // client signal; the authoritative value comes from better-auth (spec §3.5).
+  useEffect(() => {
+    if (!canRedirectAuthenticatedUser) {
+      return;
+    }
+    const provider = consumePendingOAuthLastMethod();
+    if (provider) {
+      writeLastLoginMethod(provider);
+    }
+  }, [canRedirectAuthenticatedUser]);
+
   const oauthSucceededFiredRef = useRef(false);
   useEffect(() => {
     if (!postHog || !canRedirectAuthenticatedUser || oauthSucceededFiredRef.current) {
@@ -728,7 +739,9 @@ export function LoginPage({
       return;
     }
     oauthSucceededFiredRef.current = true;
-    writeLastLoginMethod(pending.provider);
+    if (!pending.last_method_recorded) {
+      writeLastLoginMethod(pending.provider);
+    }
     const sessionUser = session?.user;
     identifyPostHogUser(
       postHog,
@@ -877,6 +890,7 @@ export function LoginPage({
             return;
           }
 
+          readAndClearPendingOAuth();
           writeLastLoginMethod('email');
           capturePostHogEvent(postHog, 'auth/email_sign_in_succeeded', {
             login_surface: loginSurface,
