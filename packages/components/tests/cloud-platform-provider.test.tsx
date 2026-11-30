@@ -939,6 +939,34 @@ describe('CloudPlatformProvider', () => {
       root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
     });
     await expect(uncached).resolves.toBeUndefined();
+
+    const uncertainRefetch = Promise.withResolvers<void>();
+    fixture.session = {
+      data: null,
+      error: new Error('network offline'),
+      isPending: false,
+      isRetrying: false,
+      isOptimistic: false,
+      confirmedUnauthenticated: false,
+      refetch: async () => {
+        uncertainRefetch.resolve();
+      },
+    };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+    });
+    expect(seen.at(-1)!.identity.session.get()).toEqual({
+      status: 'unauthenticated',
+      uncertain: true,
+    });
+
+    const recovered = authorizePlaintextAttachmentUpload('workspace-a', undefined, user.id);
+    await uncertainRefetch.promise;
+    fixture.session = { data: { user }, isPending: false, isRetrying: false, isOptimistic: false };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+    });
+    await expect(recovered).resolves.toBeUndefined();
   });
 });
 

@@ -281,7 +281,11 @@ it('waits for a loading session to authenticate before describing an unknown wor
 });
 
 it.each([
-  ['unauthenticated', { status: 'unauthenticated' } as PlatformSessionState, 'attachment_workspace_mode_unverified'],
+  [
+    'unauthenticated',
+    { status: 'unauthenticated' } as PlatformSessionState,
+    'attachment_workspace_mode_unverified',
+  ],
   ['other-account', authenticated('other-account'), 'attachment_account_changed'],
 ] as const)(
   'aborts an unknown-workspace wait without sending bytes when a loading session resolves to %s',
@@ -306,10 +310,41 @@ it('refuses an old-account draft immediately when loading preserves a different 
   expect(f.bodies).toEqual([]);
 });
 
+it('recovers from an uncertain unauthenticated session once refresh authenticates', async () => {
+  let refreshed = false;
+  const f = fixture(
+    async () => plain,
+    { status: 'unauthenticated', uncertain: true },
+    {
+      refreshSession: () => {
+        refreshed = true;
+      },
+    }
+  );
+  const sending = upload('image', 'account');
+  expect(refreshed).toBe(true);
+  expect(f.bodies).toEqual([]);
+  f.session.set(authenticated('account'));
+  await expect(sending).resolves.toMatchObject({ imageId: 'image' });
+  expect(f.bodies).toHaveLength(1);
+});
+
+it('aborts an uncertain unauthenticated wait immediately on confirmed sign-out', async () => {
+  const f = fixture(async () => plain, { status: 'unauthenticated', uncertain: true });
+  const sending = upload('image', 'account');
+  const rejected = expect(sending).rejects.toThrow('attachment_workspace_mode_unverified');
+  f.session.set({ status: 'unauthenticated' });
+  await rejected;
+  expect(f.bodies).toEqual([]);
+});
+
 it('maps attachment workspace access failures to localized copy without leaking raw codes', () => {
   const translate = (key: string) => `translated:${key}`;
   expect(
-    formatAttachmentWorkspaceAccessError(new Error('attachment_workspace_mode_unverified'), translate)
+    formatAttachmentWorkspaceAccessError(
+      new Error('attachment_workspace_mode_unverified'),
+      translate
+    )
   ).toBe('translated:sessions.sendError.attachmentConnectionRequired');
   expect(
     formatAttachmentWorkspaceAccessError(new WorkspaceModeAdmissionTimeoutError(), translate)

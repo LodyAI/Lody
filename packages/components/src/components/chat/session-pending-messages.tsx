@@ -469,6 +469,7 @@ function PendingImageAttachment({
         <img
           src={displayedPreviewUrl}
           alt={attachment.name}
+          decoding="async"
           {...stylex.props(single ? styles.imageSingle : styles.imageSquare)}
         />
       ) : (

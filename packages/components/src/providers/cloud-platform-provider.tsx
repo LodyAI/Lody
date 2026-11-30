@@ -679,7 +679,11 @@ export function CloudPlatformProvider({
         },
         refreshSession: () => {
           const live = telemetryLive.current.session;
-          if (!live.isPending && (live.isOptimistic || live.isRetrying)) {
+          if (
+            !live.isPending &&
+            !live.confirmedUnauthenticated &&
+            (live.isOptimistic || live.isRetrying || Boolean(live.error && !live.data?.user))
+          ) {
             void Promise.resolve(live.refetch?.()).catch(() => {});
           }
         },

@@ -19,6 +19,9 @@ type CacheEntry = {
 const imageCache = new Map<string, CacheEntry>();
 const inFlightCache = new Map<string, Promise<CacheEntry>>();
 const MAX_CACHE_BYTES = 200 * 1024 * 1024;
+// Bound inline data-URL encoding so native iOS WKWebView never Base64-encodes
+// or full-res decodes multi-megabyte originals on upload completion.
+export const MAX_SHARE_SAFE_DATA_URL_BYTES = 512 * 1024;
 const PERSISTENT_CACHE_NAME = 'lody-session-image-v1';
 // Advertise modern formats so the Worker thumbnail route can transcode to
 // AVIF/WebP. `fetch()` otherwise sends `Accept: */*`, which disables that
@@ -187,6 +190,7 @@ export async function seedSessionImageCache(
   shareSafe = false,
   signal?: AbortSignal
 ): Promise<void> {
+  if (shareSafe && blob.size > MAX_SHARE_SAFE_DATA_URL_BYTES) return;
   const generation = cacheGeneration;
   const dataUrl = shareSafe ? await blobToDataUrl(blob) : undefined;
   if (generation !== cacheGeneration || signal?.aborted) return;
@@ -423,6 +427,9 @@ export const getSessionImageDataUrl = async (
   const entry = await getSessionImageCacheEntry(args);
   if (entry.dataUrl) {
     return entry.dataUrl;
+  }
+  if (entry.blob.size > MAX_SHARE_SAFE_DATA_URL_BYTES) {
+    return entry.blobUrl;
   }
 
   const dataUrl = await blobToDataUrl(entry.blob);

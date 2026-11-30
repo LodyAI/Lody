@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SessionId, WorkspaceId } from '@lody/shared';
 import {
+  MAX_SHARE_SAFE_DATA_URL_BYTES,
   clearSessionImageCache,
   getSessionImageBlobUrl,
   getSessionImageDataUrl,
@@ -135,3 +136,57 @@ it.each(['clear', 'cancel'] as const)(
     expect(blobs.size).toBe(0);
   }
 );
+
+it('skips seeding oversized native iOS originals so thumbnails load without full-res data URLs', async () => {
+  let readerUsed = false;
+  let decodeUsed = false;
+  vi.stubGlobal(
+    'FileReader',
+    class {
+      readAsDataURL() {
+        readerUsed = true;
+      }
+    }
+  );
+  vi.stubGlobal(
+    'Image',
+    class {
+      src = '';
+      decode() {
+        decodeUsed = true;
+        return Promise.resolve();
+      }
+    }
+  );
+  const largeOriginal = new window.Blob([new Uint8Array(MAX_SHARE_SAFE_DATA_URL_BYTES + 1)], {
+    type: 'image/jpeg',
+  });
+  await seedSessionImageCache(identity, largeOriginal, true);
+  expect(readerUsed).toBe(false);
+  expect(decodeUsed).toBe(false);
+  expect(peekSessionImageUrl(identity, true)).toBeNull();
+  expect(blobs.size).toBe(0);
+});
+
+it('falls back to a blob URL instead of Base64-encoding an oversized fetched image on iOS', async () => {
+  let readerUsed = false;
+  vi.stubGlobal(
+    'FileReader',
+    class {
+      readAsDataURL() {
+        readerUsed = true;
+      }
+    }
+  );
+  const largeBlob = new window.Blob([new Uint8Array(MAX_SHARE_SAFE_DATA_URL_BYTES + 1)], {
+    type: 'image/jpeg',
+  });
+  vi.stubGlobal('fetch', async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => largeBlob,
+  }));
+  const url = await getSessionImageDataUrl({ ...identity, token: 'token', variant: 'original' });
+  expect(readerUsed).toBe(false);
+  expect(url.startsWith('blob:')).toBe(true);
+});

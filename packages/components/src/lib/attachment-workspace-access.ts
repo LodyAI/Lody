@@ -66,6 +66,12 @@ export function formatAttachmentWorkspaceAccessError(
   return null;
 }
 
+function isUncertainUnauthenticated(
+  state: ReturnType<Access['identity']['session']['get']>
+): boolean {
+  return state.status === 'unauthenticated' && state.uncertain === true;
+}
+
 function waitForAuthenticatedAccount(
   access: Access,
   options: AttachmentWorkspaceAccessOptions | undefined,
@@ -99,11 +105,11 @@ function waitForAuthenticatedAccount(
         return;
       }
       const current = access.identity.session.get();
-      if (current.status === 'unauthenticated') {
+      if (current.status === 'unauthenticated' && !current.uncertain) {
         finish({ error: new Error('attachment_workspace_mode_unverified') });
         return;
       }
-      if (current.status === 'loading') {
+      if (current.status === 'loading' || current.status === 'unauthenticated') {
         const pendingUser = options?.pendingAccountId?.() ?? null;
         if (expectedAccountId && pendingUser && pendingUser !== expectedAccountId) {
           finish({ error: new Error('attachment_account_changed') });
@@ -149,7 +155,7 @@ export async function authorizePlaintextAttachmentUpload(
   signal?.throwIfAborted();
   const startedAt = Date.now();
   const initial = access.identity.session.get();
-  if (initial.status === 'unauthenticated')
+  if (initial.status === 'unauthenticated' && !initial.uncertain)
     throw new Error('attachment_workspace_mode_unverified');
   if (
     initial.status === 'authenticated' &&
@@ -157,7 +163,7 @@ export async function authorizePlaintextAttachmentUpload(
     initial.user.id !== expectedAccountId
   )
     throw new Error('attachment_account_changed');
-  if (initial.status === 'loading') {
+  if (initial.status === 'loading' || isUncertainUnauthenticated(initial)) {
     const pendingUser = options?.pendingAccountId?.() ?? null;
     if (expectedAccountId && pendingUser && pendingUser !== expectedAccountId)
       throw new Error('attachment_account_changed');
@@ -166,7 +172,9 @@ export async function authorizePlaintextAttachmentUpload(
   const accountId =
     initial.status === 'authenticated'
       ? initial.user.id
-      : expectedAccountId && options?.pendingAccountId?.() === expectedAccountId
+      : initial.status === 'loading' &&
+          expectedAccountId &&
+          options?.pendingAccountId?.() === expectedAccountId
         ? expectedAccountId
         : await waitForAuthenticatedAccount(
             access,
@@ -212,10 +220,7 @@ export async function authorizePlaintextAttachmentUpload(
   };
   const { saved } = evidence();
   if (!saved.descriptor) {
-    const remainingMs = Math.max(
-      1,
-      startedAt + WORKSPACE_MODE_ADMISSION_TIMEOUT_MS - Date.now()
-    );
+    const remainingMs = Math.max(1, startedAt + WORKSPACE_MODE_ADMISSION_TIMEOUT_MS - Date.now());
     const attempt = new AbortController();
     const forwardAbort = () => attempt.abort(signal?.reason);
     if (signal) {
@@ -239,6 +244,10 @@ export async function authorizePlaintextAttachmentUpload(
         return;
       }
       if (current.status === 'unauthenticated') {
+        if (current.uncertain) {
+          options?.refreshSession?.();
+          return;
+        }
         attempt.abort(
           new Error(
             sawAuthenticated ? 'attachment_account_changed' : 'attachment_workspace_mode_unverified'
