@@ -21,9 +21,9 @@ import type { CliMachineMonitorStreamsOptions } from './machine-monitor';
 
 const JOIN_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
-const retryDelayWithJitterMs = (attempt: number): number => {
+const retryDelayWithJitterMs = (attempt: number, random: () => number): number => {
   const base = JOIN_RETRY_DELAYS_MS[Math.min(attempt, JOIN_RETRY_DELAYS_MS.length - 1)] ?? 30_000;
-  return Math.max(100, Math.round(base * (0.85 + Math.random() * 0.3)));
+  return Math.max(100, Math.round(base * (0.85 + random() * 0.3)));
 };
 
 /** Workspace-owned advisory state, independent of prompt/history and presence lifetimes. */
@@ -39,7 +39,8 @@ export class CliPromptSuggestions {
 
   constructor(
     private readonly workspaceId: WorkspaceId,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly random: () => number = Math.random
   ) {}
 
   attachStreams(options: CliMachineMonitorStreamsOptions): void {
@@ -118,10 +119,13 @@ export class CliPromptSuggestions {
       this.logger.warn('Prompt suggestion channel could not join');
     }
     this.clearJoinRetryTimer();
-    this.joinRetryTimer = setTimeout(() => {
-      this.joinRetryTimer = null;
-      this.joinWithRetry(transport, attempt + 1);
-    }, retryDelayWithJitterMs(attempt));
+    this.joinRetryTimer = setTimeout(
+      () => {
+        this.joinRetryTimer = null;
+        this.joinWithRetry(transport, attempt + 1);
+      },
+      retryDelayWithJitterMs(attempt, this.random)
+    );
     this.joinRetryTimer.unref?.();
   }
 

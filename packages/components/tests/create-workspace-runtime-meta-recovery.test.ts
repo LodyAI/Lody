@@ -376,16 +376,24 @@ vi.mock('@lody/shared', async (importOriginal) => {
     createLoroStreamsTokenProviderLegacy: vi.fn((options) => {
       if (mocks.realTokenProvider) return actual.createLoroStreamsTokenProviderLegacy(options);
       const providerId = ++mocks.providerIdentity.providers;
+      let providerClosed = false;
       return {
-        getToken: mocks.tokenReady,
+        getToken: async (signal?: AbortSignal) => {
+          if (providerClosed) throw new Error(`provider-${providerId}-closed`);
+          return await mocks.tokenReady(signal);
+        },
         invalidate: mocks.tokenProviderInvalidate,
-        close: mocks.tokenProviderClose,
+        close: async () => {
+          providerClosed = true;
+          await mocks.tokenProviderClose(providerId);
+        },
         retryCleanup: async () => {},
         getGatewayBaseUrl: vi.fn(() => actual.DEFAULT_LORO_STREAMS_BASE_URL),
         getShardHostSuffix: vi.fn(() => undefined),
         createAuthCallback: vi.fn(() => {
           const callbackId = ++mocks.providerIdentity.callbacks;
           return async (context?: { reason: string; previousToken?: string }) => {
+            if (providerClosed) throw new Error(`provider-${providerId}-closed`);
             mocks.authInvocations.push({ providerId, callbackId, context });
             return 'streams-token';
           };
@@ -1667,6 +1675,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       content: { mode: 'plaintext' },
       workspaceSlug: 'workspace',
       workspaceId: 'workspace-ws-pool' as WorkspaceId,
+      accountId: 'account-a',
       apiBaseUrl: 'https://api.example.test',
       token: 'auth-token',
       streamsWebSocketEnabled: true,
@@ -1692,12 +1701,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     expect(crdtOpts.webSocket).toEqual({
       enabled: true,
       url: expect.any(String),
-      authPoolKey: 'workspace-ws-pool',
+      authPoolKey: 'workspace-ws-pool:account-a',
     });
     expect(rpcOpts.webSocket).toEqual({
       enabled: true,
       url: crdtOpts.webSocket?.url,
-      authPoolKey: 'workspace-ws-pool',
+      authPoolKey: 'workspace-ws-pool:account-a',
       auth: expect.any(Function),
     });
 
@@ -1714,19 +1723,43 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     ]);
 
     const teardownOrder: string[] = [];
+    const closedProviders: number[] = [];
+    let releaseFirstCloudRemove!: () => void;
+    let firstCloudRemoveBlocked = true;
     mocks.removeTransport.mockImplementation(async (id: string) => {
       teardownOrder.push(`removeTransport:${id}`);
+      if (id === 'cloud' && firstCloudRemoveBlocked) {
+        firstCloudRemoveBlocked = false;
+        await new Promise<void>((resolve) => {
+          releaseFirstCloudRemove = resolve;
+        });
+      }
     });
-    mocks.tokenProviderClose.mockImplementation(async () => {
-      teardownOrder.push('tokenProviderClose');
+    mocks.tokenProviderClose.mockImplementation(async (providerId: number) => {
+      teardownOrder.push(`tokenProviderClose:${providerId}`);
+      closedProviders.push(providerId);
     });
     try {
-      await runtime.setAuthToken(null);
-      expect(teardownOrder).toEqual([
-        'removeTransport:local',
-        'removeTransport:cloud',
-        'tokenProviderClose',
-      ]);
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      const signOut = runtime.setAuthToken(null);
+      await flushPromises();
+
+      // Overlap a fast sign-in while T1 is still waiting in removeTransport('cloud').
+      const signIn = runtime.setAuthToken('auth-token-2');
+      await signIn;
+      const reattachedCrdt = mocks.streamsTransportConstructors.mock.calls.at(-1)?.[0] as {
+        auth: (context?: { reason: string }) => Promise<string>;
+      };
+      expect(await reattachedCrdt.auth({ reason: 'request' })).toBe('streams-token');
+
+      releaseFirstCloudRemove();
+      await signOut;
+
+      expect(closedProviders).toEqual([1]);
+      expect(teardownOrder.indexOf('removeTransport:cloud')).toBeLessThan(
+        teardownOrder.indexOf('tokenProviderClose:1')
+      );
+      expect(await reattachedCrdt.auth({ reason: 'request' })).toBe('streams-token');
     } finally {
       mocks.removeTransport.mockImplementation(async () => {});
       mocks.tokenProviderClose.mockImplementation(async () => {});

@@ -11,7 +11,10 @@ import {
 } from 'react';
 import { useAtomValue } from 'jotai';
 import type { LoroRepo } from 'loro-repo';
-import { createLoroStreamsWebSocketAuth } from '@lody/shared';
+import {
+  createLoroStreamsWebSocketAuth,
+  loroStreamsWebSocketAuthPoolKey,
+} from '@lody/shared';
 import type { PromptShortcutRuntime, ShortcutRuntimeSnapshot } from '@lody/shared/prompt-shortcuts';
 import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/access';
 import { usePlatform, usePlatformSession } from '@lody/platform/react';
@@ -121,6 +124,7 @@ export function PromptShortcutProvider({
     ) === 'write';
   const cloudSyncEnabled = cloud && workspaceRuntime?.cloudStreamsEnabled !== false;
   const streamsWebSocketEnabled = workspaceRuntime?.streamsWebSocketEnabled === true;
+  const wsAuthPoolAccountId = workspaceRuntime?.accountId ?? userId;
   const legacyStatus = useLegacyWorkspaceQueryStatus(scope.workspaceId);
   const auth = useOptionalAuthenticatedConvex();
   const tokenSession = useRef({ userId, id: auth?.authSessionId ?? null });
@@ -248,6 +252,7 @@ export function PromptShortcutProvider({
             canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
             repo,
             workspaceId,
+            authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
             webSocketEnabled: streamsWebSocketEnabled,
             webSocketAuth,
             now: Date.now,
@@ -339,6 +344,7 @@ export function PromptShortcutProvider({
     authSessionId,
     cloudSyncEnabled,
     streamsWebSocketEnabled,
+    wsAuthPoolAccountId,
     workspaceGrantProvider,
     platform,
     generation,

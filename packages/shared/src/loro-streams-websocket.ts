@@ -8,6 +8,11 @@ export type LoroStreamsWebSocketAuthContext = {
 export const isLoroStreamsWebSocketEnabled = (explicit?: boolean, environment?: unknown): boolean =>
   explicit ?? (environment === '1' || environment === 'true');
 
+export const loroStreamsWebSocketAuthPoolKey = (
+  workspaceId: string,
+  accountId?: string | null
+): string => (accountId ? `${workspaceId}:${accountId}` : workspaceId);
+
 /** WebSocket transport options shared across @loro-dev/streams-crdt and loro-repo. */
 export type LoroStreamsWebSocketOptions = {
   readonly enabled: true;

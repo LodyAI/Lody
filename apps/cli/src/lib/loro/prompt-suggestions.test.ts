@@ -178,7 +178,8 @@ describe('workspace suggestion publisher', () => {
       'workspace-retry' as WorkspaceId,
       {
         warn: (message: string) => warnings.push(message),
-      } as never
+      } as never,
+      () => 0.5
     );
     try {
       publisher.state.publish('machine-1', {
@@ -192,12 +193,10 @@ describe('workspace suggestion publisher', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(warnings).toHaveLength(1);
 
-      // Advance through attempt 1 (~1s + jitter) -> attempt 2 fails without duplicate warning
-      await vi.advanceTimersByTimeAsync(1_500);
+      await vi.advanceTimersByTimeAsync(1_000);
       expect(warnings).toHaveLength(1);
 
-      // Advance through attempt 2 (~2s + jitter) -> attempt 3 succeeds and reconciles buffered state
-      await vi.advanceTimersByTimeAsync(2_500);
+      await vi.advanceTimersByTimeAsync(2_000);
       const transport = harness.transports.at(-1)!;
       for (const update of transport.updates) decode.apply(update);
       expect(readPromptSuggestion(decode.getAllStates(), 'machine-1', 'sess-1')).toBe(

@@ -100,6 +100,7 @@ export class PromptShortcutSync {
       ) => Promise<ShortcutStreamGrant>;
       now: () => number;
       workspaceId?: string;
+      authPoolKey?: string;
       webSocketEnabled?: boolean;
       webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
       shardHostSuffix?: string;
@@ -232,7 +233,8 @@ export class PromptShortcutSync {
         'doc' in lease
           ? this.options.repo.persistDocNow(streamId, lease.doc)
           : this.options.repo.persistFlockDocNow(streamId, lease.flock);
-      const authPoolBase = this.options.workspaceId ?? resource.workspaceId;
+      const authPoolBase =
+        this.options.authPoolKey ?? this.options.workspaceId ?? resource.workspaceId;
       const authPoolKey = this.options.webSocketAuth
         ? authPoolBase
         : authPoolBase

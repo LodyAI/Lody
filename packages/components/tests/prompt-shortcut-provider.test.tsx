@@ -360,6 +360,7 @@ describe('PromptShortcutProvider lifecycle', () => {
 
     await render();
     expect(fixture.syncOptions?.webSocketEnabled).toBe(true);
+    expect(fixture.syncOptions?.authPoolKey).toBe('workspace-a:user-a');
     const webSocketAuth = fixture.syncOptions?.webSocketAuth;
     expect(webSocketAuth).toBeTypeOf('function');
 
