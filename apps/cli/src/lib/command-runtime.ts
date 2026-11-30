@@ -1,6 +1,7 @@
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
   LORO_STREAMS_BUCKET_ID,
@@ -426,13 +427,7 @@ export async function withMachineRpcClient<T>(
             webSocketEnabled,
             baseUrl,
             args.workspaceId,
-            wsAuthCallback
-              ? async ({ reason, previousToken }) =>
-                  await wsAuthCallback({
-                    reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                    previousToken,
-                  })
-              : undefined
+            wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),

@@ -69,7 +69,9 @@ import {
   type WorkspaceCloseStage,
 } from './workspace-close-diagnostics';
 import {
+  createLoroStreamsWebSocketAuth,
   isLoroStreamsWebSocketEnabled,
+  loroStreamsWebSocketAuthPoolKey,
   loroStreamsWebSocketOptions,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
@@ -837,8 +839,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     );
     deps.onPresenceSnapshot?.(latestPresenceStates);
   };
+  const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
   const presenceTransport = new WorkspacePresenceTransport({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     minimal: protectedContent,
     onSnapshot: (states) => {
       latestCloudPresenceStates = states;
@@ -850,10 +854,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   });
   const machineMonitorTransport = new WorkspaceMachineMonitorTransport({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     onWarning: (message, context) => console.warn(message, context),
   });
   const promptSuggestions = new WorkspacePromptSuggestions({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     resolvePlane: (machineId) => targetRouter.getPlaneForMachine(machineId),
     onWarning: (message) => console.warn(message),
   });
@@ -2029,14 +2035,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         ...loroStreamsWebSocketOptions(
           streamsWebSocketEnabled,
           streamsBaseUrl,
-          workspaceId,
-          wsAuthCallback
-            ? async ({ reason, previousToken }) =>
-                await wsAuthCallback({
-                  reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                  previousToken,
-                })
-            : undefined
+          wsAuthPoolKey,
+          wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
         ),
         // The live transport for the RPC response stream is chosen per read by
         // the dispatcher's `LoroStreamsLiveModePolicy`, not by this static
@@ -3776,93 +3776,105 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const stopRpcClients = options.stopRpcClients ?? true;
     const resetStreamsClient = options.resetStreamsClient ?? true;
     const invalidateTokenProvider = options.invalidateTokenProvider ?? true;
-
-    // A runtime-wide teardown owns the mux lifecycle. Let an in-flight cloud
-    // member attachment observe dispose/auth state and roll itself back before
-    // clearing the repo adapter; otherwise addMember() and mux.close() can race.
-    const pendingCloudAttach = cloudTransportAttachPromise;
-    if (pendingCloudAttach) {
-      await pendingCloudAttach.catch(() => undefined);
-    }
-
-    if (stopPresence) {
-      await presenceTransport.stop();
-      await Promise.all([machineMonitorTransport.stop(), promptSuggestions.stop()]);
-    }
-    if (stopRpcClients) {
-      for (const client of machineRpcClients.values()) {
-        client.stop();
-      }
-      machineRpcClients.clear();
-      machineRpcResponseDispatcher?.stop();
-      machineRpcResponseDispatcher = null;
-    }
-    if (resetStreamsClient) {
-      jsonStreamClient = null;
-      machineRpcStreamsClientReady = null;
-      transportStreamsBaseUrl = null;
-      durableStreamsBaseUrl = null;
-    }
+    // Claim ownership of this generation's token provider up front and close it
+    // after room leases are released so overlapping sign-in attaches neither
+    // double-close the old provider nor lose their new provider to a late teardown.
+    const providerToClose = invalidateTokenProvider ? streamsTokenProvider : null;
+    const providerAbortToClose = invalidateTokenProvider ? streamsTokenAbort : null;
     if (invalidateTokenProvider) {
-      streamsTokenAbort?.abort();
-      streamsTokenAbort = null;
-      streamsTokenProvider?.invalidate();
-      await streamsTokenProvider?.close();
       streamsTokenProvider = null;
+      streamsTokenAbort = null;
       eagerSyncAuthCallback = null;
     }
-    detachMetaRoomStatusListener?.();
-    detachMetaRoomStatusListener = null;
-    metaTracker?.dispose();
-    metaTracker = null;
-    cloudMetaTracker?.dispose();
-    cloudMetaTracker = null;
-    initialMetaSyncCompleted = false;
-    initialMetaSyncFailed = false;
-    metaFirstSyncRecovery = null;
-    metaRemoteCursorInvalidated = false;
-    clearReconnectingStatusTimer();
-    reconnectingStatusVisible = false;
-    localReconnectLoop?.stop();
-    cloudReconnectLoop?.stop();
 
-    // Unsubscribe from meta room
-    if (metaSub) {
-      try {
-        metaSub.unsubscribe();
-      } catch {
-        // ignore
+    try {
+      // A runtime-wide teardown owns the mux lifecycle. Let an in-flight cloud
+      // member attachment observe dispose/auth state and roll itself back before
+      // clearing the repo adapter; otherwise addMember() and mux.close() can race.
+      const pendingCloudAttach = cloudTransportAttachPromise;
+      if (pendingCloudAttach) {
+        await pendingCloudAttach.catch(() => undefined);
       }
-      metaSub = null;
-    }
 
-    eagerSyncWorkerClient?.cancelAll();
-    // Remove both planes' transports (loro-repo keeps room leases; their
-    // bindings report 'detached' until a later attach).
-    if (transportAttached || localLoroTransport || cloudAddWasInFlight) {
-      // An add still routing rooms is removed now, not when it resolves, so a
-      // sign-out never returns with the old credentials' transport registered.
-      if (transportAttached || localLoroTransport) {
-        await repo.removeTransport('local', { close: true }).catch(() => undefined);
+      if (stopPresence) {
+        await presenceTransport.stop();
+        await Promise.all([machineMonitorTransport.stop(), promptSuggestions.stop()]);
       }
-      await removeCloudTransport();
-      transportAttached = false;
-    }
-    localLoroTransport = null;
-    promptSuggestions.detachLocal();
-    localMachineMonitorTransport?.stop();
-    localMachineMonitorTransport = null;
-    cloudTransportAttached = false;
-    if (localDataPlaneConnectionDispose) {
-      localDataPlaneConnectionDispose();
-      localDataPlaneConnectionDispose = null;
-    }
-    if (localPresenceUnsubscribe) {
-      localPresenceUnsubscribe();
-      localPresenceUnsubscribe = null;
-    }
+      if (stopRpcClients) {
+        for (const client of machineRpcClients.values()) {
+          client.stop();
+        }
+        machineRpcClients.clear();
+        machineRpcResponseDispatcher?.stop();
+        machineRpcResponseDispatcher = null;
+      }
+      if (resetStreamsClient) {
+        jsonStreamClient = null;
+        machineRpcStreamsClientReady = null;
+        transportStreamsBaseUrl = null;
+        durableStreamsBaseUrl = null;
+      }
+      detachMetaRoomStatusListener?.();
+      detachMetaRoomStatusListener = null;
+      metaTracker?.dispose();
+      metaTracker = null;
+      cloudMetaTracker?.dispose();
+      cloudMetaTracker = null;
+      initialMetaSyncCompleted = false;
+      initialMetaSyncFailed = false;
+      metaFirstSyncRecovery = null;
+      metaRemoteCursorInvalidated = false;
+      clearReconnectingStatusTimer();
+      reconnectingStatusVisible = false;
+      localReconnectLoop?.stop();
+      cloudReconnectLoop?.stop();
 
-    emitControlConnectionState();
+      // Unsubscribe from meta room
+      if (metaSub) {
+        try {
+          metaSub.unsubscribe();
+        } catch {
+          // ignore
+        }
+        metaSub = null;
+      }
+
+      eagerSyncWorkerClient?.cancelAll();
+      // Remove both planes' transports (loro-repo keeps room leases; their
+      // bindings report 'detached' until a later attach).
+      if (transportAttached || localLoroTransport || cloudAddWasInFlight) {
+        // An add still routing rooms is removed now, not when it resolves, so a
+        // sign-out never returns with the old credentials' transport registered.
+        if (transportAttached || localLoroTransport) {
+          await repo.removeTransport('local', { close: true }).catch(() => undefined);
+        }
+        await removeCloudTransport();
+        transportAttached = false;
+      }
+      localLoroTransport = null;
+      promptSuggestions.detachLocal();
+      localMachineMonitorTransport?.stop();
+      localMachineMonitorTransport = null;
+      cloudTransportAttached = false;
+      if (localDataPlaneConnectionDispose) {
+        localDataPlaneConnectionDispose();
+        localDataPlaneConnectionDispose = null;
+      }
+      if (localPresenceUnsubscribe) {
+        localPresenceUnsubscribe();
+        localPresenceUnsubscribe = null;
+      }
+
+      emitControlConnectionState();
+    } finally {
+      if (providerToClose) {
+        providerAbortToClose?.abort();
+        providerToClose.invalidate();
+        await providerToClose.close();
+      } else if (providerAbortToClose) {
+        providerAbortToClose.abort();
+      }
+    }
   };
 
   const teardownTransport = async (options: TeardownTransportOptions = {}) => {
@@ -4034,6 +4046,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       ...(protectedContent ? { bucketId: deps.e2ee?.bucketId() ?? undefined } : {}),
       repo,
       workspaceId,
+      authPoolKey: wsAuthPoolKey,
       documentRemoteCursorStore: remoteCursorStore,
       auth: activeStreamsTokenProvider.createAuthCallback(),
       streamsBaseUrl,
@@ -4834,7 +4847,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   localReconnectLoop = createLocalReconnectLoop({
     canRun: canRunLocalReconnect,
     hasProblem: hasReconnectableProblem,
-    reconnect: async ({ force, triggerReason }) => {
+    reconnect: async ({ force, triggerReason, verifyLive }) => {
       const startedAt = Date.now();
       // Reconcile is diff-driven: healthy connections are never torn down.
       // Durable rooms go through repo.reconnect(), which internally revives
@@ -4901,10 +4914,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (initialMetaSyncFailed && !initialMetaSyncCompleted && !electronLocalDataPlane) {
           await restartDurableTransportForMetaSyncRecovery(reason);
         } else {
+          const shouldVerifyLive =
+            !electronLocalDataPlane && force && streamsWebSocketEnabled && Boolean(verifyLive);
           await repo.reconnect(
             electronLocalDataPlane
               ? { transportIds: ['local'], resetBackoff: force }
-              : { resetBackoff: force }
+              : { resetBackoff: force, ...(shouldVerifyLive ? { verifyLive: true } : {}) }
           );
           // A failed repo-level meta attach leaves no subscription for
           // repo.reconnect() to revive. Rejoin it through the same recovery
@@ -4971,7 +4986,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   if (electronLocalDataPlane && cloudPlaneEnabled) {
     const cloudRoomRecovery = createCloudRoomRecovery({
       listRooms: () => repo.transportRooms('cloud'),
-      reconnect: (force) => repo.reconnect({ transportIds: ['cloud'], resetBackoff: force }),
+      reconnect: (force, verifyLive) =>
+        repo.reconnect({
+          transportIds: ['cloud'],
+          resetBackoff: force,
+          ...(verifyLive ? { verifyLive: true } : {}),
+        }),
       isClosing: () => !!disposePromise,
       rejoin: (entry) => {
         // Timeout ends this wait, not SDK work. Disposal joins raw attempts.
@@ -5001,7 +5021,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? Math.min(defaultDelayMs, roomDelayMs)
           : roomDelayMs;
       },
-      reconnect: async ({ force, triggerReason }) => {
+      reconnect: async ({ force, triggerReason, verifyLive }) => {
         if (!cloudTransportAttached) {
           await attachCloudPlaneTransport();
           return;
@@ -5031,7 +5051,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               promptSuggestions.shouldRestartOnExternalWake()));
 
         if (force || durableProblemRooms.length > 0 || cloudMemberProblemRooms.length > 0) {
-          await cloudRoomRecovery.recover(force);
+          const shouldVerifyLive = force && streamsWebSocketEnabled && Boolean(verifyLive);
+          await cloudRoomRecovery.recover(
+            force,
+            shouldVerifyLive ? { verifyLive: true } : undefined
+          );
         }
         if (
           (restartPresence || restartMachineMonitor) &&
@@ -6626,9 +6650,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // The adapter-level status may still be "connected" even when individual room sessions
   // are disconnected, so we call reconnect() unconditionally. loro-repo handles rooms
   // that were previously live as well as rooms whose initial Streams join did not complete.
-  const triggerReconnect = (reason: LocalReconnectTriggerReason) => {
+  const VISIBILITY_WAKE_VERIFY_LIVE_MIN_HIDDEN_MS = 30_000;
+  let hiddenAtMs: number | null = document.visibilityState === 'hidden' ? Date.now() : null;
+  const triggerReconnect = (
+    reason: LocalReconnectTriggerReason,
+    options?: { verifyLive?: boolean }
+  ) => {
     if (!transportAttached && disposePromise === null && webTransportAttachPending !== null) {
-      webAttachReconnectLoop?.trigger(reason);
+      webAttachReconnectLoop?.trigger(reason, options);
       return;
     }
     if (transportAttached && !disposePromise) {
@@ -6640,17 +6669,28 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         initialMetaSyncFailed,
       });
       if (!electronLocalDataPlane || reason === 'visibility-wake') {
-        localReconnectLoop?.trigger(reason);
+        localReconnectLoop?.trigger(reason, options);
       }
       if (electronLocalDataPlane && authToken) {
-        cloudReconnectLoop?.trigger(reason);
+        cloudReconnectLoop?.trigger(reason, options);
       }
     }
   };
   const handleVisibilityChange = () => {
     notifyBackgroundSyncEnvChange();
+    if (document.visibilityState === 'hidden') {
+      hiddenAtMs ??= Date.now();
+      return;
+    }
     if (document.visibilityState === 'visible') {
-      triggerReconnect('visibility-wake');
+      const hiddenDurationMs = hiddenAtMs === null ? 0 : Math.max(0, Date.now() - hiddenAtMs);
+      hiddenAtMs = null;
+      triggerReconnect(
+        'visibility-wake',
+        hiddenDurationMs >= VISIBILITY_WAKE_VERIFY_LIVE_MIN_HIDDEN_MS
+          ? { verifyLive: true }
+          : undefined
+      );
       resumePendingInputs?.();
     }
   };
@@ -6658,7 +6698,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // so disconnected rooms recover without waiting for a visibility change.
   const handleOnline = () => {
     notifyBackgroundSyncEnvChange();
-    triggerReconnect('network-online');
+    triggerReconnect('network-online', { verifyLive: true });
     resumePendingInputs?.();
   };
   const handleOffline = () => {

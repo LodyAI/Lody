@@ -91,7 +91,8 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 - Before changing Code Collab diff methods or generation rows, read the
   [file-index contracts](src/AGENTS.md#code-collab).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
-  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`.
+  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
+  explicit per-schedule `definition.mcpServerIds` requires v4.
 - An ACP capability entry may carry the agent's advertised `authMethods`; absence means no probe
   has asked, and an empty list records that the agent advertises none. The same list is returned
   by a capability refresh. `methodId` on an authenticate `start` request is negotiated by

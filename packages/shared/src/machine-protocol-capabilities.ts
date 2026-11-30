@@ -140,7 +140,9 @@ export const PROVIDER_SETUP_PROTOCOL_VERSION = 1;
 const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 // v3 supports frozen full-message one-time schedules.
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+// v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
+const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
@@ -783,6 +785,17 @@ export function machineSupportsScheduledMessagesProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULED_MESSAGES_PROTOCOL_VERSION
+  );
+}
+
+/** Older strict schedule schemas reject `definition.mcpServerIds`, so explicit selections require v4. */
+export function machineSupportsScheduleMcpProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_MCP_PROTOCOL_VERSION
   );
 }
 
