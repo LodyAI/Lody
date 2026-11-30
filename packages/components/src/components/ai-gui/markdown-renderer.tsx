@@ -110,6 +110,7 @@ import { SessionReadonlyContext } from './session-readonly-context';
 import type { MarkdownAgentFileLinkMenuItem } from '@/hooks/use-session-file-actions';
 import { ContextMenu } from '@/ui/armed-overlays';
 import { remarkCodexFileCitations } from '@/lib/remark-codex-file-citations';
+import { remarkHtmlBr } from '@/lib/remark-html-br';
 import { SessionFileCardLayout } from './session-file-card';
 import { MarkdownFileImage, MarkdownFileResourcesContext } from './markdown-file-image';
 import { resolveMarkdownImagePath } from '@/lib/session-file-open-target';
@@ -1190,6 +1191,7 @@ const remarkMarkUnclosedFences = () => (tree: unknown, file: MarkdownFile) => {
 
 const MARKDOWN_REMARK_PLUGINS = [
   remarkGfm,
+  remarkHtmlBr,
   remarkCjkFriendly,
   remarkCodexFileCitations,
   remarkRepairMalformedGfmAutolinks,
