@@ -449,6 +449,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
     {
       electron: { app: {}, powerSaveBlocker: {} },
       '../platform': { mainPlatformKind: 'cloud' },
+      '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
       '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
       '@lody/shared/node/local-cli-host-lease': {
         getLocalCliHostEndpoint: () => '/synthetic-host'
@@ -501,6 +502,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
   const { CliService } = await load('./cli-service.ts', {
     electron: { app: {}, powerSaveBlocker: {} },
     '../platform': { mainPlatformKind: 'cloud' },
+    '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
     '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
     '@lody/shared/node/local-cli-host-lease': { getLocalCliHostEndpoint: () => '/synthetic-host' },
     '@lody/shared/node/local-ipc': { getLocalDaemonRunFilePath: () => '/synthetic-run' },
