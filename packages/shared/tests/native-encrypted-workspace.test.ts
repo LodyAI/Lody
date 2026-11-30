@@ -1,4 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,6 +31,7 @@ import {
   type NativePendingWipe,
 } from '../src/node/native-encrypted-workspace';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
+import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 /** While set, a relaunch starts nothing: the host stays down. */
@@ -79,6 +82,42 @@ async function streamsServer() {
   return server.baseUrl as string;
 }
 
+/**
+ * Records how live reads reached the Streams server: `sse` for an SSE read and
+ * `websocket` for a WebSocket attempt (the dev server has no WebSocket endpoint,
+ * so the engine's `GET /ds/ws` attempt then falls back to SSE).
+ */
+async function recordingProxy(target: string) {
+  const upstream = new URL(target);
+  const seen: string[] = [];
+  const proxy = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', upstream);
+    if (url.pathname === '/ds/ws' || req.headers.upgrade) seen.push('websocket');
+    const live = url.searchParams.get('live');
+    if (live) seen.push(live);
+    const forward = httpRequest(
+      {
+        host: upstream.hostname,
+        port: upstream.port,
+        method: req.method,
+        path: req.url,
+        headers: req.headers,
+      },
+      (reply) => {
+        res.writeHead(reply.statusCode ?? 502, reply.headers);
+        reply.pipe(res);
+      }
+    );
+    forward.on('error', () => res.destroy());
+    req.pipe(forward);
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  cleanups.push(
+    () => new Promise<void>((resolve) => proxy.close(() => resolve()).closeAllConnections())
+  );
+  return { baseUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, seen };
+}
+
 async function hostPid(dataDir: string) {
   return (JSON.parse(await readFile(join(dataDir, 'engine.json'), 'utf8')) as { pid: number }).pid;
 }
@@ -124,7 +163,11 @@ async function device(
   const ledger = { admitted };
   /** Remote retries the attachment scheduled; a test runs them by hand. */
   const retries: { retry: () => void; delayMs: number }[] = [];
-  const attach = (pendingWipe: NativePendingWipe = memoryWipe(), onOpenPending?: () => void) =>
+  const attach = (
+    pendingWipe: NativePendingWipe = memoryWipe(),
+    onOpenPending?: () => void,
+    webSocket?: boolean
+  ) =>
     attachNativeEncryptedWorkspace({
       client,
       workspaceId: ws,
@@ -152,6 +195,7 @@ async function device(
         retries.push(entry);
         return () => void retries.splice(retries.indexOf(entry) >>> 0, 1);
       },
+      ...(webSocket === undefined ? {} : { webSocket }),
     });
   return {
     dataDir,
@@ -569,4 +613,47 @@ describe('native encrypted workspace', () => {
     expect(JSON.stringify((await a.client.readDoc(ws, room)).value)).toContain('after-crash');
     expect(JSON.stringify((await a.client.readDoc(ws, room)).value)).toContain('after-crash-patch');
   }, 90_000);
+
+  it.each([
+    { switch: '0', webSocket: false, expected: 'sse', absent: 'websocket' },
+    { switch: undefined, webSocket: true, expected: 'websocket', absent: undefined },
+  ])(
+    'LODY_LORO_STREAMS_WS_ENABLED=$switch makes live rooms read over $expected, also after the host restarts',
+    async (row) => {
+      expect(isNativeLoroStreamsWebSocketEnabled(row.switch)).toBe(row.webSocket);
+      const proxy = await recordingProxy(await streamsServer());
+      const a = await device('a', proxy.baseUrl);
+      const b = await device('b', proxy.baseUrl);
+      const wa = await a.attach(undefined, undefined, row.webSocket);
+      const wb = await b.attach();
+      cleanups.push(async () => wa.close());
+      cleanups.push(async () => wb.close());
+      for (const d of [a, b]) await createDocRoom(d.client, ws, room.id);
+      /** A live room of `a` reads `b`'s write over the expected transport, never the other. */
+      const readsLive = async (note: string) => {
+        const from = proxy.seen.length;
+        const interest = await a.client.holdRoomInterest(ws, [room]);
+        await write(b.client, note);
+        await b.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID);
+        await expect
+          .poll(async () => JSON.stringify((await a.client.readDoc(ws, room)).value), {
+            timeout: 30_000,
+          })
+          .toContain(note);
+        await expect
+          .poll(() => proxy.seen.slice(from), { timeout: 30_000 })
+          .toContain(row.expected);
+        await interest.release();
+        if (row.absent) expect(proxy.seen.slice(from)).not.toContain(row.absent);
+      };
+      await readsLive('live-before-restart');
+
+      // The engine keeps the transport in memory only: a restarted host needs it again.
+      const before = a.syncs();
+      process.kill(await hostPid(a.dataDir), 'SIGKILL');
+      await expect.poll(() => a.syncs() > before, { timeout: 30_000 }).toBe(true);
+      await readsLive('live-after-restart');
+    },
+    90_000
+  );
 });

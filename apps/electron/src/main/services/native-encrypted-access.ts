@@ -8,6 +8,7 @@ import {
   removeNativeLocalIdentity
 } from '@lody/shared/node/native-encrypted-workspace'
 import type { NativeRepoConnection } from '@lody/shared/node/native-repo'
+import { isNativeLoroStreamsWebSocketEnabled } from '@lody/shared'
 import {
   desktopE2eeCloudClient,
   runDesktopE2eeOperation,
@@ -143,7 +144,11 @@ function attach(
       ),
     pendingWipe: nativePendingWipeMarker(dataDir, workspaceId),
     identities: nativeLocalIdentities(dataDir, workspaceId),
-    onOpenPending: () => catchUpNativeWorkspace(workspaceId)
+    onOpenPending: () => catchUpNativeWorkspace(workspaceId),
+    // The same switch value cli-service hands the embedded daemon, which shares this engine.
+    webSocket: isNativeLoroStreamsWebSocketEnabled(
+      import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+    )
   })
 }
 
