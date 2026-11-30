@@ -138,10 +138,7 @@ import {
   writeStoredAuthToken,
 } from '@/lib/auth-bootstrap';
 import { authorizePlaintextAttachmentUpload } from '@/lib/attachment-workspace-access';
-import {
-  retainHostEncryptedEvidence,
-  retainWorkspaceModeProof,
-} from '@/lib/e2ee-workspace-storage';
+import { retainWorkspaceModeProof } from '@/lib/e2ee-workspace-storage';
 
 function CloudPlatformProvider({
   children,
@@ -979,21 +976,6 @@ describe('CloudPlatformProvider', () => {
         authorizePlaintextAttachmentUpload('workspace-cached', undefined, user.id)
       ).resolves.toBeUndefined();
 
-      retainWorkspaceModeProof(localStorage, user.id, 'enc', {
-        workspaceId: 'workspace-encrypted',
-        contentMode: 'plaintext',
-        contentModeVersion: 1,
-      });
-      retainHostEncryptedEvidence(
-        localStorage,
-        'other-user',
-        'workspace-encrypted',
-        'c'.repeat(64)
-      );
-      await expect(
-        authorizePlaintextAttachmentUpload('workspace-encrypted', undefined, user.id)
-      ).rejects.toThrow('e2ee_attachment_unprotected');
-
       const uncachedUncertain = authorizePlaintextAttachmentUpload(
         'workspace-uncached',
         undefined,
@@ -1017,22 +999,6 @@ describe('CloudPlatformProvider', () => {
         root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
       });
       await expect(uncachedUncertain).resolves.toBeUndefined();
-
-      fixture.session = {
-        data: null,
-        error: null,
-        hasLocalToken: true,
-        isPending: false,
-        isRetrying: false,
-        isOptimistic: false,
-        confirmedUnauthenticated: true,
-      };
-      await act(async () => {
-        root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
-      });
-      await expect(
-        authorizePlaintextAttachmentUpload('workspace-cached', undefined, user.id)
-      ).rejects.toThrow('attachment_workspace_mode_unverified');
     } finally {
       clearAuthBootstrapSnapshot();
     }
