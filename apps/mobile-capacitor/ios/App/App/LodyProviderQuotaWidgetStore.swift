@@ -56,7 +56,8 @@ struct LodyProviderQuotaSnapshot: Codable, Equatable {
     let updatedAt: Date
     static let freshnessInterval: TimeInterval = 15 * 60
     func isFresh(at now: Date) -> Bool {
-        now >= updatedAt && now.timeIntervalSince(updatedAt) < Self.freshnessInterval
+        let age = now.timeIntervalSince1970 - updatedAt.timeIntervalSince1970
+        return age >= 0 && age < Self.freshnessInterval
     }
 }
 
@@ -65,9 +66,9 @@ enum LodyProviderQuotaWidgetStore {
     static let snapshotKey = "LodyProviderQuotaWidget.v1"
     static let maximumBytes = 32 * 1024
 
-    static func retainIfOwned(_ scope: LodyHomeWidgetScope, from defaults: UserDefaults, now: Date = Date()) -> Bool {
-        if let snapshot = load(from: defaults, now: now),
-           scope.contains(userId: snapshot.summary.userId, workspaceId: snapshot.summary.workspaceId) { return true }
+    static func retainIfOwned(_ scope: LodyHomeWidgetScope, from defaults: UserDefaults) -> Bool {
+        if let data = defaults.data(forKey: snapshotKey), data.count <= maximumBytes,
+           scope.ownsSnapshot(data, version: 1) { return true }
         clear(from: defaults)
         return false
     }
@@ -75,8 +76,9 @@ enum LodyProviderQuotaWidgetStore {
     static func load(from defaults: UserDefaults, now: Date = Date()) -> LodyProviderQuotaSnapshot? {
         guard let data = defaults.data(forKey: snapshotKey), data.count <= maximumBytes,
               let snapshot = try? JSONDecoder().decode(LodyProviderQuotaSnapshot.self, from: data),
-              snapshot.version == 1, snapshot.summary.isValid,
-              snapshot.updatedAt.timeIntervalSince1970.isFinite, snapshot.updatedAt <= now else { return nil }
+              snapshot.version == 1, snapshot.summary.isValid else { return nil }
+        let updatedAt = snapshot.updatedAt.timeIntervalSince1970
+        guard updatedAt.isFinite, updatedAt <= now.timeIntervalSince1970 else { return nil }
         return snapshot
     }
 
