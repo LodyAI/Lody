@@ -665,6 +665,10 @@ describe('SessionPendingMessages', () => {
         );
       });
       expect(container.querySelector('img')).toBeNull();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const requestedThumbnailUrl = String((fetchSpy.mock.calls as unknown[][])[0]?.[0] ?? '');
+      expect(requestedThumbnailUrl).toContain('width=768');
+      expect(requestedThumbnailUrl).toContain('height=768');
       const placeholderButton = container.querySelector('button[aria-label*="photo.jpg"]');
       expect(placeholderButton).not.toBeNull();
       await act(async () => {

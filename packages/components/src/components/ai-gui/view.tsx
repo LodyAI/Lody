@@ -8407,11 +8407,15 @@ export const WorkspaceUserImageBlock = ({
   const [localActiveImageKey, setLocalActiveImageKey] = useState<string | null>(null);
   const isThumbnail = variant === 'thumbnail';
   const isLargeThumbnail = isThumbnail && thumbnailSize === 'large';
-  const thumbnailEdge = isLargeThumbnail ? IMAGE_ATTACHMENT_THUMBNAIL_SIZE : IMAGE_THUMBNAIL_SIZE;
-  const thumbnailWidth = isThumbnail ? thumbnailEdge : IMAGE_INLINE_PREVIEW_MAX_WIDTH;
-  const thumbnailHeight = isThumbnail ? thumbnailEdge : undefined;
   // iOS WKWebView shares `blob:` image URLs as text from the native long-press menu.
   const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
+  const thumbnailEdge = isLargeThumbnail ? IMAGE_ATTACHMENT_THUMBNAIL_SIZE : IMAGE_THUMBNAIL_SIZE;
+  const thumbnailWidth = isThumbnail ? thumbnailEdge : IMAGE_INLINE_PREVIEW_MAX_WIDTH;
+  const thumbnailHeight = isThumbnail
+    ? thumbnailEdge
+    : useNativeIOSShareSafeImageUrl
+      ? IMAGE_INLINE_PREVIEW_MAX_WIDTH
+      : undefined;
   /* The frames' sizes: the full frame is a responsive width, the thumbnail a
      fixed square that grows one step on a wide screen. */
   const thumbnailFrameStyle = isLargeThumbnail

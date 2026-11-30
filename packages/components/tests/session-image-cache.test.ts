@@ -77,10 +77,9 @@ it.each([
 });
 
 it('prepares the native iOS data URL before releasing the source', async () => {
-  // jsdom's FileReader operates on its own Blob implementation.
-  await seedSessionImageCache(identity, new window.Blob(['image'], { type: 'image/png' }), true);
+  await seedSessionImageCache(identity, buildSyntheticPngBlob(64, 64, 32), true);
   const url = peekSessionImageUrl(identity, true);
-  expect(url).toBe('data:image/png;base64,aW1hZ2U=');
+  expect(url?.startsWith('data:image/png;base64,')).toBe(true);
   expect(await getSessionImageDataUrl({ ...identity, token: 'token', variant: 'thumbnail' })).toBe(
     url
   );
@@ -118,26 +117,34 @@ it.each(['clear', 'cancel'] as const)(
   async (action) => {
     const started = Promise.withResolvers<void>();
     let complete!: () => void;
-    vi.stubGlobal(
-      'FileReader',
-      class {
-        result = 'data:image/png;base64,aW1hZ2U=';
-        onload?: () => void;
-        readAsDataURL() {
-          complete = () => this.onload?.();
-          started.resolve();
-        }
-      }
-    );
-    const controller = new AbortController();
-    const seeding = seedSessionImageCache(identity, new Blob(['source']), true, controller.signal);
-    await started.promise;
-    if (action === 'clear') clearSessionImageCache();
-    else controller.abort();
-    complete();
-    await seeding;
-    expect(peekSessionImageUrl(identity)).toBeNull();
-    expect(blobs.size).toBe(0);
+    const readAsDataUrlSpy = vi
+      .spyOn(FileReader.prototype, 'readAsDataURL')
+      .mockImplementation(function (this: FileReader) {
+        Object.defineProperty(this, 'result', {
+          value: 'data:image/png;base64,aW1hZ2U=',
+          configurable: true,
+        });
+        complete = () => this.onload?.({} as ProgressEvent<FileReader>);
+        started.resolve();
+      });
+    try {
+      const controller = new AbortController();
+      const seeding = seedSessionImageCache(
+        identity,
+        buildSyntheticPngBlob(64, 64, 32),
+        true,
+        controller.signal
+      );
+      await started.promise;
+      if (action === 'clear') clearSessionImageCache();
+      else controller.abort();
+      complete();
+      await seeding;
+      expect(peekSessionImageUrl(identity)).toBeNull();
+      expect(blobs.size).toBe(0);
+    } finally {
+      readAsDataUrlSpy.mockRestore();
+    }
   }
 );
 
@@ -355,3 +362,194 @@ it.each([
     }
   }
 );
+
+const buildSyntheticAvifBlob = (width: number, height: number): Blob => {
+  const writeBox = (type: string, payload: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + payload.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  };
+  const concat = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  };
+  const ftypPayload = new Uint8Array(12);
+  for (let i = 0; i < 4; i += 1) ftypPayload[i] = 'avif'.charCodeAt(i);
+  for (let i = 0; i < 4; i += 1) ftypPayload[8 + i] = 'mif1'.charCodeAt(i);
+  const ispePayload = new Uint8Array(12);
+  const ispeView = new DataView(ispePayload.buffer);
+  ispeView.setUint32(4, width, false);
+  ispeView.setUint32(8, height, false);
+  const metaPayload = concat(
+    new Uint8Array(4),
+    writeBox('iprp', writeBox('ipco', writeBox('ispe', ispePayload)))
+  );
+  return new Blob([concat(writeBox('ftyp', ftypPayload), writeBox('meta', metaPayload))], {
+    type: 'image/avif',
+  });
+};
+
+it('fails closed when dimensions cannot be confirmed for a <=512KiB upload on iOS', async () => {
+  const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+  let decodeUsed = false;
+  vi.stubGlobal(
+    'Image',
+    class {
+      src = '';
+      decode() {
+        decodeUsed = true;
+        return Promise.resolve();
+      }
+    }
+  );
+  try {
+    const unparseableSmallBlob = new Blob([new Uint8Array(16 * 1024)], { type: 'image/jpeg' });
+    await seedSessionImageCache(identity, unparseableSmallBlob, true);
+
+    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+    expect(decodeUsed).toBe(false);
+    expect(peekSessionImageUrl(identity, true)).toBeNull();
+    expect(
+      await getSessionImageDataUrl({ ...identity, token: 'token', variant: 'thumbnail' })
+    ).toBeNull();
+    const fullscreenUrl = await getSessionImageBlobUrl({
+      ...identity,
+      token: 'token',
+      variant: 'original',
+    });
+    expect(blobs.get(fullscreenUrl)).toBe(unparseableSmallBlob);
+  } finally {
+    readAsDataUrlSpy.mockRestore();
+  }
+});
+
+it('accepts bounded AVIF thumbnails returned by the server thumbnail route', async () => {
+  const avifThumb = buildSyntheticAvifBlob(576, 768);
+  vi.stubGlobal('fetch', async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => avifThumb,
+  }));
+  const dataUrl = await getSessionImageDataUrl({
+    ...identity,
+    token: 'token',
+    variant: 'thumbnail',
+    thumbnailWidth: MAX_SHARE_SAFE_PREVIEW_EDGE,
+    thumbnailHeight: MAX_SHARE_SAFE_PREVIEW_EDGE,
+  });
+  expect(dataUrl?.startsWith('data:image/avif;base64,')).toBe(true);
+});
+
+it('falls back to the cached original when thumbnail HTTP 200 body reading fails', async () => {
+  const original = buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1024);
+  await seedSessionImageCache(identity, original, true);
+
+  vi.stubGlobal('fetch', async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => {
+      throw new Error('Body stream interrupted');
+    },
+  }));
+
+  const inlineUrl = await getSessionImageDataUrl({
+    ...identity,
+    token: 'token',
+    variant: 'thumbnail',
+    thumbnailWidth: MAX_SHARE_SAFE_PREVIEW_EDGE,
+    thumbnailHeight: MAX_SHARE_SAFE_PREVIEW_EDGE,
+  });
+  expect(inlineUrl).toBeNull();
+  const fullscreenUrl = await getSessionImageBlobUrl({
+    ...identity,
+    token: 'token',
+    variant: 'original',
+  });
+  expect(blobs.get(fullscreenUrl)).toBe(original);
+});
+
+it('deduplicates concurrent thumbnail fallback and fullscreen original loads without revoking the active blob URL', async () => {
+  const original = buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1024);
+  const thumbFail = Promise.withResolvers<void>();
+  const originalDone = Promise.withResolvers<void>();
+  let originalFetchCount = 0;
+
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.includes('/thumbnail')) {
+      await thumbFail.promise;
+      return { ok: false, status: 500, blob: async () => original };
+    }
+    originalFetchCount += 1;
+    await originalDone.promise;
+    return { ok: true, status: 200, blob: async () => original };
+  });
+
+  const fullscreenPromise = getSessionImageBlobUrl({
+    ...identity,
+    token: 'token',
+    variant: 'original',
+  });
+  const thumbnailPromise = getSessionImageDataUrl({
+    ...identity,
+    token: 'token',
+    variant: 'thumbnail',
+  });
+
+  originalDone.resolve();
+  const fullscreenUrl = await fullscreenPromise;
+  expect(blobs.get(fullscreenUrl)).toBe(original);
+
+  thumbFail.resolve();
+  expect(await thumbnailPromise).toBeNull();
+  expect(blobs.get(fullscreenUrl)).toBe(original);
+  expect(originalFetchCount).toBe(1);
+});
+
+it('isolates cached encrypted originals by resourceId even for the same imageId', async () => {
+  const firstBlob = buildSyntheticPngBlob(64, 64, 32);
+  const secondBlob = buildSyntheticPngBlob(64, 64, 48);
+  const firstIdentity = {
+    ...identity,
+    imageId: 'shared-enc-id',
+    encryption: {
+      ...buildEncryptedImageManifest('shared-enc-id', firstBlob.size, 'image/png'),
+      resourceId: '1'.repeat(32),
+    },
+  };
+  const secondIdentity = {
+    ...identity,
+    imageId: 'shared-enc-id',
+    encryption: {
+      ...buildEncryptedImageManifest('shared-enc-id', secondBlob.size, 'image/png'),
+      resourceId: '2'.repeat(32),
+    },
+  };
+
+  await seedSessionImageCache(firstIdentity, firstBlob, true);
+  expect(peekSessionImageUrl(secondIdentity, true)).toBeNull();
+  expect(peekSessionImageUrl(secondIdentity, false)).toBeNull();
+
+  await seedSessionImageCache(secondIdentity, secondBlob, true);
+  const firstUrl = await getSessionImageBlobUrl({
+    ...firstIdentity,
+    token: '',
+    variant: 'original',
+  });
+  const secondUrl = await getSessionImageBlobUrl({
+    ...secondIdentity,
+    token: '',
+    variant: 'original',
+  });
+  expect(firstUrl).not.toBe(secondUrl);
+  expect(blobs.get(firstUrl)).toBe(firstBlob);
+  expect(blobs.get(secondUrl)).toBe(secondBlob);
+});

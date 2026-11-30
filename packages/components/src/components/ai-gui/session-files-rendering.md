@@ -163,20 +163,25 @@ The pending image and
 `view.tsx`'s delivered image read that workspace/session/image-scoped cache
 synchronously, so history publication needs no fresh thumbnail request or
 loading frame. Native iOS seeds a share-safe `data:` URL before readiness only
-when the image fits within 512 KiB and 768 px on each edge (checked from binary
-headers without decoding pixels) to preserve WKWebView long-press saving. Larger
-or higher-resolution uploads (both plaintext and encrypted) skip `FileReader`
-and `Image.decode()` at send handoff while still retaining their original
-`blob:` entry in cache for fullscreen preview and offline availability, and the
+when the image is confirmed within 512 KiB and 768 px on each edge (parsed from
+PNG/GIF/WebP/JPEG/AVIF headers without decoding pixels; unreadable or unknown
+dimensions fail closed) to preserve WKWebView long-press saving. Larger,
+higher-resolution, or unconfirmed-dimension uploads (both plaintext and
+encrypted) skip `FileReader` and `Image.decode()` at send handoff while still
+retaining their original `blob:` entry in cache (scoped by `resourceId` for
+encrypted images) for fullscreen preview and offline availability, and the
 pending row reads `peekSessionImageUrl` with the same iOS flag so it does not
 switch to a second raw `blob:` URL when upload finishes. Plaintext inline
-renders on iOS fetch the server-resized thumbnail (`variant: 'thumbnail'`) and
-convert that bounded thumbnail into a `data:` URL; when only an oversized or
-high-resolution original is available (encrypted images, offline handoff, or
-thumbnail fallback), `getSessionImageDataUrl` returns `null` instead of falling
-back to a raw `blob:` or full-resolution `data:` URL, and `WorkspaceUserImageBlock`
-renders a clickable preview placeholder that opens the cached original in the
-fullscreen viewer. Browsers supporting `decode()` warm that URL before
+renders on iOS constrain both width and height (≤ 768 px) on `variant: 'thumbnail'`
+so portrait photos stay within bounds and convert to a `data:` URL; if thumbnail
+fetch or body reads fail, fallback shares the single in-flight `originalKey`
+loader so concurrent fullscreen reads never have their `blob:` URL revoked. When
+only an oversized, high-resolution, or unconfirmed original is available
+(encrypted images, offline handoff, or thumbnail fallback),
+`getSessionImageDataUrl` returns `null` instead of falling back to a raw `blob:`
+or full-resolution `data:` URL, and `WorkspaceUserImageBlock` renders a
+clickable preview placeholder that opens the cached original in the fullscreen
+viewer. Browsers supporting `decode()` warm that URL before
 it becomes ready, avoiding a local decode flash. The existing 200 MiB memory bound and object URL
 cleanup remain; eviction/restart uses the image's local or uploaded transport. Cancelled or cache-cleared
 native conversions cannot publish late previews. Preview caching failures do
