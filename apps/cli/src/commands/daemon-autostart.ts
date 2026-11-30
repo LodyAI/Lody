@@ -108,7 +108,6 @@ export async function registerDaemonAutostart(options: {
       options.systemdDirectory ??
       (system ? '/etc/systemd/system' : path.join(home, '.config', 'systemd', 'user'));
     const file = path.join(directory, `${name}.service`);
-    // An explicit account makes systemd populate HOME/LOGNAME/SHELL for boot services.
     await publishOwnedFile(
       file,
       `[Unit]\nDescription=Lody managed daemon\n[Service]\nType=simple\n${system ? 'User=root\n' : ''}ExecStart=${unit(service)} daemon-runner\nEnvironment=${unit(`LODY_DATA_DIR=${dataDir}`)}\nRestart=on-failure\nRestartSec=10\n[Install]\nWantedBy=${system ? 'multi-user.target' : 'default.target'}\n`
