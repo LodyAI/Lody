@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { appUsesNativeWorkspaceMeta, createIsolatedEnvironment } from './electron-harness.js';
+import {
+  appUsesNativeWorkspaceMeta,
+  createIsolatedEnvironment,
+  stopNativeRepoHost,
+} from './electron-harness.js';
 
 void describe('Electron harness environment', () => {
   void it('inherits the Xvfb display authorization without leaking unrelated variables', () => {
@@ -65,5 +71,42 @@ void describe('the app under test decides native Workspace Meta', () => {
     withEnv({ LODY_E2E_APP_CONFIG: undefined, LODY_NATIVE_WORKSPACE_META: undefined }, () =>
       assert.equal(appUsesNativeWorkspaceMeta(), false)
     );
+  });
+});
+
+void describe('a scenario that deletes its profile', () => {
+  void it('first stops the native repo host that outlived the app', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-e2e-host-'));
+    const repoDir = join(dataDir, 'native-repo', 'v1');
+    mkdirSync(repoDir, { recursive: true });
+    const host = spawn(
+      process.execPath,
+      [
+        '-e',
+        'require("node:fs").openSync(process.argv[1], "w"); setInterval(() => {}, 1000)',
+        join(repoDir, 'ns.sqlite3'),
+      ],
+      { stdio: 'ignore' }
+    );
+    const exited = once(host, 'exit');
+    try {
+      writeFileSync(join(repoDir, 'engine.json'), JSON.stringify({ pid: host.pid }));
+      await stopNativeRepoHost(dataDir);
+      await exited;
+      // On Windows this is what failed: the host still had the database open.
+      rmSync(dataDir, { recursive: true });
+    } finally {
+      host.kill('SIGKILL');
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  void it('has nothing to stop when the app never started a host', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-e2e-host-'));
+    try {
+      await stopNativeRepoHost(dataDir);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
