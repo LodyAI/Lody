@@ -13,6 +13,9 @@ context/message-flow.md "Upstream".
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts)                        | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, and port assembly. |
+| Protocol drivers   | [V1 driver](drivers/v1/v1-driver.ts), [Extensions](drivers/extensions/)  | Isolates `@agentclientprotocol/sdk` wire connections, V1->Domain uplift, V1 quirks, and `_lody/*` ports. |
+| Host profiles      | [Provider profiles](profiles/provider-profiles.ts)                       | Pure protocol-neutral launch, `realpath` cwd, and automatic permission policies.           |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
