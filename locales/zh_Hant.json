@@ -7800,5 +7800,12 @@
   "cloudMachines.compute.errorFallback": "雲端機器發生錯誤。請嘗試重新喚醒，或移除後重新建立。",
   "cloudMachines.schedules.upgrade": "請升級此雲端機器版本後再使用排程任務。",
   "cloudMachines.schedules.offlineRequired": "請連線至網際網路後再儲存或更新雲端機器排程任務。",
-  "cloudMachines.schedules.syncFailed": "無法同步雲端機器排程鬧鐘，請檢查網路後重試。"
+  "cloudMachines.schedules.syncFailed": "無法同步雲端機器排程鬧鐘，請檢查網路後重試。",
+  "settings.nativeEngine.label": "實驗：原生引擎",
+  "settings.nativeEngine.helperCloud": "這台電腦上的加密工作區透過原生引擎同步。",
+  "settings.nativeEngine.helperLocal": "這台電腦上的工作區資料由原生引擎儲存。",
+  "settings.nativeEngine.environment": "已由環境變數設定。",
+  "settings.nativeEngine.restartPending": "重新啟動 Lody 後生效。",
+  "settings.nativeEngine.restartNote": "變更在重新啟動 Lody 後生效。",
+  "settings.nativeEngine.restart": "立即重新啟動"
 }

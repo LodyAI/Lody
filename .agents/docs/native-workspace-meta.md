@@ -7,8 +7,16 @@ legacy Meta Flock replicas. Binding rules live in
 the decisions and rejected alternatives are in the
 [decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
-The mode is opt-in with `LODY_NATIVE_WORKSPACE_META=1`, read by both the daemon and
-desktop main. It applies to the local platform's unencrypted workspaces, and, in
+The mode is opt-in. On the desktop, Settings > General > Advanced offers one
+"Experimental: native engine" switch, stored in `<data dir>/native-engine.json`;
+it drives both internal flags, `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
+`LODY_NATIVE_E2EE`. Desktop main resolves the switch once at startup
+(`native-engine-switch.ts`): either environment variable, when set, wins over the
+setting, for tests and development. Main hands the result, with its source, to
+every CLI process it launches, so the daemon never disagrees with main until the
+next start. A change therefore applies after a restart; turning the switch off
+takes the write-back path below on that start. A standalone CLI reads only the
+environment variables. The mode applies to the local platform's unencrypted workspaces, and, in
 the cloud composition, to encrypted workspaces as phase 1 of the
 [native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
 them in (see [Encrypted workspaces](#encrypted-workspaces)). The settings page does

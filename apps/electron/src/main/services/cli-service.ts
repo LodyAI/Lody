@@ -83,6 +83,7 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
 import {
@@ -1265,6 +1266,9 @@ export class CliService {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(shellEnv ?? {}),
+      // The native engine switch main resolved at startup: a login shell's values
+      // must not make a CLI process disagree with main.
+      ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
       ELECTRON_RUN_AS_NODE: '1'
     }

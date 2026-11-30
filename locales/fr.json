@@ -7800,5 +7800,12 @@
   "cloudMachines.compute.errorFallback": "La machine cloud a rencontré une erreur. Essayez de la réveiller ou supprimez-la puis recréez-la.",
   "cloudMachines.schedules.upgrade": "Mettez à jour cette machine cloud pour utiliser les tâches planifiées.",
   "cloudMachines.schedules.offlineRequired": "Connectez-vous à Internet avant d’enregistrer ou de mettre à jour une tâche planifiée sur une machine cloud.",
-  "cloudMachines.schedules.syncFailed": "Impossible de synchroniser l’alarme de la tâche planifiée sur la machine cloud. Vérifiez votre connexion et réessayez."
+  "cloudMachines.schedules.syncFailed": "Impossible de synchroniser l’alarme de la tâche planifiée sur la machine cloud. Vérifiez votre connexion et réessayez.",
+  "settings.nativeEngine.label": "Expérimental : moteur natif",
+  "settings.nativeEngine.helperCloud": "Les espaces de travail chiffrés se synchronisent via le moteur natif sur cet ordinateur.",
+  "settings.nativeEngine.helperLocal": "Les données de l’espace de travail de cet ordinateur sont stockées par le moteur natif.",
+  "settings.nativeEngine.environment": "Défini par une variable d’environnement.",
+  "settings.nativeEngine.restartPending": "Redémarrez Lody pour appliquer ce changement.",
+  "settings.nativeEngine.restartNote": "Les changements s’appliquent après le redémarrage de Lody.",
+  "settings.nativeEngine.restart": "Redémarrer maintenant"
 }

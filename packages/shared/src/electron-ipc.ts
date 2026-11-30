@@ -51,6 +51,17 @@ export type SessionControlSendInput = {
 
 export type NativeThemeSource = 'dark' | 'light' | 'system';
 
+/**
+ * The experimental native engine switch as desktop main runs it. `setting` is the
+ * stored choice (null until the user chooses); a change applies after a restart.
+ */
+export type NativeEngineSwitchView = {
+  enabled: boolean;
+  source: 'environment' | 'setting' | 'default';
+  setting: boolean | null;
+  restartRequired: boolean;
+};
+
 export type OpenSystemNotificationSettingsResult = {
   opened: boolean;
   platform: string;
