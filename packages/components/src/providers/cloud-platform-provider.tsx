@@ -51,10 +51,12 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { installGitHubTokenPort } from '@/lib/github-token-port';
 import { createCloudGitHubTokenPort } from './cloud-github-token-port';
 import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
+import { readBootstrappedCurrentUser } from '@/lib/auth-bootstrap';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
 import { createCloudSessionAccess } from './cloud-session-access';
+import { currentPairingDeviceName } from './e2ee-pairing-device';
 import { mintAutomationControlProof } from '@/lib/automation-control-api';
 
 const CLOUD_HTTP_PORT = {
@@ -452,12 +454,11 @@ export function CloudPlatformProvider({
         return session.data?.user?.id ?? atomStore.get(userAtom)?.id ?? null;
       },
       workspaces: () => accountPairingHints(workspacesStore.get()),
-      deviceName: electron ? 'Lody desktop' : 'Lody mobile',
+      deviceName: currentPairingDeviceName(Boolean(electron)),
       // A visible but unfocused window (another app in front, a second screen) still
       // answers; only a hidden window falls back to the system notification.
       canPresent: () => document.visibilityState === 'visible',
       accessLoss: e2eeAccessLoss,
-      includePreparingReviews: Boolean(electron && runtime.accountPairingCode),
       notifyPending: (id) => {
         if (!electron) return;
         void getIpcServices()
@@ -669,7 +670,30 @@ export function CloudPlatformProvider({
     ]
   );
 
-  useEffect(() => installAttachmentWorkspaceAccess(provider), [provider]);
+  useLayoutEffect(
+    () =>
+      installAttachmentWorkspaceAccess(provider, {
+        pendingAccountId: () => {
+          const live = telemetryLive.current.session;
+          if (live.confirmedUnauthenticated) return null;
+          return (
+            live.data?.user?.id ??
+            (live.hasLocalToken ? (readBootstrappedCurrentUser()?.id ?? null) : null)
+          );
+        },
+        refreshSession: () => {
+          const live = telemetryLive.current.session;
+          if (
+            !live.isPending &&
+            !live.confirmedUnauthenticated &&
+            (live.isOptimistic || live.isRetrying || Boolean(live.error && !live.data?.user))
+          ) {
+            void Promise.resolve(live.refetch?.()).catch(() => {});
+          }
+        },
+      }),
+    [provider]
+  );
 
   return (
     <PlatformContext.Provider value={provider}>

@@ -14,7 +14,7 @@ Conversation references open the exact conversation in the current Lody applicat
 | Session, all versions     | `lody://session/<sessionId>?workspace=<workspaceId>`                 |
 | Settings surface          | `lody://settings/<tab>?…`                                            |
 | Schedules surface         | `lody://schedules?…`                                                 |
-| Today page (experimental) | `lody://today/<encoded userId>/<YYYY-MM-DD>?workspace=<workspaceId>` |
+| Today page                | `lody://today/<encoded userId>/<YYYY-MM-DD>?workspace=<workspaceId>` |
 | New Stable login callback | `ai.lody.stable://auth/callback#token=…`                             |
 | Nightly login callback    | `ai.lody.nightly://auth/callback#token=…`                            |
 

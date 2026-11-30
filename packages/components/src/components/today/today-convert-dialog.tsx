@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import type { SessionId } from '@lody/shared';
@@ -7,8 +7,12 @@ import { buildChatLandingSurfaceDraftKey } from '@/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '@/atoms/local-storage-cache';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { ChatLanding, type ChatLandingEmbedding } from '@/components/chat/chat-landing';
+import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
+import { useFoldAwareSheetHeight } from '@/components/mobile/use-vertical-division';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { isNativeAppShell } from '@/lib/native-platform';
 import { Dialog } from '@/ui/dialog';
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import * as stylex from '@stylexjs/stylex';
 import { Checkbox } from '@lody/ui/checkbox';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -17,6 +21,7 @@ import {
   TODAY_CONVERT_DIALOG_WIDTH,
   TodayConvertDialogHeader,
 } from './today-convert-dialog-header';
+import { TodayMobileContext } from './outline.stylex';
 
 export type TodayConvertDialogProps = {
   open: boolean;
@@ -47,6 +52,18 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   hint: { color: colors.tertiaryLabel },
+  mobileSheet: {
+    height: 'auto',
+    maxHeight: '92dvh',
+  },
+  mobileBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingInline: space[4],
+    paddingBottom: 'calc(16px + var(--safe-area-bottom, 0px))',
+    overflowY: 'auto',
+  },
 });
 
 /**
@@ -160,6 +177,74 @@ export function TodayConvertDialog({
     [onOpenChange]
   );
 
+  const mobile = useContext(TodayMobileContext);
+  const keyboard = useKeyboardAwareSheet();
+  const maxHeight = useFoldAwareSheetHeight(92, true);
+
+  const ancestorsControl =
+    promptWithAncestors !== null ? (
+      <label {...stylex.props(styles.ancestors)} data-testid="today-convert-ancestors">
+        <Checkbox
+          checked={ancestorsIncluded}
+          disabled={!ancestorsSwitchable || pending}
+          onCheckedChange={(checked) =>
+            store.set(draftAtom, (previous) => ({
+              ...previous,
+              prompt: checked ? promptWithAncestors : prompt,
+              mentionRanges: [],
+            }))
+          }
+        />
+        <span>{t('today.convertIncludeAncestors', 'Include parent nodes')}</span>
+        {ancestorsSwitchable ? null : (
+          <span {...stylex.props(styles.hint)}>
+            {t('today.convertAncestorsEdited', 'Prompt edited')}
+          </span>
+        )}
+      </label>
+    ) : null;
+
+  if (mobile) {
+    return (
+      <Drawer
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && pendingRef.current) return;
+          if (!nextOpen) setLandingMounted(false);
+          onOpenChange(nextOpen);
+        }}
+        repositionInputs={isNativeAppShell() ? false : undefined}
+      >
+        <DrawerContent
+          style={{
+            maxHeight: `min(${maxHeight}, calc(100dvh - var(--native-keyboard-height, 0px)))`,
+          }}
+          xstyle={[styles.mobileSheet, keyboard.contentXstyle]}
+          data-testid="today-convert-dialog"
+        >
+          <DrawerTitle visuallyHidden>{t('today.convertTitle', 'Convert to task')}</DrawerTitle>
+          <DrawerDescription visuallyHidden>
+            {t('today.convertTitle', 'Convert to task')}
+          </DrawerDescription>
+          <div
+            ref={keyboard.scrollRef}
+            style={keyboard.scrollStyle}
+            {...stylex.props(styles.mobileBody)}
+          >
+            <TodayConvertDialogHeader
+              parent={t('today.nav', 'Today')}
+              title={t('today.convertTitle', 'Convert to task')}
+            />
+            {ancestorsControl}
+            {landingMounted && workspaceSlug ? (
+              <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
+            ) : null}
+          </div>
+        </DrawerContent>
+      </Drawer>
+    );
+  }
+
   return (
     <Dialog.Root
       open={open}
@@ -178,27 +263,7 @@ export function TodayConvertDialog({
           parent={t('today.nav', 'Today')}
           title={t('today.convertTitle', 'Convert to task')}
         />
-        {promptWithAncestors !== null ? (
-          <label {...stylex.props(styles.ancestors)} data-testid="today-convert-ancestors">
-            <Checkbox
-              checked={ancestorsIncluded}
-              disabled={!ancestorsSwitchable || pending}
-              onCheckedChange={(checked) =>
-                store.set(draftAtom, (previous) => ({
-                  ...previous,
-                  prompt: checked ? promptWithAncestors : prompt,
-                  mentionRanges: [],
-                }))
-              }
-            />
-            <span>{t('today.convertIncludeAncestors', 'Include parent nodes')}</span>
-            {ancestorsSwitchable ? null : (
-              <span {...stylex.props(styles.hint)}>
-                {t('today.convertAncestorsEdited', 'Prompt edited')}
-              </span>
-            )}
-          </label>
-        ) : null}
+        {ancestorsControl}
         {landingMounted && workspaceSlug ? (
           <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
         ) : null}

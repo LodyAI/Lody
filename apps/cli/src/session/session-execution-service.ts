@@ -1227,6 +1227,16 @@ export class SessionExecutionService {
     return true;
   }
 
+  /** True once this input drives the session's active runtime turn. */
+  automationInputStarted(sessionId: SessionId, turnId: string): boolean {
+    return this.turnRuntimeBySession.get(sessionId)?.invocation?.sourceTurnId === turnId;
+  }
+  /** Withdraws one queued input without touching an active runtime that already owns it. */
+  async withdrawAutomationInput(sessionId: SessionId, turnId: string): Promise<void> {
+    if (this.automationInputStarted(sessionId, turnId)) return;
+    await this.operationInbox?.abandonInput(this.deps.workspaceId, sessionId, turnId, true);
+  }
+
   private readonly automationCancelRequests = new Set<string>();
 
   private async cancelUnstartedAutomationTurn(sessionId: SessionId, turnId: string): Promise<void> {
@@ -4727,6 +4737,14 @@ export class SessionExecutionService {
     );
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
+    const requesterUserId = this.turnRuntimeBySession.get(sessionId)?.invocation?.requesterUserId;
+    if (requesterUserId) {
+      this.scheduleLiveActivitySummarySync(requesterUserId, {
+        sessionId,
+        triggerReason: 'turn_error',
+        status: 'idle',
+      });
+    }
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -4912,6 +4930,14 @@ export class SessionExecutionService {
       // unpublished work behind a PR that looks current.
       await this.syncWorkspaceGitStateOnce(sessionId, turnId, session, signal);
       await sessionDoc.setStatus(SessionStatusFactory.idle());
+      const requesterUserId = this.getTurnRuntime(sessionId, turnId)?.invocation?.requesterUserId;
+      if (requesterUserId) {
+        this.scheduleLiveActivitySummarySync(requesterUserId, {
+          sessionId,
+          triggerReason: 'turn_cancelled',
+          status: 'idle',
+        });
+      }
       this.deps.touchSession(sessionId);
       return true;
     };

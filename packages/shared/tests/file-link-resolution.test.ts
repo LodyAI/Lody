@@ -28,10 +28,7 @@ function fixture() {
     branch: 'refs/heads/feature',
   });
   const resolve = (requestedPath = 'docs/guide.md', trees = [tree('nested')]) =>
-    resolveMarkdownFileLink(
-      { workspaceRoot: root, requestedPath, extraRoots: [] },
-      async () => trees
-    );
+    resolveMarkdownFileLink({ workspaceRoot: root, requestedPath }, async () => trees);
   return { temp, root, write, tree, resolve };
 }
 
@@ -128,6 +125,28 @@ describe('Markdown file link resolution', () => {
     expect(await f.resolve('missing.md', [])).toMatchObject({
       status: 'error',
       code: 'file_not_found',
+    });
+    const externalArtifact = path.join(f.temp, 'scratch-output.md');
+    fs.writeFileSync(externalArtifact, '# Scratch');
+    expect(
+      await resolveMarkdownFileLink({
+        workspaceRoot: f.root,
+        requestedPath: externalArtifact,
+        options: { homeDir: f.temp },
+      })
+    ).toMatchObject({
+      status: 'resolved-link',
+      candidates: [{ absolutePath: externalArtifact, path: externalArtifact }],
+    });
+    expect(
+      await resolveMarkdownFileLink({
+        workspaceRoot: f.root,
+        requestedPath: path.join(f.temp, '.ssh', 'id_ed25519'),
+        options: { homeDir: f.temp },
+      })
+    ).toMatchObject({
+      status: 'error',
+      code: 'path_not_allowed',
     });
   });
 

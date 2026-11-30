@@ -52,6 +52,12 @@ repository now pins as the `ios/` submodule. Original licenses and copyright
 notices are preserved; [ChatKit](https://github.com/Innei/ChatKit) is a pinned
 submodule inside lody-ios.
 
+Android's glass material, glass menus and tab-bar lens follow the model and
+measured parameters of the Android liquid glass in
+[afk-surf/comma](https://github.com/afk-surf/comma), which fitted them against the
+iOS system glass; the Compose implementation is lody-android's own. See the
+[lody-android README](https://github.com/LodyAI/lody-android#appearance).
+
 ## Repository layout
 
 | Directory                     | Purpose                                                                          |
@@ -93,7 +99,11 @@ git submodule update --init --recursive apps/mobile/ios
 Mobile has independent dependency locks and toolchains. The root `pnpm install`,
 `pnpm check`, and desktop build do not install or validate the native clients.
 Send-time reference catalog readiness across newly created sessions and incremental
-stream catch-up is documented in the [mention catch-up readiness decision](../../.agents/notes/implemented/bug-fix/2026-11-26-mobile-mention-catchup-readiness.md).
+stream catch-up is documented in the [mention catch-up readiness decision](../../.agents/notes/implemented/bug-fix/2026-11-26-mobile-mention-catchup-readiness.md),
+and composer Agent Role display caching and readiness recovery are documented in the
+[Role selector recovery decision](../../.agents/notes/implemented/bug-fix/2026-11-28-mobile-role-selector-recovery.md).
+Bounded automatic Outbox and queued-message send reconciliation across transient interruptions and app restarts is documented in the
+[Outbox auto-reconciliation decision](../../.agents/notes/implemented/bug-fix/2026-11-29-mobile-outbox-auto-reconciliation.md).
 
 ### Backend configuration
 

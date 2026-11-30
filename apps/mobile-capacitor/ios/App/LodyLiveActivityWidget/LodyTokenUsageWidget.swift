@@ -92,7 +92,9 @@ struct LodyTokenWidgetProvider: TimelineProvider {
         if let snapshot = entry.snapshot {
             let expiry = Date(timeIntervalSince1970: snapshot.summary.endMs / 1000)
                 .addingTimeInterval(LodyTokenWidgetSnapshot.freshnessInterval)
-            if expiry > entry.date { entries.append(.init(date: expiry, snapshot: snapshot)) }
+            if expiry.timeIntervalSince1970 > entry.date.timeIntervalSince1970 {
+                entries.append(.init(date: expiry, snapshot: snapshot))
+            }
         }
         completion(Timeline(entries: entries, policy: .after(entry.date.addingTimeInterval(30 * 60))))
     }

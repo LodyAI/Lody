@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpToLine,
+  CalendarPlus,
   CircleCheck,
   Clock,
   Ellipsis,
@@ -96,6 +97,7 @@ export function useMobileStatusList({
   rowActions?: {
     onTogglePin?: (chatId: string, nextPinned: boolean) => void;
     onArchive?: (chatId: string) => void;
+    onAddToToday?: (chatId: string) => void;
   };
 }) {
   const { t } = useTranslation();
@@ -275,6 +277,15 @@ export function useMobileStatusList({
       );
       move('up', 'move-up', t('chat.mobileHome.status.moveUp', 'Move up'), ArrowUp);
       move('down', 'move-down', t('chat.mobileHome.status.moveDown', 'Move down'), ArrowDown);
+    }
+    if (rowActions?.onAddToToday) {
+      actions.push({
+        id: 'add-to-today',
+        icon: icon(CalendarPlus),
+        label: t('today.mobile.addToToday', 'Add to Today'),
+        onClick: () => rowActions.onAddToToday!(sessionId),
+        separatorBefore: actions.length > 0,
+      });
     }
     if (!chat.readOnly && rowActions?.onArchive) {
       actions.push({

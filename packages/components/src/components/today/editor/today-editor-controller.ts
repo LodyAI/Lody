@@ -7,6 +7,9 @@ import {
   COPY_COMMAND,
   CUT_COMMAND,
   DRAGSTART_COMMAND,
+  INSERT_LINE_BREAK_COMMAND,
+  INSERT_PARAGRAPH_COMMAND,
+  KEY_BACKSPACE_COMMAND,
   KEY_DOWN_COMMAND,
   PASTE_COMMAND,
   REDO_COMMAND,
@@ -51,6 +54,7 @@ import {
   type TodayMentionText,
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
+import { writeTextToClipboard } from '@/lib/clipboard';
 import { readPastedSessionLink } from '@/lib/session-deep-link';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
@@ -61,18 +65,28 @@ import { isMac } from '@/lib/commands/platform';
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
 export type TodayDropIndicator =
-  | { kind: 'line'; top: number; left: number; width: number }
+  | {
+      kind: 'line';
+      top: number;
+      left: number;
+      width: number;
+      parentId?: string | null;
+      depth?: number;
+    }
   | { kind: 'blocked'; x: number; y: number };
 export type TodayDragGhost = {
   x: number;
   y: number;
   label: string;
   count: number;
+  descendantCount?: number;
+  touch?: boolean;
   /** Released: gliding to where it landed, or back home (~100ms), then gone. */
   settling?: boolean;
 };
 /** Indentation per outline level; matches the rows' padding. */
 export const TODAY_INDENT_PX = 22;
+export const TODAY_MOBILE_INDENT_PX = 16;
 
 function isElement(target: EventTarget | null): target is Element {
   return !!target && 'nodeType' in target && target.nodeType === Node.ELEMENT_NODE;
@@ -170,6 +184,12 @@ export class TodayEditorController {
   private dropIndicator: TodayDropIndicator | null = null;
   private dragGhost: TodayDragGhost | null = null;
   private cancelSettle: (() => void) | null = null;
+  private touchDragging = false;
+  private selectedMention: { kind: string; id: string; start: number } | null = null;
+  mobile = false;
+  onSessionMentionTap:
+    | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
+    | null = null;
   private pointerSelecting = false;
   /** Workspace whose session links may be pasted into a node. */
   workspaceId: string | null = null;
@@ -205,6 +225,17 @@ export class TodayEditorController {
       this.editor.registerCommand(
         KEY_DOWN_COMMAND,
         (event) => this.onKeyDown(event),
+        COMMAND_PRIORITY_HIGH
+      ),
+      // Android Gboard routes Enter/Backspace via beforeinput (keydown keyCode 229).
+      this.editor.registerCommand(
+        INSERT_PARAGRAPH_COMMAND,
+        () => this.onSoftEnter(),
+        COMMAND_PRIORITY_HIGH
+      ),
+      this.editor.registerCommand(
+        KEY_BACKSPACE_COMMAND,
+        (event) => this.onSoftBackspace(event),
         COMMAND_PRIORITY_HIGH
       ),
       // A mention chip drags its conversation out (`TodaySessionMention`); the editor
@@ -255,17 +286,32 @@ export class TodayEditorController {
         if (!active) return;
         // The `@` menu waits while an IME composes (e.g. a full-width ＠).
         const composing = this.editor.isComposing();
-        const { offsets, trigger } = editorState.read(() => {
+        const { offsets, trigger, selectedMention } = editorState.read(() => {
           const offsets = $readSelectionOffsets();
           const caret = offsets && offsets.start === offsets.end ? offsets.start : null;
+          let singleMention: { kind: string; id: string; start: number } | null = null;
+          if (offsets && offsets.end - offsets.start === 1) {
+            const rich = $readTodayEditorRich();
+            const hit = rich.mentions.find((m) => m.start === offsets.start);
+            if (hit) singleMention = { kind: hit.kind, id: hit.id, start: hit.start };
+          }
           return {
             offsets,
+            selectedMention: singleMention,
             trigger:
               composing || caret === null
                 ? null
                 : findPickerTrigger($readComposerValue().text, caret),
           };
         });
+        const mentionChanged =
+          this.selectedMention?.kind !== selectedMention?.kind ||
+          this.selectedMention?.id !== selectedMention?.id ||
+          this.selectedMention?.start !== selectedMention?.start;
+        if (mentionChanged) {
+          this.selectedMention = selectedMention;
+          this.notify();
+        }
         if (offsets) {
           active.store.undo.setSelection({
             nodeId: active.nodeId,
@@ -321,6 +367,116 @@ export class TodayEditorController {
       };
     }
     return this.coveredFor.covered.has(nodeId);
+  }
+  getActive() {
+    return this.active;
+  }
+  getSelectedMention() {
+    return this.selectedMention;
+  }
+  canUndo() {
+    const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
+    return !!store?.undo.canUndo();
+  }
+  canRedo() {
+    const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
+    return !!store?.undo.canRedo();
+  }
+  undo(): boolean {
+    return this.history('undo');
+  }
+  redo(): boolean {
+    return this.history('redo');
+  }
+  selectMentionInEditor(sessionId: string): boolean {
+    if (!this.active) return false;
+    const mention = this.editor
+      .getEditorState()
+      .read(() =>
+        $readTodayEditorRich().mentions.find((m) => m.kind === 'session' && m.id === sessionId)
+      );
+    if (!mention) return false;
+    this.editor.update(() => $setSelectionOffsets(mention.start, mention.start + 1), {
+      discrete: true,
+    });
+    return true;
+  }
+  runActiveIntent(
+    type:
+      | 'indent'
+      | 'outdent'
+      | 'move-up'
+      | 'move-down'
+      | 'cycle-todo'
+      | 'toggle-fold'
+      | 'zoom-in'
+      | 'block-select'
+  ) {
+    const active = this.active;
+    if (!active) return;
+    if (type === 'toggle-fold') {
+      const node = active.store.outline.getNode(active.nodeId);
+      if (node?.hasChildren) active.store.outline.setCollapsed(active.nodeId, !node.collapsed);
+      return;
+    }
+    const offset = this.root ? this.liveSelection(this.root).anchor : 0;
+    this.run(active, { type }, offset, 0, offset);
+    this.notify();
+  }
+  insertNewline() {
+    if (!this.active) return;
+    this.editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
+  }
+  triggerMentionPicker() {
+    const active = this.active;
+    const root = this.root;
+    if (!active || !root) return;
+    const state = this.liveSelection(root);
+    const start = Math.min(state.anchor, state.focus);
+    const end = Math.max(state.anchor, state.focus);
+    const text = active.store.outline.getText(active.nodeId);
+    if (!text) return;
+    const before = start > 0 ? text.toString()[start - 1] : undefined;
+    const prefix = before && !/[\s\uFFFC]/.test(before) ? ' @' : '@';
+    active.store.undo.editText(text, (target) => {
+      if (end > start) target.delete(start, end - start);
+      target.insert(start, prefix);
+    });
+    this.pickerDismissedFor = null;
+    this.activate(active.store, active.nodeId, start + prefix.length);
+  }
+  toggleBlockSelection(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this.selection?.store !== store) {
+      this.selectBlocks(store, [nodeId]);
+      return;
+    }
+    const existing = this.selection.ids;
+    const next = existing.includes(nodeId)
+      ? existing.filter((id) => id !== nodeId)
+      : [...existing, nodeId];
+    if (next.length === 0) this.clearBlockSelection();
+    else this.selectBlocks(store, next);
+  }
+  selectAllInDay(store: TodayPageStore) {
+    const zoomRoot = this.zoomRoot(store);
+    const ids = this.rowsOf(store)
+      .filter((node) => node.id !== zoomRoot && node.parentId === zoomRoot)
+      .map((node) => node.id);
+    if (ids.length > 0) this.selectBlocks(store, ids);
+  }
+  runSelectionMove(type: 'indent' | 'outdent' | 'move-up' | 'move-down') {
+    const selection = this.selection;
+    if (!selection) return;
+    const { store } = selection;
+    const visible = this.rowsOf(store);
+    const zoomRoot = this.zoomRoot(store);
+    const roots = topLevelSelection(visible, selection.ids).filter((id) => id !== zoomRoot);
+    if (roots.length === 0) return;
+    store.undo.structural(() => OUTLINE_MOVES[type](store.outline, roots, zoomRoot ?? undefined));
+    this.selectBlocks(store, selection.ids, {
+      anchor: this.blockAnchor ?? undefined,
+      focus: this.blockFocus ?? undefined,
+    });
   }
   getBlockSelection() {
     return this.selection;
@@ -393,17 +549,20 @@ export class TodayEditorController {
         : depthOrigin.previewOffsetX === null
           ? contentLeft + TODAY_BULLET_CENTER_PX
           : contentLeft + depthOrigin.previewOffsetX;
-    const target = projectTodayDrop(rows, point, origin, TODAY_INDENT_PX, excluded);
+    const indentPx = this.mobile ? TODAY_MOBILE_INDENT_PX : TODAY_INDENT_PX;
+    const target = projectTodayDrop(rows, point, origin, indentPx, excluded);
     if (!target) {
       this.dropIndicator = null;
       return null;
     }
-    const left = contentLeft + TODAY_BULLET_CENTER_PX + target.depth * TODAY_INDENT_PX;
+    const left = contentLeft + TODAY_BULLET_CENTER_PX + target.depth * indentPx;
     this.dropIndicator = {
       kind: 'line',
       top: target.lineTop,
       left,
       width: Math.max(right - left, 40),
+      parentId: target.parentId,
+      depth: target.depth,
     };
     return target;
   }
@@ -545,6 +704,149 @@ export class TodayEditorController {
     view.addEventListener('pointercancel', cancel);
     view.addEventListener('blur', cancel);
     view.addEventListener('keydown', key, true);
+    this.stopPointer = () => finish(false);
+  }
+
+  beginTouchNodeDrag(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    rowElement: HTMLElement,
+    start: { clientX: number; clientY: number }
+  ) {
+    const day = rowElement.closest('[data-today-date]');
+    const view = rowElement.ownerDocument.defaultView;
+    if (!day || !view) return;
+    this.stopPointer?.();
+    this.deactivate(false);
+    const selection =
+      this.selection?.store === store && this.selection.ids.includes(nodeId)
+        ? this.selection.ids
+        : [nodeId];
+    const ids = topLevelSelection(this.rowsOf(store), selection);
+    const firstNode = store.outline.getNode(ids[0]!);
+    const label = firstNode?.text ?? '';
+    const countDescendants = (rootId: TodayNodeId): number => {
+      let total = 0;
+      const stack = [...store.outline.childIds(rootId)];
+      while (stack.length > 0) {
+        const next = stack.pop()!;
+        total += 1;
+        stack.push(...store.outline.childIds(next));
+      }
+      return total;
+    };
+    const descendantCount = ids.reduce((sum, id) => sum + countDescendants(id), 0);
+    const depthOrigin = start.clientX - (firstNode?.depth ?? 0) * TODAY_MOBILE_INDENT_PX;
+    let target: TodayDropTarget | null = null;
+    let lastDepth: number | null = firstNode?.depth ?? null;
+    let unfoldFor: string | null = null;
+    let unfoldTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastY = start.clientY;
+    let scrollRaf = 0;
+    this.touchDragging = true;
+    this.cancelSettle?.();
+    this.dragGhost = {
+      x: start.clientX,
+      y: start.clientY,
+      label,
+      count: ids.length,
+      descendantCount,
+      touch: true,
+    };
+    this.notify();
+
+    const aimUnfold = (parentId: string | null) => {
+      if (parentId === unfoldFor) return;
+      clearTimeout(unfoldTimer);
+      unfoldFor = parentId;
+      if (!parentId) return;
+      unfoldTimer = setTimeout(() => {
+        unfoldTimer = undefined;
+        store.outline.setCollapsed(parentId as TodayNodeId, false);
+      }, DRAG_UNFOLD_DELAY_MS);
+    };
+
+    const tickEdgeScroll = () => {
+      scrollRaf = 0;
+      if (!this.touchDragging || !this.surface) return;
+      const rect = this.surface.getBoundingClientRect();
+      const edge = 60;
+      let delta = 0;
+      if (lastY < rect.top + edge) delta = -Math.ceil(((rect.top + edge - lastY) / edge) * 10);
+      else if (lastY > rect.bottom - edge)
+        delta = Math.ceil(((lastY - (rect.bottom - edge)) / edge) * 10);
+      if (delta !== 0) {
+        this.surface.scrollTop += delta;
+        scrollRaf = view.requestAnimationFrame(tickEdgeScroll);
+      }
+    };
+
+    const finish = (commit: boolean) => {
+      view.removeEventListener('pointermove', move);
+      view.removeEventListener('pointerup', up);
+      view.removeEventListener('pointercancel', cancel);
+      view.removeEventListener('blur', cancel);
+      clearTimeout(unfoldTimer);
+      if (scrollRaf) view.cancelAnimationFrame(scrollRaf);
+      this.touchDragging = false;
+      this.stopPointer = null;
+      const drop = commit ? target : null;
+      const line = this.dropIndicator?.kind === 'line' ? this.dropIndicator : null;
+      const ghost = this.dragGhost;
+      this.dropIndicator = null;
+      this.dragGhost = null;
+      if (ghost) {
+        this.settleGhost(
+          drop && line
+            ? { ...ghost, x: line.left - 12, y: line.top - 8, settling: true }
+            : { ...ghost, x: start.clientX, y: start.clientY, settling: true }
+        );
+      } else {
+        this.notify();
+      }
+      if (drop) this.dropAt(store, drop, ids);
+    };
+
+    const move = (event: PointerEvent) => {
+      lastY = event.clientY;
+      const rect = day.getBoundingClientRect();
+      const inside = event.clientY >= rect.top && event.clientY <= rect.bottom;
+      if (inside) {
+        target = this.project(
+          store,
+          day,
+          { x: event.clientX, y: event.clientY },
+          new Set(ids),
+          depthOrigin
+        );
+        if (target && target.depth !== lastDepth) {
+          lastDepth = target.depth;
+          try {
+            view.navigator?.vibrate?.(10);
+          } catch {}
+        }
+      } else {
+        target = null;
+        this.dropIndicator = { kind: 'blocked', x: event.clientX, y: event.clientY };
+      }
+      aimUnfold(target?.expandParent ? target.parentId : null);
+      this.dragGhost = {
+        x: event.clientX,
+        y: event.clientY,
+        label,
+        count: ids.length,
+        descendantCount,
+        touch: true,
+      };
+      if (!scrollRaf) scrollRaf = view.requestAnimationFrame(tickEdgeScroll);
+      this.notify();
+    };
+    const up = () => finish(true);
+    const cancel = () => finish(false);
+    view.addEventListener('pointermove', move);
+    view.addEventListener('pointerup', up);
+    view.addEventListener('pointercancel', cancel);
+    view.addEventListener('blur', cancel);
     this.stopPointer = () => finish(false);
   }
 
@@ -786,8 +1088,15 @@ export class TodayEditorController {
   /** The scroll surface: owns focus, keys and clipboard while blocks are selected. */
   attachSurface = (element: HTMLElement | null) => {
     this.surface?.removeEventListener('pointerdown', this.onSurfacePointerDown);
+    this.surface?.removeEventListener('touchmove', this.onSurfaceTouchMove);
     this.surface = element;
     element?.addEventListener('pointerdown', this.onSurfacePointerDown);
+    // Registered non-passive at mount so WebKit can prevent scroll during touch drags.
+    element?.addEventListener('touchmove', this.onSurfaceTouchMove, { passive: false });
+  };
+
+  private readonly onSurfaceTouchMove = (event: TouchEvent) => {
+    if (this.touchDragging) event.preventDefault();
   };
 
   /** Zoomed into a node without children, a press on the surface's empty area starts its first child. */
@@ -953,7 +1262,18 @@ export class TodayEditorController {
   copySelection() {
     if (!this.selection || !this.surface) return;
     this.surface.focus({ preventScroll: true });
-    this.surface.ownerDocument.execCommand('copy');
+    let copied = false;
+    try {
+      copied = this.surface.ownerDocument.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      const { store } = this.selection;
+      const roots = topLevelSelection(this.rowsOf(store), this.selection.ids);
+      const fragments = store.outline.extract(roots);
+      void writeTextToClipboard(serializeTodayFragments(fragments, this.mentionText));
+    }
   }
 
   deleteSelection() {
@@ -1139,6 +1459,7 @@ export class TodayEditorController {
     this.binding = null;
     this.active?.store.undo.endGroup();
     this.active = null;
+    this.selectedMention = null;
     this.editor.setRootElement(null);
     this.root = null;
     if (notify) this.notify();
@@ -1280,6 +1601,58 @@ export class TodayEditorController {
       const selection = $getSelection();
       if ($isRangeSelection(selection)) selection.removeText();
     }
+    return true;
+  }
+
+  private onSoftEnter(): boolean {
+    if (!this.mobile) return false;
+    const active = this.active;
+    const root = this.root;
+    if (!active || !root || this.editor.isComposing()) return false;
+    if (this.picker) {
+      const target = this.pickerItems[this.picker.index];
+      if (!target) return false;
+      queueMicrotask(() => this.acceptPicker(target));
+      return true;
+    }
+    const state = this.liveSelection(root);
+    const start = Math.min(state.anchor, state.focus);
+    const end = Math.max(state.anchor, state.focus);
+    const intent: OutlineIntent = state.length === 0 ? { type: 'enter-empty' } : { type: 'split' };
+    queueMicrotask(() => {
+      const current = this.active;
+      if (current?.store !== active.store || current.nodeId !== active.nodeId) return;
+      this.run(active, intent, start, 0, end);
+    });
+    return true;
+  }
+
+  private onSoftBackspace(event: KeyboardEvent | null): boolean {
+    if (!this.mobile) return false;
+    const active = this.active;
+    const root = this.root;
+    if (!active || !root || this.editor.isComposing()) return false;
+    if (event && !isImeKey(event)) return false;
+    const state = this.liveSelection(root);
+    const collapsed = state.anchor === state.focus;
+    if (!collapsed) return false;
+    const mentions = this.editor.read(() => $readTodayEditorRich().mentions);
+    if (mentions.some((m) => m.start === state.anchor - 1)) {
+      event?.preventDefault();
+      queueMicrotask(() =>
+        this.editor.update(() => $setSelectionOffsets(state.anchor - 1, state.anchor), {
+          discrete: true,
+        })
+      );
+      return true;
+    }
+    if (state.anchor !== 0) return false;
+    event?.preventDefault();
+    queueMicrotask(() => {
+      const current = this.active;
+      if (current?.store !== active.store || current.nodeId !== active.nodeId) return;
+      this.run(active, { type: 'merge-previous' }, 0, 0, 0);
+    });
     return true;
   }
 

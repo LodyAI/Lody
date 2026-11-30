@@ -3,6 +3,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   getAcpCapabilityCacheKey,
   getServerNow,
+  resolveSessionDefaultConfigOptionValues,
   type AgentConfigMeta,
   type MachineViewMeta,
 } from '@lody/shared';
@@ -10,6 +11,7 @@ import { agentDefaultsCache } from '../src/lib/local-storage-cache';
 import { writeChatLandingDefaults } from '../src/lib/chat-landing-defaults';
 import {
   pickScheduleAgent,
+  reconcileScheduleAgentRunRef,
   seedScheduleAgentRunRef,
 } from '../src/components/schedules/schedule-agent-defaults';
 
@@ -167,5 +169,276 @@ describe('a new schedule starts from the chat landing’s choices', () => {
     });
     const seeded = seedScheduleAgentRunRef(config, host);
     expect(seeded).toEqual({ agentConfigId: 'pi' });
+  });
+
+  it('reconciles Pi model-level options on switch and save, and drops unsupported hidden controls', () => {
+    const piConfig = {
+      ...agent('pi', 'macbook'),
+      cliType: 'builtin' as const,
+      agentType: 'pi',
+    } as AgentConfigMeta;
+    const piCapability = (thinkingCurrentValue: string) => ({
+      [getAcpCapabilityCacheKey('pi')]: {
+        modes: [],
+        models: [
+          { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+          { modelId: 'openai/o3-mini', name: 'o3-mini' },
+          { modelId: 'openai/gpt-4.1-nano', name: 'gpt-4.1-nano' },
+        ],
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'anthropic/claude-opus-4-6',
+            options: [
+              { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+              { value: 'openai/o3-mini', name: 'o3-mini' },
+              { value: 'openai/gpt-4.1-nano', name: 'gpt-4.1-nano' },
+            ],
+          },
+          {
+            id: 'thinking',
+            name: 'Thinking',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: thinkingCurrentValue,
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+              { value: 'max', name: 'Max' },
+            ],
+          },
+        ],
+        declaredModelControls: {
+          'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+          'openai/o3-mini': { effortValues: ['off', 'high'] },
+          'openai/gpt-4.1-nano': { effortValues: [] },
+        },
+        cliType: 'builtin',
+        agentType: 'pi',
+        cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+        provenance: 'runtime',
+        updatedAt: getServerNow(),
+      },
+    });
+
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'pi' as never,
+          modelId: 'openai/o3-mini',
+          configOptionValues: { thinking: 'max' },
+        },
+        piConfig,
+        machine('macbook', piCapability('high'))
+      )
+    ).toEqual({
+      agentConfigId: 'pi',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'pi' as never,
+          modelId: 'openai/o3-mini',
+          configOptionValues: { thinking: 'max' },
+        },
+        piConfig,
+        machine('macbook', piCapability('max'))
+      )
+    ).toEqual({
+      agentConfigId: 'pi',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'off' },
+    });
+
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'pi' as never,
+          modelId: 'openai/gpt-4.1-nano',
+          configOptionValues: { thinking: 'max' },
+        },
+        piConfig,
+        machine('macbook', piCapability('high'))
+      )
+    ).toEqual({
+      agentConfigId: 'pi',
+      modelId: 'openai/gpt-4.1-nano',
+    });
+
+    expect(
+      resolveSessionDefaultConfigOptionValues(
+        {
+          modelId: 'anthropic/claude-opus-4-6',
+          configOptionValues: { thinking: 'max', verbose: true },
+        },
+        'openai/o3-mini'
+      )
+    ).toEqual({ verbose: true });
+
+    agentDefaultsCache.set('pi', {
+      modeId: null,
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'max' },
+    });
+    expect(seedScheduleAgentRunRef(piConfig, machine('macbook', piCapability('high')))).toEqual({
+      agentConfigId: 'pi',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+
+    const piWithRawPins = {
+      ...piConfig,
+      sessionDefaults: {
+        configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'max' },
+      },
+    } as AgentConfigMeta;
+    localStorage.clear();
+    expect(seedScheduleAgentRunRef(piWithRawPins, machine('macbook', piCapability('high')))).toEqual(
+      {
+        agentConfigId: 'pi',
+        configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
+      }
+    );
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'pi' as never,
+          configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'max' },
+        },
+        piConfig,
+        machine('macbook', piCapability('high'))
+      )
+    ).toEqual({
+      agentConfigId: 'pi',
+      configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
+    });
+  });
+
+  it('reconciles observed custom ACP models, preserves borrowed/offline values, and never rewrites permissions', () => {
+    const customConfig = agent('custom-acp', 'macbook');
+    const host = machine('macbook', {
+      [getAcpCapabilityCacheKey('custom-acp')]: {
+        modes: [],
+        models: [],
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-max',
+            options: [
+              { value: 'model-max', name: 'Model Max' },
+              { value: 'model-high', name: 'Model High' },
+              { value: 'model-unobserved', name: 'Model Unobserved' },
+            ],
+          },
+          {
+            id: 'mode',
+            name: 'Permission',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'ask',
+            options: [{ value: 'ask', name: 'Ask' }],
+          },
+          {
+            id: 'thinking',
+            name: 'Thinking',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'max',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+              { value: 'max', name: 'Max' },
+            ],
+          },
+          {
+            id: 'extra_depth',
+            name: 'Extra depth',
+            type: 'select',
+            currentValue: 'deep',
+            options: [{ value: 'deep', name: 'Deep' }],
+          },
+        ],
+        observedModelConfigOptions: {
+          'model-high': [
+            {
+              id: 'mode',
+              name: 'Permission',
+              category: 'mode',
+              type: 'select',
+              currentValue: 'ask',
+              options: [{ value: 'ask', name: 'Ask' }],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'high',
+              options: [
+                { value: 'off', name: 'Off' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        },
+        cliType: 'custom',
+        agentType: 'acp',
+        cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+        provenance: 'runtime',
+        updatedAt: getServerNow(),
+      },
+    });
+
+    expect(
+      reconcileScheduleAgentRunRef(
+        {
+          agentConfigId: 'custom-acp' as never,
+          configOptionValues: {
+            model: 'model-high',
+            mode: 'retired-permission',
+            thinking: 'max',
+            extra_depth: 'deep',
+          },
+        },
+        customConfig,
+        host
+      )
+    ).toEqual({
+      agentConfigId: 'custom-acp',
+      configOptionValues: {
+        model: 'model-high',
+        mode: 'retired-permission',
+        thinking: 'high',
+      },
+    });
+
+    const borrowed = {
+      agentConfigId: 'custom-acp' as never,
+      configOptionValues: {
+        model: 'model-unobserved',
+        thinking: 'max',
+        extra_depth: 'deep',
+      },
+    };
+    expect(reconcileScheduleAgentRunRef(borrowed, customConfig, host)).toBe(borrowed);
+
+    const offline = {
+      agentConfigId: 'custom-acp' as never,
+      configOptionValues: {
+        model: 'model-high',
+        thinking: 'max',
+      },
+    };
+    expect(reconcileScheduleAgentRunRef(offline, customConfig, undefined)).toBe(offline);
+    expect(reconcileScheduleAgentRunRef(offline, customConfig, machine('macbook'))).toBe(offline);
   });
 });

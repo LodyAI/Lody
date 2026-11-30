@@ -14,7 +14,7 @@ Translation: current
 | 会话（所有版本）   | `lody://session/<sessionId>?workspace=<workspaceId>`                  |
 | 设置面板           | `lody://settings/<tab>?…`                                             |
 | 定时任务面板       | `lody://schedules?…`                                                  |
-| Today 页面（实验） | `lody://today/<编码后的 userId>/<YYYY-MM-DD>?workspace=<workspaceId>` |
+| Today 页面        | `lody://today/<编码后的 userId>/<YYYY-MM-DD>?workspace=<workspaceId>` |
 | Stable 新登录回调  | `ai.lody.stable://auth/callback#token=…`                              |
 | Nightly 登录回调   | `ai.lody.nightly://auth/callback#token=…`                             |
 

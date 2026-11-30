@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { useParams, useRouter, useSearch } from '@tanstack/react-router';
+import { useMatchRoute, useParams, useRouter, useSearch } from '@tanstack/react-router';
 import type { SessionId } from '@lody/shared';
 import { useMobileComposerPresentation } from '@/components/chat/submission/use-composer-navigation-focus';
 import { ChatLanding } from '@/components/chat/chat-landing';
@@ -9,10 +9,18 @@ import SessionDetail from '@/components/sessions/session-detail';
 import { AppThemeShell } from '@/components/app-theme-shell';
 import { Drawer, DrawerContent, DrawerTitle } from '@/ui/drawer';
 import { VaulDrawerBody } from '@/components/mobile/vaul-drawer-edge-back-zone';
-import { mobileWorkspaceBaseContextAtom, type MobileWorkspaceBaseContext } from '@/atoms';
+import {
+  mobileWorkspaceBaseContextAtom,
+  type MobileTodayBaseTarget,
+  type MobileWorkspaceBaseContext,
+} from '@/atoms';
 import { consumeMobileBackNavigation } from '@/lib/mobile-back-navigation';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useTranslation } from 'react-i18next';
+
+const LazyTodayPage = lazy(() =>
+  import('@/components/today/today-page').then((m) => ({ default: m.TodayPage }))
+);
 
 const styles = stylex.create({
   sessionDrawer: {
@@ -32,6 +40,7 @@ const styles = stylex.create({
 });
 
 const CHAT_ROUTE_ID = '/$workspaceName/_auth/chat';
+const TODAY_ROUTE_ID = '/$workspaceName/_auth/today';
 const SESSION_ROUTE_ID = '/$workspaceName/_auth/sessions/$sessionId';
 
 /* Top offset for the session drawer's left-edge drag zone: it must clear the
@@ -41,6 +50,7 @@ const SESSION_ROUTE_ID = '/$workspaceName/_auth/sessions/$sessionId';
    height (its `h-9` tablist = `2.25rem`). The ~1px tab-bar border is ignored
    (the strip would cover only that hairline, never the tabs themselves). */
 const SESSION_DRAWER_BODY_TOP_INSET = 'calc(3.5rem + 2.25rem + var(--safe-area-top))';
+const TODAY_DRAWER_BODY_TOP_INSET = 'calc(3.5rem + var(--safe-area-top))';
 
 type MobileChatSearch = {
   context?: MobileWorkspaceBaseContext['context'];
@@ -102,16 +112,34 @@ function getMobileBaseChatSearch(base: MobileWorkspaceBaseContext): MobileChatSe
 export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string }) {
   const { t } = useTranslation();
   const router = useRouter();
+  const matchRoute = useMatchRoute();
   const rememberedBase = useAtomValue(mobileWorkspaceBaseContextAtom);
 
-  // Live chat search when on `/chat`; undefined on a session route.
   const liveChatSearch = useSearch({ from: CHAT_ROUTE_ID, shouldThrow: false });
   const base = liveChatSearch ?? rememberedBase;
+
+  const onTodayRoute = matchRoute({ to: '/$workspaceName/today' }) !== false;
+  const liveTodaySearch = useSearch({ from: TODAY_ROUTE_ID, shouldThrow: false });
 
   const sessionParams = useParams({ from: SESSION_ROUTE_ID, shouldThrow: false });
   const sessionSearch = useSearch({ from: SESSION_ROUTE_ID, shouldThrow: false });
   const sessionId = sessionParams?.sessionId as SessionId | undefined;
   const open = sessionId != null;
+  const todayTarget: MobileTodayBaseTarget | undefined = onTodayRoute
+    ? {
+        ...(liveTodaySearch?.member ? { member: liveTodaySearch.member } : {}),
+        ...(liveTodaySearch?.date ? { date: liveTodaySearch.date } : {}),
+        ...(liveTodaySearch?.focus ? { focus: liveTodaySearch.focus } : {}),
+      }
+    : open
+      ? rememberedBase.returnToToday
+      : undefined;
+  const todayOpen = todayTarget !== undefined;
+  const lastTodayTargetRef = useRef<MobileTodayBaseTarget | null>(null);
+  if (todayTarget !== undefined) {
+    lastTodayTargetRef.current = todayTarget;
+  }
+  const renderedToday = lastTodayTargetRef.current;
   const [suppressBackOpen, setSuppressBackOpen] = useState(() =>
     open ? consumeMobileBackNavigation() : false
   );
@@ -140,6 +168,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
     id: SessionId;
     tab?: string;
     pr?: number;
+    prRepo?: string;
     browser?: boolean;
     simulator?: boolean;
   } | null>(null);
@@ -148,18 +177,34 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
       id: sessionId,
       tab: sessionSearch?.tab,
       pr: sessionSearch?.pr,
+      prRepo: sessionSearch?.prRepo,
       browser: sessionSearch?.browser,
       simulator: sessionSearch?.simulator,
     };
   }
   const rendered = lastSessionRef.current;
 
+  const handleCloseToday = () => {
+    void router.navigate({
+      to: '/$workspaceName/chat',
+      params: { workspaceName },
+      search: getMobileBaseChatSearch(base),
+      replace: true,
+    });
+  };
+
   const handleClose = () => {
-    // Do not use raw history.back() here. PR/browser drawers can push then
-    // replace same-session history entries; popping one keeps `sessionId`
-    // present, so Vaul has already written a half-open transform but controlled
-    // `open` never becomes false. Replace the session entry with the remembered
-    // base route so the drawer always leaves the session route.
+    // Do not use raw history.back(): same-session drawer entries keep sessionId
+    // active, leaving Vaul half-open. Replace with the remembered base route.
+    if (rememberedBase.returnToToday) {
+      void router.navigate({
+        to: '/$workspaceName/today',
+        params: { workspaceName },
+        search: rememberedBase.returnToToday,
+        replace: true,
+      });
+      return;
+    }
     void router.navigate({
       to: '/$workspaceName/chat',
       params: { workspaceName },
@@ -178,6 +223,37 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
         preSelectedProject={base.project}
         preSelectedRepo={base.repo}
       />
+      <Drawer
+        direction="right"
+        repositionInputs={false}
+        open={todayOpen}
+        onOpenChange={(next) => {
+          if (!next) handleCloseToday();
+        }}
+      >
+        <DrawerContent
+          width="full"
+          xstyle={styles.sessionDrawer}
+          data-sidebar-swipe-open-disabled
+          data-lody-today-drawer
+        >
+          <DrawerTitle visuallyHidden>{t('today.nav', 'Today')}</DrawerTitle>
+          <VaulDrawerBody topInset={TODAY_DRAWER_BODY_TOP_INSET}>
+            {renderedToday ? (
+              <AppThemeShell>
+                <Suspense fallback={null}>
+                  <LazyTodayPage
+                    memberId={renderedToday.member}
+                    anchorDate={renderedToday.date}
+                    focus={renderedToday.focus}
+                    onMobileBack={handleCloseToday}
+                  />
+                </Suspense>
+              </AppThemeShell>
+            ) : null}
+          </VaulDrawerBody>
+        </DrawerContent>
+      </Drawer>
       {/* Enable the shared Drawer's native keyboard handling. ui/drawer.tsx
          uses a live viewport bottom inset on non-iOS side drawers, supporting
          both resizing WebViews and overlay keyboards without caching a shrunk
@@ -229,6 +305,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
                      otherwise an open Browser/PR stays on top of Home for the
                      exit animation and flashes a few frames. */
                   urlPrNumber={open ? rendered.pr : undefined}
+                  urlPrRepo={open ? rendered.prRepo : undefined}
                   urlBrowser={open ? rendered.browser : false}
                   urlSimulator={open ? rendered.simulator : false}
                   onMobileBack={handleClose}

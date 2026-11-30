@@ -43,9 +43,9 @@ describe('commands-built-ins', () => {
       expect(commands.getDefaultKeybindingsFor('session.toggleTerminal')).toEqual([]);
       expect(commands.getDefaultKeybindingsFor('workspace.openSettings')).toEqual(['Mod+,']);
       expect(commands.getDefaultKeybindingsFor('layout.toggleZenMode')).toEqual(['Mod+.']);
-      // Open Today belongs to the Today experiment: not a built-in, so it is not listed
-      // while the experiment is off (TodayCommandPlaceholder lists it while on).
-      expect(commands.get('today.open')).toBeUndefined();
+      expect(commands.get('today.open')?.title).toBe('Open Today');
+      expect(commands.getDefaultKeybindingsFor('today.open')).toEqual(['Mod+Shift+d']);
+      expect(commands.execute('today.open')).toBe(false);
       // Cyclers with no default binding stay rebindable from the settings page.
       expect(commands.getDefaultKeybindingsFor('session.cycleProvider')).toEqual([]);
       expect(commands.getDefaultKeybindingsFor('mention.toggleSessionProjectScope')).toEqual([]);
@@ -96,6 +96,7 @@ describe('commands-built-ins', () => {
       // ⌘, but registerAccelerator:false leaves the key to the registry), so it shows here too.
       expect(commands.getDefaultKeybindingsFor('workspace.openSettings')).toEqual(['Mod+,']);
       expect(commands.getDefaultKeybindingsFor('layout.toggleZenMode')).toEqual(['Mod+.']);
+      expect(commands.getDefaultKeybindingsFor('today.open')).toEqual(['Mod+Shift+d']);
     });
   });
 });

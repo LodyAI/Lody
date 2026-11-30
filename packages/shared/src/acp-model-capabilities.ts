@@ -116,7 +116,7 @@ export type BuiltinModelControlBinding = {
   effortLabel: string;
   providerDefaultEffort?: string;
   omittedEffortMeansUnsupported: boolean;
-  fastConfigId: string;
+  fastConfigId?: string;
 };
 
 const BUILTIN_MODEL_CONTROL_BINDINGS: Record<string, BuiltinModelControlBinding> = {
@@ -132,6 +132,11 @@ const BUILTIN_MODEL_CONTROL_BINDINGS: Record<string, BuiltinModelControlBinding>
     effortLabel: 'Reasoning effort',
     omittedEffortMeansUnsupported: false,
     fastConfigId: 'fast-mode',
+  },
+  pi: {
+    effortConfigId: 'thinking',
+    effortLabel: 'Thinking',
+    omittedEffortMeansUnsupported: false,
   },
 };
 

@@ -19,9 +19,14 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   [Decision](../../.agents/notes/implemented/bug-fix/2026-11-03-cli-zstd-wasm-init-hang.md).
 - A WebAssembly trap leaves Loro's instance broken for later calls. `lib/loro/wasm-runtime-health.ts`
   records the first fault and `start.ts` restarts through the ordinary shutdown; timer-driven Loro
-  reads without a caller catch locally and call `reportIfWasmFault`. The `loro-crdt` alias matches the
-  bare specifier only, so the bundle can import `loro-crdt/bundler/*` to read the shared memory
+  reads without a caller catch locally and call `reportIfWasmFault`
   ([decision](../../.agents/notes/implemented/bug-fix/2026-11-09-loro-wasm-heap-exhaustion.md)).
+  A global-budget `MemoryLimitExceeded` leaves documents intact; catch sites call
+  `reportIfLoroMemoryLimit`. Linear memory past its ceiling, or a heap still over budget after
+  eviction, drains turns and then restarts the same way when a supervisor will relaunch the
+  Worker; foreground `lody start` keeps running degraded. Internal shutdown requests join one
+  in flight; only a repeated signal forces exit
+  ([decision](../../.agents/notes/implemented/bug-fix/2026-11-30-loro-wasm-budget-recovery.md)).
 
 - Every daemon process pays for each module it evaluates, so keep the bundle graph narrow.
   Rollup applies each workspace package's own `sideEffects` declaration, so keep that field

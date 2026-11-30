@@ -37,6 +37,7 @@ import {
   resolveScheduleAgentRunConfig,
   buildScheduleSessionCreateOptions,
   destinationSessionProblem,
+  mapSchedulePrepareError,
   scheduleDestinationSessionId,
   scheduleRequiredLocalProjectId,
 } from './schedule-run-preparation';
@@ -194,36 +195,41 @@ export async function createScheduleWorkspace(args: {
         auth.machineId,
         run.definition.agent
       );
-      let prepared = await prepareSessionInput(
-        auth,
-        workspace,
-        manager,
-        run.prompt,
-        {
-          ...buildScheduleSessionCreateOptions({
-            sessionId: run.sessionId as SessionId,
-            userTurnId: run.userTurnId,
-            agentConfigId: agent.agentConfigId,
-            title: run.definition.title,
-            project: run.definition.project,
-          }),
-          ...(run.message
-            ? {
-                agentRoleId: run.message.agentRoleId ?? undefined,
-                agentRoleRevision: run.message.agentRoleRevision,
-                agentRoleSnapshot: run.message.agentRoleSnapshot,
-                agentRolePromptPrefix: run.message.rolePromptPrefix,
-              }
-            : {}),
-        },
-        {
-          ...resolveTurnDispatchConfig({}),
-          ...agent,
-          inheritSessionDefaults: false,
-          ...(run.message?.mcpServerIds ? { mcpServerIds: run.message.mcpServerIds } : {}),
-        },
-        target
-      );
+      let prepared: PreparedSessionInput;
+      try {
+        prepared = await prepareSessionInput(
+          auth,
+          workspace,
+          manager,
+          run.prompt,
+          {
+            ...buildScheduleSessionCreateOptions({
+              sessionId: run.sessionId as SessionId,
+              userTurnId: run.userTurnId,
+              agentConfigId: agent.agentConfigId,
+              title: run.definition.title,
+              project: run.definition.project,
+            }),
+            ...(run.message
+              ? {
+                  agentRoleId: run.message.agentRoleId ?? undefined,
+                  agentRoleRevision: run.message.agentRoleRevision,
+                  agentRoleSnapshot: run.message.agentRoleSnapshot,
+                  agentRolePromptPrefix: run.message.rolePromptPrefix,
+                }
+              : {}),
+          },
+          {
+            ...resolveTurnDispatchConfig({}),
+            ...agent,
+            inheritSessionDefaults: false,
+            ...(run.message?.mcpServerIds ? { mcpServerIds: run.message.mcpServerIds } : {}),
+          },
+          target
+        );
+      } catch (error) {
+        throw mapSchedulePrepareError(error);
+      }
       if (run.message) {
         const inputBlocks = run.message.inputBlocks;
         if (

@@ -1,10 +1,11 @@
 import fs from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  RESTRICTED_PREVIEW_PATH_MESSAGE,
   resolveExistingPathIgnoringCaseAndNormalization,
   resolveFilePreviewPath,
   type FilePreviewDirectoryReader,
@@ -56,23 +57,16 @@ describe('resolveExistingPathIgnoringCaseAndNormalization', () => {
   });
 
   it('prefers the byte-identical name over a folded sibling', () => {
-    // The exact-name probe runs first, so a request that exists verbatim must
-    // never be answered with a differently-cased neighbour.
     expect(walk('readme.md', { [ROOT]: ['README.md', 'readme.md'] })).toBe(
       path.join(ROOT, 'readme.md')
     );
   });
 
   it('declines when two entries answer to the same folded spelling', () => {
-    // Two real files, no right answer. Guessing would hand back whichever the
-    // directory listing happened to return first.
     expect(walk('readme.md', { [ROOT]: ['README.md', 'ReadMe.md'] })).toBeNull();
   });
 
   it('takes the byte-identical name when normalization twins both exist', () => {
-    // `café.md` in NFC and in NFD are two distinct files that compare equal
-    // once normalized. The request names one of them exactly, so the ambiguity
-    // is only apparent — the exact-name probe settles it before folding.
     const composed = 'café.md'.normalize('NFC');
     expect(walk(composed, { [ROOT]: [composed, 'café.md'.normalize('NFD')] })).toBe(
       path.join(ROOT, composed)
@@ -80,10 +74,6 @@ describe('resolveExistingPathIgnoringCaseAndNormalization', () => {
   });
 
   it('declines when normalization twins collide and neither is the requested spelling', () => {
-    // Request NFC; on disk are the NFD spelling and a differently-cased NFD
-    // spelling. Both fold to the same key and neither is byte-identical, so
-    // there is no right answer. `code-collab-v2-service.ts` rejects the
-    // equivalent case as `path_conflict`.
     expect(
       walk('café.md'.normalize('NFC'), {
         [ROOT]: ['café.md'.normalize('NFD'), 'CAFÉ.md'.normalize('NFD')],
@@ -92,7 +82,7 @@ describe('resolveExistingPathIgnoringCaseAndNormalization', () => {
   });
 });
 
-describe('resolveFilePreviewPath tolerant resolution against a real filesystem', () => {
+describe('resolveFilePreviewPath against a real filesystem', () => {
   const created: string[] = [];
   afterEach(async () => {
     await Promise.all(created.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -102,6 +92,7 @@ describe('resolveFilePreviewPath tolerant resolution against a real filesystem',
     created.push(dir);
     return dir;
   };
+
   it('resolves absolute and home-rooted local paths without a workspace, but never guesses a relative base', async () => {
     const homeDir = await makeDir('preview-home-');
     const file = path.join(homeDir, 'notes.md');
@@ -112,16 +103,16 @@ describe('resolveFilePreviewPath tolerant resolution against a real filesystem',
         resolveFilePreviewPath({
           workspaceRoot: null,
           requestedPath,
-          extraRoots: [],
           options: { allowArbitraryPaths: true, homeDir },
         })
       ).toMatchObject({
         ok: true,
         resolved: { absolutePath, reportedPath: absolutePath, external: true },
       });
-      expect(
-        resolveFilePreviewPath({ workspaceRoot: null, requestedPath, extraRoots: [] })
-      ).toMatchObject({ ok: false, rejection: { code: 'workspace_root_unavailable' } });
+      expect(resolveFilePreviewPath({ workspaceRoot: null, requestedPath })).toMatchObject({
+        ok: false,
+        rejection: { code: 'workspace_root_unavailable' },
+      });
     }
     for (const requestedPath of ['notes.md', '../notes.md']) {
       expect(
@@ -147,6 +138,187 @@ describe('resolveFilePreviewPath tolerant resolution against a real filesystem',
       })
     ).toMatchObject({ ok: false, rejection: { code: 'not_a_file' } });
   });
+
+  it('allows non-sensitive external paths remotely while blocking global key, credential, and Lody secret paths', async () => {
+    const homeDir = await makeDir('preview-home-');
+    const workspaceRoot = await makeDir('preview-ws-');
+    const tempDir = await makeDir('preview-tmp-');
+    const customAwsCreds = path.join(tempDir, 'custom-aws-creds');
+    const customAwsTarget = path.join(tempDir, 'vault-aws-secret');
+    await writeFile(customAwsTarget, 'aws_secret_access_key = synthetic');
+    await symlink(customAwsTarget, customAwsCreds);
+    const customKubeConfig = path.join(tempDir, 'custom-kubeconfig');
+    const customPiDir = path.join(tempDir, 'custom-pi-agent');
+    const env: NodeJS.ProcessEnv = {
+      LODY_DATA_DIR: path.join(homeDir, '.lody'),
+      AWS_SHARED_CREDENTIALS_FILE: customAwsCreds,
+      KUBECONFIG: customKubeConfig,
+      PI_CODING_AGENT_DIR: customPiDir,
+    };
+
+    const allowedRelativeToHome = [
+      ['Documents', 'spec.md'],
+      ['.claude', 'plans', 'migration-plan.md'],
+      ['.cargo', 'registry', 'src', 'lib.rs'],
+      ['.m2', 'repository', 'org', 'pom.xml'],
+      ['.lody', 'chats', 'session-1', 'artifact.txt'],
+      ['.lody', 'repos', 'org---repo', 'worktrees', 'wt-1', 'README.md'],
+      ['.lody', 'session-files', 'blob-1.txt'],
+    ];
+    for (const segments of allowedRelativeToHome) {
+      const target = path.join(homeDir, ...segments);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, 'synthetic public artifact');
+      expect(
+        resolveFilePreviewPath({
+          workspaceRoot,
+          requestedPath: target,
+          options: { homeDir, env },
+        })
+      ).toMatchObject({
+        ok: true,
+        resolved: { external: true },
+      });
+    }
+
+    const tmpArtifact = path.join(tempDir, 'agent-plot.svg');
+    await writeFile(tmpArtifact, '<svg/>');
+    expect(
+      resolveFilePreviewPath({
+        workspaceRoot,
+        requestedPath: tmpArtifact,
+        options: { homeDir, env },
+      })
+    ).toMatchObject({
+      ok: true,
+      resolved: { external: true },
+    });
+
+    const deniedPaths = [
+      path.join(homeDir, '.ssh', 'id_ed25519'),
+      path.join(homeDir, '.gnupg', 'private-keys-v1.d', 'key.key'),
+      path.join(homeDir, '.aws', 'credentials'),
+      path.join(homeDir, '.config', 'gcloud', 'application_default_credentials.json'),
+      path.join(homeDir, '.azure', 'msal_token_cache.json'),
+      path.join(homeDir, '.kube', 'config'),
+      path.join(homeDir, '.docker', 'config.json'),
+      path.join(homeDir, '.netrc'),
+      path.join(homeDir, '.git-credentials'),
+      path.join(homeDir, '.npmrc'),
+      path.join(homeDir, '.pypirc'),
+      path.join(homeDir, '.cargo', 'credentials.toml'),
+      path.join(homeDir, '.m2', 'settings.xml'),
+      path.join(homeDir, '.pgpass'),
+      path.join(homeDir, '.zsh_history'),
+      path.join(homeDir, '.env'),
+      path.join(homeDir, '.claude', '.credentials.json'),
+      path.join(homeDir, '.claude.json'),
+      path.join(homeDir, '.codex', 'auth.json'),
+      path.join(homeDir, '.gemini', 'oauth_creds.json'),
+      path.join(homeDir, '.kimi-code', 'credentials', 'kimi-code.json'),
+      path.join(homeDir, '.grok', 'auth.json'),
+      path.join(homeDir, '.grok', 'config.toml'),
+      path.join(homeDir, '.pi', 'agent', 'auth.json'),
+      path.join(homeDir, '.pi', 'agent', 'models.json'),
+      path.join(customPiDir, 'auth.json'),
+      path.join(customPiDir, 'models.json'),
+      path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db'),
+      path.join(
+        homeDir,
+        'Library',
+        'Application Support',
+        'Google',
+        'Chrome',
+        'Default',
+        'Cookies'
+      ),
+      path.join(homeDir, 'Library', 'Application Support', 'Lody', 'config.json'),
+      path.join(homeDir, 'AppData', 'Roaming', 'Microsoft', 'Protect', 'masterkey'),
+      path.join(homeDir, '.lody', 'credentials.json'),
+      path.join(homeDir, '.lody', 'broker.json'),
+      path.join(homeDir, '.lody', 'broker-ws.json'),
+      path.join(homeDir, '.lody', 'broker-ws.json.contexts', 'ctx.json'),
+      path.join(homeDir, '.lody', 'run', 'daemon.json'),
+      path.join(homeDir, '.lody', 'sorbet', 'auth.json'),
+      path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
+      path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
+      path.join(homeDir, '.lody', 'logs', 'daemon.log'),
+      path.join(homeDir, '.lody-oss', 'local-identity.json'),
+      customAwsCreds,
+      customAwsTarget,
+      customKubeConfig,
+      ...(path.sep === '/'
+        ? [
+            '/etc/ssh/ssh_host_ed25519_key',
+            '/etc/shadow',
+            '/proc/self/environ',
+            '/run/secrets/db_password',
+            '/var/run/secrets/kubernetes.io/serviceaccount/token',
+          ]
+        : []),
+    ];
+
+    for (const secretPath of deniedPaths) {
+      // Missing secret paths must also report `path_not_allowed`, never `file_not_found`.
+      expect(
+        resolveFilePreviewPath({
+          workspaceRoot,
+          requestedPath: secretPath,
+          options: { homeDir, env },
+        })
+      ).toEqual({
+        ok: false,
+        rejection: { code: 'path_not_allowed', message: RESTRICTED_PREVIEW_PATH_MESSAGE },
+      });
+    }
+
+    // Existing secret files, symlinked dotfile vaults, differently-cased spellings, and workspace symlinks to secrets stay blocked.
+    const externalGnupgVault = path.join(tempDir, 'dotfiles-gnupg');
+    await mkdir(externalGnupgVault, { recursive: true });
+    const vaultGpgKey = path.join(externalGnupgVault, 'secring.gpg');
+    await writeFile(vaultGpgKey, 'SYNTHETIC GPG KEY');
+    await symlink(externalGnupgVault, path.join(homeDir, '.gnupg'));
+
+    const sshKey = path.join(homeDir, '.ssh', 'id_ed25519');
+    await mkdir(path.dirname(sshKey), { recursive: true });
+    await writeFile(sshKey, 'SYNTHETIC PRIVATE KEY');
+    const lodyCreds = path.join(homeDir, '.lody', 'credentials.json');
+    await mkdir(path.dirname(lodyCreds), { recursive: true });
+    await writeFile(lodyCreds, '{"token":"synthetic"}');
+    const workspaceLinkToSsh = path.join(workspaceRoot, 'ssh-dir');
+    await symlink(path.dirname(sshKey), workspaceLinkToSsh);
+
+    for (const candidate of [
+      sshKey,
+      vaultGpgKey,
+      path.join(externalGnupgVault, 'nonexistent.gpg'),
+      '~/.SSH/ID_ED25519',
+      '~/.SSH/nonexistent_key',
+      lodyCreds,
+      path.join(workspaceLinkToSsh, 'id_ed25519'),
+      path.join(workspaceLinkToSsh, 'nonexistent_key'),
+    ]) {
+      expect(
+        resolveFilePreviewPath({
+          workspaceRoot,
+          requestedPath: candidate,
+          options: { homeDir, env },
+        })
+      ).toEqual({
+        ok: false,
+        rejection: { code: 'path_not_allowed', message: RESTRICTED_PREVIEW_PATH_MESSAGE },
+      });
+    }
+
+    // Same-machine local Electron preview retains explicit arbitrary-path read access.
+    expect(
+      resolveFilePreviewPath({
+        workspaceRoot,
+        requestedPath: sshKey,
+        options: { allowArbitraryPaths: true, homeDir, env },
+      })
+    ).toMatchObject({ ok: true, resolved: { external: true } });
+  });
 });
 
 describe('filesystem error classification', () => {
@@ -161,6 +333,7 @@ describe('filesystem error classification', () => {
     ['ENOTDIR', 'file_not_found'],
   ])('preserves %s instead of guessing absence', async (code, expected) => {
     const root = await mkdtemp(path.join(tmpdir(), 'preview-error-'));
+    const homeDir = await mkdtemp(path.join(tmpdir(), 'preview-home-'));
     try {
       const target = path.join(root, 'present.md');
       await writeFile(target, 'synthetic content');
@@ -175,23 +348,26 @@ describe('filesystem error classification', () => {
         resolveFilePreviewPath({
           workspaceRoot: root,
           requestedPath: target,
-          extraRoots: [],
-          options: { allowArbitraryPaths: true, onIoError: (event) => failures.push(event) },
+          options: {
+            allowArbitraryPaths: true,
+            homeDir,
+            onIoError: (event) => failures.push(event),
+          },
         })
       ).toMatchObject({ ok: false, rejection: { code: expected } });
       expect(failures).toContainEqual({ operation: 'realpath', path: target, code });
-      // Error classification must not introduce an outside-root existence oracle.
+      // Error classification must not leak filesystem errors for restricted sensitive paths.
       expect(
         resolveFilePreviewPath({
           workspaceRoot: root,
-          requestedPath: '/outside/private.md',
-          extraRoots: [],
-          options: { allowArbitraryPaths: false },
+          requestedPath: path.join(homeDir, '.ssh', 'id_rsa'),
+          options: { allowArbitraryPaths: false, homeDir },
         })
       ).toMatchObject({ ok: false, rejection: { code: 'path_not_allowed' } });
     } finally {
       vi.restoreAllMocks();
       await rm(root, { recursive: true, force: true });
+      await rm(homeDir, { recursive: true, force: true });
     }
   });
 });

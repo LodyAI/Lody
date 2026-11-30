@@ -24,10 +24,14 @@ import {
 import {
   assertMachineFlockCacheSufficient,
   getSyncRetryability,
+  SessionRunConfigValidationError,
   validateWithMachineFlockFreshness,
   type MachineFlockFreshness,
 } from './session-catalog-read';
-export { MachineFlockReadUnavailableError } from './session-catalog-read';
+export {
+  MachineFlockReadUnavailableError,
+  SessionRunConfigValidationError,
+} from './session-catalog-read';
 import {
   MachineOfflineError,
   readMachinePresence,
@@ -2054,14 +2058,22 @@ export function validateTurnConfigOptionValues(
         `ACP config option is absent from the local replica: ${id}.`,
         { kind: 'ACP option', id }
       );
-      throw new Error(`Unknown ACP config option for the selected agent: ${id}.`);
+      throw new SessionRunConfigValidationError(
+        `Unknown ACP config option for the selected agent: ${id}.`,
+        'agent_config'
+      );
     }
     const error = validateConfigOptionValue(option, value);
     if (error) {
       if (option.type === 'select' && typeof value === 'string') {
         assertMachineFlockCacheSufficient(freshness, error, { kind: 'ACP option', id });
       }
-      throw new Error(error);
+      throw new SessionRunConfigValidationError(
+        error,
+        option.category === 'mode' || option.category === '_permission'
+          ? 'permission'
+          : 'agent_config'
+      );
     }
   }
 }
@@ -2089,7 +2101,10 @@ function validateModelDependentTurnConfigOptionValues(
   for (const [id, value] of Object.entries(values)) {
     if (isTurnEffortEntry(optionsById, id, capability)) {
       if (typeof value !== 'string') {
-        throw new Error(`Config option "${id}" expects a select value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a select value.`,
+          'agent_config'
+        );
       }
       if (efforts !== undefined) {
         if (!efforts.includes(value)) {
@@ -2098,10 +2113,11 @@ function validateModelDependentTurnConfigOptionValues(
             `Reasoning effort is absent from the local replica for model ${targetModelId}.`,
             { kind: 'ACP option', id }
           );
-          throw new Error(
+          throw new SessionRunConfigValidationError(
             efforts.length === 0
               ? `Model ${targetModelId} does not offer a reasoning effort option.`
-              : `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`
+              : `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`,
+            'agent_config'
           );
         }
         validatedIds.add(id);
@@ -2120,10 +2136,11 @@ function validateModelDependentTurnConfigOptionValues(
               `Speed tier ${value} is unavailable in the local replica for model ${targetModelId}.`,
               { kind: 'ACP option', id }
             );
-            throw new Error(
+            throw new SessionRunConfigValidationError(
               declaredSpeedTiers.length === 0
                 ? `Model ${targetModelId} does not offer fast mode.`
-                : `Invalid speed tier for model ${targetModelId}: ${value}. Allowed values: ${[ACP_CONFIG_OPTION_OFF_VALUE, ...declaredSpeedTiers].join(', ')}.`
+                : `Invalid speed tier for model ${targetModelId}: ${value}. Allowed values: ${[ACP_CONFIG_OPTION_OFF_VALUE, ...declaredSpeedTiers].join(', ')}.`,
+              'agent_config'
             );
           }
           validatedIds.add(id);
@@ -2135,11 +2152,17 @@ function validateModelDependentTurnConfigOptionValues(
         }
       }
       if (option?.type === 'boolean' && typeof value !== 'boolean') {
-        throw new Error(`Config option "${id}" expects a boolean value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean value.`,
+          'agent_config'
+        );
       }
       if (option?.type === 'select') {
         if (typeof value !== 'string' && typeof value !== 'boolean') {
-          throw new Error(`Config option "${id}" expects a select value.`);
+          throw new SessionRunConfigValidationError(
+            `Config option "${id}" expects a select value.`,
+            'agent_config'
+          );
         }
         if (typeof value === 'boolean') {
           if (declaredFast === false && value === true) {
@@ -2148,7 +2171,10 @@ function validateModelDependentTurnConfigOptionValues(
               `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
               { kind: 'ACP option', id }
             );
-            throw new Error(`Model ${targetModelId} does not offer fast mode.`);
+            throw new SessionRunConfigValidationError(
+              `Model ${targetModelId} does not offer fast mode.`,
+              'agent_config'
+            );
           }
           validatedIds.add(id);
           continue;
@@ -2167,7 +2193,10 @@ function validateModelDependentTurnConfigOptionValues(
         value !== ACP_CONFIG_OPTION_ON_VALUE &&
         !isAcpNormalSpeedAlias(value)
       ) {
-        throw new Error(`Config option "${id}" expects a boolean or on/off value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean or on/off value.`,
+          'agent_config'
+        );
       }
       // Off on a model without Fast is already the case; on cannot happen.
       if (declaredFast === false && (value === true || value === ACP_CONFIG_OPTION_ON_VALUE)) {
@@ -2176,7 +2205,10 @@ function validateModelDependentTurnConfigOptionValues(
           `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
           { kind: 'ACP option', id }
         );
-        throw new Error(`Model ${targetModelId} does not offer fast mode.`);
+        throw new SessionRunConfigValidationError(
+          `Model ${targetModelId} does not offer fast mode.`,
+          'agent_config'
+        );
       }
       // The probe's snapshot says nothing about the target model's Fast; a
       // declared Fast, or an unknown one, is left to the agent at dispatch.
@@ -2297,7 +2329,9 @@ export function validateTurnModeAndModel(
       `ACP mode is absent from the local replica: ${config.modeId}.`,
       { kind: 'ACP mode', id: config.modeId }
     );
-    throw new Error(`Unsupported ACP mode for the selected agent: ${config.modeId}.`);
+    const message = `Unsupported ACP mode for the selected agent: ${config.modeId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'permission');
+    throw new Error(message);
   }
   if (config.modelId && !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)) {
     assertMachineFlockCacheSufficient(
@@ -2305,7 +2339,9 @@ export function validateTurnModeAndModel(
       `ACP model is absent from the local replica: ${config.modelId}.`,
       { kind: 'ACP model', id: config.modelId }
     );
-    throw new Error(`Unsupported ACP model for the selected agent: ${config.modelId}.`);
+    const message = `Unsupported ACP model for the selected agent: ${config.modelId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'agent_config');
+    throw new Error(message);
   }
 }
 

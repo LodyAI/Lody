@@ -40,7 +40,6 @@ import { CSS } from '@dnd-kit/utilities';
 import { useSidebarKeyboardNav } from '@/hooks/use-sidebar-keyboard-nav';
 import { useLocation, useRouter } from '@tanstack/react-router';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
@@ -382,6 +381,7 @@ import { WindowDragStrip } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
+import { parseGitHubPrLinkTarget } from '@/components/ai-gui/pr-link-context';
 import { getChangelogUrl, getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
@@ -2126,24 +2126,19 @@ export function LoroAppSidebar({
     return null;
   }, [location.pathname, location.search, selectedSessionId, workspaceSlug]);
 
-  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
   const openToday = useOpenToday();
   // Open Today from anywhere; rebindable in Settings > Keyboard shortcuts.
-  // Registered only while the experiment is on, over `TodayCommandPlaceholder`.
-  useCommand(
-    {
-      id: 'today.open',
-      title: t('commands.today.open', 'Open Today'),
-      titleKey: 'commands.today.open',
-      category: 'Navigation',
-      keybindings: getCommandKeybindings('today.open'),
-      when: () => Boolean(workspaceSlug),
-      run: () => {
-        if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
-      },
+  useCommand({
+    id: 'today.open',
+    title: t('commands.today.open', 'Open Today'),
+    titleKey: 'commands.today.open',
+    category: 'Navigation',
+    keybindings: getCommandKeybindings('today.open'),
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
     },
-    todayEnabled
-  );
+  });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
@@ -3052,6 +3047,11 @@ export function LoroAppSidebar({
         isWaitingPermission: task.isWaitingPermission,
         hasFailedTurn: task.hasFailedTurn,
         deliveryStalled: task.deliveryStalled,
+        prStatus: task.prStatus,
+        prCiState: task.prCiState,
+        prReadiness: task.prReadiness,
+        prNumber: task.prNumber,
+        prUrl: task.prUrl ?? null,
         externalHistoryProvider: task.externalHistoryProvider ?? null,
         owner: task.owner ?? null,
         openedBySessionId: task.openedBySessionId ?? null,
@@ -3727,14 +3727,16 @@ export function LoroAppSidebar({
     (request: SessionListPullRequestOpen) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
+      const parsedPr = parseGitHubPrLinkTarget(request.prUrl);
       const prNumber =
         typeof request.prNumber === 'number' && Number.isFinite(request.prNumber)
           ? request.prNumber
-          : null;
+          : (parsedPr?.prNumber ?? null);
+      const prRepo = parsedPr?.repoFullName;
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: request.sessionId as SessionId },
-        search: prNumber ? { pr: prNumber } : {},
+        search: prNumber ? { pr: prNumber, ...(prRepo ? { prRepo } : {}) } : {},
       });
     },
     [closeMobileDrawer, router, workspaceSlug]
@@ -5138,13 +5140,9 @@ export function LoroAppSidebar({
             });
           }
         }}
-        onTodayClicked={
-          todayEnabled
-            ? () => {
-                if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
-              }
-            : undefined
-        }
+        onTodayClicked={() => {
+          if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
+        }}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}

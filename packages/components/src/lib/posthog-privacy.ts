@@ -1,11 +1,9 @@
 import { usageSharingAllowed, usageSharingSince } from './usage-sharing';
 import {
-  isAgentProviderTelemetryEvent,
   isPostHogProductEvent,
-  isTelemetryCliType,
   isTelemetryNativePlatform,
   isTelemetryPlatform,
-  normalizeTelemetryAgentType,
+  projectProductTelemetryProperties,
 } from '@lody/shared/analytics';
 import type { PostHog } from 'posthog-js';
 import { redactedTelemetryException } from '@lody/platform/telemetry';
@@ -80,23 +78,8 @@ function projectEvent(event: Event): Event | null {
     properties.native_platform = nativePlatform;
   }
 
-  if (isAgentProviderTelemetryEvent(event.event)) {
-    if (isTelemetryCliType(event.properties?.cli_type)) {
-      properties.cli_type = event.properties.cli_type;
-    }
-    const agentType = normalizeTelemetryAgentType(event.properties?.agent_type);
-    if (agentType !== undefined) {
-      properties.agent_type = agentType;
-    }
-  }
-
-  if (event.event === 'auth/oauth_returned') {
-    if (typeof event.properties?.is_new_user === 'boolean') {
-      properties.is_new_user = event.properties.is_new_user;
-    }
-    if (event.properties?.outcome === 'success' || event.properties?.outcome === 'failed') {
-      properties.outcome = event.properties.outcome;
-    }
+  if (isPostHogProductEvent(event.event)) {
+    Object.assign(properties, projectProductTelemetryProperties(event.event, event.properties));
   }
 
   if (event.event === '$exception') {

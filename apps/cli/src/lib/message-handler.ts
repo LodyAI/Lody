@@ -68,6 +68,7 @@ import {
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
+import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
 import { turnNotificationAudience } from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
@@ -103,13 +104,18 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  getLoroWorkspaceRpcResponseStreamId,
+  LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
   LoroStreamsRpcHandlerError,
+  LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
+  type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
 } from '@lody/loro-streams-rpc';
+import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import {
   HistoryWriteError,
   HistoryEntryWriteSchema,
@@ -247,6 +253,8 @@ import {
   countLiveActivityConversationStatuses,
   buildLodyConversationsLiveActivityId,
   LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
+  isFreshLodyPresenceState,
+  isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
   getCodeCollabFileIndexFlockDocId,
@@ -363,7 +371,11 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
-import { WorktreeGarbageCollector, type WorktreeOwnerState } from '@/session/worktree/worktree-gc';
+import {
+  resolveSettledSinceMs,
+  WorktreeGarbageCollector,
+  type WorktreeOwnerState,
+} from '@/session/worktree/worktree-gc';
 import { createWorktreeScriptHistoryRecorder } from '@/session/worktree/worktree-script-history';
 import { runWorktreeCleanup } from '@/session/worktree/worktree-setup-runner';
 import {
@@ -733,6 +745,8 @@ export interface MessageHandlerConfig {
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
   };
+  /** Mirrors the machine's Sorbet store into its Flock; runs after every store write. */
+  refreshSorbetStoreMirror?: () => Promise<unknown>;
   remoteAutomation?: {
     handshake: () => Promise<import('@lody/shared/automations').RemoteAutomationHandshake>;
     control: (input: {
@@ -762,6 +776,7 @@ export interface MessageHandlerConfig {
   ) => Promise<string>;
   supportRegistryAgentTypes?: string[];
   closeSessionTerminals?: (sessionId: SessionId) => void;
+  hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   /**
    * Presence snapshots of every workspace this daemon hosts, so a desktop focused
    * on another hosted workspace also suppresses this workspace's mobile push.
@@ -873,6 +888,7 @@ export class MessageHandler {
   private cliVersion: string;
   private supportRegistryAgentTypes: string[];
   private closeSessionTerminals?: (sessionId: SessionId) => void;
+  private hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   private readHostedPresenceStates?: () => LodyPresenceStateMap[];
   private cleanupLocalProjectWorktreeSetupIfUnreferenced?: (
     localProjectId: LocalProjectId
@@ -919,6 +935,7 @@ export class MessageHandler {
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
+  private localProjectWorktreeRemovalInFlight = 0;
   private readonly deleteLocalProjectInFlight = new Set<LocalProjectId>();
   private machineFlockCommandWatcher: MachineFlockCommandWatcher;
   // Desktop local-transport backfill: in-flight task keys (`${sessionId}:${fileId}`)
@@ -981,6 +998,12 @@ export class MessageHandler {
   /** Encrypted workspaces only: claims, derivation origins and agent-control grants. */
   private readonly encryptedExecution?: EncryptedAgentExecution;
   private readonly sorbetCredentials?: MessageHandlerConfig['sorbetCredentials'];
+  /**
+   * Re-reads this machine's Sorbet store into its Machine Flock after a store
+   * write, so a client that cannot ask the machine sees the result without
+   * waiting for the periodic probe.
+   */
+  private readonly refreshSorbetStoreMirror?: () => Promise<unknown>;
   private providerSetupManager: ProviderSetupManager;
   private previewService: PreviewService;
   private iosSimulatorService: IosSimulatorService;
@@ -1010,6 +1033,8 @@ export class MessageHandler {
   };
   private localWorkspaceCatalog: LocalWorkspaceCatalogService;
   private machineRpcServer: LoroStreamsMachineRpcServer | null = null;
+  private machineRpcJsonStreamClient: LoroStreamsJsonStreamClient | null = null;
+  private machineRpcResponseDispatcher: LoroStreamsRpcResponseDispatcher | null = null;
   private encryptedQueryServer: LoroStreamsMachineRpcServer | null = null;
 
   async readEncryptedMachineRequest(
@@ -3674,6 +3699,7 @@ export class MessageHandler {
   ) {
     this.sessionManager = sessionManager;
     this.sorbetCredentials = config.sorbetCredentials;
+    this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
     // Create a child logger with workspace context for file logging
     this.logger = logger.child({
@@ -3693,6 +3719,7 @@ export class MessageHandler {
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
+    this.hasSessionTerminals = config.hasSessionTerminals;
     this.readHostedPresenceStates = config.readHostedPresenceStates;
     this.cleanupLocalProjectWorktreeSetupIfUnreferenced =
       config.cleanupLocalProjectWorktreeSetupIfUnreferenced;
@@ -4038,9 +4065,9 @@ export class MessageHandler {
       hasCompleteMetadata: () =>
         this.cloudPort.kind === 'local' || this.workspaceDocument.hasCompletedInitialMetaSync(),
       readOwnerState: (sessionId) => this.readWorktreeOwnerState(sessionId),
-      isRuntimeActive: (sessionId) =>
-        this.sessionManager.isArchiveInFlight(sessionId) ||
-        this.sessionManager.hasSession(sessionId),
+      isRuntimeActive: (sessionId, worktreePath) =>
+        this.isWorktreeRuntimeActive(sessionId, worktreePath),
+      now: () => getServerNow(),
       runCleanupScript: (input) => this.runArchivedWorktreeCleanupScript(input),
       archiveProjectGroup: (input) =>
         archiveProjectGroup({
@@ -4161,6 +4188,14 @@ export class MessageHandler {
         workspaceId: this.workspaceId,
       });
       this.machineRpcTokenProvider = streamsTokenProvider ?? null;
+      const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+        undefined,
+        process.env.LODY_LORO_STREAMS_WS_ENABLED
+      );
+      const wsAuthCallback =
+        streamsWebSocketEnabled && streamsTokenProvider
+          ? streamsTokenProvider.createAuthCallback()
+          : undefined;
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
             bucketId: LORO_STREAMS_BUCKET_ID,
@@ -4169,12 +4204,33 @@ export class MessageHandler {
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
               undefined,
+            ...(streamsWebSocketEnabled
+              ? {
+                  webSocket: {
+                    enabled: true,
+                    authPoolKey: this.workspaceId,
+                    ...(wsAuthCallback
+                      ? {
+                          auth: async ({
+                            reason,
+                            previousToken,
+                          }: import('@lody/shared').LoroStreamsWebSocketAuthContext) =>
+                            await wsAuthCallback({
+                              reason: reason === 'reauth' ? 'unauthorized' : 'request',
+                              previousToken,
+                            }),
+                        }
+                      : {}),
+                  },
+                }
+              : {}),
             fetchImpl: cliHttpFetch,
             timeout: {
               connectTimeoutMs: rpcConnectTimeoutMs,
             },
           })
         : undefined;
+      this.machineRpcJsonStreamClient = jsonStreamClient ?? null;
       const fileReader = this.encryptedFileReader ?? this.filePreviewService;
       const codeReader = this.encryptedCodeCollabReader ?? this.codeCollabV2Service;
       const queryServer = new LoroStreamsMachineRpcServer({
@@ -5250,6 +5306,16 @@ export class MessageHandler {
       });
   }
 
+  private isWorktreeRuntimeActive(sessionId: SessionId, worktreePath?: string): boolean {
+    if (this.localProjectWorktreeRemovalInFlight > 0) {
+      return true;
+    }
+    if (this.sessionManager.isWorktreeSessionBusy(sessionId)) {
+      return true;
+    }
+    return this.hasSessionTerminals?.(sessionId, worktreePath) === true;
+  }
+
   private async readWorktreeOwnerState(sessionId: SessionId): Promise<WorktreeOwnerState> {
     const snapshot = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
     if (!snapshot) {
@@ -5261,6 +5327,12 @@ export class MessageHandler {
     }
     if (meta?.isArchived === true && !meta.parentSessionId) {
       return { kind: 'archived', meta };
+    }
+    if (meta) {
+      const settledSinceMs = resolveSettledSinceMs(meta, getServerNow());
+      if (settledSinceMs !== null) {
+        return { kind: 'settled', meta, settledSinceMs };
+      }
     }
     return { kind: 'active' };
   }
@@ -5599,6 +5671,19 @@ export class MessageHandler {
   }
 
   private async deleteLocalProjectResources(
+    localProjectId: LocalProjectId,
+    command: MachineDeleteLocalProjectCommand
+  ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
+    this.localProjectWorktreeRemovalInFlight += 1;
+    try {
+      await this.worktreeGc.waitForIdle?.();
+      return await this.deleteLocalProjectResourcesInner(localProjectId, command);
+    } finally {
+      this.localProjectWorktreeRemovalInFlight -= 1;
+    }
+  }
+
+  private async deleteLocalProjectResourcesInner(
     localProjectId: LocalProjectId,
     command: MachineDeleteLocalProjectCommand
   ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
@@ -6416,6 +6501,9 @@ export class MessageHandler {
       }
       span.end();
     } catch (error) {
+      // A global-budget rejection is recoverable: unload idle docs now so the
+      // retry below can fit, instead of waiting for the next idle sweep.
+      reportIfLoroMemoryLimit(error);
       // At-least-once: re-queue every update that was not persisted at the head
       // of the buffer (ahead of updates enqueued during this flush), so a later
       // flush — scheduled, forced, or the finalize drain — retries instead of
@@ -8318,6 +8406,17 @@ export class MessageHandler {
     return { ok: true, result };
   }
 
+  /**
+   * Re-reads the store after a write that just succeeded. Fire-and-forget by
+   * design: the write already answered the caller, and a mirror that fails only
+   * means the Flock rows keep the previous read and its older stamp.
+   */
+  private mirrorSorbetStoreAfterWrite(): void {
+    void this.refreshSorbetStoreMirror?.().catch((error: unknown) =>
+      this.logger.warn(`Sorbet store mirror refresh failed: ${String(error)}`)
+    );
+  }
+
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
@@ -8333,6 +8432,103 @@ export class MessageHandler {
         return { ok: true, result: error.toRpcError() };
       }
       return { ok: false, error: formatErrorMessage(error) };
+    }
+  }
+
+  async handleRemoteMachineRpcProxy(
+    request: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    if (
+      this.cleanedUp ||
+      this.hostsEncryptedWorkspace?.() ||
+      !this.machineRpcJsonStreamClient ||
+      !this.machineRpcTokenProvider
+    ) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    try {
+      if (!this.machineRpcGatewayBaseUrl) {
+        this.machineRpcGatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(
+          this.machineRpcTokenProvider
+        );
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: formatErrorMessage(error),
+      };
+    }
+    if (this.cleanedUp) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    const remainingMs =
+      deadlineAtMs !== undefined
+        ? Math.round(deadlineAtMs - getServerNow())
+        : (request.timeoutMs ?? 30_000);
+    if (deadlineAtMs !== undefined && remainingMs <= 0) {
+      return {
+        ok: false,
+        code: 'timeout',
+        error: `Machine ${request.machineId} did not answer before the RPC deadline.`,
+      };
+    }
+    const streamClient = this.machineRpcJsonStreamClient;
+    if (!this.machineRpcResponseDispatcher) {
+      this.machineRpcResponseDispatcher = new LoroStreamsRpcResponseDispatcher({
+        workspaceId: this.workspaceId,
+        streamClient,
+        responseStreamId: `${getLoroWorkspaceRpcResponseStreamId(this.workspaceId)}:${uuidV4()}`,
+        logger: this.logger,
+        retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+        logLabel: `daemon-proxy:${this.workspaceId}`,
+        precreateResponseStream: true,
+      });
+    }
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: this.workspaceId,
+      machineId: request.machineId,
+      streamClient,
+      responseDispatcher: this.machineRpcResponseDispatcher,
+      rpcVersion: LORO_STREAMS_RPC_VERSION,
+      retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+      now: getServerNow,
+      logger: this.logger,
+    });
+    try {
+      const outcome = await client.callRaw({
+        method: request.method as import('@lody/loro-streams-rpc').LoroStreamsRpcMethod,
+        params: request.params,
+        timeoutMs: remainingMs,
+        ...(deadlineAtMs !== undefined ? { expiresAt: deadlineAtMs } : {}),
+        signal,
+      });
+      if (!outcome) {
+        return {
+          ok: false,
+          code: 'timeout',
+          error: `Machine ${request.machineId} did not answer the RPC request.`,
+        };
+      }
+      return outcome as LocalMachineRpcResponse;
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'request_failed',
+        error: formatErrorMessage(error),
+      };
+    } finally {
+      client.stop();
     }
   }
 
@@ -8549,6 +8745,7 @@ export class MessageHandler {
           }
           if (request.method === 'sorbet/credentials-logout') {
             await this.sorbetCredentials.logout(configId, request.params.providerId, signal);
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/credentials-logout' };
           }
           if (request.method === 'sorbet/providers-list') {
@@ -8558,24 +8755,28 @@ export class MessageHandler {
             });
           }
           if (request.method === 'sorbet/providers-create') {
+            const created = await this.sorbetCredentials.createProvider(
+              configId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-create',
-              provider: await this.sorbetCredentials.createProvider(
-                configId,
-                request.params.provider,
-                signal
-              ),
+              provider: created,
             });
           }
           if (request.method === 'sorbet/providers-update') {
+            const updated = await this.sorbetCredentials.updateProvider(
+              configId,
+              request.params.providerId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-update',
-              provider: await this.sorbetCredentials.updateProvider(
-                configId,
-                request.params.providerId,
-                request.params.provider,
-                signal
-              ),
+              provider: updated,
             });
           }
           if (request.method === 'sorbet/providers-delete') {
@@ -8584,6 +8785,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-delete' };
           }
           if (request.method === 'sorbet/providers-refresh') {
@@ -8592,6 +8794,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-refresh' };
           }
           return SorbetProvidersResultSchema.parse({
@@ -12793,6 +12996,8 @@ export class MessageHandler {
     await Promise.allSettled(this.localImageBackfills.values());
     this.cancelPendingPermissionRequests();
     this.machineRpcServer?.stop();
+    this.machineRpcResponseDispatcher?.stop();
+    this.machineRpcResponseDispatcher = null;
     this.encryptedQueryServer?.stop();
     this.sessionDispatchWatcher.stop();
     this.diffBlobReader?.dispose();
@@ -12948,6 +13153,44 @@ export class MessageHandler {
     }
   }
 
+  private resolveLiveActivitySessionStatuses(
+    sessionMetas: readonly SessionMeta[],
+    nowMs: number
+  ): ReadonlyMap<string, SessionStatus> {
+    const freshPresenceBySession = new Map<string, SessionStatus>();
+    try {
+      const states = this.workspaceDocument.getPresenceStates?.() ?? {};
+      for (const state of Object.values(states)) {
+        if (state.kind !== 'session') continue;
+        if (!isFreshLodyPresenceState(state, nowMs)) continue;
+        freshPresenceBySession.set(state.sessionId, state.status);
+      }
+    } catch (error) {
+      reportIfWasmFault(error);
+    }
+
+    const liveStatuses = new Map<string, SessionStatus>();
+    for (const meta of sessionMetas) {
+      if (meta.status?.type === 'idle') continue;
+      if (this.pendingPermissionRequests.has(meta.id)) {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+        continue;
+      }
+      const presenceStatus = freshPresenceBySession.get(meta.id);
+      const hasActivePresence = this.hasSessionActivePresence(meta.id) || presenceStatus != null;
+      const isHeartbeatActive = isSessionActiveWithHeartbeat(meta.status, meta.lastRunningSeen);
+      if (!hasActivePresence && !isHeartbeatActive) continue;
+      if (meta.status?.type === 'requestPermission') {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+      } else if (meta.status != null) {
+        liveStatuses.set(meta.id, meta.status);
+      } else if (presenceStatus != null) {
+        liveStatuses.set(meta.id, presenceStatus);
+      }
+    }
+    return liveStatuses;
+  }
+
   private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
@@ -12961,6 +13204,7 @@ export class MessageHandler {
       )
     ).filter((meta): meta is SessionMeta => meta !== undefined);
     const nowMs = getServerNow();
+    const liveSessionStatuses = this.resolveLiveActivitySessionStatuses(sessionMetas, nowMs);
     const items = buildLiveActivityConversationItems({
       sessions: sessionMetas,
       currentUserId: userId,
@@ -12972,22 +13216,39 @@ export class MessageHandler {
         unread: 'Completed',
       },
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
+      maxItems: 4,
+      liveSessionStatuses,
     });
+    const statusCounts = countLiveActivityConversationStatuses({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const totalCount = countLiveActivityConversationCandidates({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const maxContentStateBytes = 3200;
+    const boundedItems = [...items];
+    while (
+      boundedItems.length > 0 &&
+      Buffer.byteLength(
+        JSON.stringify({ totalCount, statusCounts, items: boundedItems, updatedAt: nowMs }),
+        'utf8'
+      ) > maxContentStateBytes
+    ) {
+      boundedItems.pop();
+    }
     const summary: LiveActivitySummary = {
       activityId: buildLodyConversationsLiveActivityId({
         workspaceId: this.workspaceId,
         userId,
         schemaVersion: LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
       }),
-      totalCount: countLiveActivityConversationCandidates({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      statusCounts: countLiveActivityConversationStatuses({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      items,
+      totalCount,
+      statusCounts,
+      items: boundedItems,
       updatedAt: nowMs,
     };
     return summary;

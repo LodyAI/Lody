@@ -1994,6 +1994,25 @@ describe('Provider quota refresh', () => {
     }
   );
 
+  it.each([
+    { cliType: 'builtin' as const, agentType: 'antigravity' },
+    { cliType: 'registry' as const, agentType: 'antigravity-acp' },
+  ])(
+    'never queries $cliType/$agentType quota even when stale cached capability claims query support',
+    async (agent) => {
+      const read = vi.spyOn(quotaRunner, 'queryLocalAcpRateLimits').mockResolvedValue(snapshot);
+      try {
+        const harness = quotaHarness(true, { ...agent, env: {} });
+        const result = await harness.service.refreshProviderRateLimits(capabilityConfigId);
+        expect(result.success).toBe(false);
+        expect(read).not.toHaveBeenCalled();
+        expect(harness.rows.size).toBe(0);
+      } finally {
+        read.mockRestore();
+      }
+    }
+  );
+
   it.each(['empty', 'failure', 'push', 'deleted', 'changed', 'unsupported'] as const)(
     'preserves old quota on %s',
     async (mode) => {

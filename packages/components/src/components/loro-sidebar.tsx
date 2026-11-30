@@ -29,9 +29,9 @@ import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shel
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  WINDOW_DRAG_HEADER_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowsCaptionRowPadClass,
+  WINDOW_DRAG_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { useElectronFullscreen } from '@/lib/electron';
 import { Badge } from '@lody/ui/badge';
@@ -800,7 +800,7 @@ export interface LoroSidebarProps {
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
-  /** Shows the experimental Today entry (specs/today-outline.md); absent when switched off. */
+  /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
@@ -1383,8 +1383,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
   const isElectronFullscreen = useElectronFullscreen();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({ includeDesktopWeb: true });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const { t } = useTranslation();
   const store = useStore();
   const scrollViewportRef = useRef<HTMLDivElement>(null);
@@ -2031,13 +2031,12 @@ export const LoroSidebar = memo(function LoroSidebar({
 
       <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
         <div
-          className={cn(
-            stylex.props(
-              shellStyles.header,
-              isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop
-            ).className,
-            cn(macTrafficLightRowPadClass, windowsCaptionRowPadClass),
-            windowDrag && WINDOW_DRAG_HEADER_CLASS
+          {...stylex.props(
+            shellStyles.header,
+            isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop,
+            !isMobile && macTrafficLightRowPadStyle,
+            !isMobile && windowsCaptionRowPadStyle,
+            windowDrag && WINDOW_DRAG_HEADER_STYLE
           )}
         >
           {isMobile ? (

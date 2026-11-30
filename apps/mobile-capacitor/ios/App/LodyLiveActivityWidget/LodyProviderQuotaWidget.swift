@@ -67,9 +67,10 @@ struct LodyProviderQuotaTimeline: TimelineProvider {
                 }
             }
         }
-        let entries = dates.filter { $0 >= entry.date }.sorted().map {
-            LodyProviderQuotaEntry(date: $0, snapshot: entry.snapshot)
-        }
+        let currentTime = entry.date.timeIntervalSince1970
+        let entries = dates.filter { $0.timeIntervalSince1970 >= currentTime }
+            .sorted { $0.timeIntervalSince1970 < $1.timeIntervalSince1970 }
+            .map { LodyProviderQuotaEntry(date: $0, snapshot: entry.snapshot) }
         completion(Timeline(entries: entries, policy: .after(entry.date.addingTimeInterval(30 * 60))))
     }
     private func current() -> LodyProviderQuotaEntry {

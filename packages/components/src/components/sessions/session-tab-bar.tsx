@@ -15,7 +15,7 @@ import {
   ArchiveRestore,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
+import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -103,8 +103,8 @@ interface SessionTabBarProps {
   rightSlot?: React.ReactNode;
   /** Optional element rendered before the tab list (e.g. sidebar expand). */
   leftSlot?: React.ReactNode;
-  /** Extra classes on the bar root (e.g. macOS traffic-light inset). */
   className?: string;
+  xstyle?: stylex.StyleXStyles;
   /**
    * Dropping a session tab onto the conversation inserts a mention of it.
    * Parent tabs use HTML5 drag; child session tabs share the strip's pointer
@@ -819,10 +819,11 @@ export const SessionTabBar = memo(function SessionTabBar({
   rightSlot,
   leftSlot,
   className,
+  xstyle,
   onMentionSession,
 }: SessionTabBarProps) {
   const { t } = useTranslation();
-  const windowDragClass = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
   useListKeyboardNavigation({ scopeId: WORKSPACE_FOCUS_SCOPES.sessionConversation });
   const defaultTitle = t('sessions.untitled', 'Untitled session');
   const showSessionTabs = variant !== 'viewer';
@@ -1022,14 +1023,12 @@ export const SessionTabBar = memo(function SessionTabBar({
     </button>
   ) : null;
 
+  const barStyleProps = stylex.props(styles.bar, windowDragStyle, xstyle);
+
   return (
     <div
-      className={cn(
-        SESSION_PAGE_CONTAINER_CLASS,
-        stylex.props(styles.bar).className,
-        windowDragClass,
-        className
-      )}
+      className={cn(SESSION_PAGE_CONTAINER_CLASS, barStyleProps.className, className)}
+      style={barStyleProps.style}
     >
       {leftSlot ? (
         <div
