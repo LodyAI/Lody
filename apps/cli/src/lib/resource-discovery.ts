@@ -9,6 +9,8 @@ import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   isAntigravityQuotaDisabledEntryType,
   parseRateLimitEntryKey,
+  OFFICIAL_MCP_TEMPLATES,
+  groupWorkspaceMcpServersByOfficialTemplate,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
   type AgentRole,
@@ -109,6 +111,27 @@ export function summarizeDiscoveryMcp(
   };
 }
 
+/**
+ * Official templates as an Agent sees them: what each service is, how it signs
+ * in and which workspace entries were made from it. No endpoint, command or
+ * credential field is included, matching the workspace projection.
+ */
+export function summarizeOfficialMcpTemplates(
+  servers: readonly WorkspaceMcpServerMeta[]
+): DiscoveryRow[] {
+  const added = groupWorkspaceMcpServersByOfficialTemplate(servers);
+  return OFFICIAL_MCP_TEMPLATES.map((template) => ({
+    id: `official:${template.id}`,
+    name: template.name,
+    publisher: template.publisher,
+    description: template.description,
+    category: template.category,
+    transport: template.transport,
+    authentication: template.authentication,
+    workspaceMcpServerIds: (added.get(template.id) ?? []).map((server) => server.id),
+  }));
+}
+
 export class ResourceDiscovery {
   constructor(private readonly source: DiscoverySource) {}
 
@@ -148,10 +171,12 @@ export class ResourceDiscovery {
     id?: string
   ): Promise<DiscoveryRow[]> {
     const source = this.source;
-    if (resource === 'mcp')
-      return (await source.mcpServers()).map((server) =>
-        summarizeDiscoveryMcp(server, source.selectedMcpServerIds)
-      );
+    if (resource === 'mcp') {
+      const servers = await source.mcpServers();
+      return query.source === 'official'
+        ? summarizeOfficialMcpTemplates(servers)
+        : servers.map((server) => summarizeDiscoveryMcp(server, source.selectedMcpServerIds));
+    }
     if (resource === 'project' && query.kind === 'github') {
       return (await source.repositories()).map((repo) => ({
         id: repo.fullName,

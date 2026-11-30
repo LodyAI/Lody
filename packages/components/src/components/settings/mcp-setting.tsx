@@ -1,7 +1,7 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settings-page-header';
 import { SettingsEmptyState, settingsRecordsCard } from './compact-layout';
@@ -11,8 +11,15 @@ import { Plus, RefreshCw, Trash2, Settings } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  currentMcpMachineReadiness,
   describeMcpConnection,
+  getMachineFlockMcpReadiness,
   getServerNow,
+  groupWorkspaceMcpServersByOfficialTemplate,
+  type MachineId,
+  type OfficialMcpTemplate,
   type McpServerId,
   type McpToolListResult,
   type WorkspaceMcpServerMeta,
@@ -35,6 +42,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { McpConnectionForm, type McpConnectionFormValue } from './mcp-connection-form';
 import { McpAuthenticationPanel } from './mcp-authentication-panel';
+import {
+  OfficialMcpCatalog,
+  type OfficialMcpCardModel,
+  type OfficialMcpLocalState,
+} from './mcp-official-catalog';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import {
   settingsEditorDialogStyles,
   SETTINGS_EDITOR_DIALOG_WIDTH,
@@ -68,7 +82,9 @@ const styles = stylex.create({
   defaultText: { display: { default: 'none', '@media (min-width: 640px)': 'inline' } },
 });
 
-type EditorState = { mode: 'add' } | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
+type EditorState =
+  | { mode: 'add'; template?: OfficialMcpTemplate; draft?: WorkspaceMcpServerMeta }
+  | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
 
 export function McpSetting() {
   const { t } = useTranslation();
@@ -87,6 +103,28 @@ export function McpSetting() {
   const [removing, setRemoving] = useState(false);
   const draftId = useRef<McpServerId | undefined>(undefined);
   const [authentication, setAuthentication] = useState<Record<string, McpAuthenticationResult>>({});
+
+  const { cardEntries, customServers } = useMemo(() => {
+    const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
+    const cardEntries = new Map<string, WorkspaceMcpServerMeta>();
+    for (const [templateId, entries] of groups)
+      if (entries[0]) cardEntries.set(templateId, entries[0]);
+    const onCards = new Set([...cardEntries.values()].map((entry) => entry.id));
+    return { cardEntries, customServers: servers.filter((server) => !onCards.has(server.id)) };
+  }, [servers]);
+
+  const machines = useAtomValue(getMachineMetaMapAtom);
+  const ownMachines = useMemo(
+    () =>
+      [...machines.values()]
+        .filter((machine) => user?.id && machine.ownerUserId === user.id)
+        .sort((left, right) => left.name.localeCompare(right.name)),
+    [machines, user?.id]
+  );
+  const ownMachineIds = useMemo(() => ownMachines.map((machine) => machine.id), [ownMachines]);
+  const readinessRows = useMachineFlockRowsByMachineIds(ownMachineIds, {
+    families: ['mcpReadiness'],
+  });
 
   const [toolLists, setToolLists] = useState<
     Record<string, { connection: WorkspaceMcpServerMeta['connection']; state: McpToolListState }>
@@ -212,11 +250,20 @@ export function McpSetting() {
       }
       if (editor?.mode === 'add') {
         capturePostHogEvent(postHog, 'workspace/mcp_created', {
-          source: 'settings',
+          source: editor.template ? 'settings_official' : 'settings',
           transport: entry.transport,
           enabled_by_default: entry.enabledByDefault,
           has_description: Boolean(entry.description),
         });
+        // An OAuth service is only usable after this machine signs in: stay on
+        // the editor so its sign-in section is the next thing on screen.
+        if (
+          editor.template?.authentication === 'oauth' &&
+          entry.connection?.authentication === 'local'
+        ) {
+          setEditor({ mode: 'edit', entry });
+          return;
+        }
       }
       setEditor(null);
       if (entry.connection) void discoverTools(entry);
@@ -249,6 +296,76 @@ export function McpSetting() {
     }
   };
 
+  const localState = (entry: WorkspaceMcpServerMeta): OfficialMcpLocalState => {
+    if (!runtime || !localMachineId) return { kind: 'unavailable' };
+    const auth = authentication[entry.id];
+    if (auth?.status === 'waiting') return { kind: 'waiting' };
+    const listed =
+      JSON.stringify(toolLists[entry.id]?.connection) === JSON.stringify(entry.connection)
+        ? toolLists[entry.id]?.state
+        : undefined;
+    const needsSignIn =
+      auth?.reason === 'oauth_required' ||
+      auth?.reason === 'expired' ||
+      auth?.reason === 'client_required' ||
+      (auth?.status === 'required' && !auth.hasCredentials);
+    if (listed?.status === 'loading') return { kind: 'checking' };
+    if (listed?.status === 'success') return { kind: 'ready', toolCount: listed.tools.length };
+    if (listed?.status === 'error')
+      return needsSignIn ? { kind: 'authorization_required' } : { kind: 'failed' };
+    if (needsSignIn) return { kind: 'authorization_required' };
+    const observed = currentMcpMachineReadiness(
+      entry,
+      getMachineFlockMcpReadiness(readinessRows.get(localMachineId as MachineId) ?? {}).get(
+        entry.id
+      )
+    );
+    if (observed?.state === 'ready') return { kind: 'ready', toolCount: observed.toolCount ?? 0 };
+    if (observed?.state === 'authorization_required') return { kind: 'authorization_required' };
+    return { kind: 'unchecked' };
+  };
+  const cards: OfficialMcpCardModel[] = OFFICIAL_MCP_TEMPLATES.map((template) => {
+    const entry = cardEntries.get(template.id);
+    return {
+      template,
+      ...(entry ? { entry } : {}),
+      local: entry ? localState(entry) : { kind: 'unchecked' },
+      machines: entry
+        ? ownMachines.map((machine) => {
+            const observed = currentMcpMachineReadiness(
+              entry,
+              getMachineFlockMcpReadiness(readinessRows.get(machine.id) ?? {}).get(entry.id)
+            );
+            return {
+              id: machine.id,
+              name: machine.name,
+              state: observed?.state ?? 'unknown',
+              ...(observed?.toolCount !== undefined ? { toolCount: observed.toolCount } : {}),
+            };
+          })
+        : [],
+    };
+  });
+  const addFromTemplate = (template: OfficialMcpTemplate) => {
+    const id = crypto.randomUUID() as McpServerId;
+    const taken = new Set(servers.map((server) => server.name.toLocaleLowerCase()));
+    let name = template.name;
+    for (let index = 2; taken.has(name.toLocaleLowerCase()); index += 1)
+      name = `${template.name} ${index}`;
+    draftId.current = id;
+    setError(undefined);
+    setEditor({
+      mode: 'add',
+      template,
+      draft: createMcpServerFromOfficialTemplate(template, {
+        id,
+        now: getServerNow(),
+        name,
+        ...(user?.id ? { createdBy: user.id } : {}),
+      }),
+    });
+  };
+
   const addLabel = t('settings.mcp.add');
   const addButton = (
     <Button size="small" variant="secondary" onClick={() => openEditor({ mode: 'add' })}>
@@ -268,38 +385,65 @@ export function McpSetting() {
             {t('settings.mcp.syncing')}
           </span>
         ) : null}
-        {servers.length > 0 ? addButton : null}
+        {addButton}
       </SettingsPageActions>
 
-      {servers.length === 0 ? (
-        <SettingsEmptyState
-          title={t('settings.mcp.empty')}
-          description={t('settings.mcp.emptyHint')}
-          action={addButton}
+      <section {...stylex.props(surface.section)}>
+        <header {...stylex.props(surface.sectionHeader)}>
+          <div {...stylex.props(surface.sectionHeading)}>
+            <p {...stylex.props(surface.sectionTitle)}>{t('settings.mcp.official.title')}</p>
+            <p {...stylex.props(surface.sectionDescription)}>
+              {t('settings.mcp.official.description')}
+            </p>
+          </div>
+        </header>
+        <OfficialMcpCatalog
+          cards={cards}
+          onAdd={addFromTemplate}
+          onConfigure={(entry) => openEditor({ mode: 'edit', entry })}
+          onAuthorize={(entry) => openEditor({ mode: 'edit', entry })}
+          onCheck={(entry) => void discoverTools(entry)}
+          onToggleDefault={(entry, enabled) => void toggleDefault(entry, enabled)}
+          onRemove={(entry) => setPendingRemoval(entry)}
         />
-      ) : (
-        <div {...stylex.props(settingsRecordsCard)}>
-          {servers.map((server, index) => (
-            <div key={server.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
-              <McpServerRow
-                toolList={
-                  JSON.stringify(toolLists[server.id]?.connection) ===
-                  JSON.stringify(server.connection)
-                    ? toolLists[server.id]?.state
-                    : undefined
-                }
-                server={server}
-                authentication={authentication[server.id]}
-                onDiscoverTools={() => void discoverTools(server)}
-                canDiscoverTools={Boolean(runtime && localMachineId && server.connection)}
-                onEdit={() => openEditor({ mode: 'edit', entry: server })}
-                onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
-                onRemove={() => setPendingRemoval(server)}
-              />
-            </div>
-          ))}
-        </div>
-      )}
+      </section>
+
+      <section {...stylex.props(surface.section, surface.sectionTitled)}>
+        <header {...stylex.props(surface.sectionHeader)}>
+          <div {...stylex.props(surface.sectionHeading)}>
+            <p {...stylex.props(surface.sectionTitle)}>{t('settings.mcp.custom.title')}</p>
+          </div>
+        </header>
+        {customServers.length === 0 ? (
+          <SettingsEmptyState
+            title={t('settings.mcp.empty')}
+            description={t('settings.mcp.emptyHint')}
+            action={addButton}
+          />
+        ) : (
+          <div {...stylex.props(settingsRecordsCard)}>
+            {customServers.map((server, index) => (
+              <div key={server.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
+                <McpServerRow
+                  toolList={
+                    JSON.stringify(toolLists[server.id]?.connection) ===
+                    JSON.stringify(server.connection)
+                      ? toolLists[server.id]?.state
+                      : undefined
+                  }
+                  server={server}
+                  authentication={authentication[server.id]}
+                  onDiscoverTools={() => void discoverTools(server)}
+                  canDiscoverTools={Boolean(runtime && localMachineId && server.connection)}
+                  onEdit={() => openEditor({ mode: 'edit', entry: server })}
+                  onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
+                  onRemove={() => setPendingRemoval(server)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <Dialog.Root
         open={editor !== null}
@@ -321,12 +465,20 @@ export function McpSetting() {
                 ? t('settings.mcp.editTitle')
                 : t('settings.mcp.addTitle')}
             </Dialog.Title>
-            <Dialog.Description>{t('settings.mcp.dialogDescription')}</Dialog.Description>
+            <Dialog.Description>
+              {shownEditor?.mode === 'add' && shownEditor.template
+                ? officialTemplateHint(t, shownEditor.template)
+                : t('settings.mcp.dialogDescription')}
+            </Dialog.Description>
           </Dialog.Header>
           {shownEditor ? (
             <McpConnectionForm
-              key={shownEditor.mode === 'edit' ? shownEditor.entry.id : 'new'}
-              initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : undefined}
+              key={
+                shownEditor.mode === 'edit'
+                  ? shownEditor.entry.id
+                  : `new:${shownEditor.template?.id ?? ''}`
+              }
+              initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : shownEditor.draft}
               submitting={submitting}
               error={error}
               onSubmit={save}
@@ -399,6 +551,26 @@ export function McpSetting() {
         </AlertDialog.Content>
       </AlertDialog.Root>
     </div>
+  );
+}
+
+function officialTemplateHint(
+  t: ReturnType<typeof useTranslation>['t'],
+  template: OfficialMcpTemplate
+): string {
+  const credential = template.credential;
+  if (template.authentication === 'oauth') return t('settings.mcp.official.hint.oauth');
+  if (credential?.kind === 'bearer')
+    return t('settings.mcp.official.hint.bearer', { variable: credential.environmentVariable });
+  if (credential?.kind === 'header')
+    return t('settings.mcp.official.hint.header', {
+      header: credential.header ?? credential.environmentVariable,
+      variable: credential.environmentVariable,
+    });
+  return t(
+    template.transport === 'stdio'
+      ? 'settings.mcp.official.hint.stdio'
+      : 'settings.mcp.official.hint.none'
   );
 }
 

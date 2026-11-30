@@ -9,6 +9,7 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
   getMachineFlockSorbetStore,
   getSessionLaunchConfigLegacyFields,
@@ -19,6 +20,7 @@ import {
   writeAcpModelConfigOptionsToFlock,
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
+  writeMcpReadinessToFlock,
   writeSorbetStoreMirrorToFlock,
   type AgentConfigMeta,
   type MachineFlockKey,
@@ -32,6 +34,7 @@ import {
   withAgentSessionDefaults,
   type AgentConfigId,
   type LocalProjectId,
+  type McpServerId,
   type MachineId,
   type SessionId,
   type SessionLegacyMetaFields,
@@ -988,5 +991,48 @@ describe('Sorbet store mirror rows', () => {
     const store = getMachineFlockSorbetStore(readMachineFlockRowsFromFlock(flock));
     expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
     expect(JSON.stringify(store.credentials)).not.toContain('synthetic-secret');
+  });
+});
+
+describe('MCP readiness rows', () => {
+  const id = 'mcp-1' as McpServerId;
+  const readiness = (state: 'ready' | 'authorization_required', observedAt: number) => ({
+    v: 1 as const,
+    fingerprint: '0a1b2c3d',
+    state,
+    ...(state === 'ready' ? { toolCount: 3 } : {}),
+    observedAt,
+  });
+
+  it('keeps an unchanged observation and records a changed one', () => {
+    const flock = new FakeMachineFlock();
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1)).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 2), 2)).toBe(false);
+    expect(
+      writeMcpReadinessToFlock(flock, id, readiness('ready', 1 + 60 * 60_000), 1 + 60 * 60_000)
+    ).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3)).toBe(
+      true
+    );
+    const rows = readMachineFlockRowsFromFlock(flock, { families: ['mcpReadiness'] });
+    expect(getMachineFlockMcpReadiness(rows).get(id)).toMatchObject({
+      state: 'authorization_required',
+    });
+  });
+
+  it('drops rows carrying anything beyond the credential-free summary', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.mcpReadiness(id), {
+      ...readiness('ready', 1),
+      authorizationUrl: 'https://issuer.example/authorize',
+    });
+    flock.set(machineFlockKeys.mcpReadiness('mcp-2' as McpServerId), {
+      ...readiness('ready', 1),
+      state: 'signed_in_as_alice',
+    });
+    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock)).size).toBe(0);
+    expect(() =>
+      writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
+    ).toThrow();
   });
 });

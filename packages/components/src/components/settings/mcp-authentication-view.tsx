@@ -22,6 +22,7 @@ export function McpAuthenticationView({
   client,
   onClientChange,
   onAction,
+  callback,
 }: {
   status?: McpAuthenticationResult;
   disabled?: boolean;
@@ -31,6 +32,12 @@ export function McpAuthenticationView({
   client: { id: string; secret: string };
   onClientChange: (value: { id: string; secret: string }) => void;
   onAction: (action: 'authorize' | 'check' | 'cancel' | 'signout') => void;
+  callback?: {
+    value: string;
+    rejected: boolean;
+    onChange: (value: string) => void;
+    onSubmit: () => void;
+  };
 }) {
   const { t } = useTranslation();
   const clientField = useId();
@@ -112,6 +119,43 @@ export function McpAuthenticationView({
           </>
         )}
       </div>
+      {waiting && callback ? (
+        <Field
+          htmlFor={`${clientField}-callback`}
+          label={t('settings.mcp.authentication.callbackLabel')}
+          hint={t(
+            callback.rejected
+              ? 'settings.mcp.authentication.callbackRejected'
+              : 'settings.mcp.authentication.callbackHint'
+          )}
+        >
+          <div {...stylex.props(styles.actions)}>
+            <Input
+              id={`${clientField}-callback`}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="http://127.0.0.1:…/callback?code=…"
+              value={callback.value}
+              onChange={(event) => callback.onChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  callback.onSubmit();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              disabled={busy || !callback.value.trim()}
+              onClick={callback.onSubmit}
+            >
+              {t('settings.mcp.authentication.callbackSubmit')}
+            </Button>
+          </div>
+        </Field>
+      ) : null}
       {httpControls ? (
         <CollapsibleSection title={t('settings.mcp.authentication.client')}>
           <Field htmlFor={`${clientField}-id`} label={t('settings.mcp.authentication.clientId')}>

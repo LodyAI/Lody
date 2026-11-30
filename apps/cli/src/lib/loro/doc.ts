@@ -80,7 +80,10 @@ import {
   resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
   writeSorbetStoreMirrorToFlock,
+  writeMcpReadinessToFlock,
   type SorbetStoreMirror,
+  type McpMachineReadiness,
+  type McpServerId,
   type AcpConfigOptionSummary,
   type AcpCommandSummary,
   type AcpAuthMethodSummary,
@@ -2604,6 +2607,19 @@ export class LoroDocumentManager {
     return await this.machine.writeSorbetStoreMirror(mirror);
   }
 
+  /** Publishes this machine owner's MCP readiness observation to its own Machine Flock. */
+  async writeMcpReadiness(
+    machineId: MachineId,
+    mcpServerId: McpServerId,
+    readiness: McpMachineReadiness
+  ): Promise<boolean> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    return await this.machine.writeMcpReadiness(mcpServerId, readiness);
+  }
+
   private createMachineDocument(machineId: MachineId): MachineDocument {
     return new MachineDocument(this.repo, this.workspaceId, machineId, (reason) => {
       this.markMachineFlockDocDirty(machineId, { reason });
@@ -4794,6 +4810,19 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
    * source of truth, and a write here is only reached from a daemon-side read.
    * Returns whether any row changed.
    */
+  async writeMcpReadiness(
+    mcpServerId: McpServerId,
+    readiness: McpMachineReadiness
+  ): Promise<boolean> {
+    const handle = await this.openMachineFlockDoc();
+    const changed = writeMcpReadinessToFlock(handle.flock, mcpServerId, readiness, getServerNow());
+    if (!changed) return false;
+    await this.repo.flush();
+    if (this.markMachineFlockDirty) this.markMachineFlockDirty('mcp-readiness');
+    else await handle.syncOnce().catch(() => undefined);
+    return true;
+  }
+
   async writeSorbetStoreMirror(mirror: SorbetStoreMirror): Promise<boolean> {
     const handle = await this.openMachineFlockDoc();
     const changed = writeSorbetStoreMirrorToFlock(handle.flock, mirror, getServerNow());

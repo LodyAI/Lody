@@ -3,7 +3,14 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
-import type { McpServerId, WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  getMachineRoomId,
+  type MachineId,
+  type MachineMeta,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -21,6 +28,8 @@ const catalog = vi.hoisted(() => ({
     async () => ({ type: 'mcp/authentication', status: 'unknown', hasCredentials: false })
   ),
   openExternal: vi.fn(async () => true),
+  /** Machines whose Flock reports every current entry as ready with one tool. */
+  readyMachines: new Set<string>(),
 }));
 vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: catalog.openExternal }));
 vi.mock('../src/atoms/runtime', async (importOriginal) => {
@@ -39,6 +48,39 @@ vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalogActions: () => ({ upsert: catalog.upsert, remove: vi.fn() }),
 }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
+vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>();
+  const shared = await import('@lody/shared');
+  return {
+    ...actual,
+    useMachineFlockRowsByMachineIds: (machineIds: readonly string[]) =>
+      new Map(
+        machineIds.map((machineId) => [
+          machineId,
+          catalog.readyMachines.has(machineId)
+            ? Object.fromEntries(
+                catalog.servers.map((server) => {
+                  const key = shared.machineFlockKeys.mcpReadiness(server.id);
+                  return [
+                    shared.serializeMachineFlockKey(key),
+                    {
+                      key,
+                      value: {
+                        v: 1,
+                        fingerprint: shared.mcpConnectionFingerprint(server.connection),
+                        state: 'ready',
+                        toolCount: 1,
+                        observedAt: 1,
+                      },
+                    },
+                  ];
+                })
+              )
+            : {},
+        ])
+      ),
+  };
+});
 
 it.each(['tools', 'empty', 'error'])(
   'only connects the reviewed entry after Save and shows the %s result',
@@ -333,3 +375,161 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
     }
   }
 );
+
+it('adds an official sign-in service from its card and finishes a remote browser sign-in', async () => {
+  await initI18n('en');
+  catalog.openExternal.mockClear();
+  catalog.servers = [];
+  catalog.readyMachines = new Set(['server-box']);
+  const sharedWrites: WorkspaceMcpServerMeta[] = [];
+  const requests: string[] = [];
+  let signedIn = false;
+  catalog.upsert.mockImplementation(async (entry) => {
+    sharedWrites.push(entry);
+    catalog.servers = [entry];
+  });
+  catalog.requestLocalMcpTools.mockImplementation(async () => ({
+    type: 'mcp/tools',
+    tools: signedIn ? [{ name: 'list_issues' }] : [],
+  }));
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    requests.push(request.action);
+    if (request.action === 'authorize')
+      return {
+        type: 'mcp/authentication',
+        status: 'waiting',
+        hasCredentials: false,
+        attemptId: 'attempt-1',
+        authorizationUrl: 'https://issuer.example/authorize?state=s1',
+      };
+    if (request.action === 'complete') {
+      if (request.attemptId !== 'attempt-1' || !request.callbackUrl?.includes('state=s1'))
+        return {
+          type: 'mcp/authentication',
+          status: 'error',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+      signedIn = true;
+      return {
+        type: 'mcp/authentication',
+        status: 'authorized',
+        hasCredentials: true,
+        mode: 'oauth',
+      };
+    }
+    return signedIn
+      ? { type: 'mcp/authentication', status: 'waiting', hasCredentials: false }
+      : {
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+  });
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId('local' as MachineId)]: {
+      id: 'local',
+      name: 'Laptop',
+      ownerUserId: 'owner',
+      protocolCapabilities: { mcpLocalAuthentication: 2 },
+    },
+    [getMachineRoomId('server-box' as MachineId)]: {
+      id: 'server-box',
+      name: 'Build server',
+      ownerUserId: 'owner',
+    },
+    [getMachineRoomId('teammate' as MachineId)]: {
+      id: 'teammate',
+      name: 'Teammate laptop',
+      ownerUserId: 'someone-else',
+    },
+  } as unknown as Record<string, MachineMeta>);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const button = (label: string, scope: ParentNode = document) => {
+    const found = [...scope.querySelectorAll('button')].find((item) => item.textContent === label);
+    if (!found) throw new Error(`Missing ${label}`);
+    return found;
+  };
+  const card = () => {
+    const found = container.querySelector('[data-testid="mcp-official-linear"]');
+    if (!found) throw new Error('Missing Linear card');
+    return found;
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <McpSetting />
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+    expect(container.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
+      10
+    );
+    await act(async () => button('Add', card()).click());
+    const dialog = document.querySelector('[role="dialog"]');
+    if (!dialog) throw new Error('Missing editor');
+    const defaultSwitch = dialog.querySelector<HTMLElement>('[role="switch"]');
+    if (!defaultSwitch) throw new Error('Missing default switch');
+    expect(defaultSwitch.getAttribute('aria-checked')).toBe('false');
+    await act(async () => defaultSwitch.click());
+    await act(async () => {
+      const save = document.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (!save) throw new Error('Missing Save button');
+      save.click();
+    });
+    expect(sharedWrites).toHaveLength(1);
+    expect(sharedWrites[0]).toMatchObject({
+      name: 'Linear',
+      enabledByDefault: true,
+      connection: { transport: 'http', url: 'https://mcp.linear.app/mcp', authentication: 'local' },
+    });
+    expect(catalog.openExternal).not.toHaveBeenCalled();
+    await act(async () => button('Authorize', dialog).click());
+    expect(catalog.openExternal).toHaveBeenCalledWith('https://issuer.example/authorize?state=s1');
+
+    const pasted = document.querySelector<HTMLInputElement>('input[id$="-callback"]');
+    if (!pasted) throw new Error('Missing callback field');
+    const type = async (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+          pasted,
+          value
+        );
+        pasted.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    await type('http://127.0.0.1:41234/callback?code=c&state=other');
+    await act(async () => button('Finish sign-in', dialog).click());
+    expect(document.body.textContent).toContain('not this sign-in');
+    await type('http://127.0.0.1:41234/callback?code=c&state=s1');
+    await act(async () => button('Finish sign-in', dialog).click());
+    expect(requests.filter((action) => action === 'complete')).toHaveLength(2);
+    await act(async () => button('Close').click());
+
+    expect(card().getAttribute('data-added')).toBe('true');
+    expect(card().textContent).toContain('Ready on this machine · 1 tool');
+    expect(card().textContent).toContain('Ready on 1 of 2 of your machines');
+    expect(JSON.stringify(sharedWrites)).not.toContain('state=s1');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+    catalog.readyMachines = new Set();
+  }
+});

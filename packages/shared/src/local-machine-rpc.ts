@@ -516,9 +516,11 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
       .object({
         server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
         requesterUserId: z.string().min(1),
-        action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout']),
+        action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout', 'complete']),
         authentication: McpLocalAuthenticationSchema.optional(),
         attemptId: z.string().max(128).optional(),
+        /** `complete` only: the browser's final redirect URL, or its query string. */
+        callbackUrl: z.string().min(1).max(16_384).optional(),
       })
       .strict(),
   }).strict(),

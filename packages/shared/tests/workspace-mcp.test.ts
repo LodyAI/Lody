@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import type { McpServerId } from '../src/ids';
 import {
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  findOfficialMcpTemplate,
+} from '../src/official-mcp-catalog';
+import { assertPublicMcpServer } from '../src/mcp-authentication';
+import { currentMcpMachineReadiness, mcpConnectionFingerprint } from '../src/mcp-readiness';
+import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
   normalizeMcpServerIdSelection,
@@ -210,5 +217,68 @@ describe('project default selection', () => {
       getProjectMcpKey({ ...github, repoFullName: 'example/repo', branch: 'feature' })
     );
     expect(getProjectMcpKey(github)).not.toBe(getProjectMcpKey(local, 'a'));
+  });
+});
+
+describe('official MCP catalog', () => {
+  it('produces entries every shared writer accepts and recognises them again', () => {
+    for (const template of OFFICIAL_MCP_TEMPLATES) {
+      const entry = createMcpServerFromOfficialTemplate(template, {
+        id: serverId(`official-${template.id}`),
+        now: 1,
+      });
+      expect(() => assertPublicMcpServer(entry)).not.toThrow();
+      expect(entry.enabledByDefault).toBe(false);
+      expect(findOfficialMcpTemplate(entry.connection)?.id).toBe(template.id);
+      // Only OAuth templates need this machine's sign-in before they can start.
+      expect(entry.connection?.authentication === 'local').toBe(
+        template.authentication === 'oauth'
+      );
+    }
+  });
+
+  it('recognises edited endpoints by host, path and package, not by exact text', () => {
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://MCP.LINEAR.APP/mcp/' })?.id
+    ).toBe('linear');
+    expect(
+      findOfficialMcpTemplate({
+        transport: 'http',
+        url: 'https://api.githubcopilot.com/mcp',
+        bearerToken: '${GITHUB_PERSONAL_ACCESS_TOKEN}',
+      })?.id
+    ).toBe('github');
+    expect(
+      findOfficialMcpTemplate({
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@playwright/mcp@0.0.40', '--headless'],
+      })?.id
+    ).toBe('playwright');
+    expect(findOfficialMcpTemplate({ transport: 'http', url: 'http://mcp.linear.app/mcp' })).toBe(
+      undefined
+    );
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'https://mcp.linear.app/other' })
+    ).toBe(undefined);
+  });
+
+  it('only shows a machine observation for the connection it was made with', () => {
+    const entry = createMcpServerFromOfficialTemplate(OFFICIAL_MCP_TEMPLATES[0]!, {
+      id: serverId('a'),
+      now: 1,
+    });
+    const observation = {
+      v: 1 as const,
+      fingerprint: mcpConnectionFingerprint(entry.connection),
+      state: 'ready' as const,
+      observedAt: 1,
+    };
+    expect(currentMcpMachineReadiness(entry, observation)).toBe(observation);
+    const edited = {
+      ...entry,
+      connection: { transport: 'http' as const, url: 'https://mcp.context7.com/mcp?x=1' },
+    };
+    expect(currentMcpMachineReadiness(edited, observation)).toBeUndefined();
   });
 });

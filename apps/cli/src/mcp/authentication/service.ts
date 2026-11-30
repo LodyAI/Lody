@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   Clock,
   Context,
@@ -23,6 +23,7 @@ import {
   McpStoredAuthenticationSchema,
   mcpOAuthChallenge,
   type McpAuthenticationIO,
+  type McpCallback,
   type McpRelayRequest,
   type McpStoredAuthentication,
 } from './io';
@@ -62,6 +63,43 @@ type Attempt = {
   fiber?: Fiber.Fiber<void, never>;
   status: McpAuthenticationResult;
   target: string;
+  /** OAuth `state` this attempt's callback must carry; set once the browser step starts. */
+  state?: string;
+  /** A pasted callback, for a browser that cannot reach this machine's loopback. */
+  pasted: Deferred.Deferred<McpCallback, McpAuthenticationError>;
+};
+
+/**
+ * Reads the redirect a browser landed on (or only its query string) without
+ * trusting anything but `state`, `code`, `iss` and `error`: the attempt's own
+ * state is the authority, exactly as for the loopback listener.
+ */
+export function parsePastedMcpCallback(
+  input: string
+): { state?: string; code?: string; iss?: string; error: boolean } | undefined {
+  const value = input.trim();
+  if (!value || value.length > 16_384) return undefined;
+  let params: URLSearchParams;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      params = new URL(value).searchParams;
+    } catch {
+      return undefined;
+    }
+  } else params = new URLSearchParams(value.replace(/^[^?]*\?/, ''));
+  const code = params.get('code') ?? undefined;
+  const iss = params.get('iss') ?? undefined;
+  return {
+    state: params.get('state') ?? undefined,
+    code: code && code.length <= 4096 ? code : undefined,
+    iss: iss && iss.length <= 2048 ? iss : undefined,
+    error: params.has('error'),
+  };
+}
+const sameSecret = (left: string, right: string) => {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
 };
 
 export class McpAuthentication extends Context.Service<
@@ -80,6 +118,12 @@ export class McpAuthentication extends Context.Service<
     cancel(
       server: WorkspaceMcpServerMeta,
       attemptId?: string
+    ): Effect.Effect<McpAuthenticationResult, McpAuthenticationError>;
+    /** Finish a waiting attempt with the callback URL its browser was sent to. */
+    complete(
+      server: WorkspaceMcpServerMeta,
+      attemptId: string,
+      callbackUrl: string
     ): Effect.Effect<McpAuthenticationResult, McpAuthenticationError>;
     signout(
       server: WorkspaceMcpServerMeta
@@ -316,12 +360,14 @@ export function mcpAuthenticationLayer(options: {
               id: randomBytes(24).toString('hex'),
               target: targetOf(server),
               status: result('waiting'),
+              pasted: yield* Deferred.make<McpCallback, McpAuthenticationError>(),
             };
             attempts.set(keyOf(server), attempt);
             const url = server.connection.url;
             const worker = Effect.scoped(
               Effect.gen(function* () {
                 const state = randomBytes(32).toString('base64url');
+                attempt.state = state;
                 const endpoint = yield* Effect.acquireRelease(
                   external(() => options.io.callback(state)),
                   (acquired) =>
@@ -361,7 +407,11 @@ export function mcpAuthenticationLayer(options: {
                 attempt.status = waiting;
                 remember(server, { ...waiting, authorizationUrl: undefined });
                 yield* Deferred.succeed(ready, waiting);
-                const callback = yield* external((signal) => endpoint.wait(signal));
+                // Whichever arrives first wins; the attempt then ends and closes the other.
+                const callback = yield* Effect.raceFirst(
+                  external((signal) => endpoint.wait(signal)),
+                  Deferred.await(attempt.pasted)
+                );
                 const completed = yield* external((signal) =>
                   options.io.authorize(started.record, {
                     url,
@@ -440,6 +490,31 @@ export function mcpAuthenticationLayer(options: {
           return previous.hasCredentials
             ? previous
             : remember(server, { ...previous, reason: 'cancelled' });
+        });
+      const complete = (server: WorkspaceMcpServerMeta, id: string, callbackUrl: string) =>
+        Effect.gen(function* () {
+          const attempt = attempts.get(keyOf(server));
+          if (!attempt || attempt.id !== id || !attempt.state)
+            return yield* new McpAuthenticationError({ reason: 'cancelled' });
+          const pasted = parsePastedMcpCallback(callbackUrl);
+          if (!pasted?.state || !sameSecret(pasted.state, attempt.state))
+            return yield* new McpAuthenticationError({ reason: 'oauth_required' });
+          if (pasted.error)
+            yield* Deferred.fail(
+              attempt.pasted,
+              new McpAuthenticationError({ reason: 'oauth_required' })
+            );
+          else if (pasted.code)
+            yield* Deferred.succeed(attempt.pasted, {
+              code: pasted.code,
+              ...(pasted.iss ? { iss: pasted.iss } : {}),
+            });
+          else return yield* new McpAuthenticationError({ reason: 'oauth_required' });
+          // The exchange has its own network deadlines; this only bounds the reply.
+          if (attempt.fiber)
+            yield* Fiber.await(attempt.fiber).pipe(Effect.timeout('1 minute'), Effect.ignore);
+          const { authorizationUrl: _url, ...settled } = attempt.status;
+          return settled;
         });
       const signout = (server: WorkspaceMcpServerMeta) =>
         Effect.gen(function* () {
@@ -609,6 +684,7 @@ export function mcpAuthenticationLayer(options: {
         configure,
         authorize,
         cancel,
+        complete,
         signout,
         observe,
         connected,

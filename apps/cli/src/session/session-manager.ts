@@ -54,6 +54,7 @@ import {
   type SessionMeta,
   encodeProjectPreparationProgress,
   isMissingEmail,
+  getServerNow,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
@@ -463,6 +464,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       machineId,
       workspaceId,
       userId: options.cloudPort.identity.userId,
+      onReadiness: (serverId, readiness) => {
+        void workspaceDocument
+          .writeMcpReadiness(machineId, serverId, readiness)
+          .catch((error: unknown) =>
+            this.logger.debug(`MCP readiness publish failed: ${formatErrorMessage(error)}`)
+          );
+      },
+      now: getServerNow,
     });
     this.sessionSandboxFactory =
       options.sessionSandboxFactory ?? createSessionSandboxFactory({ logger: this.logger });

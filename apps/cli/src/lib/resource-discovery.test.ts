@@ -514,4 +514,37 @@ describe('resource discovery across MCP and CLI', () => {
     expect(JSON.stringify(mcp)).not.toContain('synthetic-command');
     expect(JSON.stringify(mcp)).not.toContain('synthetic-secret');
   });
+
+  it('lists the official MCP catalog with the workspace entries made from it, without endpoints', async () => {
+    const servers = [
+      {
+        id: 'linear-entry',
+        name: 'Team Linear',
+        transport: 'http',
+        connection: {
+          transport: 'http',
+          url: 'https://mcp.linear.app/mcp/',
+          authentication: 'local',
+        },
+      } as WorkspaceMcpServerMeta,
+    ];
+    const discovery = new ResourceDiscovery(source({ mcpServers: async () => servers }));
+    const page = await discovery.list('mcp', { source: 'official', limit: 100 });
+    expect(page.items).toHaveLength(10);
+    expect(page.items.find((item) => item.id === 'official:linear')).toMatchObject({
+      name: 'Linear',
+      authentication: 'oauth',
+      workspaceMcpServerIds: ['linear-entry'],
+    });
+    expect(page.items.find((item) => item.id === 'official:github')).toMatchObject({
+      authentication: 'token',
+      workspaceMcpServerIds: [],
+    });
+    expect(JSON.stringify(page)).not.toContain('https://');
+    expect(JSON.stringify(page)).not.toContain('npx');
+    const first = await discovery.list('mcp', { source: 'official', limit: 2 });
+    await expect(discovery.list('mcp', { cursor: first.nextCursor, limit: 2 })).rejects.toThrow(
+      'CURSOR_INVALID'
+    );
+  });
 });

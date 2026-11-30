@@ -223,6 +223,28 @@ lody project list --help
 lody project delete --help
 ```
 
+### MCP 服务器与登录授权
+
+**设置 → MCP** 会在自定义服务器上方以卡片展示 Lody 官方精选的 MCP 服务器。添加后会成为普通的工作区
+服务器，并由你决定新会话是否默认选中它。每张卡片显示本机是否就绪（及工具数量）、是否仍需登录授权或
+令牌，以及在你的几台机器上已就绪。登录授权和令牌只保存在各台机器的系统凭据库中；机器之间只共享不含
+凭据的就绪摘要，绝不共享令牌。
+
+CLI 提供同样的目录，并支持在没有桌面的机器（SSH、容器、远程主机）上登录授权：
+
+```bash
+lody mcp catalog                         # 官方服务器及是否已添加
+lody mcp add --official linear --default # 添加；--default 让新会话默认选中
+lody mcp auth login linear               # 在本机登录授权
+lody mcp auth token github               # 从 stdin 读取并保存令牌（输入时不回显）
+lody mcp auth status                     # 本机所有服务器的状态
+lody mcp auth logout linear              # 删除本机保存的凭据
+```
+
+`lody mcp auth login` 会打印一个可在任意浏览器打开的链接。如果浏览器在另一台电脑上，它最终会停在无法打开的
+`http://127.0.0.1/...` 页面；把这个地址粘贴回终端即可完成授权。每台运行该服务器的机器都需要各自执行一次。
+Agent 可通过 `lody_catalog` 的 `mcp_servers` 动作并传入 `source: "official"` 只读获取同一目录，不含连接值。
+
 ## 创建和更新 Agent 角色
 
 CLI 和 MCP 可以提出新建角色，或修改你拥有的角色。提案会显示在活跃会话的确认卡片中，
