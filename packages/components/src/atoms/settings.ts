@@ -15,12 +15,9 @@ export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
-export const openPrInLodyAtom = atomWithStorage<boolean>(
-  'lody-open-pr-in-lody',
-  true,
-  undefined,
-  { getOnInit: true }
-);
+export const openPrInLodyAtom = atomWithStorage<boolean>('lody-open-pr-in-lody', true, undefined, {
+  getOnInit: true,
+});
 
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
 

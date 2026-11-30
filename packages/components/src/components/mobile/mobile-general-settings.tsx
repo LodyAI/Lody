@@ -735,7 +735,10 @@ export function MobileGeneralSettings() {
                     )}
                   >
                     <Switch
-                      aria-label={t('settings.general.openPrInLody.label', 'Open pull requests in Lody')}
+                      aria-label={t(
+                        'settings.general.openPrInLody.label',
+                        'Open pull requests in Lody'
+                      )}
                       checked={openPrInLody}
                       onCheckedChange={setOpenPrInLody}
                     />
