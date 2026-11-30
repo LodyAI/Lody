@@ -313,6 +313,32 @@ describe('Loro memory restart at the process boundary', () => {
     expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('forcing exit'));
   });
 
+  it('an upgrade joining during the telemetry flush still exits once with its code', async () => {
+    const exits: number[] = [];
+    const telemetry = createDeferred();
+    let flushStarted = false;
+    const controller = createStartShutdownController({
+      signals: [],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {
+        flushStarted = true;
+        await telemetry.promise;
+      },
+      exit: (code) => void exits.push(code),
+      timeoutMs: 60_000,
+    });
+
+    const restart = controller.shutdown({ exitCode: 1, reason: 'Loro WebAssembly memory' });
+    for (let step = 0; step < 10 && !flushStarted; step++) await Promise.resolve();
+    expect(flushStarted).toBe(true);
+    const upgrade = controller.shutdown({ exitCode: 43, reason: 'machine upgrade requested' });
+    telemetry.resolve();
+    await Promise.all([restart, upgrade]);
+
+    expect(exits).toEqual([43]);
+  });
+
   it('keeps an unsupervised foreground process running and admitting turns', async () => {
     issues.length = 0;
     const logger = createTestLogger();

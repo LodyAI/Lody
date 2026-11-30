@@ -81,7 +81,7 @@ export function createStartShutdownController(
     shutdownHandlers.clear();
   };
 
-  const exitAfterTelemetry = async (code: number) => {
+  const exitAfterTelemetry = async (cleanupFailed: boolean) => {
     if (exitRequested) {
       return;
     }
@@ -97,7 +97,8 @@ export function createStartShutdownController(
         exitRequested = true;
         clearShutdownTimeout();
         unregister();
-        options.exit(code);
+        // Read after the flush: a request that joined meanwhile may have set it.
+        options.exit(cleanupFailed ? pendingExitCode || 1 : pendingExitCode);
       }
     }
   };
@@ -162,7 +163,7 @@ export function createStartShutdownController(
           `Shutdown error: ${error instanceof Error ? error.message : 'Unknown error'}`
         );
       } finally {
-        await exitAfterTelemetry(failed ? pendingExitCode || 1 : pendingExitCode);
+        await exitAfterTelemetry(failed);
       }
     })();
     await inFlight;

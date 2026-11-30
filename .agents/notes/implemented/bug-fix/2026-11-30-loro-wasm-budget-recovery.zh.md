@@ -19,7 +19,7 @@ Translation: current
 
 每个进程只请求一次重启，触发条件有三个：恢复发现线性内存已越过上限、每 10 分钟一次的堆采样发现同样情况、或 `tryReclaimGlobalToBudget` 仍然抛错。请求之后恢复仍继续运行。`handleLoroMemoryRestart`（`commands/start-shutdown.ts`）只在有 supervisor 会重新拉起 Worker 时才执行重启，`start.ts` 通过 supervisor 身份判断这一点（daemon runner——systemd 和 launchd 启动的就是它——或 Electron）。前台 `lody start` 没有任何东西会重新拉起它，而 Loro 仍接受能放进已保留页面的操作，所以它记录 `loro_wasm_memory_degraded` 警告并继续运行。有 supervisor 的 Worker 记录 `loro_wasm_memory_restart` 运行时问题，调用 `drainMachineTurnsForRestart`，然后像处理 trap 一样调用 `shutdownController.shutdown`，退出码为 1。排空会关闭进程级 turn 准入闸门（`session/machine-turn-admission.ts`），新 turn 保持待处理，交给下一个进程；`resumeMachineTurns` 不能重新打开它。线性内存越过上限时最多等 5 分钟，因为能放进已保留页面的操作仍会成功；实时堆超限时最多等 30 秒，因为此时每次写入都会被拒绝。之后 shutdown 会停止仍在运行的工作。
 
-关停控制器只在重复收到操作系统信号时立即强制退出；第二个内部请求会加入正在进行的清理。此前，一个等待空闲的远程升级会看到同一个最后的 turn 结束，并在内存重启的清理过程中调用 `shutdown`。那第二次调用在发送 `lody/managed-drained` 之前就强制退出，managed daemon 于是把升级标记为 `blocked`。加入的请求所带的生命周期退出码（例如升级的 43）会替换第一个请求的通用 0 或 1，因为同一次排空后的清理同时服务于两者。
+关停控制器只在重复收到操作系统信号时立即强制退出；第二个内部请求会加入正在进行的清理。此前，一个等待空闲的远程升级会看到同一个最后的 turn 结束，并在内存重启的清理过程中调用 `shutdown`。那第二次调用在发送 `lody/managed-drained` 之前就强制退出，managed daemon 于是把升级标记为 `blocked`。加入的请求所带的生命周期退出码（例如升级的 43）会替换第一个请求的通用 0 或 1，因为同一次排空后的清理同时服务于两者。退出码在进程退出时（遥测刷写之后）才读取，所以在刷写期间加入的请求同样生效。
 
 ## 发现
 
@@ -39,6 +39,6 @@ Translation: current
 
 - `apps/cli/src/lib/loro/wasm-runtime-health.test.ts`：配置的预算、可恢复的全局预算拒绝及其分类、实时堆独立于线性内存收缩、分指标警告。
 - `apps/cli/src/lib/loro/wasm-memory-recovery.test.ts`：回收前在所有工作区清理、evictor 之间的失败隔离、对卡住 evictor 的有界等待、实时堆仍超限时重启且之后恢复继续运行、线性内存越限时重启、突发报告合并，以及 resume 无法重新打开的有界 turn 排空。
-- `apps/cli/src/commands/start.test.ts`：等待空闲的升级加入内存重启，并在清理完成后以 43 退出一次（改动前的强制退出会让它失败）；没有 supervisor 的进程继续运行并接受 turn。
+- `apps/cli/src/commands/start.test.ts`：等待空闲的升级加入内存重启，并在清理完成后以 43 退出一次（改动前的强制退出会让它失败），在遥测刷写期间加入时也一样；没有 supervisor 的进程继续运行并接受 turn。
 - `apps/cli/src/lib/session-gc-manager.test.ts`：任一指标都会触发 2 分钟的清理，处于压力下的清扫会交给进程级恢复。
 - 未验证：真实的 2 GiB 线性内存越限，以及负载下完整的 daemon 排空、升级交接和重启。

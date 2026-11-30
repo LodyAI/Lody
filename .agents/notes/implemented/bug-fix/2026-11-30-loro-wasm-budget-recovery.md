@@ -61,7 +61,9 @@ request joins the cleanup already in flight. Before this, a remote upgrade waiti
 the same last turn finish and called `shutdown` during the memory restart's cleanup. That second
 call forced exit before `lody/managed-drained` was sent, and the managed daemon then marked the
 upgrade `blocked`. A joining request's lifecycle exit code (for example the upgrade's 43) replaces
-a generic 0 or 1 that the first request carried, because one drained cleanup serves both.
+a generic 0 or 1 that the first request carried, because one drained cleanup serves both. The
+exit code is read when the process exits, after the telemetry flush, so a request that joins
+during the flush still counts.
 
 ## Discoveries
 
@@ -103,7 +105,8 @@ a generic 0 or 1 that the first request carried, because one drained cleanup ser
   the linear ceiling, burst coalescing, and the bounded turn
   drain that resume cannot reopen.
 - `apps/cli/src/commands/start.test.ts`: a waiting-for-idle upgrade joins the memory restart
-  and exits once with 43 after cleanup (it fails with the earlier forced exit), and an
+  and exits once with 43 after cleanup (it fails with the earlier forced exit), also when it
+  joins during the telemetry flush, and an
   unsupervised process keeps running and admitting turns.
 - `apps/cli/src/lib/session-gc-manager.test.ts`: either metric triggers the 2-minute pass, and
   a pressured sweep is handed to process-wide recovery.
