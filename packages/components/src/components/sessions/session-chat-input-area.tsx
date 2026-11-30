@@ -19,7 +19,11 @@ import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
-import { snapshotAgentRole, machineSupportsMessageQuotes } from '@lody/shared';
+import {
+  hasAntigravitySkipPermissions,
+  snapshotAgentRole,
+  machineSupportsMessageQuotes,
+} from '@lody/shared';
 import {
   conversationQuoteDraftKey,
   loadConversationQuoteDraft,
@@ -2707,10 +2711,20 @@ export const SessionChatInputArea = memo(
         )
       : undefined;
     const agentConfigs = useAtomValue(getAllAgentConfigAtom);
+    const activeAgentConfig = useMemo(
+      () =>
+        session.agentConfigId
+          ? agentConfigs.find(
+              (config) =>
+                config.id === session.agentConfigId &&
+                (!session.machineId || config.machineId === session.machineId)
+            )
+          : undefined,
+      [agentConfigs, session.agentConfigId, session.machineId]
+    );
+    const skipPermissionsActive = hasAntigravitySkipPermissions(activeAgentConfig);
     const compactPlaceholderName =
-      selectedAgentRoleItem?.role.name ??
-      agentConfigs.find((config) => config.id === session.agentConfigId)?.name ??
-      null;
+      selectedAgentRoleItem?.role.name ?? activeAgentConfig?.name ?? null;
     const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
     const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
     const agentRoleTurnSelection = useMemo<SessionTurnAgentRoleSelection>(
@@ -2817,6 +2831,7 @@ export const SessionChatInputArea = memo(
         onConfigOptionChange={onConfigOptionChange}
         fallbackAgent={{ cliType: session.cliType, agentType: session.agentType }}
         agentRoles={agentRolesProp}
+        skipPermissionsActive={skipPermissionsActive}
       />
     ) : null;
     const desktopAgentMachineIds = useMemo(
@@ -2855,6 +2870,7 @@ export const SessionChatInputArea = memo(
           modeOptions={modeOptions}
           selectedModeId={selectedModeId}
           agentRoles={agentRolesProp}
+          skipPermissionsActive={skipPermissionsActive}
         />
         {selectedAgentRolePinsPermissionMode ? null : (
           <DesktopPermissionModeButton
@@ -2866,6 +2882,7 @@ export const SessionChatInputArea = memo(
             configOptionValues={configOptionValues}
             onConfigOptionChange={onConfigOptionChange}
             permissionDefault={permissionDefault}
+            skipPermissionsActive={skipPermissionsActive}
           />
         )}
       </>

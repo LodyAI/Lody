@@ -7238,6 +7238,7 @@
   "chat.runConfig.permissionDefaultCleared": "新对话将沿用你上次选的权限",
   "chat.runConfig.permissionDefaultSaved": "新对话将默认使用这个权限",
   "chat.runConfig.permissionDefaultFailed": "默认权限保存失败",
+  "chat.runConfig.skipPermissionsNotice": "该 Provider 已开启跳过权限审批，工具调用会自动批准；Plan 模式仍限制修改和命令。",
   "settings.agent.dialog.section.defaultPermission": "默认权限",
   "settings.agent.dialog.defaultPermissionLastUsed": "沿用上次选择",
   "e2ee.access.waitingKey.checkFailed": "暂时无法检查密钥，请检查网络连接后重试。",

@@ -16,8 +16,10 @@ import {
 import { useTranslation } from 'react-i18next';
 import {
   ACP_FAST_MODE_VALUE_ULTRAFAST,
+  ACP_PLAN_PERMISSION_MODE_ID,
   classifyPermissionModeFace,
   getAgentRoleEmoji,
+  hasAntigravitySkipPermissions,
   type AgentConfigCliType,
   type AgentConfigMeta,
   type AgentRole,
@@ -67,7 +69,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { Menu } from '@/ui/menu';
@@ -194,6 +196,30 @@ const styles = stylex.create({
   },
   machineItemMetrics: {
     paddingInlineStart: '24px',
+  },
+  skipPermissionsNotice: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    paddingInline: space[2],
+    paddingBlock: space[1.5],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    whiteSpace: 'normal',
+  },
+  skipPermissionsNoticeGlyph: {
+    marginTop: '2px',
+  },
+  skipPermissionsNoticeText: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  skipPermissionsNoticeTitle: {
+    color: colors.warning,
+    fontWeight: 500,
   },
 });
 
@@ -551,6 +577,7 @@ export type DesktopRunConfigMenuProps = {
    * Omitted, it opens below and flips when there is no room.
    */
   menuSide?: 'top';
+  skipPermissionsActive?: boolean;
 };
 
 export function DesktopRunConfigMenu({
@@ -575,6 +602,7 @@ export function DesktopRunConfigMenu({
   onRecentRunConfigSelect,
   agentRoles,
   menuSide,
+  skipPermissionsActive,
 }: DesktopRunConfigMenuProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -779,9 +807,18 @@ export function DesktopRunConfigMenu({
     // Role already decided it — but "this Role runs with full access" is not a
     // detail, and it is the one value that no longer has a button carrying it.
     const warning = classifyPermissionModeFace(permissionFace.value);
+    const effectiveSkipPermissions =
+      skipPermissionsActive ?? hasAntigravitySkipPermissions(selectedAgentConfig);
+    const isWarningPermission =
+      (warning.kind !== 'hidden' && warning.tone === 'warning') ||
+      (effectiveSkipPermissions && permissionFace.value !== ACP_PLAN_PERMISSION_MODE_ID);
     configFaceParts.push(
-      warning.kind !== 'hidden' && warning.tone === 'warning' ? (
-        <span key="permission" {...stylex.props(surface.faceGroup, surface.faceWarning)}>
+      isWarningPermission ? (
+        <span
+          key="permission"
+          data-permission-warning="true"
+          {...stylex.props(surface.faceGroup, surface.faceWarning)}
+        >
           <ShieldAlert {...stylex.props(surface.glyph14)} aria-hidden="true" />
           {permissionFace.label}
         </span>
@@ -1282,11 +1319,12 @@ function PermissionModeItem({
 
 /* Warning-tone modes (full access / skip permissions) share the amber shield
    with the mobile face; everything else keeps its neutral per-mode icon. */
-function permissionModeIcon(modeId: string | null): ReactNode {
+function permissionModeIcon(modeId: string | null, forceWarning = false): ReactNode {
   const face = classifyPermissionModeFace(modeId);
-  if (face.kind !== 'hidden' && face.tone === 'warning') {
+  if (forceWarning || (face.kind !== 'hidden' && face.tone === 'warning')) {
     return (
       <ShieldAlert
+        data-permission-warning-icon="true"
         {...stylex.props(surface.glyph14, surface.faceWarning)}
         strokeWidth={1.5}
         aria-hidden="true"
@@ -1314,6 +1352,7 @@ export type DesktopPermissionModeButtonProps = {
     value: (source: PermissionDefaultSource) => string | null;
     onChange: (source: PermissionDefaultSource, value: string | null) => void;
   };
+  skipPermissionsActive?: boolean;
 };
 
 export function DesktopPermissionModeButton({
@@ -1326,6 +1365,7 @@ export function DesktopPermissionModeButton({
   disabled = false,
   menuSide,
   permissionDefault,
+  skipPermissionsActive = false,
 }: DesktopPermissionModeButtonProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -1342,7 +1382,16 @@ export function DesktopPermissionModeButton({
   );
   const { options, value, label, source } = face;
   const controlLabel = permissionModeControlLabel(face, t);
-  const ariaLabel = label ? `${controlLabel}: ${label}` : controlLabel;
+  const skipPermissionsLabel = t(
+    'settings.agent.dialog.antigravitySkipPermissions.label',
+    'Skip permission requests'
+  );
+  const baseAriaLabel = label ? `${controlLabel}: ${label}` : controlLabel;
+  const ariaLabel = skipPermissionsActive
+    ? `${baseAriaLabel} (${skipPermissionsLabel})`
+    : baseAriaLabel;
+  const isPlanMode = value === ACP_PLAN_PERMISSION_MODE_ID;
+  const warningByProvider = skipPermissionsActive && !isPlanMode;
 
   if (options.length === 0) return null;
 
@@ -1366,7 +1415,9 @@ export function DesktopPermissionModeButton({
         className={iconOnlyTriggerClassName}
         render={<button type="button" />}
       >
-        <span {...stylex.props(surface.glyph)}>{permissionModeIcon(value ?? null)}</span>
+        <span {...stylex.props(surface.glyph)}>
+          {permissionModeIcon(value ?? null, warningByProvider)}
+        </span>
       </Menu.Trigger>
       <Menu.Content
         align="start"
@@ -1376,6 +1427,37 @@ export function DesktopPermissionModeButton({
         {...menuSideProps(menuSide)}
       >
         <div {...stylex.props(surface.menuList)}>
+          {skipPermissionsActive ? (
+            <>
+              <div
+                role="note"
+                data-testid="skip-permissions-notice"
+                {...stylex.props(styles.skipPermissionsNotice)}
+              >
+                <ShieldAlert
+                  {...stylex.props(
+                    surface.glyph14,
+                    surface.faceWarning,
+                    styles.skipPermissionsNoticeGlyph
+                  )}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+                <div {...stylex.props(styles.skipPermissionsNoticeText)}>
+                  <span {...stylex.props(styles.skipPermissionsNoticeTitle)}>
+                    {skipPermissionsLabel}
+                  </span>
+                  <span>
+                    {t(
+                      'chat.runConfig.skipPermissionsNotice',
+                      'Provider skips permission prompts. Plan mode still restricts edits and commands.'
+                    )}
+                  </span>
+                </div>
+              </div>
+              <Menu.Separator />
+            </>
+          ) : null}
           {options.map((opt) => (
             <PermissionModeItem
               key={opt.value}

@@ -236,6 +236,47 @@ describe('ProviderRow reauthentication', () => {
     expect(store.getState().status).toBe('ready');
     expect(document.body.textContent).toContain('No reset forecast right now.');
   });
+
+  it('shows a skip-permissions indicator only for builtin Antigravity configs with the flag enabled', async () => {
+    const enabledConfig: AgentConfigMeta = {
+      ...makeConfig({ cliType: 'builtin', agentType: 'antigravity' }),
+      runtimeOverrides: { antigravitySkipPermissions: true },
+    };
+    await renderConfig(enabledConfig);
+    expect(
+      container.querySelector('[data-testid="provider-skip-permissions-indicator"]')?.textContent
+    ).toContain('Skip permission requests');
+
+    await act(async () => {
+      root.render(
+        <ProviderRow
+          config={enabledConfig}
+          machine={machine}
+          variant="list"
+          onEdit={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      );
+    });
+    expect(
+      container.querySelector('[data-testid="provider-skip-permissions-indicator"]')?.textContent
+    ).toContain('Skip permission requests');
+
+    await renderConfig(makeConfig({ cliType: 'builtin', agentType: 'antigravity' }));
+    expect(container.querySelector('[data-testid="provider-skip-permissions-indicator"]')).toBeNull();
+
+    await renderConfig({
+      ...makeConfig({ cliType: 'builtin', agentType: 'claude' }),
+      runtimeOverrides: { antigravitySkipPermissions: true },
+    });
+    expect(container.querySelector('[data-testid="provider-skip-permissions-indicator"]')).toBeNull();
+
+    await renderConfig({
+      ...makeConfig({ cliType: 'registry', agentType: 'antigravity-acp' }),
+      runtimeOverrides: { antigravitySkipPermissions: true },
+    });
+    expect(container.querySelector('[data-testid="provider-skip-permissions-indicator"]')).toBeNull();
+  });
 });
 
 describe('ProviderRow model option refresh', () => {
