@@ -1,6 +1,7 @@
-import type {
-  LocalSessionControlRequest,
-  LocalSessionControlResponse,
+import {
+  SESSION_HISTORY_READ_MAX_PAGE,
+  type LocalSessionControlRequest,
+  type LocalSessionControlResponse,
   MachineId,
   PermissionOutcome,
   RoostHistorySyncState,
@@ -1625,9 +1626,20 @@ const createRoostSessionDataFactoryFromTransport =
       readRange,
       readDirectory,
       readLatestDirectoryPage: async (limit) =>
-        (await readDirectorySnapshot({ kind: 'readLatestPage', limit })).page,
+        (
+          await readDirectorySnapshot({
+            kind: 'readLatestPage',
+            limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+          })
+        ).page,
       readOlderDirectoryPage: async (cursor, limit) =>
-        (await readDirectorySnapshot({ kind: 'readOlderPage', cursor, limit })).page,
+        (
+          await readDirectorySnapshot({
+            kind: 'readOlderPage',
+            cursor,
+            limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+          })
+        ).page,
       readAll: async () => {
         const head = await canReadCache();
         if (head?.start === 0) {

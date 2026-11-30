@@ -10,6 +10,7 @@ import {
 } from '@lody/shared';
 import {
   createLoroSessionData,
+  createRoostDirectoryRow,
   setFieldTo,
   type LoroSessionData,
   type SessionDataChangeListener,
@@ -508,6 +509,8 @@ describe.each(backends)('createConversationViewFromReader over $name', (backend)
     const { view, idle, mutateHistory } = harness;
     try {
       await settle(idle, view);
+      const directory = view.acquireDirectory!();
+      await directory.ready;
       const captured = Array.from({ length: 8 }, (_, i) => view.index(i)!.id);
       const range = view.acquireRange(0, 8);
       await range.ready;
@@ -532,6 +535,7 @@ describe.each(backends)('createConversationViewFromReader over $name', (backend)
       for (let i = 0; i < view.turnCount; i += 1) if (view.isHydrated(i)) hydrated += 1;
       expect(hydrated).toBeLessThanOrEqual(6);
       expect(view.isHydrated(view.turnCount - 1)).toBe(true);
+      directory.release();
       view.dispose();
     } finally {
       harness.teardown();
@@ -682,6 +686,100 @@ describe.each(backends)('createConversationViewFromReader over $name', (backend)
  * the asserted behavior is "the display cache must not be worse than the raw
  * view", not new product behavior.
  */
+describe('createConversationViewFromReader over a paged reader', () => {
+  /** A paged backend of `total` turns that serves only bounded pages and turns. */
+  const pagedReader = (initial: number) => {
+    let total = initial;
+    let listener: SessionDataChangeListener | undefined;
+    const row = (position: number) => ({
+      metadataVersion: 1 as const,
+      position,
+      state: 'ready' as const,
+      turnId: `t-${position}`,
+      scalars: { id: `t-${position}`, role: position % 2 ? 'assistant' : 'user', timestamp: '' },
+    });
+    const page = (end: number, limit: number) => {
+      const start = Math.max(0, end - limit);
+      return {
+        startPosition: start,
+        totalCount: total,
+        rows: Array.from({ length: end - start }, (_, i) => row(start + i)),
+        hasMoreOlder: start > 0,
+        cursor: start > 0 ? String(start) : null,
+      };
+    };
+    const turn = (id: string) => ({
+      state: 'ready' as const,
+      turn: { id, role: 'user', timestamp: '', items: [], fileDiff: [] } as unknown as SessionTurn,
+    });
+    const reader = {
+      count: () => total,
+      readAt: (position: number) => turn(`t-${position}`),
+      readTurn: (id: string) => turn(id),
+      readRange: () => [],
+      readDirectory: (from: number, to: number) =>
+        Array.from({ length: Math.max(0, Math.min(to, total) - from) }, (_, i) => row(from + i)),
+      readAll: () => [],
+      readTurnOutput: () => [],
+      readLatestDirectoryPage: async (limit: number) => page(total, limit),
+      readOlderDirectoryPage: async (cursor: string, limit: number) => page(Number(cursor), limit),
+      observe: (next: SessionDataChangeListener) => {
+        listener = next;
+        return { initial: Promise.resolve([]), unsubscribe() {} };
+      },
+    } as unknown as SessionHistoryReader;
+    return {
+      reader,
+      append() {
+        total += 1;
+        listener?.({ kind: 'structure', from: total - 1, to: total });
+      },
+    };
+  };
+
+  it('opens and follows a 50-million-turn history by allocating only the loaded window', async () => {
+    const backend = pagedReader(50_000_000);
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(backend.reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    try {
+      await settle(idle, view);
+      expect(view.turnCount).toBe(50_000_000);
+      expect(view.loadedFrom).toBe(50_000_000 - 40);
+      expect(view.index(view.turnCount - 1)?.id).toBe('t-49999999');
+      expect(view.isHydrated(view.turnCount - 1)).toBe(true);
+      const sentinel = view.index(7)!;
+      expect(view.index(7)).toBe(sentinel);
+      expect(view.indexOf(sentinel.id)).toBe(7);
+      expect(view.indexOf('t-7')).toBe(-1);
+      const kept = view.index(view.turnCount - 3);
+
+      backend.append();
+      await flush();
+      idle.runAll();
+      await flush();
+      expect(view.turnCount).toBe(50_000_001);
+      expect(view.index(50_000_000)?.id).toBe('t-50000000');
+      expect(view.index(view.turnCount - 4)).toBe(kept);
+
+      const range = view.acquireRange(0, view.turnCount);
+      try {
+        await range.ready;
+        expect(view.isHydrated(view.loadedFrom!)).toBe(true);
+        expect(view.isHydrated(7)).toBe(false);
+      } finally {
+        range.release();
+      }
+    } finally {
+      view.dispose();
+    }
+  }, 30_000);
+});
+
 describe('createConversationViewFromReader audit regressions', () => {
   const checkpoint = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -912,6 +1010,96 @@ describe('createConversationViewFromReader audit regressions', () => {
     }
   });
 
+  it('an append racing a tail edit re-keys from the edit, keeping the earlier paged rows', async () => {
+    const original = buildFixtureHistory(150);
+    const doc = buildSessionDoc(original);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    let block = false;
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const started = new Promise<void>((resolve) => (entered = resolve));
+    const reader: SessionHistoryReader = {
+      ...data.history,
+      count: async () => {
+        if (block) {
+          block = false;
+          entered();
+          await gate;
+        }
+        return data.history.count();
+      },
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    try {
+      await settle(idle, view);
+      const directory = view.acquireDirectory!();
+      await directory.ready;
+      expect(view.loadedFrom).toBe(0);
+      const early = Array.from({ length: 200 }, (_, i) => view.index(i));
+      const tailId = original[original.length - 1]!.id;
+      block = true;
+      await writeStoredField(data, tailId, 'finished', setFieldTo(false));
+      await started;
+      doc.getList('history').push({ ...original[0], id: 'appended' } as never);
+      doc.commit();
+      await flushReaderChanges();
+      release();
+      await checkpoint();
+      await checkpoint();
+      expect(view.turnCount).toBe(original.length + 1);
+      expect(view.index(original.length)?.id).toBe('appended');
+      expect(Array.from({ length: 200 }, (_, i) => view.index(i))).toEqual(early);
+      expect(Array.from({ length: 200 }, (_, i) => view.index(i) === early[i])).not.toContain(
+        false
+      );
+      directory.release();
+    } finally {
+      release();
+      view.dispose();
+      doc.free();
+    }
+  });
+
+  it('announces an append on a loaded paged history from the append, not from the start', async () => {
+    const original = buildFixtureHistory(150);
+    const doc = buildSessionDoc(original);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    try {
+      await settle(idle, view);
+      const directory = view.acquireDirectory!();
+      await directory.ready;
+      expect(view.loadedFrom).toBe(0);
+      const structures: { from?: number; to?: number }[] = [];
+      view.subscribe((change) => {
+        if (change.kind === 'structure') structures.push({ from: change.from, to: change.to });
+      });
+      doc.getList('history').push({ ...original[0], id: 'appended' } as never);
+      doc.commit();
+      await flushReaderChanges();
+      await vi.waitFor(() => expect(view.turnCount).toBe(original.length + 1));
+      expect(structures.length).toBeGreaterThan(0);
+      for (const change of structures) expect(change.from).toBe(original.length);
+      directory.release();
+    } finally {
+      view.dispose();
+      doc.free();
+    }
+  });
+
   it('a leased body read is invalidated by a streaming text update with unchanged index scalars', async () => {
     // 71 neighbor: a body-only edit (same item count, same scalars) must
     // invalidate the pending read by the event's identity, not by comparing the
@@ -1085,5 +1273,577 @@ it('keeps child bodies out of display hydration while full reads and opened run 
   } finally {
     view.dispose();
     data.dispose();
+  }
+});
+
+it('commits tail hydration, version bump, and structure events when loadOlder races a structural flush', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const appendedId = 'race-appended';
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === appendedId && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    expect(view.turnCount).toBe(60);
+    expect(view.loadedFrom).toBe(20);
+
+    writer.append({
+      id: appendedId,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'appended during loadOlder race' }],
+      fileDiff: [],
+    });
+    doc.commit();
+    await entered.promise;
+
+    expect(await view.loadOlder!()).toBe(true);
+    expect(view.loadedFrom).toBe(0);
+    const versionAfterLoadOlder = view.version;
+    const structureEvents: Array<{ from: number; to: number }> = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+    });
+
+    release.resolve();
+    for (let i = 0; i < 200 && !view.isHydrated(60); i += 1) await Promise.resolve();
+    await flush();
+    unsubscribe();
+
+    expect(view.isHydrated(60)).toBe(true);
+    expect(view.turn(60)?.id).toBe(appendedId);
+    expect(view.version).toBeGreaterThan(versionAfterLoadOlder);
+    expect(structureEvents.some((event) => event.from <= 60 && event.to >= 61)).toBe(true);
+  } finally {
+    release.resolve();
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it('preserves hydrated survivor replacement and structure events across back-to-back paged flushes', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(25));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const survivorPos = 20;
+  const survivorId = (await data.history.readAt(survivorPos)).state === 'ready' ? 'u-10' : '';
+  const flush1Tail = 'flush-1-tail';
+  const flush2Tail = 'flush-2-tail';
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === flush1Tail && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  let pin: ReturnType<ConversationView['acquireRange']> | undefined;
+  try {
+    await settle(idle, view);
+    expect(view.index(survivorPos)?.id).toBe(survivorId);
+    pin = view.acquireRange(survivorPos, survivorPos + 1);
+    await pin.ready;
+    expect(view.isHydrated(survivorPos)).toBe(true);
+
+    const structureEvents: Array<{ from: number; to: number }> = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+    });
+
+    writer.updateEntry(survivorId, (entry) => ({
+      ...entry,
+      items: [{ type: 'text', text: 'updated-in-flush-1' }],
+    }));
+    writer.append({
+      id: flush1Tail,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'flush 1 tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+    await entered.promise;
+
+    writer.append({
+      id: flush2Tail,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'flush 2 tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+
+    release.resolve();
+    for (let i = 0; i < 400 && view.turnCount < 52; i += 1) await Promise.resolve();
+    await flush();
+    for (
+      let i = 0;
+      i < 400 &&
+      (view.turn(survivorPos)?.items[0] as { text?: string } | undefined)?.text !==
+        'updated-in-flush-1';
+      i += 1
+    ) {
+      await Promise.resolve();
+    }
+    unsubscribe();
+
+    expect(view.turnCount).toBe(52);
+    expect(view.turn(survivorPos)?.items[0]).toEqual({
+      type: 'text',
+      text: 'updated-in-flush-1',
+    });
+    expect(structureEvents.some((event) => event.from <= survivorPos)).toBe(true);
+  } finally {
+    release.resolve();
+    pin?.release();
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it('bumps version and emits changed when initial eager tail hydration finishes after buildInitial', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(3));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    if (turnId === 'a-2' && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return readForDisplay(turnId);
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await entered.promise;
+    expect(view.directoryReady).toBe(true);
+    expect(view.turnCount).toBe(6);
+    expect(view.isHydrated(5)).toBe(false);
+    const versionBeforeHydration = view.version;
+    const changedIds: string[] = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'changed') changedIds.push(...change.ids);
+    });
+    release.resolve();
+    for (let i = 0; i < 200 && !view.isHydrated(5); i += 1) await Promise.resolve();
+    await flush();
+    unsubscribe();
+    expect(view.isHydrated(5)).toBe(true);
+    expect(view.version).toBeGreaterThan(versionBeforeHydration);
+    expect(changedIds).toContain('a-2');
+    expect(view.index(5)?.itemCount).toBeGreaterThan(0);
+  } finally {
+    release.resolve();
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it.each(['paged', 'non-paged'] as const)(
+  'commits directory updates and retries tail hydration without unhandled rejection on tail read failure (%s)',
+  async (mode) => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const doc = buildSessionDoc(buildFixtureHistory(5));
+    const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+    const writer = createHistoryWriter(doc);
+    const base = data.history;
+    let failTail = false;
+    const failingId = 'failing-tail';
+    const reader: SessionHistoryReader = {
+      count: () => base.count(),
+      readAt: (position) => base.readAt(position),
+      readTurn: async (turnId) => {
+        if (turnId === failingId && failTail) throw new Error('transient tail body error');
+        return base.readTurn(turnId);
+      },
+      readRange: (from, to) => base.readRange(from, to),
+      readDirectory: (from, to) => base.readDirectory(from, to),
+      ...(mode === 'paged'
+        ? {
+            readLatestDirectoryPage: (limit: number) => base.readLatestDirectoryPage!(limit),
+            readOlderDirectoryPage: (cursor: string, limit: number) =>
+              base.readOlderDirectoryPage!(cursor, limit),
+          }
+        : {}),
+      readAll: () => base.readAll(),
+      readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+      observe: (listener) => base.observe(listener),
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 8,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    let pin: ReturnType<ConversationView['acquireRange']> | undefined;
+    try {
+      for (let i = 0; i < 200 && !view.directoryReady; i += 1) await Promise.resolve();
+      idle.runAll();
+      await view.ready;
+      pin = view.acquireRange(2, 3);
+      await pin.ready;
+      expect(view.isHydrated(2)).toBe(true);
+
+      const versionBefore = view.version;
+      const structureEvents: Array<{ from: number; to: number }> = [];
+      const unsubscribe = view.subscribe((change) => {
+        if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+      });
+
+      failTail = true;
+      writer.updateEntry('u-1', (entry) => ({
+        ...entry,
+        items: [{ type: 'text', text: 'survivor-refreshed-despite-tail-error' }],
+      }));
+      writer.append({
+        id: failingId,
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'recovered tail' }],
+        fileDiff: [],
+      });
+      doc.commit();
+
+      for (let i = 0; i < 200 && structureEvents.length === 0; i += 1) await Promise.resolve();
+      unsubscribe();
+      expect(unhandled).toEqual([]);
+      expect(view.turnCount).toBe(11);
+      expect(view.version).toBeGreaterThan(versionBefore);
+      expect(structureEvents.length).toBeGreaterThan(0);
+      expect(view.turn(2)?.items[0]).toEqual({
+        type: 'text',
+        text: 'survivor-refreshed-despite-tail-error',
+      });
+      expect(view.isHydrated(10)).toBe(false);
+
+      failTail = false;
+      await vi.advanceTimersByTimeAsync(50);
+      idle.runAll();
+      for (let i = 0; i < 200 && !view.isHydrated(10); i += 1) await Promise.resolve();
+      expect(view.isHydrated(10)).toBe(true);
+      expect(view.turn(10)?.id).toBe(failingId);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      pin?.release();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
+    }
+  }
+);
+
+it('recovers full >40-turn history on a non-paged reader after an initial open failure', async () => {
+  vi.useFakeTimers();
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const base = data.history;
+  let failInitial = true;
+  const reader: SessionHistoryReader = {
+    count: () => base.count(),
+    readAt: (position) => base.readAt(position),
+    readTurn: (turnId) => base.readTurn(turnId),
+    readRange: (from, to) => base.readRange(from, to),
+    readDirectory: (from, to) => base.readDirectory(from, to),
+    readAll: () => base.readAll(),
+    readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+    observe: (listener) => {
+      const obs = base.observe(listener);
+      return {
+        initial: failInitial
+          ? ((failInitial = false), Promise.reject(new Error('transient non-paged open failure')))
+          : obs.initial,
+        unsubscribe: obs.unsubscribe,
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await view.ready;
+    expect(view.directoryReady).toBe(false);
+    expect(view.turnCount).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(50);
+    for (let i = 0; i < 200 && view.turnCount < 60; i += 1) await Promise.resolve();
+    idle.runAll();
+    expect(view.directoryReady).toBe(true);
+    expect(view.turnCount).toBe(60);
+    expect(view.index(59)?.id).toBe('a-29');
+  } finally {
+    view.dispose();
+    data.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('replays changes queued across observation.initial and eager hydration in FIFO order on a non-paged reader', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  const doc = buildSessionDoc(buildFixtureHistory(2));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const base = data.history;
+  const initialGate = Promise.withResolvers<void>();
+  const hydrateEntered = Promise.withResolvers<void>();
+  const hydrateRelease = Promise.withResolvers<void>();
+  let gateHydrate = true;
+  const reader: SessionHistoryReader = {
+    count: () => base.count(),
+    readAt: (position) => base.readAt(position),
+    readTurn: async (turnId) => {
+      if (turnId === 'a-1' && gateHydrate) {
+        gateHydrate = false;
+        hydrateEntered.resolve();
+        await hydrateRelease.promise;
+      }
+      return base.readTurn(turnId);
+    },
+    readRange: (from, to) => base.readRange(from, to),
+    readDirectory: (from, to) => base.readDirectory(from, to),
+    readAll: () => base.readAll(),
+    readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+    observe: (listener) => {
+      const obs = base.observe(listener);
+      const snapshot = obs.initial;
+      return {
+        initial: initialGate.promise.then(() => snapshot),
+        unsubscribe: obs.unsubscribe,
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 1,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    doc.getList('history').insert(0, {
+      id: 'head-insert',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'head' }],
+      fileDiff: [],
+    } as never);
+    doc.commit();
+    initialGate.resolve();
+    await hydrateEntered.promise;
+
+    writer.append({
+      id: 'tail-append',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+
+    hydrateRelease.resolve();
+    for (let i = 0; i < 400 && view.turnCount < 6; i += 1) await Promise.resolve();
+    await flush();
+    expect(unhandled).toEqual([]);
+    expect(view.turnCount).toBe(6);
+    expect(Array.from({ length: 6 }, (_, i) => view.index(i)?.id)).toEqual([
+      'head-insert',
+      'u-0',
+      'a-0',
+      'u-1',
+      'a-1',
+      'tail-append',
+    ]);
+  } finally {
+    initialGate.resolve();
+    hydrateRelease.resolve();
+    process.off('unhandledRejection', onUnhandled);
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it('truncates ghost turns when a non-paged reader shrinks below a content notification position', async () => {
+  const turns = buildFixtureHistory(3).slice(0, 5);
+  let live = [...turns];
+  let notify: SessionDataChangeListener | undefined;
+  const reader: SessionHistoryReader = {
+    count: () => live.length,
+    readAt: (position) =>
+      live[position] ? { state: 'ready', turn: live[position] as never } : { state: 'missing' },
+    readTurn: (turnId) => {
+      const turn = live.find((entry) => entry.id === turnId);
+      return turn ? { state: 'ready', turn: turn as never } : { state: 'missing' };
+    },
+    readRange: (from, to) =>
+      live.slice(from, to).map((turn) => ({ state: 'ready' as const, turn: turn as never })),
+    readDirectory: (from, to) =>
+      live
+        .slice(from, to)
+        .map((turn, offset) => createRoostDirectoryRow(from + offset, turn as never)),
+    readAll: () => live as never,
+    readTurnOutput: () => [],
+    observe: (listener) => {
+      notify = listener;
+      return {
+        initial: Promise.resolve(
+          live.map((turn, position) => createRoostDirectoryRow(position, turn as never))
+        ),
+        unsubscribe: () => {
+          notify = undefined;
+        },
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    expect(view.turnCount).toBe(5);
+    live = live.slice(0, 2);
+    notify?.({ kind: 'changed', ids: [turns[4]!.id] });
+    for (let i = 0; i < 200 && view.turnCount > 2; i += 1) await Promise.resolve();
+    await flush();
+    expect(view.turnCount).toBe(2);
+    expect(Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id)).toEqual([
+      turns[0]!.id,
+      turns[1]!.id,
+    ]);
+    expect(view.indexOf(turns[3]!.id)).toBe(-1);
+  } finally {
+    view.dispose();
+  }
+});
+
+it('holds acquireDirectory behind recovery tail hydration so loadOlder and lease.ready wait for directoryReady', async () => {
+  vi.useFakeTimers();
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const readLatest = data.history.readLatestDirectoryPage!.bind(data.history);
+  const readOlder = data.history.readOlderDirectoryPage!.bind(data.history);
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let failInitial = true;
+  let olderReads = 0;
+  const tailEntered = Promise.withResolvers<void>();
+  const tailRelease = Promise.withResolvers<void>();
+  let gateTail = true;
+  data.history.readLatestDirectoryPage = async (limit) => {
+    if (failInitial) {
+      failInitial = false;
+      throw new Error('initial page failed');
+    }
+    return readLatest(limit);
+  };
+  data.history.readOlderDirectoryPage = async (cursor, limit) => {
+    olderReads += 1;
+    return readOlder(cursor, limit);
+  };
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === 'a-29' && gateTail) {
+      gateTail = false;
+      tailEntered.resolve();
+      await tailRelease.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  const lease = view.acquireDirectory!();
+  let leaseSettled = false;
+  void lease.ready.then(() => {
+    leaseSettled = true;
+  });
+  try {
+    await view.ready;
+    expect(view.directoryReady).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(50);
+    await tailEntered.promise;
+    for (let i = 0; i < 30; i += 1) await Promise.resolve();
+    expect(view.directoryReady).toBe(false);
+    expect(olderReads).toBe(0);
+    expect(leaseSettled).toBe(false);
+
+    tailRelease.resolve();
+    await lease.ready;
+    expect(view.directoryReady).toBe(true);
+    expect(view.loadedFrom).toBe(0);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(olderReads).toBeGreaterThan(0);
+    expect(leaseSettled).toBe(true);
+  } finally {
+    tailRelease.resolve();
+    lease.release();
+    view.dispose();
+    data.dispose();
+    vi.useRealTimers();
   }
 });

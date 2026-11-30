@@ -21,6 +21,7 @@ import {
   type ReadPage,
 } from '@loro-dev/roost/sync';
 import {
+  SESSION_HISTORY_READ_MAX_PAGE,
   roostCloudHistoryStreamId,
   ROOST_HISTORY_BUCKET_ID,
   roostHistorySourceId,
@@ -960,11 +961,15 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
     input: { latest?: boolean; before?: ActiveBranchPageCursor; limit: number },
     exclusive = false
   ): Promise<SessionHistoryDirectoryPage> => {
+    const boundedInput =
+      input.limit > SESSION_HISTORY_READ_MAX_PAGE
+        ? { ...input, limit: SESSION_HISTORY_READ_MAX_PAGE }
+        : input;
     const readRemote = <T>(operation: () => Promise<T>) =>
       exclusive ? operation() : network(replica, operation);
     for (;;) {
       assertLive();
-      const result = await replica.history.readActiveBranchPage(options.sessionId, input);
+      const result = await replica.history.readActiveBranchPage(options.sessionId, boundedInput);
       if (result.complete && (result.state.revision > 0n || replica.meta.reachedStart)) {
         schedule();
         return remember(replica, result);

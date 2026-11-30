@@ -75,6 +75,15 @@ export type CreateConversationViewFromReaderOptions = {
 /** Item budget for deferred tail hydration. */
 const IDLE_CHUNK_ITEMS = 1_200;
 const DIRECTORY_PAGE_SIZE = 40;
+/**
+ * Older pages a whole-directory lease reads, doubling per page up to the cap.
+ * Each applied page is a structural change every whole-conversation consumer
+ * re-renders in full, so a lease walking a long history in fixed small pages
+ * costs quadratic work; doubling keeps it to a logarithmic number of changes.
+ * The reader bounds bytes on its own side.
+ */
+const DIRECTORY_LEASE_FIRST_PAGE = 500;
+const DIRECTORY_LEASE_MAX_PAGE = 8_000;
 const unloadedTurnId = (position: number): string => `${UNLOADED_TURN_PREFIX}${position}`;
 
 /** Sentinel: the change carried no `to`, so the whole directory is re-read. */
@@ -98,6 +107,10 @@ const phantomRow = (position: number): TurnIndexRow => ({
   itemCount: 0,
   planCount: 0,
 });
+
+/** The id a directory entry's row will carry, without building the row. */
+const idOfEntry = (entry: SessionDirectoryRow): string =>
+  entry.state === 'ready' && entry.scalars ? entry.scalars.id : `invalid-turn:${entry.position}`;
 
 const unloadedRow = (position: number): TurnIndexRow => ({
   ...phantomRow(position),
@@ -155,9 +168,29 @@ export function createConversationViewFromReader(
   const now = options.now ?? Date.now;
   let lastUpdateAt: number | null = null;
 
-  /** Position-aligned with the raw directory; every row owns an id. */
+  /**
+   * Position-aligned with the raw directory. A paged view leaves unloaded
+   * positions as holes: only loaded rows are allocated, and `rowAt`/`idAt`
+   * answer a hole with its sentinel. Nothing proportional to the whole
+   * conversation is built per page.
+   */
   let rows: TurnIndexRow[] = [];
   let ids: string[] = [];
+  /** Sentinel rows handed out for holes, so a position keeps one identity. */
+  const sentinels = new Map<number, TurnIndexRow>();
+  const rowAt = (position: number): TurnIndexRow | undefined => {
+    if (position < 0 || position >= ids.length) return undefined;
+    const row = rows[position];
+    if (row) return row;
+    let sentinel = sentinels.get(position);
+    if (!sentinel) sentinels.set(position, (sentinel = unloadedRow(position)));
+    return sentinel;
+  };
+  /** Loaded positions of a paged view, ascending; every position otherwise. */
+  const loadedPositions = (): number[] =>
+    pagedReader
+      ? [...pagedDirectoryRows.keys()].sort((a, b) => a - b)
+      : Array.from({ length: ids.length }, (_, index) => index);
   const pagedReader =
     reader.readLatestDirectoryPage && reader.readOlderDirectoryPage
       ? {
@@ -171,7 +204,24 @@ export function createConversationViewFromReader(
   let hasMoreOlder = false;
   let olderPageRequest: Promise<boolean> | undefined;
   let directoryInitialized = false;
-  const directoryLeases = new Set<() => void>();
+  let structuralFlushing = false;
+  const directoryLeases = new Set<{
+    release: () => void;
+    wakeParked: () => void;
+    wakeWaitingForReady: () => void;
+  }>();
+  const isDirectoryReady = () =>
+    directoryInitialized &&
+    !structuralFlushing &&
+    dirtyFrom > dirtyTo &&
+    !pendingChanges.some((change) => change.kind === 'structure');
+  const wakeDirectoryLeases = () => {
+    if (!isDirectoryReady()) return;
+    for (const lease of directoryLeases) {
+      lease.wakeWaitingForReady();
+      if (hasMoreOlder) lease.wakeParked();
+    }
+  };
   const indexById = new Map<string, number>();
   /** Insertion order is LRU order: `touch` moves a turn to the end. */
   const hydrated = new Map<string, SessionHistory>();
@@ -231,6 +281,8 @@ export function createConversationViewFromReader(
   const acceptsToken = (id: string, token: { structure: number; turn: number }) =>
     !disposed && structureEpoch === token.structure && (turnEpoch.get(id) ?? 0) === token.turn;
   let idleCancel: (() => void) | null = null;
+  let idleRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleRetryDelayMs = 50;
   let resolveReady: () => void = () => {};
   let readyResolved = false;
   const ready = new Promise<void>((resolve) => {
@@ -345,9 +397,10 @@ export function createConversationViewFromReader(
     for (const [id, index] of indexById) {
       if (index >= from) indexById.delete(id);
     }
-    for (let i = from; i < ids.length; i += 1) {
-      const id = ids[i]!;
-      if (!indexById.has(id)) indexById.set(id, i);
+    for (const i of loadedPositions()) {
+      if (i < from) continue;
+      const id = ids[i];
+      if (id !== undefined && !indexById.has(id)) indexById.set(id, i);
     }
   };
 
@@ -488,8 +541,8 @@ export function createConversationViewFromReader(
     let deferred = false;
     const targets: string[] = [];
     for (let i = ids.length - 1; i >= tailStart(); i -= 1) {
-      const id = ids[i]!;
-      if (isUnloadedTurnId(id)) continue;
+      const id = ids[i];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
       if (hydrated.has(id)) continue;
       const weight = Math.max(1, rows[i]?.itemCount ?? 0);
       // The newest turn is always admitted; a turn that alone exceeds what is
@@ -507,16 +560,38 @@ export function createConversationViewFromReader(
 
   // Idle work only fills the retained tail. Offscreen summaries are produced
   // by explicit window/outline leases, never by scanning the entire history.
+  const scheduleIdleRetry = () => {
+    if (disposed || idleRetryTimer) return;
+    const delay = idleRetryDelayMs;
+    idleRetryDelayMs = Math.min(2_000, idleRetryDelayMs * 2);
+    idleRetryTimer = setTimeout(() => {
+      idleRetryTimer = undefined;
+      scheduleIdlePass();
+    }, delay);
+  };
+
   const runIdleChunk = async () => {
     if (disposed) return;
-    const deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    let deferred: boolean;
+    try {
+      deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    } catch {
+      resolveReady();
+      scheduleIdleRetry();
+      return;
+    }
     if (disposed) return;
+    idleRetryDelayMs = 50;
     if (deferred) scheduleIdlePass();
     else resolveReady();
   };
 
   const scheduleIdlePass = () => {
     if (disposed || idleCancel) return;
+    if (idleRetryTimer) {
+      clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
+    }
     idleCancel = scheduleIdle(() => {
       idleCancel = null;
       void runIdleChunk();
@@ -622,16 +697,31 @@ export function createConversationViewFromReader(
     // with the directory by `flushDirty`, so a later append cannot pair a new
     // length with an old row set.
     if (authoritativeCount !== ids.length) {
-      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length));
+      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length, authoritativeCount));
     }
     const structural = Number.isFinite(structuralFrom);
-    if (structural && pagedReader) {
+    if (structural && reportedIds === undefined) {
+      structuralFrom = Math.min(structuralFrom, from, ids.length, authoritativeCount);
+    }
+    const expectedLength = Math.max(0, authoritativeCount - structuralFrom);
+    const completeSlice =
+      entries.length === expectedLength &&
+      entries.every((entry, offset) => entry.position === structuralFrom + offset);
+    if (structural && (pagedReader || reportedIds !== undefined || !completeSlice)) {
       structureEpoch += 1;
-      mergeDirty(structuralFrom, Math.max(authoritativeCount, ids.length));
+      mergeDirty(
+        Math.min(structuralFrom, ids.length, authoritativeCount),
+        Math.max(authoritativeCount, ids.length)
+      );
       return;
     }
 
     if (!structural) {
+      const becameReady = !directoryInitialized;
+      if (becameReady) {
+        directoryInitialized = true;
+        structureEpoch += 1;
+      }
       const toReRead: string[] = [];
       const evictedChanges: number[] = [];
       const indexIds: string[] = [];
@@ -672,7 +762,18 @@ export function createConversationViewFromReader(
         touched = true;
         indexIds.push(row.id);
       }
-      if (!touched) return;
+      if (!touched) {
+        if (reportedIds === undefined) structuralFlushing = false;
+        if (becameReady) {
+          bump();
+          emit({ kind: 'structure', from: 0, to: ids.length });
+          wakeDirectoryLeases();
+        } else if (reportedIds === undefined && isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
+          wakeDirectoryLeases();
+        }
+        return;
+      }
       bump();
       emit({ kind: 'changed', ids: [], indexIds });
       // Index notifications also occur for summary maintenance. A storage
@@ -682,6 +783,16 @@ export function createConversationViewFromReader(
       if (evictedChanges.length > 0)
         emit({ kind: 'changed', ids: evictedChanges.map((pos) => ids[pos]!) });
       if (toReRead.length > 0) await applyHydratedReplacement(toReRead);
+      if (disposed) return;
+      if (reportedIds === undefined) {
+        structuralFlushing = false;
+        if (isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
+          wakeDirectoryLeases();
+        }
+      } else if (becameReady) {
+        wakeDirectoryLeases();
+      }
       return;
     }
 
@@ -713,19 +824,28 @@ export function createConversationViewFromReader(
       ids[entry.position] = row.id;
       if (hydrated.has(row.id)) touchedSurvivors.add(row.id);
     }
+    directoryInitialized = true;
     rebuildLookups(fromIndex);
     evict();
     // Re-read the hydrated/pinned turns whose membership is still present but
     // whose position may have changed, plus the fresh tail.
-    await ensureTailHydrated(hydrateItemBudget, false);
+    let tailHydrationFailed = false;
+    try {
+      await ensureTailHydrated(hydrateItemBudget, false);
+    } catch {
+      tailHydrationFailed = true;
+      scheduleIdleRetry();
+    }
     if (disposed) return;
     if (touchedSurvivors.size > 0) {
       await applyHydratedReplacement([...touchedSurvivors]);
       if (disposed) return;
     }
+    structuralFlushing = false;
     bump();
     emit({ kind: 'structure', from: fromIndex, to: ids.length });
-    scheduleIdlePass();
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
   };
 
   const mergeDirty = (from: number, to: number) => {
@@ -860,8 +980,13 @@ export function createConversationViewFromReader(
       return true;
     }
     const previousOlderCursor = olderCursor;
-    const previousById = new Map(ids.map((id, index) => [id, rows[index]! as TurnIndexRow]));
-    const previousIds = new Set(ids);
+    const previousLoaded = loadedPositions();
+    const previousById = new Map<string, TurnIndexRow>();
+    for (const position of previousLoaded) {
+      const id = ids[position];
+      if (id !== undefined) previousById.set(id, rows[position]!);
+    }
+    const previousIds = new Set(previousById.keys());
     if (pageOptions.clearFrom !== undefined) {
       for (const position of [...pagedDirectoryRows.keys()]) {
         if (position >= pageOptions.clearFrom) pagedDirectoryRows.delete(position);
@@ -883,24 +1008,50 @@ export function createConversationViewFromReader(
     // if that boundary was loaded from position zero, the old null cursor wins.
     const retainedOlderPrefix = nextAbsoluteStart < page.startPosition;
     const nextOlderCursor = retainedOlderPrefix ? previousOlderCursor : page.cursor;
-    const nextRows = Array.from({ length: page.totalCount }, (_, position) => {
-      const entry = pagedDirectoryRows.get(position);
-      if (!entry) return unloadedRow(position);
-      const row = rowFromDirectory(entry);
-      return carryBodyFacts(previousById.get(row.id), row);
-    });
-    const nextIds = nextRows.map((row) => row.id);
-    const nextIdSet = new Set(nextIds);
+    const nextLoaded = [...pagedDirectoryRows.keys()].sort((a, b) => a - b);
+    const nextRows: TurnIndexRow[] = new Array<TurnIndexRow>(page.totalCount);
+    const nextIds: string[] = new Array<string>(page.totalCount);
+    const reportedFrom = pageOptions.clearFrom ?? 0;
+    for (const position of nextLoaded) {
+      const old = previousById.get(idOfEntry(pagedDirectoryRows.get(position)!));
+      const row = carryBodyFacts(old, rowFromDirectory(pagedDirectoryRows.get(position)!));
+      nextRows[position] =
+        old && position < reportedFrom && ids[position] === row.id && !rowChanged(old, row)
+          ? old
+          : row;
+      nextIds[position] = row.id;
+    }
+    const nextIdSet = new Set<string>();
+    for (const position of nextLoaded) nextIdSet.add(nextIds[position]!);
     const structureChanged =
       absoluteStart !== nextAbsoluteStart ||
       ids.length !== nextIds.length ||
-      ids.some((id, index) => id !== nextIds[index]);
-    const structuralSignal = structureChanged || pageOptions.refreshSurvivors === true;
+      previousLoaded.length !== nextLoaded.length ||
+      previousLoaded.some(
+        (position, index) => position !== nextLoaded[index] || ids[position] !== nextIds[position]
+      );
+    const structuralSignal =
+      structureChanged || !directoryInitialized || pageOptions.refreshSurvivors === true;
+    let structureFrom = pageOptions.clearFrom ?? 0;
+    if (absoluteStart !== nextAbsoluteStart)
+      structureFrom = Math.min(structureFrom, absoluteStart, nextAbsoluteStart);
+    for (const position of previousLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
+    for (const position of nextLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
     const touchedSurvivors: string[] = [];
-    for (let index = 0; index < nextRows.length; index += 1) {
+    for (const index of nextLoaded) {
       const row = nextRows[index]!;
       const old = previousById.get(row.id);
-      if (rowChanged(old, row) || (pageOptions.refreshSurvivors === true && old !== undefined)) {
+      const refresh =
+        pageOptions.refreshSurvivors === true &&
+        old !== undefined &&
+        index >= (pageOptions.clearFrom ?? 0);
+      if (rowChanged(old, row) || refresh) {
         bumpTurn(row.id);
         if (hydrated.has(row.id)) touchedSurvivors.push(row.id);
         else row.summary = undefined;
@@ -923,22 +1074,31 @@ export function createConversationViewFromReader(
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
-    const appliedStructureEpoch = structureEpoch;
-    if (structuralSignal) await ensureTailHydrated(hydrateItemBudget, false);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    let tailHydrationFailed = false;
+    if (structuralSignal) {
+      try {
+        await ensureTailHydrated(hydrateItemBudget, false);
+      } catch {
+        tailHydrationFailed = true;
+        scheduleIdleRetry();
+      }
+    }
+    if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    if (disposed) return false;
+    if (structuralSignal) structuralFlushing = false;
     bump();
     emit(
       structuralSignal
-        ? { kind: 'structure', from: 0, to: ids.length }
+        ? { kind: 'structure', from: structureFrom, to: ids.length }
         : {
             kind: 'changed',
             ids: touchedSurvivors,
             indexIds: page.rows.map((row) => rowFromDirectory(row).id),
           }
     );
-    scheduleIdlePass();
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
     return true;
   };
 
@@ -983,8 +1143,8 @@ export function createConversationViewFromReader(
     let entries: readonly SessionDirectoryRow[];
     let count: number;
     try {
-      entries = await reader.readDirectory(from, to);
       count = await reader.count();
+      entries = await reader.readDirectory(from, Math.max(to, count));
     } catch {
       mergeDirty(from, to);
       scheduleFlushRetry();
@@ -1024,7 +1184,11 @@ export function createConversationViewFromReader(
     // A content notification must not move membership. If the length changed
     // anyway, re-key structurally rather than splicing rows from a sparse read.
     if (count !== (pagedReader ? pageTotalCount : ids.length)) {
-      mergeDirty(pagedReader ? 0 : lowest, pagedReader ? ids.length : Math.max(count, ids.length));
+      structureEpoch += 1;
+      mergeDirty(
+        count < ids.length ? 0 : lowest,
+        pagedReader ? ids.length : Math.max(count, ids.length)
+      );
       return;
     }
     for (const [lo, hi] of runsOf(positions)) {
@@ -1057,9 +1221,14 @@ export function createConversationViewFromReader(
         if (dirtyFrom <= dirtyTo) {
           const from = dirtyFrom;
           const to = dirtyTo;
+          structuralFlushing = true;
           dirtyFrom = Infinity;
           dirtyTo = -1;
-          await flushStructural(from, to);
+          try {
+            await flushStructural(from, to);
+          } finally {
+            structuralFlushing = false;
+          }
           continue;
         }
         await flushContent();
@@ -1095,8 +1264,8 @@ export function createConversationViewFromReader(
     if (pagedReader) {
       pagedDirectoryRows.clear();
       for (const entry of entries) pagedDirectoryRows.set(entry.position, entry);
-      rows = Array.from({ length: pageTotalCount }, (_, position) => unloadedRow(position));
-      ids = rows.map((row) => row.id);
+      rows = new Array<TurnIndexRow>(pageTotalCount);
+      ids = new Array<string>(pageTotalCount);
       absoluteStart = entries[0]?.position ?? pageTotalCount;
     }
     for (const entry of entries) {
@@ -1134,14 +1303,15 @@ export function createConversationViewFromReader(
         hasMoreOlder = initialPage.hasMoreOlder;
         olderCursor = initialPage.cursor;
       }
-      buildInitial(entries);
       directoryInitialized = true;
-      initialApplied = true;
+      buildInitial(entries);
+      wakeDirectoryLeases();
       // Queue the background pass before the eager tail hydration, so a
       // scheduled-idle consumer can drain everything from one queue.
       scheduleIdlePass();
-      await ensureTailHydrated(hydrateItemBudget, false);
+      await ensureTailHydrated(hydrateItemBudget, true);
       if (disposed) return;
+      initialApplied = true;
       const queued = pendingChanges.splice(0);
       for (const change of queued) onDataChange(change);
     } catch {
@@ -1165,7 +1335,7 @@ export function createConversationViewFromReader(
     }
   };
 
-  const loadOlder = (): Promise<boolean> => {
+  const loadOlder = (limit = DIRECTORY_PAGE_SIZE): Promise<boolean> => {
     if (!pagedReader || !hasMoreOlder || !olderCursor || disposed) return Promise.resolve(false);
     if (olderPageRequest) return olderPageRequest;
     const cursor = olderCursor;
@@ -1173,7 +1343,7 @@ export function createConversationViewFromReader(
     const request = (async () => {
       let page: SessionHistoryDirectoryPage;
       try {
-        page = await pagedReader.readOlder(cursor, DIRECTORY_PAGE_SIZE);
+        page = await pagedReader.readOlder(cursor, limit);
         validatePage(page);
       } catch (error) {
         if (disposed || structureEpoch !== structureBefore) return false;
@@ -1202,54 +1372,170 @@ export function createConversationViewFromReader(
     return wrapped;
   };
 
+  const readDetached = async (
+    positions: readonly number[],
+    options: {
+      readonly itemTypes?: readonly string[];
+      readonly isCancelled?: () => boolean;
+    } = {}
+  ) => {
+    const itemTypes = options.itemTypes;
+    const isCancelled = options.isCancelled;
+    const selectItems = reader.readTurnSelectingItems?.bind(reader);
+    const read = (id: string) =>
+      itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id);
+    await ready;
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const heldEntries: {
+      id: string;
+      token: { structure: number; turn: number };
+      turn: SessionHistory;
+    }[] = [];
+    const pending: { id: string; token: { structure: number; turn: number } }[] = [];
+    for (const position of positions) {
+      const id = ids[position];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
+      const token = turnToken(id);
+      const held = hydrated.get(id);
+      if (held) heldEntries.push({ id, token, turn: held });
+      else pending.push({ id, token });
+    }
+    const started: {
+      id: string;
+      token: { structure: number; turn: number };
+      promise: Promise<SessionTurnRead>;
+    }[] = [];
+    let sliceStarted = workNow();
+    for (const entry of pending) {
+      if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+        await yieldToEventLoop();
+        if (disposed || isCancelled?.())
+          return { bodies: new Map<string, SessionHistory>(), stale: false };
+        sliceStarted = workNow();
+      }
+      const promise = Promise.resolve(read(entry.id));
+      // Observe rejections during yields; Promise.all still propagates them.
+      void promise.catch(() => {});
+      started.push({ ...entry, promise });
+    }
+    const reads = await Promise.all(started.map((entry) => entry.promise));
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const bodies = new Map<string, SessionHistory>();
+    let stale = false;
+    for (const { id, token, turn } of heldEntries) {
+      if (!acceptsToken(id, token)) stale = true;
+      else bodies.set(id, turn);
+    }
+    reads.forEach((result, index) => {
+      const { id, token } = started[index]!;
+      if (!acceptsToken(id, token)) stale = true;
+      else if (result.state === 'ready')
+        bodies.set(
+          id,
+          itemTypes && selectItems
+            ? (result.turn as unknown as SessionHistory)
+            : displayBody(result)
+        );
+    });
+    return { bodies, stale };
+  };
+
   const acquireDirectory = (throughTurnId?: string) => {
+    if (disposed) return { ready: Promise.resolve(), release: () => {} };
     let released = false;
-    let wake: (() => void) | undefined;
-    const release = () => {
-      released = true;
-      wake?.();
-      directoryLeases.delete(release);
+    let retryWake: (() => void) | undefined;
+    let readyWake: (() => void) | undefined;
+    let parkWake: (() => void) | undefined;
+    let resolveLeaseReady: () => void = () => {};
+    let leaseReadyResolved = false;
+    const leaseReady = new Promise<void>((resolve) => {
+      resolveLeaseReady = () => {
+        if (leaseReadyResolved) return;
+        leaseReadyResolved = true;
+        resolve();
+      };
+    });
+    const entry = {
+      release: () => {
+        released = true;
+        retryWake?.();
+        readyWake?.();
+        parkWake?.();
+        resolveLeaseReady();
+        directoryLeases.delete(entry);
+      },
+      wakeParked: () => {
+        parkWake?.();
+      },
+      wakeWaitingForReady: () => {
+        readyWake?.();
+      },
     };
-    directoryLeases.add(release);
-    const pause = (delay: number) =>
+    directoryLeases.add(entry);
+    const pause = (delay: number, waitForReady: boolean) =>
       new Promise<void>((resolve) => {
         const timer = setTimeout(done, delay);
         function done() {
           clearTimeout(timer);
-          wake = undefined;
+          retryWake = undefined;
+          readyWake = undefined;
           resolve();
         }
-        wake = done;
+        retryWake = done;
+        if (waitForReady) readyWake = done;
       });
-    const loading = (async () => {
-      await ready;
-      let retryDelay = 50;
-      for (;;) {
-        if (released || disposed) return;
-        if (
-          directoryInitialized &&
-          (!hasMoreOlder || (throughTurnId !== undefined && indexById.has(throughTurnId)))
-        )
-          return;
-        try {
-          const progressed = directoryInitialized && (await loadOlder());
+    const park = () =>
+      new Promise<void>((resolve) => {
+        parkWake = () => {
+          parkWake = undefined;
+          resolve();
+        };
+      });
+    void (async () => {
+      try {
+        await ready;
+        let retryDelay = 50;
+        let pageSize = DIRECTORY_LEASE_FIRST_PAGE;
+        for (;;) {
           if (released || disposed) return;
-          if (progressed) {
+          const readyNow = isDirectoryReady();
+          if (
+            readyNow &&
+            (!hasMoreOlder || (throughTurnId !== undefined && indexById.has(throughTurnId)))
+          ) {
+            resolveLeaseReady();
+            if (throughTurnId !== undefined || released || disposed) return;
+            await park();
             retryDelay = 50;
-            await yieldToEventLoop();
+            pageSize = DIRECTORY_LEASE_FIRST_PAGE;
             continue;
           }
-        } catch {
-          // The page loader rebases a stale cursor. Keep an active directory
-          // request alive through reconnects, without treating partial coverage
-          // as a completed search or a missing saved anchor.
+          try {
+            const progressed = readyNow && (await loadOlder(pageSize));
+            if (released || disposed) return;
+            if (progressed) {
+              retryDelay = 50;
+              pageSize = Math.min(DIRECTORY_LEASE_MAX_PAGE, pageSize * 2);
+              await yieldToEventLoop();
+              continue;
+            }
+          } catch {
+            // The page loader rebases a stale cursor. Keep an active directory
+            // request alive through reconnects, without treating partial coverage
+            // as a completed search or a missing saved anchor.
+          }
+          if (released || disposed) return;
+          await pause(retryDelay, !readyNow);
+          retryDelay = Math.min(2_000, retryDelay * 2);
         }
-        if (released || disposed) return;
-        await pause(retryDelay);
-        retryDelay = Math.min(2_000, retryDelay * 2);
+      } finally {
+        resolveLeaseReady();
+        directoryLeases.delete(entry);
       }
-    })().finally(() => directoryLeases.delete(release));
-    return { ready: loading, release };
+    })();
+    return { ready: leaseReady, release: entry.release };
   };
 
   const view: ConversationView = {
@@ -1269,9 +1555,21 @@ export function createConversationViewFromReader(
     get hasMoreOlder() {
       return hasMoreOlder;
     },
+    get directoryReady() {
+      return isDirectoryReady();
+    },
     ready,
-    index: (i) => rows[i],
-    indexOf: (turnId) => indexById.get(turnId) ?? -1,
+    get loadedFrom() {
+      return pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+    },
+    index: rowAt,
+    indexOf: (turnId) => {
+      const position = indexById.get(turnId);
+      if (position !== undefined) return position;
+      if (!isUnloadedTurnId(turnId)) return -1;
+      const hole = Number(turnId.slice(UNLOADED_TURN_PREFIX.length));
+      return Number.isSafeInteger(hole) && hole < ids.length && ids[hole] === undefined ? hole : -1;
+    },
     // One consistent port read for export/replay/hash, instead of stitching the
     // windowed cache across a changing source.
     readAll: async () => (await reader.readAll()) as unknown as SessionHistory[],
@@ -1289,7 +1587,8 @@ export function createConversationViewFromReader(
     },
     acquireRange: (from, to) => {
       if (disposed) return { ready: Promise.resolve(), release: () => {} };
-      const a = Math.max(0, Math.min(from, ids.length));
+      const floor = pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+      const a = Math.max(floor, Math.min(from, ids.length));
       const b = Math.max(a, Math.min(to, ids.length));
       const capturedIds = ids.slice(a, b).filter((id) => !isUnloadedTurnId(id));
       let released = false;
@@ -1305,8 +1604,8 @@ export function createConversationViewFromReader(
       let chunk: string[] = [];
       let weight = 0;
       for (let i = a; i < b; i += 1) {
-        const id = ids[i]!;
-        if (isUnloadedTurnId(id)) continue;
+        const id = ids[i];
+        if (id === undefined || isUnloadedTurnId(id)) continue;
         if (hydrated.has(id)) continue;
         const turnWeight = Math.max(1, rows[i]?.itemCount ?? 0);
         if (
@@ -1336,7 +1635,8 @@ export function createConversationViewFromReader(
       })();
       return { ready: hydrationReady, release };
     },
-    loadOlder,
+    loadOlder: () => loadOlder(),
+    readDetached,
     acquireDirectory,
     subscribe: (listener: ConversationViewListener) => {
       listeners.add(listener);
@@ -1348,16 +1648,20 @@ export function createConversationViewFromReader(
       if (disposed) return;
       disposed = true;
       if (displayReader) displayReader.active = false;
-      for (const release of directoryLeases) release();
+      for (const lease of [...directoryLeases]) lease.release();
       structureEpoch += 1;
       observation.unsubscribe();
       idleCancel?.();
       idleCancel = null;
+      if (idleRetryTimer) clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
       if (flushRetryTimer) clearTimeout(flushRetryTimer);
       flushRetryTimer = undefined;
       flushRetryPending = false;
       rows.length = 0;
       ids.length = 0;
+      pendingChanges.length = 0;
+      sentinels.clear();
       indexById.clear();
       pagedDirectoryRows.clear();
       turnEpoch.clear();
