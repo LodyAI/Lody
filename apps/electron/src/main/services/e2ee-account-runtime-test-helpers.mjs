@@ -193,7 +193,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
             }
           : dependencies[id]
         : id === './native-workspace-meta-ipc'
-          ? { removeNativeWorkspace: async () => {} }
+          ? { removeNativeWorkspace: async () => {}, nativeLocalIdentityCandidates: async () => [] }
           : id === './native-encrypted-workspaces' ||
               id === '../../services/native-encrypted-workspaces'
             ? { detachNativeWorkspace() {}, refreshNativeWorkspace() {}, setNativeCatchUp() {} }
