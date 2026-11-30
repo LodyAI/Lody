@@ -3,7 +3,7 @@
   "productName": "Lody",
   "desktopName": "dev.loro.lody.oss.desktop",
   "private": true,
-  "version": "0.118.0",
+  "version": "0.118.1",
   "description": "Lody Desktop - Electron app",
   "main": "./out/main/index.js",
   "author": "LodyAI",
