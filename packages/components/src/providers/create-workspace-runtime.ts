@@ -3628,6 +3628,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             );
             if (signal.aborted) return;
             if (!response?.success) {
+              if (response?.authRequired) {
+                return;
+              }
               throw new Error(
                 response?.error ?? 'ACP capability refresh did not return a response'
               );
