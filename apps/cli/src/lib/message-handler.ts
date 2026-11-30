@@ -4143,18 +4143,19 @@ export class MessageHandler {
               )
             ),
         },
-        controlSorbet: this.encryptedAttachments || !this.sorbetCredentials
-          ? undefined
-          : async (operation) => {
-              const response = await this.handleLocalMachineRpc({
-                ...operation,
-                machineId: this.machineId,
-                workspaceId: this.workspaceId,
-                timeoutMs: 35_000,
-              } as LocalMachineRpcRequestValidated);
-              if (!response.ok) throw new Error('Sorbet remote operation failed.');
-              return response.result;
-            },
+        controlSorbet:
+          this.encryptedAttachments || !this.sorbetCredentials
+            ? undefined
+            : async (operation) => {
+                const response = await this.handleLocalMachineRpc({
+                  ...operation,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                  timeoutMs: 35_000,
+                } as LocalMachineRpcRequestValidated);
+                if (!response.ok) throw new Error('Sorbet remote operation failed.');
+                return response.result;
+              },
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -4756,7 +4757,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : { [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]: SORBET_REMOTE_RPC_PROTOCOL_VERSION }),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -7318,7 +7322,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : { [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]: SORBET_REMOTE_RPC_PROTOCOL_VERSION }),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
