@@ -186,6 +186,12 @@ for (const surface of ['vault', 'workspaces'] as const) {
         setup: async () => {
           throw new Error('unexpected setup');
         },
+        revokeOtherRecoveryDevices: async () => {
+          throw new Error('unexpected revoke');
+        },
+        abandonRecovery: async () => {
+          throw new Error('unexpected abandon');
+        },
       },
     });
     const clock = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
@@ -333,6 +339,8 @@ it('bounds hung vault and workspace recovery RPCs at 90s while preserving 30s Un
           throw new Error('unused');
         },
         setup: async () => ({ outcome: 'Committed', recoverable: true }),
+        revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+        abandonRecovery: async () => ({ outcome: 'Committed' }),
       },
     });
     let resolveSlow!: (value: unknown) => void;

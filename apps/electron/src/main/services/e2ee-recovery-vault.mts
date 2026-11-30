@@ -501,14 +501,15 @@ export const replaceAccountRecoveryVault = (
 export const continueAccountVaultReplacement = (
   io: RecoveryVaultIo & {
     readonly locator: string
+    readonly unlock: VaultReplacementUnlock
     readonly compromised: boolean
     readonly replacement: RecoveryVaultReplacement
     readonly workspaces: readonly RecoveryWorkspaceTarget[]
-  } & ({ readonly unlock: VaultReplacementUnlock } | { readonly file: Uint8Array })
+  }
 ) =>
   continueAccountVaultReplacementWorkflow({
     locator: io.locator,
-    unlock: 'unlock' in io ? io.unlock : { method: 'file', file: io.file },
+    unlock: io.unlock,
     compromised: io.compromised,
     replacement: io.replacement,
     openWorkspaces: (vault, local) => openReplacementWorkspaces(io.workspaces, vault, local)

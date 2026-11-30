@@ -123,11 +123,11 @@ export interface PersonalEntryRecovery {
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['setup']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['setup']>>>;
-  revokeOtherRecoveryDevices?(
+  revokeOtherRecoveryDevices(
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['revokeOtherRecoveryDevices']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['revokeOtherRecoveryDevices']>>>;
-  abandonRecovery?(
+  abandonRecovery(
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['abandonRecovery']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['abandonRecovery']>>>;

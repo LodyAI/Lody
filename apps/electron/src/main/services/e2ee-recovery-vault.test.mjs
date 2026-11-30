@@ -557,7 +557,7 @@ void test('continuing proves every workspace, revokes, then makes the new vault 
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: false,
           replacement: client.recoveryVaultReplacement(),
@@ -584,7 +584,7 @@ void test('a suspected leak revokes before setup and still retires last', async 
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: true,
           replacement: client.recoveryVaultReplacement(),
@@ -608,7 +608,7 @@ void test('a pending revocation keeps the old vault current', async () => {
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: false,
           replacement: client.recoveryVaultReplacement(),
@@ -636,7 +636,7 @@ void test('a file for another vault cannot continue the replacement', async () =
           continueAccountVaultReplacement({
             journalPath: join(dir, 'recovery-vault.sqlite'),
             store,
-            file,
+            unlock: { method: 'file', file },
             locator: SITE,
             compromised: false,
             replacement: client.recoveryVaultReplacement(),

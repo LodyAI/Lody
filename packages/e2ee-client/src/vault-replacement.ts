@@ -14,6 +14,7 @@ import {
 import {
   MAX_VAULT_PASSWORD_GENERATIONS,
   hashRecordBytes,
+  parseRecoveryFile,
   passwordWrapEntryId,
 } from '@lody/e2ee-core/protocol';
 import { RecoveryVaultLocalStore, type RecoveryVaultStore } from '@lody/e2ee-core/services';
@@ -355,8 +356,9 @@ export const createVaultWithVerifiedFile = Effect.fnUntraced(function* (input: {
           (copy) =>
             input.persist(copy).pipe(
               Effect.flatMap((read) => {
-                saved = read;
-                return read.length === file.length && read.every((byte, i) => byte === file[i])
+                saved = new Uint8Array(read);
+                if (read !== copy) read.fill(0);
+                return saved.length === file.length && saved.every((byte, i) => byte === file[i])
                   ? Effect.void
                   : Effect.fail({ code: 'storage' });
               })
@@ -479,7 +481,22 @@ export const continueAccountVaultReplacementWorkflow = Effect.fnUntraced(functio
         const source = input.unlock.file;
         vault = yield* Effect.acquireUseRelease(
           Effect.sync(() => new Uint8Array(source)),
-          (file) => vaults.open({ recoveryFile: file, locator: input.locator }),
+          (file) =>
+            Effect.gen(function* () {
+              const vaultId = yield* Effect.try({
+                try: () => {
+                  const parsed = parseRecoveryFile(file);
+                  try {
+                    return parsed.vaultId;
+                  } finally {
+                    parsed.unlock.fill(0);
+                  }
+                },
+                catch: (error) => error,
+              });
+              if (vaultId !== replacing) return yield* Effect.fail({ code: 'authentication' });
+              return yield* vaults.open({ recoveryFile: file, locator: input.locator });
+            }),
           (file) => Effect.sync(() => file.fill(0))
         );
       } else if (input.unlock.method === 'passkey') {
