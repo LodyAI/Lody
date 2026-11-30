@@ -23,6 +23,8 @@ import { AlertTriangle, MessageSquare, Play, Square, Trash2 } from 'lucide-react
 import {
   DEFAULT_SCHEDULE_DESTINATION,
   getDeviceTimeZone,
+  getEffectiveDefaultMcpIds,
+  getProjectMcpKey,
   getServerNow,
   machineSupportsSchedulesProtocol,
   machineSupportsScheduledMessagesProtocol,
@@ -33,6 +35,7 @@ import {
   type AgentConfigId,
   type MachineId,
   type MachineViewMeta,
+  type McpServerId,
   type AgentConfigMeta,
   type ProjectRef,
   type ScheduleDestination,
@@ -58,6 +61,7 @@ import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { DesktopMachineMenu } from '@/components/sessions/desktop-run-config-menu';
@@ -88,6 +92,8 @@ import { useScheduleChatRuns } from './use-schedule-chat-runs';
 import type { ScheduleAction } from './schedule-list';
 import { collectScheduleSaveIssues, type ScheduleIssueField } from './schedule-save-blockers';
 import { ScheduleDestinationRows, type PickableSession } from './schedule-destination-rows';
+import { buildScheduleMcpMenu, getMissingScheduleMcpIds } from './schedule-mcp-menu';
+import { AttachmentAddMenu } from '@/components/chat/attachment-add-menu';
 import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
 import {
@@ -442,9 +448,7 @@ function SupportedSchedulesWorkspace({
         t('schedules.runStarted', 'Run requested for “{{title}}”.', {
           title:
             (liveRow.scheduledMessage
-              ? latestRunContextRef.current.scheduledMessageContents
-                  .get(liveRow.scheduleId)
-                  ?.trim()
+              ? latestRunContextRef.current.scheduledMessageContents.get(liveRow.scheduleId)?.trim()
               : undefined) || liveRow.title,
         })
       );
@@ -967,6 +971,7 @@ function ScheduleEditor({
   onOpenSession: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const mobile = useIsMobile();
   const activeRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope();
   const runtime =
@@ -989,9 +994,13 @@ function ScheduleEditor({
       : null
   );
   const [project, setProject] = useState<ProjectRef | null>(document?.definition.project ?? null);
+  const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>(
+    document?.definition.mcpServerIds
+  );
   const [destination, setDestination] = useState<ScheduleDestination>(
     document?.definition.destination ?? DEFAULT_SCHEDULE_DESTINATION
   );
+  const mcpCatalog = useWorkspaceCatalog();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [identity] = useState(() => ({
@@ -1114,6 +1123,51 @@ function ScheduleEditor({
       ),
     [local.projects, selected?.machineId]
   );
+  const mcpProjectKey =
+    destination.kind === 'new_session' ? getProjectMcpKey(project, machineId) : undefined;
+  const defaultMcpIds = useMemo(
+    () =>
+      getEffectiveDefaultMcpIds(
+        mcpCatalog.servers,
+        mcpProjectKey ? mcpCatalog.projectMcpDefaults[mcpProjectKey] : undefined
+      ),
+    [mcpCatalog.projectMcpDefaults, mcpCatalog.servers, mcpProjectKey]
+  );
+  const inheritsChatMcp =
+    destination.kind === 'existing_session' ||
+    (destination.kind === 'own_session' && Boolean(destinationMeta));
+  const missingMcpIds = useMemo(
+    () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
+    [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
+  );
+  const mcpMenu = useMemo(
+    () =>
+      buildScheduleMcpMenu({
+        value: mcpServerIds,
+        onChange: setMcpServerIds,
+        servers: mcpCatalog.servers,
+        defaultIds: defaultMcpIds,
+        inheritsChatSelection: inheritsChatMcp,
+        catalogLoaded: mcpCatalog.loaded,
+        catalogSynced: mcpCatalog.synced,
+        catalogFailed: mcpCatalog.failed,
+        disabled: !!disabledReason,
+        onManageMcp: () => openSettings('mcp'),
+        t,
+      }),
+    [
+      defaultMcpIds,
+      disabledReason,
+      inheritsChatMcp,
+      mcpCatalog.failed,
+      mcpCatalog.loaded,
+      mcpCatalog.servers,
+      mcpCatalog.synced,
+      mcpServerIds,
+      openSettings,
+      t,
+    ]
+  );
   const issues = collectScheduleSaveIssues(
     {
       disabledReason,
@@ -1125,6 +1179,7 @@ function ScheduleEditor({
       project,
       machineLocalProjectIds,
       destination,
+      mcpServerIds,
       // A chat with no recorded Agent cannot host appended turns; treat it as
       // driven by nothing, which the mismatch check then reports.
       destinationSession: destinationMeta
@@ -1174,6 +1229,7 @@ function ScheduleEditor({
               machineId: selected.machineId,
               agent: savedAgent,
               ...(project && destination.kind === 'new_session' ? { project } : {}),
+              ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
               destination,
               misfirePolicy: { kind: value.misfire },
               overlapPolicy: value.overlap,
@@ -1206,19 +1262,24 @@ function ScheduleEditor({
       ? describeSession(destinationMeta)
       : null;
   const note =
-    destination.kind !== 'new_session'
-      ? undefined
-      : project?.kind === 'local' && !project.useWorktree
-        ? t(
-            'schedules.originalDirectory',
-            'Runs share the original directory. Work from other Agents may overlap here.'
-          )
-        : !project
+    missingMcpIds.length > 0
+      ? t(
+          'schedules.mcp.removedHint',
+          'Some selected MCP servers were removed from this workspace. Uncheck them to clean up.'
+        )
+      : destination.kind !== 'new_session'
+        ? undefined
+        : project?.kind === 'local' && !project.useWorktree
           ? t(
-              'schedules.chatOnlyHelp',
-              'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+              'schedules.originalDirectory',
+              'Runs share the original directory. Work from other Agents may overlap here.'
             )
-          : undefined;
+          : !project
+            ? t(
+                'schedules.chatOnlyHelp',
+                'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+              )
+            : undefined;
   return (
     <ScheduleMentionForm
       mentionSource={
@@ -1266,6 +1327,14 @@ function ScheduleEditor({
       onSave={(value) => void save(value)}
       agentBar={({ revealMissing }) => (
         <>
+          <AttachmentAddMenu
+            isMobile={mobile}
+            isLanding
+            menuSide="bottom"
+            disabled={!!disabledReason}
+            mcp={mcpMenu}
+          />
+          <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
           <ScheduleAgentControls
             machine={machine}
             agentConfigs={machineAgents}
