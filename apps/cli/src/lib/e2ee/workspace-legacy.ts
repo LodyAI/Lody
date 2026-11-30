@@ -80,7 +80,9 @@ import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
 import {
   attachNativeEncryptedWorkspace,
+  nativeLocalIdentities,
   nativePendingWipeMarker,
+  nativeWriterSigningKey,
   type NativeEncryptedWorkspace,
 } from '@lody/shared/node/native-encrypted-workspace';
 import { decodeEpochStagedGroup } from '@lody/e2ee-core/host';
@@ -1288,6 +1290,7 @@ async function openWorkspaceOwned(
       },
       syncKeyring: () => run(opened.runtime.syncEngineKeyring(sink)),
       pendingWipe: nativePendingWipeMarker(dataDir, ws),
+      identities: nativeLocalIdentities(dataDir, ws),
       onOpenPending: () => contentCatchUp.pending(),
     });
     if (closed) {
@@ -1405,20 +1408,46 @@ async function openWorkspaceOwned(
       );
     })();
     removalReceipt = (async () => {
+      /** Recording or draining failed: nothing is erased. */
       const failures: unknown[] = [];
+      /** The engine failed (host down, drop busy): the marker finishes it later. */
+      const nativeFailures: unknown[] = [];
       const native = nativeEngine;
-      const retired = native?.handle.retireWriter().catch((cause: unknown) => {
-        failures.push(cause);
-      });
+      const retired = deviceRevoked
+        ? native?.handle.retireWriter().catch((cause: unknown) => {
+            nativeFailures.push(cause);
+          })
+        : undefined;
       let recorded = false;
       try {
         recorded = await removalRecorded;
-        if (recorded && memberRemoved && native)
-          await nativePendingWipeMarker(native.dataDir, options.workspaceId).write();
       } catch (cause) {
         failures.push(cause);
       }
+      if (recorded && memberRemoved && native)
+        await nativePendingWipeMarker(native.dataDir, options.workspaceId)
+          .write()
+          .catch((cause: unknown) => nativeFailures.push(cause));
       await retired;
+      /** Owner decision A: the last current identity of this installation wipes. */
+      let wipeRevoked = false;
+      if (recorded && deviceRevoked && native) {
+        const stillCurrent = async (writers: readonly string[]) => {
+          const state = (await run(opened.runtime.executionLedger())).inspectState();
+          return writers.some((writer) => {
+            const device = state.devices.get(nativeWriterSigningKey(writer));
+            return !!device && state.members.has(hex(device.membershipId.toBytes()));
+          });
+        };
+        wipeRevoked = await native.handle.decideRevocation(stillCurrent).catch((cause) => {
+          nativeFailures.push(cause);
+          return false;
+        });
+        if (wipeRevoked)
+          await nativePendingWipeMarker(native.dataDir, options.workspaceId)
+            .write()
+            .catch((cause: unknown) => nativeFailures.push(cause));
+      }
       try {
         // Even a local persistence failure must stop the execution owner.
         await hooks.onRemoved?.(reason, recorded);
@@ -1430,20 +1459,34 @@ async function openWorkspaceOwned(
       } catch (cause) {
         if (!failures.includes(cause)) failures.push(cause);
       }
-      if (failures.length === 1) throw failures[0];
-      if (failures.length > 1) throw new AggregateError(failures, 'e2ee_removal_failed');
-      if (deviceRevoked && recorded)
-        await wipeRevokedRoost(directory, {
-          kind: 'device-revoked',
-          genesisHash: options.genesisHash,
-          signingPublicKey: opened.signingPublicKey,
-        });
-      if (memberRemoved && recorded) await native?.handle.wipe();
-      if (memberRemoved)
-        await eraseRemovedWorkspace({
-          ...options,
-          expectedSigningPublicKey: opened.signingPublicKey,
-        });
+      if (failures.length === 0 && deviceRevoked && recorded) {
+        try {
+          await wipeRevokedRoost(directory, {
+            kind: 'device-revoked',
+            genesisHash: options.genesisHash,
+            signingPublicKey: opened.signingPublicKey,
+          });
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+      if (failures.length === 0 && wipeRevoked)
+        await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+      if (failures.length === 0 && memberRemoved) {
+        if (recorded)
+          await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+        try {
+          await eraseRemovedWorkspace({
+            ...options,
+            expectedSigningPublicKey: opened.signingPublicKey,
+          });
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+      const all = [...failures, ...nativeFailures];
+      if (all.length === 1) throw all[0];
+      if (all.length > 1) throw new AggregateError(all, 'e2ee_removal_failed');
     })();
     void removalReceipt.catch(() => {
       try {
