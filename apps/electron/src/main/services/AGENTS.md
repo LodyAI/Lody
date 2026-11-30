@@ -144,5 +144,6 @@ Only rotate resumes candidates. Keep errors transport-free.
 Content frames at most four epochs ahead or from an unknown current-epoch author open as retryable `key-pending` (same bound in portable sessions); further-ahead frames keep their original failure, and content-adapter refresh catches up at most once per interval.
 
 `e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
+Exported helpers in `e2ee-recovery-vault.mts` are also consumed across repository boundaries by private self-host E2E harnesses; retain backward-compatible parameter overloads until external callers migrate.
 
 Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)).

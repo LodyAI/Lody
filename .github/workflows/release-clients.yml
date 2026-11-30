@@ -146,6 +146,7 @@ jobs:
       - name: Run independent validation
         env:
           CHECK: ${{ matrix.check }}
+          TARGET_ENVIRONMENT: ${{ needs.release.outputs.target_environment }}
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
         shell: bash
@@ -153,7 +154,12 @@ jobs:
           set -euo pipefail
 
           case "$CHECK" in
-            lint) corepack pnpm check:quick ;;
+            lint)
+              corepack pnpm check:quick
+              if [[ "$TARGET_ENVIRONMENT" == "production" ]]; then
+                node --input-type=module -e "import { readFileSync } from 'node:fs'; import { loadElectronUpdateReleaseInfo } from './apps/electron/update-changelog.mjs'; const { version } = JSON.parse(readFileSync('apps/electron/package.json', 'utf8')); const info = loadElectronUpdateReleaseInfo({ repoRoot: '.', version }); console.log('Validated Stable changelog:', version, info.releaseDate, Object.keys(info.vendor.lodyChangelog.locales).join(','));"
+              fi
+              ;;
             typecheck-desktop-cli)
               corepack pnpm --dir apps/cli prepare:acp-adapters
               corepack pnpm -r --no-sort --workspace-concurrency=2 --filter '!{**/acp-extension-*}' --filter '!./apps/mobile-capacitor' run typecheck
