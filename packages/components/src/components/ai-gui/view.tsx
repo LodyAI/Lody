@@ -167,7 +167,6 @@ import {
   CornerLeftUp,
   FileText,
   Globe,
-  Image as ImageIcon,
   Info,
   ListChecks,
   MoveRight,
@@ -1224,26 +1223,6 @@ const viewStyles = stylex.create({
   },
   imageErrorBoxThumbnail: { padding: themeSpace[2] },
   imageErrorBoxFull: { minHeight: themeSpace[24] },
-  imagePlaceholderButton: {
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: themeSpace[1.5],
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[4],
-    color: themeColors.mutedForeground,
-    cursor: 'pointer',
-    textAlign: 'center',
-  },
-  imagePlaceholderLabel: {
-    maxWidth: '100%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
   imageButtonThumbnail: { display: 'block' },
   imageButtonFull: { display: 'inline-flex', maxWidth: '100%' },
   imageThumbnail: { objectFit: 'cover' },
@@ -8407,15 +8386,11 @@ export const WorkspaceUserImageBlock = ({
   const [localActiveImageKey, setLocalActiveImageKey] = useState<string | null>(null);
   const isThumbnail = variant === 'thumbnail';
   const isLargeThumbnail = isThumbnail && thumbnailSize === 'large';
-  // iOS WKWebView shares `blob:` image URLs as text from the native long-press menu.
-  const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
   const thumbnailEdge = isLargeThumbnail ? IMAGE_ATTACHMENT_THUMBNAIL_SIZE : IMAGE_THUMBNAIL_SIZE;
   const thumbnailWidth = isThumbnail ? thumbnailEdge : IMAGE_INLINE_PREVIEW_MAX_WIDTH;
-  const thumbnailHeight = isThumbnail
-    ? thumbnailEdge
-    : useNativeIOSShareSafeImageUrl
-      ? IMAGE_INLINE_PREVIEW_MAX_WIDTH
-      : undefined;
+  const thumbnailHeight = isThumbnail ? thumbnailEdge : undefined;
+  // iOS WKWebView shares `blob:` image URLs as text from the native long-press menu.
+  const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
   /* The frames' sizes: the full frame is a responsive width, the thumbnail a
      fixed square that grows one step on a wide screen. */
   const thumbnailFrameStyle = isLargeThumbnail
@@ -8425,21 +8400,13 @@ export const WorkspaceUserImageBlock = ({
     entry.fileName || entry.alt || t('sessions.uploadedImage', 'Uploaded image');
   const imageLoadUnavailableLabel = t('sessions.imageLoadUnavailable', 'Unable to load image');
   const imageLoadFailedLabel = t('sessions.imageLoadFailed', 'Failed to load image');
-  const canLoadImage = Boolean(
+  const cachedThumbnailUrl =
     workspaceId && (authToken || entry.transport === 'local' || entry.localImageId)
-  );
-  const imageIdentity =
-    canLoadImage && workspaceId
-      ? { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId }
+      ? peekSessionImageUrl(
+          { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId },
+          useNativeIOSShareSafeImageUrl
+        )
       : null;
-  const cachedThumbnailUrl = imageIdentity
-    ? peekSessionImageUrl(imageIdentity, useNativeIOSShareSafeImageUrl)
-    : null;
-  const hasCachedOriginal =
-    useNativeIOSShareSafeImageUrl &&
-    !cachedThumbnailUrl &&
-    imageIdentity !== null &&
-    peekSessionImageUrl(imageIdentity, false) !== null;
   const displayedThumbnailUrl = cachedThumbnailUrl ?? thumbnailBlobUrl;
 
   useEffect(() => {
@@ -8469,7 +8436,6 @@ export const WorkspaceUserImageBlock = ({
       };
     }
 
-    setThumbnailBlobUrl(null);
     setIsThumbnailLoading(true);
     setThumbnailLoadingError(null);
 
@@ -8535,18 +8501,6 @@ export const WorkspaceUserImageBlock = ({
     retryNonce,
   ]);
 
-  const handleOpenPreview = () => {
-    if (onPreviewRequest) {
-      onPreviewRequest(entry.key);
-      return;
-    }
-    if (sessionImagePreview) {
-      sessionImagePreview.openImagePreview(entry.key);
-      return;
-    }
-    setLocalActiveImageKey(entry.key);
-  };
-
   return (
     <div
       ref={previewPortalAnchorRef}
@@ -8555,7 +8509,7 @@ export const WorkspaceUserImageBlock = ({
         isThumbnail ? thumbnailFrameStyle : viewStyles.imageBlockFull
       )}
     >
-      {!displayedThumbnailUrl && !hasCachedOriginal && isThumbnailLoading && (
+      {!cachedThumbnailUrl && isThumbnailLoading && (
         <Skeleton
           shape="block"
           className={
@@ -8566,54 +8520,34 @@ export const WorkspaceUserImageBlock = ({
           }
         />
       )}
-      {!displayedThumbnailUrl &&
-        !hasCachedOriginal &&
-        !isThumbnailLoading &&
-        thumbnailLoadingError && (
-          <div
-            {...stylex.props(
-              activityTypography.footnote,
-              viewStyles.imageErrorBox,
-              isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
-              isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
-            )}
-          >
-            <span>{thumbnailLoadingError}</span>
-            <button
-              type="button"
-              onClick={() => setRetryNonce((nonce) => nonce + 1)}
-              style={{
-                marginTop: 4,
-                textDecoration: 'underline',
-                cursor: 'pointer',
-                background: 'none',
-                border: 'none',
-                color: 'inherit',
-                font: 'inherit',
-                padding: 0,
-              }}
-            >
-              {t('common.retry', 'Retry')}
-            </button>
-          </div>
-        )}
-      {!displayedThumbnailUrl &&
-        (hasCachedOriginal || (!isThumbnailLoading && !thumbnailLoadingError)) && (
+      {!cachedThumbnailUrl && !isThumbnailLoading && thumbnailLoadingError && (
+        <div
+          {...stylex.props(
+            activityTypography.footnote,
+            viewStyles.imageErrorBox,
+            isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
+            isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
+          )}
+        >
+          <span>{thumbnailLoadingError}</span>
           <button
             type="button"
-            aria-label={t('sessions.messageQueue.previewImage', { name: previewImageAlt })}
-            onClick={handleOpenPreview}
-            {...stylex.props(
-              activityTypography.footnote,
-              viewStyles.imagePlaceholderButton,
-              isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
-              isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
-            )}
+            onClick={() => setRetryNonce((nonce) => nonce + 1)}
+            style={{
+              marginTop: 4,
+              textDecoration: 'underline',
+              cursor: 'pointer',
+              background: 'none',
+              border: 'none',
+              color: 'inherit',
+              font: 'inherit',
+              padding: 0,
+            }}
           >
-            <ImageIcon width={20} height={20} aria-hidden="true" />
-            <span {...stylex.props(viewStyles.imagePlaceholderLabel)}>{previewImageAlt}</span>
+            {t('common.retry', 'Retry')}
           </button>
-        )}
+        </div>
+      )}
       {(cachedThumbnailUrl || (!isThumbnailLoading && !thumbnailLoadingError)) &&
         displayedThumbnailUrl && (
           <>
@@ -8623,12 +8557,21 @@ export const WorkspaceUserImageBlock = ({
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
                 isThumbnail && thumbnailFrameStyle
               )}
-              onClick={handleOpenPreview}
+              onClick={() => {
+                if (onPreviewRequest) {
+                  onPreviewRequest(entry.key);
+                  return;
+                }
+                if (sessionImagePreview) {
+                  sessionImagePreview.openImagePreview(entry.key);
+                  return;
+                }
+                setLocalActiveImageKey(entry.key);
+              }}
             >
               <img
                 src={displayedThumbnailUrl}
                 alt={previewImageAlt}
-                decoding="async"
                 {...stylex.props(
                   isThumbnail ? viewStyles.imageThumbnail : viewStyles.imageFull,
                   isThumbnail && thumbnailFrameStyle

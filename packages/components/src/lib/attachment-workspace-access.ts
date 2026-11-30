@@ -72,6 +72,10 @@ function isUncertainUnauthenticated(
   return state.status === 'unauthenticated' && state.uncertain === true;
 }
 
+function isPendingAuth(state: ReturnType<Access['identity']['session']['get']>): boolean {
+  return state.status === 'loading' || isUncertainUnauthenticated(state);
+}
+
 function waitForAuthenticatedAccount(
   access: Access,
   options: AttachmentWorkspaceAccessOptions | undefined,
@@ -163,7 +167,7 @@ export async function authorizePlaintextAttachmentUpload(
     initial.user.id !== expectedAccountId
   )
     throw new Error('attachment_account_changed');
-  if (initial.status === 'loading' || isUncertainUnauthenticated(initial)) {
+  if (isPendingAuth(initial)) {
     const pendingUser = options?.pendingAccountId?.() ?? null;
     if (expectedAccountId && pendingUser && pendingUser !== expectedAccountId)
       throw new Error('attachment_account_changed');
@@ -172,7 +176,7 @@ export async function authorizePlaintextAttachmentUpload(
   const accountId =
     initial.status === 'authenticated'
       ? initial.user.id
-      : initial.status === 'loading' &&
+      : isPendingAuth(initial) &&
           expectedAccountId &&
           options?.pendingAccountId?.() === expectedAccountId
         ? expectedAccountId
@@ -189,9 +193,9 @@ export async function authorizePlaintextAttachmentUpload(
     const current = access.identity.session.get();
     if (
       installed !== access ||
-      current.status === 'unauthenticated' ||
+      (current.status === 'unauthenticated' && !current.uncertain) ||
       (current.status === 'authenticated' && current.user.id !== accountId) ||
-      (current.status === 'loading' && !samePendingOwner())
+      (isPendingAuth(current) && !samePendingOwner())
     )
       throw new Error('attachment_account_changed');
   };
@@ -207,8 +211,7 @@ export async function authorizePlaintextAttachmentUpload(
     if (
       saved.encrypted ||
       saved.rejected ||
-      (current.status === 'loading' &&
-        hasEncryptedEvidenceForAnyAccount(localStorage, workspaceId)) ||
+      (isPendingAuth(current) && hasEncryptedEvidenceForAnyAccount(localStorage, workspaceId)) ||
       (listed &&
         ((listed.contentMode !== undefined && listed.contentMode !== 'plaintext') ||
           (listed.contentModeVersion !== undefined && listed.contentModeVersion !== 1) ||

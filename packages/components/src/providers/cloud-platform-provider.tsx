@@ -51,6 +51,7 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { installGitHubTokenPort } from '@/lib/github-token-port';
 import { createCloudGitHubTokenPort } from './cloud-github-token-port';
 import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
+import { readBootstrappedCurrentUser } from '@/lib/auth-bootstrap';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
@@ -675,7 +676,10 @@ export function CloudPlatformProvider({
         pendingAccountId: () => {
           const live = telemetryLive.current.session;
           if (live.confirmedUnauthenticated) return null;
-          return live.data?.user?.id ?? null;
+          return (
+            live.data?.user?.id ??
+            (live.hasLocalToken ? (readBootstrappedCurrentUser()?.id ?? null) : null)
+          );
         },
         refreshSession: () => {
           const live = telemetryLive.current.session;

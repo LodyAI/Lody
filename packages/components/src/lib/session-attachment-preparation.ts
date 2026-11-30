@@ -165,7 +165,6 @@ export async function prepareDraftAttachments(args: {
               storageSessionId: ready.storageSessionId,
               transport: ready.transport,
               machineId: ready.machineId,
-              encryption: ready.encryption,
             },
             attachment.source,
             isNativeIOSAppShell(),

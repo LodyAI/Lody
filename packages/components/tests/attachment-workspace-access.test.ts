@@ -310,6 +310,47 @@ it('refuses an old-account draft immediately when loading preserves a different 
   expect(f.bodies).toEqual([]);
 });
 
+it.each(['image', 'file'] as const)(
+  'admits %s uploads immediately from a retained proof during an uncertain unauthenticated session for the same account',
+  async (kind) => {
+    const f = fixture(
+      async () => {
+        throw new Error('offline');
+      },
+      { status: 'unauthenticated', uncertain: true },
+      { pendingAccountId: () => 'account' }
+    );
+    retainWorkspaceModeProof(localStorage, 'account', 'slug', plain);
+    await expect(upload(kind, 'account')).resolves.toMatchObject(
+      kind === 'image' ? { imageId: 'image' } : { fileId: 'file' }
+    );
+    expect(f.bodies).toHaveLength(1);
+  }
+);
+
+it('rejects a retained plaintext proof during an uncertain unauthenticated session when any account has encrypted evidence', async () => {
+  const f = fixture(
+    async () => plain,
+    { status: 'unauthenticated', uncertain: true },
+    { pendingAccountId: () => 'account' }
+  );
+  retainWorkspaceModeProof(localStorage, 'account', 'slug', plain);
+  retainHostEncryptedEvidence(localStorage, 'other-account', workspaceId, 'b'.repeat(64));
+  await expect(upload('image', 'account')).rejects.toThrow('e2ee_attachment_unprotected');
+  expect(f.bodies).toEqual([]);
+});
+
+it('rejects a confirmed unauthenticated session immediately even with a retained plaintext proof', async () => {
+  const f = fixture(
+    async () => plain,
+    { status: 'unauthenticated' },
+    { pendingAccountId: () => 'account' }
+  );
+  retainWorkspaceModeProof(localStorage, 'account', 'slug', plain);
+  await expect(upload('image', 'account')).rejects.toThrow('attachment_workspace_mode_unverified');
+  expect(f.bodies).toEqual([]);
+});
+
 it('recovers from an uncertain unauthenticated session once refresh authenticates', async () => {
   let refreshed = false;
   const f = fixture(
