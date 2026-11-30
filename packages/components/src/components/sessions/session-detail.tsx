@@ -241,7 +241,8 @@ import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
-import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { openPrInLodyAtom, semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { openExternalUrl } from '@/lib/native-browser';
 import { getBasename } from '@/lib';
 
 import {
@@ -1403,6 +1404,7 @@ const SessionDetail = ({
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
   const activeSession = session ?? null;
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const openPrInLody = useAtomValue(openPrInLodyAtom);
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const workspaceRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -2349,18 +2351,21 @@ const SessionDetail = ({
   );
   const activePrTab = useMemo(
     () =>
-      resolveActivePrTab({
-        selectedPrTab:
-          selectedPrTab && selectedPrTab.sessionId === sessionId ? selectedPrTab : null,
-        urlPrNumber,
-        urlPrRepo,
-        latestPr,
-        latestPrNumber,
-        latestPrRepoFullName,
-        associatedPrViews,
-      }),
+      openPrInLody
+        ? resolveActivePrTab({
+            selectedPrTab:
+              selectedPrTab && selectedPrTab.sessionId === sessionId ? selectedPrTab : null,
+            urlPrNumber,
+            urlPrRepo,
+            latestPr,
+            latestPrNumber,
+            latestPrRepoFullName,
+            associatedPrViews,
+          })
+        : null,
     [
       associatedPrViews,
+      openPrInLody,
       latestPr,
       latestPrNumber,
       latestPrRepoFullName,
@@ -4225,6 +4230,10 @@ const SessionDetail = ({
 
   const handleOpenPrTab = useCallback(
     (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
+      if (!openPrInLody) {
+        void openExternalUrl(`https://github.com/${args.repoFullName}/pull/${args.prNumber}`);
+        return;
+      }
       setSelectedPrTab({
         sessionId,
         repoFullName: args.repoFullName,
@@ -4261,6 +4270,7 @@ const SessionDetail = ({
       activeSideSessionId,
       activeViewerTabId,
       captureSessionDetailEvent,
+      openPrInLody,
       isMobile,
       isSidebarOpen,
       replaceSessionUrlPr,

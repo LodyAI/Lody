@@ -92,6 +92,8 @@
   "cookieConsent.accept": "Aceptar cookies de análisis",
   "settings.general.usageSharing.label": "Compartir datos de uso de la aplicación",
   "settings.general.usageSharing.helper": "Se aplica a tu cuenta en escritorio, web, móvil y CLI.",
+  "settings.general.openPrInLody.label": "Abrir pull requests en Lody",
+  "settings.general.openPrInLody.helper": "Si se desactiva, abre las pull requests en GitHub.",
   "settings.general.prImages.label": "Cargar automáticamente imágenes de PR",
   "settings.general.prImages.helper": "Si está desactivado, carga las imágenes individualmente. Los sitios web de las imágenes pueden ver tu dirección IP.",
   "sessions.prImage.image": "Imagen",
