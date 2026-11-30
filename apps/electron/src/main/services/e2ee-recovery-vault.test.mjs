@@ -1963,6 +1963,29 @@ void test('one-step password and passkey replacement, replacingMethods reporting
       'e2ee_recovery_authentication'
     )
 
+    const legacyOldFileExit = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        Effect.exit(
+          continueAccountVaultReplacement({
+            journalPath,
+            store,
+            locator,
+            file: new Uint8Array(readFileSync(filePath)),
+            compromised: false,
+            replacement: client.recoveryVaultReplacement(),
+            workspaces: [fakeTarget(log)]
+          })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(legacyOldFileExit), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(legacyOldFileExit) ? legacyOldFileExit.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_authentication'
+    )
+
     // Resuming with the new passkey completes replacement.
     const resumed = await withClient(service, (store, client) =>
       Effect.runPromise(
