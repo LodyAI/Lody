@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   applyNativeEngineSwitch,
+  writeNativeEngineRemote,
   writeNativeEngineSetting,
 } from '../src/node/native-engine-switch';
 
@@ -52,6 +53,29 @@ describe('native engine switch', () => {
       source: 'setting',
     });
     expect(applyNativeEngineSwitch({}, path).workspaceMeta).toBe(false);
+  });
+
+  it('turns the engine off when the remote switch says so, over the setting and the environment', () => {
+    writeNativeEngineSetting(path, true);
+    const developer = { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' };
+    writeNativeEngineRemote(path, true);
+    // Each start re-reads the cached value, so an offline start stays off.
+    for (const env of [{}, { ...developer }]) {
+      const started: NodeJS.ProcessEnv = env;
+      expect(applyNativeEngineSwitch(started, path)).toEqual({
+        workspaceMeta: false,
+        encrypted: false,
+        source: 'remote',
+      });
+      expect(started).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
+    }
+
+    writeNativeEngineRemote(path, false);
+    expect(applyNativeEngineSwitch({}, path)).toMatchObject({
+      workspaceMeta: true,
+      source: 'setting',
+    });
+    expect(applyNativeEngineSwitch({ ...developer }, path).source).toBe('environment');
   });
 
   it('reads a malformed file as no setting', () => {

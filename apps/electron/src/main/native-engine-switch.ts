@@ -4,13 +4,16 @@ import {
   nativeEngineSwitchPath,
   readNativeEngineSwitchState,
   resolveNativeEngineSwitch,
+  writeNativeEngineRemote,
   writeNativeEngineSetting,
   type NativeEngineSwitch
 } from '@lody/shared/node/native-engine-switch'
 import type { NativeEngineSwitchView } from '@lody/shared/electron-ipc'
-import { mainPlatformKind } from './platform'
+import { isLocalPlatform, mainPlatformKind } from './platform'
 
 let running: NativeEngineSwitch | undefined
+/** The environment variables this launch started with; the next start sees the same. */
+let launchEnv: NodeJS.ProcessEnv = {}
 
 const statePath = () => nativeEngineSwitchPath(mainPlatformKind)
 
@@ -20,7 +23,15 @@ const statePath = () => nativeEngineSwitchPath(mainPlatformKind)
  * takes effect on the next start, where turning it off takes the write-back path.
  */
 export function initNativeEngineSwitch(): NativeEngineSwitch {
-  running ??= applyNativeEngineSwitch(process.env, statePath())
+  if (!running) {
+    launchEnv = {
+      LODY_NATIVE_WORKSPACE_META: process.env.LODY_NATIVE_WORKSPACE_META,
+      LODY_NATIVE_E2EE: process.env.LODY_NATIVE_E2EE
+    }
+    for (const name of Object.keys(launchEnv))
+      if (launchEnv[name] === undefined) delete launchEnv[name]
+    running = applyNativeEngineSwitch(process.env, statePath())
+  }
   return running
 }
 
@@ -31,12 +42,13 @@ export const nativeEngineDaemonEnv = (): NodeJS.ProcessEnv =>
 export function nativeEngineSwitchView(): NativeEngineSwitchView {
   const current = initNativeEngineSwitch()
   const state = readNativeEngineSwitchState(statePath())
-  // The environment is fixed for this installation's launches; only the setting can change.
-  const next = current.source === 'environment' ? current : resolveNativeEngineSwitch({}, state)
+  const next = resolveNativeEngineSwitch(launchEnv, state)
   return {
     enabled: current.workspaceMeta || current.encrypted,
     source: current.source,
     setting: state.setting ?? null,
+    remoteDisabled: state.remote?.disabled ?? null,
+    nextSource: next.source,
     restartRequired:
       next.workspaceMeta !== current.workspaceMeta || next.encrypted !== current.encrypted
   }
@@ -44,5 +56,17 @@ export function nativeEngineSwitchView(): NativeEngineSwitchView {
 
 export function setNativeEngineSetting(enabled: boolean): NativeEngineSwitchView {
   writeNativeEngineSetting(statePath(), enabled)
+  return nativeEngineSwitchView()
+}
+
+/**
+ * Caches the remote switch a signed-in cloud window received, for this and
+ * offline starts. It applies on the next start like the setting. Local builds
+ * make no product-cloud requests and have no remote switch.
+ */
+export function recordNativeEngineRemote(disabled: boolean): NativeEngineSwitchView {
+  if (isLocalPlatform()) return nativeEngineSwitchView()
+  const cached = readNativeEngineSwitchState(statePath()).remote
+  if (cached?.disabled !== disabled) writeNativeEngineRemote(statePath(), disabled)
   return nativeEngineSwitchView()
 }

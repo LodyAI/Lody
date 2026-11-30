@@ -78,7 +78,11 @@ import {
   resolveNativeWindowTheme
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
-import { nativeEngineSwitchView, setNativeEngineSetting } from '../../native-engine-switch'
+import {
+  nativeEngineSwitchView,
+  recordNativeEngineRemote,
+  setNativeEngineSetting
+} from '../../native-engine-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -766,6 +770,13 @@ export class AppIpc extends ProductWindowIpcService {
   async setNativeEngineEnabled(enabledRaw: boolean) {
     if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
     return setNativeEngineSetting(enabledRaw)
+  }
+
+  /** The remote switch a signed-in cloud window received; ignored by local builds. */
+  @IpcMethod()
+  async reportNativeEngineRemote(disabledRaw: boolean) {
+    if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return recordNativeEngineRemote(disabledRaw)
   }
 
   /** Applies a changed native engine switch through the normal quit barrier. */
