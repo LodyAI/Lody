@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.118.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.118.0...lody-cli-v0.118.1) (2026-11-30)
+
+
+### Chores
+
+* **lody-cli:** Synchronize lody-clients versions
+
 ## [0.118.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.117.1...lody-cli-v0.118.0) (2026-11-30)
 
 
