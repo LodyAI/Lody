@@ -7810,5 +7810,11 @@
   "settings.nativeEngine.restart": "Reiniciar ahora",
   "settings.nativeEngine.remote": "Desactivado por Lody por ahora.",
   "nativeEngine.remoteDisabled.title": "Reinicia Lody para terminar de desactivar el motor nativo",
-  "nativeEngine.remoteDisabled.description": "Lody ha desactivado el motor nativo experimental. Tus datos se conservan y vuelven al método anterior al reiniciar."
+  "nativeEngine.remoteDisabled.description": "Lody ha desactivado el motor nativo experimental. Tus datos se conservan y vuelven al método anterior al reiniciar.",
+  "bugReport.nativeDiagnosticsInclude": "Incluir diagnósticos del motor nativo",
+  "bugReport.nativeDiagnosticsHint": "Solo recuentos, minutos desde cada evento y estados: sin contenido, claves, tokens ni ID. Esto es exactamente lo que se envía.",
+  "bugReport.nativeDiagnosticsPreview": "Mostrar lo que se enviará",
+  "bugReport.nativeDiagnosticsUploading": "Se están subiendo los diagnósticos del motor nativo. Puedes cerrar esta ventana.",
+  "bugReport.nativeDiagnosticsFailed": "Tu informe se guardó, pero no se pudieron adjuntar los diagnósticos del motor nativo. Vuelve a intentarlo.",
+  "bugReport.nativeDiagnosticsUploaded": "Se subieron los diagnósticos del motor nativo."
 }

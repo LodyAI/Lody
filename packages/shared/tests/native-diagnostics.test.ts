@@ -6,6 +6,7 @@ import type { RemoteStatus, RepoClient } from '@loro-dev/loro-repo-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   collectNativeEngineDiagnostics,
+  recordNativeEvent,
   recordNativeNamespace,
   resetNativeDiagnosticsForTest,
 } from '../src/node/native-diagnostics';
@@ -45,15 +46,24 @@ describe('native engine diagnostics', () => {
       { op: 'set', path: ['title'], value: `${PLAINTEXT} ${TOKEN} ${KEY}` },
     ]);
     recordNativeNamespace(ns, 'sse');
+    // Another workspace on this device stays out of this workspace's report.
+    recordNativeNamespace(`ws-OTHER-${PLAINTEXT}`, 'engine-default');
+    const now = Date.parse('2026-11-30T12:00:00.000Z');
+    recordNativeEvent('migrationFailure', now - 90 * 60_000);
     // A future host.log field must not reach the report unless it is allowlisted.
     await appendFile(
       join(dataDir, 'host.log'),
       `${JSON.stringify({
-        at: '2026-11-30T00:00:00.000Z',
+        at: '2026-11-30T11:30:00.000Z',
         event: 'start',
         pid: 4242,
         closedDescriptors: 3,
-        hardening: { coreDumpsDisabled: true, platform: 'linux', seed: KEY, limitations: [] },
+        hardening: {
+          coreDumpsDisabled: true,
+          platform: 'linux',
+          seed: KEY,
+          limitations: ['ptrace_scope_unavailable', `could not read ${PATH}`],
+        },
         token: TOKEN,
         dataDir: PATH,
       })}\n`
@@ -90,41 +100,60 @@ describe('native engine diagnostics', () => {
     const diagnostics = await collectNativeEngineDiagnostics({
       switch: { workspaceMeta: true, encrypted: true, source: 'remote' },
       dataDir,
+      workspaceId: ns,
       client: reporting,
+      now,
     });
     const report = JSON.stringify(diagnostics);
 
-    for (const secret of [PLAINTEXT, 'CANARY-TOKEN', 'eyJ', KEY, 'CANARY-USER', 'streams.example'])
+    for (const secret of [
+      PLAINTEXT,
+      'CANARY-TOKEN',
+      'eyJ',
+      KEY,
+      'CANARY-USER',
+      'streams.example',
+      ns,
+      'OTHER',
+      '2026-11-30',
+      'pid',
+    ])
       expect(report).not.toContain(secret);
     expect(diagnostics).toMatchObject({
+      version: 1,
       switch: { source: 'remote' },
       connection: 'connected',
       engine: { version: expect.any(String) },
-      events: { hostLaunch: { count: expect.any(Number) } },
-      namespaces: [
-        {
-          namespace: ns,
-          liveTransport: 'sse',
-          remotes: [
-            {
-              health: 'protection_blocked',
-              pendingOutbox: 7,
-              unsealedOutbox: 2,
-              sealedOutbox: 5,
-              blockedRooms: 2,
-              blockedOpen: 1,
-              blockedSeal: 1,
-              openFailures: 3,
-            },
-          ],
-        },
-      ],
+      events: {
+        hostLaunch: { count: expect.any(Number) },
+        migrationFailure: { count: 1, minutesAgo: [90] },
+      },
+      workspace: {
+        attached: true,
+        liveTransport: 'sse',
+        remotes: [
+          {
+            health: 'protection_blocked',
+            pendingOutbox: 7,
+            unsealedOutbox: 2,
+            sealedOutbox: 5,
+            blockedRooms: 2,
+            blockedOpen: 1,
+            blockedSeal: 1,
+            openFailures: 3,
+          },
+        ],
+      },
     });
     expect(diagnostics.hostLog.at(-1)).toEqual({
-      at: '2026-11-30T00:00:00.000Z',
+      minutesAgo: 30,
       event: 'start',
       closedDescriptors: 3,
-      hardening: { coreDumpsDisabled: true, platform: 'linux', limitations: [] },
+      hardening: {
+        coreDumpsDisabled: true,
+        platform: 'linux',
+        limitations: ['ptrace_scope_unavailable'],
+      },
     });
   });
 });

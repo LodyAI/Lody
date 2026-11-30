@@ -164,11 +164,12 @@ reversible.
 - _Diagnostics._ The machine bug report gains a native engine section: the switch
   and its source; the engine version and connection state; host launches,
   takeovers, disconnects, reconnects, migration and write-back failures, with
-  their latest times; the host's hardening records; and, per namespace, the live
-  transport requested and each remote's health, pending, sealed and unsealed
-  outbox rows, blocked rooms and open failures. It holds only counts, times,
-  states and opaque IDs, never key material, plaintext, tokens, URLs or free-text
-  errors. The live transport in use, WebSocket-to-SSE fallbacks, the last
+  whole minutes since the latest ones; the host's hardening records; and, for the
+  reported workspace, the live transport requested and each remote's health,
+  pending, sealed and unsealed outbox rows, blocked rooms and open failures. It
+  holds only counts, minutes, states and short codes, never IDs, absolute times,
+  key material, plaintext, tokens, URLs or free-text errors. Encrypted
+  workspaces' reports carry this section alone (section 6). The live transport in use, WebSocket-to-SSE fallbacks, the last
   successful sync and cumulative open failures need SDK additions.
 
 ### 5. Encrypted workspaces: the engine does the crypto
@@ -328,6 +329,15 @@ same-user only, and writer-bound.
 
 **Logs and diagnostics.** Engine errors and diagnostics must not carry
 plaintext.
+
+**Bug report diagnostics metadata.** A bug report filed from an encrypted
+workspace on the desktop may upload native engine diagnostics: counts, whole
+minutes since events and states, with no content, keys, tokens, IDs or
+absolute times. The user sends it deliberately and sees the exact text first,
+included by default and removable with one click. The server accepts this
+attachment, and no other, from encrypted workspaces, under a strict shape and
+size limit (`@lody/cloud-api/native-engine-diagnostics`). The owner approved
+this on 2026-11-30.
 
 ### 7. Roost
 

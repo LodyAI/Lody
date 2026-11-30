@@ -7810,5 +7810,11 @@
   "settings.nativeEngine.restart": "지금 다시 시작",
   "settings.nativeEngine.remote": "Lody에서 잠시 꺼 두었습니다.",
   "nativeEngine.remoteDisabled.title": "네이티브 엔진을 끄려면 Lody를 다시 시작하세요",
-  "nativeEngine.remoteDisabled.description": "Lody가 실험용 네이티브 엔진을 껐습니다. 데이터는 유지되며 다시 시작하면 기존 방식으로 돌아갑니다."
+  "nativeEngine.remoteDisabled.description": "Lody가 실험용 네이티브 엔진을 껐습니다. 데이터는 유지되며 다시 시작하면 기존 방식으로 돌아갑니다.",
+  "bugReport.nativeDiagnosticsInclude": "네이티브 엔진 진단 포함",
+  "bugReport.nativeDiagnosticsHint": "개수, 이벤트 이후 경과한 분, 상태만 포함하며 내용, 키, 토큰, ID는 포함하지 않습니다. 실제로 전송되는 내용입니다.",
+  "bugReport.nativeDiagnosticsPreview": "전송될 내용 보기",
+  "bugReport.nativeDiagnosticsUploading": "네이티브 엔진 진단을 업로드하는 중입니다. 이 창을 닫아도 됩니다.",
+  "bugReport.nativeDiagnosticsFailed": "보고서는 저장되었지만 네이티브 엔진 진단을 첨부하지 못했습니다. 다시 시도하세요.",
+  "bugReport.nativeDiagnosticsUploaded": "네이티브 엔진 진단을 업로드했습니다."
 }
