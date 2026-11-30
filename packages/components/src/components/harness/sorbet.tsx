@@ -26,11 +26,13 @@ import {
 } from 'react';
 import {
   getMachineFlockSorbetStore,
+  MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineFlockSorbetStore,
@@ -100,9 +102,8 @@ export function useHarnessMachine() {
 
 /**
  * Which channel can reach the machine's Sorbet store. A daemon publishes the
- * `Remote` capabilities only from an encrypted workspace, so their absence is
- * that workspace's shape, not an old daemon — the distinction `unsupported`
- * alone used to erase, telling a plaintext browser to update a current daemon.
+ * `Remote` capabilities describe the owner-verified encrypted path. Plain
+ * shared workspaces advertise the separate closed Sorbet RPC capability.
  */
 export type SorbetStoreAccess = 'store' | 'outdated' | 'needs-encryption';
 
@@ -114,6 +115,15 @@ const storeProtocolVersion = (capability: 'sorbetCredentials' | 'sorbetProviders
 
 /** Whether the machine serves both store protocols over one channel. */
 function servesStore(machine: MachineViewMeta, local: boolean): boolean {
+  if (
+    !local &&
+    machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    )
+  )
+    return true;
   const over = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
     machineSupportsProtocolCapability(
       machine,
@@ -139,8 +149,15 @@ export function supportsSorbetEndpointEdit(
 ) {
   return machineSupportsProtocolCapability(
     machine,
-    machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
-    SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+    machine.id === localMachineId ? 'sorbetProviders' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+    machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      )
+      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      : SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
   );
 }
 
@@ -155,8 +172,15 @@ export function supportsSorbetHostSettings(
 ) {
   return machineSupportsProtocolCapability(
     machine,
-    machine.id === localMachineId ? 'sorbetHostSettings' : 'sorbetHostSettingsRemote',
-    SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+    machine.id === localMachineId ? 'sorbetHostSettings' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+    machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      )
+      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
   );
 }
 
