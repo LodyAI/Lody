@@ -1274,3 +1274,161 @@ it('keeps child bodies out of display hydration while full reads and opened run 
     data.dispose();
   }
 });
+
+it('commits tail hydration, version bump, and structure events when loadOlder races a structural flush', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const appendedId = 'race-appended';
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === appendedId && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    expect(view.turnCount).toBe(60);
+    expect(view.loadedFrom).toBe(20);
+
+    writer.append({
+      id: appendedId,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'appended during loadOlder race' }],
+      fileDiff: [],
+    });
+    doc.commit();
+    await entered.promise;
+
+    expect(await view.loadOlder!()).toBe(true);
+    expect(view.loadedFrom).toBe(0);
+    const versionAfterLoadOlder = view.version;
+    const structureEvents: Array<{ from: number; to: number }> = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+    });
+
+    release.resolve();
+    for (let i = 0; i < 200 && !view.isHydrated(60); i += 1) await Promise.resolve();
+    await flush();
+    unsubscribe();
+
+    expect(view.isHydrated(60)).toBe(true);
+    expect(view.turn(60)?.id).toBe(appendedId);
+    expect(view.version).toBeGreaterThan(versionAfterLoadOlder);
+    expect(structureEvents.some((event) => event.from <= 60 && event.to >= 61)).toBe(true);
+  } finally {
+    release.resolve();
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it('preserves hydrated survivor replacement and structure events across back-to-back paged flushes', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(25));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const survivorPos = 20;
+  const survivorId = (await data.history.readAt(survivorPos)).state === 'ready' ? 'u-10' : '';
+  const flush1Tail = 'flush-1-tail';
+  const flush2Tail = 'flush-2-tail';
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    const result = await readForDisplay(turnId);
+    if (turnId === flush1Tail && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 8,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  let pin: ReturnType<ConversationView['acquireRange']> | undefined;
+  try {
+    await settle(idle, view);
+    expect(view.index(survivorPos)?.id).toBe(survivorId);
+    pin = view.acquireRange(survivorPos, survivorPos + 1);
+    await pin.ready;
+    expect(view.isHydrated(survivorPos)).toBe(true);
+
+    const structureEvents: Array<{ from: number; to: number }> = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+    });
+
+    writer.updateEntry(survivorId, (entry) => ({
+      ...entry,
+      items: [{ type: 'text', text: 'updated-in-flush-1' }],
+    }));
+    writer.append({
+      id: flush1Tail,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'flush 1 tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+    await entered.promise;
+
+    writer.append({
+      id: flush2Tail,
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'flush 2 tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+
+    release.resolve();
+    for (let i = 0; i < 400 && view.turnCount < 52; i += 1) await Promise.resolve();
+    await flush();
+    for (
+      let i = 0;
+      i < 400 &&
+      (view.turn(survivorPos)?.items[0] as { text?: string } | undefined)?.text !==
+        'updated-in-flush-1';
+      i += 1
+    ) {
+      await Promise.resolve();
+    }
+    unsubscribe();
+
+    expect(view.turnCount).toBe(52);
+    expect(view.turn(survivorPos)?.items[0]).toEqual({
+      type: 'text',
+      text: 'updated-in-flush-1',
+    });
+    expect(structureEvents.some((event) => event.from <= survivorPos)).toBe(true);
+  } finally {
+    release.resolve();
+    pin?.release();
+    view.dispose();
+    data.dispose();
+  }
+});

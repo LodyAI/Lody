@@ -1,6 +1,6 @@
 import { writeStoredField } from './conversation-view-fixtures';
 import { openReaderView } from './conversation-view-fixtures';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LoroMap, type ContainerID, type LoroList } from 'loro-crdt';
 import {
   resolveLatestSessionGoalFromHistory,
@@ -421,6 +421,67 @@ describe('createConversationDerivation', () => {
       release();
       derivation.dispose();
       view.dispose();
+    }
+  });
+
+  it('settles ready, retries idle tail hydration, and completes derivation after a transient idle read failure', async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const history = buildFixtureHistory(5);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const deferredTarget = history[history.length - 2]!.id;
+    const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+    let failOnce = true;
+    data.history.readTurnForDisplay = async (turnId) => {
+      if (turnId === deferredTarget && failOnce) {
+        failOnce = false;
+        throw new Error('transient idle tail failure');
+      }
+      return readForDisplay(turnId);
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 4,
+      maxHydrated: 8,
+      hydrateItemBudget: 1,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await drain(() => view.isHydrated(history.length - 1), 200);
+      expect(view.turnCount).toBe(history.length);
+      expect(view.isHydrated(history.length - 1)).toBe(true);
+      expect(view.isHydrated(history.length - 2)).toBe(false);
+
+      idle.runAll();
+      await view.ready;
+      await drain(() => derivation.complete, 1000);
+      expect(unhandled).toEqual([]);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(history.length);
+
+      await vi.advanceTimersByTimeAsync(50);
+      idle.runAll();
+      await drain(() => view.isHydrated(history.length - 2), 200);
+      expect(view.isHydrated(history.length - 2)).toBe(true);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
     }
   });
 });

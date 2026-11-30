@@ -264,6 +264,8 @@ export function createConversationViewFromReader(
   const acceptsToken = (id: string, token: { structure: number; turn: number }) =>
     !disposed && structureEpoch === token.structure && (turnEpoch.get(id) ?? 0) === token.turn;
   let idleCancel: (() => void) | null = null;
+  let idleRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleRetryDelayMs = 50;
   let resolveReady: () => void = () => {};
   let readyResolved = false;
   const ready = new Promise<void>((resolve) => {
@@ -541,16 +543,38 @@ export function createConversationViewFromReader(
 
   // Idle work only fills the retained tail. Offscreen summaries are produced
   // by explicit window/outline leases, never by scanning the entire history.
+  const scheduleIdleRetry = () => {
+    if (disposed || idleRetryTimer) return;
+    const delay = idleRetryDelayMs;
+    idleRetryDelayMs = Math.min(2_000, idleRetryDelayMs * 2);
+    idleRetryTimer = setTimeout(() => {
+      idleRetryTimer = undefined;
+      scheduleIdlePass();
+    }, delay);
+  };
+
   const runIdleChunk = async () => {
     if (disposed) return;
-    const deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    let deferred: boolean;
+    try {
+      deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    } catch {
+      resolveReady();
+      scheduleIdleRetry();
+      return;
+    }
     if (disposed) return;
+    idleRetryDelayMs = 50;
     if (deferred) scheduleIdlePass();
     else resolveReady();
   };
 
   const scheduleIdlePass = () => {
     if (disposed || idleCancel) return;
+    if (idleRetryTimer) {
+      clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
+    }
     idleCancel = scheduleIdle(() => {
       idleCancel = null;
       void runIdleChunk();
@@ -987,11 +1011,10 @@ export function createConversationViewFromReader(
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
-    const appliedStructureEpoch = structureEpoch;
     if (structuralSignal) await ensureTailHydrated(hydrateItemBudget, false);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    if (disposed) return false;
     bump();
     emit(
       structuralSignal
@@ -1500,6 +1523,8 @@ export function createConversationViewFromReader(
       observation.unsubscribe();
       idleCancel?.();
       idleCancel = null;
+      if (idleRetryTimer) clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
       if (flushRetryTimer) clearTimeout(flushRetryTimer);
       flushRetryTimer = undefined;
       flushRetryPending = false;
