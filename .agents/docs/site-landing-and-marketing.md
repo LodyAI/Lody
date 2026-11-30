@@ -39,7 +39,7 @@ and the atlas is rebuilt when the theme class changes.
 
 ## Why the product stage starts late
 
-`landing-app-preview.tsx` is a plain `lazy()` behind a one-shot latch that fires
+`landing-stage/stage.tsx` is a plain `lazy()` behind a one-shot latch that fires
 when the stage approaches the viewport or after a long post-load idle. The hero
 copy keeps first-paint bandwidth, and docs routes that share the route graph never
 download the replica. Since the stage became a site-owned replica it no longer
@@ -57,28 +57,29 @@ the client from the read-only `/api/billing/public-promo` endpoint after mount
 deterministic and expiring immediately at the server-authoritative `endsAt`; see
 [promotional campaign display](../notes/implemented/feature/2026-11-26-promo-campaign-display.md).
 
-## Recorded shape of the product replica
+## Recorded shape of the product stage
 
-`components/landing-replica/` copies the app's markup as it looked when the
-replica was written (2026-09-24). It does not follow the app: when the app's
-look changes enough that the landing misrepresents it, copy the new markup and
-classes into the replica and compare screenshots. The record below is the shape
-the replica reproduces, so a later change can tell drift from intent.
+`components/landing-stage/` reproduces the app's desktop shell as it looked on
+2026-11-30. It does not follow the app: when the app's look changes enough that
+the landing misrepresents it, re-copy layout and chrome strings and compare
+against Storybook (`Product/Workspace`, `Chat/HomeDashboard`, `Components/LodySidebar`
+status mode, `Sessions/SessionTabBar`, `Sessions/SessionPullRequestLinks`,
+`Terminal/TerminalDock`). The record below is the shape the stage reproduces.
 
-- ONE merged desktop top row (session tabs `h-11` plus a right-slot toolbar);
-  no repo-title header row and no header PR badge.
-- The info bar glued above the composer: repo, branch, PR, ±diff, actions, and
-  the emerald Browser chip that appears once a dev server reports a preview.
-- ONE right panel (Files / All Changes / conditional PR + Browser, plus a
-  closeable diff tab) that starts closed; file and diff viewers live in it,
-  never in a second pane. The diff itself is `@pierre/diffs` used directly.
-  On the stage only All Changes, Browser and the diff tab switch the body.
-- A composer with no bottom bar: machine → project → branch/worktree pill in the
-  top row on the chat landing, run config + permission chips in the footer.
-  Mobile keeps one run-config chip and a round send button.
-- The mobile session is a floating frosted header over the conversation, glass
-  chrome, no session tab bar, and the bottom info bar without the branch. The
-  new-chat sheet stacks title, Machine, Type, composer, then agent + permission.
+- Sidebar in the Status view with team owners: Pinned header with new-section and
+  filter menus, one custom section, then Focus, open pull requests, merged, and
+  collapsed Settled / Later counts. A parent conversation expands to its child
+  sessions, each prefixed by its Agent Role emoji.
+- New chat opens the Check Landing: heading, the Now / Last 7 days strip, Needs
+  you and Running lists, plan usage, agent share, Worth continuing PRs, and the
+  machine / project / branch pills above the composer.
+- A session shows parent and child tabs, the share avatars (popover with members
+  and public link) and the full "more" menu with Change status, Share and Copy
+  submenus. The conversation hands work to Engineer and Reviewer roles through a
+  related-sessions card; the info bar's PR chip opens the linked pull requests.
+- The right panel has Files / All Changes / PR tabs; PR switches between the
+  linked PRs and renders their diffs with `@pierre/diffs`. The terminal dock sits
+  at its bottom, and "+" adds a terminal tab.
 
 ## Why the landing stopped rendering app components
 
@@ -96,17 +97,19 @@ keeps them out. See the
 
 The app preview renders inside an `OptionalEnhancement` boundary, so a crash
 blanks the product stage while the hero, copy, and every other check stay green.
-`test:static` therefore waits for the stage composer
-(`.home-stage__frame textarea`) on `/` and `/zh`. It was
+`test:static` therefore waits for the stage's rendered heading
+(`.home-stage__frame h2`) on `/` and `/zh`. It was
 added when an app composer hook crashed the stage (see the
 [bug-fix note](../notes/implemented/bug-fix/2026-09-24-landing-app-preview-mention-expansion.md));
 it still guards replica regressions.
 
-## Why the stage is interactive
+## Why the stage is built on `@lody/ui`
 
-The stage used to play four auto-advancing scripted demos with a fake cursor, and
-patched `scrollIntoView` and `focus` page-wide so those scripted clicks could not
-scroll the landing. It now gives visitors the same flows to drive themselves.
-Controls with no modelled outcome are made inert at runtime rather than removed,
-so the replica keeps the app's look. See the
+The stage used to play scripted demos with a fake cursor, then briefly let
+visitors drive a hand-copied Tailwind replica. Once the app moved to StyleX and
+`@lody/ui`, a Tailwind copy could no longer match its controls, menus and
+popovers. `@lody/ui` depends only on React, Base UI and StyleX, so the site now
+renders those primitives directly while keeping every product surface
+site-owned: reusing `@lody/components` would again need the aliases, i18n, jotai
+store and shims that made the old embedded app fragile. See the
 [monochrome landing note](../notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).

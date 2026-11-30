@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -154,6 +155,14 @@ async function scan() {
           await run(`no-js ${urlPath}`, async () => {
             const response = await page.goto(origin + directoryPath(urlPath));
             assert.equal(response.status(), 200);
+            // Every linked sheet (including deferred page-only ones) must exist in
+            // the client build: SSR and client builds can disagree on CSS hashes.
+            const sheets = await page.$$eval('link[rel="stylesheet"]', (links) =>
+              links.map((link) => new URL(link.href).pathname)
+            );
+            for (const sheet of sheets) {
+              assert.ok(existsSync(path.join(output, sheet)), `Missing stylesheet ${sheet}`);
+            }
             const data = await snapshot(page);
             assert.ok(data.title.trim().length > 0);
             assert.ok(data.description?.length > 5);
@@ -381,12 +390,11 @@ async function faults() {
         );
       });
       if (urlPath === '/' || urlPath === '/zh') {
-        // The app preview renders real workspace components inside an
-        // OptionalEnhancement boundary, so an app-only hook it newly reaches
-        // blanks the stage without failing anything else on the page.
+        // The product stage renders inside an OptionalEnhancement boundary, so a
+        // crash there blanks the stage without failing anything else on the page.
         await run(`landing app preview mounts ${urlPath}`, async () => {
           await page.locator('section.home-stage').scrollIntoViewIfNeeded();
-          await page.locator('.home-stage__frame textarea').first().waitFor({ state: 'visible' });
+          await page.locator('.home-stage__frame h2').first().waitFor({ state: 'visible' });
         });
       }
     } finally {

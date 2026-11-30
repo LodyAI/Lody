@@ -45,4 +45,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   marks and the ACP wall must come from it rather than hand-written lists.
 - `app-boundary.mjs` (run by `test`) fails when site source imports the app (`@/*`,
   `@lody/components`, `@lody/shared`) or a build input points at `packages/components/src`.
-  The landing's product demo is a site-owned replica; never relax this check to reuse app code.
+  `@lody/ui` is the only allowed workspace package. The landing's product stage is
+  site-owned; never relax this check to reuse `@lody/components` or `@lody/shared` code.
+- `verify-static-browser.mjs` also fails when a prerendered page links a stylesheet
+  the client build did not write (SSR and client CSS hashes must agree).

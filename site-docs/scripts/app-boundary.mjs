@@ -5,11 +5,13 @@ import path from 'node:path';
  * The public site must not render the app's own components: every app refactor
  * used to be able to blank the landing. The product demo is a site-owned replica
  * (`components/landing-replica/`), so no site source may reach into the app.
+ * `@lody/ui` is the one allowed workspace package: its own contract keeps it to
+ * React, Base UI and StyleX, with no app runtime, state or i18n.
  */
 const SOURCE_DIRS = ['components', 'app', 'src', 'lib'];
 const ROOT_FILES = ['vite.config.ts', 'source.config.ts'];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.mjs', '.js', '.css']);
-const FORBIDDEN_PACKAGES = ['@lody/components', '@lody/shared', '@lody/ui'];
+const FORBIDDEN_PACKAGES = ['@lody/components', '@lody/shared'];
 
 const RULES = [
   {
@@ -19,14 +21,13 @@ const RULES = [
   },
   {
     pattern:
-      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]@lody\/(?:components|shared|ui)(?:\/[^'"]*)?['"]/gu,
+      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]@lody\/(?:components|shared)(?:\/[^'"]*)?['"]/gu,
     message: 'imports an app workspace package',
   },
   {
     // Only build inputs: demo copy legitimately names app file paths.
-    pattern: /packages\/(?:components\/src|ui\/)/gu,
-    message:
-      'points at `packages/components/src` or `packages/ui` (alias, Tailwind @source, or path)',
+    pattern: /packages\/components\/src/gu,
+    message: 'points at `packages/components/src` (alias, Tailwind @source, or path)',
     appliesTo: (file) => file.endsWith('.css') || ROOT_FILES.includes(path.basename(file)),
   },
 ];

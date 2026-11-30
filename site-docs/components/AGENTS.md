@@ -39,7 +39,7 @@ and the product replica's recorded shape are in
 - Hover glow is opt-in with `data-glow`; `home-experience.tsx` owns the single
   delegated pointer listener. Elements whose CSS motion should run only on screen
   carry `data-inview` and must be present when the experience mounts.
-- `home-experience.tsx` mounts `landing-app-preview.tsx` through `lazy()` behind a
+- `home-experience.tsx` mounts `landing-stage/stage.tsx` through `lazy()` behind a
   one-shot `armed` latch (stage approaching the viewport, or a long post-load idle),
   so first paint never downloads the replica chunk.
 - The power section's usage and PR frames load lazily on approach, follow the page
@@ -52,29 +52,32 @@ and the product replica's recorded shape are in
 - Provider marks and the ACP matrix come from `landing-agents.generated.ts`
   (`pnpm --filter @lody/site-docs generate:landing-agents`).
 
-## Product replica
+## Product stage
 
-- The stage is `landing-app-preview.tsx` (visitor-driven state, canned agent
-  responses on keyed timers) over the replica in `landing-replica/`; demo copy and
-  conversations live in `landing-preview-data.ts`. The replica copies the app's
-  markup and classes but never imports the app (see `site-docs/AGENTS.md`). Model
-  only states the stage can reach, and keep the recorded shapes in
-  [landing and marketing internals](../../.agents/docs/site-landing-and-marketing.md).
-  The right panel starts closed for every session.
-- A desktop/mobile switch picks the 1120×760 desktop shell or the phone; narrow
-  viewports start on the phone. Both are scaled into `.home-stage__viewport`
-  (a size container) and never above scale 1.
-- Replica components wire a control only when the host passes a handler, and mark
-  it `data-interactive`. The stage marks every other button and field
-  `data-inert-control` at runtime (no pointer events, out of tab order); keep that
-  pass when adding controls so unmodelled menus, tabs or settings cannot imply
-  behaviour or break the layout. Session rows without a modelled conversation are
-  not selectable.
-- Do not patch global prototypes (`scrollIntoView`, `focus`) or synthesize pointer
-  events to drive the replica; state changes go through the host's handlers.
-- `test:static` waits for `.home-stage__frame textarea` on `/` and `/zh`.
-- Replica tokens are the `.lody-app-preview` scope in `app/global.css`; the
-  marketing pages pull its accents to neutral grays under `.home` and
-  `.marketing-shell`. Add a token there when copied app classes need one instead
-  of reaching for app CSS. The replica's frosted chrome renders without
-  backdrop blur on the stage.
+- The stage is `landing-stage/stage.tsx`: the app's current desktop shell rebuilt
+  from site-owned display parts on `@lody/ui` primitives (`Menu`, `Popover`,
+  `Avatar`, `Spinner`, `ThemeRoot`) and its StyleX tokens. Parts: `sidebar.tsx`
+  (Status + team view: a custom section, Focus / open PRs / merged / settled /
+  later groups, parent conversations with child sessions, owner avatars, the
+  new-section and filter menus), `home.tsx` (the Check Landing HomeDashboard),
+  `session.tsx` (parent/child tabs, the full "more" menu, the share popover, an
+  Agent Role conversation, linked PRs) and `panel.tsx` (All Changes / PR tabs with
+  a PR switcher and diffs, and the terminal dock whose "+" adds tabs).
+- Scenario data lives in `landing-stage/scenario.ts` (English and Simplified
+  Chinese; other locales use the English scenario). App chrome strings are copied
+  from `locales/*.json` into `landing-stage/chrome-copy.ts` for all eight locales;
+  re-copy them rather than writing new wording for app UI.
+- Interaction is limited to navigation and disclosure: opening sessions, expanding
+  parents, menus, the share and linked-PR popovers, panel tabs, PR switching and
+  terminal tabs. Composers and everything else render statically. The stage is
+  desktop-only; the phone view returns as a static screenshot.
+- `ThemeRoot` follows the site's `.dark` class. StyleX props replace `className`,
+  so never pass both on one element; append a site class to
+  `stylex.props(...).className` when a part needs one (the diffs keep
+  `lody-app-preview` for `landing-replica/changes.tsx`).
+- The stage canvas is `.landing-desktop-demo-shell` (no less than 1120×760, scaled
+  into `.home-stage__viewport`). `test:static` waits for `.home-stage__frame h2`
+  on `/` and `/zh`.
+- `landing-replica/` remains the docs previews' primitive set; replica tokens are
+  the `.lody-app-preview` scope in `app/global.css`, neutralised under `.home` and
+  `.marketing-shell`.

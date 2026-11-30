@@ -35,8 +35,8 @@ import { OptionalEnhancement } from './optional-enhancement';
 // The product replica and its diff highlighter are below the hero. Arm the lazy
 // chunk when the stage approaches (or after a long post-load idle) so it never
 // competes with the hero H1 for first paint.
-const LandingAppPreview = lazy(() =>
-  import('./landing-app-preview').then((m) => ({ default: m.LandingAppPreview }))
+const LandingStage = lazy(() =>
+  import('./landing-stage/stage').then((m) => ({ default: m.LandingStage }))
 );
 const PREVIEW_ARM_IDLE_TIMEOUT_MS = 8_000;
 
@@ -54,72 +54,40 @@ export type HeroCopy = {
   otherDownloadsHref: string;
 };
 
-export type StageMode = 'desktop' | 'mobile';
-
-const STAGE_COPY: Record<
-  LandingLocale,
-  { productDemo: string; desktop: string; mobile: string; hint: string; view: string }
-> = {
+const STAGE_COPY: Record<LandingLocale, { productDemo: string; hint: string }> = {
   en: {
     productDemo: 'Product demo',
-    desktop: 'Desktop',
-    mobile: 'Mobile',
-    hint: 'Interactive preview. Click, type and explore.',
-    view: 'Preview device',
+    hint: 'Interactive preview: open sessions, menus, PRs and terminal tabs.',
   },
   zh: {
     productDemo: '产品演示',
-    desktop: '桌面端',
-    mobile: '移动端',
-    hint: '可交互预览：点一点，输入试试。',
-    view: '预览设备',
+    hint: '可交互预览：打开会话、菜单、PR 和终端标签页试试。',
   },
   'zh-hant': {
     productDemo: '產品示範',
-    desktop: '桌面版',
-    mobile: '行動版',
-    hint: '可互動預覽：點一點、輸入試試。',
-    view: '預覽裝置',
+    hint: '可互動預覽：打開工作階段、選單、PR 和終端機分頁試試。',
   },
   ja: {
     productDemo: '製品デモ',
-    desktop: 'デスクトップ',
-    mobile: 'モバイル',
-    hint: '操作できるプレビューです。クリックや入力を試してください。',
-    view: 'プレビューするデバイス',
+    hint: '操作できるプレビューです。セッション、メニュー、PR、ターミナルタブを開いてみてください。',
   },
   ko: {
     productDemo: '제품 데모',
-    desktop: '데스크톱',
-    mobile: '모바일',
-    hint: '직접 조작할 수 있는 미리보기입니다. 클릭하고 입력해 보세요.',
-    view: '미리보기 기기',
+    hint: '직접 조작할 수 있는 미리보기입니다. 세션, 메뉴, PR, 터미널 탭을 열어 보세요.',
   },
   es: {
     productDemo: 'Demostración del producto',
-    desktop: 'Escritorio',
-    mobile: 'Móvil',
-    hint: 'Vista previa interactiva. Haz clic, escribe y explora.',
-    view: 'Dispositivo de la vista previa',
+    hint: 'Vista previa interactiva: abre sesiones, menús, PR y pestañas de terminal.',
   },
   fr: {
     productDemo: 'Démonstration produit',
-    desktop: 'Bureau',
-    mobile: 'Mobile',
-    hint: 'Aperçu interactif. Cliquez, tapez, explorez.',
-    view: "Appareil de l'aperçu",
+    hint: 'Aperçu interactif : ouvrez sessions, menus, PR et onglets de terminal.',
   },
   ru: {
     productDemo: 'Демонстрация продукта',
-    desktop: 'Десктоп',
-    mobile: 'Мобильный',
-    hint: 'Интерактивное превью: нажимайте, печатайте, изучайте.',
-    view: 'Устройство превью',
+    hint: 'Интерактивное превью: открывайте сессии, меню, PR и вкладки терминала.',
   },
 };
-
-/** Narrow viewports open the stage on the phone; the desktop shell would be too small to use. */
-const MOBILE_STAGE_QUERY = '(max-width: 720px)';
 
 /**
  * One delegated, rAF-throttled pointer listener feeds `--glow-x/--glow-y` to the
@@ -172,12 +140,7 @@ function useInViewMarks(rootRef: React.RefObject<HTMLElement | null>) {
 function ProductStage({ locale }: { locale: LandingLocale }) {
   const copy = STAGE_COPY[locale];
   const stageRef = useRef<HTMLElement | null>(null);
-  const [mode, setMode] = useState<StageMode>('desktop');
   const [armed, setArmed] = useState(false);
-
-  useEffect(() => {
-    if (window.matchMedia(MOBILE_STAGE_QUERY).matches) setMode('mobile');
-  }, []);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -206,29 +169,18 @@ function ProductStage({ locale }: { locale: LandingLocale }) {
             <span id="home-stage-title">{copy.productDemo}</span>
           </p>
           <p className="home-stage__hint">{copy.hint}</p>
-          <div className="home-segment" role="group" aria-label={copy.view}>
-            {(['desktop', 'mobile'] as const).map((value) => (
-              <button
-                key={value}
-                type="button"
-                className="home-segment__item"
-                aria-pressed={mode === value}
-                onClick={() => setMode(value)}
-              >
-                {value === 'desktop' ? copy.desktop : copy.mobile}
-              </button>
-            ))}
-          </div>
         </div>
-        <div className="home-stage__frame" data-mode={mode}>
+        <div className="home-stage__frame">
           <div className="home-stage__viewport">
-            {armed ? (
-              <OptionalEnhancement>
-                <Suspense fallback={null}>
-                  <LandingAppPreview locale={locale} mode={mode} />
-                </Suspense>
-              </OptionalEnhancement>
-            ) : null}
+            <div className="landing-desktop-demo-shell">
+              {armed ? (
+                <OptionalEnhancement>
+                  <Suspense fallback={null}>
+                    <LandingStage locale={locale} />
+                  </Suspense>
+                </OptionalEnhancement>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>

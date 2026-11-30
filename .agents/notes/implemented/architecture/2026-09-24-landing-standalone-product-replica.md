@@ -39,8 +39,7 @@ moves far enough to misrepresent it.
 
 - `site-docs/components/landing-replica/` holds replicas of exactly the states
   the landing stage can reach; no menu, popover, or unreachable session was
-  carried over. Since 2026-11-30 the visitor drives those states directly and
-  unwired controls are made inert at runtime ([monochrome landing note](../feature/2026-11-30-monochrome-ascii-landing.md)). Three scripted
+  carried over. Since 2026-11-30 the landing stage itself is `components/landing-stage/`, built on `@lody/ui` primitives, and this folder serves the docs previews ([monochrome landing note](../feature/2026-11-30-monochrome-ascii-landing.md)). Three scripted
   conversations (font-size plan, roadmap feedback, mobile keyboard) and the
   permission prompt could never be opened and were dropped.
 - Each replica copies the app's markup and class strings for the landing's
@@ -48,9 +47,8 @@ moves far enough to misrepresent it.
   copied into the folder; `clsx` and `tailwind-merge` are direct dependencies so
   copied class overrides resolve as they do in the app. The diff uses
   `@pierre/diffs` directly, a public npm package the app also uses.
-- `landing-app-preview.tsx` owns the stage state (originally ghost-cursor
-  scripts, now visitor input); demo copy and conversations moved to
-  `landing-preview-data.ts`. The no-op
+- `landing-app-preview.tsx` kept the ghost-cursor scripts and demo copy moved to
+  `landing-preview-data.ts`; both were later replaced by `components/landing-stage/`. The no-op
   Ken-Burns camera and layout persistence were removed.
 - The `use-sync-external-store` aliases survive, moved to `lib/`: Base UI and
   TanStack Router import that CJS shim too, and the dev server cannot serve it as

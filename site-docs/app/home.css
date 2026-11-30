@@ -421,47 +421,6 @@
   font-size: 0.8125rem;
 }
 
-.home-segment {
-  display: inline-flex;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid hsl(var(--landing-border));
-  border-radius: 9px;
-  background: hsl(var(--landing-surface-1));
-}
-
-.home-segment__item {
-  height: 1.75rem;
-  padding: 0 0.75rem;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: hsl(var(--landing-ink-muted));
-  font-family: var(--site-mono);
-  font-size: 0.72rem;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition:
-    background-color 0.18s ease,
-    color 0.18s ease;
-}
-
-.home-segment__item:hover {
-  color: hsl(var(--landing-ink));
-}
-
-.home-segment__item[aria-pressed='true'] {
-  background: hsl(var(--landing-surface-3));
-  color: hsl(var(--landing-ink));
-}
-
-.home-segment__item:focus-visible {
-  outline: 2px solid hsl(var(--landing-ink) / 0.5);
-  outline-offset: 1px;
-}
-
 .home-stage__frame {
   position: relative;
   padding: 0;
@@ -497,62 +456,15 @@
   container-type: size;
 }
 
-.home-stage__frame[data-mode='mobile'] .home-stage__viewport {
-  background-image: radial-gradient(
-    circle,
-    hsl(var(--landing-dot) / var(--landing-dot-alpha)) 0.9px,
-    transparent 1.25px
-  );
-  background-size: 18px 18px;
+/* The stage's `@lody/ui` theme wrapper fills the scaled design canvas. */
+.landing-desktop-demo-shell > div {
+  height: 100%;
 }
 
 @media (max-width: 720px) {
   .home-stage__hint {
     display: none;
   }
-
-  .home-stage__bar {
-    justify-content: space-between;
-  }
-
-  .home-stage__frame[data-mode='mobile'] .home-stage__viewport {
-    aspect-ratio: auto;
-    height: min(760px, 80svh);
-  }
-}
-
-.home-stage .landing-app-preview--mobile {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-/* Controls the stage did not wire stay visible but do nothing. */
-.home-stage [data-inert-control] {
-  cursor: default;
-  pointer-events: none;
-}
-
-/* Let wheel/touch chain back to the page at a scroller's boundary. */
-.home-stage .lody-app-preview .chat-scrollbar {
-  overscroll-behavior: auto;
-}
-
-/* The replica's frosted chrome renders solid here: no backdrop blur on the page. */
-.home-stage .lody-app-preview [class*='backdrop-blur'],
-.home-stage .lody-app-preview .mobile-home-glass,
-.home-stage .lody-app-preview .mobile-tabbar-glass {
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
-}
-
-.home-stage .lody-app-preview [class*='backdrop-blur'] {
-  background-color: hsl(var(--background) / 0.96) !important;
-}
-
-.home-stage .lody-app-preview .mobile-tabbar-glass {
-  background: hsl(var(--card)) !important;
-  box-shadow: 0 0 0 1px hsl(var(--border)) !important;
 }
 
 /* ---- Sections ------------------------------------------------------------------- */

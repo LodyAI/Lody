@@ -31,8 +31,9 @@ builds to `site-docs/out/client`. Binding rules live in
   Styles in `app/home.css`.
 - `components/ascii-jellyfish.tsx` — the hero's Canvas2D ASCII rendering of the
   Lody mark (`components/lody-mark-path.ts`), over a CSS dot-silhouette fallback.
-- `components/landing-app-preview.tsx` — the interactive product stage: visitor-driven
-  replica state, canned responses, and the inert pass for unwired controls.
+- `components/landing-stage/` — the desktop product stage: the app's current shell
+  (sidebar, Check Landing, session, right panel and terminal) as site-owned parts on
+  `@lody/ui` primitives, with scenario data and app chrome copy.
 - `components/landing-replica/` — replicas of the app's shell, conversation,
   composer, diff, browser, mobile, and usage/PR views. They take demo data and
   optional handlers as props and import nothing from the app;
@@ -49,8 +50,6 @@ builds to `site-docs/out/client`. Binding rules live in
   goals, quota, usage, and notification chrome. They reuse the landing replica's
   primitives and `.lody-app-preview` token scope, take synthetic mock data plus a
   locale, and never import the app or real user content.
-- `components/landing-preview-data.ts` — demo copy, session rows, the canned
-  conversations, and the mock diff.
 - `components/pricing-page.tsx` — pricing table, plans, and FAQ.
 
 Measurements, history, and

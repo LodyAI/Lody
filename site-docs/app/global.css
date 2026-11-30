@@ -549,17 +549,9 @@
   outline-offset: 2px;
 }
 
-/* Product stage. The desktop replica is laid out at no less than its 1120×760
+/* Product stage. The desktop stage is laid out at no less than its 1120×760
    design size and scaled down into `.home-stage__viewport` (a size container);
-   wider viewports give it more room at scale 1. The phone is a 372×760 canvas
-   fitted the same way. */
-.landing-app-preview-stage {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-}
-
+   wider viewports give it more room at scale 1. */
 .landing-desktop-demo-shell {
   --ld-s: min(1, calc(100cqw / 1120px), calc(100cqh / 760px));
   position: absolute;
@@ -569,24 +561,6 @@
   height: calc(100cqh / var(--ld-s));
   transform: scale(var(--ld-s));
   transform-origin: top left;
-  background: hsl(var(--background));
-}
-
-.landing-phone-stage {
-  --lp-fit: min(var(--lp-phone-w), 100cqw, calc(100cqh * var(--lp-phone-ar, 0.489)));
-  --lp-scale: calc(var(--lp-fit) / var(--lp-phone-w));
-  position: relative;
-  width: var(--lp-fit);
-  height: calc(var(--lp-fit) / var(--lp-phone-ar, 0.489));
-  overflow: hidden;
-}
-
-.landing-phone-stage__device {
-  position: absolute;
-  left: 50%;
-  top: 0;
-  transform: translateX(-50%) scale(var(--lp-scale));
-  transform-origin: top center;
 }
 
 /* Root scrolling drives docs page height.

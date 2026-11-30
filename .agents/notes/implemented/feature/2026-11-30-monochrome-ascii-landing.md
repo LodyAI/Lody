@@ -14,10 +14,12 @@ WebGL field under frosted panels. Both kept the GPU busy while a visitor was onl
 reading, and the compositor re-blurred every frosted panel on each presented
 frame. The site is now a layered black/white/gray system built from hairlines,
 static CSS dot grids and pre-baked radial hover glow, with one small Canvas2D
-ASCII rendering of the Lody mark in the hero. The product stage is the same
-site-owned replica, made directly interactive instead of driven by ghost-cursor
-scripts. The trade-off is a quieter, less atmospheric page. GPU and frame-time
-gains have not been measured on real integrated GPUs.
+ASCII rendering of the Lody mark in the hero. The product stage replaces the
+ghost-cursor demos with a site-owned rebuild of the app's current desktop shell
+on `@lody/ui` primitives, the one workspace package the site may import. The
+trade-offs are a quieter page and a stage that still has to be re-copied when
+the app's look moves. GPU and frame-time gains have not been measured on real
+integrated GPUs.
 
 ## Problem
 
@@ -54,14 +56,20 @@ gains have not been measured on real integrated GPUs.
 - **Restrained motion.** CSS motion (session-tree traveller, terminal cursor)
   runs only while its element carries `data-inview="true"` and motion is allowed.
   There is no auto-advancing carousel, marquee, or scroll-driven scrubbing.
-- **Interactive stage.** `landing-app-preview.tsx` holds the replica's state.
-  Every previously scripted flow (worktree send, dev-server preview and
-  annotation, PR changes and diff, phone new chat) is reachable by clicking and
-  typing. Canned replies stream through keyed timers. Replica components take
-  optional handlers and mark wired controls `data-interactive`. A runtime pass
-  marks every other button and field `data-inert-control` (no pointer events,
-  out of tab order), so unmodelled menus cannot imply behaviour or break the
-  1120×760 layout. Rows without a modelled conversation stay inert.
+- **Stage on `@lody/ui`.** `components/landing-stage/` rebuilds the app's
+  current desktop shell (Status + team sidebar with parent and child sessions,
+  the Check Landing board, a session that hands work to Engineer and Reviewer
+  Agent Roles, the "more" menu, team sharing, linked PRs with diffs, and the
+  terminal dock) from site-owned parts over `@lody/ui`'s `Menu`, `Popover`,
+  `Avatar`, `Spinner` and `ThemeRoot`. Only navigation and disclosure are live;
+  composers are static and the stage is desktop-only. App chrome strings are
+  copied from `locales/*.json`.
+- **Boundary.** `site-docs/scripts/app-boundary.mjs` now permits `@lody/ui`, whose own
+  contract keeps it to React, Base UI and StyleX, and still rejects
+  `@lody/components`, `@lody/shared` and `packages/components/src`. The StyleX
+  plugin transforms every environment but emits CSS only in the client build:
+  with no `index-*.css` in the SSR bundle it appended rules to `legal-*.css`
+  there, so prerendered pages linked a sheet the client never wrote.
 - **Power demos** keep native scrolling and the replica's own controls. Range
   rotation and document-scroll scrubbing were removed.
 
@@ -79,6 +87,12 @@ gains have not been measured on real integrated GPUs.
   rejected recordings.
 - **Keep scripted demos and add interaction.** Script timers and visitor input
   would fight over the same state, and the global prototype patches would stay.
+- **Render the app's own components.** HomeDashboard, the session list, the
+  terminal dock and the conversation depend on react-i18next resources, jotai
+  atoms, app hooks and runtime state; embedding them would bring back the aliases,
+  shims and Tailwind scan the standalone replica removed.
+- **Keep a Tailwind replica.** After the app's move to StyleX and `@lody/ui`, a
+  hand copy could not match its menus, popovers and controls.
 
 ## Consequences
 
@@ -89,15 +103,19 @@ gains have not been measured on real integrated GPUs.
   `finalize-prerender-html.mjs` keys on `home-hero__title`.
 - CTA-surface analytics keep their values (`landing_hero`, `landing_cta`,
   `landing_cli`) but resolve from the `.home-*` section classes.
-- Site copy is unchanged. New strings are the stage's device switch and hint.
+- Site copy is unchanged. New strings are the stage hint and the scenario prose.
+- The scripted-demo stage, its phone view and `landing-preview-data.ts` were
+  removed; `landing-replica/` stays as the docs previews' primitive set.
 
 ## Verification
 
-- `test:static` waits for the stage composer on `/` and `/zh` through
-  `.home-stage__frame textarea`. `finalize-prerender-html.test.mjs` pins landing
-  detection and the inlined first-paint sheet.
-- Manual Playwright runs (Chromium, 1440×900 and 390×844, light and dark)
-  completed every stage flow listed above and checked the pricing, download,
-  changelog and legal pages.
+- `test:static` waits for `.home-stage__frame h2` on `/` and `/zh`, and fails
+  when a prerendered page links a stylesheet missing from the client build.
+  `app-boundary.test.mjs` pins the allowed and rejected imports.
+  `finalize-prerender-html.test.mjs` pins landing detection and the inlined
+  first-paint sheet.
+- Manual Playwright runs (Chromium, 1440×900 and 390×844, light and dark, dev and
+  production build) opened the stage's sessions, menus, popovers, PR switch and
+  terminal tabs, and checked the pricing, download, changelog and legal pages.
 - Not measured: GPU utilisation or frame time on real integrated GPUs, and the
   ASCII canvas cost on low-end phones.

@@ -108,14 +108,17 @@ tuning shortcut are in [`README.md`](README.md).
 
 ## Product replica boundary
 
-- The landing's product demo is a site-owned replica in
-  `components/landing-replica/`: components take demo data and optional handlers
-  as props and never
-  import the app (`@/*`, `@lody/components`, `@lody/shared`, `@lody/ui`), jotai, i18next,
-  Convex, platform ports, or workers. `scripts/app-boundary.mjs` (in `test`)
-  enforces it. To follow an app change, copy its markup into the replica; app
-  refactors no longer reach the landing on their own. Rationale:
-  [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
+- The landing's product stage (`components/landing-stage/`) and the docs
+  previews' primitives (`components/landing-replica/`) are site-owned display
+  parts: they take demo data and handlers as props and never import the app
+  (`@/*`, `@lody/components`, `@lody/shared`), jotai, i18next, Convex, platform
+  ports, or workers. `@lody/ui` is the one allowed workspace package, because its
+  own contract keeps it to React, Base UI and StyleX; `vite.config.ts` compiles it
+  with the StyleX plugin, which emits CSS only in the client build.
+  `scripts/app-boundary.mjs` (in `test`) enforces this. To follow an app change,
+  copy its layout and copy into the site parts. Rationale:
+  [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md),
+  [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 - Keep `next-themes` as a direct dependency (fumadocs re-exports `useTheme`
   from it; bare transitive resolution fails under pnpm).
 - Docs pages follow the same boundary for previews in `components/docs-replica/`:

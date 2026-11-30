@@ -12,8 +12,9 @@ Supersedes: [官网 shader 占满核显](../../archived/bug-fix/2026-10-15-site-
 毛玻璃面板下运行全屏 domain-warp WebGL 场。访客只是在阅读时，两者也一直占用 GPU，
 而且每呈现一帧，合成器都要重新模糊所有毛玻璃面板。现在站点改为分层的黑白灰体系：
 发丝线、静态 CSS 点阵和预烘焙的径向 hover 光晕，只在首屏用一个小的 Canvas2D 绘制
-Lody 标志的 ASCII 版本。产品演示区仍是站点自有的复刻组件，但改为由访客直接操作，
-不再由 ghost cursor 脚本驱动。代价是页面更安静、氛围感更弱；在真实核显上的 GPU
+Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演示，而是用站点自有组件在
+`@lody/ui` 基础控件上重建 App 当前的桌面外壳；`@lody/ui` 是站点唯一允许引用的 workspace
+包。代价是页面更安静，且 App 外观变化后演示区仍需重新对照复制；在真实核显上的 GPU
 与帧时间收益尚未测量。
 
 ## 问题
@@ -44,12 +45,15 @@ Lody 标志的 ASCII 版本。产品演示区仍是站点自有的复刻组件�
   点阵剪影（以 `/favicon-dark.svg` 作遮罩）。
 - **克制的动效。** CSS 动效（会话树上的移动点、终端光标）只在元素带
   `data-inview="true"` 且允许动效时运行。没有自动轮播、跑马灯或随滚动擦洗的内容。
-- **可交互演示区。** `landing-app-preview.tsx` 持有复刻组件的状态。原来每个脚本流程
-  （worktree 发送、dev server 预览与标注、PR 变更与 diff、手机新建对话）都可以通过
-  点击和输入到达，预置回复通过带 key 的计时器流式输出。复刻组件接受可选的处理函数，
-  并给已接线的控件标记 `data-interactive`。运行时会把其余按钮和输入框标记为
-  `data-inert-control`（无指针事件、不进入 Tab 顺序），这样未建模的菜单不会暗示存在的
-  行为，也不会撑坏 1120×760 布局。没有建模对话的会话行保持惰性。
+- **基于 `@lody/ui` 的演示区。** `components/landing-stage/` 用站点自有组件重建 App 当前的桌面外壳
+  （状态 + 团队视图侧边栏与父子会话、Check Landing 面板、把工作交给工程师与审查员
+  Agent Role 的会话、“更多”菜单、团队共享、关联多个 PR 及其 diff、终端 Dock），底层使用
+  `@lody/ui` 的 `Menu`、`Popover`、`Avatar`、`Spinner` 和 `ThemeRoot`。只有导航和展开类交互是
+  活的，输入框为静态，演示区只有桌面端。App 界面文案从 `locales/*.json` 复制。
+- **边界。** `site-docs/scripts/app-boundary.mjs` 现在允许 `@lody/ui`（其自身约定只依赖 React、Base UI
+  和 StyleX），仍然拒绝 `@lody/components`、`@lody/shared` 和 `packages/components/src`。
+  StyleX 插件在所有环境做转换，但只在客户端构建输出 CSS：SSR 产物里没有
+  `index-*.css` 时它会把规则追加到 `legal-*.css`，导致预渲染页面引用客户端没有生成的样式表。
 - **能力演示**保留原生滚动和复刻组件自带的控件，移除了自动切换时间范围和随页面滚动
   擦洗。
 
@@ -64,6 +68,11 @@ Lody 标志的 ASCII 版本。产品演示区仍是站点自有的复刻组件�
   否决录屏的理由相同。
 - **保留脚本演示再加交互。** 脚本计时器和访客输入会争夺同一份状态，全局原型补丁也会
   留下来。
+- **直接渲染 App 自己的组件。** HomeDashboard、会话列表、终端 Dock 和对话依赖 react-i18next
+  资源、jotai atom、App hook 和运行时状态；嵌入它们会把独立复刻已删除的别名、shim 和
+  Tailwind 扫描重新带回来。
+- **继续用 Tailwind 复刻。** App 迁到 StyleX 和 `@lody/ui` 之后，手工复制无法对齐它的菜单、
+  弹层和控件。
 
 ## 影响
 
@@ -73,12 +82,15 @@ Lody 标志的 ASCII 版本。产品演示区仍是站点自有的复刻组件�
   `home-hero__title` 识别落地页。
 - CTA 区域埋点值保持不变（`landing_hero`、`landing_cta`、`landing_cli`），但改由
   `.home-*` 区块类名解析。
-- 站点文案未改；新增字符串只有演示区的设备切换和提示语。
+- 站点文案未改；新增字符串只有演示区提示语和场景文案。
+- 删除了脚本演示区、它的手机视图和 `landing-preview-data.ts`；`landing-replica/` 保留为
+  文档预览使用的基础组件。
 
 ## 验证
 
-- `test:static` 通过 `.home-stage__frame textarea` 在 `/` 和 `/zh` 等待演示区输入框；
+- `test:static` 在 `/` 和 `/zh` 等待 `.home-stage__frame h2`，并在预渲染页面引用了客户端
+  构建中不存在的样式表时失败；`app-boundary.test.mjs` 固定允许与拒绝的导入；
   `finalize-prerender-html.test.mjs` 固定落地页识别和内联首屏样式表。
-- 手动 Playwright 运行（Chromium，1440×900 与 390×844，明暗两种主题）走完了上面列出的
-  所有演示流程，并检查了定价、下载、更新日志和法律页。
+- 手动 Playwright 运行（Chromium，1440×900 与 390×844，明暗两种主题，开发与生产构建）
+  打开了演示区的会话、菜单、弹层、PR 切换和终端标签页，并检查了定价、下载、更新日志和法律页。
 - 未测量：真实核显上的 GPU 占用或帧时间，以及 ASCII canvas 在低端手机上的开销。
