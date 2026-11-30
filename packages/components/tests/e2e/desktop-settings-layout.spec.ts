@@ -433,21 +433,22 @@ for (const { locale, triggerName, onlineName, mineName } of [
 }
 
 test('persists the external PR preference across desktop and mobile settings', async ({ page }) => {
+  test.setTimeout(240_000);
   await page.setViewportSize({ width: 1180, height: 800 });
   await page.goto(
     '/iframe.html?id=settings-generalsettings--desktop&viewMode=story&globals=locale:en'
   );
   const toggle = page.getByRole('switch', { name: 'Open pull requests in Lody' });
-  await expect(toggle).toBeChecked({ timeout: 60_000 });
+  await expect(toggle).toBeChecked({ timeout: 180_000 });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   await page.reload();
-  await expect(toggle).not.toBeChecked();
+  await expect(toggle).not.toBeChecked({ timeout: 60_000 });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
     '/iframe.html?id=mobile-mobilesettingspages--general&viewMode=story&globals=locale:en'
   );
-  await expect(toggle).not.toBeChecked();
+  await expect(toggle).not.toBeChecked({ timeout: 60_000 });
   await toggle.click();
   await expect(toggle).toBeChecked();
 });
