@@ -466,6 +466,11 @@ export function createDeferredPostHogController(
       return true;
     },
     initializeNow,
+    pauseInitialization() {
+      cancelInitializationSchedule();
+      cancelQueueDrain();
+      queueDraining = false;
+    },
     trackPageView(
       _navigationKey: string,
       _timestamp = new Date(),
@@ -474,7 +479,7 @@ export function createDeferredPostHogController(
       // Pageview/pageleave browsing history is excluded from minimal product telemetry.
     },
     flushForPageHide(_timestamp = new Date()) {
-      if (disabled) return;
+      if (disabled || (resolveClient && !usageSharingAllowed())) return;
       initializeNow({ flushSynchronously: true });
       if (!initialized && !real().__loaded) return;
       flushQueueSynchronously();
@@ -571,6 +576,10 @@ function installDeferredPageLifecycleListeners(): void {
 
 export function trackDeferredPostHogPageView(navigationKey: string): void {
   if (usageSharingAllowed()) deferredPostHogController.trackPageView(navigationKey);
+}
+
+export function pauseDeferredPostHogInitialization(): void {
+  deferredPostHogController.pauseInitialization();
 }
 
 export function scheduleDeferredPostHogInitialization(
