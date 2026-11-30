@@ -80,6 +80,7 @@ import {
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
 import {
+  collectDesktopNativeDiagnostics,
   nativeEngineSwitchView,
   recordNativeEngineRemote,
   setNativeEngineSetting
@@ -792,6 +793,14 @@ export class AppIpc extends ProductWindowIpcService {
   async reportNativeEngineRemote(disabledRaw: boolean) {
     if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
     return recordNativeEngineRemote(disabledRaw)
+  }
+
+  /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
+  @IpcMethod()
+  async collectNativeDiagnostics(workspaceId: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
+    return collectDesktopNativeDiagnostics(workspaceId)
   }
 
   /** Applies a changed native engine switch through the normal quit barrier. */

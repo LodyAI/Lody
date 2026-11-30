@@ -7357,5 +7357,11 @@
   "settings.nativeEngine.restart": "立即重启",
   "settings.nativeEngine.remote": "Lody 已暂时关闭。",
   "nativeEngine.remoteDisabled.title": "重启 Lody 以完成关闭原生引擎",
-  "nativeEngine.remoteDisabled.description": "Lody 关闭了实验性原生引擎。数据都会保留，重启后切回原来的路径。"
+  "nativeEngine.remoteDisabled.description": "Lody 关闭了实验性原生引擎。数据都会保留，重启后切回原来的路径。",
+  "bugReport.nativeDiagnosticsInclude": "附带原生引擎诊断",
+  "bugReport.nativeDiagnosticsHint": "只有计数、事件距今的分钟数和状态，不含内容、密钥、token 或 ID。下面就是实际发送的内容。",
+  "bugReport.nativeDiagnosticsPreview": "查看将要发送的内容",
+  "bugReport.nativeDiagnosticsUploading": "原生引擎诊断正在上传，可以关闭此窗口。",
+  "bugReport.nativeDiagnosticsFailed": "报告已保存，但原生引擎诊断没能附上。请重试上传。",
+  "bugReport.nativeDiagnosticsUploaded": "原生引擎诊断已上传。"
 }
