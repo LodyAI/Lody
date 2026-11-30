@@ -2,6 +2,9 @@
 import { act, createElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { createStore } from 'jotai';
+import { RESET } from 'jotai/utils';
+import { openPrInLodyAtom } from '../src/atoms/settings';
 import {
   resolveSessionPullRequestLinkList,
   resolveSessionPullRequestViews,
@@ -371,4 +374,27 @@ describe('active PR tab resolution and session isolation', () => {
     expect(parsePrRepoSearchParam('not-a-repo')).toBeUndefined();
     expect(parsePrRepoSearchParam(123)).toBeUndefined();
   });
+});
+
+it('keeps the external PR preference when a settings store is recreated', () => {
+  const store = createStore();
+  const unsubscribe = store.sub(openPrInLodyAtom, () => {});
+  try {
+    store.set(openPrInLodyAtom, RESET);
+    expect(store.get(openPrInLodyAtom)).toBe(true);
+    store.set(openPrInLodyAtom, false);
+    expect(localStorage.getItem('lody-open-pr-in-lody')).toBe('false');
+    const freshStore = createStore();
+    const unsubscribeFresh = freshStore.sub(openPrInLodyAtom, () => {});
+    try {
+      expect(freshStore.get(openPrInLodyAtom)).toBe(false);
+      freshStore.set(openPrInLodyAtom, true);
+      expect(localStorage.getItem('lody-open-pr-in-lody')).toBe('true');
+    } finally {
+      unsubscribeFresh();
+    }
+  } finally {
+    store.set(openPrInLodyAtom, RESET);
+    unsubscribe();
+  }
 });
