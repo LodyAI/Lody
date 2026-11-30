@@ -62,14 +62,20 @@ const add = (positions: Map<string, number[]>, id: string | undefined, position:
   else positions.set(id, [position]);
 };
 
-/** The shared index of `doc`'s history list; one subscription per document. */
-export function historyIdIndex(doc: LoroDoc): HistoryIdIndex {
-  const existing = indexes.get(doc);
-  if (existing) return existing;
-  const list: LoroList = doc.getList(HISTORY);
+type HistoryEventBatch = Parameters<Parameters<LoroDoc['subscribe']>[0]>[0];
+
+/**
+ * Built in a separate function that receives only a WeakRef to `doc`, so no
+ * closure (and therefore no shared V8 function context) retains `doc` or any
+ * `LoroList` handle across `doc.subscribe`'s Rust-owned callback root.
+ */
+function createHistoryIdIndex(docRef: WeakRef<LoroDoc>): {
+  index: HistoryIdIndex;
+  onBatch: (batch: HistoryEventBatch) => void;
+} {
   let state: State | undefined;
   let synced = '';
-  const apply = (batch: Parameters<Parameters<LoroDoc['subscribe']>[0]>[0]) => {
+  const apply = (doc: LoroDoc, batch: HistoryEventBatch) => {
     if (!state) return;
     let appendedFrom: number | undefined;
     for (const event of batch.events) {
@@ -104,17 +110,25 @@ export function historyIdIndex(doc: LoroDoc): HistoryIdIndex {
       }
     }
     if (appendedFrom === undefined) return;
+    const list: LoroList = doc.getList(HISTORY);
     const length = list.length;
     for (let position = appendedFrom; position < length; position++)
       add(state.positions, storedHistoryRowId(list.get(position)), position);
     state.length = length;
   };
-  doc.subscribe((batch) => {
-    apply(batch);
+  const onBatch = (batch: HistoryEventBatch) => {
+    const doc = docRef.deref();
+    if (!doc) {
+      state = undefined;
+      return;
+    }
+    apply(doc, batch);
     synced = historyStateStamp(doc);
-  });
+  };
   const current = (): State | undefined => {
-    if (doc.getPendingTxnLength() > 0) return undefined;
+    const doc = docRef.deref();
+    if (!doc || doc.getPendingTxnLength() > 0) return undefined;
+    const list: LoroList = doc.getList(HISTORY);
     const stamp = historyStateStamp(doc);
     if (state && synced === stamp && state.length === list.length) return state;
     if (state && synced !== stamp) return undefined;
@@ -136,7 +150,9 @@ export function historyIdIndex(doc: LoroDoc): HistoryIdIndex {
       state = undefined;
     },
     seed: (stamp, idAt) => {
-      if (doc.getPendingTxnLength() > 0 || historyStateStamp(doc) !== stamp) return;
+      const doc = docRef.deref();
+      if (!doc || doc.getPendingTxnLength() > 0 || historyStateStamp(doc) !== stamp) return;
+      const list: LoroList = doc.getList(HISTORY);
       if (state && synced === stamp && state.length === list.length) return;
       const positions = new Map<string, number[]>();
       const length = list.length;
@@ -146,6 +162,15 @@ export function historyIdIndex(doc: LoroDoc): HistoryIdIndex {
       synced = stamp;
     },
   };
+  return { index, onBatch };
+}
+
+/** The shared index of `doc`'s history list; one subscription per document. */
+export function historyIdIndex(doc: LoroDoc): HistoryIdIndex {
+  const existing = indexes.get(doc);
+  if (existing) return existing;
+  const { index, onBatch } = createHistoryIdIndex(new WeakRef(doc));
+  doc.subscribe(onBatch);
   indexes.set(doc, index);
   return index;
 }

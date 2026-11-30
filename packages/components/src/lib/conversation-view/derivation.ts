@@ -221,10 +221,10 @@ export function createConversationDerivation<F>(
       const lo = pending[pending.length - 1]!;
       const hi = pending[0]! + 1;
       if (view.readDetached) {
-        const { bodies, stale } = await view.readDetached(
-          pending,
-          derive.itemTypes ? { itemTypes: derive.itemTypes } : {}
-        );
+        const { bodies, stale } = await view.readDetached(pending, {
+          ...(derive.itemTypes ? { itemTypes: derive.itemTypes } : {}),
+          isCancelled: () => disposed || !active,
+        });
         if (disposed || !active) return;
         if (stale) passRequested = true;
         let derived = false;

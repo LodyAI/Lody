@@ -169,7 +169,11 @@ export interface ConversationView {
    */
   readDetached?(
     positions: readonly number[],
-    options?: { readonly itemTypes?: readonly string[] }
+    options?: {
+      readonly itemTypes?: readonly string[];
+      /** Checked before each read slice; stops reading unread turns when true. */
+      readonly isCancelled?: () => boolean;
+    }
   ): Promise<{ bodies: ReadonlyMap<string, SessionHistory>; stale: boolean }>;
   /** Prepends one older directory page when the backend supports paging. */
   loadOlder?(): Promise<boolean>;

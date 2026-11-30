@@ -1,5 +1,7 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { describe, it, expect } from 'vitest';
-import { LoroDoc, LoroMap, LoroList } from 'loro-crdt';
+import { LoroDoc, LoroMap, LoroList, globalMemoryStats, reclaimGlobalMemory } from 'loro-crdt';
 import {
   createLoroSessionData,
   readSessionHistory,
@@ -666,4 +668,45 @@ it('keeps update-interruption provenance on the user turn so peers can offer Con
   expect(await copy.history.readTurn('interrupted')).toMatchObject({
     turn: { cancellationReason: 'machine_update' },
   });
+});
+
+it('allows garbage collection of LoroDocs indexed by historyIdIndex', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const gc = vm.runInNewContext('gc') as () => void;
+  const count = 8;
+  let collected = 0;
+  const registry = new FinalizationRegistry<number>(() => {
+    collected += 1;
+  });
+  const createIndexedDocs = (): WeakRef<LoroDoc>[] => {
+    const refs: WeakRef<LoroDoc>[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const doc = new LoroDoc();
+      const writer = createHistoryWriter(doc);
+      writer.append(row(`t-${i}`, 'user'));
+      const data = createLoroSessionData({ sessionId: sid, doc });
+      expect(data.history.readTurn(`t-${i}`)).toMatchObject({ state: 'ready' });
+      writer.append(row(`t-${i}-next`, 'assistant'));
+      expect(data.history.readTurn(`t-${i}-next`)).toMatchObject({ state: 'ready' });
+      data.dispose();
+      registry.register(doc, i);
+      refs.push(new WeakRef(doc));
+    }
+    return refs;
+  };
+  for (let i = 0; i < 4; i += 1) {
+    gc();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  reclaimGlobalMemory(0);
+  const baselineLiveDocs = globalMemoryStats().liveDocCount;
+  const refs = createIndexedDocs();
+  for (let i = 0; i < 30 && collected < count; i += 1) {
+    gc();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  reclaimGlobalMemory(0);
+  expect(collected).toBe(count);
+  expect(refs.every((ref) => ref.deref() === undefined)).toBe(true);
+  expect(globalMemoryStats().liveDocCount).toBeLessThanOrEqual(baselineLiveDocs);
 });

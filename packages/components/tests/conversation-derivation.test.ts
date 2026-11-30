@@ -291,4 +291,136 @@ describe('createConversationDerivation', () => {
     derivation.dispose();
     view.dispose();
   });
+
+  it('yields detached reads on workBudgetMs and cancels remaining reads when hidden', async () => {
+    const history = buildFixtureHistory(15);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+    let clock = 0;
+    let reads = 0;
+    data.history.readTurnForDisplay = (turnId) => {
+      reads += 1;
+      clock += 10;
+      return readForDisplay(turnId);
+    };
+    const idle = createManualIdle();
+    const viewYields: Array<() => void> = [];
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      maxHydrated: 4,
+      workBudgetMs: 10,
+      workNow: () => clock,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => new Promise<void>((resolve) => viewYields.push(resolve)),
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 8,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await drain(() => {
+        idle.runAll();
+        return viewYields.length > 0;
+      }, 1000);
+      expect(reads).toBe(1);
+      expect(derivation.complete).toBe(false);
+      derivation.setActive(false);
+      viewYields.shift()!();
+      await drain(() => viewYields.length > 0, 100);
+      expect(reads).toBe(1);
+      expect(derivation.complete).toBe(false);
+      derivation.setActive(true);
+      for (let i = 0; i < 200 && !derivation.complete; i += 1) {
+        idle.runAll();
+        viewYields.shift()?.();
+        await drain(() => viewYields.length > 0 || derivation.complete, 100);
+      }
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(history.length);
+    } finally {
+      derivation.dispose();
+      for (const resolve of viewYields) resolve();
+      view.dispose();
+    }
+  });
+
+  it('fences already-hydrated turns in readDetached when evicted and edited mid-batch', async () => {
+    const history = buildFixtureHistory(10);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const heldTarget = history[history.length - 1]!.id;
+    const gatedTarget = history[history.length - 2]!.id;
+    let entered: () => void = () => {};
+    const reached = new Promise<void>((resolve) => (entered = resolve));
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+    let gated = true;
+    data.history.readTurnForDisplay = async (turnId) => {
+      const read = structuredClone(await readForDisplay(turnId));
+      if (turnId === gatedTarget && gated) {
+        gated = false;
+        entered();
+        await released;
+      }
+      return read;
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      maxHydrated: 4,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    await drain(() => {
+      idle.runAll();
+      return view.turnCount === history.length;
+    }, 1000);
+    await view.ready;
+    const pin = view.acquireRange(history.length - 1, history.length);
+    await pin.ready;
+    pin.release();
+    expect(view.isHydrated(history.length - 1)).toBe(true);
+    expect(view.isHydrated(history.length - 2)).toBe(false);
+
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      let atGate = false;
+      void reached.then(() => (atGate = true));
+      await drain(() => {
+        idle.runAll();
+        return atGate;
+      }, 1000);
+      expect(atGate).toBe(true);
+      const evict = view.acquireRange(0, 4);
+      await evict.ready;
+      evict.release();
+      expect(view.isHydrated(history.length - 1)).toBe(false);
+      const edit = await writeStoredField(data, heldTarget, 'fileDiff', {
+        kind: 'set',
+        value: [{ filePath: 'src/held-edited.ts', add: 1, del: 0 }],
+      });
+      expect(edit.status).toBe('accepted');
+      release();
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 10000);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(history.length);
+      expect(derivation.facts.get(heldTarget)?.diffs).toBe(1);
+    } finally {
+      release();
+      derivation.dispose();
+      view.dispose();
+    }
+  });
 });

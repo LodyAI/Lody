@@ -13,6 +13,8 @@ import {
   roostHistoryAuthorKey,
   roostHistorySourceId,
   RoostCloudHistoryRequestError,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  SessionHistoryReadQuerySchema,
 } from '@lody/shared';
 import { createRoostHistoryReplica } from '../src/lib/roost-history-replica';
 
@@ -3621,5 +3623,104 @@ it('notifies the actual view for a committed non-inline interval even when a new
     h.cache.dispose();
     intercept.mockRestore();
     timers.restore();
+  }
+});
+
+it('clamps directory page requests to the RPC schema limit across acquireDirectory and cached ranges', async () => {
+  const total = 1150;
+  const h = await cachedRecoveryFixture('page-limit-clamp', total, total - 40);
+  const directLimits: number[] = [];
+  const makeRemote = (sessionId: SessionId) =>
+    createRemoteRoostSessionDataFactory({
+      workspaceId: h.workspaceId,
+      machineId: h.machineId,
+      requestHistoryRead: async (_owner, _session, query) => {
+        const parsed = SessionHistoryReadQuerySchema.parse(query);
+        if (parsed.kind === 'readLatestPage' || parsed.kind === 'readOlderPage') {
+          directLimits.push(parsed.limit);
+          const end = parsed.kind === 'readLatestPage' ? total : Number(parsed.cursor);
+          const start = Math.max(0, end - parsed.limit);
+          return {
+            type: 'session/history-read_response',
+            success: true,
+            sessionId,
+            historyRevision: 1,
+            historyCount: total,
+            result: {
+              startPosition: start,
+              totalCount: total,
+              rows: h.entries
+                .slice(start, end)
+                .map((entry, offset) => createRoostDirectoryRow(start + offset, entry as never)),
+              hasMoreOlder: start > 0,
+              cursor: start > 0 ? String(start) : null,
+            },
+            pageTurns: h.entries.slice(start, end),
+          };
+        }
+        throw new Error(`Unexpected direct ${parsed.kind}`);
+      },
+      requestHistoryWrite: async () => {
+        throw new Error('Unexpected write');
+      },
+    })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
+  const direct = makeRemote(h.sessionId);
+  const coldLatest = makeRemote(`${h.sessionId}-latest` as SessionId);
+  const view = createConversationViewFromReader(direct.history, {
+    sessionId: h.sessionId,
+    tailKeep: 0,
+    scheduleIdle: (task) => {
+      queueMicrotask(() => task({ timeRemaining: () => 100 }));
+      return () => {};
+    },
+  });
+
+  const cachedRangeWidths: number[] = [];
+  const cached = createLocalRoostSessionDataFactory({
+    incremental: true,
+    subscribeWake: h.subscribeWake,
+    workspaceId: h.workspaceId,
+    machineId: h.machineId,
+    sendControl: async (request) => {
+      if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+      const parsed = SessionHistoryReadQuerySchema.parse(request.query);
+      if (parsed.kind === 'readRange') {
+        cachedRangeWidths.push(parsed.to - parsed.from);
+        return h.reply(
+          1,
+          h.entries.slice(parsed.from, parsed.to).map((turn) => ({ state: 'ready', turn }))
+        );
+      }
+      throw new Error(`Unexpected cached ${parsed.kind}`);
+    },
+  })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
+
+  try {
+    await view.ready;
+    const lease = view.acquireDirectory!();
+    try {
+      await lease.ready;
+    } finally {
+      lease.release();
+    }
+    expect(view.turnCount).toBe(total);
+    expect(view.loadedFrom).toBe(0);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(directLimits.length).toBeGreaterThanOrEqual(4);
+    expect(Math.max(...directLimits)).toBe(SESSION_HISTORY_READ_MAX_PAGE);
+
+    const oversizeLatest = await coldLatest.history.readLatestDirectoryPage!(8000);
+    expect(oversizeLatest.rows).toHaveLength(SESSION_HISTORY_READ_MAX_PAGE);
+
+    const latestCached = await cached.history.readLatestDirectoryPage!(40);
+    const olderCached = await cached.history.readOlderDirectoryPage!(latestCached.cursor!, 8000);
+    expect(olderCached.rows).toHaveLength(SESSION_HISTORY_READ_MAX_PAGE);
+    expect(cachedRangeWidths).toEqual([SESSION_HISTORY_READ_MAX_PAGE]);
+  } finally {
+    view.dispose();
+    direct.dispose?.();
+    coldLatest.dispose?.();
+    cached.dispose?.();
+    h.cache.dispose();
   }
 });

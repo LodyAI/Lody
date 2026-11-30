@@ -1268,26 +1268,62 @@ export function createConversationViewFromReader(
 
   const readDetached = async (
     positions: readonly number[],
-    options: { readonly itemTypes?: readonly string[] } = {}
+    options: {
+      readonly itemTypes?: readonly string[];
+      readonly isCancelled?: () => boolean;
+    } = {}
   ) => {
     const itemTypes = options.itemTypes;
+    const isCancelled = options.isCancelled;
     const selectItems = reader.readTurnSelectingItems?.bind(reader);
     const read = (id: string) =>
       itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id);
     await ready;
-    const bodies = new Map<string, SessionHistory>();
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const heldEntries: {
+      id: string;
+      token: { structure: number; turn: number };
+      turn: SessionHistory;
+    }[] = [];
     const pending: { id: string; token: { structure: number; turn: number } }[] = [];
     for (const position of positions) {
       const id = ids[position];
       if (id === undefined || isUnloadedTurnId(id)) continue;
+      const token = turnToken(id);
       const held = hydrated.get(id);
-      if (held) bodies.set(id, held);
-      else pending.push({ id, token: turnToken(id) });
+      if (held) heldEntries.push({ id, token, turn: held });
+      else pending.push({ id, token });
     }
+    const started: {
+      id: string;
+      token: { structure: number; turn: number };
+      promise: Promise<SessionTurnRead>;
+    }[] = [];
+    let sliceStarted = workNow();
+    for (const entry of pending) {
+      if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+        await yieldToEventLoop();
+        if (disposed || isCancelled?.())
+          return { bodies: new Map<string, SessionHistory>(), stale: false };
+        sliceStarted = workNow();
+      }
+      const promise = Promise.resolve(read(entry.id));
+      // Observe rejections during yields; Promise.all still propagates them.
+      void promise.catch(() => {});
+      started.push({ ...entry, promise });
+    }
+    const reads = await Promise.all(started.map((entry) => entry.promise));
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const bodies = new Map<string, SessionHistory>();
     let stale = false;
-    const reads = await Promise.all(pending.map(({ id }) => read(id)));
+    for (const { id, token, turn } of heldEntries) {
+      if (!acceptsToken(id, token)) stale = true;
+      else bodies.set(id, turn);
+    }
     reads.forEach((result, index) => {
-      const { id, token } = pending[index]!;
+      const { id, token } = started[index]!;
       if (!acceptsToken(id, token)) stale = true;
       else if (result.state === 'ready')
         bodies.set(
