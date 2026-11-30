@@ -4,6 +4,9 @@ import { TestClock } from 'effect/testing';
 
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { runCommand } from '../src/node/process';
 import { signalChildTreeNowLegacy } from '../src/node/process';
@@ -167,6 +170,54 @@ describe('process tree termination (real processes)', () => {
         expect(isPidAliveSyncLegacy(childPid)).toBe(true);
         yield* managed.terminate(FORCED);
         expect(isPidAliveSyncLegacy(childPid)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
+
+  // A launcher whose own parent waits on a pipe (Playwright on Electron, a script)
+  // must not see that wait outlive it through a detached child. bash duplicates
+  // the pipe to descriptor 50, which Node leaves without close-on-exec, as
+  // Electron main leaves the descriptors it inherited.
+  it.live.skipIf(process.platform === 'win32')(
+    "starts a detached process that keeps none of its launcher's descriptors",
+    () =>
+      Effect.gen(function* () {
+        const dir = mkdtempSync(join(tmpdir(), 'lody-detached-'));
+        const pidFile = join(dir, 'pid');
+        const managed = yield* acquireProcess(
+          {
+            command: 'bash',
+            args: [
+              '-c',
+              'exec 50>&1; exec "$0" --experimental-strip-types --no-warnings "$1" "$2" "$3"',
+              process.execPath,
+              fileURLToPath(new URL('./fixtures/detached-launcher.mjs', import.meta.url)),
+              fileURLToPath(new URL('../src/node/process.ts', import.meta.url)),
+              pidFile,
+            ],
+            options: { stdio: ['ignore', 'pipe', 'ignore'] },
+            processGroup: true,
+          },
+          FORCED
+        );
+        // End-of-file arrives only once no process holds the pipe.
+        const output = yield* Effect.promise(async () => {
+          let text = '';
+          for await (const chunk of managed.child.stdout!) text += String(chunk);
+          return text;
+        }).pipe(Effect.timeout('10 seconds'));
+        expect(output.trim()).toBe('launched');
+        const sleeper = yield* Effect.promise(async () => {
+          for (;;) {
+            if (existsSync(pidFile)) {
+              const pid = Number(readFileSync(pidFile, 'utf8'));
+              if (pid) return pid;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        }).pipe(Effect.timeout('10 seconds'));
+        expect(isPidAliveSyncLegacy(sleeper)).toBe(true);
+        process.kill(sleeper, 'SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
       }).pipe(Effect.scoped, Effect.provide(processLayer({})))
   );
 
