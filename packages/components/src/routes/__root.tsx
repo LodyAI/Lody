@@ -100,6 +100,7 @@ import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-prov
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
 import { TodayCompanionHost } from '@/components/today/today-companion-host';
 import { useOpenToday } from '@/components/today/use-open-today';
+import { NativeEngineRemoteSwitch } from '@/components/native-engine/native-engine-remote-switch';
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -268,6 +269,7 @@ function RootApp() {
                 <RootLocationEffects />
                 {/* Outside the runtime boundary: a full disk can be what broke the runtime. */}
                 {isElectron && <StorageFullGuard />}
+                {isElectron && <NativeEngineRemoteSwitch />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
                     <RootOutletBoundary />

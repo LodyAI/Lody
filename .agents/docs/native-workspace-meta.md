@@ -11,8 +11,13 @@ The mode is opt-in. On the desktop, Settings > General > Advanced offers one
 "Experimental: native engine" switch, stored in `<data dir>/native-engine.json`;
 it drives both internal flags, `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
 `LODY_NATIVE_E2EE`. Desktop main resolves the switch once at startup
-(`native-engine-switch.ts`): either environment variable, when set, wins over the
-setting, for tests and development. Main hands the result, with its source, to
+(`native-engine-switch.ts`). A remote "disabled" wins over everything: a
+signed-in cloud window reads `nativeEngine:getSwitch` (capability `cloudSync`)
+and main caches the last value in the same file, so offline starts keep it; a
+cloud desktop that never received one follows the setting. Local builds make no
+such request. Otherwise either environment variable, when set, wins over the
+setting, for tests and development. A remote "disabled" that reaches a running
+native engine asks the user to restart. Main hands the result, with its source, to
 every CLI process it launches, so the daemon never disagrees with main until the
 next start. A change therefore applies after a restart; turning the switch off
 takes the write-back path below on that start. A standalone CLI reads only the

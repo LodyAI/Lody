@@ -9,11 +9,13 @@ import type { PlatformKind } from '../platform-kind';
  * builds encrypted workspaces. Desktop main resolves it once at startup and hands
  * the result to every daemon it launches, so both processes agree until restart.
  */
-export type NativeEngineSwitchSource = 'environment' | 'setting' | 'default';
+export type NativeEngineSwitchSource = 'remote' | 'environment' | 'setting' | 'default';
 
 export interface NativeEngineSwitchState {
   /** The desktop setting; absent until the user chooses. */
   readonly setting?: boolean;
+  /** The last remote switch value a cloud build received (cached for offline starts). */
+  readonly remote?: { readonly disabled: boolean; readonly receivedAt: number };
 }
 
 export interface NativeEngineSwitch {
@@ -27,12 +29,17 @@ export const NATIVE_ENGINE_SWITCH_FILE = 'native-engine.json';
 export const NATIVE_ENGINE_SOURCE_ENV = 'LODY_NATIVE_ENGINE_SOURCE';
 const META_ENV = 'LODY_NATIVE_WORKSPACE_META';
 const E2EE_ENV = 'LODY_NATIVE_E2EE';
-const SOURCES: readonly NativeEngineSwitchSource[] = ['environment', 'setting', 'default'];
+const SOURCES: readonly NativeEngineSwitchSource[] = [
+  'remote',
+  'environment',
+  'setting',
+  'default',
+];
 
 export const nativeEngineSwitchPath = (platform: PlatformKind) =>
   join(getLodyDataDir(platform), NATIVE_ENGINE_SWITCH_FILE);
 
-/** A missing or malformed file reads as no setting. */
+/** A missing or malformed file reads as no setting and no remote value. */
 export function readNativeEngineSwitchState(path: string): NativeEngineSwitchState {
   let parsed: unknown;
   try {
@@ -41,8 +48,14 @@ export function readNativeEngineSwitchState(path: string): NativeEngineSwitchSta
     return {};
   }
   if (!parsed || typeof parsed !== 'object') return {};
-  const { setting } = parsed as Record<string, unknown>;
-  return typeof setting === 'boolean' ? { setting } : {};
+  const { setting, remote } = parsed as Record<string, unknown>;
+  const cached = remote as { disabled?: unknown; receivedAt?: unknown } | undefined;
+  return {
+    ...(typeof setting === 'boolean' ? { setting } : {}),
+    ...(cached && typeof cached.disabled === 'boolean' && typeof cached.receivedAt === 'number'
+      ? { remote: { disabled: cached.disabled, receivedAt: cached.receivedAt } }
+      : {}),
+  };
 }
 
 function update(path: string, change: (state: NativeEngineSwitchState) => NativeEngineSwitchState) {
@@ -57,14 +70,19 @@ function update(path: string, change: (state: NativeEngineSwitchState) => Native
 export const writeNativeEngineSetting = (path: string, enabled: boolean) =>
   update(path, (state) => ({ ...state, setting: enabled }));
 
+export const writeNativeEngineRemote = (path: string, disabled: boolean, receivedAt = Date.now()) =>
+  update(path, (state) => ({ ...state, remote: { disabled, receivedAt } }));
+
 /**
- * Precedence: either environment variable (tests and development); then the
- * setting; otherwise off.
+ * Precedence: a remote "disabled" overrides everything; then either environment
+ * variable (tests and development); then the setting; otherwise off. A remote
+ * value that does not disable leaves the rest unchanged.
  */
 export function resolveNativeEngineSwitch(
   env: NodeJS.ProcessEnv,
   state: NativeEngineSwitchState
 ): NativeEngineSwitch {
+  if (state.remote?.disabled) return { workspaceMeta: false, encrypted: false, source: 'remote' };
   if (env[META_ENV] !== undefined || env[E2EE_ENV] !== undefined)
     return {
       workspaceMeta: env[META_ENV] === '1',

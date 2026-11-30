@@ -7354,5 +7354,8 @@
   "settings.nativeEngine.environment": "Set by an environment variable.",
   "settings.nativeEngine.restartPending": "Restart Lody to apply this change.",
   "settings.nativeEngine.restartNote": "Changes apply after Lody restarts.",
-  "settings.nativeEngine.restart": "Restart now"
+  "settings.nativeEngine.restart": "Restart now",
+  "settings.nativeEngine.remote": "Turned off by Lody for now.",
+  "nativeEngine.remoteDisabled.title": "Restart Lody to finish turning off the native engine",
+  "nativeEngine.remoteDisabled.description": "Lody turned off the experimental native engine. Your data is kept and moves back on restart."
 }

@@ -7354,5 +7354,8 @@
   "settings.nativeEngine.environment": "環境変数で設定されています。",
   "settings.nativeEngine.restartPending": "変更を適用するには Lody を再起動してください。",
   "settings.nativeEngine.restartNote": "変更は Lody の再起動後に適用されます。",
-  "settings.nativeEngine.restart": "今すぐ再起動"
+  "settings.nativeEngine.restart": "今すぐ再起動",
+  "settings.nativeEngine.remote": "Lody により一時的にオフになっています。",
+  "nativeEngine.remoteDisabled.title": "ネイティブエンジンをオフにするには Lody を再起動してください",
+  "nativeEngine.remoteDisabled.description": "Lody が実験的なネイティブエンジンをオフにしました。データは保持され、再起動時に元の方式へ戻ります。"
 }
