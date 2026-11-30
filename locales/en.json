@@ -7387,5 +7387,10 @@
   "schedules.mcp.menuDefault": "MCP: Default",
   "schedules.mcp.menuDefaultCount": "MCP: Default ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: Default (none)",
-  "schedules.mcp.menuDefaultChat": "MCP: Default (chat)"
+  "schedules.mcp.menuDefaultChat": "MCP: Default (chat)",
+  "agents.disableReason.invalidLaunchCommand": "The startup command has unclosed quotes",
+  "settings.agent.dialog.launchCommand.label": "Custom startup command",
+  "settings.agent.dialog.launchCommand.hint": "Optional: enter a full command and arguments to replace Lody default launch (e.g. \"docker exec -i dev agy acp\"), or include {} to wrap Lody default command (e.g. \"mise exec -- {}\"). Shell pipes and $VARS are not expanded.",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "Update Lody on this machine to use this option."
 }

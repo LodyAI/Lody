@@ -7387,5 +7387,10 @@
   "schedules.mcp.menuDefault": "MCP：預設",
   "schedules.mcp.menuDefaultCount": "MCP：預設（{{count}} 個）",
   "schedules.mcp.menuDefaultNone": "MCP：預設（無）",
-  "schedules.mcp.menuDefaultChat": "MCP：預設（沿用對話）"
+  "schedules.mcp.menuDefaultChat": "MCP：預設（沿用對話）",
+  "agents.disableReason.invalidLaunchCommand": "啟動命令包含未閉合的引號",
+  "settings.agent.dialog.launchCommand.label": "自訂啟動命令",
+  "settings.agent.dialog.launchCommand.hint": "選填：輸入完整命令與參數以取代 Lody 預設啟動方式（例如 \"docker exec -i dev agy acp\"），或使用 {} 預留位置包裝 Lody 預設命令（例如 \"mise exec -- {}\"）。不支援 shell 管線與 $VARS 展開。",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "請在此機器上更新 Lody 後再使用此選項。"
 }

@@ -7387,5 +7387,10 @@
   "schedules.mcp.menuDefault": "MCP: Predeterminado",
   "schedules.mcp.menuDefaultCount": "MCP: Predeterminado ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: Predeterminado (ninguno)",
-  "schedules.mcp.menuDefaultChat": "MCP: Predeterminado (chat)"
+  "schedules.mcp.menuDefaultChat": "MCP: Predeterminado (chat)",
+  "agents.disableReason.invalidLaunchCommand": "El comando de inicio tiene comillas sin cerrar",
+  "settings.agent.dialog.launchCommand.label": "Comando de inicio personalizado",
+  "settings.agent.dialog.launchCommand.hint": "Opcional: introduce un comando completo con argumentos para reemplazar el inicio predeterminado de Lody (p. ej. \"docker exec -i dev agy acp\"), o incluye {} para envolver el comando predeterminado (p. ej. \"mise exec -- {}\"). No se expanden tuberías de shell ni $VARS.",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "Actualiza Lody en esta máquina para usar esta opción."
 }

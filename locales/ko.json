@@ -7387,5 +7387,10 @@
   "schedules.mcp.menuDefault": "MCP: 기본값",
   "schedules.mcp.menuDefaultCount": "MCP: 기본값({{count}}개)",
   "schedules.mcp.menuDefaultNone": "MCP: 기본값(없음)",
-  "schedules.mcp.menuDefaultChat": "MCP: 기본값(대화)"
+  "schedules.mcp.menuDefaultChat": "MCP: 기본값(대화)",
+  "agents.disableReason.invalidLaunchCommand": "시작 명령에 닫히지 않은 따옴표가 있습니다",
+  "settings.agent.dialog.launchCommand.label": "사용자 지정 시작 명령",
+  "settings.agent.dialog.launchCommand.hint": "선택 사항: Lody 기본 실행을 대체할 전체 명령과 인수를 입력하거나(예: \"docker exec -i dev agy acp\"), {}를 포함해 기본 명령을 감쌉니다(예: \"mise exec -- {}\"). 셸 파이프와 $VARS 확장은 지원되지 않습니다.",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "이 옵션을 사용하려면 이 머신에서 Lody를 업데이트하세요."
 }

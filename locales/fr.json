@@ -7387,5 +7387,10 @@
   "schedules.mcp.menuDefault": "MCP : Par défaut",
   "schedules.mcp.menuDefaultCount": "MCP : Par défaut ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP : Par défaut (aucun)",
-  "schedules.mcp.menuDefaultChat": "MCP : Par défaut (discussion)"
+  "schedules.mcp.menuDefaultChat": "MCP : Par défaut (discussion)",
+  "agents.disableReason.invalidLaunchCommand": "La commande de démarrage contient des guillemets non fermés",
+  "settings.agent.dialog.launchCommand.label": "Commande de démarrage personnalisée",
+  "settings.agent.dialog.launchCommand.hint": "Facultatif : saisissez une commande complète avec arguments pour remplacer le lancement par défaut de Lody (ex. \"docker exec -i dev agy acp\"), ou incluez {} pour encapsuler la commande par défaut (ex. \"mise exec -- {}\"). Les tubes shell et $VARS ne sont pas développés.",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "Mettez à jour Lody sur cette machine pour utiliser cette option."
 }

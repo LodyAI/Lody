@@ -1364,4 +1364,109 @@ describe('managed Antigravity', () => {
       manager.mockRestore();
     }
   });
+
+  it('supports direct replacement and {} wrapper launchCommand for builtin, registry, and auth', async () => {
+    const resolveRuntimeForLaunch = vi.fn(async (name: string) => ({
+      command: name === 'claude-code' ? '/managed/claude' : '/managed/agy',
+      version: '1.5.9',
+      updateAvailable: false,
+    }));
+    const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
+      resolveRuntimeForLaunch,
+      getRuntimeStatus: vi.fn(async () => ({
+        kind: 'installed',
+        version: '1.5.9',
+        targetVersion: '1.5.9',
+        updateAvailable: false,
+      })),
+    } as never);
+    try {
+      const direct = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: {
+          launchCommand: { command: 'docker', args: ['exec', '-i', 'dev', 'agy', 'acp'] },
+        },
+        extraArgs: ['--verbose'],
+      });
+      expect(resolveRuntimeForLaunch).not.toHaveBeenCalled();
+      expect(direct.command).toBe('docker');
+      expect(direct.args).toEqual(['exec', '-i', 'dev', 'agy', 'acp', '--verbose']);
+      expect(direct.env).toBeUndefined();
+      expect(direct.capabilitySourceVersion).toMatch(
+        /\+override:\{"launchCommand":\{"command":"docker","args":\["exec","-i","dev","agy","acp"\]\}\}$/
+      );
+      expect(
+        await resolveBuiltinAuthenticationProcessLaunch({
+          cliType: 'builtin',
+          agentType: 'claude',
+          action: 'status',
+          runtimeOverrides: {
+            launchCommand: { command: 'docker', args: ['exec', '-i', 'dev', 'claude-acp'] },
+          },
+        })
+      ).toBeNull();
+      await expect(
+        resolveBuiltinAuthenticationProcessLaunch({
+          cliType: 'builtin',
+          agentType: 'claude',
+          action: 'login',
+          runtimeOverrides: {
+            launchCommand: { command: 'docker', args: ['exec', '-i', 'dev', 'claude-acp'] },
+          },
+        })
+      ).rejects.toThrow(/custom launch environment/i);
+
+      const wrapped = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: {
+          launchCommand: { command: 'mise', args: ['exec', '--', '{}', '--extra'] },
+        },
+      });
+      expect(resolveRuntimeForLaunch).toHaveBeenCalledWith('antigravity', expect.any(Object));
+      expect(wrapped.command).toBe('mise');
+      expect(wrapped.args).toEqual([
+        'exec',
+        '--',
+        '/managed/agy',
+        'acp',
+        '--process-per-session',
+        '--disable-telemetry',
+        '--extra',
+      ]);
+      expect(wrapped.env).toEqual({ AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+      expect(wrapped.capabilitySourceVersion).toBe(
+        'builtin-antigravity:1.5.9+override:{"launchCommand":{"command":"mise","args":["exec","--","{}","--extra"]}}'
+      );
+
+      const wrappedAuth = await resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'claude',
+        action: 'status',
+        runtimeOverrides: {
+          launchCommand: { command: 'mise', args: ['exec', '--', '{}', '--acp-only'] },
+        },
+      });
+      expect(wrappedAuth).toEqual({
+        command: 'mise',
+        args: ['exec', '--', '/managed/claude', 'auth', 'status', '--json'],
+      });
+
+      const regDirect = await resolveACPProcessLaunchAsync({
+        cliType: 'registry',
+        agentType: 'antigravity-acp',
+        runtimeOverrides: {
+          launchCommand: { command: 'ssh', args: ['devbox', '--', 'agy', 'acp'] },
+        },
+      });
+      expect(regDirect.command).toBe('ssh');
+      expect(regDirect.args).toEqual(['devbox', '--', 'agy', 'acp']);
+      expect(regDirect.capabilitySourceVersion).toBe(
+        'antigravity-acp@1.5.0+override:{"launchCommand":{"command":"ssh","args":["devbox","--","agy","acp"]}}'
+      );
+    } finally {
+      manager.mockRestore();
+    }
+  });
 });

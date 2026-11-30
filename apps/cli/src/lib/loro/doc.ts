@@ -238,13 +238,18 @@ const isValidDaemonLaunchConfig = (
     );
   }
   if (config.cliType === 'registry') {
-    return config.customAcp === undefined && config.runtimeOverrides === undefined;
+    if (config.customAcp !== undefined) return false;
+    if (config.runtimeOverrides === undefined) return true;
+    const parsed = BuiltinRuntimeOverridesSchema.safeParse(config.runtimeOverrides);
+    return parsed.success && Object.keys(parsed.data).every((key) => key === 'launchCommand');
   }
   if (config.cliType === 'builtin') {
+    if (config.customAcp !== undefined) return false;
+    if (config.runtimeOverrides === undefined) return true;
+    const parsed = BuiltinRuntimeOverridesSchema.safeParse(config.runtimeOverrides);
     return (
-      config.customAcp === undefined &&
-      (config.runtimeOverrides === undefined ||
-        BuiltinRuntimeOverridesSchema.safeParse(config.runtimeOverrides).success)
+      parsed.success &&
+      !(config.agentType === 'deepseek' && parsed.data.launchCommand !== undefined)
     );
   }
   return false;
