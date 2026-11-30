@@ -1,11 +1,10 @@
 import {
   type AnalyticsOutcome,
   type AnalyticsSamplingTier,
-  isTelemetryCliType,
   isTelemetryNativePlatform,
   isTelemetryPlatform,
-  normalizeTelemetryAgentType,
   pickSampleRate,
+  projectProductTelemetryProperties,
   shouldSampleEvent,
   type TelemetryNativePlatform,
   type TelemetryPlatform,
@@ -211,10 +210,16 @@ export function detectTelemetryPlatform(): {
 }
 
 export function sanitizePostHogProperties(
-  properties: PostHogAnalyticsProperties | null | undefined
+  properties: PostHogAnalyticsProperties | null | undefined,
+  eventName?: string
 ): PostHogAnalyticsProperties {
   if (!properties) return {};
-  const safe: PostHogAnalyticsProperties = {};
+  const safe: PostHogAnalyticsProperties = eventName
+    ? projectProductTelemetryProperties(eventName, properties)
+    : {
+        ...projectProductTelemetryProperties('session/chat', properties),
+        ...projectProductTelemetryProperties('auth/oauth_returned', properties),
+      };
   const userId = properties.user_id;
   if (typeof userId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
     safe.user_id = userId;
@@ -224,19 +229,6 @@ export function sanitizePostHogProperties(
   }
   if (isTelemetryNativePlatform(properties.native_platform)) {
     safe.native_platform = properties.native_platform;
-  }
-  if (isTelemetryCliType(properties.cli_type)) {
-    safe.cli_type = properties.cli_type;
-  }
-  const agentType = normalizeTelemetryAgentType(properties.agent_type);
-  if (agentType !== undefined) {
-    safe.agent_type = agentType;
-  }
-  if (typeof properties.is_new_user === 'boolean') {
-    safe.is_new_user = properties.is_new_user;
-  }
-  if (properties.outcome === 'success' || properties.outcome === 'failed') {
-    safe.outcome = properties.outcome;
   }
   return safe;
 }
@@ -251,7 +243,7 @@ export function capturePostHogEvent(
     return;
   }
 
-  const safe = sanitizePostHogProperties(properties);
+  const safe = sanitizePostHogProperties(properties, eventName);
   return options ? postHog.capture(eventName, safe, options) : postHog.capture(eventName, safe);
 }
 
@@ -271,7 +263,7 @@ export function capturePostHogSampled(
 
   const sampleRate = pickSampleRate(opts.tier, opts.sampleRate);
   postHog.capture(eventName, {
-    ...sanitizePostHogProperties(properties),
+    ...sanitizePostHogProperties(properties, eventName),
     sample_rate: sampleRate,
   });
 }
@@ -288,7 +280,7 @@ export function capturePostHogOutcome(
 
   postHog.capture(eventName, {
     outcome,
-    ...sanitizePostHogProperties(properties),
+    ...sanitizePostHogProperties({ ...properties, outcome }, eventName),
   });
 }
 
