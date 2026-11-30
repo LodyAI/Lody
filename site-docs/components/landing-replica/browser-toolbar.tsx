@@ -4,9 +4,9 @@ import { Button } from './button';
 import type { ReplicaLocale } from './types';
 import { cn } from './utils';
 
-/* Display-only replica of `sessions/session-browser-toolbar.tsx` for the design
-   demo: no history (back/forward disabled), annotation available, sharing
-   available but idle. Tooltips are dropped; the frame is inert. */
+/* Replica of `sessions/session-browser-toolbar.tsx` for the landing stage: no
+   history (back/forward disabled), reload and annotation wired by the host,
+   sharing idle. Tooltips are dropped. */
 
 const LABELS = {
   en: {
@@ -83,9 +83,8 @@ const LABELS = {
   },
 } satisfies Record<ReplicaLocale, Record<string, string>>;
 
-/* The ghost cursor finds the annotate toggle by `button[aria-label="Annotate
-   page"]` in every locale, so these two labels stay English (as the current
-   landing renders them, whose i18n instance has no browser keys). */
+/* These two labels stay English in every locale, as the app renders them
+   (its i18n instance has no browser keys). */
 const ANNOTATE_ENABLE_LABEL = 'Annotate page';
 const ANNOTATE_DISABLE_LABEL = 'Exit annotation mode';
 
@@ -95,12 +94,14 @@ function ToolbarButton({
   pressed,
   className,
   children,
+  onClick,
 }: {
   label: string;
   disabled?: boolean;
   pressed?: boolean;
   className?: string;
   children: ReactNode;
+  onClick?: () => void;
 }) {
   return (
     <Button
@@ -111,6 +112,8 @@ function ToolbarButton({
       aria-label={label}
       aria-pressed={pressed}
       disabled={disabled}
+      onClick={onClick}
+      data-interactive={onClick ? '' : undefined}
     >
       {children}
     </Button>
@@ -122,11 +125,15 @@ export function ReplicaBrowserToolbar({
   loading,
   annotating,
   locale = 'en',
+  onReload,
+  onToggleAnnotate,
 }: {
   address: string;
   loading: boolean;
   annotating: boolean;
   locale?: ReplicaLocale;
+  onReload?: () => void;
+  onToggleAnnotate?: () => void;
 }) {
   const labels = LABELS[locale];
   return (
@@ -137,7 +144,7 @@ export function ReplicaBrowserToolbar({
       <ToolbarButton label={labels.forward} disabled>
         <ArrowRight className="h-4 w-4" />
       </ToolbarButton>
-      <ToolbarButton label={loading ? labels.stop : labels.reload}>
+      <ToolbarButton label={loading ? labels.stop : labels.reload} onClick={onReload}>
         {loading ? <X className="h-4 w-4" /> : <RefreshCw className="h-4 w-4" />}
       </ToolbarButton>
 
@@ -162,6 +169,7 @@ export function ReplicaBrowserToolbar({
         label={annotating ? ANNOTATE_DISABLE_LABEL : ANNOTATE_ENABLE_LABEL}
         className={annotating ? 'bg-accent text-accent-foreground' : undefined}
         pressed={annotating}
+        onClick={onToggleAnnotate}
       >
         <MessageCircle className="h-4 w-4" />
       </ToolbarButton>

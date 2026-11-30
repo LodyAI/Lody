@@ -52,10 +52,10 @@ export function LandingHeroDownload({ copy }: { copy: LandingHeroDownloadCopy })
   );
 
   return (
-    <div className="underwater-hero__cta-wrap">
-      <div className="underwater-hero__cta">
+    <div className="home-hero__cta">
+      <div className="home-actions">
         <SiteAnchor
-          className="underwater-btn underwater-btn--primary"
+          className="home-btn home-btn--primary"
           href={primary.href}
           {...(primary.external
             ? { target: '_blank', rel: 'noreferrer' }
@@ -65,45 +65,26 @@ export function LandingHeroDownload({ copy }: { copy: LandingHeroDownloadCopy })
         >
           {primary.label}
         </SiteAnchor>
-        <SiteAnchor className="underwater-btn underwater-btn--ghost" href={copy.webAppHref}>
+        <SiteAnchor className="home-btn" href={copy.webAppHref}>
           {copy.labels.browser}
         </SiteAnchor>
         <SiteAnchor
-          className="underwater-btn underwater-btn--ghost underwater-hero__github-desktop"
+          className="home-btn"
           href={copy.secondaryHref}
           {...(copy.secondaryExternal ? { target: '_blank', rel: 'noreferrer' } : {})}
         >
-          <GithubMark className="underwater-btn__icon" />
+          <GithubMark className="home-btn__icon" />
           {copy.secondary}
         </SiteAnchor>
       </div>
-      <div className="underwater-hero__cta-links">
-        <SiteAnchor
-          className="underwater-hero__more underwater-hero__github-mobile"
-          href={copy.secondaryHref}
-          {...(copy.secondaryExternal ? { target: '_blank', rel: 'noreferrer' } : {})}
-        >
-          <GithubMark className="underwater-btn__icon" />
-          {copy.secondary}
-        </SiteAnchor>
+      <div className="home-links">
         {primary.key !== 'browser' ? (
-          <SiteAnchor className="underwater-hero__more" href={copy.otherDownloadsHref}>
-            {copy.otherDownloads}
-          </SiteAnchor>
+          <SiteAnchor href={copy.otherDownloadsHref}>{copy.otherDownloads}</SiteAnchor>
         ) : null}
         {copy.showIntelMac !== false && platform === 'mac-arm' ? (
-          <>
-            <span className="underwater-hero__link-dot" aria-hidden="true">
-              ·
-            </span>
-            <SiteAnchor
-              className="underwater-hero__more"
-              href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`}
-              download
-            >
-              {copy.labels.macIntel}
-            </SiteAnchor>
-          </>
+          <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
+            {copy.labels.macIntel}
+          </SiteAnchor>
         ) : null}
       </div>
     </div>

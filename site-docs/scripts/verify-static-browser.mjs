@@ -385,11 +385,8 @@ async function faults() {
         // OptionalEnhancement boundary, so an app-only hook it newly reaches
         // blanks the stage without failing anything else on the page.
         await run(`landing app preview mounts ${urlPath}`, async () => {
-          await page.locator('section.underwater-reveal').scrollIntoViewIfNeeded();
-          await page
-            .locator('.underwater-reveal__frame textarea')
-            .first()
-            .waitFor({ state: 'visible' });
+          await page.locator('section.home-stage').scrollIntoViewIfNeeded();
+          await page.locator('.home-stage__frame textarea').first().waitFor({ state: 'visible' });
         });
       }
     } finally {

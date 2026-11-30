@@ -37,9 +37,10 @@ moves far enough to misrepresent it.
 
 ## Decision
 
-- `site-docs/components/landing-replica/` holds display-only replicas of exactly
-  the states the feature-tab scripts reach. The frame is `inert`, so no menu,
-  popover, hover, or unreachable session was carried over. Three scripted
+- `site-docs/components/landing-replica/` holds replicas of exactly the states
+  the landing stage can reach; no menu, popover, or unreachable session was
+  carried over. Since 2026-11-30 the visitor drives those states directly and
+  unwired controls are made inert at runtime ([monochrome landing note](../feature/2026-11-30-monochrome-ascii-landing.md)). Three scripted
   conversations (font-size plan, roadmap feedback, mobile keyboard) and the
   permission prompt could never be opened and were dropped.
 - Each replica copies the app's markup and class strings for the landing's
@@ -47,8 +48,9 @@ moves far enough to misrepresent it.
   copied into the folder; `clsx` and `tailwind-merge` are direct dependencies so
   copied class overrides resolve as they do in the app. The diff uses
   `@pierre/diffs` directly, a public npm package the app also uses.
-- `landing-app-preview.tsx` keeps the ghost-cursor scripts and their DOM hooks;
-  demo copy and conversations moved to `landing-preview-data.ts`. The no-op
+- `landing-app-preview.tsx` owns the stage state (originally ghost-cursor
+  scripts, now visitor input); demo copy and conversations moved to
+  `landing-preview-data.ts`. The no-op
   Ken-Burns camera and layout persistence were removed.
 - The `use-sync-external-store` aliases survive, moved to `lib/`: Base UI and
   TanStack Router import that CJS shim too, and the dev server cannot serve it as
@@ -93,9 +95,9 @@ moves far enough to misrepresent it.
   CSS 544 KB → 299 KB, Wasm 2.26 MB → none. A docs page: JS 1.22 MB → 1.20 MB,
   CSS 538 KB → 299 KB (the shared sheet no longer carries the app's utilities).
   `/price/`: JS 1.18 MB → 1.16 MB, CSS 538 KB → 299 KB.
-- `test:static` passes all 282 cases, including `landing app preview mounts` on
-  `/` and `/zh`; `app-boundary.test.mjs` detects each forbidden import form in a
-  fixture tree.
+- `test:static` pins the stage through `landing app preview mounts` on `/` and
+  `/zh`; `app-boundary.test.mjs` detects each forbidden import form in a fixture
+  tree.
 
 ## Limits
 

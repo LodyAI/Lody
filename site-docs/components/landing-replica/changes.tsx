@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type ReactNode } from 'react';
+import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Copy } from 'lucide-react';
 import { parseDiffFromFile } from '@pierre/diffs';
 import { FileDiff, type FileDiffProps } from '@pierre/diffs/react';
@@ -141,6 +141,14 @@ export function ReplicaChangesList({
   onOpenFile?: (path: string) => void;
 }) {
   const labels = LABELS[locale];
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleGroup = (category: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(category)) next.delete(category);
+      else next.add(category);
+      return next;
+    });
   const groups = useMemo(
     () =>
       CATEGORY_ORDER.map((category) => {
@@ -180,56 +188,63 @@ export function ReplicaChangesList({
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <div className="h-full w-full rounded-[inherit]">
           <div className="flex flex-col px-1.5 py-2">
-            {groups.map((group) => (
-              <div key={group.category} data-state="open">
-                <h3 className="flex" data-state="open">
-                  <button
-                    type="button"
-                    data-state="open"
-                    aria-expanded
-                    className={cn(
-                      'group flex h-6 w-full items-center gap-1.5 rounded-md px-1 text-left',
-                      'hover:bg-hover/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-                    )}
-                  >
-                    <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground/70 transition-transform duration-150 group-data-[state=open]:rotate-90" />
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-                      {labels.category[group.category]}
-                    </span>
-                    <span className="text-[11px] tabular-nums text-muted-foreground/60">
-                      {group.entries.length}
-                    </span>
-                    <AggregateStats add={group.add} del={group.del} />
-                  </button>
-                </h3>
-                <div role="region" data-state="open" className="overflow-hidden">
-                  <ul className="mt-0.5 flex flex-col pb-2">
-                    {group.entries.map((file) => (
-                      <button
-                        key={file.path}
-                        type="button"
-                        data-id={`change:${file.path}`}
-                        className={cn(
-                          'group flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left',
-                          'text-foreground/90 hover:bg-hover hover:text-hover-foreground',
-                          'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-                        )}
-                        title={file.path}
-                        onClick={() => onOpenFile?.(file.path)}
-                      >
-                        <FileIcon path={file.path} className="h-4 w-4 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate text-sm">
-                          {basename(file.path)}
-                        </span>
-                        <span className="ml-1 flex shrink-0 items-baseline gap-1 text-[11px]">
-                          <AggregateStats add={file.add} del={file.del} />
-                        </span>
-                      </button>
-                    ))}
-                  </ul>
+            {groups.map((group) => {
+              const open = !collapsed.has(group.category);
+              const state = open ? 'open' : 'closed';
+              return (
+                <div key={group.category} data-state={state}>
+                  <h3 className="flex" data-state={state}>
+                    <button
+                      type="button"
+                      data-state={state}
+                      aria-expanded={open}
+                      data-interactive=""
+                      onClick={() => toggleGroup(group.category)}
+                      className={cn(
+                        'group flex h-6 w-full items-center gap-1.5 rounded-md px-1 text-left',
+                        'hover:bg-hover/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+                      )}
+                    >
+                      <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground/70 transition-transform duration-150 group-data-[state=open]:rotate-90" />
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                        {labels.category[group.category]}
+                      </span>
+                      <span className="text-[11px] tabular-nums text-muted-foreground/60">
+                        {group.entries.length}
+                      </span>
+                      <AggregateStats add={group.add} del={group.del} />
+                    </button>
+                  </h3>
+                  <div role="region" data-state={state} className="overflow-hidden" hidden={!open}>
+                    <ul className="mt-0.5 flex flex-col pb-2">
+                      {group.entries.map((file) => (
+                        <button
+                          key={file.path}
+                          type="button"
+                          data-id={`change:${file.path}`}
+                          data-interactive={onOpenFile ? '' : undefined}
+                          className={cn(
+                            'group flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left',
+                            'text-foreground/90 hover:bg-hover hover:text-hover-foreground',
+                            'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+                          )}
+                          title={file.path}
+                          onClick={() => onOpenFile?.(file.path)}
+                        >
+                          <FileIcon path={file.path} className="h-4 w-4 shrink-0" />
+                          <span className="min-w-0 flex-1 truncate text-sm">
+                            {basename(file.path)}
+                          </span>
+                          <span className="ml-1 flex shrink-0 items-baseline gap-1 text-[11px]">
+                            <AggregateStats add={file.add} del={file.del} />
+                          </span>
+                        </button>
+                      ))}
+                    </ul>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>
@@ -293,6 +308,8 @@ export function ReplicaDiffViewer({ file, dark }: { file: ReplicaChangeFile; dar
       { name: file.path, contents: file.newText, lang }
     );
   }, [file.path, file.oldText, file.newText]);
+  const [open, setOpen] = useState(true);
+  const state = open ? 'open' : 'closed';
   let additions = 0;
   let deletions = 0;
   for (const hunk of fileDiff.hunks) {
@@ -303,14 +320,14 @@ export function ReplicaDiffViewer({ file, dark }: { file: ReplicaChangeFile; dar
   return (
     <div className="w-full">
       <div
-        data-state="open"
+        data-state={state}
         data-section-id="diff-viewer"
         // CollapsibleCard base merged with DiffViewer's card chrome.
         className="relative flex min-h-8 w-full flex-col overflow-hidden rounded-xl border border-foreground/[0.12] bg-background text-[0.8rem] shadow-[0_1px_2px_hsl(0_0%_0%/0.04)] ring-0 dark:border-border"
       >
         <div
-          data-state="open"
-          aria-expanded
+          data-state={state}
+          aria-expanded={open}
           className="relative inset-x-0 z-20 flex h-8 items-center justify-between gap-2 rounded-none border-b border-foreground/[0.08] bg-background pl-1 pr-4 dark:border-border"
         >
           <Button
@@ -318,8 +335,13 @@ export function ReplicaDiffViewer({ file, dark }: { file: ReplicaChangeFile; dar
             size="icon"
             className="h-6 w-6 hover:bg-transparent"
             aria-label="Toggle section"
+            data-interactive=""
+            onClick={() => setOpen((value) => !value)}
           >
-            <ChevronDown className="h-4 w-4 transition-transform duration-200" aria-hidden="true" />
+            <ChevronDown
+              className={cn('h-4 w-4 transition-transform duration-200', !open && '-rotate-90')}
+              aria-hidden="true"
+            />
           </Button>
           <FileIcon path={file.path} className="h-4 w-4 shrink-0" />
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -331,6 +353,10 @@ export function ReplicaDiffViewer({ file, dark }: { file: ReplicaChangeFile; dar
                 type="button"
                 title="Copy file path"
                 aria-label="Copy file path"
+                data-interactive=""
+                onClick={() =>
+                  void navigator.clipboard?.writeText(file.path).catch(() => undefined)
+                }
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
@@ -344,7 +370,7 @@ export function ReplicaDiffViewer({ file, dark }: { file: ReplicaChangeFile; dar
             </div>
           ) : null}
         </div>
-        <div data-state="open" className="relative overflow-x-auto">
+        <div data-state={state} className="relative overflow-x-auto" hidden={!open}>
           <div className="pb-0">
             <div className="lody-pierre-diff w-full bg-background" style={PIERRE_HOST_STYLE}>
               <FileDiff

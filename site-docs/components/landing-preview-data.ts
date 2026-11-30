@@ -1,7 +1,7 @@
 /**
- * Demo content for the landing product replica: copy, session rows, the scripted
- * conversations, and the mock diff. Only states the feature-tab demos reach are
- * modelled — the preview frame is inert, so nothing else can be opened.
+ * Demo content for the landing product replica: copy, session rows, the canned
+ * conversations, and the mock diff. Only the states the interactive stage can
+ * reach are modelled; other rows stay inert.
  */
 
 import type { LandingLocale } from './landing';
@@ -950,28 +950,33 @@ export const DEMO_COPY: Record<
   },
 };
 
-/** The worktree demo's freshly created local session (appears on send). */
-export function buildDemoTask(locale: LandingLocale, isWorking: boolean): ReplicaSessionRow {
+/** The local session the stage creates when the visitor sends from the chat landing. */
+export function buildDemoTask(
+  locale: LandingLocale,
+  isWorking: boolean,
+  options: { title?: string; worktree?: boolean } = {}
+): ReplicaSessionRow {
   return row({
     id: DEMO_TASK_ID,
-    title: DEMO_COPY[locale].promptText,
+    title: options.title?.trim() || DEMO_COPY[locale].promptText,
     repoFullName: DEMO_PROJECT_NAME,
     branchName: 'main',
     latestMessageAt: now,
     addedLines: 0,
     deletedLines: 0,
     isWorking,
-    isWorktree: true,
+    isWorktree: options.worktree ?? true,
   });
 }
 
 export function buildDemoIntroHistory(
   locale: LandingLocale,
-  stream: { text: string; done: boolean } | null
+  stream: { text: string; done: boolean } | null,
+  prompt?: string
 ): ReplicaMessage[] {
   const d = DEMO_COPY[locale];
   const messages: ReplicaMessage[] = [
-    userMessage(`${DEMO_TASK_ID}-user`, d.promptText, '2026-07-04T02:10:00.000Z'),
+    userMessage(`${DEMO_TASK_ID}-user`, prompt?.trim() || d.promptText, '2026-07-04T02:10:00.000Z'),
   ];
   if (stream) {
     messages.push(
@@ -1142,9 +1147,12 @@ export const DESIGN_DEMO_COPY: Record<
 };
 
 /** The Browser-preview comment, staged in the composer and carried into history. */
-export function buildDesignAnnotation(locale: LandingLocale): ReplicaVisualAnnotation {
+export function buildDesignAnnotation(
+  locale: LandingLocale,
+  body?: string
+): ReplicaVisualAnnotation {
   return {
-    body: DESIGN_DEMO_COPY[locale].comment,
+    body: body?.trim() || DESIGN_DEMO_COPY[locale].comment,
     authorName: 'Leon',
     selector: 'main > section.hero > p:nth-of-type(2)',
     targetText: 'Conversations, diffs, and previews stay in sync — desktop, browser, or phone.',
@@ -1152,7 +1160,7 @@ export function buildDesignAnnotation(locale: LandingLocale): ReplicaVisualAnnot
   };
 }
 
-/** Progress of the two scripted design-demo turns. */
+/** Progress of the two design-flow turns (dev server, then the annotated edit). */
 export type DesignDemoTurns = {
   turn2User: boolean;
   turn2: { devDone: boolean; reportDone: boolean; text: string; done: boolean } | null;
@@ -1167,15 +1175,29 @@ export const INITIAL_DESIGN_TURNS: DesignDemoTurns = {
   turn3: null,
 };
 
+/** Text the visitor actually sent in each turn; empty falls back to the scripted copy. */
+export type DesignDemoInputs = { intro?: string; prompt?: string; comment?: string };
+
 export function buildDesignDemoHistory(
   locale: LandingLocale,
-  turns: DesignDemoTurns
+  turns: DesignDemoTurns,
+  inputs: DesignDemoInputs = {}
 ): ReplicaMessage[] {
   const d = DESIGN_DEMO_COPY[locale];
-  // Starts from tab-1's completed intro conversation.
-  const messages = buildDemoIntroHistory(locale, { text: DEMO_COPY[locale].reply, done: true });
+  // Continues the completed intro conversation.
+  const messages = buildDemoIntroHistory(
+    locale,
+    { text: DEMO_COPY[locale].reply, done: true },
+    inputs.intro
+  );
   if (turns.turn2User) {
-    messages.push(userMessage(`${DEMO_TASK_ID}-design-user`, d.prompt, '2026-07-04T02:14:00.000Z'));
+    messages.push(
+      userMessage(
+        `${DEMO_TASK_ID}-design-user`,
+        inputs.prompt?.trim() || d.prompt,
+        '2026-07-04T02:14:00.000Z'
+      )
+    );
   }
   if (turns.turn2) {
     const items: ReplicaAssistantItem[] = [
@@ -1211,7 +1233,7 @@ export function buildDesignDemoHistory(
       id: `${DEMO_TASK_ID}-design-user-edit`,
       role: 'user',
       timestamp: '2026-07-04T02:15:30.000Z',
-      annotation: buildDesignAnnotation(locale),
+      annotation: buildDesignAnnotation(locale, inputs.comment),
     });
   }
   if (turns.turn3) {
@@ -1237,11 +1259,12 @@ export function buildDesignDemoHistory(
 /** Mobile demo: the jellyfish chat, streamed; the finished turn carries the image. */
 export function buildJellyfishHistory(
   locale: LandingLocale,
-  turn: { text: string; image: boolean; done: boolean } | null
+  turn: { text: string; image: boolean; done: boolean } | null,
+  prompt?: string
 ): ReplicaMessage[] {
   const copy = PREVIEW_COPY[locale].jellyfish;
   const messages: ReplicaMessage[] = [
-    userMessage('mobile-jelly-user', copy.user, '2026-07-04T02:20:00.000Z'),
+    userMessage('mobile-jelly-user', prompt?.trim() || copy.user, '2026-07-04T02:20:00.000Z'),
   ];
   if (turn && (turn.text || turn.image)) {
     const items: ReplicaAssistantItem[] = [];

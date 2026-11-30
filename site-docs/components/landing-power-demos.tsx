@@ -9,7 +9,7 @@
  * instead of bare color swatches.
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { LANDING_AGENTS } from './landing-agents.generated';
 import { Sparkles } from 'lucide-react';
 import {
@@ -50,29 +50,12 @@ function agentMarkIdForSeries(seriesId: string): string | null {
   return null;
 }
 
-const USAGE_RANGE_ROTATION = ['week', 'month', 'total', 'day'] as const;
-const USAGE_RANGE_ROTATION_MS = 1_500;
-
-function PowerDemoShell({
-  children,
-  sceneRef,
-  pageScroll = false,
-  manualScroll = false,
-}: {
-  children: ReactNode;
-  sceneRef?: Ref<HTMLDivElement>;
-  pageScroll?: boolean;
-  manualScroll?: boolean;
-}) {
+/* Both demos are user-driven: native scrolling (chaining back to the page at
+   either boundary) plus the replica's own range / day / merge controls. */
+function PowerDemoShell({ children }: { children: ReactNode }) {
   return (
-    <div
-      ref={sceneRef}
-      className={`uw-power__demo${manualScroll ? ' uw-power__demo--manual-scroll' : ''} lody-app-preview dark text-foreground`}
-      data-power-scroll-scene={pageScroll ? '' : undefined}
-      aria-hidden={manualScroll ? undefined : true}
-      inert={manualScroll ? undefined : true}
-    >
-      <div className="uw-power__demo-inner">{children}</div>
+    <div className="home-power__demo lody-app-preview text-foreground" data-power-scrollport="">
+      <div className="home-power__demo-inner">{children}</div>
     </div>
   );
 }
@@ -83,18 +66,18 @@ function renderModelSeriesMarker(series: StackedAreaSeries) {
   const mark = markId ? MARK_BY_ID.get(markId) : undefined;
   return (
     <span
-      className="uw-usage-marker uw-usage-marker--agent"
+      className="home-usage-marker home-usage-marker--agent"
       title={series.label}
       aria-hidden="true"
     >
       {mark ? (
         <span
-          className="uw-usage-marker__glyph"
+          className="home-usage-marker__glyph"
           // Registry marks are trusted build-time assets.
           dangerouslySetInnerHTML={{ __html: mark.svg }}
         />
       ) : (
-        <span className="uw-usage-marker__fallback" />
+        <span className="home-usage-marker__fallback" />
       )}
     </span>
   );
@@ -126,17 +109,16 @@ function renderMemberSeriesMarker(series: StackedAreaSeries) {
   const initials = MEMBER_INITIALS.get(series.id) ?? series.label.slice(0, 1).toUpperCase();
   return (
     <span
-      className="uw-usage-marker uw-usage-marker--member"
+      className="home-usage-marker home-usage-marker--member"
       title={series.label}
       aria-hidden="true"
     >
-      <span className="uw-usage-marker__avatar">{initials}</span>
+      <span className="home-usage-marker__avatar">{initials}</span>
     </span>
   );
 }
 
 function PowerUsageDemo({ copy }: { copy: PowerDemoCopy }) {
-  const sceneRef = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState<UsageRange>('week');
   const [selectedUsageDay, setSelectedUsageDay] = useState<number | null>(null);
   const data = useMemo(() => buildLandingUsageDemo(range, copy), [range, copy]);
@@ -144,59 +126,9 @@ function PowerUsageDemo({ copy }: { copy: PowerDemoCopy }) {
     () => (selectedUsageDay === null ? undefined : buildLandingUsageDay(selectedUsageDay)),
     [selectedUsageDay]
   );
-  const dayOpen = selectedUsageDay !== null;
-
-  // Rotate ranges only while the frame is visible and motion is allowed, so the
-  // number/chart transitions never become permanent background work. An open day
-  // breakdown also holds the rotation: an hourly range switch would close it.
-  useEffect(() => {
-    const scene = sceneRef.current;
-    if (!scene || dayOpen) return undefined;
-
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-    let visible = false;
-    let interval: number | undefined;
-
-    const stop = () => {
-      if (interval === undefined) return;
-      window.clearInterval(interval);
-      interval = undefined;
-    };
-    const sync = () => {
-      if (!visible || document.hidden || reducedMotion.matches) {
-        stop();
-        return;
-      }
-      if (interval !== undefined) return;
-      interval = window.setInterval(() => {
-        setRange((current) => {
-          const index = USAGE_RANGE_ROTATION.indexOf(current);
-          return USAGE_RANGE_ROTATION[(index + 1) % USAGE_RANGE_ROTATION.length] ?? 'week';
-        });
-      }, USAGE_RANGE_ROTATION_MS);
-    };
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        visible = Boolean(entry?.isIntersecting);
-        sync();
-      },
-      { threshold: 0.4 }
-    );
-    observer.observe(scene);
-    document.addEventListener('visibilitychange', sync);
-    reducedMotion.addEventListener('change', sync);
-
-    return () => {
-      stop();
-      observer.disconnect();
-      document.removeEventListener('visibilitychange', sync);
-      reducedMotion.removeEventListener('change', sync);
-    };
-  }, [dayOpen]);
 
   return (
-    <PowerDemoShell sceneRef={sceneRef} manualScroll>
+    <PowerDemoShell>
       <PowerUsageView
         labels={copy.usage}
         intlLocale={copy.intlLocale}
@@ -223,7 +155,7 @@ function PowerUsageDemo({ copy }: { copy: PowerDemoCopy }) {
 
 function PowerPrDemo({ copy }: { copy: PowerDemoCopy }) {
   return (
-    <PowerDemoShell pageScroll>
+    <PowerDemoShell>
       <PowerPrView data={LANDING_PR_DEMO_DATA} labels={copy.pr} intlLocale={copy.intlLocale} />
     </PowerDemoShell>
   );

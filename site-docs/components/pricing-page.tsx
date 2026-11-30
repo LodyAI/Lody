@@ -56,13 +56,6 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
       <LandingEffects />
       <SiteNav locale={locale} />
       <main className="landing pricing-page" data-billing={billingCycle}>
-        <div aria-hidden="true" className="pricing-ambient">
-          <span className="pricing-ambient-orb pricing-ambient-orb-1" />
-          <span className="pricing-ambient-orb pricing-ambient-orb-2" />
-          <span className="pricing-ambient-orb pricing-ambient-orb-3" />
-          <span className="pricing-ambient-grid" />
-        </div>
-
         <section className="pricing-hero">
           <h1 className="pricing-hero-title reveal delay-1">{page.title}</h1>
           <p className="pricing-hero-lead reveal delay-2">

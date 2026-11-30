@@ -3,10 +3,9 @@
   inset: 0 0 auto;
   z-index: 50;
   height: 64px;
-  border-bottom: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.72);
-  background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.86);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-  backdrop-filter: saturate(1.3) blur(12px);
+  border-bottom: 1px solid hsl(var(--landing-border, 0 0% 88%));
+  background: hsl(var(--landing-bg, 0 0% 98.6%));
+  color: hsl(var(--landing-ink, 0 0% 7%));
 }
 
 .site-nav__inner {
@@ -209,10 +208,8 @@
   padding: 0.35rem;
   border: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.55);
   border-radius: 12px;
-  background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.96);
-  box-shadow: 0 14px 36px hsl(210 40% 6% / 0.24);
-  -webkit-backdrop-filter: saturate(1.3) blur(16px);
-  backdrop-filter: saturate(1.3) blur(16px);
+  background: hsl(var(--landing-surface-1, 0 0% 100%));
+  box-shadow: 0 14px 36px hsl(0 0% 0% / 0.16);
 }
 
 .site-nav__lang-option {
@@ -248,7 +245,7 @@
   width: 14px;
   height: 14px;
   flex: none;
-  color: hsl(var(--landing-primary, 217 91% 60%));
+  color: hsl(var(--landing-ink, 0 0% 7%));
 }
 
 .site-nav__menu-langs {
@@ -371,12 +368,10 @@
     gap: 0.55rem;
   }
 
-  /* When open: bar + panel read as one frosted sheet (no hard double-band). */
+  /* When open: bar + panel read as one solid sheet (no hard double-band). */
   .site-nav:has(.site-nav__mobile[open]) {
     border-bottom-color: transparent;
-    background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.88);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
+    background: hsl(var(--landing-surface-1, 0 0% 100%));
   }
 
   /* Dropdown panel — continuous with the bar, soft bottom edge. */
@@ -390,13 +385,10 @@
     margin: 0;
     padding: 0.25rem 0.75rem 1rem;
     border: 0;
-    border-radius: 0 0 18px 18px;
-    background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.88);
-    box-shadow:
-      0 1px 0 hsl(var(--landing-border, 214 32% 91%) / 0.35) inset,
-      0 18px 40px hsl(210 40% 8% / 0.14);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
+    border-bottom: 1px solid hsl(var(--landing-border, 0 0% 88%));
+    border-radius: 0 0 14px 14px;
+    background: hsl(var(--landing-surface-1, 0 0% 100%));
+    box-shadow: 0 18px 40px hsl(0 0% 0% / 0.12);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -438,7 +430,7 @@
   .site-nav__menu-link:hover,
   .site-nav__menu-link:active {
     background: hsl(var(--landing-ink, 0 0% 10%) / 0.05);
-    color: hsl(var(--landing-primary, 217 91% 60%));
+    color: hsl(var(--landing-ink, 0 0% 7%));
   }
 
   .site-nav__menu-footer {
@@ -474,8 +466,8 @@
   }
 
   /*
-   * Scrim under the sheet: blur the page, soft vertical wash — not a flat
-   * ink slab that hard-cuts the hero. Outside the header; top: 64px clears the bar.
+   * Scrim under the sheet: a soft vertical wash (no blur) — not a flat ink
+   * slab that hard-cuts the hero. Outside the header; top: 64px clears the bar.
    */
   .site-nav__backdrop {
     position: fixed;
@@ -487,12 +479,10 @@
     cursor: pointer;
     background: linear-gradient(
       to bottom,
-      hsl(214 40% 8% / 0.28) 0%,
-      hsl(214 40% 8% / 0.18) 35%,
-      hsl(214 40% 8% / 0.08) 100%
+      hsl(0 0% 0% / 0.32) 0%,
+      hsl(0 0% 0% / 0.22) 35%,
+      hsl(0 0% 0% / 0.12) 100%
     );
-    -webkit-backdrop-filter: blur(10px) saturate(0.95);
-    backdrop-filter: blur(10px) saturate(0.95);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -506,25 +496,6 @@
     visibility: visible;
     pointer-events: auto;
   }
-}
-
-/* Light theme: cooler wash so the scrim doesn't go muddy-grey. */
-html:not(.dark) .site-nav__backdrop {
-  background: linear-gradient(
-    to bottom,
-    hsl(210 30% 20% / 0.16) 0%,
-    hsl(210 30% 20% / 0.1) 40%,
-    hsl(210 30% 20% / 0.04) 100%
-  );
-}
-
-html.dark .site-nav__backdrop {
-  background: linear-gradient(
-    to bottom,
-    hsl(214 55% 4% / 0.45) 0%,
-    hsl(214 55% 4% / 0.28) 40%,
-    hsl(214 55% 4% / 0.12) 100%
-  );
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -2,8 +2,7 @@ import { forwardRef, type ButtonHTMLAttributes } from 'react';
 import { cn } from './utils';
 
 /* Same base + variant classes as the app's `ui/button`, so replica chrome copied
-   from the app keeps its size and hover treatment. Display-only: the landing
-   frame is inert, so there is no asChild/Slot support. */
+   from the app keeps its size and hover treatment. No asChild/Slot support. */
 const BASE =
   "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-']):not([class*='h-']):not([class*='w-'])]:size-4 [&_svg]:shrink-0";
 

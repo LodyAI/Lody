@@ -31,14 +31,16 @@ composer 的一个 hook 依赖应用的 Convex 认证 provider，导致整个演
 
 ## 决定
 
-- `site-docs/components/landing-replica/` 只复刻功能标签脚本能到达的状态。演示框是
-  `inert` 的，所以菜单、弹层、hover 和无法到达的会话都没有搬过来。三段脚本对话
+- `site-docs/components/landing-replica/` 只复刻落地页演示区能到达的状态，菜单、弹层和
+  无法到达的会话都没有搬过来。自 2026-11-30 起这些状态由访客直接操作，未接线的控件在
+  运行时设为惰性（[黑白灰落地页笔记](../feature/2026-11-30-monochrome-ascii-landing.zh.md)）。三段脚本对话
   （字号设置计划、roadmap 反馈、移动端键盘）和权限请求卡片从未能被打开，已删除。
 - 每个复刻组件按落地页的渲染路径复制应用的 DOM 结构和 class 字符串。共享原语
   （`cn`、`Button`、品牌与文件图标）复制进该目录；`clsx` 和 `tailwind-merge` 成为直接
   依赖，让复制来的 class 覆盖与应用中的解析结果一致。diff 直接使用 `@pierre/diffs`，
   这是应用同样在用的公开 npm 包。
-- `landing-app-preview.tsx` 保留 ghost cursor 脚本及其 DOM 钩子；演示文案和对话移到
+- `landing-app-preview.tsx` 持有演示区状态（最初由 ghost cursor 脚本驱动，现由访客输入
+  驱动）；演示文案和对话移到
   `landing-preview-data.ts`。已经是空操作的 Ken-Burns 镜头和布局持久化被移除。
 - `use-sync-external-store` 的两个别名保留并移到 `lib/`：Base UI 和 TanStack Router
   也会导入这个 CJS shim，而开发服务器无法把它作为 ESM 提供。它们从来不只服务于预览。
@@ -74,7 +76,7 @@ composer 的一个 hook 依赖应用的 Convex 认证 provider，导致整个演
   落地页：JS 5.26 MB → 2.16 MB，CSS 544 KB → 299 KB，Wasm 2.26 MB → 无。文档页：
   JS 1.22 MB → 1.20 MB，CSS 538 KB → 299 KB（共享样式表不再包含应用的工具类）。
   `/price/`：JS 1.18 MB → 1.16 MB，CSS 538 KB → 299 KB。
-- `test:static` 全部 282 个用例通过，包括 `/` 与 `/zh` 的 `landing app preview mounts`；
+- `test:static` 通过 `/` 与 `/zh` 的 `landing app preview mounts` 固定演示区；
   `app-boundary.test.mjs` 能在夹具目录中检出每一种被禁止的导入形式。
 
 ## 局限

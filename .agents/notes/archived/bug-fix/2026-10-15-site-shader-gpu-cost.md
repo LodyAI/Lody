@@ -1,6 +1,7 @@
 # Public-site shaders saturating integrated GPUs
 
 Status: implemented
+Archived: 2026-11-30
 Translation: current
 
 [中文](2026-10-15-site-shader-gpu-cost.zh.md)

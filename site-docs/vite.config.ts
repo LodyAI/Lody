@@ -112,7 +112,15 @@ export default defineConfig({
     ],
   },
   optimizeDeps: {
-    include: ['next-themes', '@number-flow/react'],
+    include: [
+      'next-themes',
+      '@number-flow/react',
+      '@pierre/diffs',
+      '@pierre/diffs/react',
+      'clsx',
+      'lucide-react',
+      'tailwind-merge',
+    ],
   },
   build: {
     outDir: 'out',

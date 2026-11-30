@@ -645,8 +645,8 @@ export function ReplicaChatStream({
   const contentRef = useRef<HTMLDivElement>(null);
   const [scrolledFromTop, setScrolledFromTop] = useState(false);
 
-  // The app's sticky list follows the output; the inert frame can never scroll
-  // away from the bottom, so the replica simply stays pinned there.
+  // The app's sticky list follows the output; the replica re-pins to the bottom
+  // whenever its messages change.
   const pinToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;

@@ -10,6 +10,7 @@
  */
 
 import { LandingAgentBanner } from './landing-agent-banner';
+import { LandingSectionHead } from './landing-section-head';
 import { LANDING_AGENTS } from './landing-agents.generated';
 
 export type SubscriptionsSectionCopy = {
@@ -41,49 +42,51 @@ const MARK_ALIASES: Record<string, string> = {
 
 export function LandingSubscriptionsSection({ copy }: { copy: SubscriptionsSectionCopy }) {
   return (
-    <section className="uw-subs" aria-labelledby="uw-subs-title">
-      <div className="uw-subs__inner">
-        <header className="uw-subs__header">
-          {copy.eyebrow ? <p className="uw-subs__eyebrow">{copy.eyebrow}</p> : null}
-          <h2 className="uw-subs__title" id="uw-subs-title">
-            {copy.title}
-          </h2>
-          <p className="uw-subs__body">{copy.body}</p>
-        </header>
+    <section className="home-section home-subs" aria-labelledby="home-subs-title">
+      <div className="home-shell">
+        <div className="home-split">
+          <LandingSectionHead
+            index="02"
+            eyebrow={copy.eyebrow}
+            title={copy.title}
+            titleId="home-subs-title"
+            body={copy.body}
+          >
+            <p className="home-footnote">{copy.note}</p>
+          </LandingSectionHead>
 
-        <ul className="uw-subs__providers">
-          {copy.providers.map((provider) => {
-            const markId = MARK_ALIASES[provider.id] ?? provider.id;
-            const mark = MARK_BY_ID.get(markId);
-            return (
-              <li key={provider.id} className="uw-subs__provider">
-                <span className="uw-subs__provider-mark" aria-hidden="true">
-                  {mark ? (
-                    <span
-                      className="uw-subs__provider-glyph"
-                      // Registry marks are trusted build-time assets.
-                      dangerouslySetInnerHTML={{ __html: mark.svg }}
-                    />
-                  ) : (
-                    <span className="uw-subs__provider-fallback">{provider.label.slice(0, 1)}</span>
-                  )}
-                </span>
-                <span className="uw-subs__provider-label">{provider.label}</span>
-                <span className="uw-subs__provider-hint">{provider.hint}</span>
-              </li>
-            );
-          })}
-        </ul>
-
-        <div className="uw-subs__wall">
-          <div className="uw-subs__wall-head">
-            <h3 className="uw-subs__wall-title">{copy.wall.title}</h3>
-            <p className="uw-subs__wall-body">{copy.wall.body}</p>
-          </div>
-          <LandingAgentBanner label={copy.wall.label} inline />
+          <ul className="home-subs__providers">
+            {copy.providers.map((provider) => {
+              const markId = MARK_ALIASES[provider.id] ?? provider.id;
+              const mark = MARK_BY_ID.get(markId);
+              return (
+                <li key={provider.id} className="home-card home-subs__provider" data-glow="">
+                  <span className="home-subs__mark" aria-hidden="true">
+                    {mark ? (
+                      <span
+                        className="home-subs__glyph"
+                        // Registry marks are trusted build-time assets.
+                        dangerouslySetInnerHTML={{ __html: mark.svg }}
+                      />
+                    ) : (
+                      <span>{provider.label.slice(0, 1)}</span>
+                    )}
+                  </span>
+                  <span className="home-subs__label">{provider.label}</span>
+                  <span className="home-subs__hint">{provider.hint}</span>
+                </li>
+              );
+            })}
+          </ul>
         </div>
 
-        <p className="uw-subs__note">{copy.note}</p>
+        <div className="home-subs__wall">
+          <div className="home-subs__wall-head">
+            <h3 className="home-h3">{copy.wall.title}</h3>
+            <p className="home-body">{copy.wall.body}</p>
+          </div>
+          <LandingAgentBanner label={copy.wall.label} />
+        </div>
       </div>
     </section>
   );

@@ -5,60 +5,47 @@ histories, and current-shape records that would otherwise crowd out the rules.
 The rules themselves stay in [`site-docs/AGENTS.md`](../../site-docs/AGENTS.md)
 and [`site-docs/components/AGENTS.md`](../../site-docs/components/AGENTS.md);
 file-by-file ownership is in [`site-docs/README.md`](../../site-docs/README.md).
-Demo sequencing and screenshot notes stay in `site-docs/context/landing-demos.md`.
 
-## Marketing shell palette
+## Marketing palette and effects
 
-`marketing-shell` is a deep-ocean field matching the homepage dark treatment:
-ice ink, restrained aqua, seamless nav. Surfaces share one atmosphere hue
-(~208 navy-teal) through the `--mkt-panel-*` frosted panels. Light mode is
-shallow water (the landing's pale blue) with dark ink; dark mode is abyss with
-ice ink.
+Every marketing surface reads neutral `--landing-*` channels: a near-white ground
+(98.6% lightness) with white and light-gray surfaces in light mode, and a 3.6%
+ground with 5.6–10.5% surfaces in dark mode. Hierarchy comes from lightness steps,
+hairline borders and ink weight rather than hue. "Light" is the only accent:
+`--landing-glow` (white in dark, black in light at a lower strength) feeds
+`[data-glow]` hover glows and button halos, and `--landing-dot` with
+`--landing-dot-alpha` feeds the static dot grids. The product replica keeps its
+status and diff colours but its accents are neutralised on marketing pages.
 
-## Ambient field cost and pacing
+The page avoids continuous GPU work while a visitor reads. Dot grids are CSS
+radial gradients under masks, so they paint once. Hover glow is a static radial
+gradient that only moves its centre and fades its opacity. There is no
+`backdrop-filter`, because a frosted surface over moving content re-blurs on every
+presented frame; that cost, recorded in the
+[archived shader note](../notes/archived/bug-fix/2026-10-15-site-shader-gpu-cost.md),
+is why the previous atmosphere had to cap its presentation rate.
 
-`components/marketing-atmosphere.tsx` samples at up to 15Hz into two
-full-drawing-buffer textures and blends cached endpoints on display frames, at
-most 60 per second; a frame identical to the one on screen is not redrawn.
-Every presented frame also makes the compositor re-blur the frosted
-`--mkt-panel-*` panels over the canvas, which is why presentation is capped.
+## The hero ASCII mark
 
-The field is an expensive pass: four `warped()` calls per pixel at about 100
-`sin()` each. Two of them are the forward-difference taps feeding `ridge`, one
-ridge step (0.016 field units, about 27px on a 1620px buffer) to the right and
-above. They look redundant but carry the filigree, so they are never replaced
-by a cheaper difference. Temporal samples instead split the field
-(`marketing-atmosphere-shaders.ts`): pass one stores `n` and `n2` as 16-bit
-fixed point in an RGBA8 target that extends one ridge step past the right and
-top edges, and pass two reads the taps as exact neighbour texels. The step is
-rounded to whole buffer pixels (under 2% change on desktop-sized canvases). On
-SwiftShader at 960×540 the split sample is about 1.8× cheaper than the single
-pass, and differs from it by at most 2/255 per channel (mean under 0.07/255).
-The single-pass program remains for still frames when the split target cannot
-be allocated.
+`ascii-jellyfish.tsx` draws the Lody mark as glyphs on a 9×14 CSS-pixel grid. On
+layout it rasterises the favicon path once at 2× into a coverage grid and builds a
+glyph atlas with a plain row and a glow row; the glow uses `shadowBlur` only while
+the atlas is built. Each frame (about 14 per second) blits atlas cells for the
+mark's bounding box plus sparse drifting particles. Tentacle rows below 36% of the
+mark sway sideways by sampling the coverage grid with an offset. Near a fine
+pointer, cells brighten, switch to the glow row and occasionally scramble. The
+loop stops off screen, in hidden tabs and under reduced motion (one still frame),
+and the atlas is rebuilt when the theme class changes.
 
-Sample pacing keeps the field near 20% of GPU time. It uses a GPU timer query
-where the browser exposes one (`EXT_disjoint_timer_query_webgl2` on WebGL2, the
-WebGL1 extension otherwise). Without a timer, a WebGL2 fence measures the sample;
-because fence status reaches script frames after the GPU finishes, the sampler
-subtracts the latency of a reference fence placed after a cheap present frame.
-A sample that takes 25ms or more drops presentation to 30fps. The floor was
-12ms while no browser exposed the timer the old code read; once timers worked,
-12ms fired on an M2 Max at dpr 2 and halved its blend rate (~38fps measured). Software
-rasterisers (SwiftShader, llvmpipe) get one still frame, as reduced motion does:
-an animated full-screen sample costs them seconds of every CPU core.
+## Why the product stage starts late
 
-## Landing renderer cost
-
-The landing's three.js scene is a fixed layer that stays visible (dimmed)
-behind every post-demo section, so it keeps rendering while the page scrolls;
-the FPS cap (40) and the tier watchdog bound it. The renderer uses the browser's
-default GPU instead of `high-performance`, so dual-GPU laptops do not wake the
-discrete GPU for a background. MSAA is requested only below a 2× drawing
-buffer: at 2× the soft point sprites are already supersampled, and 4× MSAA
-multiplied every blended sample for no visible edge difference in side-by-side
-crops. Software rasterisers render the single still frame used for reduced
-motion.
+`landing-app-preview.tsx` is a plain `lazy()` behind a one-shot latch that fires
+when the stage approaches the viewport or after a long post-load idle. The hero
+copy keeps first-paint bandwidth, and docs routes that share the route graph never
+download the replica. Since the stage became a site-owned replica it no longer
+pulls in the app's CRDT runtime, markdown renderer, or analytics module
+(measurements in the
+[standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md)).
 
 ## Why pricing carries no clock
 
@@ -69,29 +56,6 @@ the client from the read-only `/api/billing/public-promo` endpoint after mount
 (and after first-paint idle on the landing banner), keeping SSR/hydration
 deterministic and expiring immediately at the server-authoritative `endsAt`; see
 [promotional campaign display](../notes/implemented/feature/2026-11-26-promo-campaign-display.md).
-
-## Why the underwater background starts in three stages
-
-Loading three.js through `lazy(() => import())` keeps it out of the landing's
-critical chunk, with the CSS gradient on `.underwater-bg` standing in until
-mount. The import starts only when the experience mounts (not at module
-evaluation), then waits for `load` plus idle so docs routes do not download the
-3D chunk and the hero title can paint. The preview chunk and rotating H1 words
-use the same gate — a one-viewport `rootMargin` used to start the preview
-download during LCP because the stage sits just below a 100dvh hero.
-The seabed attributes are computed in a worker from pure math shared
-via `underwater-terrain-math.ts`, using one regular height grid for normals
-instead of four extra noise samples per point, and fade in through the terrain
-`uReveal` uniform while gradient, particles, and jellyfish render immediately.
-Waiting on `renderer.compileAsync` keeps shader compilation off the main thread
-for the first render.
-
-`landing-app-preview.tsx` deliberately does not use the same module-eval
-`import()`: the stage is below a 100dvh hero, so a plain `lazy()` behind the
-`previewArmed` latch keeps first-paint bandwidth for the hero and the WebGL
-scene. Since the stage became a site-owned replica it no longer pulls in the app's
-CRDT runtime, markdown renderer, or analytics module (measurements in the
-[standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md)).
 
 ## Recorded shape of the product replica
 
@@ -108,6 +72,7 @@ the replica reproduces, so a later change can tell drift from intent.
 - ONE right panel (Files / All Changes / conditional PR + Browser, plus a
   closeable diff tab) that starts closed; file and diff viewers live in it,
   never in a second pane. The diff itself is `@pierre/diffs` used directly.
+  On the stage only All Changes, Browser and the diff tab switch the body.
 - A composer with no bottom bar: machine → project → branch/worktree pill in the
   top row on the chat landing, run config + permission chips in the footer.
   Mobile keeps one run-config chip and a round send button.
@@ -131,7 +96,17 @@ keeps them out. See the
 
 The app preview renders inside an `OptionalEnhancement` boundary, so a crash
 blanks the product stage while the hero, copy, and every other check stay green.
-`test:static` therefore waits for the stage composer on `/` and `/zh`. It was
+`test:static` therefore waits for the stage composer
+(`.home-stage__frame textarea`) on `/` and `/zh`. It was
 added when an app composer hook crashed the stage (see the
 [bug-fix note](../notes/implemented/bug-fix/2026-09-24-landing-app-preview-mention-expansion.md));
 it still guards replica regressions.
+
+## Why the stage is interactive
+
+The stage used to play four auto-advancing scripted demos with a fake cursor, and
+patched `scrollIntoView` and `focus` page-wide so those scripted clicks could not
+scroll the landing. It now gives visitors the same flows to drive themselves.
+Controls with no modelled outcome are made inert at runtime rather than removed,
+so the replica keeps the app's look. See the
+[monochrome landing note](../notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).

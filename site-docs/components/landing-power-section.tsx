@@ -1,7 +1,5 @@
 'use client';
 
-import { SiteAnchor } from '@site/components/site-anchor';
-
 /**
  * Landing post-demo — team collaboration surfaces that already ship:
  * usage by member + in-session PR/CI/merge demos, plus short team points
@@ -12,6 +10,7 @@ import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import type { SiteLocale } from '@site/src/site-pages/shared';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { PowerDemoId } from './landing-power-demos';
+import { LandingSectionHead } from './landing-section-head';
 
 const LandingPowerDemo = lazy(() =>
   import('./landing-power-demos').then((module) => ({ default: module.LandingPowerDemo }))
@@ -56,14 +55,9 @@ function ClientPowerDemo({
   ready: boolean;
 }) {
   const placeholder = (
-    <div
-      className="uw-power__demo uw-power__demo--ssr lody-app-preview dark"
-      data-power-scroll-scene={id === 'pr' ? '' : undefined}
-      aria-hidden
-      inert
-    >
-      <p className="uw-power__demo-ssr-title">{title}</p>
-      {summary ? <p className="uw-power__demo-ssr-body">{summary}</p> : null}
+    <div className="home-power__demo home-power__demo--ssr lody-app-preview" aria-hidden inert>
+      <p className="home-power__ssr-title">{title}</p>
+      {summary ? <p className="home-power__ssr-body">{summary}</p> : null}
     </div>
   );
   if (!ready) {
@@ -92,111 +86,55 @@ export function LandingPowerSection({
     if (!section || typeof IntersectionObserver === 'undefined') {
       return scheduleAfterLoadIdle(arm, { timeoutMs: 10_000 });
     }
-    const io = new IntersectionObserver(([entry]) => {
-      if (entry?.isIntersecting) arm();
-    });
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) arm();
+      },
+      { rootMargin: '0px 0px 50% 0px' }
+    );
     io.observe(section);
     return () => io.disconnect();
   }, []);
 
-  useEffect(() => {
-    const section = sectionRef.current;
-    if (!section) return undefined;
-
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-    let frame = 0;
-
-    const update = () => {
-      frame = 0;
-      const viewportHeight = window.innerHeight;
-      const scenes = section.querySelectorAll<HTMLElement>('[data-power-scroll-scene]');
-
-      scenes.forEach((scene, index) => {
-        const scrollports = scene.querySelectorAll<HTMLElement>(
-          '.uw-power__demo-inner, [data-power-scrollport]'
-        );
-        if (scrollports.length === 0) return;
-
-        const rect = scene.getBoundingClientRect();
-        // Start once half of the frame has entered, then finish while
-        // its bottom edge is still visible. Smoothstep keeps both ends calm
-        // instead of making the content track the wheel 1:1.
-        const startTop = viewportHeight - rect.height * 0.5;
-        const endTop = viewportHeight * 0.18 - rect.height;
-        const rawProgress = (startTop - rect.top) / Math.max(1, startTop - endTop);
-        const stagger = index * 0.07;
-        const linearProgress = reducedMotion.matches
-          ? 0
-          : Math.min(1, Math.max(0, (rawProgress - stagger) / (1 - stagger)));
-        const progress = linearProgress * linearProgress * (3 - 2 * linearProgress);
-
-        scrollports.forEach((scrollport) => {
-          const maxScroll = Math.max(0, scrollport.scrollHeight - scrollport.clientHeight);
-          scrollport.scrollTop = maxScroll * progress;
-        });
-      });
-    };
-
-    const requestUpdate = () => {
-      if (frame) return;
-      frame = window.requestAnimationFrame(update);
-    };
-
-    const resizeObserver = new ResizeObserver(requestUpdate);
-    resizeObserver.observe(section);
-    const mutationObserver = new MutationObserver(requestUpdate);
-    mutationObserver.observe(section, { childList: true, subtree: true });
-
-    window.addEventListener('scroll', requestUpdate, { passive: true });
-    window.addEventListener('resize', requestUpdate, { passive: true });
-    reducedMotion.addEventListener('change', requestUpdate);
-    requestUpdate();
-
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      mutationObserver.disconnect();
-      window.removeEventListener('scroll', requestUpdate);
-      window.removeEventListener('resize', requestUpdate);
-      reducedMotion.removeEventListener('change', requestUpdate);
-    };
-  }, []);
-
   return (
-    <section ref={sectionRef} className="uw-power" aria-labelledby="uw-power-title">
-      <div className="uw-power__inner">
-        <header className="uw-power__header">
-          {copy.eyebrow ? <p className="uw-power__eyebrow">{copy.eyebrow}</p> : null}
-          <h2 className="uw-power__title" id="uw-power-title">
-            {copy.title}
-          </h2>
-          <p className="uw-power__body">{copy.body}</p>
-          {copy.docsLink ? (
-            <p className="uw-section-docs">
-              <SiteAnchor href={copy.docsLink.href}>{copy.docsLink.label}</SiteAnchor>
-            </p>
-          ) : null}
+    <section
+      ref={sectionRef}
+      className="home-section home-power"
+      aria-labelledby="home-power-title"
+    >
+      <div className="home-shell">
+        <div className="home-split home-power__head">
+          <LandingSectionHead
+            index="05"
+            eyebrow={copy.eyebrow}
+            title={copy.title}
+            titleId="home-power-title"
+            body={copy.body}
+            docsLink={copy.docsLink}
+          />
           {copy.points && copy.points.length > 0 ? (
-            <ul className="uw-power__points">
+            <ul className="home-checks">
               {copy.points.map((point) => (
                 <li key={point}>{point}</li>
               ))}
             </ul>
           ) : null}
-        </header>
+        </div>
 
-        <div className="uw-power__grid">
+        <div className="home-power__grid">
           {copy.features.map((feature) => (
-            <article key={feature.id} className="uw-power__card">
-              <ClientPowerDemo
-                id={feature.id}
-                locale={locale}
-                title={feature.title}
-                summary={feature.body}
-                ready={demosReady}
-              />
-              <h3 className="uw-power__card-title">{feature.title}</h3>
-              {feature.body ? <p className="uw-power__card-body">{feature.body}</p> : null}
+            <article key={feature.id} className="home-power__card">
+              <div className="home-power__frame" data-glow="">
+                <ClientPowerDemo
+                  id={feature.id}
+                  locale={locale}
+                  title={feature.title}
+                  summary={feature.body}
+                  ready={demosReady}
+                />
+              </div>
+              <h3 className="home-h3">{feature.title}</h3>
+              {feature.body ? <p className="home-body home-body--sm">{feature.body}</p> : null}
             </article>
           ))}
         </div>

@@ -1,7 +1,7 @@
 import { OPEN_COOKIE_CONSENT_EVENT } from '@site/components/cookie-consent-banner';
 import { SiteAnchor } from '@site/components/site-anchor';
 /**
- * Shared site footer — same structure as the homepage underwater footer:
+ * Shared site footer:
  * copyright, support / terms / privacy / GitHub / X.
  * Product nav lives in SiteNav only.
  */
@@ -103,10 +103,10 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
   const t = copy[locale];
 
   return (
-    <footer className="underwater-footer site-footer">
-      <div className="underwater-footer__inner">
-        <p className="underwater-footer__rights">{t.rights}</p>
-        <nav className="underwater-footer__links" aria-label={t.footerNav}>
+    <footer className="site-footer">
+      <div className="site-footer__inner">
+        <p className="site-footer__rights">{t.rights}</p>
+        <nav className="site-footer__links" aria-label={t.footerNav}>
           <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
           <SiteAnchor href={founderCallUrl('footer')} rel="noreferrer" target="_blank">
             {t.bookCall}

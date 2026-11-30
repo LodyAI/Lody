@@ -2,7 +2,7 @@
  * Display-only replica of the app's embedded `PrTabView` (landing "power"
  * section): slim header with the PR badge + green Squash split button, the PR
  * description, the collapsed "All checks passed" row, the conversation cards and
- * the decorative comment composer. The frame is inert; nothing here is wired.
+ * the decorative comment composer. Only native scrolling is live; nothing here is wired.
  */
 
 import { CheckCircle2, ChevronDown, GitMerge, GitPullRequest } from 'lucide-react';

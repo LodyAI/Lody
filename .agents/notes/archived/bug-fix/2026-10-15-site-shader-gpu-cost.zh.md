@@ -1,6 +1,7 @@
 # 官网 shader 占满核显
 
 Status: implemented
+Archived: 2026-11-30
 Translation: current
 
 [English](2026-10-15-site-shader-gpu-cost.md)

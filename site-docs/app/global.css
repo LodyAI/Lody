@@ -2,10 +2,10 @@
 @import 'tw-animate-css';
 @import 'fumadocs-ui/css/ocean.css';
 @import 'fumadocs-ui/css/preset.css';
+@import './site-theme.css';
 @import './site-nav.css';
 @import './landing.css';
-@import './underwater.css';
-@import './control-plane.css';
+@import './home.css';
 @import './marketing-shell.css';
 @import './download.css';
 @import './changelog.css';
@@ -364,33 +364,72 @@
   --scrollbar-thumb-active: 216 4.9% 20.2%;
 }
 
-/* Landing dive: deepen the embedded preview into the deep-ocean palette so it
-   reads as part of the abyssal scene (the mirror tokens above are too light/slate
-   to sit inside the point cloud) and retune its accent to the scene's
-   bioluminescent cyan. Scoped to the landing so the mirror tokens stay intact. */
-.dark .underwater-reveal .lody-app-preview {
-  --background: 214 64% 3.5%;
-  --card: 213 54% 5.5%;
-  --card-foreground: 205 45% 94%;
-  --popover: 213 54% 5.5%;
-  --secondary: 211 44% 9%;
-  --secondary-foreground: 205 45% 92%;
-  --muted: 211 42% 8%;
-  --muted-foreground: 205 22% 66%;
-  --hover: 206 46% 9.5%;
-  --selection: 200 55% 16%;
-  --border: 209 36% 11%;
-  --input: 209 36% 9.5%;
-  --primary: 197 95% 60%;
-  --primary-foreground: 213 60% 8%;
-  --ring: 197 95% 60%;
-  --sidebar-background: 215 68% 2%;
-  --sidebar-foreground-muted: 205 22% 64%;
-  --sidebar-primary: 197 95% 60%;
-  --sidebar-hover: 206 46% 8.5%;
-  --sidebar-selection: 200 55% 15%;
-  --sidebar-border: 209 36% 9%;
-  --bottom-bar: 214 52% 4%;
+/* Marketing surfaces: pull the replica's accents to the site's neutral grays so
+   the product sits in the black/white/gray system. Status and diff colours keep
+   their hue — they carry meaning. */
+.home .lody-app-preview,
+.marketing-shell .lody-app-preview {
+  --primary: 0 0% 12%;
+  --primary-foreground: 0 0% 98%;
+  --highlight: 0 0% 20%;
+  --ring: 0 0% 45%;
+  --sidebar-primary: 0 0% 12%;
+  --sidebar-highlight: 0 0% 20%;
+  --sidebar-ring: 0 0% 45%;
+  --selection: 0 0% 88%;
+  --sidebar-selection: 0 0% 87%;
+  --status-info: 0 0% 30%;
+  --background: 0 0% 99%;
+  --card: 0 0% 96%;
+  --sidebar-background: 0 0% 96.5%;
+  --sidebar-hover: 0 0% 92%;
+  --border: 0 0% 88%;
+  --sidebar-border: 0 0% 86%;
+  --muted: 0 0% 92%;
+  --muted-foreground: 0 0% 44%;
+  --hover: 0 0% 94%;
+  --input: 0 0% 90%;
+  --tab-bar: 0 0% 99%;
+  --tab-active: 0 0% 99%;
+  --tab-inactive: 0 0% 96%;
+  --tab-border: 0 0% 92%;
+  --bottom-bar: 0 0% 99%;
+  --input-field: 0 0% 99%;
+}
+
+.dark .home .lody-app-preview,
+.dark .marketing-shell .lody-app-preview {
+  --background: 0 0% 6.2%;
+  --card: 0 0% 8.6%;
+  --popover: 0 0% 9.5%;
+  --composer: 0 0% 6.2%;
+  --primary: 0 0% 92%;
+  --primary-foreground: 0 0% 6%;
+  --highlight: 0 0% 85%;
+  --ring: 0 0% 60%;
+  --secondary: 0 0% 12%;
+  --muted: 0 0% 7%;
+  --muted-foreground: 0 0% 60%;
+  --hover: 0 0% 10.5%;
+  --selection: 0 0% 15%;
+  --selection-foreground: 0 0% 96%;
+  --border: 0 0% 14%;
+  --input: 0 0% 10%;
+  --input-field: 0 0% 10%;
+  --sidebar-background: 0 0% 4.6%;
+  --sidebar-primary: 0 0% 92%;
+  --sidebar-highlight: 0 0% 85%;
+  --sidebar-hover: 0 0% 11%;
+  --sidebar-selection: 0 0% 14%;
+  --sidebar-selection-foreground: 0 0% 96%;
+  --sidebar-border: 0 0% 12%;
+  --sidebar-ring: 0 0% 60%;
+  --status-info: 0 0% 75%;
+  --tab-bar: 0 0% 6.2%;
+  --tab-active: 0 0% 8.6%;
+  --tab-inactive: 0 0% 6.2%;
+  --tab-border: 0 0% 6.2%;
+  --bottom-bar: 0 0% 6.2%;
 }
 
 /* Landing preview conversation scroller: keep scroll-pro behavior, but make
@@ -510,123 +549,36 @@
   outline-offset: 2px;
 }
 
-/* Desktop demos (worktree / diff / design): fixed design canvas 1120×760.
-   On roomy desktops the stage is that size and the shell is fluid. On phone,
-   tablet, and short laptops the stage fills the reveal slot and the shell is
-   contain-scaled so letterbox gutters stay transparent (point cloud shows
-   through) and the middle of the app is never cropped at rest. */
+/* Product stage. The desktop replica is laid out at no less than its 1120×760
+   design size and scaled down into `.home-stage__viewport` (a size container);
+   wider viewports give it more room at scale 1. The phone is a 372×760 canvas
+   fitted the same way. */
 .landing-app-preview-stage {
-  --ld-design-w: 1120px;
-  --ld-design-h: 760px;
   position: relative;
   width: 100%;
-  max-width: 100%;
-  height: var(--ld-design-h);
+  height: 100%;
   overflow: hidden;
 }
 
 .landing-desktop-demo-shell {
-  width: 100%;
-  height: 100%;
+  --ld-s: min(1, calc(100cqw / 1120px), calc(100cqh / 760px));
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc(100cqw / var(--ld-s));
+  height: calc(100cqh / var(--ld-s));
+  transform: scale(var(--ld-s));
+  transform-origin: top left;
+  background: hsl(var(--background));
 }
 
-/*
- * Compact stage breakpoint — keep in sync with underwater.css
- * `@media (max-width: 1200px), (max-height: 960px)`.
- * ~1000px-wide laptops and short viewports cannot host 1120×760 + chrome.
- */
-@media (max-width: 1200px), (max-height: 960px) {
-  /*
-   * Playback chrome: no card fill / border / shadow — the whole vertical slot
-   * is the play area; letterbox gutters must show the underwater scene, not a
-   * solid --background slab.
-   */
-  .lody-app-preview.landing-app-preview--stage-demo {
-    display: flex;
-    flex: 1 1 auto;
-    flex-direction: column;
-    align-items: stretch;
-    width: 100%;
-    height: 100%;
-    min-height: 0;
-    max-width: 100%;
-    background: transparent !important;
-    border-color: transparent !important;
-    box-shadow: none !important;
-    border-radius: 0 !important;
-  }
-
-  /* Full slot = play area (not a smaller AR-boxed rect floating mid-card). */
-  .lody-app-preview.landing-app-preview--stage-demo .landing-app-preview-stage,
-  .landing-app-preview-stage {
-    container-type: size;
-    flex: 1 1 auto;
-    position: relative;
-    width: 100%;
-    height: 100%;
-    min-width: 0;
-    min-height: 0;
-    max-width: none;
-    max-height: none;
-    overflow: hidden;
-    background: transparent !important;
-  }
-
-  /*
-   * Contain scale: fit 1120×760 fully inside the stage (no crop) and center the
-   * letterbox on both axes.
-   *
-   * Divisors MUST be lengths (`1120px`, not unitless `1120`): length/length
-   * yields a unitless number for `scale()`. length/number stays a length and
-   * invalidates the whole `transform` (computed as none) — which used to make
-   * tablet / ~1000px viewports clip instead of contain-scale.
-   */
-  .landing-desktop-demo-shell {
-    --ld-base-s: min(calc(100cqw / 1120px), calc(100cqh / 760px));
-    /* Center letterbox: (stage - design·s) / 2 on each axis. */
-    --ld-tx: calc((100cqw - 1120px * var(--ld-base-s)) / 2);
-    --ld-ty: calc((100cqh - 760px * var(--ld-base-s)) / 2);
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: var(--ld-design-w);
-    height: var(--ld-design-h);
-    transform: translate(var(--ld-tx), var(--ld-ty)) scale(var(--ld-base-s));
-    transform-origin: top left;
-    transition: transform 0.85s cubic-bezier(0.22, 0.61, 0.36, 1);
-    will-change: transform;
-    /* Shell paint is the app chrome only — no outer fill. */
-    background: transparent;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .landing-desktop-demo-shell {
-      transition: none;
-    }
-  }
-}
-
-/* ---- Landing phone stage (feature-tab mobile demo) -------------------------
-   Design canvas is ~372×760 (same height as the desktop 1120×760 stage). Desktop
-   keeps that size; on short/narrow viewports the stage is fitted into the
-   reveal-frame container (container query units) while preserving aspect ratio,
-   and the design canvas is transform-scaled into the fitted box so chrome + UI
-   stay pixel-consistent. */
 .landing-phone-stage {
-  --lp-scale: 1;
+  --lp-fit: min(var(--lp-phone-w), 100cqw, calc(100cqh * var(--lp-phone-ar, 0.489)));
+  --lp-scale: calc(var(--lp-fit) / var(--lp-phone-w));
   position: relative;
+  width: var(--lp-fit);
+  height: calc(var(--lp-fit) / var(--lp-phone-ar, 0.489));
   overflow: hidden;
-}
-
-/* Desktop morph: full-width shell → design-size phone. */
-.landing-phone-stage--wide {
-  width: 100%;
-  height: var(--lp-phone-h);
-}
-
-.landing-phone-stage--narrowed {
-  width: var(--lp-phone-w);
-  height: var(--lp-phone-h);
 }
 
 .landing-phone-stage__device {
@@ -636,10 +588,6 @@
   transform: translateX(-50%) scale(var(--lp-scale));
   transform-origin: top center;
 }
-
-/* Phone-slot fitting lives under the compact-stage media query with the reveal
-   layout — see underwater.css (`max-width: 1200px` / `max-height: 960px`;
-   `.underwater-reveal__frame` becomes a size container). */
 
 /* Root scrolling drives docs page height.
    Rejected: scrollbar-gutter keeps a permanent gutter, so content is still narrower. */
@@ -653,97 +601,76 @@ body::-webkit-scrollbar {
   height: 0;
 }
 
+/* Public-site marketing palette: layered neutral grays, no hue. Every marketing
+   surface (landing, pricing, download, changelog, legal) and the blog shell read
+   these `--landing-*` channels; blog.css remaps them onto the reading palette. */
 html.lody-landing,
+.home,
 .landing-page-root,
 .download-page,
 .lody-blog-shell,
-.lody-changelog-shell {
+.lody-changelog-shell,
+.marketing-shell {
   color-scheme: light;
-  --landing-bg: 0 0% 100%;
-  --landing-ink: 0 0% 10%;
-  --landing-ink-muted: 215 16% 38%;
-  --landing-border: 214 32% 91%;
+  --landing-bg: 0 0% 98.6%;
+  --landing-ink: 0 0% 7%;
+  --landing-ink-muted: 0 0% 36%;
+  --landing-ink-faint: 0 0% 55%;
+  --landing-border: 0 0% 88%;
+  --landing-border-strong: 0 0% 79%;
   --landing-surface-1: 0 0% 100%;
-  --landing-surface-2: 210 40% 98%;
-  --landing-surface-3: 210 40% 96%;
-  --landing-surface-4: 214 50% 97%;
-  --landing-surface-5: 216 50% 98%;
-  --landing-primary: 217 91% 60%;
-  --landing-primary-contrast: 0 0% 100%;
-  --landing-glow-1: 217 91% 60%;
-  --landing-glow-2: 199 89% 48%;
-  --landing-shadow: 0 32px 80px hsl(0 0% 0% / 0.12);
-  --landing-shadow-soft: 0 18px 36px hsl(0 0% 0% / 0.12);
-  --landing-shadow-button: 0 20px 40px hsl(217 91% 60% / 0.25);
-  --landing-hero-sun-opacity: 0.52;
-  --landing-hero-caustics-opacity: 0.24;
-  --landing-hero-sun-blend-mode: multiply;
-  --landing-hero-caustics-blend-mode: soft-light;
+  --landing-surface-2: 0 0% 96.6%;
+  --landing-surface-3: 0 0% 93.5%;
+  --landing-surface-4: 0 0% 95%;
+  --landing-surface-5: 0 0% 97.5%;
+  --landing-primary: 0 0% 8%;
+  --landing-primary-contrast: 0 0% 98%;
+  --landing-glow: 0 0% 0%;
+  --landing-glow-strength: 0.06;
+  --landing-dot: 0 0% 0%;
+  --landing-dot-alpha: 0.14;
+  --landing-glow-1: 0 0% 20%;
+  --landing-glow-2: 0 0% 40%;
+  --landing-shadow: 0 24px 60px hsl(0 0% 0% / 0.08);
+  --landing-shadow-soft: 0 12px 28px hsl(0 0% 0% / 0.06);
+  --landing-shadow-button: none;
 }
 
 html.lody-landing.dark,
+.dark .home,
 .dark .landing-page-root,
 .dark .download-page,
 .dark .lody-blog-shell,
-.dark .lody-changelog-shell {
+.dark .lody-changelog-shell,
+.dark .marketing-shell {
   color-scheme: dark;
-  --landing-bg: 222 55% 9.6%;
-  --landing-ink: 210 40% 96%;
-  --landing-ink-muted: 216 18% 70%;
-  --landing-border: 220 32% 18%;
-  --landing-surface-1: 222 55% 9.6%;
-  --landing-surface-2: 220 54% 11.5%;
-  --landing-surface-3: 222 40% 16%;
-  --landing-surface-4: 219 80% 7%;
-  --landing-surface-5: 218 70% 12%;
-  --landing-primary: 210 90% 62%;
-  --landing-primary-contrast: 220 50% 12%;
-  --landing-glow-1: 210 90% 62%;
-  --landing-glow-2: 197 85% 58%;
-  --landing-shadow: 0 32px 80px hsl(0 0% 0% / 0.6);
-  --landing-shadow-soft: 0 18px 36px hsl(0 0% 0% / 0.45);
-  --landing-shadow-button: 0 20px 40px hsl(210 90% 62% / 0.35);
-  --landing-hero-sun-opacity: 0.52;
-  --landing-hero-caustics-opacity: 0.22;
-  --landing-hero-sun-blend-mode: screen;
-  --landing-hero-caustics-blend-mode: screen;
-}
-
-/* Marketing surfaces (price / download / changelog) always use the homepage
-   abyss brand — higher specificity than the generic landing-page-root tokens. */
-.landing-page-root.marketing-shell,
-.download-page.marketing-shell,
-.lody-changelog-shell.marketing-shell,
-.cl-shell.marketing-shell {
-  color-scheme: dark;
-  /* Let MarketingAtmosphere own the field (not a flat solid). */
-  background: transparent;
-  background-color: transparent;
-}
-
-/* While a marketing page is mounted, body matches atmosphere theme. */
-html.marketing-atmosphere-active body {
-  background-color: rgb(158, 199, 234);
-}
-
-html.marketing-atmosphere-active.dark body,
-html.dark.marketing-atmosphere-active body {
-  background-color: rgb(7, 24, 43);
+  --landing-bg: 0 0% 3.6%;
+  --landing-ink: 0 0% 95%;
+  --landing-ink-muted: 0 0% 62%;
+  --landing-ink-faint: 0 0% 42%;
+  --landing-border: 0 0% 14%;
+  --landing-border-strong: 0 0% 22%;
+  --landing-surface-1: 0 0% 5.6%;
+  --landing-surface-2: 0 0% 7.6%;
+  --landing-surface-3: 0 0% 10.5%;
+  --landing-surface-4: 0 0% 4.6%;
+  --landing-surface-5: 0 0% 8.6%;
+  --landing-primary: 0 0% 95%;
+  --landing-primary-contrast: 0 0% 5%;
+  --landing-glow: 0 0% 100%;
+  --landing-glow-strength: 0.09;
+  --landing-dot: 0 0% 100%;
+  --landing-dot-alpha: 0.13;
+  --landing-glow-1: 0 0% 85%;
+  --landing-glow-2: 0 0% 65%;
+  --landing-shadow: 0 24px 60px hsl(0 0% 0% / 0.55);
+  --landing-shadow-soft: 0 12px 28px hsl(0 0% 0% / 0.4);
+  --landing-shadow-button: none;
 }
 
 html.lody-landing body {
   background-color: hsl(var(--landing-bg));
   overflow-x: clip;
-}
-
-/* Landing: clamp rubber-band past the footer; demo shells must not inflate height. */
-html.underwater-landing-page {
-  overscroll-behavior-y: none;
-}
-
-html.underwater-landing-page body {
-  overflow-x: clip;
-  overscroll-behavior-y: none;
 }
 
 body {

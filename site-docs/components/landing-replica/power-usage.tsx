@@ -532,7 +532,7 @@ function UsageWeekMatrix({
                       style={{ height: WEEK_ROW_PX }}
                       onClick={(event) => onToggleDay(dayStartMs, cellMs, event.currentTarget)}
                     >
-                      {/* `.uw-power__demo--manual-scroll [role='gridcell'] > span.rounded-full`
+                      {/* `.home-power__demo [role='gridcell'] > span.rounded-full`
                           keeps these circular once the 24 tracks get narrower than the dot. */}
                       <span
                         aria-hidden="true"

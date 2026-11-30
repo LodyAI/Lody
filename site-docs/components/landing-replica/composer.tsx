@@ -9,8 +9,8 @@ import { ConversationColumn } from './chat-stream';
    selector triggers around them (triggers live in ./composer-controls).
    Sources: chat/chat-composer.tsx, chat/web-chat-landing-screen.tsx and
    chat/visual-annotation-reference-chip.tsx. Only the closed/resting states the
-   landing demos show are carried; menus, hover-only affordances and keyboard
-   handling are dropped. */
+   landing stage reaches are carried; menus and hover-only affordances are
+   dropped. Typing and Enter-to-send work when the host passes handlers. */
 
 export type ReplicaComposerVariant = 'landing' | 'session' | 'mobile-session' | 'mobile-sheet';
 
@@ -111,7 +111,7 @@ const BOX_CLASS =
 
 export type ReplicaComposerProps = {
   variant: ReplicaComposerVariant;
-  /** Controlled prompt text; ghost scripts type by updating this. */
+  /** Controlled prompt text. */
   value: string;
   /** Defaults to the copy the app shows for the variant in `locale`. */
   placeholder?: string;
@@ -126,6 +126,10 @@ export type ReplicaComposerProps = {
   /** Show the "+" attachment trigger (the landing currently wires none). */
   showAttachmentButton?: boolean;
   locale: ReplicaLocale;
+  /** Makes the textarea editable (otherwise it is a read-only display). */
+  onChange?: (value: string) => void;
+  /** Enter (without Shift, outside IME composition) submits, like the app. */
+  onSubmit?: () => void;
 };
 
 export function ReplicaComposer({
@@ -138,6 +142,8 @@ export function ReplicaComposer({
   annotations = [],
   showAttachmentButton = false,
   locale,
+  onChange,
+  onSubmit,
 }: ReplicaComposerProps) {
   const config = VARIANT_CONFIG[variant];
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -178,8 +184,21 @@ export function ReplicaComposer({
           <textarea
             ref={textareaRef}
             id={config.id}
-            readOnly
+            readOnly={!onChange}
             value={value}
+            onChange={onChange ? (event) => onChange(event.target.value) : undefined}
+            onKeyDown={
+              onSubmit
+                ? (event) => {
+                    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) {
+                      return;
+                    }
+                    event.preventDefault();
+                    onSubmit();
+                  }
+                : undefined
+            }
+            data-interactive={onChange ? '' : undefined}
             rows={config.rows}
             placeholder={placeholder ?? DEFAULT_PLACEHOLDER[variant][locale]}
             className={cn(TEXTAREA_CLASS, config.mobile ? 'min-h-[24px]' : 'min-h-[48px]')}
@@ -227,9 +246,11 @@ const SEND_CLASS: Record<ReplicaComposerVariant, string> = {
 export function ReplicaSendButton({
   variant,
   disabled,
+  onClick,
 }: {
   variant: ReplicaComposerVariant;
   disabled: boolean;
+  onClick?: () => void;
 }) {
   const large = variant === 'mobile-session' || variant === 'mobile-sheet';
   return (
@@ -239,6 +260,8 @@ export function ReplicaSendButton({
       disabled={disabled}
       aria-label="Send"
       className={SEND_CLASS[variant]}
+      onClick={onClick}
+      data-interactive={onClick ? '' : undefined}
     >
       <ArrowUp className={large ? 'h-5 w-5' : 'h-4 w-4'} />
     </Button>

@@ -12,7 +12,6 @@ builds to `site-docs/out/client`. Binding rules live in
 | `app/`        | CSS only: reading theme, landing, pricing                   | [`app/AGENTS.md`](app/AGENTS.md)               |
 | `components/` | Landing, marketing, and product-replica React components    | [`components/AGENTS.md`](components/AGENTS.md) |
 | `content/`    | MDX SSOT for docs, blog, changelog, legal                   | [`content/AGENTS.md`](content/AGENTS.md)       |
-| `context/`    | Landing demo sequencing and screenshot notes                | —                                              |
 | `lib/`        | Server-only content lookups, metadata, browser-safe helpers | [`lib/AGENTS.md`](lib/AGENTS.md)               |
 | `public/`     | Static assets, `.well-known/`, generated SEO files          | [`public/AGENTS.md`](public/AGENTS.md)         |
 | `scripts/`    | Path enumeration and SEO/content generators                 | [`scripts/AGENTS.md`](scripts/AGENTS.md)       |
@@ -27,18 +26,17 @@ builds to `site-docs/out/client`. Binding rules live in
 - `components/landing-hero-download.tsx` and `components/landing-cta-section.tsx` —
   platform-aware download and Web App links on the landing page; unknown platforms
   link to all downloads.
-- `components/underwater-experience.tsx` — hero, in-flow product stage, and the
-  post-demo stack (free scroll; no wheel lock). Styles in `app/underwater.css`.
-- `components/underwater-background.tsx` — the three.js point-cloud scene and
-  desktop cursor interaction.
-- `components/landing-feature-tabs.tsx` — the onboarding indicator above the app
-  (`.underwater-tabs`) with auto-advancing progress bars.
-- `components/landing-app-preview.tsx` — the product stage: scripted ghost-cursor
-  demos and their state, rendered with the replica below.
-- `components/landing-replica/` — display-only replicas of the app's shell,
-  conversation, composer, diff, browser, mobile, and usage/PR views. They take demo
-  data as props and import nothing from the app; `scripts/app-boundary.mjs` checks
-  that in `test`.
+- `components/home-experience.tsx` — hero, product stage (device switch + lazy
+  replica), feature sections and CTA, plus the shared hover-glow and in-view hooks.
+  Styles in `app/home.css`.
+- `components/ascii-jellyfish.tsx` — the hero's Canvas2D ASCII rendering of the
+  Lody mark (`components/lody-mark-path.ts`), over a CSS dot-silhouette fallback.
+- `components/landing-app-preview.tsx` — the interactive product stage: visitor-driven
+  replica state, canned responses, and the inert pass for unwired controls.
+- `components/landing-replica/` — replicas of the app's shell, conversation,
+  composer, diff, browser, mobile, and usage/PR views. They take demo data and
+  optional handlers as props and import nothing from the app;
+  `scripts/app-boundary.mjs` checks that in `test`.
 - `content/docs/` — public docs grouped by reader path; only parenthesized virtual
   groups move, so published URLs stay stable
   ([decision](../.agents/notes/implemented/feature/2026-10-01-docs-information-architecture.md)).
@@ -51,27 +49,22 @@ builds to `site-docs/out/client`. Binding rules live in
   goals, quota, usage, and notification chrome. They reuse the landing replica's
   primitives and `.lody-app-preview` token scope, take synthetic mock data plus a
   locale, and never import the app or real user content.
-- `components/landing-preview-data.ts` — demo copy, session rows, the scripted
+- `components/landing-preview-data.ts` — demo copy, session rows, the canned
   conversations, and the mock diff.
-- `components/marketing-atmosphere.tsx` — the shared marketing ambient field,
-  hosted once by `components/site-root-provider.tsx`; its GLSL (single-pass and
-  split field, temporal blend) is in `components/marketing-atmosphere-shaders.ts`.
 - `components/pricing-page.tsx` — pricing table, plans, and FAQ.
 
-Demo sequencing and screenshot notes live in
-[context/landing-demos.md](context/landing-demos.md). Measurements, history, and
+Measurements, history, and
 the product replica's recorded shape are in
 [landing and marketing internals](../.agents/docs/site-landing-and-marketing.md).
 
 ## Changing landing visuals
 
-Edit `components/underwater-background.tsx` (scene/shaders) and
-`app/underwater.css` (layout/legibility); copy and CTA live in
-`components/landing.tsx`. Every scene knob lives in one `PARAMS` object, and
-`DEFAULT_PARAMS` is the shipped look. Open any page with `?tune` for a live slider
-panel, then bake copied values into `DEFAULT_PARAMS`. Verify with
-`pnpm --filter @lody/site-docs build` and a screenshot; WebGL renders in headless
-Chromium. There is no second legacy site tree.
+Palette channels are in `app/global.css`, shared primitives in `app/site-theme.css`,
+landing layout in `app/home.css`, and copy in `components/landing-copy.ts`. The
+first screen is duplicated in `app/landing-first-paint.css`; change both together.
+ASCII mark density, glyph ramp and frame rate are constants at the top of
+`components/ascii-jellyfish.tsx`. Verify with `pnpm --filter @lody/site-docs build`
+and screenshots in both themes at desktop and phone widths.
 
 ## Local development
 

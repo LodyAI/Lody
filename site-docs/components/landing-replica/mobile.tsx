@@ -32,8 +32,7 @@ import type { ReplicaLocale, ReplicaPrStatus } from './types';
 
 // ---- Copy ----------------------------------------------------------------------
 
-/* Values match the landing's `copy[locale].mobile` / `contextSwitch` / selector
-   tables, so ghost-cursor selectors built from either source agree. */
+/* Values match the app's `copy[locale].mobile` / `contextSwitch` / selector tables. */
 export const MOBILE_LABELS = {
   en: {
     chatTab: 'Chat',
@@ -189,18 +188,6 @@ export const MOBILE_LABELS = {
   },
 } as const satisfies Record<ReplicaLocale, Record<string, string>>;
 
-/** aria-label of the home tab bar's new-chat FAB — the ghost script clicks it. */
-export const MOBILE_NEW_CHAT_LABEL: Record<ReplicaLocale, string> = {
-  en: MOBILE_LABELS.en.newChat,
-  zh: MOBILE_LABELS.zh.newChat,
-  'zh-hant': MOBILE_LABELS['zh-hant'].newChat,
-  ja: MOBILE_LABELS.ja.newChat,
-  ko: MOBILE_LABELS.ko.newChat,
-  es: MOBILE_LABELS.es.newChat,
-  fr: MOBILE_LABELS.fr.newChat,
-  ru: MOBILE_LABELS.ru.newChat,
-};
-
 // ---- Demo data -------------------------------------------------------------------
 
 /** One row of the home "all chats" list (`ConversationRow`, flat, not pinned). */
@@ -340,11 +327,13 @@ export function ReplicaGlassIconButton({
   children,
   className,
   discSize = 36,
+  onClick,
 }: {
   label: string;
   children: ReactNode;
   className?: string;
   discSize?: number;
+  onClick?: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -382,6 +371,8 @@ export function ReplicaGlassIconButton({
       ref={buttonRef}
       type="button"
       aria-label={label}
+      onClick={onClick}
+      data-interactive={onClick ? '' : undefined}
       className={cn(
         'group relative inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
         'text-[#1c1c1e] dark:text-foreground/90',
@@ -445,11 +436,13 @@ export function ReplicaMobileSessionHeader({
   projectLabel,
   projectKind,
   locale,
+  onBack,
 }: {
   title: string;
   projectLabel: string | null;
   projectKind: 'local' | 'github' | null;
   locale: ReplicaLocale;
+  onBack?: () => void;
 }) {
   const labels = MOBILE_LABELS[locale];
   const primary = title || projectLabel || '';
@@ -460,7 +453,7 @@ export function ReplicaMobileSessionHeader({
       style={{ height: MOBILE_SESSION_HEADER_INSET, paddingTop: 'var(--safe-area-top, 0px)' }}
     >
       <div className="mr-2 shrink-0">
-        <ReplicaGlassIconButton label={labels.back} className="-ml-1">
+        <ReplicaGlassIconButton label={labels.back} className="-ml-1" onClick={onBack}>
           <ChevronLeft className="h-5 w-5 text-current" strokeWidth={1.75} />
         </ReplicaGlassIconButton>
       </div>

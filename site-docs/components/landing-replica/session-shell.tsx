@@ -231,16 +231,20 @@ export function ReplicaSessionTabBar({
 export function ReplicaPanelToggle({
   locale,
   panelOpen,
+  onToggle,
 }: {
   locale: ReplicaLocale;
   panelOpen: boolean;
+  onToggle?: () => void;
 }) {
   const copy = SHELL_COPY[locale];
   return (
     <Button
       variant="ghost"
       size="icon"
-      tabIndex={-1}
+      tabIndex={onToggle ? undefined : -1}
+      onClick={onToggle}
+      data-interactive={onToggle ? '' : undefined}
       data-demo="toggle-panel"
       aria-label={panelOpen ? copy.hidePanel : copy.showPanel}
       className={cn('h-7 w-7 shrink-0 text-muted-foreground', !panelOpen && 'mr-[9px]')}
@@ -254,9 +258,11 @@ export function ReplicaPanelToggle({
 export function ReplicaSessionToolbar({
   locale,
   panelOpen,
+  onTogglePanel,
 }: {
   locale: ReplicaLocale;
   panelOpen: boolean;
+  onTogglePanel?: () => void;
 }) {
   const copy = SHELL_COPY[locale];
   return (
@@ -279,7 +285,9 @@ export function ReplicaSessionToolbar({
       >
         <Ellipsis className="h-4 w-4" />
       </Button>
-      {panelOpen ? null : <ReplicaPanelToggle locale={locale} panelOpen={false} />}
+      {panelOpen ? null : (
+        <ReplicaPanelToggle locale={locale} panelOpen={false} onToggle={onTogglePanel} />
+      )}
     </div>
   );
 }
@@ -298,11 +306,10 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * `DesktopSessionDetailLayout` without react-resizable-panels. The ghost demo
- * drags the handle with synthetic events: `pointerdown` on the handle, then
- * bubbling `pointermove`/`pointerup` on `document.body`, so the drag listens on
- * `window`. Sizes are percentages of the group, like the library's, and the
- * layout is not persisted (the landing remounts it per demo).
+ * `DesktopSessionDetailLayout` without react-resizable-panels. A drag starts on
+ * a primary `pointerdown` within the handle's hit margin and follows
+ * `pointermove`/`pointerup` on `window`. Sizes are percentages of the group,
+ * like the library's, and the layout is not persisted.
  */
 export function ReplicaSessionLayout({
   topBar,
@@ -342,14 +349,16 @@ export function ReplicaSessionLayout({
         event.clientY <= rect.bottom
       );
     };
-    // Only the ghost's synthetic events paint hover: the real pointer never
-    // reaches the inert frame, and skipping it avoids a layout read per mousemove.
+    // Hover is only resolved while the pointer is over the split, so the
+    // page-wide listener costs no layout read elsewhere on the landing.
     const syncHover = (event: PointerEvent) => {
-      if (event.isTrusted) return;
-      setHandleState(openRef.current && isOverHandle(event) ? 'hover' : 'inactive');
+      const inside = event.target instanceof Node && group.contains(event.target);
+      const next = inside && openRef.current && isOverHandle(event) ? 'hover' : 'inactive';
+      setHandleState((current) => (current === next ? current : next));
     };
     const onHandleDown = (event: PointerEvent) => {
       if (!openRef.current || !event.isPrimary || (event.buttons & 1) === 0) return;
+      if (!isOverHandle(event)) return;
       event.preventDefault();
       event.stopPropagation();
       // Screen-space width: the landing stage is CSS-scaled, and clientX deltas
@@ -380,17 +389,17 @@ export function ReplicaSessionLayout({
       syncHover(event);
     };
     const onDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !group.contains(event.target)) return;
+      onHandleDown(event);
       if (!drag) syncHover(event);
     };
 
-    handle.addEventListener('pointerdown', onHandleDown);
-    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     return () => {
-      handle.removeEventListener('pointerdown', onHandleDown);
-      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -410,7 +419,10 @@ export function ReplicaSessionLayout({
         ref={groupRef}
         data-slot="resizable-panel-group"
         data-panel-group-direction="horizontal"
-        className="flex h-full w-full"
+        className={cn(
+          'flex h-full w-full',
+          handleState !== 'inactive' && 'cursor-col-resize select-none'
+        )}
       >
         <div
           data-slot="resizable-panel"
@@ -480,6 +492,8 @@ export type ReplicaSidePanelTab = {
   label: string;
   kind: 'files' | 'changes' | 'pr' | 'browser' | 'diff';
   closeable?: boolean;
+  /** The host renders a body for this tab, so it may be clicked. */
+  selectable?: boolean;
 };
 
 function SidePanelTabIcon({ kind }: { kind: ReplicaSidePanelTab['kind'] }) {
@@ -503,11 +517,16 @@ export function ReplicaSidePanelTabBar({
   activeTabId,
   endSlot,
   locale,
+  onSelectTab,
+  onCloseTab,
 }: {
   tabs: ReplicaSidePanelTab[];
   activeTabId: string | null;
   endSlot?: ReactNode;
   locale: ReplicaLocale;
+  /** Tabs flagged `selectable` switch the panel body when clicked. */
+  onSelectTab?: (id: string) => void;
+  onCloseTab?: (id: string) => void;
 }) {
   const copy = SHELL_COPY[locale];
   return (
@@ -516,13 +535,28 @@ export function ReplicaSidePanelTabBar({
         <div role="tablist" className="flex h-10 w-max min-w-full items-center gap-1.5">
           {tabs.map((tab) => {
             const active = tab.id === activeTabId;
+            const selectable = Boolean(onSelectTab && tab.selectable && !active);
             return (
               <div
                 key={tab.id}
                 role="tab"
                 aria-selected={active}
+                tabIndex={selectable ? 0 : undefined}
+                data-interactive={selectable ? '' : undefined}
+                onClick={selectable ? () => onSelectTab?.(tab.id) : undefined}
+                onKeyDown={
+                  selectable
+                    ? (event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          onSelectTab?.(tab.id);
+                        }
+                      }
+                    : undefined
+                }
                 className={cn(
-                  'group relative flex h-7 max-w-[180px] shrink-0 cursor-default items-center gap-1.5 rounded-md text-[0.9em] transition-colors @max-[420px]/side-tabs:max-w-[175px]',
+                  'group relative flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-md text-[0.9em] transition-colors @max-[420px]/side-tabs:max-w-[175px]',
+                  selectable ? 'cursor-pointer hover:bg-foreground/[0.06]' : 'cursor-default',
                   tab.closeable ? 'px-3' : 'px-2',
                   active ? TAB_PILL_ACTIVE_CLASS : TAB_PILL_INACTIVE_CLASS
                 )}
@@ -538,7 +572,16 @@ export function ReplicaSidePanelTabBar({
                 {tab.closeable ? (
                   <button
                     type="button"
-                    tabIndex={-1}
+                    tabIndex={onCloseTab ? undefined : -1}
+                    data-interactive={onCloseTab ? '' : undefined}
+                    onClick={
+                      onCloseTab
+                        ? (event) => {
+                            event.stopPropagation();
+                            onCloseTab(tab.id);
+                          }
+                        : undefined
+                    }
                     aria-label={copy.closeTab(tab.label)}
                     className={cn(
                       'ml-auto shrink-0 rounded-sm p-0.5 transition-[opacity,background-color,color]',
@@ -622,6 +665,9 @@ export type ReplicaSessionInfoBarProps = {
   locale: ReplicaLocale;
   /** `mobile` = `MobileSessionView`'s bar: lifted over the drawer's edge-back strip, no PR/diff controls. */
   variant: 'desktop' | 'mobile';
+  onOpenBrowser?: () => void;
+  /** The ±diff summary opens the Changes panel. */
+  onOpenChanges?: () => void;
 };
 
 /**
@@ -639,6 +685,8 @@ export function ReplicaSessionInfoBar({
   showBrowserAction,
   locale,
   variant,
+  onOpenBrowser,
+  onOpenChanges,
 }: ReplicaSessionInfoBarProps) {
   const copy = SHELL_COPY[locale];
   const isDesktop = variant === 'desktop';
@@ -713,10 +761,12 @@ export function ReplicaSessionInfoBar({
       {hasDiff ? (
         <button
           type="button"
-          tabIndex={-1}
+          tabIndex={onOpenChanges ? undefined : -1}
           disabled={!isDesktop}
+          onClick={onOpenChanges}
+          data-interactive={onOpenChanges ? '' : undefined}
           aria-label={copy.allChanges}
-          className="-mx-1 flex h-6 shrink-0 items-center gap-1 rounded-md px-1 tabular-nums transition-colors disabled:pointer-events-none"
+          className="-mx-1 flex h-6 shrink-0 items-center gap-1 rounded-md px-1 tabular-nums transition-colors hover:bg-foreground/[0.06] disabled:pointer-events-none"
         >
           <span className="text-code-added">+{diffStat.add}</span>
           <span className="text-code-removed">−{diffStat.del}</span>
@@ -730,13 +780,17 @@ export function ReplicaSessionInfoBar({
       <div className="mx-auto w-full max-w-[46rem] px-[14px] sm:px-[18px]">
         <div className="@container flex h-8 w-full min-w-0 select-none items-center gap-1.5 rounded-lg border-[0.5px] border-foreground/[0.10] bg-[hsl(var(--composer))] px-2.5 text-xs shadow-[0_0.5px_1px_1px_rgba(0,0,0,0.04)] dark:border-input-border/45 dark:bg-input/70 dark:shadow-none">
           {showBrowserAction ? (
-            // The ghost demo targets `button[aria-label="Browser"]` in every locale.
             <button
               type="button"
-              tabIndex={-1}
-              aria-label="Browser"
+              tabIndex={onOpenBrowser ? undefined : -1}
+              onClick={onOpenBrowser}
+              data-interactive={onOpenBrowser ? '' : undefined}
+              aria-label={copy.browser}
               title={copy.browser}
-              className={cn(CHIP_BUTTON_CLASS, 'text-emerald-600 dark:text-emerald-400')}
+              className={cn(
+                CHIP_BUTTON_CLASS,
+                'text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400'
+              )}
             >
               <MonitorPlay className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             </button>

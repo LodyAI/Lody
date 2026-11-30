@@ -18,10 +18,8 @@ import {
   SITE_URL,
   siteHref,
 } from '../lib/site-url.mjs';
-import { OptionalEnhancement } from './optional-enhancement';
 import { CookieConsentBanner } from './cookie-consent-banner';
 import { DocsSearchDialog } from './docs-search-dialog';
-import { MarketingAtmosphereHost } from './marketing-atmosphere';
 
 const locales = SITE_LOCALES.map((locale) => ({
   locale,
@@ -203,10 +201,6 @@ export function SiteRootProvider({ children }: { children: ReactNode }) {
         },
       }}
     >
-      {/* Shared WebGL field for price / download / changelog — one compile per session. */}
-      <OptionalEnhancement>
-        <MarketingAtmosphereHost />
-      </OptionalEnhancement>
       {children}
       <CookieConsentBanner locale={locale} />
     </RootProvider>

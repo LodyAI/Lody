@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react';
+import { useId, type KeyboardEvent, type ReactNode } from 'react';
 import {
   Archive,
   Check,
@@ -269,12 +269,15 @@ function SessionListRowView({
   kind,
   selected,
   mergeableLabel,
+  select,
 }: {
   row: ReplicaSessionRow;
   kind: 'chat' | 'repo';
   selected: boolean;
   mergeableLabel: string;
+  select?: ReplicaSidebarSelect;
 }) {
+  const interaction = rowInteraction(select, row.id);
   const hasPr = Boolean(row.prUrl || row.prNumber);
   const prStatus = row.prStatus ?? 'open';
   const showMergeablePill =
@@ -310,9 +313,13 @@ function SessionListRowView({
     <div
       aria-current={selected ? 'page' : undefined}
       data-sidebar-session-id={row.id}
+      {...interaction}
       className={cn(
-        'group relative w-full cursor-pointer rounded-md border border-transparent bg-transparent px-2 py-1 text-left',
-        selected && 'bg-sidebar-selection text-sidebar-selection-foreground'
+        'group relative w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-left',
+        interaction.onClick ? 'cursor-pointer' : 'cursor-default',
+        selected
+          ? 'bg-sidebar-selection text-sidebar-selection-foreground'
+          : interaction.onClick && 'hover:bg-sidebar-hover'
       )}
     >
       <div className="flex min-w-0 items-center gap-1.5">
@@ -342,6 +349,7 @@ function SessionGroup({
   rows,
   selectedSessionId,
   mergeableLabel,
+  select,
 }: {
   kind: 'chat' | 'repo';
   label: string;
@@ -349,13 +357,14 @@ function SessionGroup({
   rows: ReplicaSessionRow[];
   selectedSessionId: string | null;
   mergeableLabel: string;
+  select?: ReplicaSidebarSelect;
 }) {
   return (
     <div className="mb-3 flex flex-col gap-0.5 last:mb-0">
       <div className="group flex h-7 items-center">
         <div
           className={cn(
-            'relative flex h-7 w-full min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded-md border border-transparent bg-transparent px-2 text-left transition-colors',
+            'relative flex h-7 w-full min-w-0 flex-1 cursor-default select-none items-center gap-1 rounded-md border border-transparent bg-transparent px-2 text-left transition-colors',
             kind === 'repo'
               ? 'text-[0.9em] font-normal text-sidebar-foreground dark:text-sidebar-foreground/75'
               : 'text-[0.9em] font-medium text-sidebar-foreground-muted'
@@ -385,6 +394,7 @@ function SessionGroup({
             kind={kind}
             selected={row.id === selectedSessionId}
             mergeableLabel={mergeableLabel}
+            select={select}
           />
         ))}
       </div>
@@ -397,15 +407,17 @@ function LocalProjectGroup({
   name,
   sessions,
   selectedSessionId,
+  select,
 }: {
   name: string;
   sessions: ReplicaSessionRow[];
   selectedSessionId: string | null;
+  select?: ReplicaSidebarSelect;
 }) {
   return (
     <div className="space-y-0.5">
       <div className="group flex items-center">
-        <div className="group relative flex w-full min-w-0 flex-1 cursor-pointer select-none items-center gap-2 rounded-md border border-transparent bg-transparent py-1 pl-2 pr-3 text-left text-xs font-semibold text-sidebar-foreground-muted/65">
+        <div className="group relative flex w-full min-w-0 flex-1 cursor-default select-none items-center gap-2 rounded-md border border-transparent bg-transparent py-1 pl-2 pr-3 text-left text-xs font-semibold text-sidebar-foreground-muted/65">
           <span className="relative flex h-5 w-5 shrink-0 items-center justify-center">
             <Folder className="absolute h-3.5 w-3.5 text-current opacity-80" />
           </span>
@@ -415,16 +427,19 @@ function LocalProjectGroup({
       <div className="flex flex-col gap-1">
         {sessions.map((row) => {
           const selected = row.id === selectedSessionId;
+          const interaction = rowInteraction(select, row.id);
           return (
             <div
               key={row.id}
               aria-current={selected ? 'page' : undefined}
               data-sidebar-session-id={row.id}
+              {...interaction}
               className={cn(
                 'group w-full rounded-md border border-transparent bg-transparent py-1.5 pl-2 pr-3 text-left',
+                interaction.onClick ? 'cursor-pointer' : 'cursor-default',
                 selected
                   ? 'bg-sidebar-selection text-sidebar-selection-foreground'
-                  : 'text-sidebar-foreground'
+                  : cn('text-sidebar-foreground', interaction.onClick && 'hover:bg-sidebar-hover')
               )}
             >
               <div className="flex items-start gap-2">
@@ -452,17 +467,30 @@ function LocalProjectGroup({
 
 // ---- Chrome ------------------------------------------------------------------
 
-function NavRow({ active, label, icon }: { active: boolean; label: string; icon: ReactNode }) {
+function NavRow({
+  active,
+  label,
+  icon,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  icon: ReactNode;
+  onClick?: () => void;
+}) {
   return (
     <div className="relative flex w-full items-center">
       <button
         type="button"
-        tabIndex={-1}
+        tabIndex={onClick ? undefined : -1}
+        onClick={onClick}
+        data-interactive={onClick ? '' : undefined}
         className={cn(
           'group flex w-full select-none items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[0.9em] outline-hidden transition',
           active
             ? 'bg-sidebar-selection text-sidebar-selection-foreground'
-            : 'text-sidebar-foreground dark:text-sidebar-foreground/75'
+            : 'text-sidebar-foreground dark:text-sidebar-foreground/75',
+          onClick && !active && 'hover:bg-sidebar-hover'
         )}
       >
         <span className="flex h-5 w-5 shrink-0 items-center justify-center text-current">
@@ -504,6 +532,27 @@ function FooterIconButton({ label, children }: { label: string; children: ReactN
 
 export type ReplicaSidebarProject = { name: string; sessions: ReplicaSessionRow[] };
 
+/** Optional click-through for hosts that make the sidebar interactive. */
+export type ReplicaSidebarSelect = {
+  onSelect: (id: string) => void;
+  isSelectable: (id: string) => boolean;
+};
+
+function rowInteraction(select: ReplicaSidebarSelect | undefined, id: string) {
+  if (!select?.isSelectable(id)) return {};
+  return {
+    role: 'button' as const,
+    tabIndex: 0,
+    'data-interactive': '',
+    onClick: () => select.onSelect(id),
+    onKeyDown: (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      select.onSelect(id);
+    },
+  };
+}
+
 export type ReplicaSidebarRepo = {
   repoFullName: string;
   ownerAvatarUrl: string;
@@ -522,6 +571,9 @@ export type ReplicaSidebarProps = {
   /** "New chat" nav row highlighted (chat landing visible). */
   homeActive: boolean;
   width?: number;
+  /** Interactive hosts: open a session row / return to the chat landing. */
+  select?: ReplicaSidebarSelect;
+  onHome?: () => void;
 };
 
 export function ReplicaSidebar({
@@ -534,6 +586,8 @@ export function ReplicaSidebar({
   selectedSessionId,
   homeActive,
   width = 296,
+  select,
+  onHome,
 }: ReplicaSidebarProps) {
   const copy = SIDEBAR_COPY[locale];
   const projects = demoProject ? [demoProject, ...localProjects] : localProjects;
@@ -569,6 +623,7 @@ export function ReplicaSidebar({
               active={homeActive}
               label={copy.home}
               icon={<SquarePen className="h-4 w-4" />}
+              onClick={onHome}
             />
             <NavRow active={false} label={copy.search} icon={<Search className="h-4 w-4" />} />
           </div>
@@ -593,6 +648,7 @@ export function ReplicaSidebar({
                               name={project.name}
                               sessions={project.sessions}
                               selectedSessionId={selectedSessionId}
+                              select={select}
                             />
                           ))}
                         </div>
@@ -606,6 +662,7 @@ export function ReplicaSidebar({
                           rows={chats}
                           selectedSessionId={selectedSessionId}
                           mergeableLabel={copy.mergeable}
+                          select={select}
                         />
                       </div>
                     ) : null}
@@ -632,6 +689,7 @@ export function ReplicaSidebar({
                           rows={repo.sessions}
                           selectedSessionId={selectedSessionId}
                           mergeableLabel={copy.mergeable}
+                          select={select}
                         />
                       </div>
                     ))}

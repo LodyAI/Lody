@@ -106,8 +106,6 @@
   font-family: var(--dl-mono);
   font-size: 0.78rem;
   font-weight: 600;
-  backdrop-filter: var(--mkt-panel-blur);
-  -webkit-backdrop-filter: var(--mkt-panel-blur);
 }
 
 .download-meta__version b {
@@ -186,8 +184,6 @@
   /* Same water-family panel as pricing — lower contrast vs atmosphere. */
   background: var(--mkt-panel-bg);
   box-shadow: none;
-  backdrop-filter: var(--mkt-panel-blur);
-  -webkit-backdrop-filter: var(--mkt-panel-blur);
   transition: border-color 0.18s ease;
 }
 
@@ -364,6 +360,7 @@
 }
 
 .download-page.download-page--nightly {
+  --landing-bg: 240 12% 95%;
   --landing-ink: 240 14% 18%;
   --landing-ink-muted: 240 10% 36%;
   --landing-border: 240 12% 64%;
@@ -373,6 +370,7 @@
   --mkt-panel-border-strong: hsl(245 20% 48% / 0.5);
 }
 html.dark .download-page.download-page--nightly {
+  --landing-bg: 240 10% 6%;
   --landing-ink: 240 18% 93%;
   --landing-ink-muted: 240 12% 74%;
   --landing-border: 240 12% 34%;
@@ -407,9 +405,9 @@ html.dark .download-page.download-page--nightly {
   width: fit-content;
 }
 
-html.marketing-atmosphere-active:has(.download-page--nightly) body {
-  background-color: rgb(160, 159, 173);
+html:has(.download-page--nightly) body {
+  background-color: hsl(240 12% 95%);
 }
-html.dark.marketing-atmosphere-active:has(.download-page--nightly) body {
-  background-color: rgb(26, 26, 34);
+html.dark:has(.download-page--nightly) body {
+  background-color: hsl(240 10% 6%);
 }

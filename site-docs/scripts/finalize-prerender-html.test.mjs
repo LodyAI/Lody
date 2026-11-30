@@ -60,7 +60,7 @@ const landingHtml = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="/assets/pricing-abc.css"/>
 <link rel="preload" href="/_docs-assets/logo-96.png" as="image"/>
 </head><body>
-<h1 class="underwater-hero__title">Share coding agents</h1>
+<h1 class="home-hero__title">Share coding agents</h1>
 </body></html>`;
 
 const docsHtml = `<!DOCTYPE html><html><head>
@@ -99,9 +99,9 @@ await test('page-only stylesheets are pricing and legal chunks', () => {
 });
 
 await test('landing first paint inlines critical CSS and defers every stylesheet', () => {
-  const next = finalizePrerenderHtml(landingHtml, '/* c */ .underwater-hero__title{color:red}');
+  const next = finalizePrerenderHtml(landingHtml, '/* c */ .home-hero__title{color:red}');
   assert.match(next, /data-landing-first-paint/u);
-  assert.match(next, /\.underwater-hero__title\{color:red\}/u);
+  assert.match(next, /\.home-hero__title\{color:red\}/u);
   assert.match(next, /data-lody-defer-css/u);
   assert.match(next, /data-lody-apply-css/u);
   assert.doesNotMatch(next, /onload="this\.media='all'"/u);

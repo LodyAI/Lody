@@ -1,13 +1,12 @@
 'use client';
 
-import { SiteAnchor } from '@site/components/site-anchor';
-
 /**
  * Landing — one agent runs the others.
- * Scannable claim + short use cases + a simple fan-out visual (no MCP diagram, no CLI).
+ * Scannable claim + short use cases + an ASCII session tree (no MCP diagram, no CLI).
  */
 
 import { LANDING_AGENTS } from './landing-agents.generated';
+import { LandingSectionHead } from './landing-section-head';
 
 const MARK_BY_ID = new Map(LANDING_AGENTS.map((agent) => [agent.id, agent]));
 
@@ -21,64 +20,67 @@ export type OrchestrationSectionCopy = {
 };
 
 export function LandingOrchestrationSection({ copy }: { copy: OrchestrationSectionCopy }) {
+  const last = copy.sessions.length - 1;
   return (
-    <section className="uw-orch" aria-labelledby="uw-orch-title">
-      <div className="uw-orch__inner">
-        <div className="uw-orch__layout">
-          <div className="uw-orch__copy">
-            <header className="uw-orch__header">
-              <h2 className="uw-orch__title" id="uw-orch-title">
-                {copy.title}
-              </h2>
-              <p className="uw-orch__body">{copy.body}</p>
-              {copy.docsLink ? (
-                <p className="uw-section-docs">
-                  <SiteAnchor href={copy.docsLink.href}>{copy.docsLink.label}</SiteAnchor>
-                </p>
-              ) : null}
-            </header>
-
-            <ul className="uw-orch__cases">
-              {copy.useCases.map((item) => (
-                <li key={item.title} className="uw-orch__case">
-                  <strong className="uw-orch__case-title">{item.title}</strong>
-                  <span className="uw-orch__case-body">{item.body}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <figure className="uw-orch__visual" aria-label={copy.title}>
-            <div className="uw-orch__hub">
-              <span className="uw-orch__hub-label">{copy.hubLabel}</span>
-            </div>
-            <div className="uw-orch__fan" aria-hidden="true">
-              <span className="uw-orch__fan-stem" />
-              <span className="uw-orch__fan-bar" />
-            </div>
-            <ul className="uw-orch__sessions">
-              {copy.sessions.map((session) => {
-                const mark = MARK_BY_ID.get(session.agentId);
-                return (
-                  <li key={session.task} className="uw-orch__session">
-                    <span className="uw-orch__session-mark" aria-hidden="true">
-                      {mark ? (
-                        <span
-                          className="uw-orch__session-glyph"
-                          dangerouslySetInnerHTML={{ __html: mark.svg }}
-                        />
-                      ) : null}
-                    </span>
-                    <span className="uw-orch__session-copy">
-                      <span className="uw-orch__session-task">{session.task}</span>
-                      {mark ? <span className="uw-orch__session-agent">{mark.name}</span> : null}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          </figure>
+    <section className="home-section home-orch" aria-labelledby="home-orch-title">
+      <div className="home-shell home-split">
+        <div>
+          <LandingSectionHead
+            index="03"
+            title={copy.title}
+            titleId="home-orch-title"
+            body={copy.body}
+            docsLink={copy.docsLink}
+          />
+          <ol className="home-list">
+            {copy.useCases.map((item, index) => (
+              <li key={item.title} className="home-list__item">
+                <span className="home-list__index" aria-hidden="true">
+                  {String(index + 1).padStart(2, '0')}
+                </span>
+                <span>
+                  <strong className="home-list__title">{item.title}</strong>
+                  <span className="home-list__body">{item.body}</span>
+                </span>
+              </li>
+            ))}
+          </ol>
         </div>
+
+        <figure className="home-panel home-orch__tree" aria-label={copy.title} data-glow="">
+          <div className="home-panel__bar" aria-hidden="true">
+            <span className="home-panel__dots" />
+            <span>sessions</span>
+          </div>
+          <div className="home-orch__hub">
+            <span className="home-orch__pulse" aria-hidden="true" />
+            <span>{copy.hubLabel}</span>
+          </div>
+          <ul className="home-orch__sessions">
+            {copy.sessions.map((session, index) => {
+              const mark = MARK_BY_ID.get(session.agentId);
+              return (
+                <li key={session.task} className="home-orch__session" data-last={index === last}>
+                  <span className="home-orch__branch" aria-hidden="true">
+                    {index === last ? '└──' : '├──'}
+                  </span>
+                  <span className="home-orch__task">{session.task}</span>
+                  <span className="home-orch__leader" aria-hidden="true" />
+                  {mark ? (
+                    <span className="home-orch__agent">
+                      <span
+                        className="home-orch__glyph"
+                        aria-hidden="true"
+                        dangerouslySetInnerHTML={{ __html: mark.svg }}
+                      />
+                      {mark.name}
+                    </span>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </figure>
       </div>
     </section>
   );

@@ -119,12 +119,14 @@ export function ReplicaBranchWorktreePill({
   worktree,
   showWorktree,
   locale,
+  onToggleWorktree,
 }: {
   branch: string | null;
   worktree: boolean;
   /** Local projects only; GitHub/chat contexts omit the toggle. */
   showWorktree: boolean;
   locale: ReplicaLocale;
+  onToggleWorktree?: () => void;
 }) {
   const state = worktree ? 'checked' : 'unchecked';
   return (
@@ -145,7 +147,10 @@ export function ReplicaBranchWorktreePill({
         <>
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
           <span data-demo="workdir" className="inline-flex shrink-0">
-            <label className="flex h-6 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-none bg-transparent px-2 text-xs font-normal text-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
+            <label
+              data-interactive={onToggleWorktree ? '' : undefined}
+              className="flex h-6 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-none bg-transparent px-2 text-xs font-normal text-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+            >
               <button
                 type="button"
                 role="checkbox"
@@ -153,6 +158,8 @@ export function ReplicaBranchWorktreePill({
                 aria-label="Use worktree"
                 data-state={state}
                 data-slot="checkbox"
+                data-interactive={onToggleWorktree ? '' : undefined}
+                onClick={onToggleWorktree}
                 className="peer size-3 shrink-0 rounded-[3px] border border-transparent bg-muted-foreground/15 shadow-none outline-hidden transition-shadow dark:bg-muted-foreground/15 data-[state=checked]:border-transparent data-[state=checked]:bg-muted-foreground/25 data-[state=checked]:text-foreground/80 dark:data-[state=checked]:bg-muted-foreground/25 [&_svg]:size-3"
               >
                 {worktree ? (

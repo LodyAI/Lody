@@ -69,7 +69,7 @@ function StatusIndicator({ chat }: { chat: ReplicaMobileChat }) {
   return null;
 }
 
-function ConversationRow({ chat }: { chat: ReplicaMobileChat }) {
+function ConversationRow({ chat, onOpen }: { chat: ReplicaMobileChat; onOpen?: () => void }) {
   const hasChanges =
     typeof chat.addedLines === 'number' &&
     typeof chat.deletedLines === 'number' &&
@@ -81,7 +81,9 @@ function ConversationRow({ chat }: { chat: ReplicaMobileChat }) {
     <button
       type="button"
       aria-pressed={false}
-      className="mobile-project-conversation-row relative flex min-h-11 w-full items-center gap-2.5 border-0 bg-background px-4 py-2.5 text-left shadow-none outline-none transition-colors"
+      onClick={onOpen}
+      data-interactive={onOpen ? '' : undefined}
+      className="mobile-project-conversation-row relative flex min-h-11 w-full items-center gap-2.5 border-0 bg-background px-4 py-2.5 text-left shadow-none outline-none transition-colors active:bg-hover"
     >
       <div
         data-conversation-row-leading-slot=""
@@ -126,12 +128,17 @@ export function ReplicaMobileHomeScreen({
   chats,
   workspaceName,
   workspaceAvatarUrl,
+  onOpenChat,
+  onNewChat,
 }: {
   locale: ReplicaLocale;
   /** Newest first; one flat list, capped at 5 rows like the app's preview. */
   chats: ReplicaMobileChat[];
   workspaceName: string;
   workspaceAvatarUrl: string;
+  /** Rows the host can open; rows it returns `undefined` for stay inert. */
+  onOpenChat?: (id: string) => (() => void) | undefined;
+  onNewChat?: () => void;
 }) {
   const labels = MOBILE_LABELS[locale];
   return (
@@ -208,7 +215,7 @@ export function ReplicaMobileHomeScreen({
                 </div>
                 {chats.slice(0, MOBILE_CHAT_PREVIEW_MAX_ROOTS).map((chat) => (
                   <div key={chat.id} className="overflow-hidden bg-background">
-                    <ConversationRow chat={chat} />
+                    <ConversationRow chat={chat} onOpen={onOpenChat?.(chat.id)} />
                   </div>
                 ))}
               </section>
@@ -252,6 +259,8 @@ export function ReplicaMobileHomeScreen({
           <button
             type="button"
             aria-label={labels.newChat}
+            onClick={onNewChat}
+            data-interactive={onNewChat ? '' : undefined}
             className={cn(
               'mobile-workspace-new-chat inline-flex h-14 w-14 shrink-0 items-center justify-center rounded-full',
               'bg-foreground text-background',

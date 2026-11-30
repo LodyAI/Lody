@@ -21,22 +21,22 @@ tuning shortcut are in [`README.md`](README.md).
   app-link associations; keep Android associations empty and allow only the recovery
   `webcredentials` exception below for Apple. Universal links remain revoked.
 
-## Marketing shell (pricing / download / changelog)
+## Marketing visual system
 
-- These pages use `marketing-shell`: ice ink, restrained aqua, **seamless nav**
-  (gradient fade — no frosted bar / hard divider), `--mkt-panel-*` frosted panels on the
-  shared ~208 navy-teal atmosphere hue. Light and dark are both supported.
-- Ambient field: `components/marketing-atmosphere.tsx` (GLSL in
-  `marketing-atmosphere-shaders.ts`) — one fixed full-screen WebGL field with `uTheme`
-  (tracks `html.dark`), mid-density caustics, dpr≤1.5, paused on hidden tab; reduced
-  motion and software rasterisers get one still frame; CSS gradient fallback until
-  ready. Texture allocation failure must retain the direct 30fps renderer. Do not fold
-  the two gradient taps feeding `ridge` into a cheaper finite difference — they carry
-  the filigree; the split sampler reads them as exact neighbour texels of the full
-  `warped()` field. Do not lower temporal texture resolution or shader quality as a
-  performance shortcut.
-- The field is **hosted once** via `MarketingAtmosphereHost` in `site-root-provider`
-  (price / download / changelog share one GL context; off-route pauses without teardown).
+- The landing, pricing, download, changelog and legal pages share one layered
+  black/white/gray system: neutral `--landing-*` channels for light and dark
+  (`app/global.css`), hairlines, static CSS dot grids, and pointer-tracked hover
+  glow from a pre-baked radial gradient (`app/site-theme.css`). Rationale and
+  rejected alternatives: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
+- Marketing pages must not use WebGL, `backdrop-filter` or `filter: blur`. The
+  only animated canvas is the hero's Canvas2D ASCII mark, which runs only while
+  on screen in a visible tab and draws one still frame under reduced motion.
+  Decorative CSS motion runs only under `[data-inview='true']` and
+  `prefers-reduced-motion: no-preference`; no auto-advancing carousels,
+  marquees or scroll-scrubbed content.
+- Pricing / download / changelog use `marketing-shell` (`app/marketing-shell.css`):
+  solid `--mkt-panel-*` surfaces on `--landing-bg` with a static dot field under
+  the header. Nightly tints the same tokens slate-lavender in `app/download.css`.
 - Pricing content lives in `components/pricing-page.tsx` + `app/pricing.css` (Vue-ported table +
   plans + FAQ). Prerendered HTML keeps standard list pricing (`$8`/seat/mo (`$96`/yr),
   monthly `$10`) so static HTML never depends on a build clock; after mount,
@@ -48,7 +48,6 @@ tuning shortcut are in [`README.md`](README.md).
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token — check that before moving a component between
   marketing and reading (blog/docs) surfaces.
-- Nightly uses standalone `/download/nightly` pages and recolors the shared atmosphere.
 
 ## Content pipeline and build
 
@@ -109,8 +108,9 @@ tuning shortcut are in [`README.md`](README.md).
 
 ## Product replica boundary
 
-- The landing's product demo is a site-owned, display-only replica in
-  `components/landing-replica/`: components take demo data as props and never
+- The landing's product demo is a site-owned replica in
+  `components/landing-replica/`: components take demo data and optional handlers
+  as props and never
   import the app (`@/*`, `@lody/components`, `@lody/shared`, `@lody/ui`), jotai, i18next,
   Convex, platform ports, or workers. `scripts/app-boundary.mjs` (in `test`)
   enforces it. To follow an app change, copy its markup into the replica; app

@@ -14,11 +14,13 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token, which is what keeps the reading override off
   them — check that before moving a component between marketing and reading surfaces.
-- `underwater.css` owns landing layout/legibility; `pricing.css` owns the pricing page.
+- `site-theme.css` owns the shared marketing primitives (fonts, dot grid, `[data-glow]`
+  hover glow, footer, promo strip); `home.css` owns the landing; `marketing-shell.css`
+  the pricing / download / changelog shell; `pricing.css` the pricing page. The
+  marketing palette channels live in `global.css`.
 - `landing-first-paint.css` is the inlined first-screen sheet (`finalize-prerender-html.mjs`).
-  Keep it system-font-only and visually identical to the final hero/nav layout,
-  background, and type in `underwater.css` / `site-nav.css` (dark default).
-  Include the final hero/nav chrome: `.rw-*`, nav links/theme/toggle fill,
-  landing nav surface, dark overlay, `.underwater-btn__icon`, dark lead
-  treatment, and the desktop scroll hint (hidden ≤768px). Deferred CSS must
-  not restyle that chrome; only WebGL / chevron motion may start later.
+  Keep it system-font-only and visually identical to the final nav and hero in
+  `home.css` / `site-nav.css` / `site-theme.css`, including both themes' palette
+  channels (light unthemed, `html.dark` for the default dark theme), the hero layout and
+  type, buttons, link row and the ASCII dot silhouette. Deferred CSS must not
+  restyle that chrome; only the hero's ASCII canvas may fade in later.

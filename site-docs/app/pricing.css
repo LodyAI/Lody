@@ -24,156 +24,6 @@
   text-decoration: none;
 }
 
-/* Ambient layer (orbs + dot grid) */
-/* No ambient orbs on pricing — restraint over decoration. */
-.pricing-ambient {
-  display: none;
-}
-
-.pricing-ambient::before,
-.pricing-ambient::after {
-  content: '';
-  position: absolute;
-  pointer-events: none;
-}
-
-.pricing-ambient::before {
-  inset: -18vh -18vw;
-  opacity: var(--pricing-sun-opacity);
-  background-image:
-    radial-gradient(900px 700px at 110% -10%, hsl(var(--ocean-sun-strong) / 0.62), transparent 62%),
-    radial-gradient(820px 620px at 92% 6%, hsl(var(--ocean-sun) / 0.22), transparent 67%),
-    repeating-conic-gradient(
-      from 215deg at 100% 0%,
-      transparent 0deg 10deg,
-      hsl(var(--ocean-sun) / 0.18) 10deg 13deg,
-      transparent 13deg 20deg
-    ),
-    linear-gradient(180deg, hsl(var(--ocean-sun) / 0.18), transparent 46%);
-  background-size:
-    140% 140%,
-    140% 140%,
-    160% 160%,
-    100% 100%;
-  background-position:
-    102% -6%,
-    100% 0%,
-    100% 0%,
-    0% 0%;
-  mix-blend-mode: var(--pricing-sun-blend);
-  filter: blur(0.2px) saturate(1.25);
-  transform: translate3d(0, 0, 0) skewY(-6deg);
-  mask-image: radial-gradient(120% 90% at 88% 0%, black 0%, black 46%, transparent 76%);
-  /* Static wash: animating background-position on this blurred, blended,
-     viewport-sized layer forced a full repaint every frame. Kept static to
-     avoid the jank; a GPU shader port (see ambient-hero.ts) can restore drift. */
-}
-
-.pricing-ambient::after {
-  inset: 0;
-  opacity: var(--pricing-caustics-opacity);
-  background-image:
-    radial-gradient(700px 520px at 86% 12%, hsl(var(--ocean-caustic) / 0.26), transparent 62%),
-    radial-gradient(620px 460px at 76% 0%, hsl(var(--ocean-caustic) / 0.18), transparent 68%),
-    radial-gradient(680px 520px at 62% 28%, hsl(var(--ocean-caustic) / 0.14), transparent 70%),
-    repeating-linear-gradient(118deg, hsl(var(--ocean-caustic) / 0.06) 0 1px, transparent 1px 26px),
-    repeating-linear-gradient(62deg, hsl(var(--ocean-caustic) / 0.045) 0 1px, transparent 1px 32px);
-  background-size:
-    160% 160%,
-    180% 180%,
-    160% 160%,
-    420px 420px,
-    520px 520px;
-  background-position:
-    100% 0%,
-    100% 0%,
-    100% 0%,
-    0 0,
-    0 0;
-  mix-blend-mode: var(--pricing-caustics-blend);
-  filter: blur(0.6px) contrast(1.05) saturate(1.2);
-  mask-image: linear-gradient(black 0%, black 34%, transparent 78%);
-  /* Static wash — see note on .pricing-ambient::before above. */
-}
-
-.pricing-ambient-grid {
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(hsl(var(--landing-ink) / 0.1) 1px, transparent 1px);
-  background-size: 26px 26px;
-  mask-image: linear-gradient(180deg, transparent 0%, black 12%, black 70%, transparent 100%);
-  opacity: 0.18;
-}
-
-.pricing-ambient-orb {
-  display: none;
-}
-
-.pricing-ambient-orb-1 {
-  top: -8rem;
-  left: -6rem;
-  width: 34rem;
-  height: 34rem;
-  background: radial-gradient(circle at 40% 40%, hsl(var(--landing-glow-2) / 0.7), transparent 70%);
-}
-
-.pricing-ambient-orb-2 {
-  top: 18%;
-  right: -10rem;
-  width: 38rem;
-  height: 38rem;
-  background: radial-gradient(circle at 60% 30%, hsl(var(--landing-glow-1) / 0.65), transparent 70%);
-  animation-delay: -8s;
-}
-
-.pricing-ambient-orb-3 {
-  top: 62%;
-  left: 35%;
-  width: 30rem;
-  height: 30rem;
-  background: radial-gradient(circle at 50% 50%, hsl(var(--landing-primary) / 0.32), transparent 72%);
-  animation-delay: -14s;
-  opacity: 0.35;
-}
-
-@keyframes pricing-sun-drift {
-  0% {
-    background-position:
-      102% -6%,
-      100% 0%,
-      100% 0%,
-      0% 0%;
-    transform: translate3d(0, 0, 0) skewY(-6deg) translateX(0%) translateY(0%);
-  }
-  100% {
-    background-position:
-      96% 3%,
-      98% 6%,
-      96% 10%,
-      0% 0%;
-    transform: translate3d(0, 0, 0) skewY(-6deg) translateX(-2%) translateY(1%);
-  }
-}
-
-@keyframes pricing-caustics {
-  0% {
-    background-position:
-      100% 0%,
-      100% 0%,
-      100% 0%,
-      0 0,
-      0 0;
-  }
-  100% {
-    background-position:
-      101% 8%,
-      98% 12%,
-      99% 16%,
-      220px 320px,
-      -260px 360px;
-  }
-}
-
 /* Section frames */
 .pricing-hero,
 .pricing-plans,
@@ -214,7 +64,8 @@
 }
 
 @keyframes pricing-pulse {
-  0%, 100% {
+  0%,
+  100% {
     box-shadow: 0 0 0 4px hsl(var(--landing-primary) / 0.14);
   }
   50% {
@@ -226,7 +77,7 @@
   max-width: 40rem;
   margin: 0 auto;
   color: hsl(var(--landing-ink));
-  font-family: var(--lody-docs-font-heading, Sora, Manrope, sans-serif);
+  font-family: var(--site-sans);
   font-size: clamp(2rem, 3.8vw, 2.85rem);
   font-weight: 650;
   letter-spacing: -0.03em;
@@ -283,8 +134,6 @@
   border-radius: 6px;
   background: var(--mkt-panel-bg);
   box-shadow: none;
-  backdrop-filter: var(--mkt-panel-blur);
-  -webkit-backdrop-filter: var(--mkt-panel-blur);
 }
 
 .pricing-toolbar-track {
@@ -378,8 +227,6 @@
   /* Same hue family as the water field — lower delta vs atmosphere. */
   background: var(--mkt-panel-bg);
   box-shadow: none;
-  backdrop-filter: var(--mkt-panel-blur);
-  -webkit-backdrop-filter: var(--mkt-panel-blur);
   isolation: isolate;
   overflow: hidden;
   transform: none;
@@ -428,7 +275,7 @@
 }
 
 .pricing-card-featured:hover {
-  border-color: hsl(195 40% 58% / 0.48);
+  border-color: var(--mkt-panel-border-strong);
   box-shadow: none;
   transform: none;
 }
@@ -477,7 +324,7 @@
 .pricing-plan-name {
   margin: 0.25rem 0 0;
   color: hsl(var(--landing-ink));
-  font-family: var(--lody-docs-font-heading, Sora, Manrope, sans-serif);
+  font-family: var(--site-sans);
   font-size: clamp(1.2rem, 1.8vw, 1.4rem);
   font-weight: 650;
   letter-spacing: -0.02em;
@@ -507,7 +354,7 @@
   align-self: flex-start;
   margin-top: 0.65rem;
   color: hsl(var(--landing-ink));
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -523,7 +370,7 @@
   display: inline-flex;
   align-items: baseline;
   height: 1em;
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: clamp(2.6rem, 4.4vw, 3.4rem);
   font-weight: 720;
   letter-spacing: -0.04em;
@@ -534,7 +381,7 @@
 }
 
 .pricing-price-custom {
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: clamp(1.7rem, 2.8vw, 2.1rem);
   font-weight: 700;
   letter-spacing: -0.035em;
@@ -760,7 +607,7 @@
 .pricing-section-heading h2 {
   margin: 0;
   color: hsl(var(--landing-ink));
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: clamp(1.95rem, 3.6vw, 2.8rem);
   font-weight: 700;
   letter-spacing: -0.04em;
@@ -816,7 +663,7 @@
 
 .pricing-feature-table-head .pricing-feature-table-cell {
   color: hsl(var(--landing-ink));
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: clamp(1.05rem, 1.8vw, 1.35rem);
   font-weight: 720;
   letter-spacing: -0.025em;
@@ -836,7 +683,7 @@
 
 .pricing-feature-section-title {
   color: hsl(var(--landing-ink));
-  font-family: Sora, Manrope, sans-serif;
+  font-family: var(--site-sans);
   font-size: 1.05rem;
   font-weight: 720;
   letter-spacing: -0.018em;
@@ -1001,8 +848,6 @@
   padding: 4rem 0 2rem;
   background: var(--mkt-panel-bg);
   border-top: 1px solid var(--mkt-panel-border);
-  backdrop-filter: var(--mkt-panel-blur);
-  -webkit-backdrop-filter: var(--mkt-panel-blur);
 }
 
 @keyframes pricing-faq-open {

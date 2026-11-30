@@ -21,7 +21,6 @@ export type LandingCopy = {
   hero: {
     eyebrow: string;
     prefix: string;
-    words: string[];
     suffix: string;
     lead: string;
     /** Ghost secondary (source repository). */
@@ -155,7 +154,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'Team AI coding agent workspace',
       prefix: 'Share AI coding agents with your team on phone and desktop',
-      words: [],
       suffix: '',
       lead: 'Parallel Git worktrees, shared sessions, live diffs, and one control plane — so your team and agents stay in sync',
       secondary: 'GitHub',
@@ -286,7 +284,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'AI 编程 Agent 团队工作区',
       prefix: '在电脑和手机上',
-      words: [],
       suffix: '并行多开并共享 AI 编程 Agent',
       lead: 'Git Worktree 隔离并行、共享会话、实时 Diff 审查与统一控制面 — 让团队与 Claude Code、Codex 始终同步',
       secondary: 'GitHub',
@@ -417,7 +414,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'AI 程式設計 Agent 團隊工作區',
       prefix: '在手機與電腦上',
-      words: [],
       suffix: '與團隊並行共享 AI 程式設計 Agent',
       lead: 'Git Worktree 隔離並行、共享工作階段、即時 Diff 審查與統一控制面 — 讓團隊與 Claude Code、Codex 始終同步',
       secondary: 'GitHub',
@@ -555,7 +551,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'チーム向け AI コーディングエージェントワークスペース',
       prefix: 'スマホでもデスクトップでも、',
-      words: [],
       suffix: 'AI コーディングエージェントをチームで並列実行',
       lead: 'Git worktree 分離、共有セッション、リアルタイム差分レビュー、統一コントロールプレーン — Claude Code や Codex とチームが常に同期',
       secondary: 'GitHub',
@@ -692,7 +687,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: '팀용 AI 코딩 에이전트 워크스페이스',
       prefix: '모바일과 데스크톱에서',
-      words: [],
       suffix: '팀과 함께 AI 코딩 에이전트를 병렬 실행하세요',
       lead: '격리된 Git 워크트리, 공유 세션, 실시간 Diff 리뷰, 하나의 컨트롤 플레인 — Claude Code·Codex와 팀이 늘 동기화됩니다',
       secondary: 'GitHub',
@@ -830,7 +824,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'Espacio de trabajo para agentes de código IA',
       prefix: 'Ejecuta y comparte agentes de código IA en paralelo en móvil y escritorio',
-      words: [],
       suffix: '',
       lead: 'Git worktrees aislados, sesiones compartidas, diffs en vivo y un único plano de control para sincronizar a tu equipo con Claude Code y Codex',
       secondary: 'GitHub',
@@ -968,7 +961,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'Espace d’équipe pour agents de code IA',
       prefix: 'Exécutez et partagez vos agents de code IA en parallèle sur mobile et ordinateur',
-      words: [],
       suffix: '',
       lead: 'Worktrees Git isolés, sessions partagées, revue de diff en direct et plan de contrôle unique — synchronisez votre équipe avec Claude Code et Codex',
       secondary: 'GitHub',
@@ -1106,7 +1098,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     hero: {
       eyebrow: 'Командное пространство для ИИ-агентов разработки',
       prefix: 'Запускайте и делитесь ИИ-агентами для кода параллельно на телефоне и компьютере',
-      words: [],
       suffix: '',
       lead: 'Изолированные Git worktree, общие сессии, живой diff и единая панель управления — синхронизируйте команду с Claude Code и Codex',
       secondary: 'GitHub',

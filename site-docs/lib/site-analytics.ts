@@ -442,9 +442,9 @@ export type CtaSurface =
 
 export function resolveCtaSurface(element: Element | null): CtaSurface {
   if (!element || typeof element.closest !== 'function') return 'page_body';
-  if (element.closest('.underwater-hero')) return 'landing_hero';
-  if (element.closest('.uw-cta')) return 'landing_cta';
-  if (element.closest('.uw-cli')) return 'landing_cli';
+  if (element.closest('.home-hero')) return 'landing_hero';
+  if (element.closest('.home-cta')) return 'landing_cta';
+  if (element.closest('.home-cli')) return 'landing_cli';
   if (element.closest('.pricing-card')) return 'pricing_card';
   if (element.closest('.download-nightly')) return 'nightly_card';
   if (element.closest('.download-card')) return 'download_card';

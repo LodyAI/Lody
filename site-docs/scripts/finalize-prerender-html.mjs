@@ -30,7 +30,7 @@ export function stripNonCriticalModulePreload(html) {
 }
 
 export function isLandingDocument(html) {
-  return html.includes('underwater-hero__title');
+  return html.includes('home-hero__title');
 }
 
 export function isPricingDocument(html) {

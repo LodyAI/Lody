@@ -49,24 +49,17 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
   );
 
   return (
-    <section className="uw-cta" aria-labelledby="uw-cta-slogan">
-      <div className="uw-cta__inner">
-        <h2 className="uw-cta__slogan" id="uw-cta-slogan">
+    <section className="home-cta" aria-labelledby="home-cta-slogan">
+      <div className="home-shell home-cta__inner">
+        <span className="home-cta__mark" aria-hidden="true" data-glow="" />
+        <h2 className="home-cta__slogan" id="home-cta-slogan">
           {copy.slogan}
         </h2>
-        <p className="uw-cta__lead">{copy.lead}</p>
+        <p className="home-body home-cta__lead">{copy.lead}</p>
 
-        <div className="uw-cta__actions">
+        <div className="home-actions home-cta__actions">
           <SiteAnchor
-            className="uw-cta__book-call underwater-btn underwater-btn--ghost"
-            href={copy.bookCallHref}
-            rel="noreferrer"
-            target="_blank"
-          >
-            {copy.bookCall}
-          </SiteAnchor>
-          <SiteAnchor
-            className="uw-cta__primary underwater-btn underwater-btn--primary"
+            className="home-btn home-btn--primary"
             href={primary.href}
             {...(primary.external
               ? { target: '_blank', rel: 'noreferrer' }
@@ -76,35 +69,30 @@ export function LandingCtaSection({ copy }: { copy: LandingCtaCopy }) {
           >
             {primary.label}
           </SiteAnchor>
-          <SiteAnchor
-            className="uw-cta__book-call underwater-btn underwater-btn--ghost"
-            href={copy.webAppHref}
-          >
+          <SiteAnchor className="home-btn" href={copy.webAppHref}>
             {copy.labels.browser}
           </SiteAnchor>
-          <div className="uw-cta__secondary">
-            {primary.key !== 'browser' ? (
-              <>
-                <SiteAnchor href={copy.allPlatformsHref}>{copy.allPlatforms}</SiteAnchor>
-                <span className="uw-cta__dot" aria-hidden="true">
-                  ·
-                </span>
-              </>
-            ) : null}
-            <SiteAnchor href={copy.githubHref} rel="noreferrer" target="_blank">
-              {copy.github}
+          <SiteAnchor
+            className="home-btn"
+            href={copy.bookCallHref}
+            rel="noreferrer"
+            target="_blank"
+          >
+            {copy.bookCall}
+          </SiteAnchor>
+        </div>
+        <div className="home-links">
+          {primary.key !== 'browser' ? (
+            <SiteAnchor href={copy.allPlatformsHref}>{copy.allPlatforms}</SiteAnchor>
+          ) : null}
+          <SiteAnchor href={copy.githubHref} rel="noreferrer" target="_blank">
+            {copy.github}
+          </SiteAnchor>
+          {platform === 'mac-arm' ? (
+            <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
+              {copy.labels.macIntel}
             </SiteAnchor>
-            {platform === 'mac-arm' ? (
-              <>
-                <span className="uw-cta__dot" aria-hidden="true">
-                  ·
-                </span>
-                <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
-                  {copy.labels.macIntel}
-                </SiteAnchor>
-              </>
-            ) : null}
-          </div>
+          ) : null}
         </div>
       </div>
     </section>

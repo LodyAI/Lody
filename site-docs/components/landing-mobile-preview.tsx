@@ -1,5 +1,5 @@
 /**
- * LandingMobilePreview — the MOBILE-ACCESS feature-tab demo shell.
+ * LandingMobilePreview — the product stage's phone view.
  *
  * Renders inside the real-device PNG (public/landing/iphone-17-pro-silver.png,
  * screen cutout measured from its alpha channel) at the same stage height as
@@ -53,6 +53,9 @@ export function LandingMobilePreview({
   sessionNode,
   workspaceName = 'Lody',
   workspaceAvatarUrl = '/landing/icon-transparent.png',
+  onOpenChat,
+  onNewChat,
+  onDismissSheet,
 }: {
   locale: ReplicaLocale;
   /** Kept for call-site compatibility; the stage is always the design phone size. */
@@ -68,11 +71,15 @@ export function LandingMobilePreview({
   sessionNode: ReactNode;
   workspaceName?: string;
   workspaceAvatarUrl?: string;
+  onOpenChat?: (id: string) => (() => void) | undefined;
+  onNewChat?: () => void;
+  /** Tapping the dimmed home behind the new-chat sheet closes it. */
+  onDismissSheet?: () => void;
 }) {
   return (
     // Phone design size matches the desktop stage height (760). Compact
     // viewports fit the stage into the reveal slot via container units
-    // (see `.landing-phone-stage` in global.css / underwater.css).
+    // (see `.landing-phone-stage` in global.css).
     <div
       className="landing-phone-stage landing-phone-stage--narrowed mx-auto overflow-hidden bg-transparent"
       data-narrowed={narrowed ? 'true' : 'false'}
@@ -121,12 +128,16 @@ export function LandingMobilePreview({
               chats={chats}
               workspaceName={workspaceName}
               workspaceAvatarUrl={workspaceAvatarUrl}
+              onOpenChat={onOpenChat}
+              onNewChat={onNewChat}
             />
           </div>
 
           {/* Dim behind the new-chat sheet. */}
           <div
             aria-hidden="true"
+            onClick={onDismissSheet}
+            data-interactive={onDismissSheet ? '' : undefined}
             className={cn(
               'absolute inset-0 z-30 bg-black/40 transition-opacity duration-300',
               screen === 'compose' ? 'opacity-100' : 'pointer-events-none opacity-0'
