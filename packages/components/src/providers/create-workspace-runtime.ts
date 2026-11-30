@@ -61,8 +61,9 @@ import {
   type RepoWatchHandle,
 } from 'loro-repo';
 import {
-  openRendererNativeWorkspaceMeta,
+  createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import {
   createWorkspaceRepoStorage,
@@ -669,7 +670,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       : null;
   const repo = nativeMeta
     ? await LoroRepo.createWithExternalMetadata(
-        { ...repoOptions, externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId) },
+        {
+          ...repoOptions,
+          externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId),
+          externalDocs: createRendererNativeDocs(
+            deps.workspaceId,
+            repoStorage,
+            cacheIdentity.repoDbName
+          ),
+        },
         nativeMeta
       )
     : await LoroRepo.create(repoOptions);
