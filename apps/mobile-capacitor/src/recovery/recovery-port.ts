@@ -103,6 +103,9 @@ export function mobileRecoveryPort(options: {
           commands: {
             restore: (...args) => commands().restore(...args),
             setup: (...args) => commands().setup(...args),
+            revokeOtherRecoveryDevices: (...args) =>
+              commands().revokeOtherRecoveryDevices!(...args),
+            abandonRecovery: (...args) => commands().abandonRecovery!(...args),
           },
         });
         // A late load after logout refuses every command.

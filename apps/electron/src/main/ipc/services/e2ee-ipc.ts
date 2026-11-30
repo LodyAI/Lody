@@ -79,6 +79,7 @@ import {
   recoveryVaultEnabled,
   recoveryVaultFailure,
   recoveryVaultLocator,
+  replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
   saveAccountRecoveryFile,
   saveRecoveryFile,
@@ -87,7 +88,9 @@ import {
   setupWorkspacesRecovery,
   type RecoveryUnlock,
   type RecoveryVaultReplacement,
-  type RecoveryWorkspaceTarget
+  type RecoveryWorkspaceTarget,
+  type VaultReplacementCreate,
+  type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
@@ -3389,29 +3392,115 @@ export class E2eeIpc extends ProductWindowIpcService {
     }
     return targets
   }
-  /** From the new file, prove every workspace, revoke old Rs and retire the
-   * old vault. A suspected leak revokes first. The file never reaches the renderer. */
+  /** One-step whole-vault replacement with a new password, passkey or recovery file. */
   @IpcMethod()
-  async continueRecoveryReplacement(input: { compromised: boolean }) {
+  async replaceRecoveryVault(input: {
+    readonly method: RecoveryUnlockMethod
+    readonly compromised: boolean
+    readonly password?: string
+    readonly label?: string
+  }) {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
     const compromised = input?.compromised === true
+    const method = input?.method
     const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
-    const file = await this.chooseRecoveryFile()
-    if (!file) return { outcome: 'cancelled' as const }
+    let create: VaultReplacementCreate
+    if (method === 'password') {
+      if (typeof input?.password !== 'string') throw new Error('e2ee_recovery_invalid-input')
+      create = { method: 'password', password: input.password }
+    } else if (method === 'passkey') {
+      const label = passkeyLabel(
+        input?.label ??
+          defaultPasskeyLabel({
+            platform: process.platform,
+            systemVersion: process.getSystemVersion()
+          })
+      )
+      create = { method: 'passkey', port: this.passkeyPort(), label }
+    } else if (method === 'file') {
+      const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
+      const options = {
+        defaultPath: 'lody-recovery.lodyrecovery',
+        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      }
+      const target = owner
+        ? await dialog.showSaveDialog(owner, options)
+        : await dialog.showSaveDialog(options)
+      if (target.canceled || !target.filePath) return { outcome: 'cancelled' as const }
+      const path = target.filePath
+      create = {
+        method: 'file',
+        persist: (file) =>
+          Effect.tryPromise(async () => {
+            await saveRecoveryFile(path, file)
+            return new Uint8Array(await readFile(path))
+          })
+      }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    return this.recoveryOperation(
+      ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
+        Effect.flatMap(accountWorkspaces, (rows) =>
+          Effect.flatMap(
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
+            (workspaces) =>
+              replaceAccountRecoveryVault({
+                store,
+                journalPath,
+                replacement,
+                workspaces,
+                create,
+                locator,
+                compromised
+              })
+          )
+        )
+    )
+  }
+  /** From the new file, passkey or password, prove every workspace, revoke old Rs and retire
+   * the old vault. A suspected leak revokes first. Secrets never reach the renderer. */
+  @IpcMethod()
+  async continueRecoveryReplacement(input: {
+    readonly compromised: boolean
+    readonly method?: RecoveryUnlockMethod
+    readonly options?: RecoveryUnlockOptions
+  }) {
+    sender()
+    if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
+    const compromised = input?.compromised === true
+    const method: RecoveryUnlockMethod = input?.method ?? 'file'
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
+    let unlock: VaultReplacementUnlock
+    let fileToWipe: Uint8Array | undefined
+    if (method === 'passkey') {
+      unlock = { method: 'passkey', port: this.passkeyPort() }
+    } else if (method === 'password') {
+      if (typeof input?.options?.password !== 'string')
+        throw new Error('e2ee_recovery_invalid-input')
+      unlock = { method: 'password', password: input.options.password }
+    } else if (method === 'file') {
+      const file = await this.chooseRecoveryFile()
+      if (!file) return { outcome: 'cancelled' as const }
+      fileToWipe = file
+      unlock = { method: 'file', file }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
     try {
       return await this.recoveryOperation(
         ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
           Effect.flatMap(accountWorkspaces, (rows) =>
             Effect.flatMap(
-              Effect.promise(() => this.recoveryTargets(accountId, client, rows, true)),
+              Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
               (workspaces) =>
                 continueAccountVaultReplacement({
                   store,
                   journalPath,
                   replacement,
                   workspaces,
-                  file,
+                  unlock,
                   locator,
                   compromised
                 })
@@ -3419,7 +3508,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           )
       )
     } finally {
-      file.fill(0)
+      fileToWipe?.fill(0)
     }
   }
   /** Set up recovery for one workspace from the account's recovery vault. */
@@ -3732,7 +3821,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
         Effect.flatMap(accountWorkspaces, (rows) =>
           Effect.flatMap(
-            Effect.promise(() => this.recoveryTargets(accountId, client, rows, true)),
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
             (workspaces) =>
               abandonAccountVaultReplacement({ store, journalPath, replacement, workspaces })
           )

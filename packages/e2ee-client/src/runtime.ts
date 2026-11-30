@@ -59,6 +59,12 @@ type Session = Effect.Success<ReturnType<Host['open']>>;
 export interface PersonalRuntimeRecovery {
   restore(input: Parameters<Host['restoreRecovery']>[0]): ReturnType<Host['restoreRecovery']>;
   setup(input: Parameters<Session['setupRecovery']>[0]): ReturnType<Session['setupRecovery']>;
+  revokeOtherRecoveryDevices(
+    input: Parameters<Session['revokeOtherRecoveryDevices']>[0]
+  ): ReturnType<Session['revokeOtherRecoveryDevices']>;
+  abandonRecovery(
+    input: Parameters<Session['abandonRecovery']>[0]
+  ): ReturnType<Session['abandonRecovery']>;
 }
 const recoveries = new WeakMap<E2eeWorkspaceRuntime, PersonalRuntimeRecovery>();
 export const personalRuntimeRecovery = (runtime: E2eeWorkspaceRuntime) =>
@@ -1395,6 +1401,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
         )
       ),
     setup: (input) => withSession(workspaceId, (session) => session.setupRecovery(input)),
+    revokeOtherRecoveryDevices: (input) =>
+      withSession(workspaceId, (session) => session.revokeOtherRecoveryDevices(input)),
+    abandonRecovery: (input) =>
+      withSession(workspaceId, (session) => session.abandonRecovery(input)),
   });
   keyReceivers.set(exposed, (id) =>
     run(

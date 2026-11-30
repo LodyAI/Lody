@@ -16,9 +16,19 @@ import {
   setVaultPasswordVerified,
 } from '@lody/e2ee-client/recovery-password';
 import { recoveryServiceLocator } from '@lody/e2ee-client/recovery-locator';
+import {
+  abandonAccountVaultReplacementWorkflow,
+  continueAccountVaultReplacementWorkflow,
+  readVaultMethods,
+  replaceAccountVaultOneStep,
+  syncVaultMethodsSummary,
+  type RecoveryVaultReplacement,
+  type VaultReplacementCreate,
+  type VaultReplacementUnlock,
+  type VaultReplacementWorkspace,
+} from '@lody/e2ee-client/vault-replacement';
 import { gatewayRequest, isTransientGatewayError } from './network';
 import { clientRecoveryJournal } from './recovery-journal';
-import { MAX_VAULT_PASSWORD_GENERATIONS, passwordWrapEntryId } from '@lody/e2ee-core/protocol';
 
 // Additive capability: keep the private adapter buildable with the pinned older
 // public core until its optional readEntries port is adopted. Replies stay untrusted.
@@ -49,6 +59,10 @@ export type ClientRecoveryUnlock =
   | { readonly file: Uint8Array }
   | 'passkey'
   | { readonly password: string };
+export type ClientRecoveryReplaceCreate =
+  | { readonly method: 'password'; readonly password: string }
+  | { readonly method: 'passkey'; readonly label: string }
+  | { readonly method: 'file'; readonly saveAndRead: (file: Uint8Array) => Promise<Uint8Array> };
 export type ClientSecurityEvent = {
   readonly kind:
     | 'personal_device_recovered'
@@ -289,10 +303,24 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
         })
       ).pipe(Effect.flatMap(acknowledge)),
   };
-  // Only public method metadata is cached, and only for an exact index revision.
-  let knownMethods:
-    | { vaultId: string; revision: number; hasPassword: boolean; hasPasskey: boolean }
-    | undefined;
+  const replacement: RecoveryVaultReplacement = {
+    state: () => rpc(() => options.client.query(api.e2eeRecoveryVault.replacementState, {})),
+    reserve: (vaultId) =>
+      rpc(() =>
+        options.client.mutation(api.e2eeRecoveryVault.reserveReplacementVault, { vaultId })
+      ).pipe(Effect.flatMap(acknowledge)),
+    finish: (oldVaultId, newVaultId) =>
+      rpc(() =>
+        options.client.mutation(api.e2eeRecoveryVault.finishReplacement, {
+          oldVaultId,
+          newVaultId,
+        })
+      ).pipe(Effect.flatMap(acknowledge)),
+    abandon: (vaultId) =>
+      rpc(() =>
+        options.client.mutation(api.e2eeRecoveryVault.abandonReplacement, { vaultId })
+      ).pipe(Effect.flatMap(acknowledge)),
+  };
   const rememberMethods = (
     vault: RecoveryVault,
     known?: {
@@ -300,23 +328,10 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       readonly hasPassword: boolean;
       readonly hasPasskey: boolean;
     }
-  ) =>
-    known
-      ? Effect.sync(() => {
-          knownMethods = { vaultId: vault.vaultId, ...known };
-        })
-      : Effect.gen(function* () {
-          const index = yield* vault.readIndex();
-          knownMethods = {
-            vaultId: vault.vaultId,
-            revision: index.header?.revision ?? -1,
-            hasPassword: index.value.password !== undefined,
-            hasPasskey: (index.value.passkeys?.length ?? 0) > 0,
-          };
-        });
+  ) => syncVaultMethodsSummary(vault, known);
   const layers = (journal: RecoveryVaultLocalStore['Service']) =>
     RecoveryVaults.layer.pipe(
-      Layer.provide(
+      Layer.provideMerge(
         Layer.mergeAll(
           Layer.succeed(RecoveryVaultStore, store),
           Layer.succeed(RecoveryVaultLocalStore, journal)
@@ -557,37 +572,169 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
           return { vaultId: vault.vaultId };
         })
       ),
-    methods: (vaultId: string) =>
+    methods: (vaultId: string, opts?: { readonly isReplacing?: boolean }) =>
       read(
-        Effect.gen(function* () {
-          const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-            passwordWrapEntryId(vaultId, generation)
-          );
-          const [fileEntry, slots, index] = yield* Effect.all([
-            store.readEntry(vaultId, vaultId),
-            store.readEntries
-              ? store.readEntries(vaultId, slotIds)
-              : Effect.forEach(slotIds, (entryId) => store.readEntry(vaultId, entryId), {
-                  concurrency: 4,
+        Effect.scoped(
+          Effect.gen(function* () {
+            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            return yield* readVaultMethods({
+              vaultId,
+              store,
+              local: journal,
+              isReplacing: opts?.isReplacing,
+            });
+          })
+        )
+      ),
+    beginReplacement: (saveAndRead: (file: Uint8Array) => Promise<Uint8Array>) =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const state = yield* replacement.state();
+            if (!state.current) return yield* Effect.fail({ code: 'missing' });
+            if (state.replacing) return yield* Effect.fail({ code: 'replacing' });
+            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            return yield* Effect.gen(function* () {
+              const vaults = yield* RecoveryVaults;
+              let saved: Uint8Array | undefined;
+              yield* Effect.addFinalizer(() => Effect.sync(() => saved?.fill(0)));
+              const created = yield* vaults.create({
+                locator: locator(),
+                persistFile: confirmFile(saveAndRead, (file) => {
+                  saved = file;
                 }),
-            store.readIndex(vaultId),
-          ]);
-          const hasFile = fileEntry !== null;
-          if (
-            knownMethods?.vaultId === vaultId &&
-            knownMethods.revision === (index?.revision ?? -1)
-          )
-            return {
-              hasFile,
-              hasPassword: knownMethods.hasPassword,
-              hasPasskey: knownMethods.hasPasskey,
-            };
-          return {
-            hasFile,
-            hasPassword: slots.some((entry) => entry !== null),
-            hasPasskey: null,
-          };
-        })
+                beforeUpload: replacement.reserve,
+              });
+              created.recoveryFile.fill(0);
+              const reopened = yield* vaults.open({ recoveryFile: saved!, locator: locator() });
+              if (reopened.vaultId !== created.vault.vaultId)
+                return yield* Effect.fail({ code: 'authentication' });
+              yield* Effect.ignore(rememberMethods(reopened));
+              return { vaultId: reopened.vaultId };
+            }).pipe(Effect.provide(layers(journal)));
+          })
+        )
+      ),
+    replace: (input: {
+      readonly create: ClientRecoveryReplaceCreate;
+      readonly compromised: boolean;
+      readonly openWorkspaces: (
+        vault: RecoveryVault,
+        local: RecoveryVaultLocalStore['Service']
+      ) => Effect.Effect<readonly VaultReplacementWorkspace[], unknown, Scope.Scope>;
+    }) =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const borrowedPrfs = new Set<Uint8Array>();
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                for (const bytes of borrowedPrfs) bytes.fill(0);
+                borrowedPrfs.clear();
+              })
+            );
+            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            const createSpec: VaultReplacementCreate =
+              input.create.method === 'password'
+                ? { method: 'password', password: input.create.password }
+                : input.create.method === 'passkey'
+                  ? {
+                      method: 'passkey',
+                      port: port((bytes) => borrowedPrfs.add(bytes)),
+                      label: input.create.label,
+                    }
+                  : {
+                      method: 'file',
+                      persist: (file) =>
+                        Effect.acquireUseRelease(
+                          Effect.succeed(file),
+                          (bytes) =>
+                            request(() =>
+                              input.create.method === 'file'
+                                ? input.create.saveAndRead(bytes)
+                                : Promise.reject(new Error('e2ee_recovery_invalid-input'))
+                            ),
+                          (bytes) => Effect.sync(() => bytes.fill(0))
+                        ),
+                    };
+            return yield* replaceAccountVaultOneStep({
+              locator: locator(),
+              create: createSpec,
+              compromised: input.compromised,
+              replacement,
+              openWorkspaces: input.openWorkspaces,
+            }).pipe(Effect.provide(layers(journal)));
+          })
+        )
+      ),
+    continueReplacement: (input: {
+      readonly unlock: ClientRecoveryUnlock;
+      readonly compromised: boolean;
+      readonly openWorkspaces: (
+        vault: RecoveryVault,
+        local: RecoveryVaultLocalStore['Service']
+      ) => Effect.Effect<readonly VaultReplacementWorkspace[], unknown, Scope.Scope>;
+    }) =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const borrowedPrfs = new Set<Uint8Array>();
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                for (const bytes of borrowedPrfs) bytes.fill(0);
+                borrowedPrfs.clear();
+              })
+            );
+            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            const unlockSpec: VaultReplacementUnlock =
+              input.unlock === 'passkey'
+                ? { method: 'passkey', port: port((bytes) => borrowedPrfs.add(bytes)) }
+                : 'password' in input.unlock
+                  ? { method: 'password', password: input.unlock.password }
+                  : yield* (() => {
+                      const file = input.unlock.file;
+                      return Effect.sync(() => {
+                        if (file.length < 1 || file.length > 4096)
+                          throw new Error('e2ee_recovery_invalid-input');
+                        return { method: 'file' as const, file };
+                      });
+                    })();
+            return yield* continueAccountVaultReplacementWorkflow({
+              locator: locator(),
+              unlock: unlockSpec,
+              compromised: input.compromised,
+              replacement,
+              openWorkspaces: input.openWorkspaces,
+            }).pipe(Effect.provide(layers(journal)));
+          })
+        )
+      ),
+    abandonReplacement: (input: {
+      readonly openAbandonWorkspaces: (
+        vaultId: string,
+        local: RecoveryVaultLocalStore['Service']
+      ) => Effect.Effect<
+        readonly {
+          readonly name: string;
+          readonly revokeOwnRecoveryDevice: () => Effect.Effect<
+            { readonly outcome: string },
+            unknown
+          >;
+        }[],
+        unknown,
+        Scope.Scope
+      >;
+    }) =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            return yield* abandonAccountVaultReplacementWorkflow({
+              replacement,
+              openAbandonWorkspaces: input.openAbandonWorkspaces,
+            }).pipe(Effect.provide(layers(journal)));
+          })
+        )
       ),
     available: () =>
       read(options.passkey ? request(() => port().available()) : Effect.succeed(false)),
@@ -605,10 +752,13 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
           if (!normalized || normalized.length > 64)
             return yield* Effect.fail({ code: 'invalid-input' });
           yield* enrollVaultPasskey({ vault, port: passkey(), label: normalized });
+          yield* Effect.ignore(rememberMethods(vault));
         })
       ),
     remove: (unlock: ClientRecoveryUnlock, entryId: string) =>
-      use(unlock, true, (vault) => vault.removePasskey(entryId)),
+      use(unlock, true, (vault) =>
+        vault.removePasskey(entryId).pipe(Effect.tap(() => Effect.ignore(rememberMethods(vault))))
+      ),
     /** Set or rotate the current vault's password wrap, then prove it opens that vault. */
     setPassword: (unlock: ClientRecoveryUnlock, password: string) =>
       use(unlock, true, (vault) =>

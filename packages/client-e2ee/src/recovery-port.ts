@@ -350,6 +350,70 @@ export function recoveryWorkspacesPort(host: RecoveryWorkspacesPortHost) {
           }))
         )
       ),
-    replacement: null,
+    replacement: host.saveFile
+      ? (() => {
+          const continueReplacement = (input: {
+            readonly compromised: boolean;
+            readonly method?: Method;
+            readonly options?: UnlockOptions;
+          }) =>
+            unlocked(input.method ?? 'file', input.options, (engine, unlock) =>
+              host.run(engine.continueReplacement({ unlock, compromised: input.compromised }))
+            );
+          return {
+            begin: () =>
+              saving(async (save) => {
+                await read((engine) => engine.beginReplacement(save));
+                return { outcome: 'begun' as const };
+              }),
+            finish: (input: { readonly compromised: boolean }) =>
+              continueReplacement({ compromised: input.compromised, method: 'file' }),
+            replace: async (input: {
+              readonly method: Method;
+              readonly compromised: boolean;
+              readonly password?: string;
+              readonly label?: string;
+            }) => {
+              if (input.method === 'file') {
+                return saving((save) =>
+                  read((engine) =>
+                    engine.replaceVault({
+                      create: { method: 'file', saveAndRead: save },
+                      compromised: input.compromised,
+                    })
+                  )
+                );
+              }
+              if (input.method === 'passkey') {
+                try {
+                  const name = input.label ?? (await host.defaultLabel());
+                  return await read((engine) =>
+                    engine.replaceVault({
+                      create: { method: 'passkey', label: name },
+                      compromised: input.compromised,
+                    })
+                  );
+                } catch (error) {
+                  if (error instanceof Error && error.message === 'e2ee_recovery_cancelled')
+                    return cancelled;
+                  throw error;
+                }
+              }
+              if (input.method === 'password') {
+                if (!input.password) throw new Error('e2ee_recovery_invalid-input');
+                return read((engine) =>
+                  engine.replaceVault({
+                    create: { method: 'password', password: input.password! },
+                    compromised: input.compromised,
+                  })
+                );
+              }
+              throw new Error('e2ee_recovery_invalid-input');
+            },
+            continue: continueReplacement,
+            abandon: () => read((engine) => engine.abandonReplacement()),
+          };
+        })()
+      : null,
   };
 }

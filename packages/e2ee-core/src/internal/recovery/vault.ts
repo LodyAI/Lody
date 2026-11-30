@@ -1085,6 +1085,7 @@ export const createRecoveryVault = Effect.fnUntraced(function* (input: {
   local: RecoveryVaultLocalStore;
   /** Runs before anything reaches the service, so a failed save leaves no vault behind. */
   persistFile?: (file: Uint8Array) => Effect.Effect<unknown, unknown>;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
   const vaultId = yield* attempt(() => hex(random(32))),
@@ -1097,29 +1098,36 @@ export const createRecoveryVault = Effect.fnUntraced(function* (input: {
         const recoveryFile = yield* attempt(() =>
           canonical(['vault-v1', 1, vaultId, input.locator, secret.unlock])
         );
-        const wrapped = yield* attempt(() =>
-          encryptVault(
-            secret.unlock,
+        return yield* Effect.gen(function* () {
+          const wrapped = yield* attempt(() =>
+            encryptVault(
+              secret.unlock,
+              vaultId,
+              { entryId: vaultId, revision: 0, previous: null, purpose: 'file-wrap' },
+              secret.master
+            )
+          );
+          if (input.persistFile)
+            yield* input
+              .persistFile(new Uint8Array(recoveryFile))
+              .pipe(Effect.mapError(() => vaultError('storage')));
+          if (input.beforeUpload) yield* input.beforeUpload(vaultId);
+          yield* input.store.putImmutable(vaultId, wrapped);
+          const read = yield* input.store.readEntry(vaultId, vaultId);
+          if (!read || !sameCiphertext(wrapped, read)) return yield* vaultError('storage');
+          const vault = yield* makeSession({
+            locator: input.locator,
+            store: input.store,
+            local: input.local,
             vaultId,
-            { entryId: vaultId, revision: 0, previous: null, purpose: 'file-wrap' },
-            secret.master
+            master: new Uint8Array(secret.master),
+          });
+          return { recoveryFile, vault };
+        }).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) ? Effect.sync(() => recoveryFile.fill(0)) : Effect.void
           )
         );
-        if (input.persistFile)
-          yield* input
-            .persistFile(new Uint8Array(recoveryFile))
-            .pipe(Effect.mapError(() => vaultError('storage')));
-        yield* input.store.putImmutable(vaultId, wrapped);
-        const read = yield* input.store.readEntry(vaultId, vaultId);
-        if (!read || !sameCiphertext(wrapped, read)) return yield* vaultError('storage');
-        const vault = yield* makeSession({
-          locator: input.locator,
-          store: input.store,
-          local: input.local,
-          vaultId,
-          master: new Uint8Array(secret.master),
-        });
-        return { recoveryFile, vault };
       }),
     (secret) =>
       Effect.sync(() => {
@@ -1137,6 +1145,7 @@ export const createRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input
   label: string;
   store: RecoveryVaultStore;
   local: RecoveryVaultLocalStore;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   yield* attempt(() => fromHex(input.vaultId));
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
@@ -1147,6 +1156,7 @@ export const createRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input
   )
     return yield* vaultError('prf-unavailable');
   if (!input.label || input.label.length > 128) return yield* vaultError('invalid-input');
+  if (input.beforeUpload) yield* input.beforeUpload(input.vaultId);
   const master = yield* attempt(() => random(32));
   return yield* Effect.acquireUseRelease(
     Effect.succeed(master),
@@ -1176,12 +1186,14 @@ export const createRecoveryVaultWithPassword = Effect.fnUntraced(function* (inpu
   kdf?: PasswordKdfParams;
   store: RecoveryVaultStore;
   local: RecoveryVaultLocalStore;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
   const passwordBytes = yield* attempt(() => normalizeRecoveryPassword(input.password));
   passwordBytes.fill(0);
-  const vaultId = yield* attempt(() => hex(random(32))),
-    master = yield* attempt(() => random(32));
+  const vaultId = yield* attempt(() => hex(random(32)));
+  if (input.beforeUpload) yield* input.beforeUpload(vaultId);
+  const master = yield* attempt(() => random(32));
   return yield* Effect.acquireUseRelease(
     Effect.succeed(master),
     (secret) =>
