@@ -123,8 +123,8 @@ Read those invariants before editing their Swift or image assets.
 Widget publication requires a matching, explicitly plaintext runtime; other states clear native snapshots. Live Activity also supports admitted E2EE workspaces for GA, sharing summaries with push providers while omitting HTTP permission actions; approvals open the App for signed device actions.
 
 Require matched auth/runtime/workspace; latch logout per page. Token queries use
-identity; metadata reads require readiness. Pending may retain only decoded
-same-owner snapshots without renewing age. Join raw writes; drain clears/retries
+identity; metadata reads require readiness. Pending retains snapshots with
+decoded matching owners and original timestamps. Join raw writes; drain clears/retries
 before disposal. Reset clears caches; expiry stays 15m (usage: source end).
 [Ownership/recovery contract](notes/2026-10-31-widget-cache-recovery.md).
 
