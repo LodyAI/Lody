@@ -440,7 +440,7 @@ const catalogCommand = addCommonOptions(
         id: template.id,
         name: template.name,
         publisher: template.publisher,
-        description: template.description,
+        description: template.description.en,
         transport: template.transport,
         authentication: template.authentication,
         added: added.map((server) => ({

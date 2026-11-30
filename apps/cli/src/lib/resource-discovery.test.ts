@@ -9,6 +9,7 @@ import type {
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { ResourceDiscovery, type DiscoverySource } from './resource-discovery';
+import { OFFICIAL_MCP_TEMPLATES } from '@lody/shared';
 
 const machine = (id: string): MachineMeta => ({ id, name: id }) as MachineMeta;
 const config = (id: string, machineId = 'one'): AgentConfigMeta =>
@@ -530,7 +531,7 @@ describe('resource discovery across MCP and CLI', () => {
     ];
     const discovery = new ResourceDiscovery(source({ mcpServers: async () => servers }));
     const page = await discovery.list('mcp', { source: 'official', limit: 100 });
-    expect(page.items).toHaveLength(10);
+    expect(page.items).toHaveLength(OFFICIAL_MCP_TEMPLATES.length);
     expect(page.items.find((item) => item.id === 'official:linear')).toMatchObject({
       name: 'Linear',
       authentication: 'oauth',

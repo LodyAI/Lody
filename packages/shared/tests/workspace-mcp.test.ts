@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { McpServerId } from '../src/ids';
 import {
+  OFFICIAL_MCP_LOCALES,
   OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
   findOfficialMcpTemplate,
@@ -234,6 +235,20 @@ describe('official MCP catalog', () => {
       expect(entry.connection?.authentication === 'local').toBe(
         template.authentication === 'oauth'
       );
+    }
+  });
+
+  it('keeps every entry complete on its own: unique id, every language, a usable logo', () => {
+    const ids = OFFICIAL_MCP_TEMPLATES.map((template) => template.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const template of OFFICIAL_MCP_TEMPLATES) {
+      for (const locale of OFFICIAL_MCP_LOCALES)
+        expect(template.description[locale]?.trim(), `${template.id} ${locale}`).toBeTruthy();
+      if (!template.logo) continue;
+      expect(template.logo.viewBox).toMatch(/^[\d.]+ [\d.]+ [\d.]+ [\d.]+$/);
+      expect(template.logo.shapes.length).toBeGreaterThan(0);
+      for (const shape of template.logo.shapes)
+        expect(shape.fill).toMatch(/^(#[0-9A-Fa-f]{3,8}|currentColor|white)$/);
     }
   });
 

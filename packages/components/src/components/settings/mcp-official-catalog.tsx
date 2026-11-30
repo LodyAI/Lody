@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Monitor, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import type {
   McpMachineReadinessState,
+  OfficialMcpLocale,
   OfficialMcpTemplate,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -180,11 +181,10 @@ export function OfficialMcpCard({
   onToggleDefault: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { template, entry, local, machines } = card;
-  const description = t(`settings.mcp.official.templates.${template.id}`, {
-    defaultValue: template.description,
-  });
+  const description =
+    template.description[i18n.language as OfficialMcpLocale] ?? template.description.en;
 
   return (
     <article
@@ -193,7 +193,7 @@ export function OfficialMcpCard({
       data-added={entry ? 'true' : 'false'}
     >
       <div {...stylex.props(styles.head)}>
-        <OfficialMcpIcon templateId={template.id} />
+        <OfficialMcpIcon template={template} />
         <div {...stylex.props(styles.identity)}>
           <span {...stylex.props(catalog.titleLine)}>
             <span {...stylex.props(catalog.name)}>{entry?.name ?? template.name}</span>

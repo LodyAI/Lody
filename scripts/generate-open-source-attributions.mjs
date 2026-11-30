@@ -208,10 +208,10 @@ const VENDORED_ATTRIBUTIONS = [
     license: 'CC0-1.0',
     homepage: 'https://github.com/simple-icons/simple-icons',
     author: 'Simple Icons Collaborators',
-    description: 'Official MCP catalog logos (inlined SVG paths).',
-    assets: ['Linear', 'Sentry', 'Notion', 'Supabase', 'GitHub'],
-    noticePath:
-      'packages/components/src/components/settings/official-mcp-mark-licenses/simple-icons-LICENSE.md',
+    description:
+      'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+    assets: ['Official MCP catalog logos'],
+    noticePath: 'packages/shared/src/official-mcp-logo-licenses/simple-icons-LICENSE.md',
   },
   {
     id: 'vendored-mcp-marks-lobe-icons',
@@ -221,10 +221,10 @@ const VENDORED_ATTRIBUTIONS = [
     license: 'MIT',
     homepage: 'https://github.com/lobehub/lobe-icons',
     author: 'LobeHub',
-    description: 'Official MCP catalog logos (inlined SVG paths).',
-    assets: ['Cloudflare', 'Microsoft'],
-    noticePath:
-      'packages/components/src/components/settings/official-mcp-mark-licenses/lobe-icons-LICENSE',
+    description:
+      'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+    assets: ['Official MCP catalog logos'],
+    noticePath: 'packages/shared/src/official-mcp-logo-licenses/lobe-icons-LICENSE',
   },
   {
     id: 'vendored-mcp-marks-context7',
@@ -234,10 +234,10 @@ const VENDORED_ATTRIBUTIONS = [
     license: 'MIT',
     homepage: 'https://github.com/upstash/context7',
     author: 'Upstash, Inc.',
-    description: 'Official MCP catalog logo (inlined SVG).',
-    assets: ['Context7 icon'],
-    noticePath:
-      'packages/components/src/components/settings/official-mcp-mark-licenses/context7-LICENSE',
+    description:
+      'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+    assets: ['Official MCP catalog logos'],
+    noticePath: 'packages/shared/src/official-mcp-logo-licenses/context7-LICENSE',
   },
   {
     id: 'vendored-mcp-marks-playwright',
@@ -247,10 +247,10 @@ const VENDORED_ATTRIBUTIONS = [
     license: 'CC-BY-4.0',
     homepage: 'https://github.com/microsoft/playwright.dev',
     author: 'Microsoft Corporation',
-    description: 'Official MCP catalog logo (inlined SVG). Unmodified paths, resized for display.',
-    assets: ['Playwright logo'],
-    noticePath:
-      'packages/components/src/components/settings/official-mcp-mark-licenses/playwright-dev-LICENSE',
+    description:
+      'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+    assets: ['Official MCP catalog logos'],
+    noticePath: 'packages/shared/src/official-mcp-logo-licenses/playwright-dev-LICENSE',
   },
   {
     id: 'vendored-icons-vscode-symbols',

@@ -19,6 +19,9 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   into another user's vault or claiming to erase CRDT history.
 - Keep local authentication DTOs separate from workspace catalog DTOs. Never add a
   workspace/remote RPC fallback for authentication configuration or tokens.
+- Each official MCP template is one self-contained entry (connection, sign-in, every
+  language's description, logo); surfaces derive everything from the list, so adding
+  a service never needs per-surface keys or counts.
 - Official MCP templates (`official-mcp-catalog.ts`) only seed ordinary catalog rows;
   rows never carry a template id, and surfaces recognise them by endpoint. Machine Flock
   `mcpReadiness` rows hold the machine owner's latest observation (state, tool count,

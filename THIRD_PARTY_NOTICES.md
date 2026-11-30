@@ -32,9 +32,9 @@ This list covers shipped production dependencies plus vendored third-party asset
 - License: MIT
 - Author: Upstash, Inc.
 - Source: https://github.com/upstash/context7
-- Assets: Context7 icon
-- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/context7-LICENSE`
-- Notes: Official MCP catalog logo (inlined SVG).
+- Assets: Official MCP catalog logos
+- Notice file: `packages/shared/src/official-mcp-logo-licenses/context7-LICENSE`
+- Notes: Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.
 ### curve25519-dalek and subtle
 - License: BSD-3-Clause
 - Author: Isis Lovecruft, Henry de Valence and dalek-cryptography contributors
@@ -60,9 +60,9 @@ This list covers shipped production dependencies plus vendored third-party asset
 - License: MIT
 - Author: LobeHub
 - Source: https://github.com/lobehub/lobe-icons
-- Assets: Cloudflare, Microsoft
-- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/lobe-icons-LICENSE`
-- Notes: Official MCP catalog logos (inlined SVG paths).
+- Assets: Official MCP catalog logos
+- Notice file: `packages/shared/src/official-mcp-logo-licenses/lobe-icons-LICENSE`
+- Notes: Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.
 ### Night Owl
 - License: MIT
 - Author: Sarah Drasner
@@ -81,9 +81,9 @@ This list covers shipped production dependencies plus vendored third-party asset
 - License: CC-BY-4.0
 - Author: Microsoft Corporation
 - Source: https://github.com/microsoft/playwright.dev
-- Assets: Playwright logo
-- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/playwright-dev-LICENSE`
-- Notes: Official MCP catalog logo (inlined SVG). Unmodified paths, resized for display.
+- Assets: Official MCP catalog logos
+- Notice file: `packages/shared/src/official-mcp-logo-licenses/playwright-dev-LICENSE`
+- Notes: Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.
 ### Rosé Pine
 - License: MIT
 - Author: Rosé Pine
@@ -102,9 +102,9 @@ This list covers shipped production dependencies plus vendored third-party asset
 - License: CC0-1.0
 - Author: Simple Icons Collaborators
 - Source: https://github.com/simple-icons/simple-icons
-- Assets: Linear, Sentry, Notion, Supabase, GitHub
-- Notice file: `packages/components/src/components/settings/official-mcp-mark-licenses/simple-icons-LICENSE.md`
-- Notes: Official MCP catalog logos (inlined SVG paths).
+- Assets: Official MCP catalog logos
+- Notice file: `packages/shared/src/official-mcp-logo-licenses/simple-icons-LICENSE.md`
+- Notes: Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.
 ### Tokyo Night
 - License: MIT
 - Author: Enkia

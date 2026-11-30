@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 import {
+  OFFICIAL_MCP_TEMPLATES,
   getMachineRoomId,
   type MachineId,
   type MachineMeta,
@@ -480,7 +481,7 @@ it('adds an official sign-in service from its card and finishes a remote browser
       )
     );
     expect(container.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
-      10
+      OFFICIAL_MCP_TEMPLATES.length
     );
     await act(async () => button('Add', card()).click());
     const dialog = document.querySelector('[role="dialog"]');

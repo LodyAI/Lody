@@ -124,7 +124,7 @@ export function summarizeOfficialMcpTemplates(
     id: `official:${template.id}`,
     name: template.name,
     publisher: template.publisher,
-    description: template.description,
+    description: template.description.en,
     category: template.category,
     transport: template.transport,
     authentication: template.authentication,
