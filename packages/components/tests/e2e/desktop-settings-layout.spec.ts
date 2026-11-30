@@ -445,7 +445,9 @@ test('persists the external PR preference across desktop and mobile settings', a
   await page.reload();
   await expect(toggle).not.toBeChecked();
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/iframe.html?id=mobile-mobilesettingspages--general&viewMode=story&globals=locale:en');
+  await page.goto(
+    '/iframe.html?id=mobile-mobilesettingspages--general&viewMode=story&globals=locale:en'
+  );
   await expect(toggle).not.toBeChecked();
   await toggle.click();
   await expect(toggle).toBeChecked();
