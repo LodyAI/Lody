@@ -449,7 +449,14 @@ loro-repo's `firstSyncedWithRemote`, which an external owner resolves on open,
 follows a pull attempt rather than an empty local room. An offline cold read
 still sees only local state.
 
-The keyring and snapshot policy live in engine memory, so they are reinstalled on
+Live rooms read their remote over the engine's default WebSocket transport. When
+`LODY_LORO_STREAMS_WS_ENABLED` is set and not `1`/`true`
+(`isNativeLoroStreamsWebSocketEnabled`), each install also selects SSE with
+`setLiveTransport`, so the switch that turns WebSocket off for the JS clients turns
+it off here too. Desktop main uses the value it hands the embedded daemon, because
+both share the namespace on one engine.
+
+The keyring, snapshot policy and live transport live in engine memory, so they are reinstalled on
 every reconnect (host restart or build handoff). Until that reinstall, the engine refuses
 a local write to an encrypted room that names this process's writer
 (`WRITER_NOT_BOUND`), because only the connection that installed a seed may write

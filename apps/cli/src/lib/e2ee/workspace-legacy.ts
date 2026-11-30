@@ -58,6 +58,7 @@ import {
 import type { LoroDoc } from 'loro-crdt';
 import { isCloudE2eeMemberRemoved, isCloudE2eeDeviceRevoked } from '../cloud-e2ee-errors';
 import {
+  isNativeLoroStreamsWebSocketEnabled,
   isSessionDocRoomId,
   loroStreamsWebSocketOptions,
   type SessionId,
@@ -1384,6 +1385,7 @@ async function openWorkspaceOwned(
       identities: nativeLocalIdentities(dataDir, ws),
       onOpenPending: () => contentCatchUp.pending(),
       ...(options.machineId ? { machineId: options.machineId } : {}),
+      webSocket: isNativeLoroStreamsWebSocketEnabled(process.env.LODY_LORO_STREAMS_WS_ENABLED),
     });
     if (closed) {
       attached.close();
