@@ -1404,7 +1404,7 @@ export const buildMessageContentFromNotification = (
               isLatest: true,
             },
           ];
-        case 'file':
+        default:
           return [];
       }
     case 'plan_removed':

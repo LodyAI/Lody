@@ -1,0 +1,203 @@
+/**
+ * Temporary Promise compatibility facade over L3 `AgentSessionRuntime`
+ * (`runtime/legacy-facade.ts`).
+ *
+ * @deprecated Consumers: `AgentClient`, `Session`, and `SessionExecutionService`.
+ * Delete this facade once L4/L5 (`Session` and `SessionExecutionService`) compose
+ * `AgentSessionRuntime` Effects directly in PR 5.
+ */
+
+import type { AcpCommandSummary } from '@lody/shared';
+import type {
+  AcpEntityStore,
+  AgentDomainEvent,
+  AgentWireSessionId,
+  SessionActivitySnapshot,
+  SessionScope,
+} from '@lody/shared/agent-domain';
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Scheduler } from 'effect';
+import {
+  AgentOperationTimeoutError,
+  AgentSessionRuntime,
+  withAgentTransportRetry,
+  withBoundedAgentOperation,
+  type AgentRuntimeDiagnostics,
+  type RuntimeShutdownHooks,
+} from './session-runtime';
+
+/**
+ * Error thrown at the legacy Promise boundary when an ACP operation exceeds its deadline.
+ * Preserves the exact class shape expected by existing `SessionExecutionService` and
+ * startup analytics classifiers.
+ */
+export class AcpTimeoutError extends Error {
+  constructor(
+    public readonly operationName: string,
+    public readonly timeoutMs: number,
+    public readonly sessionId: string
+  ) {
+    super(
+      `[ACP_TIMEOUT] Operation "${operationName}" timed out after ${Math.round(timeoutMs / 1000)}s`
+    );
+    this.name = 'AcpTimeoutError';
+  }
+}
+
+const toCommandSummaries = (
+  commands: readonly { readonly name: string; readonly description: string }[] | undefined
+): AcpCommandSummary[] | undefined =>
+  commands?.map(({ name, description }) => ({
+    name,
+    ...(description ? { description } : {}),
+  }));
+
+/**
+ * @deprecated Registered Promise boundary over `AgentSessionRuntime` for unmigrated
+ * L4/L5 callers.
+ */
+export class AgentSessionRuntimeLegacy {
+  private readonly managed: ManagedRuntime.ManagedRuntime<AgentSessionRuntime, never>;
+  private readonly lodySessionId: string;
+  private readonly diagnostics?: AgentRuntimeDiagnostics;
+
+  constructor(options: {
+    readonly lodySessionId: string;
+    readonly diagnostics?: AgentRuntimeDiagnostics;
+    readonly extraLayer?: Layer.Layer<never>;
+  }) {
+    this.lodySessionId = options.lodySessionId;
+    this.diagnostics = options.diagnostics;
+    const schedulerLayer = Layer.succeed(Scheduler.Scheduler, new Scheduler.MixedScheduler('sync'));
+    const baseLayer = AgentSessionRuntime.layer({
+      lodySessionId: options.lodySessionId,
+      diagnostics: options.diagnostics,
+    }).pipe(Layer.provideMerge(schedulerLayer));
+    this.managed = ManagedRuntime.make(
+      options.extraLayer ? baseLayer.pipe(Layer.provideMerge(options.extraLayer)) : baseLayer
+    );
+  }
+
+  /** Run a Promise-producing wire call under the runtime's Effect `Clock` timeout & warning loop. */
+  async runBounded<T>(
+    thunk: (signal: AbortSignal) => Promise<T>,
+    operationName: string,
+    timeoutMs: number,
+    warningIntervalMs = 10_000
+  ): Promise<T> {
+    const program = withBoundedAgentOperation(
+      Effect.tryPromise({
+        try: (signal) => Promise.resolve().then(() => thunk(signal)),
+        catch: (cause) => cause,
+      }),
+      {
+        sessionId: this.lodySessionId,
+        operationName,
+        timeoutMs,
+        warningIntervalMs,
+        diagnostics: this.diagnostics,
+      }
+    );
+    const exit = await this.managed.runPromiseExit(program);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    const squashed = Cause.squash(exit.cause);
+    if (squashed instanceof AgentOperationTimeoutError) {
+      throw new AcpTimeoutError(squashed.operationName, squashed.timeoutMs, squashed.sessionId);
+    }
+    throw squashed;
+  }
+
+  /** Run a Promise-producing wire call with Effect `Clock` linear transport-error backoff. */
+  async runTransportRetry<T>(
+    thunk: (signal: AbortSignal) => Promise<T>,
+    operationName: string,
+    maxRetries = 2
+  ): Promise<T | undefined> {
+    const program = withAgentTransportRetry(
+      Effect.tryPromise({
+        try: (signal) => Promise.resolve().then(() => thunk(signal)),
+        catch: (cause) => cause,
+      }),
+      {
+        sessionId: this.lodySessionId,
+        operationName,
+        maxRetries,
+        diagnostics: this.diagnostics,
+      }
+    );
+    return await this.managed.runPromise(program);
+  }
+
+  async resetSessionStartup(): Promise<void> {
+    await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.resetSessionStartup)
+    );
+  }
+
+  async setActiveWireSession(
+    wireSessionId: AgentWireSessionId,
+    cwd?: string | null,
+    resetReplay = false
+  ): Promise<void> {
+    await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) =>
+        rt.setActiveWireSession(wireSessionId, cwd, resetReplay)
+      )
+    );
+  }
+
+  async ingestEvents(events: readonly AgentDomainEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) =>
+        Effect.forEach(events, (ev) => rt.ingestEvent(ev), { discard: true })
+      )
+    );
+  }
+
+  async acknowledgePromptEcho(scope: SessionScope, messageId: string): Promise<void> {
+    await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.acknowledgePromptEcho(scope, messageId))
+    );
+  }
+
+  async waitForAvailableCommands(
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<AcpCommandSummary[] | undefined> {
+    if (signal?.aborted) {
+      return await this.getAvailableCommands();
+    }
+    const exit = await this.managed.runPromiseExit(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.waitForAvailableCommands(timeoutMs)),
+      signal ? { signal } : undefined
+    );
+    if (Exit.isSuccess(exit)) {
+      return toCommandSummaries(exit.value);
+    }
+    return await this.getAvailableCommands();
+  }
+
+  async getAvailableCommands(): Promise<AcpCommandSummary[] | undefined> {
+    const cmds = await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.getAvailableCommands)
+    );
+    return toCommandSummaries(cmds);
+  }
+
+  async getActivitySnapshot(): Promise<SessionActivitySnapshot> {
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => Effect.sync(() => rt.activityRef.value))
+    );
+  }
+
+  async getEntityStore(): Promise<AcpEntityStore> {
+    return await this.managed.runPromise(Effect.flatMap(AgentSessionRuntime, (rt) => rt.getStore));
+  }
+
+  async shutdown(hooks?: RuntimeShutdownHooks): Promise<void> {
+    await this.managed.runPromise(Effect.flatMap(AgentSessionRuntime, (rt) => rt.shutdown(hooks)));
+    await this.managed.dispose();
+  }
+}

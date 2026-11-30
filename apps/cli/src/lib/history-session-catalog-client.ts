@@ -1,9 +1,10 @@
 import type { ChildProcess } from 'child_process';
 import path from 'path';
 import * as fs from 'fs/promises';
-import * as acp from '@agentclientprotocol/sdk';
-import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk';
-import type { SessionInfo } from '@agentclientprotocol/sdk';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk/unstable';
+import type { SessionInfo } from '@agentclientprotocol/sdk/unstable';
+import { connectV1WireDriver, type V1WireConnection } from '@/agent/drivers/v1/v1-driver';
 
 import {
   spawnAcpProcess,
@@ -80,7 +81,7 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-class AcpReplayCollectorClient implements acp.Client {
+class AcpReplayCollectorClient {
   readonly notifications: AcpSessionNotification[] = [];
 
   async requestPermission(): Promise<acp.RequestPermissionResponse> {
@@ -94,7 +95,7 @@ class AcpReplayCollectorClient implements acp.Client {
 
 type HistoryAcpConnection = {
   agentProcess: ChildProcess;
-  connection: acp.ClientSideConnection;
+  connection: V1WireConnection;
   collector: AcpReplayCollectorClient;
   initResponse: acp.InitializeResponse;
 };
@@ -214,7 +215,10 @@ async function createHistoryAcpConnection(args: {
       const input = createStdinWritableStream(agentProcess.stdin);
       const stream: Stream = ndJsonStream(input, output);
       const collector = new AcpReplayCollectorClient();
-      const connection = new acp.ClientSideConnection(() => collector, stream);
+      const connection = connectV1WireDriver(stream, {
+        sessionUpdate: (params) => collector.sessionUpdate(params),
+        requestPermission: () => collector.requestPermission(),
+      });
       const monitor = createAcpStartupMonitor(
         {
           onExit: (listener) => {
@@ -288,7 +292,7 @@ export type HistorySessionCatalogPage = {
   nextCursor?: string | null;
 };
 
-type HistoryReplayConnection = Pick<acp.ClientSideConnection, 'loadSession' | 'request'>;
+type HistoryReplayConnection = Pick<V1WireConnection, 'loadSession' | 'request'>;
 
 function getLodyReadSessionHistoryMethod(initResponse: acp.InitializeResponse): string | null {
   const meta = initResponse.agentCapabilities?._meta;

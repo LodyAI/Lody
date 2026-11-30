@@ -7,8 +7,8 @@ settings:
 catalogs:
   default:
     '@agentclientprotocol/sdk':
-      specifier: ^1.3.0
-      version: 1.3.0
+      specifier: ^2.12.0
+      version: 2.12.0
     '@better-auth/api-key':
       specifier: 1.6.33
       version: 1.6.33
@@ -319,7 +319,7 @@ importers:
     devDependencies:
       '@agentclientprotocol/sdk':
         specifier: 'catalog:'
-        version: 1.3.0(zod@4.6.7)
+        version: 2.12.0(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@anthropic-ai/claude-agent-sdk':
         specifier: 0.3.316
         version: 0.3.316(@anthropic-ai/sdk@1.7.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(zod@4.6.7)
@@ -966,7 +966,7 @@ importers:
     devDependencies:
       '@agentclientprotocol/sdk':
         specifier: 'catalog:'
-        version: 1.3.0(zod@4.6.7)
+        version: 2.12.0(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@cucumber/cucumber':
         specifier: ^13.2.1
         version: 13.2.1
@@ -2168,7 +2168,7 @@ importers:
     dependencies:
       '@agentclientprotocol/sdk':
         specifier: 'catalog:'
-        version: 1.3.0(zod@4.6.7)
+        version: 2.12.0(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@bokuweb/zstd-wasm':
         specifier: ^0.0.27
         version: 0.0.27
@@ -2407,11 +2407,6 @@ packages:
   '@adobe/css-tools@4.4.4':
     resolution: {integrity: sha512-Elp+iwUx5rN5+Y8xLt5/GRoG20WGoDCQ/1Fb+1LiGtvwbDavuSk0jhD/eZdckHAuzcDzccnkv+rEjyWfRx18gg==}
 
-  '@agentclientprotocol/sdk@1.3.0':
-    resolution: {integrity: sha512-i3h/efaeuMUFAO1HSfo97QZQnnvMd7wWBYtBsdL6UMZg3a78sk3Ffya5Xu7C7tYsXomXoDXJBAzQF2PcFKAhIQ==}
-    peerDependencies:
-      zod: 4.6.7
-
   '@agentclientprotocol/sdk@1.4.0':
     resolution: {integrity: sha512-/eufudw+aFY1LKLolT6yFE6UMmYRl7fMJ/DEONSIyR6wI3slHWITBsANRGqXEY8FRzqUxwh7QEaGiZHcJPVThg==}
     peerDependencies:
@@ -2426,6 +2421,15 @@ packages:
     resolution: {integrity: sha512-saCOTPYBK1iqWqJFAYHXbg3+zCoFXyZZFoqQAwdTWkbrZZPpAETr80QOnYr2l+dzPwL0jpNhn3eDY8MoEIDbUA==}
     peerDependencies:
       zod: 4.6.7
+
+  '@agentclientprotocol/sdk@2.12.0':
+    resolution: {integrity: sha512-nSkamfY4Lw9/AVBU5G5V9p82ScXhANDMBybQwcPH/9+euUtZm04/VFUMaLj4gLFEXxQEy+QP1VQiKgSRbYVIPg==}
+    peerDependencies:
+      '@modelcontextprotocol/server': ^2.4.0
+      zod: 4.6.7
+    peerDependenciesMeta:
+      '@modelcontextprotocol/server':
+        optional: true
 
   '@agentclientprotocol/sdk@2.5.0':
     resolution: {integrity: sha512-MFlXeIuwN6nZSK45SAsSnVjbLgQ2r4fnthoF1lQoGJP3PdaPRpOZeCF2Dds8S4cN8yZP5QbxB1bkJccGskmcYw==}
@@ -14849,10 +14853,6 @@ snapshots:
 
   '@adobe/css-tools@4.4.4': {}
 
-  '@agentclientprotocol/sdk@1.3.0(zod@4.6.7)':
-    dependencies:
-      zod: 4.6.7
-
   '@agentclientprotocol/sdk@1.4.0(zod@4.6.7)':
     dependencies:
       zod: 4.6.7
@@ -14864,6 +14864,12 @@ snapshots:
   '@agentclientprotocol/sdk@1.9.0(zod@4.6.7)':
     dependencies:
       zod: 4.6.7
+
+  '@agentclientprotocol/sdk@2.12.0(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)':
+    dependencies:
+      zod: 4.6.7
+    optionalDependencies:
+      '@modelcontextprotocol/server': 2.0.0
 
   '@agentclientprotocol/sdk@2.5.0(zod@4.6.7)':
     dependencies:
