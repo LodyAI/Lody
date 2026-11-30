@@ -176,6 +176,24 @@ describe('submitBugReportFromMachine client log', () => {
     );
   });
 
+  it('adds the native engine section without starting an engine host', async () => {
+    vi.stubEnv('LODY_NATIVE_WORKSPACE_META', '0');
+    vi.stubEnv('LODY_NATIVE_E2EE', '0');
+    vi.stubEnv('LODY_NATIVE_ENGINE_SOURCE', 'remote');
+    try {
+      const body = await submitAndCaptureBody(undefined);
+      expect(body.logFileNames).toContain('native-engine.json');
+      const section = body.logContent!.split('===== native-engine.json =====\n')[1]!;
+      expect(JSON.parse(section.split('\n=====')[0]!)).toMatchObject({
+        switch: { workspaceMeta: false, encrypted: false, source: 'remote' },
+        namespaces: [],
+      });
+      expect(section).not.toContain('"engine"');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps the report when the client log does not decode, and says so', async () => {
     const valid = encode('client text');
     const body = await submitAndCaptureBody({ ...valid, rawBytes: valid.rawBytes + 1 });

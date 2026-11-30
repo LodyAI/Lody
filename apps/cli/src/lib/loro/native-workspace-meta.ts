@@ -19,6 +19,7 @@ import {
 } from '@lody/shared/native-workspace-meta-ipc';
 import {
   connectNativeRepo,
+  existingNativeRepoConnection,
   importLegacyRoom,
   isNativeEncryptedWorkspaceEnabled,
   isNativeWorkspaceMetaEnabled,
@@ -55,6 +56,12 @@ import {
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import type { Logger } from '@/utils/logger';
+import {
+  collectNativeEngineDiagnostics,
+  recordNativeEvent,
+  recordNativeNamespace,
+} from '@lody/shared/node/native-diagnostics';
+import { nativeEngineSwitchFromEnv } from '@lody/shared/node/native-engine-switch';
 
 const HOST_ENTRY = 'native-repo-host.js';
 const CLI_SOURCE = 'cli-sqlite';
@@ -109,6 +116,27 @@ export async function usesNativeWorkspaceMetaFor(
   return pending > 0;
 }
 
+/**
+ * The bug report's native engine section: the switch this process runs with,
+ * engine and namespace state from the connection it already holds (never a new
+ * host), lifecycle counts and the host's hardening records. Counts, times,
+ * states and opaque IDs only.
+ */
+export async function nativeEngineBugReportPart() {
+  const dataDir = nativeRepoDataDir(getCliPlatformKind());
+  const connection = await existingNativeRepoConnection(dataDir)?.catch(() => undefined);
+  const diagnostics = await collectNativeEngineDiagnostics({
+    switch: nativeEngineSwitchFromEnv(process.env),
+    dataDir,
+    ...(connection ? { client: connection.client } : {}),
+  });
+  return {
+    fileName: 'native-engine.json',
+    content: JSON.stringify(diagnostics, null, 2),
+    truncated: false,
+  };
+}
+
 /** This installation's engine: one per platform, shared with the desktop. */
 const connectCliNativeRepo = () =>
   connectNativeRepo({
@@ -137,7 +165,25 @@ const flockRoom = (id: string) => ({ kind: 'flock' as const, id });
  * this mode their legacy copies are never opened for writing, so each export is
  * final when imported.
  */
+/**
+ * Opens the native Workspace Meta (see {@link openNativeWorkspaceMetaOnce}) and
+ * records it for diagnostics; a failed open (legacy migration or encrypted
+ * attach) is counted.
+ */
 export async function openNativeWorkspaceMeta(
+  ...args: Parameters<typeof openNativeWorkspaceMetaOnce>
+): ReturnType<typeof openNativeWorkspaceMetaOnce> {
+  try {
+    const opened = await openNativeWorkspaceMetaOnce(...args);
+    if (!args[4]) recordNativeNamespace(args[0], 'none');
+    return opened;
+  } catch (error) {
+    recordNativeEvent('migrationFailure');
+    throw error;
+  }
+}
+
+async function openNativeWorkspaceMetaOnce(
   workspaceId: string,
   legacyStorage: StorageAdapter,
   legacyDbPath: string,
