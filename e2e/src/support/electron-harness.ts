@@ -34,6 +34,7 @@ import {
   collectRuntimeSnapshot,
   type RuntimeSnapshot,
 } from './resource-probe.js';
+import { probeWindowsClose } from './windows-close-probe.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const OSS_ELECTRON_DIR = join(ROOT, 'apps', 'electron');
@@ -569,7 +570,16 @@ export class ElectronHarness {
       closeError ??= error;
     }
     try {
-      if (this.app) await boundedTeardown('Electron application close', this.app.close());
+      if (this.app) {
+        const closing = this.app.close();
+        closing.catch(() => {});
+        try {
+          await boundedTeardown('Electron application close', closing);
+        } catch (error) {
+          await probeWindowsClose(appProcess?.pid, closing);
+          throw error;
+        }
+      }
     } catch (error) {
       closeError ??= error;
       try {
