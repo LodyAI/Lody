@@ -163,240 +163,195 @@ const buildSyntheticJpegBlob = (width: number, height: number, totalBytes: numbe
   return new Blob([bytes], { type: 'image/jpeg' });
 };
 
-const buildEncryptedImageManifest = (imageId: string, sizeBytes: number) => ({
+const buildEncryptedImageManifest = (
+  imageId: string,
+  sizeBytes: number,
+  mimeType = 'image/jpeg'
+) => ({
   v: 1 as const,
   key: 'a'.repeat(64),
   resourceId: 'b'.repeat(32),
   kind: 'image' as const,
   sizeBytes,
-  fileName: `${imageId}.jpg`,
-  mimeType: 'image/jpeg',
+  fileName: `${imageId}.${mimeType === 'image/png' ? 'png' : 'jpg'}`,
+  mimeType,
   parts: [imageId],
 });
 
-const stubBoundedCanvasRasterizer = (bitmapDimensions: { width: number; height: number }) => {
-  const resizeCalls: Array<ImageBitmapOptions | undefined> = [];
-  const drawnSizes: Array<{ width: number; height: number }> = [];
-  const closedBitmaps: number[] = [];
-  const canvasInstances: Array<{ width: number; height: number }> = [];
-  const createBitmap = vi.fn(async (_source: Blob, options?: ImageBitmapOptions) => {
-    resizeCalls.push(options);
-    const id = resizeCalls.length;
-    return {
-      width: bitmapDimensions.width,
-      height: bitmapDimensions.height,
-      close: () => {
-        closedBitmaps.push(id);
-      },
-    } as unknown as ImageBitmap;
-  });
-  vi.stubGlobal('createImageBitmap', createBitmap);
-
-  const originalCreateElement = document.createElement.bind(document);
-  const createElementSpy = vi.spyOn(document, 'createElement').mockImplementation(((
-    tagName: string,
-    options?: ElementCreationOptions
-  ) => {
-    if (tagName.toLowerCase() === 'canvas') {
-      const fakeCanvas = {
-        width: 0,
-        height: 0,
-        getContext: () => ({
-          drawImage: (_image: unknown, _dx: number, _dy: number, dw: number, dh: number) => {
-            drawnSizes.push({ width: dw, height: dh });
-          },
-        }),
-        toDataURL: (mimeType = 'image/png') => `data:${mimeType};base64,Ym91bmRlZA==`,
-      };
-      canvasInstances.push(fakeCanvas);
-      return fakeCanvas as unknown as HTMLCanvasElement;
-    }
-    return originalCreateElement(tagName, options);
-  }) as typeof document.createElement);
-
-  return {
-    resizeCalls,
-    drawnSizes,
-    closedBitmaps,
-    canvasInstances,
-    restore: () => createElementSpy.mockRestore(),
-  };
-};
-
-it('downscales oversized native iOS uploads to a bounded data URL while keeping the original blob for fullscreen', async () => {
-  const rasterizer = stubBoundedCanvasRasterizer({ width: 768, height: 576 });
-  const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
-  const decodedSources: string[] = [];
-  vi.stubGlobal(
-    'Image',
-    class {
-      src = '';
-      decode() {
-        decodedSources.push(this.src);
-        return Promise.resolve();
+it.each([
+  {
+    label: 'over-512KiB JPEG',
+    makeBlob: () => buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1024),
+  },
+  {
+    label: 'under-512KiB high-resolution PNG',
+    makeBlob: () => buildSyntheticPngBlob(2560, 1440, 128 * 1024),
+  },
+])(
+  'keeps %s original cached on iOS without decoding at upload completion, uses server thumbnail online, and returns null offline',
+  async ({ makeBlob }) => {
+    const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    let decodeUsed = false;
+    vi.stubGlobal(
+      'Image',
+      class {
+        src = '';
+        decode() {
+          decodeUsed = true;
+          return Promise.resolve();
+        }
       }
-    }
-  );
-  try {
-    const largePhoto = buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1024);
-    await seedSessionImageCache(identity, largePhoto, true);
-
-    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
-    expect(rasterizer.resizeCalls).toEqual([
-      { resizeWidth: MAX_SHARE_SAFE_PREVIEW_EDGE, resizeQuality: 'medium' },
-    ]);
-    expect(rasterizer.drawnSizes).toEqual([{ width: 768, height: 576 }]);
-    expect(rasterizer.closedBitmaps).toEqual([1]);
-    expect(rasterizer.canvasInstances[0]).toMatchObject({ width: 0, height: 0 });
-    expect(decodedSources).toEqual(['data:image/jpeg;base64,Ym91bmRlZA==']);
-
-    const inlineUrl = peekSessionImageUrl(identity, true);
-    expect(inlineUrl).toBe('data:image/jpeg;base64,Ym91bmRlZA==');
-    expect(
-      await getSessionImageDataUrl({ ...identity, token: 'token', variant: 'thumbnail' })
-    ).toBe(inlineUrl);
-    const originalUrl = await getSessionImageBlobUrl({
-      ...identity,
-      token: 'token',
-      variant: 'original',
-    });
-    expect(blobs.get(originalUrl)).toBe(largePhoto);
-  } finally {
-    readAsDataUrlSpy.mockRestore();
-    rasterizer.restore();
-  }
-});
-
-it('downscales compressed-small high-resolution PNGs on iOS to bound decoded pixel memory', async () => {
-  const rasterizer = stubBoundedCanvasRasterizer({ width: 768, height: 432 });
-  const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
-  try {
-    const highResSmallPng = buildSyntheticPngBlob(2560, 1440, 128 * 1024);
-    await seedSessionImageCache(identity, highResSmallPng, true);
-
-    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
-    expect(rasterizer.resizeCalls).toEqual([
-      { resizeWidth: MAX_SHARE_SAFE_PREVIEW_EDGE, resizeQuality: 'medium' },
-    ]);
-    expect(peekSessionImageUrl(identity, true)).toBe('data:image/png;base64,Ym91bmRlZA==');
-  } finally {
-    readAsDataUrlSpy.mockRestore();
-    rasterizer.restore();
-  }
-});
-
-it('hands off seeded large encrypted images on iOS offline with a share-safe data URL and no relay fetch', async () => {
-  const rasterizer = stubBoundedCanvasRasterizer({ width: 576, height: 768 });
-  const encryptedIdentity = {
-    ...identity,
-    imageId: 'encrypted-image',
-    encryption: buildEncryptedImageManifest(
-      'encrypted-image',
-      MAX_SHARE_SAFE_DATA_URL_BYTES + 2048
-    ),
-  };
-  try {
-    const largeEncryptedPhoto = buildSyntheticJpegBlob(
-      3024,
-      4032,
-      MAX_SHARE_SAFE_DATA_URL_BYTES + 2048
     );
-    await seedSessionImageCache(encryptedIdentity, largeEncryptedPhoto, true);
+    try {
+      const original = makeBlob();
+      await seedSessionImageCache(identity, original, true);
 
-    expect(rasterizer.resizeCalls).toEqual([
-      { resizeHeight: MAX_SHARE_SAFE_PREVIEW_EDGE, resizeQuality: 'medium' },
-    ]);
-    const inlineUrl = peekSessionImageUrl(encryptedIdentity, true);
-    expect(inlineUrl).toBe('data:image/jpeg;base64,Ym91bmRlZA==');
+      expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+      expect(decodeUsed).toBe(false);
+      expect(peekSessionImageUrl(identity, true)).toBeNull();
+      const cachedOriginalUrl = peekSessionImageUrl(identity, false);
+      expect(blobs.get(cachedOriginalUrl!)).toBe(original);
 
-    expect(
-      await getSessionImageDataUrl({
+      const offlineInline = await getSessionImageDataUrl({
+        ...identity,
+        token: 'token',
+        variant: 'thumbnail',
+        thumbnailWidth: MAX_SHARE_SAFE_PREVIEW_EDGE,
+      });
+      expect(offlineInline).toBeNull();
+      expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+
+      const fullscreenUrl = await getSessionImageBlobUrl({
+        ...identity,
+        token: 'token',
+        variant: 'original',
+      });
+      expect(blobs.get(fullscreenUrl)).toBe(original);
+
+      const serverThumbnail = buildSyntheticJpegBlob(512, 384, 16 * 1024);
+      const fetchSpy = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        blob: async () => serverThumbnail,
+      }));
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const onlineInline = await getSessionImageDataUrl({
+        ...identity,
+        token: 'token',
+        variant: 'thumbnail',
+        thumbnailWidth: MAX_SHARE_SAFE_PREVIEW_EDGE,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(onlineInline?.startsWith('data:image/jpeg;base64,')).toBe(true);
+    } finally {
+      readAsDataUrlSpy.mockRestore();
+    }
+  }
+);
+
+it.each([
+  {
+    label: 'over-512KiB encrypted JPEG',
+    mimeType: 'image/jpeg',
+    makeBlob: () => buildSyntheticJpegBlob(3024, 4032, MAX_SHARE_SAFE_DATA_URL_BYTES + 2048),
+  },
+  {
+    label: 'under-512KiB high-resolution encrypted PNG',
+    mimeType: 'image/png',
+    makeBlob: () => buildSyntheticPngBlob(2560, 1440, 128 * 1024),
+  },
+])(
+  'keeps seeded %s cached offline on iOS with no decode, no relay fetch, and null inline data URL',
+  async ({ mimeType, makeBlob }) => {
+    const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    let decodeUsed = false;
+    vi.stubGlobal(
+      'Image',
+      class {
+        src = '';
+        decode() {
+          decodeUsed = true;
+          return Promise.resolve();
+        }
+      }
+    );
+    try {
+      const source = makeBlob();
+      const encryptedIdentity = {
+        ...identity,
+        imageId: `encrypted-${mimeType.replace('/', '-')}`,
+        encryption: buildEncryptedImageManifest(
+          `encrypted-${mimeType.replace('/', '-')}`,
+          source.size,
+          mimeType
+        ),
+      };
+      await seedSessionImageCache(encryptedIdentity, source, true);
+
+      expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+      expect(decodeUsed).toBe(false);
+      expect(peekSessionImageUrl(encryptedIdentity, true)).toBeNull();
+
+      expect(
+        await getSessionImageDataUrl({
+          ...encryptedIdentity,
+          token: '',
+          variant: 'thumbnail',
+        })
+      ).toBeNull();
+      expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+
+      const fullscreenUrl = await getSessionImageBlobUrl({
         ...encryptedIdentity,
         token: '',
-        variant: 'thumbnail',
-      })
-    ).toBe(inlineUrl);
-    const fullscreenUrl = await getSessionImageBlobUrl({
-      ...encryptedIdentity,
-      token: '',
-      variant: 'original',
-    });
-    expect(blobs.get(fullscreenUrl)).toBe(largeEncryptedPhoto);
-  } finally {
-    rasterizer.restore();
-  }
-});
-
-it('downscales fetched oversized images in getSessionImageDataUrl to preserve iOS long-press data URLs', async () => {
-  const rasterizer = stubBoundedCanvasRasterizer({ width: 768, height: 576 });
-  const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
-  const largeFetchedPhoto = buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1);
-  vi.stubGlobal('fetch', async () => ({
-    ok: true,
-    status: 200,
-    blob: async () => largeFetchedPhoto,
-  }));
-  try {
-    const dataUrl = await getSessionImageDataUrl({
-      ...identity,
-      token: 'token',
-      variant: 'original',
-    });
-    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
-    expect(dataUrl).toBe('data:image/jpeg;base64,Ym91bmRlZA==');
-    const fullscreenUrl = await getSessionImageBlobUrl({
-      ...identity,
-      token: 'token',
-      variant: 'original',
-    });
-    expect(blobs.get(fullscreenUrl)).toBe(largeFetchedPhoto);
-  } finally {
-    readAsDataUrlSpy.mockRestore();
-    rasterizer.restore();
-  }
-});
-
-it('never Base64-encodes or pre-decodes oversized originals when bounded rasterization is unavailable', async () => {
-  const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
-  let decodeUsed = false;
-  vi.stubGlobal(
-    'Image',
-    class {
-      src = '';
-      decode() {
-        decodeUsed = true;
-        return Promise.resolve();
-      }
+        variant: 'original',
+      });
+      expect(blobs.get(fullscreenUrl)).toBe(source);
+    } finally {
+      readAsDataUrlSpy.mockRestore();
     }
-  );
-  try {
-    const largeOriginal = new window.Blob([new Uint8Array(MAX_SHARE_SAFE_DATA_URL_BYTES + 1)], {
-      type: 'image/jpeg',
-    });
-    await seedSessionImageCache(identity, largeOriginal, true);
-    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
-    expect(decodeUsed).toBe(false);
-    expect(peekSessionImageUrl(identity, true)).toBeNull();
-    expect(blobs.size).toBe(0);
-
-    const encryptedIdentity = {
-      ...identity,
-      imageId: 'encrypted-fallback',
-      encryption: buildEncryptedImageManifest(
-        'encrypted-fallback',
-        MAX_SHARE_SAFE_DATA_URL_BYTES + 1
-      ),
-    };
-    await seedSessionImageCache(encryptedIdentity, largeOriginal, true);
-    expect(readAsDataUrlSpy).not.toHaveBeenCalled();
-    expect(decodeUsed).toBe(false);
-    const fallbackUrl = await getSessionImageDataUrl({
-      ...encryptedIdentity,
-      token: '',
-      variant: 'thumbnail',
-    });
-    expect(blobs.get(fallbackUrl)).toBe(largeOriginal);
-  } finally {
-    readAsDataUrlSpy.mockRestore();
   }
-});
+);
+
+it.each([
+  {
+    label: 'over-512KiB JPEG',
+    makeBlob: () => buildSyntheticJpegBlob(4032, 3024, MAX_SHARE_SAFE_DATA_URL_BYTES + 1),
+  },
+  {
+    label: 'under-512KiB high-resolution PNG',
+    makeBlob: () => buildSyntheticPngBlob(2560, 1440, 128 * 1024),
+  },
+])(
+  'returns null instead of a blob or full-res data URL for fetched %s in getSessionImageDataUrl while caching fullscreen original',
+  async ({ makeBlob }) => {
+    const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    const fetchedOriginal = makeBlob();
+    const fetchSpy = vi.fn(async (url: string) =>
+      url.includes('/thumbnail')
+        ? { ok: false, status: 500, blob: async () => fetchedOriginal }
+        : { ok: true, status: 200, blob: async () => fetchedOriginal }
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const inlineUrl = await getSessionImageDataUrl({
+        ...identity,
+        token: 'token',
+        variant: 'thumbnail',
+      });
+      expect(inlineUrl).toBeNull();
+      expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+
+      const fullscreenUrl = await getSessionImageBlobUrl({
+        ...identity,
+        token: 'token',
+        variant: 'original',
+      });
+      expect(blobs.get(fullscreenUrl)).toBe(fetchedOriginal);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      readAsDataUrlSpy.mockRestore();
+    }
+  }
+);

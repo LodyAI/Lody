@@ -24,6 +24,7 @@ import {
   SessionFileCardLayout,
   SessionFileCardList,
 } from '@/components/ai-gui/session-file-card';
+import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { peekSessionImageUrl } from '@/lib/session-image-cache';
 import { conversationSurface } from '@/components/ai-gui/surface';
 import {
@@ -445,14 +446,17 @@ function PendingImageAttachment({
   const failed = state === 'failed';
   const readyPreviewUrl =
     attachment.ready?.type === 'image'
-      ? peekSessionImageUrl({
-          ...attachment.ready,
-          workspaceId,
-          sessionId,
-          imageId: attachment.ready.imageId,
-          transport: attachment.ready.transport,
-          machineId: attachment.ready.machineId,
-        })
+      ? peekSessionImageUrl(
+          {
+            ...attachment.ready,
+            workspaceId,
+            sessionId,
+            imageId: attachment.ready.imageId,
+            transport: attachment.ready.transport,
+            machineId: attachment.ready.machineId,
+          },
+          isNativeIOSAppShell()
+        )
       : null;
   const displayedPreviewUrl = readyPreviewUrl ?? previewUrl;
 

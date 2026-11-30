@@ -167,6 +167,7 @@ import {
   CornerLeftUp,
   FileText,
   Globe,
+  Image as ImageIcon,
   Info,
   ListChecks,
   MoveRight,
@@ -1223,6 +1224,26 @@ const viewStyles = stylex.create({
   },
   imageErrorBoxThumbnail: { padding: themeSpace[2] },
   imageErrorBoxFull: { minHeight: themeSpace[24] },
+  imagePlaceholderButton: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: themeSpace[1.5],
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[4],
+    color: themeColors.mutedForeground,
+    cursor: 'pointer',
+    textAlign: 'center',
+  },
+  imagePlaceholderLabel: {
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   imageButtonThumbnail: { display: 'block' },
   imageButtonFull: { display: 'inline-flex', maxWidth: '100%' },
   imageThumbnail: { objectFit: 'cover' },
@@ -8501,6 +8522,18 @@ export const WorkspaceUserImageBlock = ({
     retryNonce,
   ]);
 
+  const handleOpenPreview = () => {
+    if (onPreviewRequest) {
+      onPreviewRequest(entry.key);
+      return;
+    }
+    if (sessionImagePreview) {
+      sessionImagePreview.openImagePreview(entry.key);
+      return;
+    }
+    setLocalActiveImageKey(entry.key);
+  };
+
   return (
     <div
       ref={previewPortalAnchorRef}
@@ -8548,6 +8581,25 @@ export const WorkspaceUserImageBlock = ({
           </button>
         </div>
       )}
+      {!cachedThumbnailUrl &&
+        !isThumbnailLoading &&
+        !thumbnailLoadingError &&
+        !displayedThumbnailUrl && (
+          <button
+            type="button"
+            aria-label={t('sessions.messageQueue.previewImage', { name: previewImageAlt })}
+            onClick={handleOpenPreview}
+            {...stylex.props(
+              activityTypography.footnote,
+              viewStyles.imagePlaceholderButton,
+              isThumbnail ? viewStyles.imageErrorBoxThumbnail : viewStyles.imageErrorBoxFull,
+              isThumbnail ? thumbnailFrameStyle : viewStyles.imageFrameWidth
+            )}
+          >
+            <ImageIcon width={20} height={20} aria-hidden="true" />
+            <span {...stylex.props(viewStyles.imagePlaceholderLabel)}>{previewImageAlt}</span>
+          </button>
+        )}
       {(cachedThumbnailUrl || (!isThumbnailLoading && !thumbnailLoadingError)) &&
         displayedThumbnailUrl && (
           <>
@@ -8557,21 +8609,12 @@ export const WorkspaceUserImageBlock = ({
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
                 isThumbnail && thumbnailFrameStyle
               )}
-              onClick={() => {
-                if (onPreviewRequest) {
-                  onPreviewRequest(entry.key);
-                  return;
-                }
-                if (sessionImagePreview) {
-                  sessionImagePreview.openImagePreview(entry.key);
-                  return;
-                }
-                setLocalActiveImageKey(entry.key);
-              }}
+              onClick={handleOpenPreview}
             >
               <img
                 src={displayedThumbnailUrl}
                 alt={previewImageAlt}
+                decoding="async"
                 {...stylex.props(
                   isThumbnail ? viewStyles.imageThumbnail : viewStyles.imageFull,
                   isThumbnail && thumbnailFrameStyle

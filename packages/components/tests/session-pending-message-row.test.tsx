@@ -30,7 +30,7 @@ import {
 } from '../src/atoms/session-dispatch-delivery';
 
 import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
-import { MessageRowView } from '../src/components/ai-gui/view';
+import { MessageRowView, WorkspaceUserImageBlock } from '../src/components/ai-gui/view';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 
 import {
@@ -44,6 +44,7 @@ import {
   type PendingSessionSend,
 } from '../src/lib/session-pending-sends';
 import {
+  MAX_SHARE_SAFE_DATA_URL_BYTES,
   clearSessionImageCache,
   seedSessionImageCache,
   peekSessionImageUrl,
@@ -551,5 +552,132 @@ describe('SessionPendingMessages', () => {
     await act(async () => root.unmount());
     container.remove();
     pendingSends.dispose();
+  });
+
+  it('keeps the pending image preview URL on native iOS instead of switching to a newly seeded raw blob URL and renders a clickable placeholder for oversized inline images', async () => {
+    const win = window as unknown as {
+      Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+    };
+    const previousCapacitor = win.Capacitor;
+    win.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios' };
+    let nextBlobUrl = 0;
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:ios-preview-${++nextBlobUrl}`);
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('Network unavailable');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const workspaceId = 'pending-row-workspace' as WorkspaceId;
+    const largeBlob = new Blob([new Uint8Array(MAX_SHARE_SAFE_DATA_URL_BYTES + 512)], {
+      type: 'image/jpeg',
+    });
+    const identity = {
+      workspaceId,
+      sessionId,
+      imageId: 'oversized-ios-photo',
+    };
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(authTokenAtom, 'synthetic-preview-token');
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      const pendingAttachment: SessionAttachmentDraft = {
+        id: 'ios-photo-draft',
+        kind: 'image',
+        source: largeBlob,
+        name: 'photo.jpg',
+        mimeType: 'image/jpeg',
+        lastModified: 0,
+        progress: 50,
+      };
+      await act(async () => {
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(PendingMessageRow, {
+              record: record({ attachments: [pendingAttachment] }),
+              onRetry: vi.fn(),
+              onCancel: vi.fn(),
+            })
+          )
+        );
+      });
+      const initialSrc = container.querySelector('img')?.getAttribute('src');
+      expect(initialSrc).toBeTruthy();
+
+      await seedSessionImageCache(identity, largeBlob, true);
+      const cachedOriginalBlobUrl = peekSessionImageUrl(identity, false);
+      expect(cachedOriginalBlobUrl).toBeTruthy();
+      expect(cachedOriginalBlobUrl).not.toBe(initialSrc);
+
+      await act(async () => {
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(PendingMessageRow, {
+              record: record({
+                attachments: [
+                  {
+                    ...pendingAttachment,
+                    progress: 100,
+                    ready: {
+                      type: 'image',
+                      imageId: identity.imageId,
+                      mimeType: 'image/jpeg',
+                      sizeBytes: largeBlob.size,
+                    },
+                  },
+                ],
+              }),
+              onRetry: vi.fn(),
+              onCancel: vi.fn(),
+            })
+          )
+        );
+      });
+      expect(container.querySelector('img')?.getAttribute('src')).toBe(initialSrc);
+
+      const onPreviewRequest = vi.fn();
+      await act(async () => {
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(WorkspaceUserImageBlock, {
+              entry: {
+                key: 'msg-1:0:0',
+                sessionId,
+                imageId: identity.imageId,
+                mimeType: 'image/jpeg',
+                sizeBytes: largeBlob.size,
+                fileName: 'photo.jpg',
+              },
+              onPreviewRequest,
+            })
+          )
+        );
+      });
+      expect(container.querySelector('img')).toBeNull();
+      const placeholderButton = container.querySelector('button[aria-label*="photo.jpg"]');
+      expect(placeholderButton).not.toBeNull();
+      await act(async () => {
+        placeholderButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(onPreviewRequest).toHaveBeenCalledWith('msg-1:0:0');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearSessionImageCache();
+      createObjectUrlSpy.mockRestore();
+      win.Capacitor = previousCapacitor;
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -14,6 +14,7 @@ type CacheEntry = {
   blob: Blob;
   blobUrl: string;
   dataUrl?: string;
+  oversizedForInlineShareSafe?: boolean;
 };
 
 const imageCache = new Map<string, CacheEntry>();
@@ -313,100 +314,16 @@ const readImageDimensionsFromBlob = async (blob: Blob): Promise<ImageDimensions 
   }
 };
 
-const estimateDataUrlBytes = (dataUrl: string): number => {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) return dataUrl.length;
-  return Math.ceil(((dataUrl.length - comma - 1) * 3) / 4);
-};
-
-const encodeCanvasToBoundedDataUrl = (
-  canvas: HTMLCanvasElement,
-  sourceMimeType: string
-): string | null => {
-  if (sourceMimeType !== 'image/jpeg') {
-    const pngDataUrl = canvas.toDataURL('image/png');
-    if (
-      pngDataUrl.startsWith('data:image/') &&
-      estimateDataUrlBytes(pngDataUrl) <= MAX_SHARE_SAFE_DATA_URL_BYTES
-    ) {
-      return pngDataUrl;
-    }
-  }
-  for (const quality of [0.85, 0.7, 0.55]) {
-    const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
-    if (
-      jpegDataUrl.startsWith('data:image/') &&
-      estimateDataUrlBytes(jpegDataUrl) <= MAX_SHARE_SAFE_DATA_URL_BYTES
-    ) {
-      return jpegDataUrl;
-    }
-  }
-  return null;
-};
-
-const createBoundedPreviewDataUrl = async (
+const isWithinShareSafeBounds = async (
   blob: Blob,
-  maxEdge: number,
-  dimensions: ImageDimensions | null,
-  signal?: AbortSignal
-): Promise<string | null> => {
-  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
-    return null;
-  }
-  let bitmap: ImageBitmap | null = null;
-  let canvas: HTMLCanvasElement | null = null;
-  try {
-    const resizeOptions: ImageBitmapOptions =
-      dimensions && dimensions.height > dimensions.width
-        ? { resizeHeight: Math.min(dimensions.height, maxEdge), resizeQuality: 'medium' }
-        : {
-            resizeWidth: dimensions ? Math.min(dimensions.width, maxEdge) : maxEdge,
-            resizeQuality: 'medium',
-          };
-    bitmap = await createImageBitmap(blob, resizeOptions);
-    if (signal?.aborted || bitmap.width <= 0 || bitmap.height <= 0) {
-      return null;
-    }
-    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-    const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
-    const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
-    canvas = document.createElement('canvas');
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-    const context = canvas.getContext('2d');
-    if (!context) return null;
-    context.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
-    return encodeCanvasToBoundedDataUrl(canvas, blob.type);
-  } catch {
-    return null;
-  } finally {
-    bitmap?.close();
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-  }
-};
-
-const createShareSafeDataUrl = async (
-  blob: Blob,
-  maxEdge = MAX_SHARE_SAFE_PREVIEW_EDGE,
-  signal?: AbortSignal
-): Promise<string | null> => {
+  maxEdge = MAX_SHARE_SAFE_PREVIEW_EDGE
+): Promise<boolean> => {
+  if (blob.size > MAX_SHARE_SAFE_DATA_URL_BYTES) return false;
   const dimensions = await readImageDimensionsFromBlob(blob);
-  if (signal?.aborted) return null;
-  const needsDownscale =
-    blob.size > MAX_SHARE_SAFE_DATA_URL_BYTES ||
-    (dimensions !== null && (dimensions.width > maxEdge || dimensions.height > maxEdge));
-  if (!needsDownscale) {
-    return await blobToDataUrl(blob);
+  if (dimensions !== null && (dimensions.width > maxEdge || dimensions.height > maxEdge)) {
+    return false;
   }
-  const bounded = await createBoundedPreviewDataUrl(blob, maxEdge, dimensions, signal);
-  if (bounded) {
-    return bounded;
-  }
-  if (signal?.aborted) return null;
-  return blob.size <= MAX_SHARE_SAFE_DATA_URL_BYTES ? await blobToDataUrl(blob) : null;
+  return true;
 };
 
 type GetSessionImageCacheEntryArgs = Partial<import('@lody/shared').SessionImagePayload> & {
@@ -462,12 +379,17 @@ export async function seedSessionImageCache(
   signal?: AbortSignal
 ): Promise<void> {
   const generation = cacheGeneration;
-  const dataUrl = shareSafe
-    ? await createShareSafeDataUrl(blob, MAX_SHARE_SAFE_PREVIEW_EDGE, signal)
-    : undefined;
-  if (generation !== cacheGeneration || signal?.aborted) return;
-  if (shareSafe && !dataUrl && !identity.encryption && blob.size > MAX_SHARE_SAFE_DATA_URL_BYTES) {
-    return;
+  let dataUrl: string | undefined;
+  let oversizedForInlineShareSafe = false;
+  if (shareSafe) {
+    const withinBounds = await isWithinShareSafeBounds(blob);
+    if (generation !== cacheGeneration || signal?.aborted) return;
+    if (withinBounds) {
+      dataUrl = await blobToDataUrl(blob);
+      if (generation !== cacheGeneration || signal?.aborted) return;
+    } else {
+      oversizedForInlineShareSafe = true;
+    }
   }
   const blobUrl = URL.createObjectURL(blob);
   const decodeSrc = shareSafe ? dataUrl : blobUrl;
@@ -484,7 +406,8 @@ export async function seedSessionImageCache(
       return;
     }
     const entry = writeBlobToMemoryCache(originalCacheKey(identity), blob, blobUrl);
-    entry.dataUrl = dataUrl ?? undefined;
+    entry.dataUrl = dataUrl;
+    entry.oversizedForInlineShareSafe = oversizedForInlineShareSafe;
   } catch (error) {
     URL.revokeObjectURL(blobUrl);
     throw error;
@@ -559,7 +482,8 @@ const getLocalSessionImageCacheEntry = async (
 };
 
 const getSessionImageCacheEntry = async (
-  args: GetSessionImageCacheEntryArgs
+  args: GetSessionImageCacheEntryArgs,
+  options?: { preferBoundedThumbnail?: boolean }
 ): Promise<CacheEntry> => {
   const {
     workspaceId,
@@ -608,8 +532,14 @@ const getSessionImageCacheEntry = async (
 
   // A just-uploaded original already has the exact bytes the thumbnail depicts.
   // CSS owns the frame's fit; no second request is needed at the send handoff.
-  const original = imageCache.get(originalCacheKey(args));
-  if (original) {
+  const originalKey = originalCacheKey(args);
+  const original = imageCache.get(originalKey);
+  const shouldFetchServerThumbnail =
+    Boolean(options?.preferBoundedThumbnail) &&
+    variant === 'thumbnail' &&
+    !args.encryption &&
+    Boolean(original?.oversizedForInlineShareSafe);
+  if (original && !shouldFetchServerThumbnail) {
     touchCacheEntry(original);
     return original;
   }
@@ -624,7 +554,7 @@ const getSessionImageCacheEntry = async (
     if (args.encryption) {
       const blob = await protectedAttachmentBlob({ ...args, encryption: args.encryption });
       if (requestGeneration !== cacheGeneration) throw new Error('Image request retired');
-      return writeBlobToMemoryCache(key, blob);
+      return writeBlobToMemoryCache(originalKey, blob);
     }
 
     const persistedBlob = await readBlobFromPersistentCache(requestUrl);
@@ -647,11 +577,18 @@ const getSessionImageCacheEntry = async (
 
     let blob: Blob;
     let shouldPersistRequestUrl = false;
+    let cacheKey = key;
     if (response?.ok) {
       blob = await response.blob();
       shouldPersistRequestUrl = true;
     } else if (variant === 'thumbnail') {
+      const cachedOriginal = imageCache.get(originalKey);
+      if (cachedOriginal) {
+        touchCacheEntry(cachedOriginal);
+        return cachedOriginal;
+      }
       // Fallback to the original image when the thumbnail transform is unavailable.
+      cacheKey = originalKey;
       const persistedOriginalBlob = await readBlobFromPersistentCache(originalUrl);
       if (persistedOriginalBlob) {
         blob = persistedOriginalBlob;
@@ -674,7 +611,7 @@ const getSessionImageCacheEntry = async (
       throw requestError instanceof Error ? requestError : new Error('Failed to load image');
     }
 
-    const entry = writeBlobToMemoryCache(key, blob);
+    const entry = writeBlobToMemoryCache(cacheKey, blob);
     if (shouldPersistRequestUrl) {
       void writeBlobToPersistentCache(requestUrl, blob);
     }
@@ -699,16 +636,24 @@ export const getSessionImageBlobUrl = async (
 
 export const getSessionImageDataUrl = async (
   args: GetSessionImageCacheEntryArgs
-): Promise<string> => {
-  const entry = await getSessionImageCacheEntry(args);
+): Promise<string | null> => {
+  const entry = await getSessionImageCacheEntry(args, { preferBoundedThumbnail: true });
   if (entry.dataUrl) {
     return entry.dataUrl;
   }
-
-  const dataUrl = await createShareSafeDataUrl(entry.blob, MAX_SHARE_SAFE_PREVIEW_EDGE);
-  if (!dataUrl) {
-    return entry.blobUrl;
+  if (entry.oversizedForInlineShareSafe) {
+    return null;
   }
+  const withinBounds = await isWithinShareSafeBounds(entry.blob);
+  if (!withinBounds) {
+    const current = imageCache.get(entry.key);
+    if (current === entry) {
+      current.oversizedForInlineShareSafe = true;
+    }
+    return null;
+  }
+
+  const dataUrl = await blobToDataUrl(entry.blob);
   const current = imageCache.get(entry.key);
   if (current === entry) {
     current.dataUrl = dataUrl;
