@@ -219,6 +219,31 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     expect(harness.events.indexOf('cancel')).toBeLessThan(harness.events.indexOf('dispatch'));
   });
 
+  it('dispatches the follow-up even when whole-Repo persistence fails', async () => {
+    const entry = makeEntry('user-turn-flush-independent', 'pending');
+    const harness = makeDeliveryRuntime(entry);
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    Object.assign(harness.runtime.repo, { flush });
+
+    await expect(
+      deliverUserTurn(harness.runtime, {
+        sessionId,
+        entry,
+        targetMachineId: machineId,
+        delivery: { kind: 'dispatch', interruptTurnId: 'assistant:turn-1' },
+      })
+    ).resolves.toBeUndefined();
+
+    expect(harness.upsertDocMeta).toHaveBeenCalledWith(
+      getSessionRoomId(sessionId),
+      expect.objectContaining({ lastCanceledTurn: expect.any(String) })
+    );
+    expect(harness.requestSessionDispatchTurn).toHaveBeenCalledOnce();
+    expect(flush).not.toHaveBeenCalled();
+  });
+
   it('interrupts active turn when a deferred guide with forceInterruptOnUnsupported receives unsupported', async () => {
     const entry = makeEntry('user-turn-3', 'pending_apply');
     const harness = makeDeliveryRuntime(entry);

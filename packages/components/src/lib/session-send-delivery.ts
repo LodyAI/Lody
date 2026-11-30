@@ -62,9 +62,8 @@ export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Streams hosts await writes directly. A buffered Repo supplies its flush.
-  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'> &
-    Partial<Pick<WorkspaceRuntime['repo'], 'flush'>>;
+  // Writers await local commits; whole-Repo persistence stays independent of delivery.
+  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
       WorkspaceRuntime,
@@ -520,7 +519,6 @@ async function promoteGuideToFollowUp(
   // A started, terminal or removed turn is not repairable.
   if (!promoted) return;
   await dispatchUserTurn(runtime, sessionId, userTurnId, options);
-  await runtime.repo.flush?.();
 }
 
 /**
@@ -646,7 +644,6 @@ export async function interruptActiveTurnForFollowUp(
         draft.cancelRequest = { id: cancelId, turnId, pauseInbox: false };
       });
     });
-    await runtime.repo.flush?.();
     await runtime.writer.upsertDocMeta(roomId, {
       lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
     } as Partial<SessionMeta>);

@@ -676,9 +676,6 @@ export function useSessionActions(): SessionActions {
           });
         });
       }
-      if (persistCancelRequest) {
-        await runtime.repo.flush();
-      }
       if (!interrupt || persistCancelRequest) {
         const cancelMarker =
           persistCancelRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId;
