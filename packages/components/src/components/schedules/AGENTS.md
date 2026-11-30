@@ -36,16 +36,14 @@
   a schedule that posts into one chat leads with that chat and reads its runs
   from it (`useScheduleChatRuns`: user turns whose `scheduleRun.scheduleId`
   matches, via `readAll` only while the tab is open). Nothing new is stored.
-- The editor reuses the composer's parts: one box holds name, a hairline, the
-  prompt and, along its bottom, the composer's own "+" MCP menu
-  (`AttachmentAddMenu` + `buildScheduleMcpMenu`) and Agent controls
-  (`ScheduleAgentControls` = `DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
+- The editor reuses composer controls: one box holds name, hairline, prompt,
+  the "+" MCP menu (`AttachmentAddMenu` + `buildScheduleMcpMenu`), and
+  `ScheduleAgentControls` (`DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
   Preserve ACP value types through save; never stringify option values.
-  Under the box are the chat landing's context pills — `DesktopMachineMenu`, the
-  project chip, the worktree checkbox. Destination and trigger share one card;
-  timed/manual is a row (`Tabs`) in it. The name is larger and semibold and
-  autofocuses on a new schedule. Do not fork look-alikes of
-  these controls; pass props to the shared ones.
+  Under the box sit the landing context pills (`DesktopMachineMenu`, project chip,
+  worktree checkbox). Destination and trigger share one card; timed/manual is a
+  `Tabs` row. The name is larger, semibold, and autofocuses on new schedules. Do
+  not fork look-alikes; pass props to shared controls.
 - Machine choices are owned machines with agents. New schedules use
   `pickScheduleAgent` over `readChatLandingDefaults`, then `seedScheduleAgentRunRef`
   to restore the landing's Agent, model, options and advertised permissions from
