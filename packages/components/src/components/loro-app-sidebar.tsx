@@ -39,7 +39,6 @@ import { CSS } from '@dnd-kit/utilities';
 import { useSidebarKeyboardNav } from '@/hooks/use-sidebar-keyboard-nav';
 import { useLocation, useRouter } from '@tanstack/react-router';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
@@ -2092,24 +2091,19 @@ export function LoroAppSidebar({
     return null;
   }, [location.pathname, location.search, selectedSessionId, workspaceSlug]);
 
-  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
   const openToday = useOpenToday();
   // Open Today from anywhere; rebindable in Settings > Keyboard shortcuts.
-  // Registered only while the experiment is on, over `TodayCommandPlaceholder`.
-  useCommand(
-    {
-      id: 'today.open',
-      title: t('commands.today.open', 'Open Today'),
-      titleKey: 'commands.today.open',
-      category: 'Navigation',
-      keybindings: getCommandKeybindings('today.open'),
-      when: () => Boolean(workspaceSlug),
-      run: () => {
-        if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
-      },
+  useCommand({
+    id: 'today.open',
+    title: t('commands.today.open', 'Open Today'),
+    titleKey: 'commands.today.open',
+    category: 'Navigation',
+    keybindings: getCommandKeybindings('today.open'),
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
     },
-    todayEnabled
-  );
+  });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
@@ -4915,13 +4909,9 @@ export function LoroAppSidebar({
             });
           }
         }}
-        onTodayClicked={
-          todayEnabled
-            ? () => {
-                if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
-              }
-            : undefined
-        }
+        onTodayClicked={() => {
+          if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
+        }}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}

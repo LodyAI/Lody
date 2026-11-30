@@ -117,7 +117,6 @@ import {
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
-  todayFeatureEnabledAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -944,7 +943,6 @@ function WorkspaceChatLanding({
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
   const isMobile = viewportIsMobile && !isEmbedded;
-  const todayFeatureEnabled = useAtomValue(todayFeatureEnabledAtom);
   const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
   const usesMobileKeyboardAction = isMobile || isNativeAppShell();
@@ -7667,7 +7665,7 @@ function WorkspaceChatLanding({
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
           onChatAddToToday={
-            todayFeatureEnabled && runtime && currentUser?.id
+            runtime && currentUser?.id
               ? (chatId) => {
                   const userId = currentUser.id;
                   void appendSessionToToday({
@@ -7691,11 +7689,7 @@ function WorkspaceChatLanding({
           }
           onChatRestore={handleMobileChatRestore}
           onChatPermanentDelete={handleMobileChatPermanentDelete}
-          onTodayOpen={
-            todayFeatureEnabled
-              ? () => openToday({ workspaceSlug, sameWorkspace: true })
-              : undefined
-          }
+          onTodayOpen={() => openToday({ workspaceSlug, sameWorkspace: true })}
           onSettingsOpen={() => {
             void navigate({
               to: '/$workspaceName/settings',

@@ -5192,8 +5192,6 @@
   "settings.experimental.enable": "Activar funciones experimentales",
   "settings.experimental.roostHistory": "Historial de Roost",
   "settings.experimental.roostHistoryHelper": "Usa Roost para nuevas conversaciones. Los espacios de trabajo cifrados requieren una máquina compatible con Roost cifrado.",
-  "settings.experimental.today": "Hoy",
-  "settings.experimental.todayHelper": "Un esquema diario para notas, prompts y conversaciones. Desactivarlo solo lo oculta; tus notas siguen sincronizándose.",
   "mention.category.file.label": "Archivos",
   "mention.category.issue.label": "Issues",
   "mention.category.pr.label": "Pull Requests",

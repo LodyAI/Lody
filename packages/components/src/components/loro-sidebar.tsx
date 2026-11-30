@@ -796,7 +796,7 @@ export interface LoroSidebarProps {
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
-  /** Shows the experimental Today entry (specs/today-outline.md); absent when switched off. */
+  /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
