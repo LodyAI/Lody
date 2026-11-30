@@ -79,7 +79,7 @@ awareness. Rows carry no template id; Settings and `lody_catalog` recognise an e
 HTTPS host and path or stdio package. Logos are inlined SVG paths from licensed sources
 (listed in THIRD_PARTY_NOTICES.md), so the catalog makes no network request in local-only
 builds; DeepWiki has no licensed mark yet and keeps a monogram. Cards show the viewer's
-machines as an avatar stack whose hover names each machine and its state.
+machines as side-by-side monitor icons whose hover or focus names each machine and its state.
 
 Machines without a reachable browser keep the same attempt, PKCE verifier and state. The
 loopback listener still runs; a `complete` action takes the browser's final
