@@ -114,6 +114,9 @@ export class CliMachineMonitorRuntime {
         streamsOptions.shardHostSuffix
       ),
     });
+    // Runtime error/disconnected recovery relies on EphemeralStreamCrdt's built-in
+    // error self-healing and default retry.maxAttempts: Infinity; passing a finite
+    // retry cap would require external rejoin supervision.
     this.transport = new EphemeralStreamCrdt({
       streamUrl: toLodyMachineMonitorStreamUrl(durableStreamUrl),
       auth: streamsOptions.auth,
@@ -179,7 +182,6 @@ export class CliMachineMonitorRuntime {
       const result = await transport.join({
         onStatusChange: (status) => {
           if (status === 'joined') this.reconcileObservers();
-          if (status === 'error' || status === 'disconnected') this.scheduleRejoin();
         },
       });
       if (this.stopped || this.transport !== transport) {
@@ -205,15 +207,6 @@ export class CliMachineMonitorRuntime {
       }, delayMs);
       this.joinRetryTimer.unref?.();
     }
-  }
-
-  private scheduleRejoin(): void {
-    if (this.stopped || this.joinRetryTimer) return;
-    this.joinRetryTimer = setTimeout(() => {
-      this.joinRetryTimer = null;
-      this.transport?.rejoin();
-    }, 2_000);
-    this.joinRetryTimer.unref?.();
   }
 
   private reconcileObservers(): void {
