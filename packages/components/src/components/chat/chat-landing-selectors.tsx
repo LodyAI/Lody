@@ -30,6 +30,7 @@ export const getModeIcon = (modeId: string | null): ReactNode => {
   switch (modeId) {
     case 'plan':
       return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+    case 'accept-edits':
     case 'acceptEdits':
       return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
     case 'dontAsk':

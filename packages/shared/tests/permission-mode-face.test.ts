@@ -57,10 +57,33 @@ describe('classifyPermissionModeFace', () => {
       tone: 'neutral',
       render: 'icon',
     });
-    expect(classifyPermissionModeFace('acceptEdits')).toMatchObject({
+    expect(classifyPermissionModeFace('acceptEdits')).toEqual({
+      kind: 'accept-edits',
+      tone: 'neutral',
+      render: 'icon',
+    });
+    expect(classifyPermissionModeFace('accept-edits')).toEqual({
+      kind: 'accept-edits',
       tone: 'neutral',
       render: 'icon',
     });
     expect(classifyPermissionModeFace('plan')).toMatchObject({ tone: 'neutral', render: 'icon' });
+  });
+
+  it('classifies the Antigravity kebab-case mode set consistently', () => {
+    expect(classifyPermissionModeFace('default')).toEqual({ kind: 'hidden' });
+    expect(classifyPermissionModeFace('accept-edits')).toEqual(
+      classifyPermissionModeFace('acceptEdits')
+    );
+    expect(classifyPermissionModeFace('auto')).toEqual({
+      kind: 'auto',
+      tone: 'neutral',
+      render: 'auto-label',
+    });
+    expect(classifyPermissionModeFace('plan')).toEqual({
+      kind: 'plan',
+      tone: 'neutral',
+      render: 'icon',
+    });
   });
 });
