@@ -1,5 +1,6 @@
 import { isPidAliveSyncLegacy } from '@lody/shared/node/process';
-import { AgentSideConnection, PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import { PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk/unstable';
 import { initializeAndSetAcpSessionArchived, initializeAndReadAcpRateLimits } from './acp-runner';
 import { EventEmitter } from 'events';
 import type { ChildProcess } from 'child_process';
@@ -147,6 +148,60 @@ base_url = "https://gateway.example/v1"
   });
 });
 
+const connectTestV1Agent = (
+  handlers: {
+    initialize: (params: acp.InitializeRequest) => Promise<acp.InitializeResponse>;
+    newSession?: (params: acp.NewSessionRequest) => Promise<acp.NewSessionResponse>;
+    loadSession?: (params: acp.LoadSessionRequest) => Promise<acp.LoadSessionResponse>;
+    closeSession?: (params: acp.CloseSessionRequest) => Promise<acp.CloseSessionResponse>;
+    deleteSession?: (params: acp.DeleteSessionRequest) => Promise<acp.DeleteSessionResponse>;
+    authenticate?: (params: acp.AuthenticateRequest) => Promise<acp.AuthenticateResponse>;
+    prompt?: (params: acp.PromptRequest) => Promise<acp.PromptResponse>;
+    cancel?: (params: acp.CancelNotification) => Promise<void>;
+    extMethod?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  },
+  stream: Stream
+) => {
+  let app = acp
+    .agent({ name: 'test-agent' })
+    .onRequest(acp.methods.agent.initialize, ({ params }) => handlers.initialize(params));
+  if (handlers.newSession) {
+    const fn = handlers.newSession;
+    app = app.onRequest(acp.methods.agent.session.new, ({ params }) => fn(params));
+  }
+  if (handlers.loadSession) {
+    const fn = handlers.loadSession;
+    app = app.onRequest(acp.methods.agent.session.load, ({ params }) => fn(params));
+  }
+  if (handlers.closeSession) {
+    const fn = handlers.closeSession;
+    app = app.onRequest(acp.methods.agent.session.close, ({ params }) => fn(params));
+  }
+  if (handlers.deleteSession) {
+    const fn = handlers.deleteSession;
+    app = app.onRequest(acp.methods.agent.session.delete, ({ params }) => fn(params));
+  }
+  if (handlers.authenticate) {
+    const fn = handlers.authenticate;
+    app = app.onRequest(acp.methods.agent.authenticate, ({ params }) => fn(params));
+  }
+  if (handlers.prompt) {
+    const fn = handlers.prompt;
+    app = app.onRequest(acp.methods.agent.session.prompt, ({ params }) => fn(params));
+  }
+  if (handlers.cancel) {
+    const fn = handlers.cancel;
+    app = app.onNotification(acp.methods.agent.session.cancel, ({ params }) => fn(params));
+  }
+  if (handlers.extMethod) {
+    const fn = handlers.extMethod;
+    app = app.onRequest('*', ({ method, params }) =>
+      fn(method, (params ?? {}) as Record<string, unknown>)
+    );
+  }
+  return app.connect(stream);
+};
+
 describe('shutdownLocalAcpAgent', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -162,8 +217,8 @@ describe('shutdownLocalAcpAgent', () => {
     const stored = new Set<string>();
     const requests: string[] = [];
     let onRequest = () => {};
-    const _agent = new AgentSideConnection(
-      () => ({
+    const _agent = connectTestV1Agent(
+      {
         initialize: async () => ({
           protocolVersion: PROTOCOL_VERSION,
           agentCapabilities: {
@@ -189,7 +244,7 @@ describe('shutdownLocalAcpAgent', () => {
         authenticate: async () => ({}),
         prompt: async () => ({ stopReason: 'end_turn' as const }),
         cancel: async () => {},
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     const { client, acpSessionId } = await createAcpClient({
@@ -322,8 +377,8 @@ describe('read-only quota ACP handshake', () => {
       };
       let sessions = 0;
       let initialization: unknown;
-      const _server = new AgentSideConnection(
-        () => ({
+      const _server = connectTestV1Agent(
+        {
           initialize: async (params) => {
             initialization = params.clientCapabilities;
             return {
@@ -349,7 +404,7 @@ describe('read-only quota ACP handshake', () => {
               throw new Error(method);
             return limits;
           },
-        }),
+        },
         { readable: outbound.readable, writable: inbound.writable } as Stream
       );
       const result = initializeAndReadAcpRateLimits({
@@ -373,8 +428,8 @@ describe('Antigravity quota removal', () => {
     const inbound = new TransformStream();
     const prompts: unknown[] = [];
     const sessions: unknown[] = [];
-    const _server = new AgentSideConnection(
-      () => ({
+    const _server = connectTestV1Agent(
+      {
         initialize: async () => ({
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: { name: 'antigravity-acp', version: '1.4.5' },
@@ -391,7 +446,7 @@ describe('Antigravity quota removal', () => {
           return { stopReason: 'end_turn' };
         },
         cancel: async () => {},
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     await expect(
@@ -435,8 +490,8 @@ describe('ACP archive synchronization (#1537)', () => {
     const unexpected = async () => {
       throw new Error('Archive must never activate an agent');
     };
-    const _server = new AgentSideConnection(
-      () => ({
+    const _server = connectTestV1Agent(
+      {
         initialize: async (params) => {
           expect(params.clientCapabilities).toMatchObject({
             terminal: false,
@@ -458,7 +513,7 @@ describe('ACP archive synchronization (#1537)', () => {
           requests.push({ method, params });
           return {};
         },
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     const stream = { readable: inbound.readable, writable: outbound.writable } as Stream;
@@ -491,8 +546,8 @@ describe('ACP archive synchronization (#1537)', () => {
     const unexpected = async () => {
       throw new Error('Unexpected activation');
     };
-    const _server = new AgentSideConnection(
-      () => ({
+    const _server = connectTestV1Agent(
+      {
         initialize: async () => ({
           protocolVersion: PROTOCOL_VERSION,
           agentCapabilities: {
@@ -507,7 +562,7 @@ describe('ACP archive synchronization (#1537)', () => {
           mutations.push({ method, params });
           return {};
         },
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     await expect(

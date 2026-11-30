@@ -1,7 +1,11 @@
-import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
-import { parseLodyExtensionCapabilities, parseRateLimitsSnapshot } from './lody-acp-extension';
+import {
+  initializeAndSetStandaloneSessionArchived,
+  type StandaloneSessionArchiveResult,
+} from './drivers/extensions/archive-port';
+import { initializeAndQueryAcpRateLimits } from './drivers/extensions/rate-limits-port';
 import { platformLayer, toShared } from '@/platform/process-options';
 import { Effect } from 'effect';
+import { z } from 'zod';
 import { prepareDeepSeekNodeEnvironment } from './deepseek-system-node';
 import type { ChildProcess } from 'child_process';
 import os from 'os';
@@ -9,14 +13,11 @@ import path from 'path';
 import * as fs from 'fs';
 import {
   ndJsonStream,
-  ClientSideConnection,
-  PROTOCOL_VERSION,
   type Stream,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import { v4 as uuidV4 } from 'uuid';
-import { z } from 'zod';
 
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -405,24 +406,7 @@ export class AcpQuotaCleanupError extends Error {
 }
 
 export async function initializeAndReadAcpRateLimits(stream: Stream) {
-  const connection = new ClientSideConnection(
-    () => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
-      sessionUpdate: async () => {},
-    }),
-    stream
-  );
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  const capabilities = parseLodyExtensionCapabilities(initialized.agentCapabilities?._meta);
-  if (capabilities.rateLimits?.query !== true) {
-    throw new Error('Rate-limit query unsupported');
-  }
-  return parseRateLimitsSnapshot(
-    await connection.request(LODY_EXTENSION_METHODS.rateLimitsGet, {})
-  );
+  return await initializeAndQueryAcpRateLimits(stream);
 }
 
 /** Core rate-limit queries negotiate capabilities without creating a session. */
@@ -458,7 +442,7 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   return started.snapshot;
 }
 
-export type SessionArchiveResult = 'native' | 'title-marker' | 'unsupported' | 'superseded';
+export type SessionArchiveResult = StandaloneSessionArchiveResult;
 
 /** Negotiates only Core, with no session creation, permissions, filesystem or MCP access. */
 export async function initializeAndSetAcpSessionArchived(
@@ -470,34 +454,7 @@ export async function initializeAndSetAcpSessionArchived(
     signal?: AbortSignal;
   }
 ): Promise<SessionArchiveResult> {
-  const connection = new ClientSideConnection(
-    () => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
-      sessionUpdate: async () => {},
-    }),
-    stream
-  );
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  const capability = parseLodyExtensionCapabilities(
-    initialized.agentCapabilities?._meta
-  ).sessionArchive;
-  if (!capability) return 'unsupported';
-  if (!(await options.shouldApply())) return 'superseded';
-  options.signal?.throwIfAborted();
-  z.object({})
-    .strict()
-    .parse(
-      await connection.request(
-        options.archived
-          ? LODY_EXTENSION_METHODS.sessionArchive
-          : LODY_EXTENSION_METHODS.sessionUnarchive,
-        { sessionId: options.nativeSessionId }
-      )
-    );
-  return capability.mode;
+  return await initializeAndSetStandaloneSessionArchived(stream, options);
 }
 
 export async function setLocalAcpSessionArchived(

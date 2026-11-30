@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ACPSessionId, AcpSessionNotification, SessionId } from '@lody/shared';
-import type { AuthMethod, InitializeResponse, NewSessionResponse } from '@agentclientprotocol/sdk';
+import type {
+  AuthMethod,
+  InitializeResponse,
+  NewSessionResponse,
+} from '@agentclientprotocol/sdk/unstable';
 
 const connectionMocks = vi.hoisted(() => ({
   initialize: vi.fn(),
@@ -11,20 +15,29 @@ const connectionMocks = vi.hoisted(() => ({
   abort: new AbortController(),
 }));
 
-vi.mock('@agentclientprotocol/sdk', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@agentclientprotocol/sdk')>();
-  return {
-    ...actual,
-    ClientSideConnection: class MockClientSideConnection {
-      signal = connectionMocks.abort.signal;
-      initialize = connectionMocks.initialize;
-      newSession = connectionMocks.newSession;
-      loadSession = connectionMocks.loadSession;
-      resumeSession = connectionMocks.resumeSession;
-      request = connectionMocks.request;
-    },
-  };
-});
+vi.mock('../src/agent/drivers/v1/v1-driver', () => ({
+  connectV1WireDriver: () => ({
+    protocolVersion: 1 as const,
+    signal: connectionMocks.abort.signal,
+    closed: new Promise<void>(() => {}),
+    close: vi.fn(),
+    rawRequest: connectionMocks.request,
+    request: connectionMocks.request,
+    rawNotify: vi.fn(),
+    initialize: connectionMocks.initialize,
+    newSession: connectionMocks.newSession,
+    loadSession: connectionMocks.loadSession,
+    resumeSession: connectionMocks.resumeSession,
+    forkSession: vi.fn(),
+    listSessions: vi.fn(),
+    closeSession: vi.fn(),
+    deleteSession: vi.fn(),
+    setSessionConfigOption: vi.fn(),
+    setSessionMode: vi.fn(),
+    prompt: vi.fn(),
+    cancel: vi.fn(),
+  }),
+}));
 
 import { AcpAuthenticationRequiredError, AgentClient } from '../src/agent/agent-client';
 import type { Logger } from '../src/utils/logger';
