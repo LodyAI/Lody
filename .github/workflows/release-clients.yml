@@ -147,6 +147,7 @@ jobs:
         env:
           CHECK: ${{ matrix.check }}
           TARGET_ENVIRONMENT: ${{ needs.release.outputs.target_environment }}
+          CHECK_ELECTRON_CHANGELOG: ${{ needs.release.outputs.target_environment == 'production' && (github.event_name != 'workflow_dispatch' || inputs.component == 'electron') }}
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
         shell: bash
@@ -156,7 +157,7 @@ jobs:
           case "$CHECK" in
             lint)
               corepack pnpm check:quick
-              if [[ "$TARGET_ENVIRONMENT" == "production" ]]; then
+              if [[ "$CHECK_ELECTRON_CHANGELOG" == "true" ]]; then
                 node --input-type=module -e "import { readFileSync } from 'node:fs'; import { loadElectronUpdateReleaseInfo } from './apps/electron/update-changelog.mjs'; const { version } = JSON.parse(readFileSync('apps/electron/package.json', 'utf8')); const info = loadElectronUpdateReleaseInfo({ repoRoot: '.', version }); console.log('Validated Stable changelog:', version, info.releaseDate, Object.keys(info.vendor.lodyChangelog.locales).join(','));"
               fi
               ;;
