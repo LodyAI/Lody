@@ -612,7 +612,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     );
     expect(quoteChip).not.toBeNull();
     expect(quoteChip!.getAttribute('title')).toBe(longPreview);
-    expect(quoteChip!.textContent).toContain('协调者:');
+    expect(quoteChip!.textContent).toContain('协调者');
+    expect(quoteChip!.textContent).toContain(longPreview);
 
     await act(async () => {
       quoteChip!.click();
