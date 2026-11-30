@@ -460,3 +460,11 @@ export type PersonalRecoverySetupInput = Pick<
     unknown
   >;
 };
+
+/** Vault abandonment transports; revokes this device's journaled R without holding V. */
+export type PersonalRecoveryAbandonInput = Pick<
+  PersonalRecoverySetupInput,
+  'local' | 'submitOriginal' | 'skipInitialRefresh'
+> & {
+  readonly vaultId: string;
+};
