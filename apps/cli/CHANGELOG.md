@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.118.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.117.1...lody-cli-v0.118.0) (2026-11-30)
+
+
+### Features
+
+* **automations:** event-perception contract with slot supersession ([#3519](https://github.com/LodyAI/Lody/issues/3519)) ([2c36457](https://github.com/LodyAI/Lody/commit/2c364575fe2e9c94ce708a368e727bbb5f0aab88))
+* **file-preview:** replace workspace allowlist with global sensitive-path denylist ([#3560](https://github.com/LodyAI/Lody/issues/3560)) ([d6a3335](https://github.com/LodyAI/Lody/commit/d6a3335ac02116f1c2d02a66829314c50ccc8253))
+* **harness:** mirror Sorbet's store into machine Flock rows for plaintext clients ([#3532](https://github.com/LodyAI/Lody/issues/3532)) ([4684088](https://github.com/LodyAI/Lody/commit/4684088d9642d76e25a72344a034e131c286a892))
+* **sorbet:** enable shared workspace remote management ([#3569](https://github.com/LodyAI/Lody/issues/3569)) ([e5bd293](https://github.com/LodyAI/Lody/commit/e5bd293e28962b030d8f5b00be98cb62ee689419))
+
+
+### Bug Fixes
+
+* **cli:** keep Live Activity summary current across long, failed and cancelled turns [risk:medium] ([#3533](https://github.com/LodyAI/Lody/issues/3533)) ([13fa1f6](https://github.com/LodyAI/Lody/commit/13fa1f662dd113a59bec4ef2bccb4bca9d1e19fa))
+* **cli:** restore the Nightly comment check ([#3536](https://github.com/LodyAI/Lody/issues/3536)) ([34d2171](https://github.com/LodyAI/Lody/commit/34d21718d4da9d1a8fe3aeaabc5ae678de2eaf14))
+* **cli:** separate Loro WASM heap/linear limits; reclaim or drain-restart on exhaustion ([#3571](https://github.com/LodyAI/Lody/issues/3571)) ([67b93ac](https://github.com/LodyAI/Lody/commit/67b93acdba155c02dc9c381e96b4f8089adfced3))
+* **schedules:** reconcile model-level options on switch/save and classify config errors ([#3564](https://github.com/LodyAI/Lody/issues/3564)) ([863970e](https://github.com/LodyAI/Lody/commit/863970e7e59bd5d5e46e69aa63248d342161d904))
+* unify Loro Streams WS auth renewal, teardown order, and CLI prompt-suggestions retry ([#3589](https://github.com/LodyAI/Lody/issues/3589)) ([6f571c7](https://github.com/LodyAI/Lody/commit/6f571c7edc078861e6e7e7bcef4138ac87960424))
+
 ## [0.117.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.117.0...lody-cli-v0.117.1) (2026-11-28)
 
 
