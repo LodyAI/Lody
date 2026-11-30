@@ -50,9 +50,6 @@ const desktopBuildJson = desktopBuild ? JSON.stringify(desktopBuild) : null;
 const inlineEnv = {
   // Public production builds cannot opt into the E2E clock at runtime.
   __LODY_E2E_CLOCK_BUILD__: 'false',
-  // The bundle uses loro-crdt's `bundler` entry, whose wasm memory is read
-  // through the shared wasm module (see lib/loro/wasm-runtime-health.ts).
-  __LODY_BUNDLED_LORO_WASM__: 'true',
   __LODY_E2E_DAEMON_LOSS__: JSON.stringify(
     process.env.LODY_E2E_DAEMON_LOSS_BUILD === '1' &&
       !process.env.LODY_ENV &&

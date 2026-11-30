@@ -24,7 +24,8 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import { CliResourceMonitor } from '@/monitor/cli-resource-monitor';
 import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sampler';
-import { readLoroWasmHeapBytes } from '@/lib/loro/wasm-runtime-health';
+import { readLoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
+import { loroWasmMemoryRecovery } from '@/lib/loro/wasm-memory-recovery';
 
 const isEncryptedOrdinaryHandlerWrite = (method: string) =>
   (ENCRYPTED_ORDINARY_HANDLER_WRITES as readonly string[]).includes(method);
@@ -139,6 +140,7 @@ export class MachineRuntime {
   private sessionManager: SessionManager | null = null;
   private readonly messageProcessor: MessageProcessor;
   private gcManager: SessionGCManager | null = null;
+  private unregisterLoroMemoryEvictor: (() => void) | null = null;
   private resourceMonitor: CliResourceMonitor | null = null;
   private initialized = false;
   private remoteBridgeAttached = false;
@@ -336,6 +338,8 @@ export class MachineRuntime {
   async cleanup(): Promise<void> {
     this.options.workspaceDocument.clearMachineMonitorProvider();
     this.resourceMonitor = null;
+    this.unregisterLoroMemoryEvictor?.();
+    this.unregisterLoroMemoryEvictor = null;
     if (this.gcManager) {
       this.gcManager.stop();
       this.gcManager = null;
@@ -479,11 +483,17 @@ export class MachineRuntime {
       isArchiveInFlight: (sessionId) => handler.isArchiveInFlight(sessionId),
       cleanSession: (sessionId) => handler.cleanSessionForGC(sessionId),
       memoryPressure: this.options.memoryPressure,
-      readWasmHeapBytes: readLoroWasmHeapBytes,
+      readWasmMemory: readLoroWasmMemoryStats,
+      requestWasmRecovery: (trigger) => loroWasmMemoryRecovery.recover(trigger),
       logger: this.options.logger,
     });
 
     this.gcManager.start();
+    const gcManager = this.gcManager;
+    this.unregisterLoroMemoryEvictor?.();
+    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor(() =>
+      gcManager.evictIdleForWasmPressure()
+    );
 
     // Wire up memory pressure eviction now that GC manager is ready
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {

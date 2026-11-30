@@ -57,7 +57,6 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
     'tinypool',
   ])
     assert.equal(built.build.rollupOptions.external(id), true, id);
-  assert.equal(built.define.__LODY_BUNDLED_LORO_WASM__, 'true');
   const alias = built.resolve.alias.find(
     (a) => a.find instanceof RegExp && a.find.test('loro-crdt')
   );
