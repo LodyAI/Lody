@@ -55,12 +55,6 @@ jobs:
           set -euo pipefail
           mkdir -p e2e/artifacts
           unset LODY_NATIVE_WORKSPACE_META LODY_NATIVE_E2EE LODY_E2E_APP_CONFIG
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            # TEMPORARY: Sysinternals Handle for the close-timeout probe.
-            curl -sSL -o "$RUNNER_TEMP/Handle.zip" https://download.sysinternals.com/files/Handle.zip
-            unzip -o -q "$RUNNER_TEMP/Handle.zip" -d "$RUNNER_TEMP/handle"
-            export LODY_E2E_HANDLE_EXE="$RUNNER_TEMP/handle/handle64.exe"
-          fi
           if [[ "$NATIVE_MODE" == on ]]; then
             export LODY_E2E_APP_CONFIG="$RUNNER_TEMP/native-integration-app-config.json"
             node --input-type=module <<'NODE'
