@@ -34,6 +34,13 @@ export type DirectWorkspaceWriterDeps = {
   releaseSessionStoreRef: (sessionId: SessionId) => void;
   acquirePreviewVisualCommentStore: (sessionId: SessionId) => Promise<PreviewVisualCommentDocStore>;
   releasePreviewVisualCommentStoreRef: (sessionId: SessionId) => void;
+  /**
+   * The native engine owns this Flock document. Its rows reach the CLI through
+   * the engine, not the local plane that carries this renderer's Machine RPCs,
+   * so a write returns only once the engine holds it: an RPC sent next (testing
+   * a Provider just written) then finds the row.
+   */
+  engineOwnsFlockDoc?: (flockDocId: string) => boolean;
 };
 
 /**
@@ -101,6 +108,14 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
     }
   };
 
+  const committed = async (
+    flockDocId: string,
+    flock: Parameters<LoroRepo['persistFlockDocNow']>[1]
+  ): Promise<void> => {
+    if (deps.engineOwnsFlockDoc?.(flockDocId))
+      await deps.repo.persistFlockDocNow(flockDocId, flock);
+  };
+
   return {
     async upsertDocMeta(roomId, patch) {
       await deps.repo.upsertDocMeta(roomId, patch as Parameters<LoroRepo['upsertDocMeta']>[1]);
@@ -128,16 +143,19 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       const handle = await deps.repo.openFlockDoc(flockDocId);
       handle.flock.set([...key], value as Parameters<typeof handle.flock.set>[1]);
       handle.flock.commit();
+      await committed(flockDocId, handle.flock);
     },
 
     async flockRowUpdate(flockDocId, key, update) {
       const handle = await deps.repo.openFlockDoc(flockDocId);
-      return handle.flock.txn(() => {
+      const changed = handle.flock.txn(() => {
         const next = update(handle.flock.get([...key]));
         if (next === undefined) return false;
         handle.flock.set([...key], next as Parameters<typeof handle.flock.set>[1]);
         return true;
       });
+      if (changed) await committed(flockDocId, handle.flock);
+      return changed;
     },
 
     async flockRowPutIfAbsent(
@@ -146,7 +164,7 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       value: unknown
     ): Promise<{ inserted: boolean; value: unknown }> {
       const handle = await deps.repo.openFlockDoc(flockDocId);
-      return handle.flock.txn(() => {
+      const result = handle.flock.txn(() => {
         const existing = handle.flock.get([...key]);
         if (existing !== undefined) {
           return { inserted: false, value: existing };
@@ -155,12 +173,15 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
         handle.flock.put([...key], value as Parameters<typeof handle.flock.put>[1]);
         return { inserted: true, value };
       });
+      if (result.inserted) await committed(flockDocId, handle.flock);
+      return result;
     },
 
     async flockRowDelete(flockDocId, key) {
       const handle = await deps.repo.openFlockDoc(flockDocId);
       handle.flock.delete([...key]);
       handle.flock.commit();
+      await committed(flockDocId, handle.flock);
     },
 
     async appendSessionTurn(sessionId, entry, dispatch) {

@@ -2,6 +2,13 @@ import { createSessionMirror } from '@lody/shared/session-mirror';
 import { describe, expect, it } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import { LoroDoc } from 'loro-crdt';
+import {
+  EXTERNAL_FLOCK_DOCS_CAPABILITY,
+  EXTERNAL_METADATA_CAPABILITY,
+  LoroRepo,
+  type ExternalMetadataAdapter,
+  type RepoFlockDocMeta,
+} from 'loro-repo';
 import { type SessionMeta, type MinimalVisualAnnotationAnchor } from '@lody/shared';
 
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
@@ -234,4 +241,72 @@ it('persists machine memory associations through the real Flock writer without t
   expect(await read('machine-b')).toEqual([{ ...entry, machineId: 'machine-b' }]);
   await expect(editMemoryAssociation(runtime, entry)).rejects.toThrow('no longer exists');
   expect(await read('machine-a')).toEqual([]);
+});
+
+it('returns a write to an engine-owned Flock only once the engine has committed it', async () => {
+  const flockDocId = 'machine-flock-under-test';
+  let revision = 0;
+  const flockDocs: RepoFlockDocMeta[] = [];
+  const snapshot = () => ({ revision, docs: [], flockDocs: [...flockDocs] });
+  const meta: ExternalMetadataAdapter = {
+    capability: EXTERNAL_METADATA_CAPABILITY,
+    open: async () => ({ snapshot: snapshot(), unsubscribe: () => {} }),
+    read: async () => snapshot(),
+    commit: async (command) => {
+      if (
+        command.kind === 'ensure-flock' &&
+        !flockDocs.some((doc) => doc.flockDocId === command.flockDocId)
+      )
+        flockDocs.push({ flockDocId: command.flockDocId, deleted: false });
+      revision += 1;
+      return { outcome: 'committed', snapshot: snapshot() };
+    },
+    flush: async () => ({ outcome: 'committed', snapshot: snapshot() }),
+  };
+  let releaseEngine!: () => void;
+  const engineCommits = new Promise<void>((resolve) => (releaseEngine = resolve));
+  const engine = new Flock();
+  const repo = await LoroRepo.createWithExternalMetadata(
+    {
+      externalFlockDocs: {
+        capability: EXTERNAL_FLOCK_DOCS_CAPABILITY,
+        owns: (id) => id === flockDocId,
+        open: async () => ({ close: async () => {} }),
+        commit: async (_id, payloads) => {
+          await engineCommits;
+          for (const payload of payloads)
+            engine.importJson(JSON.parse(new TextDecoder().decode(payload)));
+        },
+      },
+    },
+    meta
+  );
+  try {
+    const writer = createDirectWorkspaceWriter({
+      repo,
+      acquireSessionStore: async () => {
+        throw new Error('not used');
+      },
+      releaseSessionStoreRef: () => {},
+      acquirePreviewVisualCommentStore: async () => {
+        throw new Error('not used');
+      },
+      releasePreviewVisualCommentStoreRef: () => {},
+      engineOwnsFlockDoc: (id) => id === flockDocId,
+    });
+    let returned = false;
+    const put = writer
+      .flockRowPut(flockDocId, ['agentConfig', 'provider-1'], { name: 'Provider' })
+      .then(() => (returned = true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(returned).toBe(false);
+    expect(engine.get(['agentConfig', 'provider-1'])).toBeUndefined();
+
+    releaseEngine();
+    await put;
+    expect(engine.get(['agentConfig', 'provider-1'])).toEqual({ name: 'Provider' });
+  } finally {
+    releaseEngine();
+    await repo.destroy();
+  }
 });
