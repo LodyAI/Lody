@@ -273,7 +273,7 @@ export function createConversationDerivation<F>(
       if (disposed) return;
       // A finished pass covers loaded rows only; the unloaded prefix remains
       // unknown until reverse pagination reaches the beginning.
-      complete = view.hasMoreOlder !== true;
+      complete = view.directoryReady !== false && view.hasMoreOlder !== true;
       retryDelay = 250;
       notify();
     } catch (error) {

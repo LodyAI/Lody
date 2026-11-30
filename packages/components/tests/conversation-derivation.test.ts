@@ -484,4 +484,101 @@ describe('createConversationDerivation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('loads older pages and derives full history when a snapshot imports >40 turns into an empty LoroDoc', async () => {
+    const emptyDoc = buildSessionDoc([]);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc: emptyDoc });
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 4,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 16,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 1000);
+      expect(view.turnCount).toBe(0);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(0);
+
+      const history = buildFixtureHistory(50);
+      history[1]!.fileDiff = [{ filePath: 'src/early.ts', add: 3, del: 0 }];
+      const remote = buildSessionDoc(history);
+      emptyDoc.import(remote.export({ mode: 'snapshot' }));
+
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete && view.loadedFrom === 0 && derivation.facts.size === history.length;
+      }, 5000);
+      expect(view.turnCount).toBe(history.length);
+      expect(view.loadedFrom).toBe(0);
+      expect(view.hasMoreOlder).toBe(false);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(history.length);
+      expect(derivation.facts.get('a-0')?.diffs).toBe(1);
+    } finally {
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+    }
+  });
+
+  it('never marks derivation complete before initial directory load succeeds', async () => {
+    vi.useFakeTimers();
+    const history = buildFixtureHistory(4);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const readLatest = data.history.readLatestDirectoryPage!.bind(data.history);
+    let failInitial = true;
+    data.history.readLatestDirectoryPage = async (limit) => {
+      if (failInitial) {
+        failInitial = false;
+        throw new Error('initial directory read failed');
+      }
+      return readLatest(limit);
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 4,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await view.ready;
+      await drain(() => false, 30);
+      expect(view.directoryReady).toBe(false);
+      expect(derivation.complete).toBe(false);
+      expect(derivation.facts.size).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 1000);
+      expect(view.directoryReady).toBe(true);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(history.length);
+    } finally {
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

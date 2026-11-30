@@ -1432,3 +1432,151 @@ it('preserves hydrated survivor replacement and structure events across back-to-
     data.dispose();
   }
 });
+
+it('bumps version and emits changed when initial eager tail hydration finishes after buildInitial', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(3));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    if (turnId === 'a-2' && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return readForDisplay(turnId);
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await entered.promise;
+    expect(view.directoryReady).toBe(true);
+    expect(view.turnCount).toBe(6);
+    expect(view.isHydrated(5)).toBe(false);
+    const versionBeforeHydration = view.version;
+    const changedIds: string[] = [];
+    const unsubscribe = view.subscribe((change) => {
+      if (change.kind === 'changed') changedIds.push(...change.ids);
+    });
+    release.resolve();
+    for (let i = 0; i < 200 && !view.isHydrated(5); i += 1) await Promise.resolve();
+    await flush();
+    unsubscribe();
+    expect(view.isHydrated(5)).toBe(true);
+    expect(view.version).toBeGreaterThan(versionBeforeHydration);
+    expect(changedIds).toContain('a-2');
+    expect(view.index(5)?.itemCount).toBeGreaterThan(0);
+  } finally {
+    release.resolve();
+    view.dispose();
+    data.dispose();
+  }
+});
+
+it.each(['paged', 'non-paged'] as const)(
+  'commits directory updates and retries tail hydration without unhandled rejection on tail read failure (%s)',
+  async (mode) => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const doc = buildSessionDoc(buildFixtureHistory(5));
+    const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+    const writer = createHistoryWriter(doc);
+    const base = data.history;
+    let failTail = false;
+    const failingId = 'failing-tail';
+    const reader: SessionHistoryReader = {
+      count: () => base.count(),
+      readAt: (position) => base.readAt(position),
+      readTurn: async (turnId) => {
+        if (turnId === failingId && failTail) throw new Error('transient tail body error');
+        return base.readTurn(turnId);
+      },
+      readRange: (from, to) => base.readRange(from, to),
+      readDirectory: (from, to) => base.readDirectory(from, to),
+      ...(mode === 'paged'
+        ? {
+            readLatestDirectoryPage: (limit: number) => base.readLatestDirectoryPage!(limit),
+            readOlderDirectoryPage: (cursor: string, limit: number) =>
+              base.readOlderDirectoryPage!(cursor, limit),
+          }
+        : {}),
+      readAll: () => base.readAll(),
+      readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+      observe: (listener) => base.observe(listener),
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 8,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    let pin: ReturnType<ConversationView['acquireRange']> | undefined;
+    try {
+      for (let i = 0; i < 200 && !view.directoryReady; i += 1) await Promise.resolve();
+      idle.runAll();
+      await view.ready;
+      pin = view.acquireRange(2, 3);
+      await pin.ready;
+      expect(view.isHydrated(2)).toBe(true);
+
+      const versionBefore = view.version;
+      const structureEvents: Array<{ from: number; to: number }> = [];
+      const unsubscribe = view.subscribe((change) => {
+        if (change.kind === 'structure') structureEvents.push({ from: change.from, to: change.to });
+      });
+
+      failTail = true;
+      writer.updateEntry('u-1', (entry) => ({
+        ...entry,
+        items: [{ type: 'text', text: 'survivor-refreshed-despite-tail-error' }],
+      }));
+      writer.append({
+        id: failingId,
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'recovered tail' }],
+        fileDiff: [],
+      });
+      doc.commit();
+
+      for (let i = 0; i < 200 && structureEvents.length === 0; i += 1) await Promise.resolve();
+      unsubscribe();
+      expect(unhandled).toEqual([]);
+      expect(view.turnCount).toBe(11);
+      expect(view.version).toBeGreaterThan(versionBefore);
+      expect(structureEvents.length).toBeGreaterThan(0);
+      expect(view.turn(2)?.items[0]).toEqual({
+        type: 'text',
+        text: 'survivor-refreshed-despite-tail-error',
+      });
+      expect(view.isHydrated(10)).toBe(false);
+
+      failTail = false;
+      await vi.advanceTimersByTimeAsync(50);
+      idle.runAll();
+      for (let i = 0; i < 200 && !view.isHydrated(10); i += 1) await Promise.resolve();
+      expect(view.isHydrated(10)).toBe(true);
+      expect(view.turn(10)?.id).toBe(failingId);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      pin?.release();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
+    }
+  }
+);

@@ -140,6 +140,7 @@ export interface ConversationView {
   readonly ready: Promise<void>;
   /** True when this backend can page toward older history. */
   readonly hasMoreOlder?: boolean;
+  readonly directoryReady?: boolean;
   /**
    * Lowest loaded position of a paged view; every position below it is an
    * unloaded sentinel. Whole-history loops start here (`loadedStart`), so
