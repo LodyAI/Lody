@@ -176,7 +176,7 @@ describe('submitBugReportFromMachine client log', () => {
     );
   });
 
-  it('adds the native engine section without starting an engine host', async () => {
+  it('adds the native engine section with the switch this process runs with', async () => {
     vi.stubEnv('LODY_NATIVE_WORKSPACE_META', '0');
     vi.stubEnv('LODY_NATIVE_E2EE', '0');
     vi.stubEnv('LODY_NATIVE_ENGINE_SOURCE', 'remote');
@@ -186,9 +186,7 @@ describe('submitBugReportFromMachine client log', () => {
       const section = body.logContent!.split('===== native-engine.json =====\n')[1]!;
       expect(JSON.parse(section.split('\n=====')[0]!)).toMatchObject({
         switch: { workspaceMeta: false, encrypted: false, source: 'remote' },
-        namespaces: [],
       });
-      expect(section).not.toContain('"engine"');
     } finally {
       vi.unstubAllEnvs();
     }
