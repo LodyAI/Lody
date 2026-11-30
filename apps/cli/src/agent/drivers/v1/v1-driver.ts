@@ -207,7 +207,12 @@ export const connectV1WireDriver: V1WireConnector = (
     protocolVersion: 1,
     signal: conn.signal,
     closed: conn.closed,
-    close: (error?: unknown) => conn.close(error),
+    close: (error?: unknown) => {
+      conn.close(error);
+      if ('writable' in target && target.writable && !target.writable.locked) {
+        void target.writable.close().catch(() => {});
+      }
+    },
     rawRequest: <Response = unknown, Params = unknown>(
       method: string,
       params?: Params,

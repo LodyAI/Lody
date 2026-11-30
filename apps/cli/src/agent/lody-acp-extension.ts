@@ -166,8 +166,36 @@ export type LodyExtensionEvent =
 export function parseLodyExtensionCapabilities(
   meta: Record<string, unknown> | null | undefined
 ): LodyExtensionCapabilities {
-  const lody = meta?.lody;
-  const parsed = LodyCapabilitiesSchema.safeParse(lody);
+  if (!meta) return {};
+  const legacyLody =
+    typeof meta.lody === 'object' && meta.lody !== null && !Array.isArray(meta.lody)
+      ? (meta.lody as Record<string, unknown>)
+      : {};
+  const merged: Record<string, unknown> = {
+    ...legacyLody,
+    ...(meta['ai.lody/session_title'] !== undefined
+      ? { sessionTitle: meta['ai.lody/session_title'] }
+      : {}),
+    ...(meta['ai.lody/subagent_events'] !== undefined
+      ? { subagentEvents: meta['ai.lody/subagent_events'] }
+      : {}),
+    ...(meta['ai.lody/usage'] !== undefined ? { usage: meta['ai.lody/usage'] } : {}),
+    ...(meta['ai.lody/rate_limits'] !== undefined
+      ? { rateLimits: meta['ai.lody/rate_limits'] }
+      : {}),
+    ...(meta['ai.lody/fork_at_turn'] !== undefined
+      ? { forkAtTurn: meta['ai.lody/fork_at_turn'] }
+      : {}),
+    ...(meta['ai.lody/goal'] !== undefined ? { goal: meta['ai.lody/goal'] } : {}),
+    ...(meta['ai.lody/session_archive'] !== undefined
+      ? { sessionArchive: meta['ai.lody/session_archive'] }
+      : {}),
+    ...(meta['ai.lody/worktree_project'] !== undefined
+      ? { worktreeProject: meta['ai.lody/worktree_project'] }
+      : {}),
+    ...(meta['ai.lody/subagents'] !== undefined ? { subagents: meta['ai.lody/subagents'] } : {}),
+  };
+  const parsed = LodyCapabilitiesSchema.safeParse(merged);
   return parsed.success ? parsed.data : {};
 }
 

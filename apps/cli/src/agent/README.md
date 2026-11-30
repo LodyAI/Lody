@@ -13,8 +13,8 @@ context/message-flow.md "Upstream".
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
-| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts)                        | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, and port assembly. |
-| Protocol drivers   | [V1 driver](drivers/v1/v1-driver.ts), [Extensions](drivers/extensions/)  | Isolates `@agentclientprotocol/sdk` wire connections, V1->Domain uplift, V1 quirks, and `_lody/*` ports. |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [ProtocolNegotiator](runtime/negotiator.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, V2-first `Scope` negotiation, and port assembly. |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation, V1 quirks, and `_lody/*` ports. |
 | Host profiles      | [Provider profiles](profiles/provider-profiles.ts)                       | Pure protocol-neutral launch, `realpath` cwd, and automatic permission policies.           |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
