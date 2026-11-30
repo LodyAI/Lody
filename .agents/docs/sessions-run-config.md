@@ -282,7 +282,13 @@ this page is the full text of the rules summarised there.
   simply stops resolving. A warning-tone pinned mode (full access / skip permissions)
   keeps its amber shield in the face and in the detail pane: the rest is quiet
   because the Role decided it, but that value no longer has a button carrying
-  the warning. `resolvePermissionModeFace` (`lib/permission-mode-face.ts`) is
+  the warning. Builtin Antigravity's Provider-level
+  `runtimeOverrides.antigravitySkipPermissions` (`hasAntigravitySkipPermissions`)
+  overlays the same amber warning on non-Plan composer faces, Role-pinned faces,
+  mobile run-config controls, and Settings Provider rows (with an inline notice
+  clarifying that `Plan` mode still restricts edits and commands); this reflects
+  the live Provider configuration rather than a persisted launch snapshot of an
+  already-running `agy` process. `resolvePermissionModeFace` (`lib/permission-mode-face.ts`) is
   the one rule for what permission even IS on a given agent — an explicit
   `_permission` option, a legacy ACP mode, or a plain mode selector standing in
   — shared by the button, the face, and the Role detail pane. The pane takes

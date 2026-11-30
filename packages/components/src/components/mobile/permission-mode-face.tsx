@@ -1,6 +1,10 @@
 import type { ReactNode } from 'react';
 import { Compass, Eye, PenLine, ShieldAlert, ShieldOff, type LucideIcon } from 'lucide-react';
-import { classifyPermissionModeFace, type PermissionModeFaceKind } from '@lody/shared';
+import {
+  ACP_PLAN_PERMISSION_MODE_ID,
+  classifyPermissionModeFace,
+  type PermissionModeFaceKind,
+} from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
@@ -47,11 +51,22 @@ const MODE_FACE_ICON: Partial<Record<PermissionModeFaceKind, LucideIcon>> = {
  */
 export function PermissionModeFaceIndicator({
   modeId,
+  skipPermissionsActive = false,
   className,
 }: {
   modeId: string | null | undefined;
+  skipPermissionsActive?: boolean;
   className?: string;
 }): ReactNode {
+  if (skipPermissionsActive && modeId !== ACP_PLAN_PERMISSION_MODE_ID) {
+    return (
+      <ShieldAlert
+        data-permission-warning-icon="true"
+        aria-hidden="true"
+        {...withClassName(stylex.props(styles.icon, styles.iconWarning), className)}
+      />
+    );
+  }
   const face = classifyPermissionModeFace(modeId);
   if (face.kind === 'hidden') return null;
   if (face.render === 'auto-label') {
@@ -63,6 +78,7 @@ export function PermissionModeFaceIndicator({
   if (!Icon) return null;
   return (
     <Icon
+      data-permission-warning-icon={face.tone === 'warning' ? 'true' : undefined}
       aria-hidden="true"
       {...withClassName(
         stylex.props(styles.icon, face.tone === 'warning' ? styles.iconWarning : styles.iconMuted),

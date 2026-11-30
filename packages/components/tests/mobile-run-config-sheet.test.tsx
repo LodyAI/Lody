@@ -467,4 +467,71 @@ describe('MobileRunConfigSheet', () => {
       );
     }
   );
+
+  it('surfaces Antigravity skip-permissions warning in mobile button and sheet while keeping Plan distinct', async () => {
+    const agyConfig: AgentConfigMeta = {
+      id: 'agent-agy' as AgentConfigId,
+      machineId,
+      name: 'Antigravity',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      env: {},
+      runtimeOverrides: { antigravitySkipPermissions: true },
+    };
+    const modeOptions = [
+      { value: 'default', label: 'Default' },
+      { value: 'auto', label: 'Auto' },
+      { value: 'plan', label: 'Plan' },
+    ];
+    const renderMobile = async (config: AgentConfigMeta, selectedModeId: string) => {
+      const store = createStore();
+      store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(config.id)]: config });
+      await act(async () =>
+        root?.render(
+          <Provider store={store}>
+            <MobileSessionRunConfig
+              agentSelection={{ agentId: config.id, machineId }}
+              allowedMachineIds={[machineId]}
+              modelOptions={[{ value: 'gemini', label: 'Gemini' }]}
+              selectedModelId="gemini"
+              onModelChange={() => undefined}
+              modeOptions={modeOptions}
+              selectedModeId={selectedModeId}
+              onModeChange={() => undefined}
+            />
+          </Provider>
+        )
+      );
+    };
+
+    await renderMobile(agyConfig, 'default');
+    const button = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Run configuration"]'
+    )!;
+    expect(button.querySelector('[data-permission-warning-icon="true"]')).not.toBeNull();
+    await act(async () => button.click());
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')?.textContent).toContain(
+      'Plan mode still restricts edits and commands.'
+    );
+    expect(
+      document
+        .querySelector('button[aria-label="Mode"]')
+        ?.querySelector('[data-permission-warning-icon="true"]')
+    ).not.toBeNull();
+
+    await renderMobile(agyConfig, 'plan');
+    const planButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Run configuration"]'
+    )!;
+    expect(planButton.querySelector('[data-permission-warning-icon="true"]')).toBeNull();
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')).not.toBeNull();
+
+    const safeConfig: AgentConfigMeta = { ...agyConfig, runtimeOverrides: undefined };
+    await renderMobile(safeConfig, 'default');
+    const safeButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Run configuration"]'
+    )!;
+    expect(safeButton.querySelector('[data-permission-warning-icon="true"]')).toBeNull();
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')).toBeNull();
+  });
 });

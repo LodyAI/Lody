@@ -223,6 +223,24 @@ export const hasPersistedBuiltinRuntimeOverrides = (
   hasBuiltinRuntimeOverrideValues(runtimeOverrides) ||
   runtimeOverrides?.antigravitySkipPermissions === true;
 
+/**
+ * Whether a Provider config enables builtin Antigravity's process-level
+ * `--dangerously-skip-permissions` launch policy.
+ */
+export const hasAntigravitySkipPermissions = (
+  config:
+    | {
+        cliType?: AgentConfigCliType | null;
+        agentType?: AgentType | null;
+        runtimeOverrides?: BuiltinRuntimeOverrides | null;
+      }
+    | null
+    | undefined
+): boolean =>
+  config?.cliType === 'builtin' &&
+  config.agentType === 'antigravity' &&
+  config.runtimeOverrides?.antigravitySkipPermissions === true;
+
 export const getBuiltinRuntimeOverrideSourceVersionSuffix = (
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
 ): string =>

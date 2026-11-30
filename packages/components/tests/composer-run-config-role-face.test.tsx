@@ -17,6 +17,7 @@ import {
 vi.mock('../src/hooks/use-online-machines', () => ({ useOnlineMachines: () => [] }));
 import {
   DesktopMachineMenu,
+  DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '../src/components/sessions/desktop-run-config-menu';
 import { MobileSessionRunConfig } from '../src/components/mobile/mobile-session-run-config';
@@ -406,6 +407,136 @@ describe('DesktopRunConfigMenu role face', () => {
     const actualSelection = view.querySelector<HTMLElement>('[data-run-config-trigger]');
     expect(actualSelection?.dataset.agentConfigId).toBe(second.id);
     expect(actualSelection?.dataset.machineId).toBe(second.machineId);
+  });
+
+  it('surfaces skip-permissions warning on Role-pinned non-Plan modes and clears it on Plan', async () => {
+    const antigravityConfig: AgentConfigMeta = {
+      id: 'config-agy' as AgentConfigId,
+      machineId,
+      name: 'Antigravity',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      env: {},
+      runtimeOverrides: { antigravitySkipPermissions: true },
+    };
+    const antigravityModes = [
+      { value: 'default', label: 'Default' },
+      { value: 'plan', label: 'Plan' },
+    ];
+    const agyRole: AgentRole = {
+      ...role,
+      id: 'role-agy' as AgentRoleId,
+      agentConfigId: antigravityConfig.id,
+      runConfig: { modelId: 'gemini', modeId: 'default' },
+    };
+    const agyRoleItem: ComposerAgentRoleItem = {
+      role: agyRole,
+      availability: { kind: 'available' },
+      agentConfig: antigravityConfig,
+    };
+
+    const view = await render({
+      agentSelection: { agentId: antigravityConfig.id, machineId },
+      availableAgentConfigs: [antigravityConfig],
+      modelOptions: [{ value: 'gemini', label: 'Gemini' }],
+      selectedModelId: 'gemini',
+      modeOptions: antigravityModes,
+      selectedModeId: 'default',
+      agentRoles: {
+        items: [agyRoleItem],
+        selectedRoleId: agyRole.id,
+        onSelect: () => undefined,
+      },
+    });
+    expect(view.querySelector('[data-permission-warning="true"]')).not.toBeNull();
+
+    const planRole: AgentRole = {
+      ...agyRole,
+      runConfig: { modelId: 'gemini', modeId: 'plan' },
+    };
+    await render({
+      agentSelection: { agentId: antigravityConfig.id, machineId },
+      availableAgentConfigs: [antigravityConfig],
+      modelOptions: [{ value: 'gemini', label: 'Gemini' }],
+      selectedModelId: 'gemini',
+      modeOptions: antigravityModes,
+      selectedModeId: 'plan',
+      agentRoles: {
+        items: [{ ...agyRoleItem, role: planRole }],
+        selectedRoleId: planRole.id,
+        onSelect: () => undefined,
+      },
+    });
+    expect(view.querySelector('[data-permission-warning="true"]')).toBeNull();
+
+    const safeConfig: AgentConfigMeta = { ...antigravityConfig, runtimeOverrides: undefined };
+    await render({
+      agentSelection: { agentId: safeConfig.id, machineId },
+      availableAgentConfigs: [safeConfig],
+      modelOptions: [{ value: 'gemini', label: 'Gemini' }],
+      selectedModelId: 'gemini',
+      modeOptions: antigravityModes,
+      selectedModeId: 'default',
+      agentRoles: {
+        items: [{ ...agyRoleItem, agentConfig: safeConfig }],
+        selectedRoleId: agyRole.id,
+        onSelect: () => undefined,
+      },
+    });
+    expect(view.querySelector('[data-permission-warning="true"]')).toBeNull();
+  });
+
+  it('surfaces skip-permissions warning and menu notice on DesktopPermissionModeButton', async () => {
+    const modeOptions = [
+      { value: 'default', label: 'Default' },
+      { value: 'auto', label: 'Auto' },
+      { value: 'plan', label: 'Plan' },
+    ];
+    const renderButton = async (selectedModeId: string, skipPermissionsActive: boolean) => {
+      await act(async () => {
+        root?.render(
+          createElement(
+            Tooltip.Provider,
+            { delayDuration: 0 },
+            createElement(DesktopPermissionModeButton, {
+              modeOptions,
+              selectedModeId,
+              skipPermissionsActive,
+            })
+          )
+        );
+      });
+      return container as HTMLDivElement;
+    };
+
+    const view = await renderButton('default', true);
+    const trigger = view.querySelector<HTMLButtonElement>('button');
+    expect(trigger?.getAttribute('aria-label')).toBe('Mode: Default (Skip permission requests)');
+    expect(trigger?.getAttribute('title')).toBe('Mode: Default (Skip permission requests)');
+    expect(trigger?.querySelector('[data-permission-warning-icon="true"]')).not.toBeNull();
+
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-testid="skip-permissions-notice"]')).not.toBeNull()
+    );
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')?.textContent).toContain(
+      'Plan mode still restricts edits and commands.'
+    );
+    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(3);
+
+    await renderButton('plan', true);
+    const planTrigger = view.querySelector<HTMLButtonElement>('button');
+    expect(planTrigger?.getAttribute('aria-label')).toBe('Mode: Plan (Skip permission requests)');
+    expect(planTrigger?.querySelector('[data-permission-warning-icon="true"]')).toBeNull();
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')).not.toBeNull();
+
+    await renderButton('default', false);
+    const neutralTrigger = view.querySelector<HTMLButtonElement>('button');
+    expect(neutralTrigger?.getAttribute('aria-label')).toBe('Mode: Default');
+    expect(neutralTrigger?.querySelector('[data-permission-warning-icon="true"]')).toBeNull();
+    expect(document.querySelector('[data-testid="skip-permissions-notice"]')).toBeNull();
   });
 });
 

@@ -4,9 +4,10 @@ import { useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
-import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
+import { MoreHorizontal, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  hasAntigravitySkipPermissions,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
   type AgentConfigMeta,
@@ -103,6 +104,12 @@ const styles = stylex.create({
     paddingBottom: space[2],
     fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
+  },
+  warningFact: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
   },
 });
 
@@ -254,6 +261,7 @@ export function ProviderRow({
 
   const compact = variant === 'card';
   const hasUsageSummary = rateLimitWindows.length > 0 || showResetForecast;
+  const skipPermissionsActive = hasAntigravitySkipPermissions(config);
   const facts = compact
     ? [
         kind,
@@ -304,9 +312,26 @@ export function ProviderRow({
                 {config.name}
               </span>
             </div>
-            {facts.length > 0 ? (
+            {facts.length > 0 || skipPermissionsActive ? (
               <span {...stylex.props(catalog.meta)}>
-                <span {...stylex.props(catalog.truncate)}>{facts.join(' · ')}</span>
+                {skipPermissionsActive ? (
+                  <span
+                    data-testid="provider-skip-permissions-indicator"
+                    {...stylex.props(styles.warningFact, catalog.metaWarning)}
+                  >
+                    <ShieldAlert aria-hidden="true" {...stylex.props(catalog.iconSmall)} />
+                    <span>
+                      {t(
+                        'settings.agent.dialog.antigravitySkipPermissions.label',
+                        'Skip permission requests'
+                      )}
+                    </span>
+                  </span>
+                ) : null}
+                {skipPermissionsActive && facts.length > 0 ? <span aria-hidden="true">·</span> : null}
+                {facts.length > 0 ? (
+                  <span {...stylex.props(catalog.truncate)}>{facts.join(' · ')}</span>
+                ) : null}
               </span>
             ) : null}
           </div>
