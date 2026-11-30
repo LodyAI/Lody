@@ -32,6 +32,21 @@ flowchart LR
   calls `ensureEngineHost`, closes its own client and exits when the engine idles out
   sixty seconds after the last connection closes. A second launch loses `files.lock`
   and exits.
+  Before anything else, it closes the descriptors it inherited and calls the
+  engine's `hardenHostProcess`. That sets a zero core-file limit, and on Linux it
+  also makes the process undumpable, so a crash leaves no core file holding keys.
+  The result, with no key material, is appended to `host.log` in the data
+  directory; the launch ignores the host's stdio.
+  The host is started by `startDetachedProcessLegacy`, which gives it none of
+  the launcher's descriptors or handles. Otherwise the long-lived host would keep
+  whatever started Lody (a test runner, a script, an IDE) waiting for
+  end-of-file until it idles out. Electron main leaves what it inherited
+  without close-on-exec, and the host cannot tell those from its runtime's own.
+  On Linux and macOS the launch maps every descriptor slot from 3 up to the
+  launcher's highest open one to /dev/null. On Windows libuv starts every child
+  with handle inheritance on, so the host is started through PowerShell's
+  `Start-Process` (ShellExecuteEx), which passes no handles; PowerShell exits
+  once the host has started.
 - **Connection.** [`connectNativeRepo`](../../packages/shared/src/node/native-repo.ts)
   is process-wide and memoized per data directory. If no endpoint answers, it launches
   the host (the daemon with its own Node, desktop main with the embedded CLI runtime)

@@ -19,7 +19,7 @@ import type {
   RepoClient,
   RoomKey,
 } from '@loro-dev/loro-repo-client';
-import { startProcessLegacy } from './process';
+import { startDetachedProcessLegacy } from './process';
 import { getLodyDataDir } from './installation-profile';
 import type { PlatformKind } from '../platform-kind';
 
@@ -118,18 +118,20 @@ async function openTransport(dataDir: string) {
   return connectSocketTransport(endpoint.socket);
 }
 
-/** The host owns its own lifetime (files.lock + idle exit); this process never stops it. */
+/**
+ * The host outlives whoever launched it, so it must not keep that process's
+ * descriptors or handles: a pipe it held would keep the launcher's own parent
+ * waiting for end-of-file (a test runner waiting for Electron to close).
+ * `startDetachedProcessLegacy` gives it none, on every platform. The host owns
+ * its own lifetime (files.lock + idle exit); this process never stops it.
+ */
 function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
   const launcher = resolveLauncher();
-  const handle = startProcessLegacy({
+  startDetachedProcessLegacy({
     command: launcher.command,
     args: [...launcher.args, dataDir],
-    options: { stdio: 'ignore', env: launcher.env ?? process.env },
-    processGroup: true,
-    windowsDetached: true,
+    env: launcher.env ?? process.env,
   });
-  handle.child.unref();
-  handle.child.once('error', () => {});
 }
 
 async function connectOrLaunch(dataDir: string, launcher: () => NativeRepoHostLauncher) {
