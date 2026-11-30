@@ -47,7 +47,7 @@ function usingKey<A>(
   }
 }
 
-/** Four document purposes share a leaf; other purposes derive separate keys. */
+/** Document purposes share a leaf; other purposes derive separate keys. */
 export function deriveContentKey(
   epochKey: EpochKey,
   scope: ContentScope

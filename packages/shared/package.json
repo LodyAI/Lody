@@ -20,6 +20,7 @@
     "./streams-crdt-factory": "./src/streams-crdt-factory.ts",
     "./streams-transport-diagnostics": "./src/streams-transport-diagnostics.ts",
     "./workspace-streams-content": "./src/workspace-streams-content.ts",
+    "./roost-stream-format": "./src/roost-stream-format.ts",
     "./notifications": {
       "types": "./src/notifications/index.ts",
       "import": "./src/notifications/index.ts"
