@@ -114,9 +114,7 @@ export class CliMachineMonitorRuntime {
         streamsOptions.shardHostSuffix
       ),
     });
-    // Runtime error/disconnected recovery relies on EphemeralStreamCrdt's built-in
-    // error self-healing and default retry.maxAttempts: Infinity; passing a finite
-    // retry cap would require external rejoin supervision.
+    // Relies on EphemeralStreamCrdt default retry.maxAttempts: Infinity for self-healing.
     this.transport = new EphemeralStreamCrdt({
       streamUrl: toLodyMachineMonitorStreamUrl(durableStreamUrl),
       auth: streamsOptions.auth,
