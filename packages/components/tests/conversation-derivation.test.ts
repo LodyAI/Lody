@@ -697,12 +697,17 @@ describe('createConversationDerivation', () => {
       expect(derivation.complete).toBe(false);
 
       gateShrink = true;
+      const survivorId = history[20]!.id;
+      const survivorMap = turnMapAt(doc, 20);
+      survivorMap.set('fileDiff', [{ filePath: 'src/survivor-edit.ts', add: 4, del: 0 }] as never);
       doc.getList('history').delete(30, 20);
       doc.commit();
       await shrinkEntered.promise;
 
-      pendingYields.shift()!();
-      await drain(() => pendingYields.length > 0, 200);
+      for (let tick = 0; tick < 5; tick += 1) {
+        pendingYields.shift()?.();
+        await drain(() => pendingYields.length > 0, 200);
+      }
       expect(observedCompleteSnapshots).toEqual([]);
       expect(derivation.complete).toBe(false);
 
@@ -716,11 +721,70 @@ describe('createConversationDerivation', () => {
       expect(derivation.facts.size).toBe(30);
       expect(derivation.facts.has(history[49]!.id)).toBe(false);
       expect(derivation.facts.has(history[0]!.id)).toBe(true);
+      expect(derivation.facts.get(survivorId)?.diffs).toBe(1);
       expect(observedCompleteSnapshots.every((s) => s.size === 30 && !s.hasRemoved)).toBe(true);
     } finally {
       unsubscribe();
       shrinkRelease.resolve();
       for (const resolve of pendingYields) resolve();
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+    }
+  });
+
+  it('invalidates evicted turn facts on a non-paged same-length mixed structural batch', async () => {
+    const history = buildFixtureHistory(3);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const base = data.history;
+    const reader: import('@lody/shared/session-data').SessionHistoryReader = {
+      count: () => base.count(),
+      readAt: (position) => base.readAt(position),
+      readTurn: (turnId) => base.readTurn(turnId),
+      readRange: (from, to) => base.readRange(from, to),
+      readDirectory: (from, to) => base.readDirectory(from, to),
+      readAll: () => base.readAll(),
+      readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+      observe: (listener) => base.observe(listener),
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 2,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    try {
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 1000);
+      expect(view.isHydrated(1)).toBe(false);
+      const beforeDiffs = derivation.facts.get('a-0')?.diffs ?? 0;
+
+      turnMapAt(doc, 1).set('fileDiff', [
+        { filePath: 'src/evicted-1.ts', add: 2, del: 0 },
+        { filePath: 'src/evicted-2.ts', add: 3, del: 0 },
+      ] as never);
+      turnMapAt(doc, 5).set('id', 'a-2-renamed');
+      doc.commit();
+
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete && derivation.facts.get('a-0')?.diffs === 2;
+      }, 2000);
+      expect(beforeDiffs).not.toBe(2);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.get('a-0')?.diffs).toBe(2);
+      expect(derivation.facts.has('a-2-renamed')).toBe(true);
+    } finally {
       derivation.dispose();
       view.dispose();
       data.dispose();

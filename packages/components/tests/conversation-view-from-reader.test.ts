@@ -10,6 +10,7 @@ import {
 } from '@lody/shared';
 import {
   createLoroSessionData,
+  createRoostDirectoryRow,
   setFieldTo,
   type LoroSessionData,
   type SessionDataChangeListener,
@@ -1715,5 +1716,62 @@ it('replays changes queued across observation.initial and eager hydration in FIF
     process.off('unhandledRejection', onUnhandled);
     view.dispose();
     data.dispose();
+  }
+});
+
+it('truncates ghost turns when a non-paged reader shrinks below a content notification position', async () => {
+  const turns = buildFixtureHistory(3).slice(0, 5);
+  let live = [...turns];
+  let notify: SessionDataChangeListener | undefined;
+  const reader: SessionHistoryReader = {
+    count: () => live.length,
+    readAt: (position) =>
+      live[position] ? { state: 'ready', turn: live[position] as never } : { state: 'missing' },
+    readTurn: (turnId) => {
+      const turn = live.find((entry) => entry.id === turnId);
+      return turn ? { state: 'ready', turn: turn as never } : { state: 'missing' };
+    },
+    readRange: (from, to) =>
+      live.slice(from, to).map((turn) => ({ state: 'ready' as const, turn: turn as never })),
+    readDirectory: (from, to) =>
+      live
+        .slice(from, to)
+        .map((turn, offset) => createRoostDirectoryRow(from + offset, turn as never)),
+    readAll: () => live as never,
+    readTurnOutput: () => [],
+    observe: (listener) => {
+      notify = listener;
+      return {
+        initial: Promise.resolve(
+          live.map((turn, position) => createRoostDirectoryRow(position, turn as never))
+        ),
+        unsubscribe: () => {
+          notify = undefined;
+        },
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    expect(view.turnCount).toBe(5);
+    live = live.slice(0, 2);
+    notify?.({ kind: 'changed', ids: [turns[4]!.id] });
+    for (let i = 0; i < 200 && view.turnCount > 2; i += 1) await Promise.resolve();
+    await flush();
+    expect(view.turnCount).toBe(2);
+    expect(Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id)).toEqual([
+      turns[0]!.id,
+      turns[1]!.id,
+    ]);
+    expect(view.indexOf(turns[3]!.id)).toBe(-1);
+  } finally {
+    view.dispose();
   }
 });

@@ -204,6 +204,7 @@ export function createConversationViewFromReader(
   let hasMoreOlder = false;
   let olderPageRequest: Promise<boolean> | undefined;
   let directoryInitialized = false;
+  let pendingStructureEmits = 0;
   const directoryLeases = new Set<{
     release: () => void;
     wakeParked: () => void;
@@ -690,17 +691,22 @@ export function createConversationViewFromReader(
     // with the directory by `flushDirty`, so a later append cannot pair a new
     // length with an old row set.
     if (authoritativeCount !== ids.length) {
-      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length));
+      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length, authoritativeCount));
     }
     const structural = Number.isFinite(structuralFrom);
-    const firstPosition = entries[0]?.position ?? from;
-    const lastPosition = entries.length > 0 ? entries[entries.length - 1]!.position + 1 : from;
-    if (
-      structural &&
-      (pagedReader || firstPosition > ids.length || lastPosition < authoritativeCount)
-    ) {
+    if (structural && reportedIds === undefined) {
+      structuralFrom = Math.min(structuralFrom, from, ids.length, authoritativeCount);
+    }
+    const expectedLength = Math.max(0, authoritativeCount - structuralFrom);
+    const completeSlice =
+      entries.length === expectedLength &&
+      entries.every((entry, offset) => entry.position === structuralFrom + offset);
+    if (structural && (pagedReader || reportedIds !== undefined || !completeSlice)) {
       structureEpoch += 1;
-      mergeDirty(Math.min(structuralFrom, ids.length), Math.max(authoritativeCount, ids.length));
+      mergeDirty(
+        Math.min(structuralFrom, ids.length, authoritativeCount),
+        Math.max(authoritativeCount, ids.length)
+      );
       return;
     }
 
@@ -804,22 +810,30 @@ export function createConversationViewFromReader(
     evict();
     // Re-read the hydrated/pinned turns whose membership is still present but
     // whose position may have changed, plus the fresh tail.
+    pendingStructureEmits += 1;
+    let structureEmitted = false;
     let tailHydrationFailed = false;
     try {
-      await ensureTailHydrated(hydrateItemBudget, false);
-    } catch {
-      tailHydrationFailed = true;
-      scheduleIdleRetry();
-    }
-    if (disposed) return;
-    if (touchedSurvivors.size > 0) {
-      await applyHydratedReplacement([...touchedSurvivors]);
+      try {
+        await ensureTailHydrated(hydrateItemBudget, false);
+      } catch {
+        tailHydrationFailed = true;
+        scheduleIdleRetry();
+      }
       if (disposed) return;
+      if (touchedSurvivors.size > 0) {
+        await applyHydratedReplacement([...touchedSurvivors]);
+        if (disposed) return;
+      }
+      structureEmitted = true;
+      pendingStructureEmits -= 1;
+      bump();
+      emit({ kind: 'structure', from: fromIndex, to: ids.length });
+      wakeDirectoryLeases();
+      if (!tailHydrationFailed) scheduleIdlePass();
+    } finally {
+      if (!structureEmitted) pendingStructureEmits -= 1;
     }
-    bump();
-    emit({ kind: 'structure', from: fromIndex, to: ids.length });
-    wakeDirectoryLeases();
-    if (!tailHydrationFailed) scheduleIdlePass();
   };
 
   const mergeDirty = (from: number, to: number) => {
@@ -1047,32 +1061,44 @@ export function createConversationViewFromReader(
     hasMoreOlder = nextAbsoluteStart > 0 && nextOlderCursor !== null;
     rebuildLookups(0);
     evict();
-    if (structuralSignal) structureEpoch += 1;
-    let tailHydrationFailed = false;
     if (structuralSignal) {
-      try {
-        await ensureTailHydrated(hydrateItemBudget, false);
-      } catch {
-        tailHydrationFailed = true;
-        scheduleIdleRetry();
-      }
+      structureEpoch += 1;
+      pendingStructureEmits += 1;
     }
-    if (disposed) return false;
-    if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
-    if (disposed) return false;
-    bump();
-    emit(
-      structuralSignal
-        ? { kind: 'structure', from: structureFrom, to: ids.length }
-        : {
-            kind: 'changed',
-            ids: touchedSurvivors,
-            indexIds: page.rows.map((row) => rowFromDirectory(row).id),
-          }
-    );
-    wakeDirectoryLeases();
-    if (!tailHydrationFailed) scheduleIdlePass();
-    return true;
+    let structureEmitted = false;
+    let tailHydrationFailed = false;
+    try {
+      if (structuralSignal) {
+        try {
+          await ensureTailHydrated(hydrateItemBudget, false);
+        } catch {
+          tailHydrationFailed = true;
+          scheduleIdleRetry();
+        }
+      }
+      if (disposed) return false;
+      if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
+      if (disposed) return false;
+      if (structuralSignal) {
+        structureEmitted = true;
+        pendingStructureEmits -= 1;
+      }
+      bump();
+      emit(
+        structuralSignal
+          ? { kind: 'structure', from: structureFrom, to: ids.length }
+          : {
+              kind: 'changed',
+              ids: touchedSurvivors,
+              indexIds: page.rows.map((row) => rowFromDirectory(row).id),
+            }
+      );
+      wakeDirectoryLeases();
+      if (!tailHydrationFailed) scheduleIdlePass();
+      return true;
+    } finally {
+      if (structuralSignal && !structureEmitted) pendingStructureEmits -= 1;
+    }
   };
 
   const flushStructural = async (from: number, to: number): Promise<void> => {
@@ -1157,7 +1183,10 @@ export function createConversationViewFromReader(
     // A content notification must not move membership. If the length changed
     // anyway, re-key structurally rather than splicing rows from a sparse read.
     if (count !== (pagedReader ? pageTotalCount : ids.length)) {
-      mergeDirty(lowest, pagedReader ? ids.length : Math.max(count, ids.length));
+      mergeDirty(
+        count < ids.length ? 0 : lowest,
+        pagedReader ? ids.length : Math.max(count, ids.length)
+      );
       return;
     }
     for (const [lo, hi] of runsOf(positions)) {
@@ -1519,7 +1548,7 @@ export function createConversationViewFromReader(
       return hasMoreOlder;
     },
     get directoryReady() {
-      return directoryInitialized;
+      return directoryInitialized && pendingStructureEmits === 0;
     },
     ready,
     get loadedFrom() {
