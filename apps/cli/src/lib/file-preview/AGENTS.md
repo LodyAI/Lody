@@ -26,7 +26,7 @@ save path's text reads.
   never start Git or silently return an incomplete candidate set. Ordinary resolution retains its existing policy.
 
 - `file/download-chunk` is a separate `fileDownload` v1 capability. Preserve
-  owner-envelope authorization, remote path containment, positive paid-workspace
+  owner-envelope authorization, remote sensitive-path denial, positive paid-workspace
   entitlement on every request, the 100 MiB ceiling and 512 KiB response chunks.
   Billing failures do not grant this larger transfer. Pin file identity/metadata
   across ranges; reject mutation instead of returning a mixed file. No watchers,
@@ -46,40 +46,39 @@ save path's text reads.
 - `file-preview-service.ts` never throws for a domain failure: every rejection is a
   typed `status: 'error'` response.
 - Shared `node/file-preview-path-policy.ts` is the security boundary. Remote `file/preview`
-  requests may read only the resolved session workspace and registered session file roots.
-  System temp directories, sibling chats and environment-configured extra roots grant no remote access. The separate
-  legacy local-only `file/resolve-local` IPC method is the desktop user's explicit
-  same-machine capability and resolves any regular file for Electron; it returns
-  identity only, never bytes, and is never added
-  to the Loro Streams RPC protocol.
-- The `.lody` data-dir ROOT is deliberately not an allowed root: it holds
-  `credentials.json` and the git credential broker state. Allowlist named
-  subdirectories, never their parent.
-- Authorization is checked against the **symlink-resolved** target and roots, so a
-  link inside the workspace pointing at `~/.ssh/id_rsa` is rejected.
-- **Resolution and authorization are separate steps, only one of them folds case,
-  and they must not be merged.** RESOLUTION may walk the path down from the
-  workspace root matching each segment case- and NFC/NFD-insensitively (the same
-  `pathSegmentComparisonKey` rule the file index is built with), appending either
-  the requested name verbatim or ONE listed entry that folds to it, and refusing
-  `.`/`..` so it cannot climb or invent a segment. AUTHORIZATION containment stays
-  case-SENSITIVE with no fallback and runs on the symlink-resolved result.
+  requests require a resolved session workspace, may read readable regular files inside or
+  outside that workspace (marking outside files `external: true` and `readonly: true`), and
+  reject global key, credential, browser profile, system authentication, and Lody internal
+  secret paths with `path_not_allowed`. Inside `.lody`, `.lody-oss`, and `LODY_DATA_DIR`,
+  only `chats/`, `repos/`, `session-files/`, and non-secret session workspace subdirectories
+  are readable remotely; `credentials.json`, `broker*.json*`, `run/`, `sorbet/`,
+  `codex-profiles/`, `magpie/`, `deepseek-harness/`, `share-delivery-keys/`, `e2ee/`, and
+  daemon databases stay blocked. The separate legacy local-only `file/resolve-local` IPC
+  method is the desktop user's explicit same-machine capability and resolves any regular file
+  for Electron; it returns identity only, never bytes, and is never added to the Loro Streams
+  RPC protocol.
+- Authorization is checked against the **symlink-resolved** target and matched lexical
+  candidate, so a symlink inside the workspace pointing at `~/.ssh/id_rsa` or
+  `~/.lody/credentials.json` is rejected.
+- **Resolution and authorization are separate steps, and must not be merged.** RESOLUTION
+  may walk the path down from the workspace root matching each segment case- and
+  NFC/NFD-insensitively (the same `pathSegmentComparisonKey` rule the file index is built
+  with), appending either the requested name verbatim or ONE listed entry that folds to it,
+  and refusing `.`/`..` so it cannot climb or invent a segment. Session-root classification
+  stays case-SENSITIVE on the symlink-resolved path, while sensitive-path denial folds
+  segment case so `~/.SSH/id_rsa` cannot bypass `~/.ssh`.
 - **Preview reads case-tolerantly; writes stay case-exact.** `save-text` and
   `refresh-text` keep going through the case-intolerant resolver.
 - Ambiguity declines, it does not guess: more than one entry folding to the
   requested spelling returns no match. Probe the byte-identical name first.
 - Try the verbatim request before the trimmed one: `" notes.md"` is a real
   filename, so trimming first made it permanently unopenable.
-- Missing-path classification requires EVERY candidate spelling to be inside an
-  allowed root (`every`, never `some`), or the two error codes become an existence
-  oracle for the whole filesystem. Regression test: "does not turn not-found vs
-  not-allowed into an existence probe past the boundary".
-- A missing target has no realpath, so classify it against BOTH the resolved and the
-  unresolved roots. That step only picks the error code; it never grants a read, and
-  it still reports `file_not_found` only inside an allowed root.
+- Missing-path classification rejects with `path_not_allowed` whenever ANY candidate
+  spelling or its deepest existing symlink-resolved ancestor enters a sensitive path,
+  so `file_not_found` vs `path_not_allowed` never becomes an existence oracle for secrets.
 - Failed path probes must retain non-missing filesystem errors: EACCES/EPERM are
   permission failures; other non-ENOENT/ENOTDIR errors are I/O failures. Apply the
-  remote path boundary before returning that classification. Diagnostics stay local
+  sensitive-path check before returning that classification. Diagnostics stay local
   and contain identity/error codes, never file contents.
 - Unit-test the fold rule through an injected `FilePreviewDirectoryReader`
   (`file-preview-path-policy.test.ts`), not only against the real filesystem.
@@ -98,12 +97,13 @@ save path's text reads.
 - `maxBinaryBytes` stays pinned to `SESSION_IMAGE_MAX_SIZE_BYTES`. Do not raise these
   budgets without measuring against the real gateway, since a non-404 4xx append
   failure is not retried.
-- The `path_not_allowed` message must keep the phrase "File is outside the
-  workspace" — the web error surface keys its dedicated presentation off that text
-  (`session-file-error-state.tsx`).
+- The `path_not_allowed` message must keep the phrase "File path is restricted" — the
+  web error surface keys its dedicated restricted-path presentation off that text
+  (`session-file-error-state.tsx`), while retaining "outside the workspace" matching
+  for older daemons and workspace-only endpoints.
 - **Reading is wider than writing, on purpose, and preview grants no write
-  capability — do not add one here.** Remote preview serves only the session
-  roots, while Electron's same-machine local preview can inspect
+  capability — do not add one here.** Remote preview serves non-sensitive paths as
+  readonly, while Electron's same-machine local preview can inspect
   arbitrary paths. `code-collab/save-text` refuses everything outside the session
   roots (lexical check plus `assertRealPathInsideWorkspace` on the
   symlink-resolved path) and cannot create files at all. The client counterpart: an

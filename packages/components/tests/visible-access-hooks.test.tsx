@@ -56,7 +56,11 @@ vi.mock('../src/hooks/use-machine-flock-rows', () => machineFlockMocks);
 import { userAtom } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { useWorkspaceAgentRoles } from '../src/hooks/use-workspace-agent-roles';
-import { machineMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import {
+  docMetaCacheReadyAtom,
+  machineMetaCacheAtom,
+  sessionMetaCacheAtom,
+} from '../src/atoms/doc-meta';
 
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
@@ -1147,6 +1151,89 @@ describe('encrypted shared machine visibility', () => {
       }))
     );
     expect(container.querySelector('input')).not.toBeNull();
+  });
+
+  it('unblocks a settled-absent child tab for an editable root and still rejects a late forged child', async () => {
+    const parent = {
+      ...createCachedSession(member),
+      id: 'root' as SessionId,
+      machineId: 'own-machine' as MachineId,
+    };
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(parent.id)]: parent });
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={parent.id} urlTab="session:deleted-child">
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('input')).toBeNull();
+    expect(
+      container.querySelector('[data-loading-placeholder-scope="content"] [role="status"]')
+        ?.textContent
+    ).toBe('sessions.access.opening');
+
+    await act(async () => store.set(docMetaCacheReadyAtom, true));
+    expect(container.querySelector('[data-loading-placeholder-scope]')).toBeNull();
+    expect(container.querySelector('input')).not.toBeNull();
+
+    await act(async () =>
+      store.set(sessionMetaCacheAtom, (cache) => ({
+        ...cache,
+        [getSessionRoomId('deleted-child' as SessionId)]: {
+          ...parent,
+          id: 'deleted-child' as SessionId,
+          parentSessionId: parent.id,
+          machineId: 'private-machine' as MachineId,
+        },
+      }))
+    );
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('article')).toBeNull();
+  });
+
+  it('settles a missing child tab to the read-only root when shared, or unavailable when unshared', async () => {
+    const sharedRoot = {
+      ...createCachedSession(owner),
+      id: 'shared-root' as SessionId,
+      machineId: 'private-machine' as MachineId,
+    };
+    const unsharedRoot = {
+      ...createCachedSession(owner),
+      id: 'unshared-root' as SessionId,
+      machineId: 'private-machine' as MachineId,
+    };
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sharedRoot.id)]: sharedRoot,
+      [getSessionRoomId(unsharedRoot.id)]: unsharedRoot,
+    });
+    store.set(docMetaCacheReadyAtom, true);
+    views.set(
+      'private-machine',
+      view('private-machine', {
+        sharedWithTeam: false,
+        sessions: [{ sessionId: sharedRoot.id, audience: 'team', level: 'read' }],
+      })
+    );
+
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={sharedRoot.id} urlTab="session:deleted-child">
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('[data-loading-placeholder-scope]')).toBeNull();
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('article')?.textContent).toBe(sharedRoot.id);
+
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={unsharedRoot.id} urlTab="session:deleted-child">
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('[data-loading-placeholder-scope]')).toBeNull();
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('article')).toBeNull();
+    expect(container.querySelector('[data-status-page="pane"] h2')?.textContent).toBe(
+      'sessions.access.unavailable'
+    );
   });
 
   it('never mounts execution/probe controls for unshared history, including the author’s own session', async () => {

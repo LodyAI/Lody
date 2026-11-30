@@ -87,8 +87,6 @@ export type FilePreviewServiceOptions = {
   readonly resolveLocalWorkspace: FilePreviewLocalWorkspaceResolver;
   readonly limits?: Partial<typeof FILE_PREVIEW_V3_LIMITS>;
   readonly pathPolicy?: FilePreviewPathPolicyOptions;
-  /** Test seam: supplies explicit roots; production uses only the resolved session roots. */
-  readonly extraRoots?: readonly string[];
 };
 
 /**
@@ -121,7 +119,6 @@ export class FilePreviewService {
     const result = resolveFilePreviewPath({
       workspaceRoot: workspace.workspaceRoot,
       requestedPath: request.path,
-      extraRoots: this.deps.extraRoots,
       sessionRoots: workspace.fileRoots,
       options: {
         ...this.deps.pathPolicy,
@@ -318,7 +315,7 @@ export class FilePreviewService {
       return resolveMarkdownFileLink({
         workspaceRoot: workspace.workspaceRoot,
         requestedPath: request.path,
-        extraRoots: this.deps.extraRoots ?? [],
+        sessionRoots: workspace.fileRoots,
         options: { ...this.deps.pathPolicy, allowArbitraryPaths: false },
       });
     const resolution = this.resolvePath(request, workspace, false);

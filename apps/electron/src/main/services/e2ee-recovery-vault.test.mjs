@@ -44,6 +44,7 @@ import {
   recoveryVaultEnabled,
   recoveryVaultFailure,
   recoveryVaultLocator,
+  replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
   saveAccountRecoveryFile,
   saveRecoveryFile,
@@ -147,6 +148,7 @@ function syntheticService({ missingReadEntries = false } = {}) {
         replacement.replacing = null
         return response({ ok: true })
       case 'e2eeRecoveryVault:finishReplacement':
+        if (!index.get(args.newVaultId)) throw new Error('e2ee_recovery_vault_conflict')
         replacement.current = args.newVaultId
         replacement.replacing = null
         return response({ ok: true })
@@ -555,7 +557,7 @@ void test('continuing proves every workspace, revokes, then makes the new vault 
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: false,
           replacement: client.recoveryVaultReplacement(),
@@ -582,7 +584,7 @@ void test('a suspected leak revokes before setup and still retires last', async 
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: true,
           replacement: client.recoveryVaultReplacement(),
@@ -606,7 +608,7 @@ void test('a pending revocation keeps the old vault current', async () => {
         continueAccountVaultReplacement({
           journalPath: join(dir, 'recovery-vault.sqlite'),
           store,
-          file,
+          unlock: { method: 'file', file },
           locator: SITE,
           compromised: false,
           replacement: client.recoveryVaultReplacement(),
@@ -634,7 +636,7 @@ void test('a file for another vault cannot continue the replacement', async () =
           continueAccountVaultReplacement({
             journalPath: join(dir, 'recovery-vault.sqlite'),
             store,
-            file,
+            unlock: { method: 'file', file },
             locator: SITE,
             compromised: false,
             replacement: client.recoveryVaultReplacement(),
@@ -1855,3 +1857,156 @@ for (const [name, locator] of [
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+void test('one-step password and passkey replacement, replacingMethods reporting, and resume on state.replacing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-replace-'))
+  try {
+    const service = syntheticService()
+    const journalPath = join(dir, 'recovery-vault.sqlite')
+    const filePath = join(dir, 'initial.lodyrecovery')
+    const locator = SITE
+    const port = syntheticAuthenticator()
+
+    const initial = await withClient(service, (store) =>
+      Effect.runPromise(
+        createAccountRecoveryVault({
+          journalPath,
+          store,
+          exists: Effect.succeed(false),
+          locator,
+          persist: (bytes) =>
+            Effect.sync(() => {
+              writeFileSync(filePath, bytes, { mode: 0o600 })
+              return new Uint8Array(readFileSync(filePath))
+            })
+        })
+      )
+    )
+    service.replacement.current = initial.vaultId
+
+    // 1. One-step file -> password replacement
+    const log = []
+    const pwRes = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        replaceAccountRecoveryVault({
+          journalPath,
+          store,
+          locator,
+          create: { method: 'password', password: 'replacement-passphrase-1', kdf: fastKdf },
+          compromised: false,
+          replacement: client.recoveryVaultReplacement(),
+          workspaces: [fakeTarget(log)]
+        })
+      )
+    )
+    assert.deepEqual(pwRes, { outcome: 'Committed' })
+    const pwVaultId = service.replacement.current
+    assert.notEqual(pwVaultId, initial.vaultId)
+    assert.equal(service.replacement.replacing, null)
+
+    // 2. Mid-way Pending crash on one-step passkey replacement -> plan exposes replacingMethods -> resume via passkey
+    const pendingRes = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        replaceAccountRecoveryVault({
+          journalPath,
+          store,
+          locator,
+          create: { method: 'passkey', port, label: 'Mac Touch ID' },
+          compromised: false,
+          replacement: client.recoveryVaultReplacement(),
+          workspaces: [fakeTarget(log, 'Pending')]
+        })
+      )
+    )
+    assert.deepEqual(pendingRes, { outcome: 'Pending', step: 'revoke', workspace: 'Workspace' })
+    const passkeyVaultId = service.replacement.replacing
+    assert.ok(passkeyVaultId)
+
+    const midPlan = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        recoveryReplacementPlan({
+          journalPath,
+          store,
+          replacement: client.recoveryVaultReplacement(),
+          accountWorkspaces: Effect.succeed([]),
+          hasIdentity: () => Effect.succeed(false)
+        })
+      )
+    )
+    assert.equal(midPlan.replacing, true)
+    assert.deepEqual(midPlan.replacingMethods, {
+      hasFile: false,
+      hasPassword: false,
+      hasPasskey: true
+    })
+
+    // Wrong (old) file must be rejected as authentication when continuing passkey replacement.
+    const oldFileExit = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        Effect.exit(
+          continueAccountVaultReplacement({
+            journalPath,
+            store,
+            locator,
+            unlock: { method: 'file', file: new Uint8Array(readFileSync(filePath)) },
+            compromised: false,
+            replacement: client.recoveryVaultReplacement(),
+            workspaces: [fakeTarget(log)]
+          })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(oldFileExit), true)
+    assert.equal(
+      recoveryVaultFailure(Exit.isFailure(oldFileExit) ? oldFileExit.cause.reasons[0]?.error : null)
+        .message,
+      'e2ee_recovery_authentication'
+    )
+
+    // Resuming with the new passkey completes replacement.
+    const resumed = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        continueAccountVaultReplacement({
+          journalPath,
+          store,
+          locator,
+          unlock: { method: 'passkey', port },
+          compromised: false,
+          replacement: client.recoveryVaultReplacement(),
+          workspaces: [fakeTarget(log)]
+        })
+      )
+    )
+    assert.deepEqual(resumed, { outcome: 'Committed' })
+    assert.equal(service.replacement.current, passkeyVaultId)
+    assert.equal(service.replacement.replacing, null)
+
+    // 3. 0-covered-workspaces file replacement commits empty rev-0 index before finishReplacement.
+    const zeroFilePath = join(dir, 'zero-covered.lodyrecovery')
+    const zeroRes = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        replaceAccountRecoveryVault({
+          journalPath,
+          store,
+          locator,
+          create: {
+            method: 'file',
+            persist: (bytes) =>
+              Effect.sync(() => {
+                writeFileSync(zeroFilePath, bytes, { mode: 0o600 })
+                return new Uint8Array(readFileSync(zeroFilePath))
+              })
+          },
+          compromised: false,
+          replacement: client.recoveryVaultReplacement(),
+          workspaces: []
+        })
+      )
+    )
+    assert.deepEqual(zeroRes, { outcome: 'Committed' })
+    assert.notEqual(service.replacement.current, passkeyVaultId)
+    assert.ok(service.index.get(service.replacement.current))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

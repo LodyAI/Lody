@@ -8,7 +8,16 @@ import en from '../../../locales/en.json';
 import { ScheduledMessageTimeFields } from '../src/components/schedules/scheduled-message-time';
 import { ScheduleForm } from '../src/components/schedules/schedule-view';
 import { ScheduleMentionForm } from '../src/components/schedules/schedule-mention-form';
-import { evaluateSchedule, ScheduleDefinitionSchema, ScheduleAgentSchema } from '@lody/shared';
+import {
+  ACP_CAPABILITY_CACHE_VERSION,
+  evaluateSchedule,
+  getAcpCapabilityCacheKey,
+  getServerNow,
+  ScheduleAgentSchema,
+  ScheduleDefinitionSchema,
+  type AgentConfigMeta,
+  type MachineViewMeta,
+} from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
 import { composerHandle } from './composer-test-utils';
@@ -49,13 +58,19 @@ vi.mock('../src/components/mentions/mention-agent-role-source', async (original)
 // Exercise the schedule adapter with the composer's typed change contract.
 vi.mock('../src/components/sessions/desktop-run-config-menu', () => ({
   DesktopRunConfigMenu: ({
+    onModelChange,
     onConfigOptionChange,
   }: {
+    onModelChange?: (modelId: string) => void;
     onConfigOptionChange: (id: string, value: string | boolean) => void;
   }) => (
     <>
       <button onClick={() => onConfigOptionChange('plan_mode', false)}>Plan off</button>
       <button onClick={() => onConfigOptionChange('select_flag', 'false')}>String choice</button>
+      <button onClick={() => onModelChange?.('openai/o3-mini')}>Switch Pi model</button>
+      <button onClick={() => onConfigOptionChange('model', 'model-high')}>
+        Switch custom model
+      </button>
     </>
   ),
   DesktopPermissionModeButton: () => null,
@@ -221,6 +236,166 @@ describe('Schedule editor', () => {
     act(() => container.querySelectorAll('button')[1]!.click());
     const saved = ScheduleAgentSchema.parse(value);
     expect(saved.configOptionValues).toEqual({ plan_mode: false, select_flag: 'false' });
+  });
+
+  it('reconciles model-dependent options when switching models in ScheduleAgentControls for Pi and custom ACP', () => {
+    const piConfig = {
+      id: 'pi-agent',
+      machineId: 'macbook',
+      name: 'Pi',
+      cliType: 'builtin',
+      agentType: 'pi',
+    } as unknown as AgentConfigMeta;
+    const customConfig = {
+      id: 'custom-agent',
+      machineId: 'macbook',
+      name: 'Custom',
+      cliType: 'custom',
+      agentType: 'acp',
+    } as unknown as AgentConfigMeta;
+    const machineWithCaps = {
+      id: 'macbook',
+      name: 'MacBook',
+      ownerUserId: 'owner',
+      acpCapabilities: {
+        [getAcpCapabilityCacheKey('pi-agent')]: {
+          modes: [],
+          models: [
+            { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+            { modelId: 'openai/o3-mini', name: 'o3-mini' },
+          ],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'anthropic/claude-opus-4-6',
+              options: [
+                { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                { value: 'openai/o3-mini', name: 'o3-mini' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          declaredModelControls: {
+            'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+            'openai/o3-mini': { effortValues: ['off', 'high'] },
+          },
+          cliType: 'builtin',
+          agentType: 'pi',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+        [getAcpCapabilityCacheKey('custom-agent')]: {
+          modes: [],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-max',
+              options: [
+                { value: 'model-max', name: 'Model Max' },
+                { value: 'model-high', name: 'Model High' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'max',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          observedModelConfigOptions: {
+            'model-high': [
+              {
+                id: 'thinking',
+                name: 'Thinking',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [
+                  { value: 'off', name: 'Off' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          },
+          cliType: 'custom',
+          agentType: 'acp',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+      },
+    } as unknown as MachineViewMeta;
+
+    let piValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'pi-agent' as never,
+      modelId: 'anthropic/claude-opus-4-6',
+      configOptionValues: { thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={piValue}
+          onChange={(next) => {
+            piValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[2]!.click());
+    expect(ScheduleAgentSchema.parse(piValue)).toEqual({
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+
+    let customValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'custom-agent' as never,
+      configOptionValues: { model: 'model-max', thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={customValue}
+          onChange={(next) => {
+            customValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[3]!.click());
+    expect(ScheduleAgentSchema.parse(customValue)).toEqual({
+      agentConfigId: 'custom-agent',
+      configOptionValues: { model: 'model-high', thinking: 'high' },
+    });
   });
 
   it('has no time zone picker; the rule is read on the target machine clock', () => {

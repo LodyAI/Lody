@@ -877,6 +877,20 @@ describe('presence WebSocket token bridge', () => {
       });
     }
   );
+  it('forces an unauthorized refresh on renew when the cached token matches previousToken', async () => {
+    const calls: Array<{ reason: 'request' | 'unauthorized'; previousToken?: string }> = [];
+    const bridge = createPresenceWebSocketAuthLegacy((context) => {
+      calls.push(context);
+      return Effect.succeed(context.reason === 'unauthorized' ? 'fresh-jwt' : 'cached-jwt');
+    });
+    expect(await bridge({ reason: 'connect' })).toBe('cached-jwt');
+    expect(await bridge({ reason: 'renew', previousToken: 'cached-jwt' })).toBe('fresh-jwt');
+    expect(calls).toEqual([
+      { reason: 'request' },
+      { reason: 'request', previousToken: 'cached-jwt' },
+      { reason: 'unauthorized', previousToken: 'cached-jwt' },
+    ]);
+  });
   it('preserves provider failures and rejects absent tokens', async () => {
     const failure = new Error('synthetic provider failure');
     await expect(

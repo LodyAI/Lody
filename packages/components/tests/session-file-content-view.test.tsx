@@ -1485,7 +1485,9 @@ describe('SessionFileContentView', () => {
     );
     await act(async () => confirm!.click());
     expect(view.querySelector('iframe')?.getAttribute('src')).toBe(url);
-    expect(view.querySelector('iframe')?.getAttribute('sandbox')).toBe('');
+    expect(view.querySelector('iframe')?.getAttribute('sandbox')).toBe(
+      'allow-scripts allow-same-origin allow-forms'
+    );
     await act(async () =>
       view.querySelector<HTMLButtonElement>('button[aria-label="Hide preview"]')!.click()
     );
@@ -1787,5 +1789,41 @@ describe('failed file preview recovery', () => {
     expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
       'recovered file'
     );
+  });
+
+  it('presents restricted sensitive paths distinctly from filesystem permission denials and legacy outside-workspace errors', async () => {
+    let errorMessage =
+      'File path is restricted: Lody blocks remote preview for sensitive credential and key paths.';
+    const provider = createCodeCollabProvider(
+      createCodeCollabRuntime({
+        previewFile: async () => ({
+          status: 'error',
+          v: 3,
+          code: 'path_not_allowed',
+          message: errorMessage,
+        }),
+      })
+    );
+    const viewNode = (focusRequestSeq: number) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: '/Users/dev/.ssh/id_ed25519',
+        fileId: '/Users/dev/.ssh/id_ed25519',
+        fileProvider: provider,
+        fileProviderPending: false,
+        fileProviderRole: 'read',
+        active: true,
+        focusRequestSeq,
+      });
+    const view = await render(viewNode(1));
+    expect(view.textContent).toContain('Sensitive path cannot be previewed');
+    expect(view.textContent).not.toContain('Access denied');
+    expect(view.querySelector('[data-testid="session-file-error-copy-path"]')).toBeNull();
+
+    errorMessage =
+      'File is outside the workspace: preview is limited to this session’s workspace and Lody temporary directories.';
+    await rerender(viewNode(2));
+    expect(view.textContent).toContain('File is outside the workspace');
   });
 });

@@ -20,7 +20,11 @@ import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { Dialog } from '@/ui/dialog';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+} from '@/ui/window-drag-region';
 import { ScheduleMenuItems, ScheduleStatusText, type ScheduleAction } from './schedule-list';
 import type { ScheduleStatus } from './schedule-format';
 import { scheduleCardProps } from './schedule-property-row';
@@ -286,7 +290,8 @@ export function ScheduleDetailHeader({
 }) {
   const { t } = useTranslation();
   // On a phone this is the page's top edge, where Electron's drag strip lies.
-  const windowDrag = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const closeLabel = mobile ? t('schedules.back', 'Back') : t('schedules.close', 'Close');
   const close = (
     <Tooltip.Root>
@@ -314,9 +319,11 @@ export function ScheduleDetailHeader({
   return (
     <Tooltip.Provider>
       <div
-        className={cn(
-          stylex.props(styles.header, mobile && styles.mobileHeader).className,
-          mobile && windowDrag
+        {...stylex.props(
+          styles.header,
+          mobile && styles.mobileHeader,
+          mobile && windowDragStyle,
+          mobile && windowsCaptionPadStyle
         )}
       >
         {mobile ? close : null}

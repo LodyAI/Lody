@@ -29,7 +29,7 @@
   an enable `Switch` or Run for a manual task, a ⋯ menu with delete, close),
   then Settings / Run history tabs; a scheduled message and a new schedule have
   no tabs. The form's footer is sticky inside the modal body. Top-of-pane
-  headers join the Electron drag strip (`useWindowDragRegionClass`) with
+  headers join the Electron drag strip (`useWindowDragRegionStyle`) with
   buttons `WINDOW_DRAG_EXEMPT_CLASS`, or the strip swallows their clicks.
   Hidden desktop nav: PanelLeft expand at 96px on macOS Electron.
 - Run history: a new chat per run lists Sessions with `SessionMeta.scheduleId`;
@@ -102,7 +102,7 @@
   (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
   it is visible by default and hidden only behind `@media (hover: hover)`.
   "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list starts at once with a toast.
+  Run from the list confirms busy or unknown bound chats; otherwise it starts immediately.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

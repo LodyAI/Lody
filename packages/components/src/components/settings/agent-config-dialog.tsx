@@ -3364,7 +3364,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 configId={agentConfigId}
                 supported={
                   machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1) ||
-                  machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1)
+                  machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1) ||
+                  machineSupportsProtocolCapability(
+                    machine,
+                    MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+                    1
+                  )
                 }
                 refreshVersion={accountsRefreshVersion}
                 onProvidersChanged={async () => {

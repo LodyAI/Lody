@@ -77,7 +77,7 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 
 ## Machine protocol negotiation
 
-- Sorbet credential metadata and per-provider logout use local Machine RPC or signed E2EE owned execution, gated remotely by `sorbetCredentialsRemote`. The target verifies the signing device belongs to its owner's membership; shared members and plaintext fallback are forbidden. Metadata does not imply credential validity or account identity.
+- Sorbet management uses local RPC, owner-verified E2EE in encrypted workspaces, or the closed `machine/sorbet-control` allowlist in ordinary shared workspaces. Never forward arbitrary methods or credential values.
 
 - Ask Question consumers must preserve Core note/replacement semantics and validate
   associations per the [notes contract](../../specs/ask-question-answer-notes.md).

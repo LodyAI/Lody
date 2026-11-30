@@ -20,12 +20,14 @@ import { deriveConvexSiteUrl } from '@lody/shared';
 import {
   capturePostHogActiveUser,
   capturePostHogEvent,
+  capturePostHogOutcome,
   detectLaunchOsFromEnv,
   getAppLaunchPerformanceProperties,
   getDurationSinceMs,
   getPerformanceNowMs,
 } from '@/lib/posthog-analytics';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
+import { inferIsNewUser, readAndClearPendingOAuth } from '@/lib/oauth-return-analytics';
 import { installPushPort, schedulePushTask } from '@/lib/push-notifications';
 import { PreloadedMainLayout } from '@/components/preloaded-main-layout';
 import { RouteMessage } from '@/components/route-message';
@@ -146,15 +148,23 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   }, [error, isPending, isRetrying, session?.user, sessionSettled, setRuntimeInitializing]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!postHog || !currentUser) {
       return;
     }
 
     identifyPostHogUser(postHog, currentUser);
-  }, [currentUser, currentWorkspaceId, postHog]);
+    const pendingOAuth = readAndClearPendingOAuth();
+    if (pendingOAuth) {
+      capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+        provider: pendingOAuth.provider,
+        login_surface: pendingOAuth.login_surface,
+        is_new_user: inferIsNewUser(session?.user),
+      });
+    }
+  }, [currentUser, currentWorkspaceId, postHog, session?.user]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey) {
       return;
     }
     if (!fireAuthReadyOnce(analyticsUserWorkspaceKey)) {
@@ -186,7 +196,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   ]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
       return;
     }
     if (!fireCliReadyOnce(analyticsUserWorkspaceKey)) {

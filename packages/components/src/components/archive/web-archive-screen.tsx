@@ -5,15 +5,14 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { withClassName } from '@/lib/stylex';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { Button } from '@lody/ui/button';
@@ -125,13 +124,13 @@ export function WebArchiveScreen({
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
-  const windowDragClass = useWindowDragRegionClass();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
   // Mirrors the same derivation in session-detail.tsx.
   const hasMacOSTitlebarInset =
@@ -141,26 +140,19 @@ export function WebArchiveScreen({
     archiveScope === 'my'
       ? t('sessions.sidebar.my', 'My Tasks')
       : t('sessions.sidebar.team', 'All Tasks');
-  const chromeClassName = [
-    windowDragClass,
-    windowsCaptionPadClass,
-    windowsCaptionRowPadClass,
-    macTrafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
-  const dragExemptClassName = windowDragClass ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
+  const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
   return (
     <Tooltip.Provider>
       <div {...stylex.props(styles.screen)}>
         <header
-          {...withClassName(
-            stylex.props(
-              styles.header,
-              isLeftSidebarHidden && hasMacOSTitlebarInset && styles.headerBesideTrafficLights
-            ),
-            chromeClassName
+          {...stylex.props(
+            styles.header,
+            isLeftSidebarHidden && hasMacOSTitlebarInset && styles.headerBesideTrafficLights,
+            windowDragStyle,
+            windowsCaptionPadStyle,
+            windowsCaptionRowPadStyle,
+            macTrafficLightRowPadStyle
           )}
         >
           {isLeftSidebarHidden ? (

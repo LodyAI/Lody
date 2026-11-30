@@ -75,8 +75,8 @@ These are existing inspection notes, not newly reproduced findings:
 
 ## Error messages describe different boundaries
 
-The machine's coarse `permission_denied` code covers both a preview policy
-rejection ("outside the workspace") and an owner-identity startup race ("owner
-session mismatch"). Mapping the code alone would blame filesystem permissions
-for both; the message-specific presentation distinguishes policy from a retryable
-race.
+The machine's coarse `permission_denied` code covers preview policy rejections
+("File path is restricted" or legacy "outside the workspace") and an owner-identity
+startup race ("owner session mismatch"). Mapping the code alone would blame filesystem
+permissions for both; the message-specific presentation distinguishes policy from a
+retryable race.

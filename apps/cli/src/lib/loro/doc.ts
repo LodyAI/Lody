@@ -2,6 +2,7 @@ import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
+import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
@@ -72,9 +73,14 @@ import {
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   getMachineFlockAgentConfigs,
+  deleteProviderRateLimitRowsFromFlock,
+  isAntigravityQuotaDisabledEntryType,
+  isAntigravityQuotaDisabledProvider,
   isBuiltinAgentType,
   resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
+  writeSorbetStoreMirrorToFlock,
+  type SorbetStoreMirror,
   type AcpConfigOptionSummary,
   type AcpCommandSummary,
   type AcpAuthMethodSummary,
@@ -1198,6 +1204,10 @@ export class LoroDocumentManager {
     );
     this.remoteStreamsTokens = streamsTokens;
     if (this.encryptedWorkspace) await streamsTokens.legacy.getToken();
+    const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+      undefined,
+      process.env.LODY_LORO_STREAMS_WS_ENABLED
+    );
     const streamsTransport = await createCliStreamsTransport({
       incompleteRecoveryScope: this.incompleteRecoveryScope,
       incompleteRecoveryStore: createCliIncompleteRecoveryStore(
@@ -1209,10 +1219,7 @@ export class LoroDocumentManager {
       content: this.encryptedWorkspace?.content ?? { mode: 'plaintext' },
       bucketId: this.encryptedWorkspace?.bucketId(),
       workspaceId: this.workspaceId,
-      webSocketEnabled: resolveCliLoroStreamsWebSocketEnabled(
-        undefined,
-        process.env.LODY_LORO_STREAMS_WS_ENABLED
-      ),
+      webSocketEnabled: streamsWebSocketEnabled,
       tokenProvider: streamsTokens.legacy,
       repo: this.repo,
       documentRemoteCursorStore: this.documentRemoteCursorStore,
@@ -1256,6 +1263,7 @@ export class LoroDocumentManager {
           streamsBaseUrl: streamsTransport.gatewayBaseUrl,
           auth: streamsTokens.native.createAuthCallback(),
           shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+          webSocketEnabled: streamsWebSocketEnabled,
           ...(this.encryptedWorkspace ? { bucketId: this.encryptedWorkspace.bucketId() } : {}),
         });
         if (this.encryptedWorkspace) {
@@ -1271,11 +1279,13 @@ export class LoroDocumentManager {
             streamsBaseUrl: streamsTransport.gatewayBaseUrl,
             auth: streamsTransport.tokenProvider.createAuthCallback(),
             shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+            webSocketEnabled: streamsWebSocketEnabled,
           });
           this.machineMonitorRuntime?.attachStreams({
             streamsBaseUrl: streamsTransport.gatewayBaseUrl,
             auth: streamsTransport.tokenProvider.createAuthCallback(),
             shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+            webSocketEnabled: streamsWebSocketEnabled,
           });
         }
       }
@@ -2073,6 +2083,11 @@ export class LoroDocumentManager {
     this.pendingSessionDocs.set(sessionId, initPromise);
     try {
       return await initPromise;
+    } catch (error) {
+      // Opening imports and syncs the doc; a global-budget rejection here starts
+      // an immediate idle eviction pass so the caller's retry can fit.
+      reportIfLoroMemoryLimit(error);
+      throw error;
     } finally {
       this.pendingSessionDocs.delete(sessionId);
     }
@@ -2578,6 +2593,15 @@ export class LoroDocumentManager {
       await this.machine.init();
     }
     return this.machine.getAcpCapabilities(configId);
+  }
+
+  /** Publishes one read of a machine's Sorbet store to its Flock; see `writeSorbetStoreMirror`. */
+  async writeSorbetStoreMirror(machineId: MachineId, mirror: SorbetStoreMirror): Promise<boolean> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    return await this.machine.writeSorbetStoreMirror(mirror);
   }
 
   private createMachineDocument(machineId: MachineId): MachineDocument {
@@ -4525,6 +4549,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     shouldWrite: () => boolean = () => true,
     expectedConfig?: AgentConfigMeta
   ): Promise<void> {
+    if (
+      isAntigravityQuotaDisabledEntryType(cliType) ||
+      (expectedConfig && isAntigravityQuotaDisabledProvider(expectedConfig))
+    ) {
+      return;
+    }
     if (!agentConfigId && !isBuiltinAgentType(cliType)) return;
     return this.enqueueRateLimitsUpdate(async () => {
       const limitId = ((limits as { limitId?: string }).limitId ?? cliType).trim() || cliType;
@@ -4579,6 +4609,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       name: model.name ?? model.modelId,
       description: model.description ?? undefined,
     }));
+    const isAntigravityQuotaDisabled = isAntigravityQuotaDisabledProvider({ cliType, agentType });
     const entry: AcpCapabilityCacheEntry = {
       cliType,
       agentType,
@@ -4594,7 +4625,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       acknowledgedSteer,
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
-      rateLimits: options.rateLimits,
+      rateLimits: isAntigravityQuotaDisabled ? undefined : options.rateLimits,
       sessionForkWorktree: sessionFork,
       modelReasoningEfforts:
         modelReasoningEfforts && Object.keys(modelReasoningEfforts).length > 0
@@ -4665,13 +4696,16 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       // and then miss on every later request, re-probing forever.
       !shouldRenewAcpCapabilityFetchTime(existing, entry.fetchedAt);
     options.signal?.throwIfAborted();
+    const staleRateLimitsCleared =
+      isAntigravityQuotaDisabled &&
+      deleteProviderRateLimitRowsFromFlock(handle.flock, configId, entry.fetchedAt);
     const changed =
       !capabilityUnchanged &&
       writeMachineFlockRowToFlock(handle.flock, {
         key: machineFlockKeys.acpCapability(configId),
         value: entry,
       });
-    if (changed || modelCapabilitiesChanged || modelAnswersChanged) {
+    if (changed || modelCapabilitiesChanged || modelAnswersChanged || staleRateLimitsCleared) {
       await this.repo.flush();
       if (this.markMachineFlockDirty) {
         this.markMachineFlockDirty('acp-capability-update');
@@ -4751,5 +4785,25 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     );
     return flockCapabilities[key];
+  }
+
+  /**
+   * Publishes one read of this machine's Sorbet store to its Flock, so a client
+   * that cannot ask the machine — a browser in a plaintext workspace — can still
+   * draw its Providers. The rows are a mirror of Sorbet's own store, never a
+   * source of truth, and a write here is only reached from a daemon-side read.
+   * Returns whether any row changed.
+   */
+  async writeSorbetStoreMirror(mirror: SorbetStoreMirror): Promise<boolean> {
+    const handle = await this.openMachineFlockDoc();
+    const changed = writeSorbetStoreMirrorToFlock(handle.flock, mirror, getServerNow());
+    if (!changed) return false;
+    await this.repo.flush();
+    if (this.markMachineFlockDirty) {
+      this.markMachineFlockDirty('sorbet-store-mirror');
+    } else {
+      await handle.syncOnce().catch(() => undefined);
+    }
+    return true;
   }
 }
