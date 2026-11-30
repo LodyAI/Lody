@@ -24,6 +24,7 @@ Loro Streams splits each stream path segment on the **first `:`** into
 | --- | --- | --- |
 | Workspace metadata | `{workspaceId}:meta` | `getLoroMetaStreamId` in [`loro-streams-routing.ts`](../../packages/shared/src/loro-streams-routing.ts) |
 | Session history and state | `{workspaceId}:s:{sessionId}` | `getLoroSessionStreamId` in [`loro-streams-routing.ts`](../../packages/shared/src/loro-streams-routing.ts) |
+| Roost session history | `{workspaceId}:sh:{sessionId}` | `getLoroSessionHistoryStreamId` in [`loro-streams-routing.ts`](../../packages/shared/src/loro-streams-routing.ts) |
 | Code Collab Flock indexes | `{workspaceId}:fi:{owner}`, `{workspaceId}:fis:{owner}` | `getCodeCollabFileIndexFlockDocId` / `SignalFlockDocId` |
 | Prompt Shortcuts | `{workspaceId}:shortcut-index`, `{workspaceId}:shortcut:{bodyDocId}` | [`prompt-shortcuts/access.ts`](../../packages/shared/src/prompt-shortcuts/access.ts) |
 | Encrypted content and control ledgers | `{workspaceId}:...`, `{workspaceId}:ledger:{genesisHash}` | Workspace E2EE stream builders |
