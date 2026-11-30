@@ -693,13 +693,23 @@ export function createConversationViewFromReader(
       structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length));
     }
     const structural = Number.isFinite(structuralFrom);
-    if (structural && pagedReader) {
+    const firstPosition = entries[0]?.position ?? from;
+    const lastPosition = entries.length > 0 ? entries[entries.length - 1]!.position + 1 : from;
+    if (
+      structural &&
+      (pagedReader || firstPosition > ids.length || lastPosition < authoritativeCount)
+    ) {
       structureEpoch += 1;
-      mergeDirty(structuralFrom, Math.max(authoritativeCount, ids.length));
+      mergeDirty(Math.min(structuralFrom, ids.length), Math.max(authoritativeCount, ids.length));
       return;
     }
 
     if (!structural) {
+      const becameReady = !directoryInitialized;
+      if (becameReady) {
+        directoryInitialized = true;
+        structureEpoch += 1;
+      }
       const toReRead: string[] = [];
       const evictedChanges: number[] = [];
       const indexIds: string[] = [];
@@ -740,7 +750,14 @@ export function createConversationViewFromReader(
         touched = true;
         indexIds.push(row.id);
       }
-      if (!touched) return;
+      if (!touched) {
+        if (becameReady) {
+          bump();
+          emit({ kind: 'structure', from: 0, to: ids.length });
+          wakeDirectoryLeases();
+        }
+        return;
+      }
       bump();
       emit({ kind: 'changed', ids: [], indexIds });
       // Index notifications also occur for summary maintenance. A storage
@@ -750,6 +767,7 @@ export function createConversationViewFromReader(
       if (evictedChanges.length > 0)
         emit({ kind: 'changed', ids: evictedChanges.map((pos) => ids[pos]!) });
       if (toReRead.length > 0) await applyHydratedReplacement(toReRead);
+      if (becameReady) wakeDirectoryLeases();
       return;
     }
 
@@ -986,7 +1004,8 @@ export function createConversationViewFromReader(
       previousLoaded.some(
         (position, index) => position !== nextLoaded[index] || ids[position] !== nextIds[position]
       );
-    const structuralSignal = structureChanged || pageOptions.refreshSurvivors === true;
+    const structuralSignal =
+      structureChanged || !directoryInitialized || pageOptions.refreshSurvivors === true;
     let structureFrom = pageOptions.clearFrom ?? 0;
     if (absoluteStart !== nextAbsoluteStart)
       structureFrom = Math.min(structureFrom, absoluteStart, nextAbsoluteStart);
@@ -1097,8 +1116,8 @@ export function createConversationViewFromReader(
     let entries: readonly SessionDirectoryRow[];
     let count: number;
     try {
-      entries = await reader.readDirectory(from, to);
       count = await reader.count();
+      entries = await reader.readDirectory(from, Math.max(to, count));
     } catch {
       mergeDirty(from, to);
       scheduleFlushRetry();
@@ -1250,13 +1269,13 @@ export function createConversationViewFromReader(
       }
       directoryInitialized = true;
       buildInitial(entries);
-      initialApplied = true;
       wakeDirectoryLeases();
       // Queue the background pass before the eager tail hydration, so a
       // scheduled-idle consumer can drain everything from one queue.
       scheduleIdlePass();
       await ensureTailHydrated(hydrateItemBudget, true);
       if (disposed) return;
+      initialApplied = true;
       const queued = pendingChanges.splice(0);
       for (const change of queued) onDataChange(change);
     } catch {

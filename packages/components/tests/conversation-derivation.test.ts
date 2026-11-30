@@ -581,4 +581,149 @@ describe('createConversationDerivation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('completes derivation and directory leases after non-paged initial failure on an empty session', async () => {
+    vi.useFakeTimers();
+    const doc = buildSessionDoc([]);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const base = data.history;
+    let failInitial = true;
+    const reader: import('@lody/shared/session-data').SessionHistoryReader = {
+      count: () => base.count(),
+      readAt: (position) => base.readAt(position),
+      readTurn: (turnId) => base.readTurn(turnId),
+      readRange: (from, to) => base.readRange(from, to),
+      readDirectory: (from, to) => base.readDirectory(from, to),
+      readAll: () => base.readAll(),
+      readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+      observe: (listener) => {
+        const obs = base.observe(listener);
+        return {
+          initial: failInitial
+            ? ((failInitial = false), Promise.reject(new Error('empty initial failed')))
+            : obs.initial,
+          unsubscribe: obs.unsubscribe,
+        };
+      },
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 4,
+      yieldToEventLoop: immediate,
+      backgroundNotifyMs: 0,
+    });
+    const lease = view.acquireDirectory!();
+    try {
+      await view.ready;
+      await drain(() => false, 30);
+      expect(view.directoryReady).toBe(false);
+      expect(derivation.complete).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await lease.ready;
+      await drain(() => {
+        idle.runAll();
+        return derivation.complete;
+      }, 1000);
+      expect(view.directoryReady).toBe(true);
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(0);
+    } finally {
+      lease.release();
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not declare derivation complete with stale or missing facts while a paged shrink awaits tail hydration', async () => {
+    const history = buildFixtureHistory(25);
+    const doc = buildSessionDoc(history);
+    const data = createLoroSessionData({ sessionId: FIXTURE_SESSION_ID, doc });
+    const shrinkTailId = history[29]!.id;
+    const shrinkEntered = Promise.withResolvers<void>();
+    const shrinkRelease = Promise.withResolvers<void>();
+    const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+    let gateShrink = false;
+    data.history.readTurnForDisplay = async (turnId) => {
+      const result = await readForDisplay(turnId);
+      if (turnId === shrinkTailId && gateShrink) {
+        gateShrink = false;
+        shrinkEntered.resolve();
+        await shrinkRelease.promise;
+      }
+      return result;
+    };
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(data.history, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      maxHydrated: 4,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: immediate,
+    });
+    const pendingYields: Array<() => void> = [];
+    const derivation = createConversationDerivation(view, deriveDiffCount, {
+      chunkSize: 40,
+      yieldToEventLoop: () => new Promise<void>((resolve) => pendingYields.push(resolve)),
+      backgroundNotifyMs: 0,
+    });
+    const observedCompleteSnapshots: Array<{ size: number; hasRemoved: boolean }> = [];
+    const unsubscribe = derivation.subscribe(() => {
+      if (derivation.complete) {
+        observedCompleteSnapshots.push({
+          size: derivation.facts.size,
+          hasRemoved: derivation.facts.has(history[49]!.id),
+        });
+      }
+    });
+    try {
+      await drain(() => {
+        idle.runAll();
+        return view.turnCount === 50 && pendingYields.length > 0;
+      }, 1000);
+      await view.ready;
+      expect(view.loadedFrom).toBe(10);
+      expect(view.hasMoreOlder).toBe(true);
+      pendingYields.shift()!();
+      await drain(() => pendingYields.length > 0 && derivation.facts.size === 40, 1000);
+      expect(derivation.complete).toBe(false);
+
+      gateShrink = true;
+      doc.getList('history').delete(30, 20);
+      doc.commit();
+      await shrinkEntered.promise;
+
+      pendingYields.shift()!();
+      await drain(() => pendingYields.length > 0, 200);
+      expect(observedCompleteSnapshots).toEqual([]);
+      expect(derivation.complete).toBe(false);
+
+      shrinkRelease.resolve();
+      for (let i = 0; i < 100 && !derivation.complete; i += 1) {
+        idle.runAll();
+        pendingYields.shift()?.();
+        await drain(() => pendingYields.length > 0 || derivation.complete, 200);
+      }
+      expect(derivation.complete).toBe(true);
+      expect(derivation.facts.size).toBe(30);
+      expect(derivation.facts.has(history[49]!.id)).toBe(false);
+      expect(derivation.facts.has(history[0]!.id)).toBe(true);
+      expect(observedCompleteSnapshots.every((s) => s.size === 30 && !s.hasRemoved)).toBe(true);
+    } finally {
+      unsubscribe();
+      shrinkRelease.resolve();
+      for (const resolve of pendingYields) resolve();
+      derivation.dispose();
+      view.dispose();
+      data.dispose();
+    }
+  });
 });

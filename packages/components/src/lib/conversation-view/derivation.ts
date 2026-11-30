@@ -193,6 +193,7 @@ export function createConversationDerivation<F>(
     // Let the returning interface paint before the first optional history batch.
     await yieldToEventLoop();
     if (disposed || !active) return;
+    pruneRemoved();
     directoryLease ??= view.acquireDirectory?.();
     let end = view.turnCount;
     while (end > 0) {
@@ -263,11 +264,16 @@ export function createConversationDerivation<F>(
         // Recheck disposal and consumer ownership after every await.
         if (disposed || !active) return;
         passRequested = false;
+        const passStructure = view.structureVersion;
         await runBackgroundPass();
         // A pass that stopped because it was held has not covered everything.
         if (!active) {
           passRequested = true;
           return;
+        }
+        if (view.structureVersion !== passStructure) {
+          pruneRemoved();
+          passRequested = true;
         }
       }
       if (disposed) return;

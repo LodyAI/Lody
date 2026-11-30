@@ -1580,3 +1580,140 @@ it.each(['paged', 'non-paged'] as const)(
     }
   }
 );
+
+it('recovers full >40-turn history on a non-paged reader after an initial open failure', async () => {
+  vi.useFakeTimers();
+  const doc = buildSessionDoc(buildFixtureHistory(30));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const base = data.history;
+  let failInitial = true;
+  const reader: SessionHistoryReader = {
+    count: () => base.count(),
+    readAt: (position) => base.readAt(position),
+    readTurn: (turnId) => base.readTurn(turnId),
+    readRange: (from, to) => base.readRange(from, to),
+    readDirectory: (from, to) => base.readDirectory(from, to),
+    readAll: () => base.readAll(),
+    readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+    observe: (listener) => {
+      const obs = base.observe(listener);
+      return {
+        initial: failInitial
+          ? ((failInitial = false), Promise.reject(new Error('transient non-paged open failure')))
+          : obs.initial,
+        unsubscribe: obs.unsubscribe,
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await view.ready;
+    expect(view.directoryReady).toBe(false);
+    expect(view.turnCount).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(50);
+    for (let i = 0; i < 200 && view.turnCount < 60; i += 1) await Promise.resolve();
+    idle.runAll();
+    expect(view.directoryReady).toBe(true);
+    expect(view.turnCount).toBe(60);
+    expect(view.index(59)?.id).toBe('a-29');
+  } finally {
+    view.dispose();
+    data.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('replays changes queued across observation.initial and eager hydration in FIFO order on a non-paged reader', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  const doc = buildSessionDoc(buildFixtureHistory(2));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const writer = createHistoryWriter(doc);
+  const base = data.history;
+  const initialGate = Promise.withResolvers<void>();
+  const hydrateEntered = Promise.withResolvers<void>();
+  const hydrateRelease = Promise.withResolvers<void>();
+  let gateHydrate = true;
+  const reader: SessionHistoryReader = {
+    count: () => base.count(),
+    readAt: (position) => base.readAt(position),
+    readTurn: async (turnId) => {
+      if (turnId === 'a-1' && gateHydrate) {
+        gateHydrate = false;
+        hydrateEntered.resolve();
+        await hydrateRelease.promise;
+      }
+      return base.readTurn(turnId);
+    },
+    readRange: (from, to) => base.readRange(from, to),
+    readDirectory: (from, to) => base.readDirectory(from, to),
+    readAll: () => base.readAll(),
+    readTurnOutput: (userTurnId) => base.readTurnOutput(userTurnId),
+    observe: (listener) => {
+      const obs = base.observe(listener);
+      const snapshot = obs.initial;
+      return {
+        initial: initialGate.promise.then(() => snapshot),
+        unsubscribe: obs.unsubscribe,
+      };
+    },
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 1,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    doc.getList('history').insert(0, {
+      id: 'head-insert',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'head' }],
+      fileDiff: [],
+    } as never);
+    doc.commit();
+    initialGate.resolve();
+    await hydrateEntered.promise;
+
+    writer.append({
+      id: 'tail-append',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'tail' }],
+      fileDiff: [],
+    });
+    doc.commit();
+
+    hydrateRelease.resolve();
+    for (let i = 0; i < 400 && view.turnCount < 6; i += 1) await Promise.resolve();
+    await flush();
+    expect(unhandled).toEqual([]);
+    expect(view.turnCount).toBe(6);
+    expect(Array.from({ length: 6 }, (_, i) => view.index(i)?.id)).toEqual([
+      'head-insert',
+      'u-0',
+      'a-0',
+      'u-1',
+      'a-1',
+      'tail-append',
+    ]);
+  } finally {
+    initialGate.resolve();
+    hydrateRelease.resolve();
+    process.off('unhandledRejection', onUnhandled);
+    view.dispose();
+    data.dispose();
+  }
+});
