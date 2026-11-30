@@ -1,20 +1,33 @@
-import { inputBlocksToHistoryItems, type ScheduledMessage } from '@lody/shared';
+import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import { SessionRunConfigValidationError } from '@/commands/session-catalog-read';
-import type { PreparedSessionInput } from '../prepared-session-input';
-import { ScheduleConfigurationError } from './schedule-engine';
 import {
-  scheduleOwnSessionId,
+  getSessionRoomId,
+  inputBlocksToHistoryItems,
+  isLoroRepoDocDeleted,
   normalizeLegacyScheduleAgent,
-  type ScheduleDefinition,
-  type WorkspaceId,
+  resolveSessionMcpSelection,
+  scheduleOwnSessionId,
   type AgentConfigMeta,
   type LocalProjectId,
   type MachineMeta,
+  type McpServerId,
   type ProjectRef,
+  type ScheduleDefinition,
   type ScheduleDestination,
+  type ScheduledMessage,
   type SessionId,
   type SessionMeta,
+  type WorkspaceId,
 } from '@lody/shared';
+import type { PreparedSessionInput } from '../prepared-session-input';
+import { WorkspaceSyncUnavailableError } from '../command-runtime';
+import {
+  readProjectDefaultMcpIds,
+  syncMcpCatalog,
+  waitForMcpDefaultCatalog,
+} from '../workspace-mcp-store';
+import { createSessionBackend } from '@/session/session-backend';
+import { ScheduleConfigurationError } from './schedule-engine';
 
 import { buildProjectOptions } from './schedule-project-options';
 
@@ -147,6 +160,72 @@ export async function resolveScheduleAgentRunConfig(
     localOnly: true,
   });
   return normalizeLegacyScheduleAgent(agent, capability?.configOptions);
+}
+
+/**
+ * Resolve the concrete MCP server selection frozen into one scheduled run.
+ *
+ * Precedence:
+ * 1. Complete scheduled-message payload (`message.mcpServerIds`, including `[]`).
+ * 2. Explicit schedule selection (`definition.mcpServerIds`, including `[]`).
+ * 3. Inherited default (`definition.mcpServerIds === undefined`):
+ *    - Existing destination chat (`existing_session`, or `own_session` after its
+ *      first run) inherits that chat's recorded selection.
+ *    - New chat (`new_session`, or `own_session` before its first run) resolves
+ *      the project/workspace default after confirming the catalog baseline.
+ */
+export async function resolveScheduleRunMcpServerIds(args: {
+  manager: import('../loro/doc').LoroDocumentManager;
+  workspaceId: WorkspaceId;
+  machineId: MachineMeta['id'];
+  definition: Pick<ScheduleDefinition, 'scheduleId' | 'destination' | 'project' | 'mcpServerIds'>;
+  message?: ScheduledMessage;
+  localOnly: boolean;
+}): Promise<McpServerId[]> {
+  if (args.message?.mcpServerIds !== undefined) {
+    return [...args.message.mcpServerIds] as McpServerId[];
+  }
+  if (args.definition.mcpServerIds !== undefined) {
+    return [...args.definition.mcpServerIds];
+  }
+  const destinationSessionId = scheduleDestinationSessionId(
+    args.definition.scheduleId,
+    args.definition.destination
+  );
+  if (destinationSessionId) {
+    const sessionRecord = await args.manager.repo.getDocMeta(
+      getSessionRoomId(destinationSessionId)
+    );
+    if (sessionRecord?.meta && !isLoroRepoDocDeleted(sessionRecord)) {
+      const session = await args.manager.getOrCreateSessionDoc(destinationSessionId);
+      const backend = await createSessionBackend(session, sessionRecord.meta as SessionMeta);
+      const [history, queue] = await Promise.all([
+        readSessionHistoryMetadata(backend.history),
+        backend.getMessageQueue(),
+      ]);
+      return resolveSessionMcpSelection(history, queue);
+    }
+  }
+  if (!args.localOnly) {
+    try {
+      if (args.manager.hasWorkspaceCatalogReader?.()) {
+        await waitForMcpDefaultCatalog(args.manager, args.workspaceId);
+      } else {
+        await syncMcpCatalog(args.manager, args.workspaceId);
+      }
+    } catch (error) {
+      if (error instanceof WorkspaceSyncUnavailableError) {
+        throw new ScheduleConfigurationError('MCP_CATALOG_UNAVAILABLE');
+      }
+      throw error;
+    }
+  }
+  return readProjectDefaultMcpIds(
+    args.manager.repo,
+    args.workspaceId,
+    args.definition.project,
+    args.machineId
+  );
 }
 
 /** Keep display content and frozen execution input identical before the ledger takes custody. */

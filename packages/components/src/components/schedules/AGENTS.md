@@ -37,7 +37,8 @@
   from it (`useScheduleChatRuns`: user turns whose `scheduleRun.scheduleId`
   matches, via `readAll` only while the tab is open). Nothing new is stored.
 - The editor reuses the composer's parts: one box holds name, a hairline, the
-  prompt and, along its bottom, the composer's own Agent controls
+  prompt and, along its bottom, the composer's own "+" MCP menu
+  (`AttachmentAddMenu` + `buildScheduleMcpMenu`) and Agent controls
   (`ScheduleAgentControls` = `DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
   Preserve ACP value types through save; never stringify option values.
   Under the box are the chat landing's context pills — `DesktopMachineMenu`, the
@@ -50,7 +51,7 @@
   to restore the landing's Agent, model, options and advertised permissions from
   `agentDefaultsCache`. Reseed on machine or Agent changes; never carry credentials.
 - `collectScheduleSaveIssues` tags every blocker with the control that fixes it
-  (`form | machine | agent | destination`) and `missing | invalid`. Each is an
+  (`form | machine | agent | destination | mcp`) and `missing | invalid`. Each is an
   exclamation mark (`FieldIssueMark`) next to that control, never a list at the
   bottom; `missing` shows only after a save attempt, `invalid` at once. Only
   `form` reasons sit beside Save and disable it; everything else lets Save

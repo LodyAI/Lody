@@ -773,3 +773,153 @@ describe('Time rules a person opens', () => {
     ).toBe(en['schedules.repeat.custom']);
   });
 });
+
+describe('Schedule MCP composer menu', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const servers = [
+    {
+      id: 'mcp-github' as never,
+      name: 'GitHub',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.github.example' },
+      enabledByDefault: true,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    {
+      id: 'mcp-linear' as never,
+      name: 'Linear',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.linear.example' },
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  ];
+
+  it('distinguishes follow-default (undefined), explicit empty [], and explicit server selection in the composer "+" menu', async () => {
+    const { AttachmentAddMenu } = await import('@/components/chat/attachment-add-menu');
+    const { buildScheduleMcpMenu } = await import('@/components/schedules/schedule-mcp-menu');
+    const changes: (readonly string[] | undefined)[] = [];
+    const renderMenu = (value: readonly never[] | undefined, synced = true) => {
+      const mcp = buildScheduleMcpMenu({
+        value,
+        onChange: (next) => changes.push(next),
+        servers,
+        defaultIds: ['mcp-github' as never],
+        catalogLoaded: true,
+        catalogSynced: synced,
+        t: i18next.t.bind(i18next),
+      });
+      act(() => {
+        root.render(<AttachmentAddMenu isMobile isLanding menuSide="bottom" mcp={mcp} />);
+      });
+    };
+
+    renderMenu(undefined);
+    const trigger = () =>
+      container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['session.mcp.title']}"]`
+      )!;
+    expect(trigger()).not.toBeNull();
+
+    // Open "+" menu, verify default summary row, then push into the MCP server panel.
+    await act(async () => {
+      trigger().click();
+    });
+    const mcpEntry = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.includes('MCP: Default (1)')
+    );
+    expect(mcpEntry).toBeDefined();
+    await act(async () => {
+      mcpEntry!.click();
+    });
+
+    // Toggling Linear while on default promotes default + Linear to an explicit list.
+    const linearItem = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes('Linear')
+    ) as HTMLElement | undefined;
+    expect(linearItem).toBeDefined();
+    await act(async () => {
+      linearItem!.click();
+    });
+    expect(changes.at(-1)).toEqual(['mcp-github', 'mcp-linear']);
+
+    // Explicit None emits [] and shows the disabled hint.
+    const disableAll = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes(en['schedules.mcp.disableAll'])
+    ) as HTMLElement | undefined;
+    expect(disableAll).toBeDefined();
+    await act(async () => {
+      disableAll!.click();
+    });
+    expect(changes.at(-1)).toEqual([]);
+
+    renderMenu([] as never);
+    expect(document.body.textContent).toContain(en['schedules.mcp.noneHint']);
+
+    // Follow default resets back to undefined.
+    const followDefault = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find(
+      (el) => el.textContent?.includes(en['schedules.mcp.followDefault'])
+    ) as HTMLElement | undefined;
+    expect(followDefault).toBeDefined();
+    await act(async () => {
+      followDefault!.click();
+    });
+    expect(changes.at(-1)).toBeUndefined();
+  });
+
+  it('only flags unknown persisted server ids as removed after the catalog has synced', async () => {
+    const { buildScheduleMcpMenu, getMissingScheduleMcpIds } =
+      await import('@/components/schedules/schedule-mcp-menu');
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, false)).toEqual([]);
+    const unsynced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: false,
+      t: i18next.t.bind(i18next),
+    });
+    expect(unsynced?.missingServerIds).toEqual([]);
+    expect(unsynced?.footerHint).toBeUndefined();
+
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, true)).toEqual([
+      'mcp-deleted',
+    ]);
+    const synced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: true,
+      t: i18next.t.bind(i18next),
+    });
+    expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
+    expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
+  });
+});
