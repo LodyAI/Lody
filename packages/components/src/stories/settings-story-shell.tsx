@@ -12,6 +12,7 @@ import {
   createLocalPlatformProvider,
   createStaticStore,
   type PlatformCapability,
+  type CloudApi,
 } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { StableSessionContext, type StableSessionValue } from '@/hooks/useStableSession';
@@ -183,6 +184,15 @@ export function SettingsStoryProviders({
               activeWorkspaceId: organization.id,
             }),
           },
+        }
+      : {}),
+    ...(capabilities.includes('githubIntegration')
+      ? {
+          cloudApi: {
+            useQuery: () => undefined,
+            useMutation: () => async () => null,
+            useAction: () => async () => null,
+          } as CloudApi,
         }
       : {}),
     capabilities: createCapabilitySet([...localStoryPlatform.capabilities.list(), ...capabilities]),

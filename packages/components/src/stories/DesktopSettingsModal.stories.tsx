@@ -487,7 +487,9 @@ function SettingsModalStory({
       capabilities={
         tab === 'machines'
           ? ['cloudAccount', 'remoteMachines', 'teamSharing']
-          : ['cloudAccount', 'githubIntegration']
+          : tab === 'preferences'
+            ? ['cloudAccount', 'githubIntegration']
+            : ['cloudAccount']
       }
     >
       <RoutedStory>
