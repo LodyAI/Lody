@@ -633,7 +633,14 @@ export function useSessionActions(): SessionActions {
         MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
         OPERATION_INBOX_PROTOCOL_VERSION
       );
-      const cancelId = supportsInbox && !interrupt ? crypto.randomUUID() : undefined;
+      const supportsCancelPolicy = machineSupportsProtocolCapability(
+        machine?.meta,
+        MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
+      );
+      const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+      // A durable interrupt needs an explicit policy. Older daemons receive the
+      // immediate RPC, but must not turn a raw fallback marker into Stop.
+      const persistCancelRequest = Boolean(cancelId && (!interrupt || supportsCancelPolicy));
       if (machineId) {
         // RPC and the durable control request share an identity, even if either arrives late.
         void runtime
@@ -651,22 +658,34 @@ export function useSessionActions(): SessionActions {
             log('session cancel rpc threw for %s/%s: %o', sessionId, turnId, error);
           });
       }
-      if (!interrupt) {
-        // Keep the observed drafts paused before publishing the durable Stop
-        // marker. The immediate RPC above must not wait for a store read.
+      if (!interrupt || persistCancelRequest) {
+        // Keep Stop drafts paused before publishing its durable marker. Interrupt
+        // writes only the policy payload and leaves queued input eligible.
         await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
           sessionStore.setState((draft: SessionDocDraft) => {
-            for (const item of draft.mq ?? []) item.paused = true;
-            if (cancelId) draft.cancelRequest = { id: cancelId, turnId };
+            if (!interrupt) for (const item of draft.mq ?? []) item.paused = true;
+            if (persistCancelRequest && cancelId) {
+              draft.cancelRequest = {
+                id: cancelId,
+                turnId,
+                // Mirror input types keep optional schema keys present as `undefined`;
+                // undefined is diffed as absent, preserving legacy Stop semantics.
+                pauseInbox: interrupt ? false : undefined,
+              };
+            }
           });
         });
       }
-      if (cancelId) {
+      if (persistCancelRequest) {
         await runtime.repo.flush();
       }
-      await updateSessionMetadata(sessionId, {
-        lastCanceledTurn: cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
-      } as Partial<SessionMeta>);
+      if (!interrupt || persistCancelRequest) {
+        const cancelMarker =
+          persistCancelRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId;
+        await updateSessionMetadata(sessionId, {
+          lastCanceledTurn: cancelMarker,
+        } as Partial<SessionMeta>);
+      }
     },
     [runtime, updateSessionMetadata, assertCanManageSessions]
   );

@@ -220,6 +220,7 @@ describe('MessageHandler machine registration', () => {
         projectRepositoryMembers: 1,
         projectFolderSelection: 1,
         operationInbox: 2,
+        sessionCancelPolicy: 1,
         providerRateLimitsRefresh: 1,
         codeCollabAllChangesScope: 1,
         codeCollabDiffBlobs: 1,

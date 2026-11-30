@@ -3,6 +3,7 @@ import i18next from 'i18next';
 import {
   getMachineRoomId,
   getSessionRoomId,
+  getSessionCancelRequestMarker,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
   type MachineId,
@@ -133,6 +134,10 @@ describe('deliverUserTurn force-interrupt delivery', () => {
         disposition: 'unsupported' as const,
       };
     });
+    const controlState: { cancelRequest?: { id: string; turnId: string; pauseInbox?: boolean } } = {};
+    const setControlState = vi.fn((update: (draft: typeof controlState) => void) => {
+      update(controlState);
+    });
     const runtime = {
       repo: {
         getDocMeta: vi.fn(async (roomId: string) => {
@@ -145,6 +150,7 @@ describe('deliverUserTurn force-interrupt delivery', () => {
                 id: machineId,
                 protocolCapabilities: {
                   [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
+                  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: 1,
                 },
               },
             };
@@ -159,7 +165,7 @@ describe('deliverUserTurn force-interrupt delivery', () => {
         withSessionStore: vi.fn(async (_id: SessionId, fn: (store: unknown) => unknown) =>
           fn({
             getState: () => ({ rpcDispatchOriginals: {}, humanInputReceipts: {} }),
-            setState: vi.fn(),
+            setState: setControlState,
             sessionData: {
               history: {
                 readTurn: vi.fn(async () => ({ state: 'ready', turn: entry })),
@@ -174,6 +180,7 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     } as unknown as SessionSendRuntime;
 
     return {
+      controlState,
       events,
       runtime,
       upsertDocMeta,
@@ -194,14 +201,19 @@ describe('deliverUserTurn force-interrupt delivery', () => {
       delivery: { kind: 'dispatch', interruptTurnId: 'assistant:turn-1' },
     });
 
+    expect(harness.controlState.cancelRequest).toMatchObject({
+      turnId: 'assistant:turn-1',
+      pauseInbox: false,
+    });
+    const cancelId = harness.controlState.cancelRequest!.id;
     expect(harness.requestSessionCancel).toHaveBeenCalledWith(
       machineId,
       sessionId,
       'assistant:turn-1',
-      { timeoutMs: 2_000, pauseInbox: false }
+      { timeoutMs: 2_000, cancelId, pauseInbox: false }
     );
     expect(harness.upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
-      lastCanceledTurn: 'assistant:turn-1',
+      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
     });
     expect(harness.requestSessionDispatchTurn).toHaveBeenCalledOnce();
     expect(harness.events.indexOf('cancel')).toBeLessThan(harness.events.indexOf('dispatch'));
@@ -228,14 +240,19 @@ describe('deliverUserTurn force-interrupt delivery', () => {
     );
 
     expect(harness.requestSessionSteer).toHaveBeenCalledOnce();
+    expect(harness.controlState.cancelRequest).toMatchObject({
+      turnId: 'assistant:turn-1',
+      pauseInbox: false,
+    });
+    const cancelId = harness.controlState.cancelRequest!.id;
     expect(harness.requestSessionCancel).toHaveBeenCalledWith(
       machineId,
       sessionId,
       'assistant:turn-1',
-      { timeoutMs: 2_000, pauseInbox: false }
+      { timeoutMs: 2_000, cancelId, pauseInbox: false }
     );
     expect(harness.upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
-      lastCanceledTurn: 'assistant:turn-1',
+      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
     });
     expect(onGuideOutcome).toHaveBeenLastCalledWith(
       sessionId,

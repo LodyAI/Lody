@@ -3555,6 +3555,60 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
+  it('forwards a durable interrupt cancellation policy to execution', async () => {
+    const sessionId = 'session-cancel-policy' as SessionId;
+    const cancelSession = vi.fn(async () => ({ success: true }));
+    const sessionDoc = {
+      getMetaState: async () => ({
+        id: sessionId,
+        machineId: 'machine-1',
+        userId: 'user-1',
+        createdAt: '2026-10-13T00:00:00.000Z',
+        cliType: 'builtin',
+        agentType: 'codex',
+        status: { type: 'idle' },
+        lastCanceledTurn: getSessionCancelRequestMarker('interrupt-one'),
+      }),
+      getDocState: async () => ({
+        cancelRequest: {
+          id: 'interrupt-one',
+          turnId: 'assistant-one',
+          pauseInbox: false,
+        },
+      }),
+    };
+    const watcher = createWatcher({
+      logger: createSilentLogger(),
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      workspaceDocument: {
+        getOrCreateSessionDoc: async () => sessionDoc,
+      } as unknown as LoroDocumentManager,
+      executionService: { cancelSession } as unknown as SessionExecutionService,
+      canUseMachine: createAllowMachineAccess(),
+    });
+    const internal = watcher as unknown as {
+      maybeHandleCancelRequest: (id: SessionId) => Promise<void>;
+      reconcileSessionWatch: (id: SessionId, trigger: string) => Promise<void>;
+    };
+    internal.reconcileSessionWatch = vi.fn(async () => {});
+    try {
+      await internal.maybeHandleCancelRequest(sessionId);
+      expect(cancelSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'session/cancel',
+          sessionId,
+          turnId: 'assistant-one',
+          cancelId: 'interrupt-one',
+          pauseInbox: false,
+        }),
+        { pendingInput: 'preserve', prePromptSession: 'discard' }
+      );
+    } finally {
+      watcher.stop();
+    }
+  });
+
   it('waits for Stop control data, deduplicates it after reopen, and honors a new Stop on the same turn', async () => {
     vi.useFakeTimers();
     const root = mkdtempSync(join(tmpdir(), 'lody-cancel-control-'));

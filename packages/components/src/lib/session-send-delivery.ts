@@ -1,6 +1,7 @@
 import { requestFailureCode } from './e2ee-actionable-failure';
 import {
   getMachineRoomId,
+  getSessionCancelRequestMarker,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
@@ -617,10 +618,17 @@ export async function interruptActiveTurnForFollowUp(
     MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
     OPERATION_INBOX_PROTOCOL_VERSION
   );
+  const supportsCancelPolicy = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistCancelRequest = Boolean(cancelId && supportsCancelPolicy);
   if (resolvedMachineId && runtime.requestSessionCancel) {
     void runtime
       .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
         timeoutMs: 2_000,
+        ...(cancelId ? { cancelId } : {}),
         ...(supportsInbox ? { pauseInbox: false } : {}),
       })
       .then((response) => {
@@ -632,9 +640,17 @@ export async function interruptActiveTurnForFollowUp(
         log('session interrupt rpc threw for %s/%s: %o', sessionId, turnId, error);
       });
   }
-  await runtime.writer.upsertDocMeta(roomId, {
-    lastCanceledTurn: turnId,
-  } as Partial<SessionMeta>);
+  if (persistCancelRequest && cancelId) {
+    await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
+      sessionStore.setState((draft: SessionDocDraft) => {
+        draft.cancelRequest = { id: cancelId, turnId, pauseInbox: false };
+      });
+    });
+    await runtime.repo.flush?.();
+    await runtime.writer.upsertDocMeta(roomId, {
+      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
+    } as Partial<SessionMeta>);
+  }
 }
 
 /** Delivery for a send that was held in memory until its attachments were ready. */

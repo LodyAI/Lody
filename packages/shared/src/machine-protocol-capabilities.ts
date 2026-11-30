@@ -14,6 +14,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   projectFileRoots: 'projectFileRoots',
   projectRepositoryMembers: 'projectRepositoryMembers',
   operationInbox: 'operationInbox',
+  sessionCancelPolicy: 'sessionCancelPolicy',
   magpieImport: 'magpieImport',
   magpieCodexSkills: 'magpieCodexSkills',
   dshProviderIsolation: 'dshProviderIsolation',
@@ -260,6 +261,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.multiRepoProject]: MULTI_REPO_PROJECT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.projectFileRoots]: PROJECT_FILE_ROOTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
+  // Durable cancel requests carry `pauseInbox`, so interrupt cancellation cannot become Stop.
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: 1,
   providerRateLimitsRefresh: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieImport]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieCodexSkills]: 1,

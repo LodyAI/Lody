@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { MachineId, SessionHistoryInput, SessionMeta } from '@lody/shared';
+import { getSessionCancelRequestMarker, type MachineId, type SessionHistoryInput, type SessionMeta } from '@lody/shared';
 import {
   findNextDispatchableUserTurn,
   isActivationAwaitingHistory,
@@ -252,6 +252,21 @@ describe('resolveSessionCancelAction', () => {
       MACHINE
     );
     expect(action).toEqual({ type: 'cancel', turnId: 'turn-y' });
+  });
+
+  it('propagates the durable cancellation policy from a control request', () => {
+    const action = resolveSessionCancelAction(
+      { ...baseMeta, lastCanceledTurn: getSessionCancelRequestMarker('cancel-1') } as SessionMeta,
+      undefined,
+      MACHINE,
+      { id: 'cancel-1', turnId: 'turn-x', pauseInbox: false }
+    );
+    expect(action).toEqual({
+      type: 'cancel',
+      turnId: 'turn-x',
+      cancelId: 'cancel-1',
+      pauseInbox: false,
+    });
   });
 });
 

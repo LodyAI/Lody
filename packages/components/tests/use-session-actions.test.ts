@@ -1180,10 +1180,19 @@ describe('useSessionActions', () => {
       const actions = await renderActions(runtime);
       await actions.requestSessionCancel(sessionId, 'assistant-running', { interrupt: true });
 
-      expect(rpcOptions).toEqual([{ timeoutMs: 2_000, pauseInbox: false }]);
-      expect(control.getState().cancelRequest?.id).toBeUndefined();
+      const cancelRequest = control.getState().cancelRequest;
+      expect(cancelRequest).toMatchObject({
+        turnId: 'assistant-running',
+        pauseInbox: false,
+      });
+      expect(cancelRequest?.id).toEqual(expect.any(String));
+      expect(rpcOptions).toEqual([
+        { timeoutMs: 2_000, cancelId: cancelRequest!.id, pauseInbox: false },
+      ]);
       expect(control.getState().mq?.[0]?.paused).not.toBe(true);
-      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
     } finally {
       control.dispose();
     }
