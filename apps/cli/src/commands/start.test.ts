@@ -199,8 +199,11 @@ describe('start shutdown controller', () => {
       timeoutMs: 1_000,
     });
 
+    expect(controller.isShuttingDown()).toBe(false);
     const firstShutdown = controller.shutdown('SIGINT');
     await Promise.resolve();
+    // Deferred callers (the Loro memory restart drain) check this to avoid the forced exit.
+    expect(controller.isShuttingDown()).toBe(true);
 
     await controller.shutdown('SIGINT');
 

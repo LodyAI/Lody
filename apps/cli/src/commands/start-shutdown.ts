@@ -16,6 +16,8 @@ export interface StartShutdownController {
   register(): void;
   unregister(): void;
   shutdown(request?: StartShutdownRequest): Promise<void>;
+  /** A second `shutdown` call forces exit, so deferred callers check this first. */
+  isShuttingDown(): boolean;
 }
 
 export interface StartShutdownControllerOptions {
@@ -166,5 +168,6 @@ export function createStartShutdownController(
     },
     unregister,
     shutdown,
+    isShuttingDown: () => isShuttingDown,
   };
 }

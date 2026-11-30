@@ -9,6 +9,8 @@ import {
 import { Effect } from 'effect';
 import { requestManagedPreparation } from '@/lib/managed-daemon-ipc';
 import {
+  activeMachineTurnCount,
+  drainMachineTurnsForRestart,
   pauseMachineTurnsIfIdle,
   pauseMachineTurnsForUpdate,
   resumeMachineTurns,
@@ -43,11 +45,12 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
+import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
 import {
-  installWasmFaultMonitor,
-  resolveLoroWasmMemory,
-  startWasmHeapMonitor,
-} from '@/lib/loro/wasm-runtime-health';
+  loroMemoryRestartDrainMs,
+  loroWasmMemoryRecovery,
+  observeUnhandledLoroMemoryLimits,
+} from '@/lib/loro/wasm-memory-recovery';
 import { startEventLoopStallProfiler } from '@/utils/event-loop-stall-profiler';
 import { registerProcessExitTrace } from '@/utils/process-exit-trace';
 import { LODY_LOG_DIR } from '@/utils/log-retention';
@@ -703,10 +706,10 @@ async function startAgentService(
       }, 60_000).unref()
     : undefined;
   const eventLoopLagMonitor = startEventLoopLagMonitor(logger, { label: 'lody start' });
-  await resolveLoroWasmMemory().catch((error: unknown) => {
-    logger.debug(`[wasm-heap] Loro WebAssembly memory unavailable: ${formatErrorMessage(error)}`);
-  });
-  const wasmHeapMonitor = startWasmHeapMonitor(logger);
+  loroWasmMemoryRecovery.setLogger(logger);
+  const wasmHeapMonitor = startWasmHeapMonitor(logger, undefined, undefined, undefined, (stats) =>
+    loroWasmMemoryRecovery.observe(stats)
+  );
   const closeForegroundHostLease = async () => {
     const lease = foregroundHostLease;
     foregroundHostLease = null;
@@ -783,6 +786,37 @@ async function startAgentService(
       `WebAssembly runtime fault (${fault.source}); shutting down for restart: ${fault.detail}`
     );
     void shutdownController.shutdown({ exitCode: 1, reason: 'WebAssembly runtime fault' });
+  });
+  // Unlike a trap, Loro's memory limit leaves documents intact, so running turns
+  // may finish first. Linear memory never shrinks, though, so only a new process
+  // recovers: stop admitting turns, wait a bounded time, then shut down as above.
+  const stopObservingLoroMemoryLimits = observeUnhandledLoroMemoryLimits();
+  const uninstallLoroMemoryRestart = loroWasmMemoryRecovery.onRestartRequired((request) => {
+    const drainMs = loroMemoryRestartDrainMs(request.reason);
+    logger.error(
+      `${request.detail}; draining ${activeMachineTurnCount()} active turns for up to ` +
+        `${Math.round(drainMs / 1000)}s, then restarting`
+    );
+    runtimeStateReporter.upsertIssue({
+      code: 'loro_wasm_memory_restart',
+      severity: 'error',
+      recoverable: true,
+      message: `Restarting to recover Loro memory: ${request.detail}`,
+    });
+    void drainMachineTurnsForRestart(drainMs)
+      .then(async (drained) => {
+        if (drained === 'timeout') {
+          logger.warn(
+            `${activeMachineTurnCount()} turns still running after the drain; stopping them for restart`
+          );
+        }
+        // A fault or signal may have started shutdown during the drain.
+        if (shutdownController.isShuttingDown()) return;
+        await shutdownController.shutdown({ exitCode: 1, reason: 'Loro WebAssembly memory' });
+      })
+      .catch((error: unknown) => {
+        logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
+      });
   });
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,
@@ -960,6 +994,8 @@ async function startAgentService(
     });
     shutdownController.unregister();
     uninstallWasmFaultMonitor();
+    uninstallLoroMemoryRestart();
+    stopObservingLoroMemoryLimits();
     unregisterProcessCleanup();
     stopActivePing();
     eventLoopLagMonitor.stop();

@@ -2,6 +2,7 @@ import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
+import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
@@ -2079,6 +2080,11 @@ export class LoroDocumentManager {
     this.pendingSessionDocs.set(sessionId, initPromise);
     try {
       return await initPromise;
+    } catch (error) {
+      // Opening imports and syncs the doc; a global-budget rejection here starts
+      // an immediate idle eviction pass so the caller's retry can fit.
+      reportIfLoroMemoryLimit(error);
+      throw error;
     } finally {
       this.pendingSessionDocs.delete(sessionId);
     }
