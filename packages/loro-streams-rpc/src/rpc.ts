@@ -519,9 +519,7 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/sorbet-control'),
   params: z.discriminatedUnion('action', [
-    z
-      .object({ action: z.literal('prepare'), requestId: z.string().uuid() })
-      .strict(),
+    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
     z
       .object({
         action: z.literal('execute'),
@@ -5014,6 +5012,8 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/acp-authenticate':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
         case 'machine/sorbet-control':
           request = { ...envelope, method: args.method, params: args.params };
           break;
