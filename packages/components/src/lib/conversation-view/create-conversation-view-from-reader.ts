@@ -75,6 +75,15 @@ export type CreateConversationViewFromReaderOptions = {
 /** Item budget for deferred tail hydration. */
 const IDLE_CHUNK_ITEMS = 1_200;
 const DIRECTORY_PAGE_SIZE = 40;
+/**
+ * Older pages a whole-directory lease reads, doubling per page up to the cap.
+ * Each applied page is a structural change every whole-conversation consumer
+ * re-renders in full, so a lease walking a long history in fixed small pages
+ * costs quadratic work; doubling keeps it to a logarithmic number of changes.
+ * The reader bounds bytes on its own side.
+ */
+const DIRECTORY_LEASE_FIRST_PAGE = 500;
+const DIRECTORY_LEASE_MAX_PAGE = 8_000;
 const unloadedTurnId = (position: number): string => `${UNLOADED_TURN_PREFIX}${position}`;
 
 /** Sentinel: the change carried no `to`, so the whole directory is re-read. */
@@ -98,6 +107,10 @@ const phantomRow = (position: number): TurnIndexRow => ({
   itemCount: 0,
   planCount: 0,
 });
+
+/** The id a directory entry's row will carry, without building the row. */
+const idOfEntry = (entry: SessionDirectoryRow): string =>
+  entry.state === 'ready' && entry.scalars ? entry.scalars.id : `invalid-turn:${entry.position}`;
 
 const unloadedRow = (position: number): TurnIndexRow => ({
   ...phantomRow(position),
@@ -155,9 +168,29 @@ export function createConversationViewFromReader(
   const now = options.now ?? Date.now;
   let lastUpdateAt: number | null = null;
 
-  /** Position-aligned with the raw directory; every row owns an id. */
+  /**
+   * Position-aligned with the raw directory. A paged view leaves unloaded
+   * positions as holes: only loaded rows are allocated, and `rowAt`/`idAt`
+   * answer a hole with its sentinel. Nothing proportional to the whole
+   * conversation is built per page.
+   */
   let rows: TurnIndexRow[] = [];
   let ids: string[] = [];
+  /** Sentinel rows handed out for holes, so a position keeps one identity. */
+  const sentinels = new Map<number, TurnIndexRow>();
+  const rowAt = (position: number): TurnIndexRow | undefined => {
+    if (position < 0 || position >= ids.length) return undefined;
+    const row = rows[position];
+    if (row) return row;
+    let sentinel = sentinels.get(position);
+    if (!sentinel) sentinels.set(position, (sentinel = unloadedRow(position)));
+    return sentinel;
+  };
+  /** Loaded positions of a paged view, ascending; every position otherwise. */
+  const loadedPositions = (): number[] =>
+    pagedReader
+      ? [...pagedDirectoryRows.keys()].sort((a, b) => a - b)
+      : Array.from({ length: ids.length }, (_, index) => index);
   const pagedReader =
     reader.readLatestDirectoryPage && reader.readOlderDirectoryPage
       ? {
@@ -345,9 +378,10 @@ export function createConversationViewFromReader(
     for (const [id, index] of indexById) {
       if (index >= from) indexById.delete(id);
     }
-    for (let i = from; i < ids.length; i += 1) {
-      const id = ids[i]!;
-      if (!indexById.has(id)) indexById.set(id, i);
+    for (const i of loadedPositions()) {
+      if (i < from) continue;
+      const id = ids[i];
+      if (id !== undefined && !indexById.has(id)) indexById.set(id, i);
     }
   };
 
@@ -488,8 +522,8 @@ export function createConversationViewFromReader(
     let deferred = false;
     const targets: string[] = [];
     for (let i = ids.length - 1; i >= tailStart(); i -= 1) {
-      const id = ids[i]!;
-      if (isUnloadedTurnId(id)) continue;
+      const id = ids[i];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
       if (hydrated.has(id)) continue;
       const weight = Math.max(1, rows[i]?.itemCount ?? 0);
       // The newest turn is always admitted; a turn that alone exceeds what is
@@ -860,8 +894,13 @@ export function createConversationViewFromReader(
       return true;
     }
     const previousOlderCursor = olderCursor;
-    const previousById = new Map(ids.map((id, index) => [id, rows[index]! as TurnIndexRow]));
-    const previousIds = new Set(ids);
+    const previousLoaded = loadedPositions();
+    const previousById = new Map<string, TurnIndexRow>();
+    for (const position of previousLoaded) {
+      const id = ids[position];
+      if (id !== undefined) previousById.set(id, rows[position]!);
+    }
+    const previousIds = new Set(previousById.keys());
     if (pageOptions.clearFrom !== undefined) {
       for (const position of [...pagedDirectoryRows.keys()]) {
         if (position >= pageOptions.clearFrom) pagedDirectoryRows.delete(position);
@@ -883,24 +922,49 @@ export function createConversationViewFromReader(
     // if that boundary was loaded from position zero, the old null cursor wins.
     const retainedOlderPrefix = nextAbsoluteStart < page.startPosition;
     const nextOlderCursor = retainedOlderPrefix ? previousOlderCursor : page.cursor;
-    const nextRows = Array.from({ length: page.totalCount }, (_, position) => {
-      const entry = pagedDirectoryRows.get(position);
-      if (!entry) return unloadedRow(position);
-      const row = rowFromDirectory(entry);
-      return carryBodyFacts(previousById.get(row.id), row);
-    });
-    const nextIds = nextRows.map((row) => row.id);
-    const nextIdSet = new Set(nextIds);
+    const nextLoaded = [...pagedDirectoryRows.keys()].sort((a, b) => a - b);
+    const nextRows: TurnIndexRow[] = new Array<TurnIndexRow>(page.totalCount);
+    const nextIds: string[] = new Array<string>(page.totalCount);
+    const reportedFrom = pageOptions.clearFrom ?? 0;
+    for (const position of nextLoaded) {
+      const old = previousById.get(idOfEntry(pagedDirectoryRows.get(position)!));
+      const row = carryBodyFacts(old, rowFromDirectory(pagedDirectoryRows.get(position)!));
+      nextRows[position] =
+        old && position < reportedFrom && ids[position] === row.id && !rowChanged(old, row)
+          ? old
+          : row;
+      nextIds[position] = row.id;
+    }
+    const nextIdSet = new Set<string>();
+    for (const position of nextLoaded) nextIdSet.add(nextIds[position]!);
     const structureChanged =
       absoluteStart !== nextAbsoluteStart ||
       ids.length !== nextIds.length ||
-      ids.some((id, index) => id !== nextIds[index]);
+      previousLoaded.length !== nextLoaded.length ||
+      previousLoaded.some(
+        (position, index) => position !== nextLoaded[index] || ids[position] !== nextIds[position]
+      );
     const structuralSignal = structureChanged || pageOptions.refreshSurvivors === true;
+    let structureFrom = pageOptions.clearFrom ?? 0;
+    if (absoluteStart !== nextAbsoluteStart)
+      structureFrom = Math.min(structureFrom, absoluteStart, nextAbsoluteStart);
+    for (const position of previousLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
+    for (const position of nextLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
     const touchedSurvivors: string[] = [];
-    for (let index = 0; index < nextRows.length; index += 1) {
+    for (const index of nextLoaded) {
       const row = nextRows[index]!;
       const old = previousById.get(row.id);
-      if (rowChanged(old, row) || (pageOptions.refreshSurvivors === true && old !== undefined)) {
+      const refresh =
+        pageOptions.refreshSurvivors === true &&
+        old !== undefined &&
+        index >= (pageOptions.clearFrom ?? 0);
+      if (rowChanged(old, row) || refresh) {
         bumpTurn(row.id);
         if (hydrated.has(row.id)) touchedSurvivors.push(row.id);
         else row.summary = undefined;
@@ -931,7 +995,7 @@ export function createConversationViewFromReader(
     bump();
     emit(
       structuralSignal
-        ? { kind: 'structure', from: 0, to: ids.length }
+        ? { kind: 'structure', from: structureFrom, to: ids.length }
         : {
             kind: 'changed',
             ids: touchedSurvivors,
@@ -1024,7 +1088,7 @@ export function createConversationViewFromReader(
     // A content notification must not move membership. If the length changed
     // anyway, re-key structurally rather than splicing rows from a sparse read.
     if (count !== (pagedReader ? pageTotalCount : ids.length)) {
-      mergeDirty(pagedReader ? 0 : lowest, pagedReader ? ids.length : Math.max(count, ids.length));
+      mergeDirty(lowest, pagedReader ? ids.length : Math.max(count, ids.length));
       return;
     }
     for (const [lo, hi] of runsOf(positions)) {
@@ -1095,8 +1159,8 @@ export function createConversationViewFromReader(
     if (pagedReader) {
       pagedDirectoryRows.clear();
       for (const entry of entries) pagedDirectoryRows.set(entry.position, entry);
-      rows = Array.from({ length: pageTotalCount }, (_, position) => unloadedRow(position));
-      ids = rows.map((row) => row.id);
+      rows = new Array<TurnIndexRow>(pageTotalCount);
+      ids = new Array<string>(pageTotalCount);
       absoluteStart = entries[0]?.position ?? pageTotalCount;
     }
     for (const entry of entries) {
@@ -1165,7 +1229,7 @@ export function createConversationViewFromReader(
     }
   };
 
-  const loadOlder = (): Promise<boolean> => {
+  const loadOlder = (limit = DIRECTORY_PAGE_SIZE): Promise<boolean> => {
     if (!pagedReader || !hasMoreOlder || !olderCursor || disposed) return Promise.resolve(false);
     if (olderPageRequest) return olderPageRequest;
     const cursor = olderCursor;
@@ -1173,7 +1237,7 @@ export function createConversationViewFromReader(
     const request = (async () => {
       let page: SessionHistoryDirectoryPage;
       try {
-        page = await pagedReader.readOlder(cursor, DIRECTORY_PAGE_SIZE);
+        page = await pagedReader.readOlder(cursor, limit);
         validatePage(page);
       } catch (error) {
         if (disposed || structureEpoch !== structureBefore) return false;
@@ -1202,6 +1266,40 @@ export function createConversationViewFromReader(
     return wrapped;
   };
 
+  const readDetached = async (
+    positions: readonly number[],
+    options: { readonly itemTypes?: readonly string[] } = {}
+  ) => {
+    const itemTypes = options.itemTypes;
+    const selectItems = reader.readTurnSelectingItems?.bind(reader);
+    const read = (id: string) =>
+      itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id);
+    await ready;
+    const bodies = new Map<string, SessionHistory>();
+    const pending: { id: string; token: { structure: number; turn: number } }[] = [];
+    for (const position of positions) {
+      const id = ids[position];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
+      const held = hydrated.get(id);
+      if (held) bodies.set(id, held);
+      else pending.push({ id, token: turnToken(id) });
+    }
+    let stale = false;
+    const reads = await Promise.all(pending.map(({ id }) => read(id)));
+    reads.forEach((result, index) => {
+      const { id, token } = pending[index]!;
+      if (!acceptsToken(id, token)) stale = true;
+      else if (result.state === 'ready')
+        bodies.set(
+          id,
+          itemTypes && selectItems
+            ? (result.turn as unknown as SessionHistory)
+            : displayBody(result)
+        );
+    });
+    return { bodies, stale };
+  };
+
   const acquireDirectory = (throughTurnId?: string) => {
     let released = false;
     let wake: (() => void) | undefined;
@@ -1224,6 +1322,7 @@ export function createConversationViewFromReader(
     const loading = (async () => {
       await ready;
       let retryDelay = 50;
+      let pageSize = DIRECTORY_LEASE_FIRST_PAGE;
       for (;;) {
         if (released || disposed) return;
         if (
@@ -1232,10 +1331,11 @@ export function createConversationViewFromReader(
         )
           return;
         try {
-          const progressed = directoryInitialized && (await loadOlder());
+          const progressed = directoryInitialized && (await loadOlder(pageSize));
           if (released || disposed) return;
           if (progressed) {
             retryDelay = 50;
+            pageSize = Math.min(DIRECTORY_LEASE_MAX_PAGE, pageSize * 2);
             await yieldToEventLoop();
             continue;
           }
@@ -1270,8 +1370,17 @@ export function createConversationViewFromReader(
       return hasMoreOlder;
     },
     ready,
-    index: (i) => rows[i],
-    indexOf: (turnId) => indexById.get(turnId) ?? -1,
+    get loadedFrom() {
+      return pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+    },
+    index: rowAt,
+    indexOf: (turnId) => {
+      const position = indexById.get(turnId);
+      if (position !== undefined) return position;
+      if (!isUnloadedTurnId(turnId)) return -1;
+      const hole = Number(turnId.slice(UNLOADED_TURN_PREFIX.length));
+      return Number.isSafeInteger(hole) && hole < ids.length && ids[hole] === undefined ? hole : -1;
+    },
     // One consistent port read for export/replay/hash, instead of stitching the
     // windowed cache across a changing source.
     readAll: async () => (await reader.readAll()) as unknown as SessionHistory[],
@@ -1305,8 +1414,8 @@ export function createConversationViewFromReader(
       let chunk: string[] = [];
       let weight = 0;
       for (let i = a; i < b; i += 1) {
-        const id = ids[i]!;
-        if (isUnloadedTurnId(id)) continue;
+        const id = ids[i];
+        if (id === undefined || isUnloadedTurnId(id)) continue;
         if (hydrated.has(id)) continue;
         const turnWeight = Math.max(1, rows[i]?.itemCount ?? 0);
         if (
@@ -1336,7 +1445,8 @@ export function createConversationViewFromReader(
       })();
       return { ready: hydrationReady, release };
     },
-    loadOlder,
+    loadOlder: () => loadOlder(),
+    readDetached,
     acquireDirectory,
     subscribe: (listener: ConversationViewListener) => {
       listeners.add(listener);
@@ -1358,6 +1468,7 @@ export function createConversationViewFromReader(
       flushRetryPending = false;
       rows.length = 0;
       ids.length = 0;
+      sentinels.clear();
       indexById.clear();
       pagedDirectoryRows.clear();
       turnEpoch.clear();

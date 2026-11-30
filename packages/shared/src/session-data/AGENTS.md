@@ -5,6 +5,10 @@
 - `HistoryWriter` is the only history writer. Reuse its validation, changed-field
   diff, legacy representation, stored-copy and conditional rollback rules.
   Shared business rules live in the planners, not in UI or CLI copies.
+- A native renderer holds no Session replica: `remote-document.ts` reads the engine
+  and writes checked patches under the Mirror-derived schema, using the writer's
+  planners and validation. Edits are `cas`, appends `rebase`; an unknown outcome is
+  never a non-write.
 - Directory reads contain identities, scalars and input configuration, never
   bodies. Model summary reads use the narrow scalar/count reader, including legacy
   rows; never serialize items, plans, or provider extension metadata. Input configuration projects on first read and memoizes: the
@@ -20,6 +24,11 @@
   writes; list/parent edits invalidate membership. Authoritative reads stay detached.
 - Repeated identity lookups reuse an unchanged pending transaction. Reads must not
   commit writes; uncommitted structural/ID edits and checkout still invalidate lookup.
+- Opening reads the latest directory page; the Loro adapter computes a whole
+  `initial` directory only for a consumer that reads it. It caches directory rows by
+  position and finds turn ids through the shared id index; synchronous document
+  events keep both exact, a stale committed-state stamp or pending transaction
+  bypasses them, and a complete directory read seeds the index.
 - Subscribe and capture the initial directory without a gap. Notifications carry
   structural ranges or changed turn ids. A content batch reports the EXACT
   positions it touched, never the span between the lowest and highest: one batch
