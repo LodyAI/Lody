@@ -121,7 +121,7 @@ export const readVaultMethods = (input: {
     }
     const hasPassword = slots.some((entry) => entry !== null);
     if (input.isReplacing) {
-      if (!hasFile && !hasPassword && remoteIndex === null) {
+      if (!hasFile && remoteIndex === null) {
         return { hasFile: false, hasPassword: false, hasPasskey: false };
       }
       if (!hasFile && !hasPassword && remoteIndex !== null && summary === null) {
@@ -336,6 +336,45 @@ const normalizePasskeyLabel = (label: string) => {
 };
 
 /**
+ * Create a file-wrapped vault, verify byte-for-byte readback from `persist`, reopen it
+ * from those readback bytes, and wipe every temporary file buffer on any exit or interrupt.
+ */
+export const createVaultWithVerifiedFile = Effect.fnUntraced(function* (input: {
+  readonly locator: string;
+  readonly persist: (file: Uint8Array) => Effect.Effect<Uint8Array, unknown>;
+  readonly beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
+}) {
+  const vaults = yield* RecoveryVaults;
+  let saved: Uint8Array = new Uint8Array();
+  return yield* Effect.gen(function* () {
+    const created = yield* vaults.create({
+      locator: input.locator,
+      persistFile: (file) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => new Uint8Array(file)),
+          (copy) =>
+            input.persist(copy).pipe(
+              Effect.flatMap((read) => {
+                saved = read;
+                return read.length === file.length && read.every((byte, i) => byte === file[i])
+                  ? Effect.void
+                  : Effect.fail({ code: 'storage' });
+              })
+            ),
+          (copy) => Effect.sync(() => copy.fill(0))
+        ),
+      ...(input.beforeUpload ? { beforeUpload: input.beforeUpload } : {}),
+    });
+    return yield* Effect.gen(function* () {
+      const reopened = yield* vaults.open({ recoveryFile: saved, locator: input.locator });
+      if (reopened.vaultId !== created.vault.vaultId)
+        return yield* Effect.fail({ code: 'authentication' });
+      return reopened;
+    }).pipe(Effect.ensuring(Effect.sync(() => created.recoveryFile.fill(0))));
+  }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))));
+});
+
+/**
  * One-step whole-vault replacement: reserve and create the new vault (password, passkey
  * or file), prove every covered workspace, revoke old Rs, and promote the new vault in
  * one scoped operation. Scope exit wipes V and all temporary key material.
@@ -392,38 +431,22 @@ export const replaceAccountVaultOneStep = Effect.fnUntraced(function* (input: {
         vault = created.vault;
         knownSummary = { revision: 0, hasPasskey: true, hasPassword: false };
       } else {
-        const persist = input.create.persist;
-        let saved: Uint8Array = new Uint8Array();
-        vault = yield* Effect.gen(function* () {
-          const created = yield* vaults.create({
-            locator: input.locator,
-            persistFile: (file) =>
-              persist(new Uint8Array(file)).pipe(
-                Effect.flatMap((read) => {
-                  saved = read;
-                  return read.length === file.length && read.every((byte, i) => byte === file[i])
-                    ? Effect.void
-                    : Effect.fail({ code: 'storage' });
-                })
-              ),
-            beforeUpload: input.replacement.reserve,
-          });
-          created.recoveryFile.fill(0);
-          const reopened = yield* vaults.open({
-            recoveryFile: new Uint8Array(saved),
-            locator: input.locator,
-          });
-          if (reopened.vaultId !== created.vault.vaultId)
-            return yield* Effect.fail({ code: 'authentication' });
-          return reopened;
-        }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))));
+        vault = yield* createVaultWithVerifiedFile({
+          locator: input.locator,
+          persist: input.create.persist,
+          beforeUpload: input.replacement.reserve,
+        });
       }
       yield* Effect.ignore(syncVaultMethodsSummary(vault, knownSummary));
       const workspaces = yield* input.openWorkspaces(vault, local);
       const outcome = yield* replaceAccountVault({
         workspaces,
         compromised: input.compromised,
-        finish: () => input.replacement.finish(current, vault.vaultId),
+        finish: () =>
+          Effect.gen(function* () {
+            yield* vault.ensureIndex();
+            yield* input.replacement.finish(current, vault.vaultId);
+          }),
       });
       yield* Effect.ignore(syncVaultMethodsSummary(vault));
       return outcome;
@@ -463,7 +486,9 @@ export const continueAccountVaultReplacementWorkflow = Effect.fnUntraced(functio
         vault = yield* unlockVaultWithPasskey({
           port: input.unlock.port,
           open: ({ vaultId, credential }) =>
-            vaults.openWithPasskey({ vaultId, locator: input.locator, credential }),
+            vaultId !== replacing
+              ? Effect.fail({ code: 'authentication' })
+              : vaults.openWithPasskey({ vaultId, locator: input.locator, credential }),
         });
       } else {
         vault = yield* vaults.openWithPassword({
@@ -477,7 +502,11 @@ export const continueAccountVaultReplacementWorkflow = Effect.fnUntraced(functio
       const outcome = yield* replaceAccountVault({
         workspaces,
         compromised: input.compromised,
-        finish: () => input.replacement.finish(current, replacing),
+        finish: () =>
+          Effect.gen(function* () {
+            yield* vault.ensureIndex();
+            yield* input.replacement.finish(current, replacing);
+          }),
       });
       yield* Effect.ignore(syncVaultMethodsSummary(vault));
       return outcome;

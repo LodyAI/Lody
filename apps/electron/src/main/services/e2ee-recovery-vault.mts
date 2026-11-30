@@ -32,6 +32,7 @@ import {
 import {
   abandonAccountVaultReplacementWorkflow,
   continueAccountVaultReplacementWorkflow,
+  createVaultWithVerifiedFile,
   isVaultWorkspaceAccessLoss,
   planVaultReplacement,
   readVaultMethods,
@@ -160,7 +161,6 @@ const vaults = (io: RecoveryVaultIo) =>
     )
   )
 
-/** Save a new vault's file, then upload it. `beforeUpload` runs right before the first store write. */
 const createVaultWithSavedFile = (
   io: RecoveryVaultIo & {
     readonly locator: string
@@ -169,32 +169,13 @@ const createVaultWithSavedFile = (
   }
 ) =>
   Effect.gen(function* () {
-    const service = yield* RecoveryVaults
-    let saved: Uint8Array = new Uint8Array()
-    return yield* Effect.gen(function* () {
-      const created = yield* service.create({
-        locator: io.locator,
-        persistFile: (file) =>
-          io.persist(new Uint8Array(file)).pipe(
-            Effect.flatMap((read) => {
-              saved = read
-              return read.length === file.length && read.every((byte, i) => byte === file[i])
-                ? Effect.void
-                : Effect.fail({ code: 'storage' })
-            })
-          ),
-        ...(io.beforeUpload ? { beforeUpload: io.beforeUpload } : {})
-      })
-      created.recoveryFile.fill(0)
-      const reopened = yield* service.open({
-        recoveryFile: new Uint8Array(saved),
-        locator: io.locator
-      })
-      if (reopened.vaultId !== created.vault.vaultId)
-        return yield* Effect.fail({ code: 'authentication' })
-      yield* syncVaultMethodsSummary(reopened)
-      return { vaultId: reopened.vaultId }
-    }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))))
+    const reopened = yield* createVaultWithVerifiedFile({
+      locator: io.locator,
+      persist: io.persist,
+      ...(io.beforeUpload ? { beforeUpload: io.beforeUpload } : {})
+    })
+    yield* syncVaultMethodsSummary(reopened)
+    return { vaultId: reopened.vaultId }
   })
 
 /**
@@ -460,22 +441,14 @@ const submitFor = (target: RecoveryWorkspaceTarget) =>
     refresh: target.refresh
   })
 
-const openReplacementWorkspaces = (
+const openWorkspaceTargets = <T extends object>(
   targets: readonly RecoveryWorkspaceTarget[],
-  vault: RecoveryVault,
-  local: RecoveryVaultLocalStore['Service']
+  openTarget: (target: RecoveryWorkspaceTarget) => Effect.Effect<T, unknown, Scope.Scope>
 ) =>
   Effect.gen(function* () {
-    const workspaces: VaultReplacementWorkspace[] = []
+    const workspaces: Array<{ readonly name: string } & T> = []
     for (const target of targets) {
-      const opened = yield* Effect.result(
-        target.owner({
-          vault,
-          local,
-          submitOriginal: submitFor(target),
-          fetchCurrentEnvelope: recoveryFetchEnvelope(target)
-        })
-      )
+      const opened = yield* Effect.result(openTarget(target))
       if (Result.isFailure(opened)) {
         if (isVaultWorkspaceAccessLoss(opened.failure)) continue
         return yield* Effect.fail(opened.failure)
@@ -484,6 +457,20 @@ const openReplacementWorkspaces = (
     }
     return workspaces
   })
+
+const openReplacementWorkspaces = (
+  targets: readonly RecoveryWorkspaceTarget[],
+  vault: RecoveryVault,
+  local: RecoveryVaultLocalStore['Service']
+) =>
+  openWorkspaceTargets(targets, (target) =>
+    target.owner({
+      vault,
+      local,
+      submitOriginal: submitFor(target),
+      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
+    })
+  )
 
 /**
  * One-step whole-vault replacement: reserve and create a password, passkey or file vault,
@@ -540,30 +527,13 @@ export const abandonAccountVaultReplacement = (
   abandonAccountVaultReplacementWorkflow({
     replacement: io.replacement,
     openAbandonWorkspaces: (vaultId, local) =>
-      Effect.gen(function* () {
-        const workspaces: {
-          readonly name: string
-          readonly revokeOwnRecoveryDevice: () => Effect.Effect<
-            { readonly outcome: string },
-            unknown
-          >
-        }[] = []
-        for (const target of io.workspaces) {
-          const opened = yield* Effect.result(
-            target.abandonOwner({
-              vaultId,
-              local,
-              submitOriginal: submitFor(target)
-            })
-          )
-          if (Result.isFailure(opened)) {
-            if (isVaultWorkspaceAccessLoss(opened.failure)) continue
-            return yield* Effect.fail(opened.failure)
-          }
-          workspaces.push({ name: target.name, ...opened.success })
-        }
-        return workspaces
-      })
+      openWorkspaceTargets(io.workspaces, (target) =>
+        target.abandonOwner({
+          vaultId,
+          local,
+          submitOriginal: submitFor(target)
+        })
+      )
   }).pipe(Effect.provide(vaults(io)))
 
 /**

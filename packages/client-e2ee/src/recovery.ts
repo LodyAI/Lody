@@ -19,6 +19,7 @@ import { recoveryServiceLocator } from '@lody/e2ee-client/recovery-locator';
 import {
   abandonAccountVaultReplacementWorkflow,
   continueAccountVaultReplacementWorkflow,
+  createVaultWithVerifiedFile,
   readVaultMethods,
   replaceAccountVaultOneStep,
   syncVaultMethodsSummary,
@@ -376,6 +377,33 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       check();
       return { workspaces: index.value.entries.filter((entry) => !entry.retired).length, passkeys };
     });
+  const scopedPasskeyPort = () =>
+    Effect.gen(function* () {
+      const borrowedPrfs = new Set<Uint8Array>();
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          for (const bytes of borrowedPrfs) bytes.fill(0);
+          borrowedPrfs.clear();
+        })
+      );
+      return () => port((bytes) => borrowedPrfs.add(bytes));
+    });
+  const persistFileFor =
+    (saveAndRead: (file: Uint8Array) => Promise<Uint8Array>) => (file: Uint8Array) =>
+      Effect.tryPromise({
+        try: async () => {
+          check();
+          const read = await saveAndRead(file);
+          try {
+            check();
+            return read;
+          } catch (error) {
+            read.fill(0);
+            throw error;
+          }
+        },
+        catch: (error) => error,
+      });
   const use = <A>(
     unlock: ClientRecoveryUnlock,
     write: boolean,
@@ -388,16 +416,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
     run(
       Effect.scoped(
         Effect.gen(function* () {
-          const borrowedPrfs = new Set<Uint8Array>();
-          // Public validation may reject before taking ownership of an assertion's PRF.
-          // The private operation retains final cleanup ownership on every exit path.
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              for (const bytes of borrowedPrfs) bytes.fill(0);
-              borrowedPrfs.clear();
-            })
-          );
-          const passkey = () => port((bytes) => borrowedPrfs.add(bytes));
+          const passkey = yield* scopedPasskeyPort();
           const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
           return yield* Effect.gen(function* () {
             const vaults = yield* RecoveryVaults;
@@ -469,17 +488,10 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
               .exists
           )
             return yield* Effect.fail({ code: 'exists' });
-          const borrowed = new Set<Uint8Array>();
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              for (const bytes of borrowed) bytes.fill(0);
-            })
-          );
+          const passkey = yield* scopedPasskeyPort();
           const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
           return yield* Effect.gen(function* () {
-            const { vault, known } = yield* work(yield* RecoveryVaults, () =>
-              port((bytes) => borrowed.add(bytes))
-            );
+            const { vault, known } = yield* work(yield* RecoveryVaults, passkey);
             yield* Effect.ignore(rememberMethods(vault, known));
             check();
             return { vaultId: vault.vaultId };
@@ -504,17 +516,10 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
               return yield* Effect.fail({ code: 'exists' });
             const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
             return yield* Effect.gen(function* () {
-              const vaults = yield* RecoveryVaults;
-              let saved: Uint8Array | undefined;
-              yield* Effect.addFinalizer(() => Effect.sync(() => saved?.fill(0)));
-              const created = yield* vaults.create({
+              const reopened = yield* createVaultWithVerifiedFile({
                 locator: locator(),
-                persistFile: confirmFile(saveAndRead, (file) => {
-                  saved = file;
-                }),
+                persist: persistFileFor(saveAndRead),
               });
-              created.recoveryFile.fill(0);
-              const reopened = yield* vaults.open({ recoveryFile: saved!, locator: locator() });
               yield* Effect.ignore(rememberMethods(reopened));
               const result = yield* summary(reopened);
               if (result.workspaces !== 0) return yield* Effect.fail({ code: 'authentication' });
@@ -572,11 +577,15 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
           return { vaultId: vault.vaultId };
         })
       ),
-    methods: (vaultId: string, opts?: { readonly isReplacing?: boolean }) =>
+    methods: (
+      vaultId: string,
+      opts?: { readonly isReplacing?: boolean; readonly local?: RecoveryVaultLocalStore['Service'] }
+    ) =>
       read(
         Effect.scoped(
           Effect.gen(function* () {
-            const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            const journal =
+              opts?.local ?? (yield* clientRecoveryJournal(accountId, check, options.platform));
             return yield* readVaultMethods({
               vaultId,
               store,
@@ -595,20 +604,11 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
             if (state.replacing) return yield* Effect.fail({ code: 'replacing' });
             const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
             return yield* Effect.gen(function* () {
-              const vaults = yield* RecoveryVaults;
-              let saved: Uint8Array | undefined;
-              yield* Effect.addFinalizer(() => Effect.sync(() => saved?.fill(0)));
-              const created = yield* vaults.create({
+              const reopened = yield* createVaultWithVerifiedFile({
                 locator: locator(),
-                persistFile: confirmFile(saveAndRead, (file) => {
-                  saved = file;
-                }),
+                persist: persistFileFor(saveAndRead),
                 beforeUpload: replacement.reserve,
               });
-              created.recoveryFile.fill(0);
-              const reopened = yield* vaults.open({ recoveryFile: saved!, locator: locator() });
-              if (reopened.vaultId !== created.vault.vaultId)
-                return yield* Effect.fail({ code: 'authentication' });
               yield* Effect.ignore(rememberMethods(reopened));
               return { vaultId: reopened.vaultId };
             }).pipe(Effect.provide(layers(journal)));
@@ -626,37 +626,15 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       run(
         Effect.scoped(
           Effect.gen(function* () {
-            const borrowedPrfs = new Set<Uint8Array>();
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                for (const bytes of borrowedPrfs) bytes.fill(0);
-                borrowedPrfs.clear();
-              })
-            );
+            const passkey = yield* scopedPasskeyPort();
             const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
+            const create = input.create;
             const createSpec: VaultReplacementCreate =
-              input.create.method === 'password'
-                ? { method: 'password', password: input.create.password }
-                : input.create.method === 'passkey'
-                  ? {
-                      method: 'passkey',
-                      port: port((bytes) => borrowedPrfs.add(bytes)),
-                      label: input.create.label,
-                    }
-                  : {
-                      method: 'file',
-                      persist: (file) =>
-                        Effect.acquireUseRelease(
-                          Effect.succeed(file),
-                          (bytes) =>
-                            request(() =>
-                              input.create.method === 'file'
-                                ? input.create.saveAndRead(bytes)
-                                : Promise.reject(new Error('e2ee_recovery_invalid-input'))
-                            ),
-                          (bytes) => Effect.sync(() => bytes.fill(0))
-                        ),
-                    };
+              create.method === 'password'
+                ? { method: 'password', password: create.password }
+                : create.method === 'passkey'
+                  ? { method: 'passkey', port: passkey(), label: create.label }
+                  : { method: 'file', persist: persistFileFor(create.saveAndRead) };
             return yield* replaceAccountVaultOneStep({
               locator: locator(),
               create: createSpec,
@@ -678,27 +656,19 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       run(
         Effect.scoped(
           Effect.gen(function* () {
-            const borrowedPrfs = new Set<Uint8Array>();
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                for (const bytes of borrowedPrfs) bytes.fill(0);
-                borrowedPrfs.clear();
-              })
-            );
+            const passkey = yield* scopedPasskeyPort();
             const journal = yield* clientRecoveryJournal(accountId, check, options.platform);
-            const unlockSpec: VaultReplacementUnlock =
-              input.unlock === 'passkey'
-                ? { method: 'passkey', port: port((bytes) => borrowedPrfs.add(bytes)) }
-                : 'password' in input.unlock
-                  ? { method: 'password', password: input.unlock.password }
-                  : yield* (() => {
-                      const file = input.unlock.file;
-                      return Effect.sync(() => {
-                        if (file.length < 1 || file.length > 4096)
-                          throw new Error('e2ee_recovery_invalid-input');
-                        return { method: 'file' as const, file };
-                      });
-                    })();
+            let unlockSpec: VaultReplacementUnlock;
+            if (input.unlock === 'passkey') {
+              unlockSpec = { method: 'passkey', port: passkey() };
+            } else if ('password' in input.unlock) {
+              unlockSpec = { method: 'password', password: input.unlock.password };
+            } else {
+              const file = input.unlock.file;
+              if (file.length < 1 || file.length > 4096)
+                return yield* Effect.fail({ code: 'invalid-input' });
+              unlockSpec = { method: 'file', file };
+            }
             return yield* continueAccountVaultReplacementWorkflow({
               locator: locator(),
               unlock: unlockSpec,

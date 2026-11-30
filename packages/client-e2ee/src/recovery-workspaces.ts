@@ -160,6 +160,29 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           return group === null ? null : yield* Effect.fromResult(decodeEpochStagedGroup(group));
         }),
     });
+  const submitOriginalFor =
+    (workspaceId: string) =>
+    (
+      record: Uint8Array,
+      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
+    ) =>
+      rpc(() =>
+        options.client.action(api.e2eeWorkspaces.appendRecord, {
+          workspaceId,
+          requestId: hex(hashRecordBytes(record).toBytes()),
+          recordHex: hex(record),
+          ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
+        })
+      ).pipe(
+        Effect.map((reply) => {
+          const parsed = historyPage.safeParse(reply.historyPage);
+          return {
+            outcome: reply.status === 'committed' ? ('Committed' as const) : ('Conflict' as const),
+            record: record.slice(),
+            ...(parsed.success ? { historyPage: parsed.data } : {}),
+          };
+        })
+      );
   type Kind = 'restore' | 'setup';
   type Workspace = { id: string; name: string; genesisHash: string };
   const attempt = (
@@ -296,27 +319,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             fetchCurrentEnvelope: envelope(workspace.id, () =>
               Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
             ),
-            submitOriginal: (record, registration) =>
-              rpc(() =>
-                options.client.action(api.e2eeWorkspaces.appendRecord, {
-                  workspaceId: workspace.id,
-                  requestId: hex(hashRecordBytes(record).toBytes()),
-                  recordHex: hex(record),
-                  ...(registration
-                    ? { credentialHash: hex(registration.recoveryCredentialHash) }
-                    : {}),
-                })
-              ).pipe(
-                Effect.map((reply) => {
-                  const parsed = historyPage.safeParse(reply.historyPage);
-                  return {
-                    outcome:
-                      reply.status === 'committed' ? ('Committed' as const) : ('Conflict' as const),
-                    record: record.slice(),
-                    ...(parsed.success ? { historyPage: parsed.data } : {}),
-                  };
-                })
-              ),
+            submitOriginal: submitOriginalFor(workspace.id),
           })
         );
         return {
@@ -548,14 +551,16 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                   : { kind: 'saved' },
           });
         }
+        const [methods, replacingMethods] = yield* Effect.all([
+          state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
+          state.replacing
+            ? recovery.methods(state.replacing, { isReplacing: true, local })
+            : Effect.succeed(undefined),
+        ]);
         yield* Effect.try({ try: check, catch: recoveryFailure });
         const result: RecoveryWorkspacePlan = {
-          ...(state.current ? { methods: yield* recovery.methods(state.current) } : {}),
-          ...(state.replacing
-            ? {
-                replacingMethods: yield* recovery.methods(state.replacing, { isReplacing: true }),
-              }
-            : {}),
+          ...(methods ? { methods } : {}),
+          ...(replacingMethods ? { replacingMethods } : {}),
           hasVault: state.current !== null,
           replacing: state.replacing !== null,
           covered,
@@ -575,29 +580,6 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
       },
       catch: (error) => error,
     });
-  const submitOriginalFor =
-    (workspaceId: string) =>
-    (
-      record: Uint8Array,
-      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
-    ) =>
-      rpc(() =>
-        options.client.action(api.e2eeWorkspaces.appendRecord, {
-          workspaceId,
-          requestId: hex(hashRecordBytes(record).toBytes()),
-          recordHex: hex(record),
-          ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
-        })
-      ).pipe(
-        Effect.map((reply) => {
-          const parsed = historyPage.safeParse(reply.historyPage);
-          return {
-            outcome: reply.status === 'committed' ? ('Committed' as const) : ('Conflict' as const),
-            record: record.slice(),
-            ...(parsed.success ? { historyPage: parsed.data } : {}),
-          };
-        })
-      );
   const loadCoveredPinsFailClosed = () =>
     Effect.gen(function* () {
       const listed = yield* Effect.exit(pins.listAccountPins(options.accountId));
@@ -610,6 +592,13 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
         .filter((workspace) => readyPins.has(workspace.id))
         .map((workspace) => ({ workspace, pin: readyPins.get(workspace.id)! }));
     });
+  const preflightReplacement = () =>
+    Effect.gen(function* () {
+      if (!options.commands.revokeOtherRecoveryDevices || !options.commands.abandonRecovery) {
+        return yield* Effect.fail({ code: 'disabled' });
+      }
+      yield* loadCoveredPinsFailClosed();
+    }).pipe(Effect.mapError(recoveryFailure));
   const openReplacementWorkspaces = (
     vault: RecoveryVault,
     local: RecoveryVaultLocalStore['Service']
@@ -676,15 +665,21 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     ...recovery,
     listWorkspaces: () => workspaceList(),
     plan,
+    beginReplacement: (saveAndRead: (file: Uint8Array) => Promise<Uint8Array>) =>
+      preflightReplacement().pipe(Effect.andThen(recovery.beginReplacement(saveAndRead))),
     replaceVault: (input: {
       readonly create: ClientRecoveryReplaceCreate;
       readonly compromised: boolean;
     }) =>
-      recovery.replace({
-        create: input.create,
-        compromised: input.compromised,
-        openWorkspaces: openReplacementWorkspaces,
-      }),
+      preflightReplacement().pipe(
+        Effect.andThen(
+          recovery.replace({
+            create: input.create,
+            compromised: input.compromised,
+            openWorkspaces: openReplacementWorkspaces,
+          })
+        )
+      ),
     continueReplacement: (input: {
       readonly unlock: ClientRecoveryUnlock;
       readonly compromised: boolean;

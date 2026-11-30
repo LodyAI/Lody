@@ -115,6 +115,7 @@ export function mobileRecoveryPort(options: {
     run: config.run,
     chooseFile: options.chooseFile ?? (() => ask('open')),
     defaultLabel: config.defaultLabel,
+    supportsReplacement: true,
     saveFile: async (file) => {
       check();
       const exportFile =

@@ -582,13 +582,15 @@ describe('recovery vault password & passkey-first workflows', () => {
           };
 
           let capturedFileVaultId = '';
+          let handedPersistCopy: Uint8Array | undefined;
           const fileFail = yield* Effect.result(
             createRecoveryVault({
               locator: 'https://api.lody.test',
               store: trackedStore,
               local: harness.journal,
-              persistFile: () =>
+              persistFile: (copy) =>
                 Effect.sync(() => {
+                  handedPersistCopy = copy;
                   events.push('persistFile');
                 }),
               beforeUpload: (vaultId) =>
@@ -602,6 +604,8 @@ describe('recovery vault password & passkey-first workflows', () => {
           expect(Result.isFailure(fileFail) ? fileFail.failure : null).toEqual({
             code: 'replacing',
           });
+          expect(handedPersistCopy && handedPersistCopy.length > 0).toBe(true);
+          expect(handedPersistCopy?.every((byte) => byte === 0)).toBe(true);
           expect(capturedFileVaultId).toMatch(/^[0-9a-f]{64}$/);
           expect(events).toEqual(['persistFile', 'beforeUpload:file']);
 

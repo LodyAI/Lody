@@ -638,6 +638,16 @@ const makeSession = Effect.fnUntraced(function* (input: {
     vaultId,
     locator,
     readIndex: () => ownedOperation(index()),
+    /** Commit an empty revision-0 index when none exists yet. */
+    ensureIndex: () =>
+      ownedOperation(
+        Effect.gen(function* () {
+          yield* attempt(guard);
+          const before = yield* index();
+          if (before.header !== null) return;
+          yield* commitFields(before, { entries: [], passkeys: [] });
+        })
+      ),
     /** Each immutable package read owns a short-lived key copy, not the index lock. */
     readEntry: (ref: RecoveryEntryReference) => {
       const reference = { ...ref };
@@ -1107,10 +1117,14 @@ export const createRecoveryVault = Effect.fnUntraced(function* (input: {
               secret.master
             )
           );
-          if (input.persistFile)
-            yield* input
-              .persistFile(new Uint8Array(recoveryFile))
-              .pipe(Effect.mapError(() => vaultError('storage')));
+          if (input.persistFile) {
+            const persistFile = input.persistFile;
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => new Uint8Array(recoveryFile)),
+              (copy) => persistFile(copy).pipe(Effect.mapError(() => vaultError('storage'))),
+              (copy) => Effect.sync(() => copy.fill(0))
+            );
+          }
           if (input.beforeUpload) yield* input.beforeUpload(vaultId);
           yield* input.store.putImmutable(vaultId, wrapped);
           const read = yield* input.store.readEntry(vaultId, vaultId);

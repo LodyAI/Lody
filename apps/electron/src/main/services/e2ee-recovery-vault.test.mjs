@@ -148,6 +148,7 @@ function syntheticService({ missingReadEntries = false } = {}) {
         replacement.replacing = null
         return response({ ok: true })
       case 'e2eeRecoveryVault:finishReplacement':
+        if (!index.get(args.newVaultId)) throw new Error('e2ee_recovery_vault_conflict')
         replacement.current = args.newVaultId
         replacement.replacing = null
         return response({ ok: true })
@@ -1979,6 +1980,32 @@ void test('one-step password and passkey replacement, replacingMethods reporting
     assert.deepEqual(resumed, { outcome: 'Committed' })
     assert.equal(service.replacement.current, passkeyVaultId)
     assert.equal(service.replacement.replacing, null)
+
+    // 3. 0-covered-workspaces file replacement commits empty rev-0 index before finishReplacement.
+    const zeroFilePath = join(dir, 'zero-covered.lodyrecovery')
+    const zeroRes = await withClient(service, (store, client) =>
+      Effect.runPromise(
+        replaceAccountRecoveryVault({
+          journalPath,
+          store,
+          locator,
+          create: {
+            method: 'file',
+            persist: (bytes) =>
+              Effect.sync(() => {
+                writeFileSync(zeroFilePath, bytes, { mode: 0o600 })
+                return new Uint8Array(readFileSync(zeroFilePath))
+              })
+          },
+          compromised: false,
+          replacement: client.recoveryVaultReplacement(),
+          workspaces: []
+        })
+      )
+    )
+    assert.deepEqual(zeroRes, { outcome: 'Committed' })
+    assert.notEqual(service.replacement.current, passkeyVaultId)
+    assert.ok(service.index.get(service.replacement.current))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

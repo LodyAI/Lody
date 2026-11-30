@@ -594,7 +594,11 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
         replacingVault = String(args.vaultId);
         value = { ok: true };
       } else if (path === 'e2eeRecoveryVault:finishReplacement') {
-        if (currentVault !== args.oldVaultId || replacingVault !== args.newVaultId)
+        if (
+          currentVault !== args.oldVaultId ||
+          replacingVault !== args.newVaultId ||
+          !indexByVault.get(String(args.newVaultId))
+        )
           throw new Error('e2ee_recovery_conflict');
         currentVault = String(args.newVaultId);
         replacingVault = null;
@@ -785,6 +789,15 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
     )
   ).rejects.toThrow('e2ee_recovery_authentication');
 
+  const unwiredPort = recoveryWorkspacesPort({
+    engine: async () => engine,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  expect(unwiredPort.replacement).toBeNull();
+
   let chooseCalledSync = false;
   const port = recoveryWorkspacesPort({
     engine: async () => engine,
@@ -795,6 +808,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
     },
     defaultLabel: async () => 'Browser',
     saveFile: async (bytes) => bytes.slice(),
+    supportsReplacement: true,
   });
   const continuePromise = port.replacement!.continue({ compromised: false, method: 'file' });
   expect(chooseCalledSync).toBe(true);
@@ -902,8 +916,41 @@ it('reports shell-vault replacingMethods all-false for abandon, infers passkey r
       })
     )
   ).rejects.toThrow('e2ee_recovery_storage');
+  expect(f.state().replacing).toBeNull();
   expect(f.mutations.filter((m) => m === 'e2eeRecoveryVault:finishReplacement')).toHaveLength(
     finishBefore
   );
   engine.dispose();
 }, 60_000);
+
+it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Convex finishReplacement succeeds', async () => {
+  const f = replacementFixture();
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async () => ({ outcome: 'Committed', recoverable: true }),
+      revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      abandonRecovery: async () => ({ outcome: 'Committed' }),
+    },
+  });
+  const v1 = (await Effect.runPromise(engine.create(async (b) => b.slice()))).vaultId;
+  const replaced = await Effect.runPromise(
+    engine.replaceVault({
+      create: { method: 'file', saveAndRead: async (b) => b.slice() },
+      compromised: false,
+    })
+  );
+  expect(replaced).toEqual({ outcome: 'Committed' });
+  expect(f.state().current).not.toBe(v1);
+  expect(f.state().replacing).toBeNull();
+  expect(f.indexByVault.get(f.state().current!)).toBeTruthy();
+  engine.dispose();
+});
