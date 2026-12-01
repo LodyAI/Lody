@@ -212,31 +212,4 @@ describe('session usage', () => {
       })
     ).toBe(true);
   });
-
-  it('hides Antigravity subscription quota even when stale cached capability and rate limits exist', () => {
-    const capability = { version: 1, query: true } as const;
-    for (const target of [
-      { cliType: 'builtin' as const, agentType: 'antigravity' },
-      { cliType: 'registry' as const, agentType: 'antigravity-acp' },
-    ]) {
-      expect(canShowSubscriptionRateLimits({ ...target, config: { env: {} }, capability })).toBe(
-        false
-      );
-      const agentConfigId = 'antigravity-provider' as AgentConfigId;
-      const staleLimits: MachineRateLimits = {
-        [getRateLimitEntryKey(target.agentType, target.agentType, agentConfigId)]: usage({
-          limitId: target.agentType,
-          scope: { providerId: 'antigravity' },
-        }),
-      };
-      expect(
-        resolveAgentRateLimitForModel({
-          rateLimits: staleLimits,
-          agentType: target.agentType,
-          agentConfigId,
-          modelId: null,
-        })
-      ).toBeNull();
-    }
-  });
 });
