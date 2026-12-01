@@ -3,7 +3,7 @@ import {
   useLegacyWorkspaceQuery,
 } from '@/hooks/use-legacy-workspace-query';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from './use-github-workspace';
-import { useLegacyWorkspaceQueriesEnabled } from './use-workspace-feature';
+import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { withGitHubTokenRetry, withGitHubOperationTokenRetry } from '@/lib/github-token';
@@ -44,7 +44,9 @@ export function useGitHubPrIdentity({
   const { t } = useTranslation();
   const { isAuthenticated } = useAuthenticatedConvex();
   const requestedRepoFullName = repoFullName?.trim() || null;
-  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const legacyStatus = useLegacyWorkspaceQueryStatus(workspaceId);
+  const legacyQueriesEnabled = legacyStatus === 'allowed';
+  const encryptedGithubMode = legacyStatus === 'blocked';
   const githubStatus = useGithubWorkspaceStatus(workspaceId);
   const hasBaseInputs = Boolean(
     enabled && workspaceId && requestedRepoFullName && prNumber && prNumber > 0
@@ -63,12 +65,12 @@ export function useGitHubPrIdentity({
   );
   const workspaceRepos = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
-    !legacyQueriesEnabled && hasBaseInputs && githubStatus === 'allowed'
+    encryptedGithubMode && hasBaseInputs && githubStatus === 'allowed'
       ? { workspaceId: workspaceId! }
       : 'skip'
   );
   const matchedWorkspaceRepo = useMemo(() => {
-    if (legacyQueriesEnabled || !requestedRepoFullName || !workspaceRepos) return null;
+    if (!encryptedGithubMode || !requestedRepoFullName || !workspaceRepos) return null;
     const normalized = requestedRepoFullName.toLowerCase();
     return (
       workspaceRepos.find(
@@ -76,7 +78,7 @@ export function useGitHubPrIdentity({
           repo.fullName.toLowerCase() === normalized && Number.isSafeInteger(repo.id) && repo.id > 0
       ) ?? null
     );
-  }, [legacyQueriesEnabled, requestedRepoFullName, workspaceRepos]);
+  }, [encryptedGithubMode, requestedRepoFullName, workspaceRepos]);
   const resolveLegacy = useLegacyWorkspaceMutation(
     cloudOperations.github.resolveLegacyPrRepositoryIdentity
   );
@@ -93,25 +95,33 @@ export function useGitHubPrIdentity({
   const isHostedAccessDenied = !sessionId && hostedAccessDenied?.key === key;
   const linkedRepositoryId = legacyQueriesEnabled
     ? serverVersions?.repositoryId
-    : matchedWorkspaceRepo?.id;
+    : encryptedGithubMode
+      ? matchedWorkspaceRepo?.id
+      : undefined;
   const resolvedRepoFullName = legacyQueriesEnabled
     ? serverVersions?.repoFullName
-    : matchedWorkspaceRepo?.fullName;
+    : encryptedGithubMode
+      ? matchedWorkspaceRepo?.fullName
+      : undefined;
   const ready = legacyQueriesEnabled
     ? hasInputs &&
       !isHostedAccessDenied &&
       !serverVersions?.identityPending &&
       (!sessionId ||
         (typeof linkedRepositoryId === 'number' && Boolean(serverVersions?.repoFullName)))
-    : hasBaseInputs &&
+    : encryptedGithubMode &&
+      hasBaseInputs &&
       !isHostedAccessDenied &&
       typeof linkedRepositoryId === 'number' &&
       Boolean(resolvedRepoFullName);
   const unresolved = legacyQueriesEnabled
     ? hasInputs && !ready && (isHostedAccessDenied || serverVersions !== undefined)
-    : hasBaseInputs &&
+    : encryptedGithubMode &&
+      hasBaseInputs &&
       !ready &&
-      (isHostedAccessDenied || githubStatus !== 'allowed' || workspaceRepos !== undefined);
+      (isHostedAccessDenied ||
+        githubStatus === 'blocked' ||
+        (githubStatus === 'allowed' && workspaceRepos !== undefined));
   useEffect(() => {
     if (!unresolved || !visible || !requestedRepoFullName) return undefined;
     const controller = new AbortController();
@@ -233,7 +243,7 @@ export function useGitHubPrIdentity({
     if (isHostedAccessDenied) {
       return publicProbeSettled ? hostedAccessDenied.error : null;
     }
-    if (!legacyQueriesEnabled && !publicProbeSettled) {
+    if (encryptedGithubMode && !publicProbeSettled) {
       return null;
     }
     return new Error(
@@ -243,9 +253,9 @@ export function useGitHubPrIdentity({
       )
     );
   }, [
+    encryptedGithubMode,
     hostedAccessDenied,
     isHostedAccessDenied,
-    legacyQueriesEnabled,
     publicProbeSettled,
     publicRead,
     t,

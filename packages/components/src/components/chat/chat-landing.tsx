@@ -7488,6 +7488,17 @@ function WorkspaceChatLanding({
     );
   }
 
+  const e2eeRemoteMachinePairingDialogNode =
+    isE2eeWorkspace && e2eeRemoteMachinePairingRuntime && workspaceId ? (
+      <E2eeRemoteMachinePairingDialog
+        key={workspaceId}
+        open={e2eeMachinePairingDialogOpen}
+        onOpenChange={setE2eeMachinePairingDialogOpen}
+        workspaceId={workspaceId}
+        runtime={e2eeRemoteMachinePairingRuntime}
+      />
+    ) : null;
+
   if (isMobile) {
     return (
       <>
@@ -7862,6 +7873,7 @@ function WorkspaceChatLanding({
           onAdded={handleLocalProjectAdded}
           onLocated={handleLocalProjectAdded}
         />
+        {e2eeRemoteMachinePairingDialogNode}
       </>
     );
   }
@@ -7981,15 +7993,7 @@ function WorkspaceChatLanding({
         onLocated={handleLocalProjectAdded}
       />
       {isE2eeWorkspace ? (
-        e2eeRemoteMachinePairingRuntime && workspaceId ? (
-          <E2eeRemoteMachinePairingDialog
-            key={workspaceId}
-            open={e2eeMachinePairingDialogOpen}
-            onOpenChange={setE2eeMachinePairingDialogOpen}
-            workspaceId={workspaceId}
-            runtime={e2eeRemoteMachinePairingRuntime}
-          />
-        ) : null
+        e2eeRemoteMachinePairingDialogNode
       ) : (
         <MachinePairingDialog
           open={machinePairingDialogOpen}

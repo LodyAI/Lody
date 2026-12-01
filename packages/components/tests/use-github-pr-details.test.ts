@@ -1215,4 +1215,49 @@ describe('useGitHubPrDetails target isolation', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('does not send an anonymous GitHub probe or flash an error while workspace admission is pending', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function Probe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'ws-pending-admission',
+        sessionId: 'session-1',
+        repoFullName: 'private-org/secret-repo',
+        prNumber: 12,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    const store = createStore();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(Provider, { store }, createElement(Probe))
+          )
+        );
+      });
+      for (let i = 0; i < 10; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(latest?.error).toBeNull();
+      expect(latest?.state).not.toBe('error');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
