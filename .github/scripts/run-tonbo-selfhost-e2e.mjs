@@ -1,0 +1,188 @@
+import { pathToFileURL } from 'node:url';
+
+const PUBLIC_LINE_PREFIXES = ['[selfhost-e2e] ', '[tonbo-e2e] '];
+
+export function filterPublicOutputLines(rawOutput) {
+  if (!rawOutput) return [];
+  return String(rawOutput)
+    .split(/\r?\n/u)
+    .map((line) => line.trimEnd())
+    .filter((line) => PUBLIC_LINE_PREFIXES.some((prefix) => line.startsWith(prefix)));
+}
+
+export function buildProcessRequest({
+  candidateSha,
+  mode = 'e2e',
+  shardIndex = '1',
+  shardTotal = '3',
+  suiteLabel,
+  lodyE2eRetry,
+  runId,
+  serverUrl,
+  repository,
+  feishuWebhookUrl,
+  feishuWebhookSecret,
+  timeoutSeconds = 3300,
+}) {
+  if (!/^[0-9a-f]{40}$/iu.test(candidateSha || '')) {
+    throw new Error('CANDIDATE_SHA must be a 40-char git commit SHA');
+  }
+  if (mode !== 'e2e' && mode !== 'cloud') {
+    throw new Error(`SELFHOST_MODE must be "e2e" or "cloud" (got ${mode})`);
+  }
+  const env = {
+    CANDIDATE_SHA: candidateSha,
+    SELFHOST_MODE: mode,
+    SHARD_INDEX: String(shardIndex),
+    SHARD_TOTAL: String(shardTotal),
+    SELFHOST_SUITE_LABEL:
+      suiteLabel ||
+      (mode === 'cloud' ? 'selfhost-cloud' : `selfhost-e2e-${shardIndex}of${shardTotal}`),
+    LODY_LORO_STREAMS_WS_ENABLED: '1',
+    ...(lodyE2eRetry ? { LODY_E2E_RETRY: String(lodyE2eRetry) } : {}),
+    ...(runId ? { GITHUB_RUN_ID: String(runId) } : {}),
+    ...(serverUrl ? { GITHUB_SERVER_URL: String(serverUrl) } : {}),
+    ...(repository ? { GITHUB_REPOSITORY: String(repository) } : {}),
+    ...(feishuWebhookUrl ? { FEISHU_ALERT_WEBHOOK_URL: String(feishuWebhookUrl) } : {}),
+    ...(feishuWebhookSecret ? { FEISHU_ALERT_WEBHOOK_SECRET: String(feishuWebhookSecret) } : {}),
+  };
+  return {
+    command: ['/workspace/run-selfhost-e2e.sh'],
+    cwd: '/workspace',
+    timeout_seconds: timeoutSeconds,
+    env,
+  };
+}
+
+export async function runTonboSelfhostE2e({
+  apiOrigin,
+  machine,
+  apiKey,
+  idempotencyKey,
+  requestBody,
+  pollIntervalMs = 5000,
+  maxWaitMs = 3_420_000,
+  fetchImpl = fetch,
+  sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  log = console.log,
+}) {
+  const baseUrl = `${apiOrigin.replace(/\/+$/u, '')}/v1/machines/${encodeURIComponent(machine)}`;
+  const authHeaders = { Authorization: `Bearer ${apiKey}` };
+
+  const startRes = await fetchImpl(`${baseUrl}/processes`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
+    },
+    body: JSON.stringify(requestBody),
+  });
+  if (!startRes.ok) {
+    throw new Error(`Tonbo process start failed with HTTP ${startRes.status}`);
+  }
+  const startPayload = await startRes.json();
+  const processId = startPayload?.data?.process ?? startPayload?.process;
+  if (!processId || typeof processId !== 'string') {
+    throw new Error('Tonbo process start returned no process id');
+  }
+  log(`[tonbo-e2e] started machine=${machine} process=${processId}`);
+
+  const deadline = Date.now() + maxWaitMs;
+  let record = null;
+  while (Date.now() < deadline) {
+    const pollRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(processId)}`, {
+      headers: authHeaders,
+    });
+    if (pollRes.ok) {
+      const payload = await pollRes.json();
+      record = payload?.data ?? payload;
+      if (record?.state === 'ended') break;
+    }
+    await sleepImpl(pollIntervalMs);
+  }
+
+  if (!record || record.state !== 'ended') {
+    throw new Error(
+      `Tonbo process ${processId} did not finish within ${Math.round(maxWaitMs / 1000)}s`
+    );
+  }
+
+  let outputText = '';
+  let offset = 0;
+  for (let page = 0; page < 16; page++) {
+    const outRes = await fetchImpl(
+      `${baseUrl}/processes/${encodeURIComponent(processId)}/output?offset=${offset}`,
+      { headers: authHeaders }
+    );
+    if (!outRes.ok) break;
+    const chunk = await outRes.text();
+    outputText += chunk;
+    const nextOffset = Number(outRes.headers.get('tonbo-output-next-offset') ?? NaN);
+    if (!Number.isFinite(nextOffset) || nextOffset <= offset || chunk.length === 0) break;
+    offset = nextOffset;
+  }
+
+  for (const line of filterPublicOutputLines(outputText)) {
+    log(line);
+  }
+
+  const reason = record?.end?.reason ?? 'unknown';
+  const exitCode = record?.end?.exit_code ?? 1;
+  log(`[tonbo-e2e] ended process=${processId} reason=${reason} exitCode=${exitCode}`);
+
+  if (reason !== 'exited' || exitCode !== 0) {
+    return { ok: false, processId, reason, exitCode };
+  }
+  return { ok: true, processId, reason, exitCode: 0 };
+}
+
+async function main() {
+  const apiKey = process.env.TONBO_API_KEY?.trim();
+  if (!apiKey) {
+    console.error('[tonbo-e2e] missing TONBO_API_KEY');
+    process.exit(1);
+  }
+  const machine = process.env.TONBO_MACHINE?.trim() || 'lody-cicd';
+  const apiOrigin = process.env.TONBO_API_ORIGIN?.trim() || 'https://api.us-east-1.tonbo.sh';
+  const mode = process.env.SELFHOST_MODE?.trim() || 'e2e';
+  const candidateSha = process.env.CANDIDATE_SHA?.trim() || '';
+  const shardIndex = process.env.SHARD_INDEX?.trim() || '1';
+  const shardTotal = process.env.SHARD_TOTAL?.trim() || '3';
+  const runId = process.env.GITHUB_RUN_ID?.trim() || `local-${Date.now()}`;
+  const attempt = process.env.GITHUB_RUN_ATTEMPT?.trim() || '1';
+  const idempotencyKey =
+    mode === 'cloud'
+      ? `lody-cloud-${runId}-${attempt}`
+      : `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
+
+  const requestBody = buildProcessRequest({
+    candidateSha,
+    mode,
+    shardIndex,
+    shardTotal,
+    suiteLabel: process.env.SELFHOST_SUITE_LABEL?.trim(),
+    lodyE2eRetry: process.env.LODY_E2E_RETRY?.trim(),
+    runId: process.env.GITHUB_RUN_ID,
+    serverUrl: process.env.GITHUB_SERVER_URL,
+    repository: process.env.GITHUB_REPOSITORY,
+    feishuWebhookUrl: process.env.FEISHU_ALERT_WEBHOOK_URL,
+    feishuWebhookSecret: process.env.FEISHU_ALERT_WEBHOOK_SECRET,
+  });
+
+  const result = await runTonboSelfhostE2e({
+    apiOrigin,
+    machine,
+    apiKey,
+    idempotencyKey,
+    requestBody,
+  });
+  if (!result.ok) process.exit(1);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`[tonbo-e2e] error=${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+}
