@@ -257,8 +257,9 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   and keeps attempts per enablement in its own checkpoint. A step publishes one
   `session.delivery.step` event with a deterministic id before progress is recorded,
   so a crash repeats nothing. The policy turns the event into the existing Create PR,
-  Fix CI, Resolve Conflicts or a merge request, admitted only while the Session group
-  is settled and while the PR head still matches. Progress is written to
+  Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
+  Session and its contained Tabs are idle and that the PR head still matches.
+  Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
   draft current PR binds an enablement; a head with no reported check waits out
