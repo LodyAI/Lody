@@ -807,3 +807,5 @@ TanStack 在元素到顶时写回。此前否决无条件延期，依据是视�
 坐标以及滚动结束后的恢复。浏览器回归（`tests/e2e/conversation-scroll-engine.spec.ts`）在
 Chromium 和 WebKit 的真实 CSS 布局中覆盖两个方向；其收缩用例在旧控制器上两个引擎都失败。
 实体设备的惯性验收仍未完成。
+
+PR：[#3630](https://github.com/LodyAI/Lody/pull/3630)。

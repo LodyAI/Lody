@@ -1162,3 +1162,5 @@ handle and `onScroll` coordinates, and scroll-end restoration. The browser
 regression (`tests/e2e/conversation-scroll-engine.spec.ts`) runs both directions
 against real CSS layout in Chromium and WebKit; its shrink case fails on the previous
 controller in both engines. Physical-device momentum acceptance remains open.
+
+PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).
