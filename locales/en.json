@@ -4076,6 +4076,8 @@
   "settings.general.gitIdentity.overrideLabel": "Override Git config on my machines",
   "settings.general.gitIdentity.overrideOnHelper": "Always uses the Lody identity above, even when your machine or repository has a Git config. Applies to new sessions.",
   "settings.general.gitIdentity.overrideOffHelper": "Prefers your machine and repository Git config; uses the Lody identity above when unconfigured. On other or shared machines, always uses the Lody identity above.",
+  "settings.general.gitIdentity.loading": "Loading your Git commit identity for this workspace…",
+  "settings.general.gitIdentity.loadFailed": "Could not load your saved Git commit identity for this workspace.",
   "settings.general.gitIdentity.saveFailed": "Failed to save Git commit identity preference.",
   "settings.general.sessions.codeOnlyLineChanges.helper": "Sidebar line counts skip docs, tests, and dev config.",
   "settings.general.sessions.codeOnlyLineChanges.label": "Show code-only line changes",

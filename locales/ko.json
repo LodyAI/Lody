@@ -4075,6 +4075,8 @@
   "settings.general.gitIdentity.overrideLabel": "내 머신에서 Git 설정 재정의",
   "settings.general.gitIdentity.overrideOnHelper": "머신이나 저장소에 Git 설정이 있어도 항상 위 Lody ID를 사용합니다. 새 세션부터 적용됩니다.",
   "settings.general.gitIdentity.overrideOffHelper": "머신 및 저장소의 Git 설정을 우선 사용하고, 설정되지 않은 경우 위 Lody ID를 사용합니다. 다른 머신이나 공유 머신에서는 항상 위 Lody ID를 사용합니다.",
+  "settings.general.gitIdentity.loading": "이 워크스페이스의 Git 커밋 ID 설정을 불러오는 중…",
+  "settings.general.gitIdentity.loadFailed": "이 워크스페이스에 저장된 Git 커밋 ID 설정을 불러올 수 없습니다.",
   "settings.general.gitIdentity.saveFailed": "Git 커밋 ID 설정을 저장하지 못했습니다.",
   "settings.general.sessions.codeOnlyLineChanges.helper": "사이드바의 변경 줄 수 계산에서 문서, 테스트 및 개발 설정 파일을 제외합니다.",
   "settings.general.sessions.codeOnlyLineChanges.label": "코드 변경 줄 수만 표시",

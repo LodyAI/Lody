@@ -29,6 +29,7 @@ import {
   type GitIdentityWriteResult,
 } from '@/lib/workspace-git-identity-store';
 import { resolveSessionGitIdentity, type SessionGitIdentity } from '@/session/git-identity';
+import { GIT_IDENTITY_PROFILE_TIMEOUT_MS } from '@/session/git-identity-policy';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -143,24 +144,47 @@ async function withGitIdentityWorkspace(
   });
 }
 
-async function resolveCliAccountProfile(
-  auth: AuthContext,
+export async function resolveCliAccountProfile(
+  auth: Pick<AuthContext, 'token' | 'userId' | 'userName' | 'userEmail'>,
   workspaceId: WorkspaceId,
-  offline: boolean
+  offline: boolean,
+  lookup: typeof resolveWorkspaceUserProfileForCli = resolveWorkspaceUserProfileForCli,
+  platformKind: 'cloud' | 'local' = getCliPlatformKind()
 ): Promise<GitIdentityAccountProfile> {
   const fallback: GitIdentityAccountProfile = {
     name: auth.userName,
     email: auth.userEmail,
   };
-  if (offline || getCliPlatformKind() !== 'cloud') {
+  if (offline || platformKind !== 'cloud') {
     return fallback;
   }
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error('Git identity account lookup timed out')),
+    GIT_IDENTITY_PROFILE_TIMEOUT_MS
+  );
   try {
-    const cloudProfile = await resolveWorkspaceUserProfileForCli({
-      token: auth.token,
-      workspaceId,
-      userId: auth.userId,
-    });
+    const cloudProfile = await new Promise<Awaited<ReturnType<typeof lookup>>>(
+      (resolve, reject) => {
+        const onAbort = () => reject(controller.signal.reason);
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        void lookup({
+          token: auth.token,
+          workspaceId,
+          userId: auth.userId,
+          signal: controller.signal,
+        }).then(
+          (value) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(value);
+          },
+          (error) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(error);
+          }
+        );
+      }
+    );
     if (!cloudProfile) return fallback;
     return {
       name: cloudProfile.name ?? auth.userName,
@@ -170,6 +194,8 @@ async function resolveCliAccountProfile(
     };
   } catch {
     return fallback;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

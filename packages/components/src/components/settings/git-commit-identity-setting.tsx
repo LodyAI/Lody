@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
@@ -23,6 +23,7 @@ import { settingsActiveTabAtom, userAtom } from '@/atoms';
 import { useAppCapability } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { toast } from '@/lib/toast';
+import { retryWorkspaceCatalog } from '@/lib/workspace-catalog-room';
 import {
   deleteWorkspaceMemberGitIdentity,
   writeWorkspaceMemberGitIdentity,
@@ -111,11 +112,15 @@ function useMemberGitIdentitySettings() {
   );
 
   const userId = user?.id?.trim() || null;
+  const catalogReady = catalog.loaded;
+  const catalogFailed = !catalog.loaded && catalog.failed;
   const savedPreference = useMemo(
     () => (userId ? catalog.memberGitIdentities[userId] : undefined),
     [catalog.memberGitIdentities, userId]
   );
   const effectivePreference = savedPreference ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
+  const effectiveModeRef = useRef(effectivePreference.mode);
+  effectiveModeRef.current = effectivePreference.mode;
 
   const [selectedMode, setSelectedMode] = useState<GitCommitIdentityMode>(effectivePreference.mode);
   const [customName, setCustomName] = useState(effectivePreference.customName ?? '');
@@ -176,10 +181,15 @@ function useMemberGitIdentitySettings() {
   );
 
   const canWrite = Boolean(runtime && userId);
+  const controlsDisabled = saving || !catalogReady;
+
+  const handleRetryCatalog = useCallback(() => {
+    if (runtime) retryWorkspaceCatalog(runtime);
+  }, [runtime]);
 
   const persistPreference = useCallback(
-    async (next: MemberGitIdentityPreference) => {
-      if (!runtime || !userId) return;
+    async (next: MemberGitIdentityPreference): Promise<boolean> => {
+      if (!runtime || !userId || !catalogReady) return false;
       setSaving(true);
       try {
         if (next.mode === 'auto' && !next.overrideMyMachine) {
@@ -195,6 +205,7 @@ function useMemberGitIdentitySettings() {
           );
         }
         setValidationError(null);
+        return true;
       } catch {
         toast.error(
           t(
@@ -202,15 +213,17 @@ function useMemberGitIdentitySettings() {
             'Failed to save Git commit identity preference.'
           )
         );
+        return false;
       } finally {
         setSaving(false);
       }
     },
-    [runtime, userId, t]
+    [catalogReady, runtime, userId, t]
   );
 
   const handleModeChange = useCallback(
     (nextMode: GitCommitIdentityMode) => {
+      if (!catalogReady) return;
       setSelectedMode(nextMode);
       setValidationError(null);
       if (nextMode === 'custom') {
@@ -235,12 +248,17 @@ function useMemberGitIdentitySettings() {
         mode: nextMode,
         overrideMyMachine: effectivePreference.overrideMyMachine,
         updatedAt: getServerNow(),
+      }).then((saved) => {
+        if (!saved) {
+          setSelectedMode((current) => (current === nextMode ? effectiveModeRef.current : current));
+        }
       });
     },
-    [customEmail, customName, effectivePreference.overrideMyMachine, persistPreference]
+    [catalogReady, customEmail, customName, effectivePreference.overrideMyMachine, persistPreference]
   );
 
   const handleSaveCustom = useCallback(() => {
+    if (!catalogReady) return;
     const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
       mode: 'custom',
       overrideMyMachine: effectivePreference.overrideMyMachine,
@@ -263,10 +281,18 @@ function useMemberGitIdentitySettings() {
       customEmail: parsed.data.customEmail?.trim(),
       updatedAt: getServerNow(),
     });
-  }, [customEmail, customName, effectivePreference.overrideMyMachine, persistPreference, t]);
+  }, [
+    catalogReady,
+    customEmail,
+    customName,
+    effectivePreference.overrideMyMachine,
+    persistPreference,
+    t,
+  ]);
 
   const handleOverrideChange = useCallback(
     (checked: boolean) => {
+      if (!catalogReady) return;
       if (selectedMode === 'custom') {
         const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
           mode: 'custom',
@@ -293,12 +319,20 @@ function useMemberGitIdentitySettings() {
         return;
       }
       void persistPreference({
-        mode: selectedMode,
+        mode: effectivePreference.mode,
         overrideMyMachine: checked,
         updatedAt: getServerNow(),
       });
     },
-    [customEmail, customName, persistPreference, selectedMode, t]
+    [
+      catalogReady,
+      customEmail,
+      customName,
+      effectivePreference.mode,
+      persistPreference,
+      selectedMode,
+      t,
+    ]
   );
 
   const modeOptions = useMemo(() => {
@@ -349,6 +383,9 @@ function useMemberGitIdentitySettings() {
 
   return {
     canWrite,
+    catalogReady,
+    catalogFailed,
+    controlsDisabled,
     saving,
     hasCloudAccount,
     selectedMode,
@@ -366,6 +403,7 @@ function useMemberGitIdentitySettings() {
     handleModeChange,
     handleSaveCustom,
     handleOverrideChange,
+    handleRetryCatalog,
     openGithubSettings,
   };
 }
@@ -380,7 +418,26 @@ export function GitCommitIdentitySection() {
 
   const identityHelper = (
     <div {...stylex.props(styles.helperStack)}>
-      {state.previewIdentity ? (
+      {state.catalogFailed ? (
+        <span {...stylex.props(styles.warningRow)}>
+          <span>
+            {t(
+              'settings.general.gitIdentity.loadFailed',
+              'Could not load your saved Git commit identity for this workspace.'
+            )}
+          </span>
+          <Button variant="secondary" size="small" onClick={state.handleRetryCatalog}>
+            {t('common.retry', 'Retry')}
+          </Button>
+        </span>
+      ) : !state.catalogReady ? (
+        <span>
+          {t(
+            'settings.general.gitIdentity.loading',
+            'Loading your Git commit identity for this workspace…'
+          )}
+        </span>
+      ) : state.previewIdentity ? (
         <span>
           {t('settings.general.gitIdentity.previewPrefix', 'Commit author:')}{' '}
           <span {...stylex.props(styles.previewValue)}>
@@ -437,7 +494,7 @@ export function GitCommitIdentitySection() {
           }}
         >
           <div {...stylex.props(styles.selectWrap)}>
-            <Select.Trigger disabled={state.saving}>
+            <Select.Trigger disabled={state.controlsDisabled}>
               <Select.Value />
             </Select.Trigger>
           </div>
@@ -490,7 +547,7 @@ export function GitCommitIdentitySection() {
                 <Button
                   variant="secondary"
                   size="small"
-                  disabled={state.saving || !state.customDirty}
+                  disabled={state.controlsDisabled || !state.customDirty}
                   onClick={state.handleSaveCustom}
                 >
                   {t('common.save', 'Save')}
@@ -527,7 +584,7 @@ export function GitCommitIdentitySection() {
           aria-labelledby={overrideLabelId}
           aria-describedby={overrideHelperId}
           checked={state.overrideMyMachine}
-          disabled={state.saving}
+          disabled={state.controlsDisabled}
           onCheckedChange={state.handleOverrideChange}
         />
       </CompactRow>
@@ -541,17 +598,27 @@ export function MobileGitCommitIdentitySection() {
 
   if (!state.canWrite) return null;
 
-  const helperText = state.previewIdentity
-    ? `${t('settings.general.gitIdentity.previewPrefix', 'Commit author:')} ${state.previewIdentity.name} <${state.previewIdentity.email}>`
-    : state.missingGithubLink
+  const helperText = state.catalogFailed
+    ? t(
+        'settings.general.gitIdentity.loadFailed',
+        'Could not load your saved Git commit identity for this workspace.'
+      )
+    : !state.catalogReady
       ? t(
-          'settings.general.gitIdentity.githubNotLinked',
-          'Connect your GitHub account to use a GitHub noreply email.'
+          'settings.general.gitIdentity.loading',
+          'Loading your Git commit identity for this workspace…'
         )
-      : t(
-          'settings.general.gitIdentity.customPrompt',
-          'Enter the name and email to use for Git commits.'
-        );
+      : state.previewIdentity
+        ? `${t('settings.general.gitIdentity.previewPrefix', 'Commit author:')} ${state.previewIdentity.name} <${state.previewIdentity.email}>`
+        : state.missingGithubLink
+          ? t(
+              'settings.general.gitIdentity.githubNotLinked',
+              'Connect your GitHub account to use a GitHub noreply email.'
+            )
+          : t(
+              'settings.general.gitIdentity.customPrompt',
+              'Enter the name and email to use for Git commits.'
+            );
 
   return (
     <MobileSettingsSection title={t('settings.general.gitIdentity.title', 'Git commit identity')}>
@@ -560,26 +627,32 @@ export function MobileGitCommitIdentitySection() {
           label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
           helper={helperText}
         >
-          <Select.Root
-            items={state.modeOptions}
-            value={state.selectedMode}
-            onValueChange={(value) => {
-              if (isGitCommitIdentityMode(value)) {
-                state.handleModeChange(value);
-              }
-            }}
-          >
-            <Select.Trigger disabled={state.saving}>
-              <Select.Value />
-            </Select.Trigger>
-            <Select.Content>
-              {state.modeOptions.map((option) => (
-                <Select.Item key={option.value} value={option.value}>
-                  {option.label}
-                </Select.Item>
-              ))}
-            </Select.Content>
-          </Select.Root>
+          {state.catalogFailed ? (
+            <Button variant="secondary" size="small" onClick={state.handleRetryCatalog}>
+              {t('common.retry', 'Retry')}
+            </Button>
+          ) : (
+            <Select.Root
+              items={state.modeOptions}
+              value={state.selectedMode}
+              onValueChange={(value) => {
+                if (isGitCommitIdentityMode(value)) {
+                  state.handleModeChange(value);
+                }
+              }}
+            >
+              <Select.Trigger disabled={state.controlsDisabled}>
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {state.modeOptions.map((option) => (
+                  <Select.Item key={option.value} value={option.value}>
+                    {option.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          )}
         </MobileSettingsRow>
 
         {state.selectedMode === 'custom' ? (
@@ -612,7 +685,7 @@ export function MobileGitCommitIdentitySection() {
               <Button
                 variant="secondary"
                 size="small"
-                disabled={state.saving || !state.customDirty}
+                disabled={state.controlsDisabled || !state.customDirty}
                 onClick={state.handleSaveCustom}
               >
                 {t('common.save', 'Save')}
@@ -640,7 +713,7 @@ export function MobileGitCommitIdentitySection() {
         >
           <Switch
             checked={state.overrideMyMachine}
-            disabled={state.saving}
+            disabled={state.controlsDisabled}
             onCheckedChange={state.handleOverrideChange}
           />
         </MobileSettingsRow>

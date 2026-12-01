@@ -4075,6 +4075,8 @@
   "settings.general.gitIdentity.overrideLabel": "Переопределять Git-конфигурацию на моих машинах",
   "settings.general.gitIdentity.overrideOnHelper": "Всегда использует профиль Lody выше, даже если на машине или в репозитории задан Git-конфиг. Действует для новых сессий.",
   "settings.general.gitIdentity.overrideOffHelper": "Сначала использует Git-конфиг машины и репозитория; если он не задан, берёт профиль Lody выше. На чужих и общих машинах всегда использует профиль Lody выше.",
+  "settings.general.gitIdentity.loading": "Загрузка настроек автора коммитов Git для этого рабочего пространства…",
+  "settings.general.gitIdentity.loadFailed": "Не удалось загрузить сохранённые настройки автора коммитов Git для этого рабочего пространства.",
   "settings.general.gitIdentity.saveFailed": "Не удалось сохранить настройки автора коммитов Git.",
   "settings.general.sessions.codeOnlyLineChanges.helper": "Счётчик строк в боковой панели не учитывает документацию, тесты и dev-конфигурацию.",
   "settings.general.sessions.codeOnlyLineChanges.label": "Показывать изменения строк только в коде",

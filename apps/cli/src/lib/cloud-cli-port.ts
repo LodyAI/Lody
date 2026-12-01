@@ -1391,10 +1391,23 @@ export async function resolveWorkspaceUserProfileForCli(input: {
   token: string;
   workspaceId: string;
   userId: string;
+  signal?: AbortSignal;
 }): Promise<CloudWorkspaceUserProfile | null> {
   const authUrl = LODY_AUTH_URL;
   if (!authUrl) return null;
-  const client = new ConvexHttpClient(authUrl);
+  const client = new ConvexHttpClient(authUrl, {
+    ...(input.signal
+      ? {
+          fetch: (resource, init) => {
+            const combined =
+              init?.signal && input.signal
+                ? AbortSignal.any([init.signal, input.signal])
+                : (input.signal ?? init?.signal);
+            return fetch(resource, { ...init, signal: combined });
+          },
+        }
+      : {}),
+  });
   const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
     cliToken: input.token,
     workspaceId: input.workspaceId,

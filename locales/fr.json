@@ -4075,6 +4075,8 @@
   "settings.general.gitIdentity.overrideLabel": "Remplacer la configuration Git sur mes machines",
   "settings.general.gitIdentity.overrideOnHelper": "Utilise toujours l’identité Lody ci-dessus, même si votre machine ou dépôt possède une configuration Git. S’applique aux nouvelles sessions.",
   "settings.general.gitIdentity.overrideOffHelper": "Privilégie la configuration Git de votre machine et du dépôt ; utilise l’identité Lody ci-dessus si aucune n’est configurée. Sur d’autres machines ou machines partagées, utilise toujours l’identité Lody ci-dessus.",
+  "settings.general.gitIdentity.loading": "Chargement de votre identité de commit Git pour cet espace de travail…",
+  "settings.general.gitIdentity.loadFailed": "Impossible de charger votre identité de commit Git enregistrée pour cet espace de travail.",
   "settings.general.gitIdentity.saveFailed": "Échec de l’enregistrement de la préférence d’identité de commit Git.",
   "settings.general.sessions.codeOnlyLineChanges.helper": "Le décompte des lignes dans la barre latérale ignore la documentation, les tests et la configuration de développement.",
   "settings.general.sessions.codeOnlyLineChanges.label": "Afficher uniquement les lignes de code modifiées",

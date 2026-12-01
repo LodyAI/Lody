@@ -1,11 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type MemberGitIdentityPreference,
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
   type WorkspaceId,
 } from '@lody/shared';
-import { buildNextGitIdentityPreference, parseGitIdentityModeOption } from './git-identity';
+import {
+  buildNextGitIdentityPreference,
+  parseGitIdentityModeOption,
+  resolveCliAccountProfile,
+} from './git-identity';
 import {
   deleteWorkspaceMemberGitIdentity,
   readWorkspaceMemberGitIdentity,
@@ -141,5 +145,37 @@ describe('lody git-identity CLI helpers and workspace store', () => {
     });
     expect(await readWorkspaceMemberGitIdentity(repo, workspaceId, 'user-alice')).toBeUndefined();
     expect(await readWorkspaceMemberGitIdentity(repo, workspaceId, 'user-bob')).toBeDefined();
+  });
+
+  describe('resolveCliAccountProfile', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it('bounds a stalled cloud preview lookup to 3 seconds and falls back to local auth', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      let observedSignal: AbortSignal | undefined;
+      const pending = resolveCliAccountProfile(
+        {
+          token: 'cli-token',
+          userId: 'user-1',
+          userName: 'Local Auth Name',
+          userEmail: 'local-auth@example.com',
+        },
+        'ws-1' as WorkspaceId,
+        false,
+        ({ signal }) => {
+          observedSignal = signal;
+          return new Promise(() => {});
+        },
+        'cloud'
+      );
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(pending).resolves.toEqual({
+        name: 'Local Auth Name',
+        email: 'local-auth@example.com',
+      });
+      expect(observedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

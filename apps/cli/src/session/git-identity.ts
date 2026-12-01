@@ -317,9 +317,6 @@ export const inspectMachineGitIdentity = (
   };
 };
 
-export const hasUsableMachineGitIdentity = (workdir?: string): boolean =>
-  inspectMachineGitIdentity(workdir).usable;
-
 /**
  * Commit identity resolution:
  *

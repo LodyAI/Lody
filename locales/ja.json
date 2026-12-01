@@ -4075,6 +4075,8 @@
   "settings.general.gitIdentity.overrideLabel": "自分のマシンで Git 設定を上書きする",
   "settings.general.gitIdentity.overrideOnHelper": "マシンやリポジトリに Git 設定があっても常に上記の Lody ID を使用します。新しいセッションから適用されます。",
   "settings.general.gitIdentity.overrideOffHelper": "マシンとリポジトリの Git 設定を優先し、未設定の場合は上記の Lody ID にフォールバックします。他のマシンや共有マシンでは常に上記の Lody ID を使用します。",
+  "settings.general.gitIdentity.loading": "このワークスペースの Git コミット ID 設定を読み込んでいます…",
+  "settings.general.gitIdentity.loadFailed": "このワークスペースに保存された Git コミット ID 設定を読み込めませんでした。",
   "settings.general.gitIdentity.saveFailed": "Git コミットID設定の保存に失敗しました。",
   "settings.general.sessions.codeOnlyLineChanges.helper": "サイドバーの行数カウントからドキュメント、テスト、開発用設定を除外します。",
   "settings.general.sessions.codeOnlyLineChanges.label": "コードのみの変更行数を表示",

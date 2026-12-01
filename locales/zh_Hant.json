@@ -4075,6 +4075,8 @@
   "settings.general.gitIdentity.overrideLabel": "在我的機器上覆蓋 Git 設定",
   "settings.general.gitIdentity.overrideOnHelper": "即使本機或儲存庫已有 Git 設定，仍一律使用上方的 Lody 身分。變更將於新工作階段生效。",
   "settings.general.gitIdentity.overrideOffHelper": "優先使用本機與儲存庫的 Git 設定；未設定時回退至上方身分。在他人或共用機器上一律使用上方身分。",
+  "settings.general.gitIdentity.loading": "正在載入目前工作區的 Git 提交身分設定…",
+  "settings.general.gitIdentity.loadFailed": "無法載入目前工作區已儲存的 Git 提交身分設定。",
   "settings.general.gitIdentity.saveFailed": "儲存 Git 提交身分設定失敗。",
   "settings.general.sessions.codeOnlyLineChanges.helper": "側邊欄的行數變更統計將略過文件、測試與開發設定檔。",
   "settings.general.sessions.codeOnlyLineChanges.label": "僅顯示程式碼行數變更",

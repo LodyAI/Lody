@@ -20,6 +20,7 @@ type WorkspaceUserProfileQuery = (userId: string) => Promise<CloudWorkspaceUserP
 
 const USER_PROFILE_TIMEOUT_MS = 60_000;
 const USER_PROFILE_CACHE_TTL_MS = 5 * 60_000;
+const USER_PROFILE_STALE_RETRY_BACKOFF_MS = 15_000;
 
 const trimNonEmpty = (value?: string | null): string | undefined => {
   const trimmed = value?.trim();
@@ -95,7 +96,10 @@ export class SessionUserResolver {
       return await existing.promise;
     }
 
-    const staleFallback = existing?.settledValue;
+    const staleFallback =
+      existing?.settledValue && !isMissingEmail(existing.settledValue.email)
+        ? existing.settledValue
+        : undefined;
     const entry: CachedUserEntry = {
       promise: Promise.resolve(this.fallbackUser(normalizedUserId)),
       expiresAt: currentTime + USER_PROFILE_CACHE_TTL_MS,
@@ -103,8 +107,12 @@ export class SessionUserResolver {
     const request = this.fetchUser(normalizedUserId)
       .then((resolved) => {
         if (this.cache.get(normalizedUserId) === entry) {
-          entry.settledValue = resolved;
-          entry.expiresAt = this.now() + USER_PROFILE_CACHE_TTL_MS;
+          if (isMissingEmail(resolved.email)) {
+            this.cache.delete(normalizedUserId);
+          } else {
+            entry.settledValue = resolved;
+            entry.expiresAt = this.now() + USER_PROFILE_CACHE_TTL_MS;
+          }
         }
         return resolved;
       })
@@ -112,7 +120,7 @@ export class SessionUserResolver {
         if (this.cache.get(normalizedUserId) === entry) {
           if (staleFallback) {
             entry.settledValue = staleFallback;
-            entry.expiresAt = this.now() + USER_PROFILE_CACHE_TTL_MS;
+            entry.expiresAt = this.now() + USER_PROFILE_STALE_RETRY_BACKOFF_MS;
           } else {
             this.cache.delete(normalizedUserId);
           }
