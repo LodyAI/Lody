@@ -318,3 +318,65 @@ test('preempted nightly reports preempted=true without failing, while killed pro
   assert.equal(prodRes.ok, false);
   assert.equal(prodRes.preempted, false);
 });
+
+test('runTonboSelfhostE2e survives transient fetch failures during start, poll, and output streaming', async () => {
+  const logs = [];
+  const postKeys = [];
+  let postCalls = 0;
+  let pollCalls = 0;
+  let outCalls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/processes') && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    if (url.endsWith('/processes') && init.method === 'POST') {
+      postCalls++;
+      postKeys.push(init.headers['Idempotency-Key']);
+      if (postCalls === 1) throw new TypeError('fetch failed');
+      return new Response(JSON.stringify({ data: { process: 'proc-net' } }), { status: 200 });
+    }
+    if (url.endsWith('/processes/proc-net')) {
+      pollCalls++;
+      if (pollCalls === 1) throw new TypeError('fetch failed');
+      if (pollCalls === 2) {
+        return new Response(JSON.stringify({ data: { state: 'running' } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ data: { state: 'ended', end: { reason: 'exited', exit_code: 0 } } }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/processes/proc-net/output')) {
+      outCalls++;
+      if (outCalls === 1) throw new TypeError('fetch failed');
+      if (url.includes('offset=0')) {
+        return new Response('[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed\n', {
+          status: 200,
+          headers: { 'tonbo-output-next-offset': '57' },
+        });
+      }
+      return new Response('', { status: 200, headers: { 'tonbo-output-next-offset': '57' } });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const result = await runTonboSelfhostE2e({
+    apiOrigin: 'https://api.us-east-1.tonbo.sh',
+    machine: 'lody-cicd',
+    apiKey: 'tb_test',
+    idempotencyKey: 'net-key',
+    tier: 'nightly',
+    requestBody: buildProcessRequest({ candidateSha: 'a'.repeat(40), tier: 'nightly' }),
+    pollIntervalMs: 1,
+    retryBaseDelayMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl,
+    log: (line) => logs.push(line),
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(postKeys, ['net-key', 'net-key']);
+  assert.ok(logs.includes('[tonbo-e2e] transient_network_error op=start try=1'));
+  assert.ok(logs.includes('[tonbo-e2e] transient_network_error op=poll count=1'));
+  assert.ok(logs.includes('[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed'));
+});
