@@ -247,6 +247,21 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cocoapods-
 
+      - name: Create shared ephemeral iOS Simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(node -e "
+            import { execFileSync } from 'node:child_process';
+            import { selectIosSimulatorTarget } from './apps/mobile-capacitor/scripts/native-startup-smoke-lib.mjs';
+            const data = JSON.parse(execFileSync('xcrun', ['simctl', 'list', '-j', 'runtimes', 'devicetypes'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }));
+            const target = selectIosSimulatorTarget(data);
+            const udid = execFileSync('xcrun', ['simctl', 'create', 'LodyGateSmoke-' + Date.now(), target.deviceTypeId, target.runtimeId], { encoding: 'utf8' }).trim();
+            process.stdout.write(udid);
+          ")"
+          echo "SIM_UDID=${SIM_UDID}" >> "${GITHUB_ENV}"
+          echo "[ios-gate] created shared simulator ${SIM_UDID}"
+
       - name: Run iOS Simulator startup smoke test
         id: tier1-ios-smoke
         shell: bash
@@ -254,6 +269,7 @@ jobs:
           set -euo pipefail
           corepack pnpm --filter @lody/mobile-capacitor run test:smoke:ios -- \
             --skip-build \
+            --udid "${SIM_UDID}" \
             --derived-data "${RUNNER_TEMP}/ios-derived-data" \
             --timeout 120000 \
             --artifact-dir "${RUNNER_TEMP}/ios-simulator-smoke"
@@ -332,6 +348,7 @@ jobs:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
           LODY_MOBILE_AUTH_SMOKE_WEB_DIR: ${{ runner.temp }}/selfhost-mobile-web
           LODY_MOBILE_AUTH_SMOKE_PREBUILT_APP: ${{ runner.temp }}/ios-derived-data/Build/Products/Debug-iphonesimulator/App.app
+          LODY_MOBILE_AUTH_SMOKE_UDID: ${{ env.SIM_UDID }}
           LODY_MOBILE_AUTH_SMOKE_TIMEOUT_MS: '180000'
           FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
           FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
@@ -357,7 +374,12 @@ jobs:
       - name: Cleanup iOS smoke artifacts and self-host checkout
         if: always()
         shell: bash
-        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web-archive" "${{ runner.temp }}/ios-derived-data"
+        run: |
+          if [[ -n "${SIM_UDID:-}" ]]; then
+            xcrun simctl shutdown "${SIM_UDID}" >/dev/null 2>&1 || true
+            xcrun simctl delete "${SIM_UDID}" >/dev/null 2>&1 || true
+          fi
+          rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web-archive" "${{ runner.temp }}/ios-derived-data"
 
   mobile-android-smoke:
     name: Mobile Android Emulator startup smoke

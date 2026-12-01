@@ -52,7 +52,11 @@ export function createSessionTimeoutFetch(
 ): typeof fetch {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GET_SESSION_TIMEOUT_MS;
   return async (input, init) => {
-    const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    const fetchImpl: typeof fetch | undefined =
+      options.fetchImpl ??
+      (typeof globalThis.fetch === 'function'
+        ? (req, reqInit) => globalThis.fetch(req, reqInit)
+        : undefined);
     if (!fetchImpl) {
       throw new Error('No fetch implementation found');
     }
@@ -75,6 +79,7 @@ export function createSessionTimeoutFetch(
       fetchPromise = Promise.resolve(
         fetchImpl(input, { ...init, signal: timeoutController.signal })
       );
+      fetchPromise.catch(() => {});
     } catch (error) {
       callerSignal?.removeEventListener('abort', forwardAbort);
       throw error;
