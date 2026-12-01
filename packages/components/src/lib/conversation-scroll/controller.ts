@@ -79,11 +79,7 @@ export interface ScrollHost {
   readPaddingBottom(): number;
   /** Current heights of the given mounted rows; undefined for a row not in the DOM. */
   measure(keys: readonly string[]): ReadonlyArray<number | undefined>;
-  /**
-   * Signed origin shift: positive moves the rows up (growth above a touch
-   * reader), negative moves them down (shrinkage). Hosts opt in only with
-   * reliable native scrollend.
-   */
+  /** Signed origin shift (up for growth, down for shrinkage); needs reliable native scrollend. */
   setContentShift?(px: number): void;
   setExtent(px: number): void;
   setReplyRoom(px: number): void;
@@ -911,10 +907,8 @@ export class ScrollController {
     this.host.setExtent(Math.max(extentBefore, total));
     this.host.setReplyRoom(Math.max(roomBefore, room));
     // Layout changes above a touch reader must not write the native offset:
-    // WebKit ends its fling on compensation. Move only the content origin,
-    // keeping every logical row at the same screen line. Growth shifts it up;
-    // shrinkage shifts it down, leaving a gap above the first row that must
-    // stay an overscan above the viewport, so a shrink near the top writes.
+    // WebKit ends its fling on compensation. Shift the content origin instead;
+    // a shrink's gap above the first row stays an overscan above the viewport.
     const nativeTouch = this.momentum || this.touchActive;
     const absorbShift = () => {
       this.contentTop += this.contentShift;
@@ -1085,11 +1079,7 @@ export class ScrollController {
     return true;
   }
 
-  /**
-   * Whether `shift` would leave its gap within an overscan of the viewport at
-   * physical offset `scrollTop`. Only a negative (shrink) shift has a gap: the
-   * empty space between the unshifted content origin and the shifted first row.
-   */
+  /** Whether a negative `shift` leaves its gap above row 0 within an overscan of `scrollTop`. */
   private shiftGapNear(scrollTop: number, shift: number): boolean {
     if (shift >= 0) return false;
     const shiftedTop = this.contentTop + this.contentShift - shift;

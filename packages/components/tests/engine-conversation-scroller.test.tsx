@@ -871,7 +871,6 @@ it('keeps iPhone touch momentum offsets while hydrated history above shrinks', a
       ctx.viewport().querySelector<HTMLElement>('[data-row-key="t40"]')!.parentElement!;
     const line = row().getBoundingClientRect().top;
     const writes = ctx.harness.writes.length;
-    // A placeholder taller than its hydrated turn: the fling must not be written.
     rowHeights.set('t35', 40);
     await ctx.settle();
     expect(ctx.harness.scrollTop).toBe(top);

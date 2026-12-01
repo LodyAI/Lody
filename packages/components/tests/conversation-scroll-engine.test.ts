@@ -207,8 +207,6 @@ describe('native touch layout growth', () => {
   });
 
   it('keeps an upward fling through over-estimated history alive until it nears the top', () => {
-    // Unhydrated turns are laid out at an estimate taller than the turn they
-    // hydrate into (long user prompts collapse behind "Show more").
     const sim = new ScrollSim(
       turnRows(
         80,
@@ -244,7 +242,6 @@ describe('native touch layout growth', () => {
       expect(gapVisible(sim)).toBe(false);
       expectHealthy(sim);
       if (sim.writes.length > 0) {
-        // The only write absorbs the shift once the reader nears the real top.
         expect(sim.contentTop).toBe(24);
         expect(sim.readScrollTop()).toBeLessThanOrEqual(800 + 150);
         break;
@@ -269,7 +266,6 @@ describe('native touch layout growth', () => {
     sim.frame();
     sim.settle();
     expect(sim.contentTop).toBe(24);
-    // The same content stays on the same screen line: the write moves by the shift.
     expect(sim.readScrollTop()).toBe(84 + 300 - 60);
     expect(gapVisible(sim)).toBe(false);
     expectHealthy(sim);
