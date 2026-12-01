@@ -625,6 +625,180 @@ function resolveLocalProjectBranchAtRootPathImpl(
   });
 }
 
+/**
+ * How a fresh worktree's start point was chosen after refreshing the selected
+ * branch's remote. Every kind other than `current` and `no-upstream` means the
+ * local and remote states differ, or the remote could not be read.
+ */
+export type LocalProjectWorktreeBaseRefresh =
+  | { kind: 'current' }
+  | { kind: 'no-upstream' }
+  | {
+      kind: 'fetch-failed';
+      remoteRef: string;
+      reason: 'timeout' | 'git-error';
+    }
+  | { kind: 'remote-ahead'; localRef: string; remoteRef: string; behind: number }
+  | { kind: 'local-ahead'; localRef: string; remoteRef: string; ahead: number }
+  | { kind: 'diverged'; localRef: string; remoteRef: string; ahead: number; behind: number };
+
+export type RefreshedLocalProjectWorktreeBase = {
+  base: ResolvedLocalProjectBranch;
+  refresh: LocalProjectWorktreeBaseRefresh;
+};
+
+const WORKTREE_BASE_FETCH_TIMEOUT_MS = 30_000;
+
+type WorktreeBaseRemote = {
+  remoteName: string;
+  /** Branch ref on the remote, e.g. `refs/heads/release`. */
+  remoteBranchRef: string;
+  /** Remote-tracking ref in this repository, e.g. `refs/remotes/origin/release`. */
+  trackingRef: string;
+};
+
+function readLocalBranchUpstreamImpl(
+  rootPath: string,
+  branchName: string
+): Effect.Effect<WorktreeBaseRemote | null, LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const result = yield* runGitCommandImpl(rootPath, [
+      'for-each-ref',
+      '--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)',
+      `refs/heads/${branchName}`,
+    ]);
+    yield* checkGitStatus(result, 'Failed to inspect git upstream');
+    const [trackingRef = '', remoteName = '', remoteBranchRef = ''] = result.stdout
+      .trim()
+      .split('\0');
+    if (
+      !trackingRef.startsWith('refs/remotes/') ||
+      !remoteName ||
+      remoteName.startsWith('-') ||
+      !remoteBranchRef.startsWith('refs/heads/')
+    ) {
+      return null;
+    }
+    return { remoteName, remoteBranchRef, trackingRef };
+  });
+}
+
+function fetchWorktreeBaseRemoteImpl(
+  rootPath: string,
+  remote: WorktreeBaseRemote,
+  timeoutMs: number
+): Effect.Effect<'fetched' | 'timeout' | 'git-error', LocalProjectError, NativeServices> {
+  // Only this branch's remote-tracking ref is written; branches, checkout and tags stay put.
+  return runGitCommandImpl(
+    rootPath,
+    ['fetch', '--no-tags', remote.remoteName, `+${remote.remoteBranchRef}:${remote.trackingRef}`],
+    { timeoutMs }
+  ).pipe(
+    Effect.map((result) => (result.status === 0 ? ('fetched' as const) : ('git-error' as const))),
+    Effect.catchTag('CommandTimedOut', () => Effect.succeed('timeout' as const))
+  );
+}
+
+function countAheadBehindImpl(
+  rootPath: string,
+  localRef: string,
+  remoteRef: string
+): Effect.Effect<{ ahead: number; behind: number }, LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const result = yield* runGitCommandImpl(rootPath, [
+      'rev-list',
+      '--left-right',
+      '--count',
+      `${localRef}...${remoteRef}`,
+    ]);
+    yield* checkGitStatus(result, 'Failed to compare local and remote branches');
+    const [ahead, behind] = result.stdout.trim().split(/\s+/).map(Number);
+    if (!Number.isInteger(ahead) || !Number.isInteger(behind)) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({ message: 'Failed to compare local and remote branches' })
+      );
+    }
+    return { ahead: ahead!, behind: behind! };
+  });
+}
+
+/**
+ * Refreshes a resolved worktree base from its remote before a fresh worktree is
+ * cut. A remote selector is fetched and used as-is. A local branch with an
+ * upstream is fetched and compared: whichever side contains the other is used,
+ * and a divergence keeps the local branch. A failed or timed-out fetch keeps
+ * the previously known refs. Only the remote-tracking ref is written.
+ */
+function refreshLocalProjectWorktreeBaseAtRootPathImpl(
+  rootPath: string,
+  resolved: ResolvedLocalProjectBranch,
+  options: { fetchTimeoutMs?: number } = {}
+): Effect.Effect<RefreshedLocalProjectWorktreeBase, LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
+    yield* assertGitRepositoryImpl(normalizedRootPath);
+    const timeoutMs = options.fetchTimeoutMs ?? WORKTREE_BASE_FETCH_TIMEOUT_MS;
+
+    const remote: WorktreeBaseRemote | null =
+      resolved.kind === 'remote'
+        ? resolved.remoteName.startsWith('-')
+          ? null
+          : {
+              remoteName: resolved.remoteName,
+              remoteBranchRef: `refs/heads/${resolved.branchName}`,
+              trackingRef: resolved.refName,
+            }
+        : yield* readLocalBranchUpstreamImpl(normalizedRootPath, resolved.branchName);
+    if (!remote) return { base: resolved, refresh: { kind: 'no-upstream' } };
+
+    const fetched = yield* fetchWorktreeBaseRemoteImpl(normalizedRootPath, remote, timeoutMs);
+    if (fetched !== 'fetched') {
+      return {
+        base: resolved,
+        refresh: { kind: 'fetch-failed', remoteRef: remote.trackingRef, reason: fetched },
+      };
+    }
+
+    const remoteCommit = yield* resolveCommitAtRefImpl(normalizedRootPath, remote.trackingRef);
+    if (resolved.kind === 'remote') {
+      if (!remoteCommit) {
+        return yield* Effect.fail(
+          new LocalProjectGitError({
+            message: `Local project branch not found: ${resolved.refName}`,
+          })
+        );
+      }
+      return { base: { ...resolved, commitHash: remoteCommit }, refresh: { kind: 'current' } };
+    }
+    if (!remoteCommit) return { base: resolved, refresh: { kind: 'no-upstream' } };
+
+    const { ahead, behind } = yield* countAheadBehindImpl(
+      normalizedRootPath,
+      resolved.refName,
+      remote.trackingRef
+    );
+    if (ahead === 0 && behind === 0) return { base: resolved, refresh: { kind: 'current' } };
+    const comparison = { localRef: resolved.refName, remoteRef: remote.trackingRef };
+    if (ahead === 0) {
+      const remoteName = remote.remoteName;
+      return {
+        base: {
+          kind: 'remote',
+          remoteName,
+          branchName: remote.trackingRef.slice(`refs/remotes/${remoteName}/`.length),
+          refName: remote.trackingRef,
+          commitHash: remoteCommit,
+        },
+        refresh: { kind: 'remote-ahead', ...comparison, behind },
+      };
+    }
+    if (behind === 0) {
+      return { base: resolved, refresh: { kind: 'local-ahead', ...comparison, ahead } };
+    }
+    return { base: resolved, refresh: { kind: 'diverged', ...comparison, ahead, behind } };
+  });
+}
+
 function resolveGitRemoteUrlImpl(
   rootPath: string,
   remoteName: string,
@@ -1516,6 +1690,7 @@ const kernel = {
   getLocalProjectCurrentBranchNameAtRootPath: getLocalProjectCurrentBranchNameAtRootPathImpl,
   resolveLocalProjectLegacyBaseBranchAtRootPath: resolveLocalProjectLegacyBaseBranchAtRootPathImpl,
   resolveLocalProjectBranchAtRootPath: resolveLocalProjectBranchAtRootPathImpl,
+  refreshLocalProjectWorktreeBaseAtRootPath: refreshLocalProjectWorktreeBaseAtRootPathImpl,
   getLocalProjectGitHubRepoAtRootPath: getLocalProjectGitHubRepoAtRootPathImpl,
   getLocalProjectGitSummaryAtRootPath: getLocalProjectGitSummaryAtRootPathImpl,
   listLocalProjectBranchesAtRootPath: listLocalProjectBranchesPageAtRootPathImpl,
@@ -1561,6 +1736,8 @@ export const LocalProjectsLive = Layer.effect(
         provide(resolveLocalProjectLegacyBaseBranchAtRootPathImpl(...args)),
       resolveLocalProjectBranchAtRootPath: (...args) =>
         provide(resolveLocalProjectBranchAtRootPathImpl(...args)),
+      refreshLocalProjectWorktreeBaseAtRootPath: (...args) =>
+        provide(refreshLocalProjectWorktreeBaseAtRootPathImpl(...args)),
       getLocalProjectGitHubRepoAtRootPath: (...args) =>
         provide(getLocalProjectGitHubRepoAtRootPathImpl(...args)),
       getLocalProjectGitSummaryAtRootPath: (...args) =>
@@ -1629,6 +1806,12 @@ export const resolveLocalProjectBranchAtRootPath = (
 ) =>
   Effect.flatMap(LocalProjects, (projects) =>
     projects.resolveLocalProjectBranchAtRootPath(...args)
+  );
+export const refreshLocalProjectWorktreeBaseAtRootPath = (
+  ...args: Parameters<typeof refreshLocalProjectWorktreeBaseAtRootPathImpl>
+) =>
+  Effect.flatMap(LocalProjects, (projects) =>
+    projects.refreshLocalProjectWorktreeBaseAtRootPath(...args)
   );
 export const getLocalProjectGitHubRepoAtRootPath = (
   ...args: Parameters<typeof getLocalProjectGitHubRepoAtRootPathImpl>
@@ -1731,6 +1914,9 @@ export const localProjectsLegacy = {
   resolveLocalProjectBranchAtRootPath: (
     ...args: Parameters<typeof resolveLocalProjectBranchAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(resolveLocalProjectBranchAtRootPath(...args)),
+  refreshLocalProjectWorktreeBaseAtRootPath: (
+    ...args: Parameters<typeof refreshLocalProjectWorktreeBaseAtRootPathImpl>
+  ) => runLocalProjectPromiseLegacy(refreshLocalProjectWorktreeBaseAtRootPath(...args)),
   getLocalProjectGitHubRepoAtRootPath: (
     ...args: Parameters<typeof getLocalProjectGitHubRepoAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(getLocalProjectGitHubRepoAtRootPath(...args)),

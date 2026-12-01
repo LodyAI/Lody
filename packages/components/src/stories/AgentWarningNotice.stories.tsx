@@ -185,3 +185,47 @@ export const DelegationChainDispatchRejected: Story = {
     sessionId,
   },
 };
+
+/** A fresh local worktree started from the remote because the local branch was behind. */
+export const LocalWorktreeBaseFromRemote: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 3 commits behind origin/release. The worktree starts from origin/release.',
+      'localWorktreeBaseFromRemote'
+    ),
+    sessionId,
+  },
+};
+
+/** The local branch has unpushed commits, so the worktree starts from it. */
+export const LocalWorktreeBaseLocalAhead: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 2 commits ahead of origin/release. The worktree starts from local release.',
+      'localWorktreeBaseLocalAhead'
+    ),
+    sessionId,
+  },
+};
+
+/** Local and remote both moved; the worktree keeps the local branch. */
+export const LocalWorktreeBaseDiverged: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 1 commit not on origin/release, which has 4 commits not on local. The worktree starts from local release.',
+      'localWorktreeBaseDiverged'
+    ),
+    sessionId,
+  },
+};
+
+/** The remote could not be fetched, so the worktree uses the branch already on the machine. */
+export const LocalWorktreeBaseFetchFailed: Story = {
+  args: {
+    message: warningMessage(
+      'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
+      'localWorktreeBaseFetchFailed'
+    ),
+    sessionId,
+  },
+};

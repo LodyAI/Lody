@@ -37,6 +37,7 @@ a GitHub:
 
 - Cada sesión obtiene su propio worktree aislado, creado automáticamente bajo demanda.
 - Cuando se archiva la sesión, el worktree se libera automáticamente.
+- Antes de crear un worktree nuevo, Lody obtiene la rama seleccionada desde su remoto y parte de la más reciente entre la rama local y la remota. Si han divergido parte de la rama local, y si la obtención falla parte de la rama que ya hay en la máquina; la conversación muestra un aviso cuando ambas difieren o la obtención falla. Tus ramas y tu checkout no se modifican.
 
 Consulta [Worktrees](/es/docs/worktrees) para ver la estructura completa y su justificación.
 

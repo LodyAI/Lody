@@ -2090,6 +2090,149 @@ describe('SessionExecutionService', () => {
     expect(deps.recordChatFailure).not.toHaveBeenCalled();
   });
 
+  it('starts a new local worktree from the fetched remote when the local branch is behind', async () => {
+    const rootPath = createGitLocalProject();
+    const remoteDir = fs.mkdtempSync(path.join(path.dirname(rootPath), 'lody-local-remote-'));
+    runGit(remoteDir, ['init', '--bare', '-b', 'main']);
+    runGit(rootPath, ['remote', 'add', 'origin', remoteDir]);
+    runGit(rootPath, ['push', '-u', 'origin', 'main']);
+    const teammateDir = fs.mkdtempSync(path.join(path.dirname(rootPath), 'lody-teammate-'));
+    runGit(path.dirname(teammateDir), ['clone', remoteDir, teammateDir]);
+    runGit(teammateDir, ['config', 'user.email', 'teammate@example.com']);
+    runGit(teammateDir, ['config', 'user.name', 'Teammate']);
+    fs.writeFileSync(path.join(teammateDir, 'teammate.txt'), 'teammate\n', 'utf8');
+    runGit(teammateDir, ['add', 'teammate.txt']);
+    runGit(teammateDir, ['commit', '-m', 'teammate']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const pushedCommit = runGit(teammateDir, ['rev-parse', 'HEAD']);
+    const localCommit = runGit(rootPath, ['rev-parse', 'refs/heads/main']);
+
+    const localProjectId = 'local-project-worktree-fetch' as LocalProjectId;
+    const project = { kind: 'local' as const, localProjectId, branch: 'main', useWorktree: true };
+    const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({
+        id: 'session-local-worktree-fetch' as SessionId,
+        machineId: 'machine-1' as MachineId,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        userId: 'user-1',
+        status: SessionStatusFactory.idle(),
+        isArchived: false,
+        cliType: 'builtin' as const,
+        agentType: 'codex' as const,
+        agentConfigId: capabilityConfigId,
+        project,
+        latestUserMsgId: 'turn-local-worktree-fetch',
+      })),
+      getHistory: vi.fn(() => []),
+      setStatus: vi.fn(async () => {}),
+      setProject: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      updateHistory: vi.fn(async () => {}),
+      roomId: 'session-local-worktree-fetch',
+    });
+    const createdSession = {
+      sessionId: 'session-local-worktree-fetch' as SessionId,
+      acpSessionId: 'acp-local-worktree-fetch' as ACPSessionId,
+      agentClient: {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => ({})),
+        currentModel: undefined,
+      },
+      terminalManager: {} as unknown,
+      getWorkdir: () => rootPath,
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getHostWorkdir: () => rootPath,
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      updateGitIdentity: vi.fn(),
+      createAgent: vi.fn(async () => 'acp-local-worktree-fetch'),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
+    };
+    let worktreeBase: string | undefined;
+    const createSession = vi.fn(async (config: SessionConfig) => {
+      worktreeBase = config.branch;
+      return createdSession as unknown;
+    });
+    const persistedMeta: Array<Record<string, unknown>> = [];
+    const warnings: Array<{ message: string; source: string; noticeId: string }> = [];
+    const deps = createBaseDeps({
+      sessionManager: {
+        getSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() => null),
+        createSession,
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager,
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async (_roomId: string, patch: Record<string, unknown>) => {
+            persistedMeta.push(patch);
+          }),
+          getDocMeta: vi.fn(async () => ({
+            meta: {
+              localProjects: {
+                [localProjectId]: {
+                  id: localProjectId,
+                  name: 'Local Project',
+                  rootPath,
+                  createdAtMs: 1,
+                },
+              },
+            },
+          })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        getOrOpenSessionCode: vi.fn(async () => null),
+        updateAcpCapabilities: vi.fn(async () => {}),
+        persistPendingChanges: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+      recordSessionWarning: async (_sessionId, warning, options) => {
+        warnings.push({ ...warning, noticeId: options.noticeId });
+      },
+      buildAcpPromptBlocks: vi.fn(async () => [{ type: 'text', text: 'hello' }] as any),
+    });
+
+    try {
+      await new SessionExecutionService(deps).startSession({
+        type: 'session/create',
+        sessionId: 'session-local-worktree-fetch' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        project,
+        acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+        userTurnId: 'turn-local-worktree-fetch',
+        userId: 'user-1',
+        userName: 'User',
+        userEmail: 'user@example.com',
+      });
+
+      expect(deps.recordChatFailure).not.toHaveBeenCalled();
+      expect(worktreeBase).toBe('refs/remotes/origin/main');
+      expect(persistedMeta).toContainEqual({ baseBranch: 'refs/remotes/origin/main' });
+      expect(runGit(rootPath, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushedCommit);
+      // The user's own branch and checkout are untouched.
+      expect(runGit(rootPath, ['rev-parse', 'refs/heads/main'])).toBe(localCommit);
+      expect(runGit(rootPath, ['symbolic-ref', '--short', 'HEAD'])).toBe('main');
+      await vi.waitFor(() =>
+        expect(warnings).toEqual([
+          {
+            source: 'localWorktreeBaseFromRemote',
+            message:
+              'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+            noticeId: 'local-worktree-base-turn-local-worktree-fetch',
+          },
+        ])
+      );
+    } finally {
+      fs.rmSync(rootPath, { recursive: true, force: true });
+      fs.rmSync(remoteDir, { recursive: true, force: true });
+      fs.rmSync(teammateDir, { recursive: true, force: true });
+    }
+  });
+
   it('does not reuse a diverged tracking branch for a new local project session', async () => {
     const rootPath = createGitLocalProject();
     runGit(rootPath, ['remote', 'add', 'origin', 'https://github.com/example/project.git']);

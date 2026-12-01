@@ -166,7 +166,9 @@ import {
 import {
   createLocalProjectBranchSelector,
   localProjectsLegacy,
+  type LocalProjectWorktreeBaseRefresh,
 } from '@lody/shared/node/local-project';
+import { describeLocalWorktreeBaseRefresh } from './worktree/local-worktree-base-notice';
 import { findProgressMessageId } from '@lody/shared/session-data';
 import { Cause, Clock, Data, Effect, Exit, Fiber, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
@@ -763,6 +765,15 @@ export type SessionExecutionServiceDeps = {
   ) => Promise<void>;
   /** Persists the notice that agent work outliving this Turn ended unfinished. */
   recordNativeWorkInterrupted?: (sessionId: SessionId, turnId: string) => Promise<void>;
+  /**
+   * Persists a conversation warning. `noticeId` makes the write an idempotent upsert,
+   * so a retried start replaces its own notice instead of adding another.
+   */
+  recordSessionWarning?: (
+    sessionId: SessionId,
+    warning: { message: string; source: string },
+    options: { noticeId: string }
+  ) => Promise<void>;
   maybeGenerateAndStoreSessionTitle: (
     sessionId: SessionId,
     cliType: AgentConfigCliType,
@@ -4547,6 +4558,9 @@ export class SessionExecutionService {
     project: Extract<ProjectRef, { kind: 'local' }>;
     workdir: string;
     branch: string;
+    /** Fetch the selected branch's remote first; only fresh worktrees ask for this. */
+    refreshFromRemote?: boolean;
+    onBaseRefreshed?: (refresh: LocalProjectWorktreeBaseRefresh) => void;
     onBaseRefResolved?: (baseRef: string) => Promise<void>;
   }): Promise<{ executionBranch: string; baseRef: string }> {
     const { project, workdir, branch } = options;
@@ -4556,13 +4570,24 @@ export class SessionExecutionService {
       throw new Error(`Local project is not a git repository: ${project.localProjectId}`);
     }
 
-    const resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+    const selectedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
       workdir,
       branch,
       {
         preferLocalOnCollision: true,
       }
     );
+    // A fresh worktree starts from the newest of the selected branch and its
+    // remote; a direct checkout and a restored worktree keep the local state.
+    let resolvedBranch = selectedBranch;
+    if (project.useWorktree === true && options.refreshFromRemote) {
+      const refreshed = await localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(
+        workdir,
+        selectedBranch
+      );
+      resolvedBranch = refreshed.base;
+      options.onBaseRefreshed?.(refreshed.refresh);
+    }
 
     // Persist the namespace decision before checkout can create a same-named
     // local tracking branch. A process exit after checkout must not make the
@@ -6263,6 +6288,28 @@ export class SessionExecutionService {
           `[${sessionId}] Failed to record interrupted background work: ${formatErrorMessage(cause)}`
         )
     );
+  }
+
+  /**
+   * Tells the reader when a fresh local worktree did not simply start from an
+   * up-to-date selected branch. Never blocks or fails the start.
+   */
+  private recordLocalWorktreeBaseNotice(
+    sessionId: SessionId,
+    userTurnId: string | undefined,
+    refresh: LocalProjectWorktreeBaseRefresh
+  ): void {
+    const notice = describeLocalWorktreeBaseRefresh(refresh);
+    if (!notice || !this.deps.recordSessionWarning) return;
+    void this.deps
+      .recordSessionWarning(sessionId, notice, {
+        noticeId: `local-worktree-base-${userTurnId ?? sessionId}`,
+      })
+      .catch((cause: unknown) =>
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record local worktree base notice: ${formatErrorMessage(cause)}`
+        )
+      );
   }
 
   /** Freeze provenance once the exact input is available; never changes authorization. */
@@ -8576,6 +8623,9 @@ export class SessionExecutionService {
                   project,
                   workdir,
                   branch: requestedBranch,
+                  refreshFromRemote: newWorktree,
+                  onBaseRefreshed: (refresh) =>
+                    self.recordLocalWorktreeBaseNotice(sessionId, userTurnId, refresh),
                   onBaseRefResolved: async (baseRef) => {
                     await self.upsertSessionMeta(sessionId, { baseBranch: baseRef });
                     await self.deps.workspaceDocument.persistPendingChanges(
