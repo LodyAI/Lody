@@ -28,7 +28,6 @@ type Fake = {
   managedPublished?: boolean;
   registryVersion?: string | Error;
   managedVersion?: string;
-  /** Version `lody --version` reports after the package manager ran. */
   pathVersionAfterInstall?: string | null;
   installFails?: boolean;
   phases?: ManagedDaemonOperation['phase'][];

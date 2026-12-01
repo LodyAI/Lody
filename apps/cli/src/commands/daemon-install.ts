@@ -269,11 +269,6 @@ export type ManagedDaemonUpgradeRequest = {
   allowDowngrade?: boolean;
 };
 
-/**
- * Ask the running managed daemon to prepare and switch to a release. Resolves
- * with the accepted request id once preparation finished; the switch outcome is
- * read from the durable operation record.
- */
 export async function requestManagedDaemonUpgrade(
   options: ManagedDaemonUpgradeRequest,
   requestId: string = randomUUID()

@@ -15,7 +15,6 @@ const NPM_PACKAGE = 'lody';
 const DEFAULT_NPM_REGISTRY = 'https://registry.npmjs.org';
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
-/** POSIX separators and, on Windows, case folding, so one pattern matches every host. */
 const normalize = (value: string, platform: NodeJS.Platform) => {
   const slashed = value.replaceAll('\\', '/');
   return platform === 'win32' ? slashed.toLowerCase() : slashed;
@@ -61,7 +60,6 @@ export function classifyCliInstallation(input: {
     : { kind: 'unknown', entry: input.entry };
 }
 
-/** npm dist-tag or exact version for a requested target on a channel. */
 export function npmUpgradeSpec(target: string, channel: ReleaseChannel): string {
   if (target === 'latest') return channel === 'stable' ? 'latest' : channel;
   if (!VERSION.test(target)) throw new Error(`Invalid target version: ${target}`);
@@ -89,7 +87,6 @@ export function packageManagerInstallCommand(
 
 const RegistryVersionSchema = z.object({ version: z.string().regex(VERSION) });
 
-/** The version a dist-tag or exact version names in the npm registry. */
 export async function resolveNpmPackageVersion(
   spec: string,
   options: {

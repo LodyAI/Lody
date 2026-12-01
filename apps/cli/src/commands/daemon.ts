@@ -403,7 +403,6 @@ export const daemonCommand = new Command('daemon')
       .description('Restart the lody daemon (stop if running, then start)')
       .allowUnknownOption(true)
       .action(async (_options: unknown, cmd: Command) => {
-        // Without explicit arguments, reproduce the running daemon's own start arguments.
         const passthroughArgs =
           cmd.args.length > 0 ? cmd.args : (readPidFileRecord()?.startArgs ?? []);
 

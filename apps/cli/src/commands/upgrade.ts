@@ -41,7 +41,6 @@ export type UpgradeOptions = {
   immediate?: boolean;
   allowChannelChange?: boolean;
   allowDowngrade?: boolean;
-  /** `--no-daemon`: upgrade only the CLI and leave a running daemon untouched. */
   daemon: boolean;
 };
 
@@ -55,7 +54,6 @@ export type LocalHostState =
     }
   | { status: 'other'; mode: LocalCliHostMode; pid: number };
 
-/** Process, network and filesystem effects; replaceable in tests. */
 export type UpgradePorts = {
   platform: NodeJS.Platform;
   cliVersion: string;
@@ -67,24 +65,19 @@ export type UpgradePorts = {
   managedServicePublished: () => boolean;
   inspectHost: () => Promise<LocalHostState>;
   resolveNpmVersion: (spec: string) => Promise<string>;
-  /** Runs with inherited stdio; rejects on a non-zero exit. */
   runPackageManager: (command: string, args: readonly string[]) => Promise<void>;
-  /** Version reported by the `lody` the user's PATH resolves, or null. */
   probeLodyOnPath: () => Promise<string | null>;
-  /** Runs the `lody` on PATH with inherited stdio and resolves with its exit code. */
   runLodyOnPath: (args: readonly string[]) => Promise<number | null>;
   stopDaemon: () => Promise<{ status: string }>;
   resolveManagedVersion: (target: string, channel: ReleaseChannel) => Promise<string>;
   requestManagedUpgrade: (request: ManagedDaemonUpgradeRequest) => Promise<string>;
   readOperation: (requestId: string) => Promise<ManagedDaemonOperation | null>;
-  /** Download and verify a release, then run its own `daemon install`. */
   installManagedRelease: (targetVersion: string, channel: ReleaseChannel) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
 };
 
 const OPERATION_POLL_MS = 1_000;
-// A prepared update still `waiting` after this long is waiting for active turns.
 const IDLE_WAIT_REPORT_MS = 10_000;
 const SWITCH_DEADLINE_MS = 5 * 60_000;
 
@@ -127,8 +120,6 @@ async function waitForManagedOutcome(
       throw new InstallActionRequiredError(
         `Daemon update ${phase}; the previous release keeps running. Details: ${status}`
       );
-    // The watchdog could not prove the candidate stopped or restore the previous
-    // release, so the daemon may not be running at all.
     if (phase === 'blocked')
       throw new InstallActionRequiredError(
         `Daemon update recovery is blocked and the daemon may be stopped. Check lody daemon status and follow "Recovering blocked ownership locally" in the managed daemon packaging guide. Details: ${status}`
@@ -181,8 +172,6 @@ async function upgradeManaged(
     await waitForManagedOutcome(requestId, target, ports);
     return;
   }
-  // No Host runs, so the release's own installer replaces the fixed entry and
-  // resets the selection; it refuses or asks if a Host appears meanwhile.
   ports.log(`Installing Lody v${target}...`);
   await ports.installManagedRelease(target, channel);
 }
@@ -201,7 +190,6 @@ async function restartNpmDaemon(
     return;
   }
   ports.log(`Restarting the daemon with v${onPath}...`);
-  // `daemon restart` starts a stopped daemon too, and skips the start-time auth preflight.
   const code = await ports.runLodyOnPath(['daemon', 'restart', ...startArgs]);
   if (code !== 0)
     throw new InstallActionRequiredError(
@@ -304,7 +292,6 @@ export async function runCliUpgrade(options: UpgradeOptions, ports: UpgradePorts
       throw new InstallActionRequiredError(
         `This installation follows the ${ports.installedChannel} channel. Rerun with --allow-channel-change to switch to ${channel}.`
       );
-    // Each channel publishes a separate distribution that a fixed entry does not follow.
     if (managedDaemon)
       throw new InstallActionRequiredError(
         `The managed daemon installs one channel. Rerun the Lody installer with --channel ${channel} to switch.`
