@@ -587,6 +587,7 @@ function TodayZoomedOutline(props: { store: TodayPageStore; root: TodayNodeId })
         title
         active={!!controller?.isActive(store, root)}
         selected={rootSelected}
+        selecting={!!controller?.getBlockSelection()}
       />
       {subtree.visible.length === 0 ? (
         <TodayAddChild store={store} parentId={root} />
@@ -649,6 +650,7 @@ function rowState(
     node,
     active: !!controller?.isActive(store, node.id),
     selected,
+    selecting: !!controller?.getBlockSelection(),
     // A run of selected rows reads as one block: only its ends are rounded.
     joinsPrevious: selected && isSelected(index - 1),
     joinsNext: selected && isSelected(index + 1),
@@ -767,6 +769,7 @@ const TodayRow = memo(function TodayRow(props: {
   selected: boolean;
   joinsPrevious?: boolean;
   joinsNext?: boolean;
+  selecting?: boolean;
   /** The zoomed node's own row: its text as the view's title, without fold or bullet. */
   title?: boolean;
 }) {
@@ -777,7 +780,7 @@ const TodayRow = memo(function TodayRow(props: {
   const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
-  const selectionMode = mobile && !!controller?.getBlockSelection();
+  const selectionMode = mobile && !!props.selecting;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
 

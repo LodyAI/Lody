@@ -1289,6 +1289,11 @@ export function TodayMobileNodeMenuSheet(props: {
 }) {
   const { t } = useTranslation();
   const { store, nodeId, controller } = props;
+  const actionClosed = useRef(false);
+  const close = (keepSelection: boolean) => {
+    actionClosed.current = true;
+    props.onClose(keepSelection);
+  };
   const node = store.outline.getNode(nodeId);
   if (!node) return null;
   const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
@@ -1308,7 +1313,7 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: <Maximize2 size={16} />,
             label: t('today.zoomIn', 'Zoom in'),
             onClick: () => {
-              props.onClose(false);
+              close(false);
               controller.onZoom?.(store, nodeId);
             },
           },
@@ -1320,7 +1325,7 @@ export function TodayMobileNodeMenuSheet(props: {
       label: todo.label,
       onClick: () => {
         store.undo.structural(() => store.outline.cycleTodo([nodeId]));
-        props.onClose(false);
+        close(false);
       },
     },
     {
@@ -1329,7 +1334,7 @@ export function TodayMobileNodeMenuSheet(props: {
       label: t('today.convertToTask', 'Convert to task'),
       disabled: !canConvert,
       onClick: () => {
-        props.onClose(true);
+        close(true);
         props.onConvert();
       },
     },
@@ -1340,9 +1345,8 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: <CalendarArrowUp size={16} />,
             label: t('today.moveToToday', 'Move to today'),
             onClick: () => {
-              props.onClose(false);
-              // After the sheet's own close clears the selection, so the moved nodes stay selected.
-              queueMicrotask(() => void controller.moveToToday(store, [nodeId]));
+              close(false);
+              void controller.moveToToday(store, [nodeId]);
             },
           },
         ]
@@ -1355,7 +1359,7 @@ export function TodayMobileNodeMenuSheet(props: {
             label: t('today.mobile.selectBlocks', 'Select'),
             separatorBefore: true,
             onClick: () => {
-              props.onClose(true);
+              close(true);
               controller.selectBlocks(store, [nodeId]);
             },
           },
@@ -1369,7 +1373,7 @@ export function TodayMobileNodeMenuSheet(props: {
       onClick: () => {
         controller.copySelection();
         toast.success(t('common.copied', 'Copied'));
-        props.onClose(false);
+        close(false);
       },
     },
     ...(!isZoomRoot
@@ -1381,7 +1385,7 @@ export function TodayMobileNodeMenuSheet(props: {
             destructive: true,
             onClick: () => {
               controller.deleteSelection();
-              props.onClose(true);
+              close(true);
             },
           },
         ]
@@ -1392,7 +1396,7 @@ export function TodayMobileNodeMenuSheet(props: {
     <MobileSessionMenuSheet
       open
       onOpenChange={(open) => {
-        if (!open) props.onClose(false);
+        if (!open && !actionClosed.current) props.onClose(false);
       }}
       title={t('today.nodeMenu', 'Node actions')}
       infoRows={[]}
