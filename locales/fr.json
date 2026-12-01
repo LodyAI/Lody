@@ -7161,6 +7161,7 @@
   "today.convertSubmit": "Démarrer la tâche",
   "today.convertToTask": "Convertir en tâche",
   "today.moveToToday": "Déplacer vers aujourd'hui",
+  "today.movedToToday": "Déplacé vers aujourd'hui",
   "today.openDay": "Ouvrir {{date}} seul",
   "today.zoomGone": "Ce nœud a été supprimé.",
   "today.zoomOut": "Revenir au parent",

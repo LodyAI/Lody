@@ -201,6 +201,8 @@ export class TodayEditorController {
   today: TodayDate | null = null;
   /** The last move between two days: one undo or redo steps both pages. */
   private readonly linked = createTodayLinkedHistory<TodayPageStore>();
+  /** Mobile multi-select, entered explicitly; a menu's target selection is not it. */
+  private multiSelecting = false;
   /** Plain-text form of a mention in copies and the Convert to task prompt (set by the host). */
   mentionText: TodayMentionText = (mention) => `@${mention.id}`;
   private pendingCaret: CaretTarget = 'end';
@@ -613,6 +615,7 @@ export class TodayEditorController {
     at: TodayMoveTarget,
     expandParent = false
   ): TodayNodeId[] {
+    const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
     const moved = moveTodayNodesBetweenPages(source, ids, target, at, {
@@ -621,7 +624,10 @@ export class TodayEditorController {
     });
     if (moved.length === 0) return moved;
     this.linked.record(source, target);
-    if (this.days.get(target.date) === target) this.selectBlocks(target, moved);
+    if (this.days.get(target.date) === target && (!this.mobile || keepMultiSelect)) {
+      this.multiSelecting = keepMultiSelect;
+      this.selectBlocks(target, moved);
+    }
     return moved;
   }
 
@@ -629,32 +635,34 @@ export class TodayEditorController {
     return this.today !== null && store.date !== this.today;
   }
 
-  async moveSelectionToToday(): Promise<void> {
+  async moveSelectionToToday(): Promise<TodayNodeId[]> {
     const selection = this.selection;
-    if (!selection) return;
-    await this.moveToToday(selection.store, selection.ids);
+    if (!selection) return [];
+    return this.moveToToday(selection.store, selection.ids);
   }
 
-  async moveToToday(store: TodayPageStore, nodeIds: readonly TodayNodeId[]): Promise<void> {
+  async moveToToday(
+    store: TodayPageStore,
+    nodeIds: readonly TodayNodeId[]
+  ): Promise<TodayNodeId[]> {
     const today = this.today;
-    if (!today || !this.canMoveToToday(store)) return;
+    if (!today || !this.canMoveToToday(store)) return [];
     const ids = topLevelSelection(this.rowsOf(store), [...nodeIds]).filter(
       (id) => id !== this.zoomRoot(store)
     );
-    if (ids.length === 0) return;
+    if (ids.length === 0) return [];
     const shown = this.days.get(today);
     if (shown?.userId === store.userId) {
-      this.moveAcross(store, ids, shown, {
+      return this.moveAcross(store, ids, shown, {
         parentId: null,
         index: shown.outline.childIds(null).length,
       });
-      return;
     }
     // The stream starts at an earlier day: today's page is not open yet.
     const docId = getTodayDocId(store.userId, today);
     const target = await this.cache.acquire(docId);
     try {
-      this.moveAcross(store, ids, target, {
+      return this.moveAcross(store, ids, target, {
         parentId: null,
         index: target.outline.childIds(null).length,
       });
@@ -1119,6 +1127,7 @@ export class TodayEditorController {
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
     if (!store.outline.getNode(nodeId)) return;
     this.selection = null;
+    this.multiSelecting = false;
     this.pendingCaret = caret;
     if (this.isActive(store, nodeId) && this.root) {
       this.placeCaret();
@@ -1158,9 +1167,19 @@ export class TodayEditorController {
   }
 
   clearBlockSelection() {
+    this.multiSelecting = false;
     if (!this.selection) return;
     this.selection = null;
     this.notify();
+  }
+
+  isMultiSelecting(): boolean {
+    return this.multiSelecting && this.selection !== null;
+  }
+
+  beginMultiSelect(store: TodayPageStore, ids: TodayNodeId[]) {
+    this.multiSelecting = true;
+    this.selectBlocks(store, ids);
   }
 
   /** The scroll surface: owns focus, keys and clipboard while blocks are selected. */

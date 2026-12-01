@@ -7170,6 +7170,7 @@
   "today.convertSubmit": "开始任务",
   "today.convertToTask": "转换为任务",
   "today.moveToToday": "移到今天",
+  "today.movedToToday": "已移到今天",
   "today.openDay": "单独查看 {{date}}",
   "today.zoomGone": "这个节点已被删除。",
   "today.zoomOut": "返回上一级",

@@ -7142,6 +7142,7 @@
   "today.convertSubmit": "Запустить задачу",
   "today.convertToTask": "Преобразовать в задачу",
   "today.moveToToday": "Перенести на сегодня",
+  "today.movedToToday": "Перенесено на сегодня",
   "today.openDay": "Открыть только {{date}}",
   "today.zoomGone": "Этот узел был удалён.",
   "today.zoomOut": "Назад к родительскому узлу",

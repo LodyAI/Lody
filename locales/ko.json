@@ -7161,6 +7161,7 @@
   "today.convertSubmit": "작업 시작",
   "today.convertToTask": "작업으로 변환",
   "today.moveToToday": "오늘로 이동",
+  "today.movedToToday": "오늘로 이동했습니다",
   "today.openDay": "{{date}}만 단독으로 열기",
   "today.zoomGone": "이 노드가 삭제되었습니다.",
   "today.zoomOut": "상위 노드로 이동",

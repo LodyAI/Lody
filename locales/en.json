@@ -7170,6 +7170,7 @@
   "today.convertSubmit": "Start task",
   "today.convertToTask": "Convert to task",
   "today.moveToToday": "Move to today",
+  "today.movedToToday": "Moved to today",
   "today.openDay": "Open {{date}} alone",
   "today.zoomGone": "This node was deleted.",
   "today.zoomOut": "Back to the parent",

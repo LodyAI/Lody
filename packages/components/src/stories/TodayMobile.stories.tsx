@@ -1,3 +1,5 @@
+import { Toast } from '@lody/ui';
+import { toastManager } from '@/lib/toast';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -330,6 +332,7 @@ function TodayMobileDemoInner() {
   useEffect(() => {
     const created = new TodayEditorController(cache);
     created.mobile = true;
+    created.today = TODAY;
     created.workspaceId = 'demo-workspace';
     created.onOpenSession = () => {};
     created.onOpenMember = (next) => setMemberId(next);
@@ -368,6 +371,7 @@ function TodayMobileDemoInner() {
 
   return (
     <TodayMobileContext.Provider value={true}>
+      <Toast.Provider manager={toastManager} />
       <TodayEditorContext.Provider value={controller}>
         <TodayMembersContext.Provider value={MEMBERS_BY_ID}>
           <div
