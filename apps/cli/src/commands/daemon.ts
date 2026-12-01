@@ -403,7 +403,9 @@ export const daemonCommand = new Command('daemon')
       .description('Restart the lody daemon (stop if running, then start)')
       .allowUnknownOption(true)
       .action(async (_options: unknown, cmd: Command) => {
-        const passthroughArgs = cmd.args;
+        // Without explicit arguments, reproduce the running daemon's own start arguments.
+        const passthroughArgs =
+          cmd.args.length > 0 ? cmd.args : (readPidFileRecord()?.startArgs ?? []);
 
         captureDaemonEvent('daemon_restart_requested');
         const runningProbeHealth = await fetchLocalProbeHealth();

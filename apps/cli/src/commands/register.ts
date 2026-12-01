@@ -125,6 +125,12 @@ const commands = [
     load: async () => (await import('./github')).githubCommand,
   },
   {
+    name: 'upgrade',
+    description: 'Upgrade the lody CLI and restart a running daemon on the new version',
+    usage: '[options]',
+    load: async () => (await import('./upgrade')).upgradeCommand,
+  },
+  {
     name: 'daemon',
     description: 'Run lody as a background daemon service',
     usage: '[options] [command]',

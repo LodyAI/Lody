@@ -261,6 +261,51 @@ export const daemonUpdateStatusCommand = new Command('update-status')
     console.log(JSON.stringify(await readManagedOperation(options.requestId)));
   });
 
+export type ManagedDaemonUpgradeRequest = {
+  targetVersion: string;
+  channel: string;
+  immediate?: boolean;
+  allowChannelChange?: boolean;
+  allowDowngrade?: boolean;
+};
+
+/**
+ * Ask the running managed daemon to prepare and switch to a release. Resolves
+ * with the accepted request id once preparation finished; the switch outcome is
+ * read from the durable operation record.
+ */
+export async function requestManagedDaemonUpgrade(
+  options: ManagedDaemonUpgradeRequest,
+  requestId: string = randomUUID()
+): Promise<string> {
+  const record = readPidFileRecord();
+  if (!record) throw new Error('Managed daemon is not running');
+  const { ManagedDaemonUpgradeOptionsSchema } = await import('@lody/shared');
+  const upgrade = ManagedDaemonUpgradeOptionsSchema.parse({
+    protocol: 1,
+    channel: options.channel,
+    switchPolicy: options.immediate ? 'immediate' : 'when-idle',
+    confirmChannelChange: !!options.allowChannelChange,
+    confirmDowngrade: !!options.allowDowngrade,
+  });
+  const result = await requestLocalCliHostUpgrade({
+    instanceId: record.instanceId,
+    token: record.controlToken,
+    expectedPid: record.pid,
+    expectedMode: 'daemon',
+    requestId,
+    targetVersion:
+      options.targetVersion === 'latest' && options.channel !== 'stable'
+        ? options.channel
+        : options.targetVersion,
+    upgrade,
+    timeoutMs: 11 * 60_000,
+  });
+  if (!result.ok)
+    throw new Error(`Update outcome may be unconfirmed (${requestId}): ${result.error}`);
+  return requestId;
+}
+
 export const daemonUpgradeCommand = new Command('upgrade')
   .description('Prepare a checksummed managed daemon update; wait for idle by default')
   .option('--target-version <version>', 'Exact version or latest', 'latest')
@@ -268,42 +313,9 @@ export const daemonUpgradeCommand = new Command('upgrade')
   .option('--immediate', 'Interrupt running tasks after preparation')
   .option('--allow-channel-change', 'Confirm switching the installed channel')
   .option('--allow-downgrade', 'Confirm installing an older compatible version')
-  .action(
-    async (options: {
-      targetVersion: string;
-      channel: string;
-      immediate?: boolean;
-      allowChannelChange?: boolean;
-      allowDowngrade?: boolean;
-    }) => {
-      const record = readPidFileRecord();
-      if (!record) throw new Error('Managed daemon is not running');
-      const { ManagedDaemonUpgradeOptionsSchema } = await import('@lody/shared');
-      const upgrade = ManagedDaemonUpgradeOptionsSchema.parse({
-        protocol: 1,
-        channel: options.channel,
-        switchPolicy: options.immediate ? 'immediate' : 'when-idle',
-        confirmChannelChange: !!options.allowChannelChange,
-        confirmDowngrade: !!options.allowDowngrade,
-      });
-      const requestId = randomUUID();
-      const result = await requestLocalCliHostUpgrade({
-        instanceId: record.instanceId,
-        token: record.controlToken,
-        expectedPid: record.pid,
-        expectedMode: 'daemon',
-        requestId,
-        targetVersion:
-          options.targetVersion === 'latest' && options.channel !== 'stable'
-            ? options.channel
-            : options.targetVersion,
-        upgrade,
-        timeoutMs: 11 * 60_000,
-      });
-      if (!result.ok)
-        throw new Error(`Update outcome may be unconfirmed (${requestId}): ${result.error}`);
-      console.log(
-        `Update prepared and queued: ${requestId}. Use daemon update-status --request-id ${requestId} to observe the actual outcome.`
-      );
-    }
-  );
+  .action(async (options: ManagedDaemonUpgradeRequest) => {
+    const requestId = await requestManagedDaemonUpgrade(options);
+    console.log(
+      `Update prepared and queued: ${requestId}. Use daemon update-status --request-id ${requestId} to observe the actual outcome.`
+    );
+  });
