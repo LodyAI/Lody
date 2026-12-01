@@ -214,11 +214,13 @@ const DemoConvertDialog: TodayConvertDialogComponent = ({
   prompt,
   onOpenChange,
   onAccepted,
+  onPresented,
 }) => (
   <ConvertDialogPreview
     open={open}
     prompt={prompt}
     onOpenChange={onOpenChange}
+    onPresented={onPresented}
     onStart={() => {
       onAccepted('demo-running' as SessionId);
       onOpenChange(false);

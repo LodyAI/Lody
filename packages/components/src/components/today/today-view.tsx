@@ -1303,6 +1303,7 @@ export type TodayConvertDialogComponent = ComponentType<{
   promptWithAncestors?: string | null;
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 }>;
 
 /**
@@ -1416,6 +1417,7 @@ export function TodayNodeActions(props: {
         open={converting !== null}
         prompt={converting?.prompt ?? ''}
         promptWithAncestors={converting?.promptWithAncestors ?? null}
+        onPresented={() => controller?.deactivate()}
         onOpenChange={(open) => {
           if (!open) {
             setConverting(null);
