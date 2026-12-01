@@ -9,7 +9,9 @@ import {
   collectRedirectOrigins,
   evaluateAuthRequest,
   injectSmokeProbeHtml,
+  isTransientCocoaPodsError,
   parseSmokeCliArgs,
+  runWithTransientRetry,
   selectIosSimulatorTarget,
   startSmokeStubServer,
 } from './native-startup-smoke-lib.mjs';
@@ -256,4 +258,110 @@ test('startSmokeStubServer resetScenario verifies revoked bearer token send and 
   } finally {
     await stub.close();
   }
+});
+
+test('isTransientCocoaPodsError matches transient curl/CDN download failures and rejects config/404 errors', () => {
+  assert.equal(
+    isTransientCocoaPodsError(
+      '[!] Error installing IONFilesystemLib\n[!] /usr/bin/curl -f -L -o /tmp/file.zip https://github.com/ionic-team/ion-ios-filesystem/releases/download/1.0.0/IONFilesystemLib.zip\ncurl: (56) The requested URL returned error: 618'
+    ),
+    true
+  );
+  assert.equal(isTransientCocoaPodsError('curl: (22) The requested URL returned error: 503'), true);
+  assert.equal(
+    isTransientCocoaPodsError("CDN: trunk URL couldn't be downloaded: https://cdn.cocoapods.org/"),
+    true
+  );
+  assert.equal(
+    isTransientCocoaPodsError('curl: (28) Operation timed out after 30001 milliseconds'),
+    true
+  );
+  assert.equal(
+    isTransientCocoaPodsError('curl: (22) The requested URL returned error: 404'),
+    false
+  );
+  assert.equal(
+    isTransientCocoaPodsError(
+      '[!] CocoaPods could not find compatible versions for pod "Capacitor"'
+    ),
+    false
+  );
+  assert.equal(
+    isTransientCocoaPodsError('[!] Invalid `Podfile` file: syntax error, unexpected end'),
+    false
+  );
+  assert.equal(isTransientCocoaPodsError(''), false);
+});
+
+test('runWithTransientRetry retries bounded transient CocoaPods errors and succeeds once recovered', async () => {
+  const attempts = [];
+  const delays = [];
+  const result = await runWithTransientRetry(
+    async (attempt) => {
+      attempts.push(attempt);
+      if (attempt < 3) {
+        return {
+          status: 1,
+          output: 'curl: (56) The requested URL returned error: 618',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      }
+      return { status: 0, output: 'Sync finished', error: null };
+    },
+    {
+      maxRetries: 2,
+      baseDelayMs: 3_000,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    }
+  );
+  assert.equal(result.status, 0);
+  assert.deepEqual(attempts, [1, 2, 3]);
+  assert.deepEqual(delays, [3_000, 6_000]);
+});
+
+test('runWithTransientRetry does not retry non-transient errors and stops after maxRetries', async () => {
+  const nonTransientAttempts = [];
+  await assert.rejects(
+    runWithTransientRetry(
+      async (attempt) => {
+        nonTransientAttempts.push(attempt);
+        return {
+          status: 1,
+          output: '[!] Invalid `Podfile` file: syntax error',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      },
+      {
+        maxRetries: 2,
+        sleep: async () => {},
+      }
+    ),
+    /cap sync ios exited with code 1/
+  );
+  assert.deepEqual(nonTransientAttempts, [1]);
+
+  const exhaustedAttempts = [];
+  await assert.rejects(
+    runWithTransientRetry(
+      async (attempt) => {
+        exhaustedAttempts.push(attempt);
+        return {
+          status: 1,
+          output: 'curl: (56) The requested URL returned error: 618',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      },
+      {
+        maxRetries: 2,
+        sleep: async () => {},
+      }
+    ),
+    /cap sync ios exited with code 1/
+  );
+  assert.deepEqual(exhaustedAttempts, [1, 2, 3]);
 });

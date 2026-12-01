@@ -7,7 +7,7 @@
  * boot + Better Auth session probe converge cleanly to /login with zero
  * uncaught errors or unhandled promise rejections.
  */
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -28,7 +28,9 @@ import {
   buildSmokeProbeScript,
   collectRedirectOrigins,
   injectSmokeProbeHtml,
+  isTransientCocoaPodsError,
   parseSmokeCliArgs,
+  runWithTransientRetry,
   selectIosSimulatorTarget,
   startSmokeStubServer,
 } from './native-startup-smoke-lib.mjs';
@@ -50,6 +52,35 @@ function runInherited(command, args, options = {}) {
   if (result.status !== 0) {
     throw new Error(`${command} ${args.join(' ')} exited with code ${result.status}`);
   }
+}
+
+function runStreamingCapture(command, args, options = {}) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const child = spawn(command, args, {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      ...options,
+    });
+    child.stdout?.on('data', (chunk) => {
+      process.stdout.write(chunk);
+      chunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      process.stderr.write(chunk);
+      chunks.push(chunk);
+    });
+    child.once('error', (error) => {
+      resolve({ status: null, output: Buffer.concat(chunks).toString('utf8'), error });
+    });
+    child.once('close', (status, signal) => {
+      resolve({
+        status,
+        output: Buffer.concat(chunks).toString('utf8'),
+        error: null,
+        errorMessage: `${command} ${args.join(' ')} exited with ${status === null ? `signal ${signal}` : `code ${status}`}`,
+      });
+    });
+  });
 }
 
 function runCapture(command, args, options = {}) {
@@ -122,12 +153,28 @@ async function main() {
         }
       }
       console.log('[ios-simulator-smoke] Syncing Capacitor iOS project...');
-      runInherited(
-        process.execPath,
-        ['./node_modules/@capacitor/cli/bin/capacitor', 'sync', 'ios'],
+      await runWithTransientRetry(
+        () =>
+          runStreamingCapture(
+            process.execPath,
+            ['./node_modules/@capacitor/cli/bin/capacitor', 'sync', 'ios'],
+            {
+              cwd: APP_DIR,
+              env: buildEnv,
+            }
+          ),
         {
-          cwd: APP_DIR,
-          env: buildEnv,
+          maxRetries: 2,
+          baseDelayMs: 3_000,
+          isRetryable: isTransientCocoaPodsError,
+          onRetry: ({ attempt, maxRetries, delayMs }) => {
+            for (const snapshot of podfileSnapshots) {
+              writeFileSync(snapshot.abs, snapshot.content);
+            }
+            console.warn(
+              `[ios-simulator-smoke] Transient CocoaPods/network error during cap sync ios; retrying (${attempt}/${maxRetries}) in ${delayMs}ms...`
+            );
+          },
         }
       );
     }

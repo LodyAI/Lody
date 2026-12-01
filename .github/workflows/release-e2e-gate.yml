@@ -231,6 +231,14 @@ jobs:
           set -euo pipefail
           command -v pod >/dev/null 2>&1 || brew install cocoapods
 
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
+
       - name: Run iOS Simulator startup smoke test
         shell: bash
         run: |
@@ -706,6 +714,15 @@ jobs:
           unzip -q -o "${RUNNER_TEMP}/convex-local-backend.zip" -d "${CONVEX_DIR}"
           chmod +x "${CONVEX_DIR}/convex-local-backend"
           rm -f "${RUNNER_TEMP}/convex-local-backend.zip"
+
+      - name: Cache CocoaPods
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
 
       - name: Checkout self-host E2E harness (read-only deploy key)
         if: vars.SELFHOST_E2E_ENABLED == 'true'
