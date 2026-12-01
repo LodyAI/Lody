@@ -4589,7 +4589,7 @@ export function LoroAppSidebar({
   const handleInviteClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
-    openSettings('account');
+    openSettings('workspace');
   }, [closeMobileDrawer, openSettings, workspaceSlug]);
 
   const handleLinkRepoClicked = useCallback(() => {

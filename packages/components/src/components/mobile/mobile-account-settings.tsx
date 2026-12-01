@@ -366,6 +366,7 @@ const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
 export function MobileAccountSettings({
   surface = 'account',
+  encryptedWorkspace = false,
   currentUser,
   organization,
   role,
@@ -1147,23 +1148,33 @@ export function MobileAccountSettings({
               {role !== 'owner' && (
                 <MobileSettingsRow
                   label={t('workspace.danger.leaveWorkspace.title')}
-                  helper={t('workspace.danger.leaveWorkspace.description')}
+                  helper={t(
+                    encryptedWorkspace
+                      ? 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+                      : 'workspace.danger.leaveWorkspace.description'
+                  )}
                   stack
                 >
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    xstyle={styles.destructiveOutline}
-                    onClick={() => setLeaveDialogOpen(true)}
-                  >
-                    {t('workspace.danger.leaveWorkspace.button')}
-                  </Button>
+                  {encryptedWorkspace ? null : (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      xstyle={styles.destructiveOutline}
+                      onClick={() => setLeaveDialogOpen(true)}
+                    >
+                      {t('workspace.danger.leaveWorkspace.button')}
+                    </Button>
+                  )}
                 </MobileSettingsRow>
               )}
               {role === 'owner' && (
                 <MobileSettingsRow
                   label={t('workspace.danger.deleteWorkspace.title')}
-                  helper={t('workspace.danger.deleteWorkspace.description')}
+                  helper={t(
+                    encryptedWorkspace
+                      ? 'workspace.danger.deleteWorkspace.encryptedDescription'
+                      : 'workspace.danger.deleteWorkspace.description'
+                  )}
                   stack
                 >
                   <Button

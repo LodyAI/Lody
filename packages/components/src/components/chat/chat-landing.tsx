@@ -7640,47 +7640,94 @@ function WorkspaceChatLanding({
                The mobile app can't run agents itself — and the phone never
                opens the download page: both CTAs hand the command/link to the
                computer via share sheet or clipboard instead. */
-            onboarding: {
-              title: t('chat.mobileHome.onboarding.title', 'Connect a machine to start'),
-              description: t(
-                'chat.mobileHome.onboarding.description',
-                'Agents run on a computer you own — this app is mission control.'
-              ),
-              commandHeading: t(
-                'chat.mobileHome.onboarding.commandHeading',
-                'One command — macOS / Linux'
-              ),
-              command: buildDaemonInstallCommands().command,
-              commandHint: t(
-                'chat.mobileHome.onboarding.commandHint',
-                'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.'
-              ),
-              copyCommandLabel: t('chat.mobileHome.onboarding.copyCommand', 'Copy command'),
-              shareCommandLabel: t('chat.mobileHome.onboarding.shareCommand', 'Send to computer'),
-              desktopHeading: t('chat.mobileHome.onboarding.desktopHeading', 'Or on your computer'),
-              desktopHint: t(
-                'chat.mobileHome.onboarding.desktopHint',
-                'Install the desktop app and sign in — it starts the agent runtime automatically.'
-              ),
-              shareDownloadLabel: t('chat.mobileHome.onboarding.shareDownload', 'Send to computer'),
-              copyDownloadLabel: t('chat.mobileHome.onboarding.copyDownload', 'Copy download link'),
-              nextStepsHeading: t(
-                'chat.mobileHome.onboarding.nextStepsHeading',
-                'Once a machine is online'
-              ),
-              nextStepMachine: t(
-                'chat.mobileHome.onboarding.nextStepMachine',
-                'It shows up in this workspace automatically.'
-              ),
-              nextStepProject: t(
-                'chat.mobileHome.onboarding.nextStepProject',
-                'Add a project folder on it from Projects → +.'
-              ),
-              nextStepAgent: t(
-                'chat.mobileHome.onboarding.nextStepAgent',
-                'Pick an agent in Settings → Agents, then send your first task.'
-              ),
-            },
+            onboarding: isE2eeWorkspace
+              ? {
+                  title: t('e2ee.remoteMachine.title', 'Remote machine pairing'),
+                  description: t(
+                    'e2ee.remoteMachine.description',
+                    'Connect a machine to this encrypted workspace. Run the command only on the machine you intend to authorize.'
+                  ),
+                  commandHeading: t(
+                    'e2ee.remoteMachine.disclosure',
+                    'Connect a remote server or CLI machine'
+                  ),
+                  commandHint: t(
+                    'e2ee.remoteMachine.commandHelp',
+                    'Expires in 10 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
+                  ),
+                  encryptedActionLabel: e2eeRemoteMachinePairingRuntime
+                    ? t('e2ee.remoteMachine.create', 'Create connection command')
+                    : t('settings.tabs.workspaceGeneral', 'General'),
+                  nextStepsHeading: t(
+                    'chat.mobileHome.onboarding.nextStepsHeading',
+                    'Once a machine is online'
+                  ),
+                  nextStepMachine: t(
+                    'e2ee.remoteMachine.status.ready',
+                    'Paired. The machine verified approval and installed the current workspace key.'
+                  ),
+                  nextStepProject: t(
+                    'chat.mobileHome.onboarding.nextStepProject',
+                    'Add a project folder on it from Projects → +.'
+                  ),
+                  nextStepAgent: t(
+                    'chat.mobileHome.onboarding.nextStepAgent',
+                    'Pick an agent in Settings → Agents, then send your first task.'
+                  ),
+                }
+              : {
+                  title: t('chat.mobileHome.onboarding.title', 'Connect a machine to start'),
+                  description: t(
+                    'chat.mobileHome.onboarding.description',
+                    'Agents run on a computer you own — this app is mission control.'
+                  ),
+                  commandHeading: t(
+                    'chat.mobileHome.onboarding.commandHeading',
+                    'One command — macOS / Linux'
+                  ),
+                  command: buildDaemonInstallCommands().command,
+                  commandHint: t(
+                    'chat.mobileHome.onboarding.commandHint',
+                    'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.'
+                  ),
+                  copyCommandLabel: t('chat.mobileHome.onboarding.copyCommand', 'Copy command'),
+                  shareCommandLabel: t(
+                    'chat.mobileHome.onboarding.shareCommand',
+                    'Send to computer'
+                  ),
+                  desktopHeading: t(
+                    'chat.mobileHome.onboarding.desktopHeading',
+                    'Or on your computer'
+                  ),
+                  desktopHint: t(
+                    'chat.mobileHome.onboarding.desktopHint',
+                    'Install the desktop app and sign in — it starts the agent runtime automatically.'
+                  ),
+                  shareDownloadLabel: t(
+                    'chat.mobileHome.onboarding.shareDownload',
+                    'Send to computer'
+                  ),
+                  copyDownloadLabel: t(
+                    'chat.mobileHome.onboarding.copyDownload',
+                    'Copy download link'
+                  ),
+                  nextStepsHeading: t(
+                    'chat.mobileHome.onboarding.nextStepsHeading',
+                    'Once a machine is online'
+                  ),
+                  nextStepMachine: t(
+                    'chat.mobileHome.onboarding.nextStepMachine',
+                    'It shows up in this workspace automatically.'
+                  ),
+                  nextStepProject: t(
+                    'chat.mobileHome.onboarding.nextStepProject',
+                    'Add a project folder on it from Projects → +.'
+                  ),
+                  nextStepAgent: t(
+                    'chat.mobileHome.onboarding.nextStepAgent',
+                    'Pick an agent in Settings → Agents, then send your first task.'
+                  ),
+                },
           }}
           onWorkspaceMenuOpen={
             multiWorkspaceAvailable ? () => setMobileWorkspaceSheetOpen(true) : undefined
@@ -7742,6 +7789,20 @@ function WorkspaceChatLanding({
           /* The localized download URL is the payload the guide's share/copy
              actions hand to the user's computer — the phone never opens it. */
           onboardingDownloadUrl={getDownloadPageUrl(i18n.resolvedLanguage ?? i18n.language)}
+          onOnboardingConnectMachine={
+            isE2eeWorkspace
+              ? () => {
+                  if (e2eeRemoteMachinePairingRuntime) {
+                    setE2eeMachinePairingDialogOpen(true);
+                  } else {
+                    void navigate({
+                      to: '/$workspaceName/settings/workspace',
+                      params: { workspaceName: workspaceSlug },
+                    });
+                  }
+                }
+              : undefined
+          }
         />
         {multiWorkspaceAvailable ? (
           <>
@@ -7763,7 +7824,7 @@ function WorkspaceChatLanding({
               }}
               onInviteMembers={() => {
                 void navigate({
-                  to: '/$workspaceName/settings/account',
+                  to: '/$workspaceName/settings/workspace',
                   params: { workspaceName: workspaceSlug },
                 });
               }}

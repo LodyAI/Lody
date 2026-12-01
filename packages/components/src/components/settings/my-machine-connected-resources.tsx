@@ -1,7 +1,9 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { E2eeMachineSharingSettings } from './e2ee/machine-sharing-settings';
 import { useTranslation } from 'react-i18next';
 import { Bot, Folder, Plus, Trash2 } from 'lucide-react';
@@ -195,6 +197,8 @@ function MachineConnectedResourcesContent({
   onRemoveFolder?: (row: ProjectSettingsRow) => void;
 }) {
   const { t } = useTranslation();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
 
   const foldersAction =
     !readOnly && onAddFolder ? (
@@ -227,7 +231,7 @@ function MachineConnectedResourcesContent({
           <div {...stylex.props(styles.truncate, styles.name)}>{project.name}</div>
           <div {...stylex.props(styles.truncate, styles.path)}>{project.rootPath}</div>
         </div>
-        {!readOnly && adminRow && onSharedWithTeamChange ? (
+        {!readOnly && adminRow && legacyQueriesEnabled && onSharedWithTeamChange ? (
           <>
             <span {...stylex.props(styles.access)}>
               {t('workspace.projects.shareToggle', 'Share project with team')}
@@ -254,11 +258,27 @@ function MachineConnectedResourcesContent({
             ) : null}
           </>
         ) : (
-          <span {...stylex.props(styles.access)}>
-            {project.sharedWithTeam
-              ? t('workspace.machines.shared', 'Shared')
-              : t('workspace.machines.private', 'Private')}
-          </span>
+          <>
+            {legacyQueriesEnabled ? (
+              <span {...stylex.props(styles.access)}>
+                {project.sharedWithTeam
+                  ? t('workspace.machines.shared', 'Shared')
+                  : t('workspace.machines.private', 'Private')}
+              </span>
+            ) : null}
+            {!readOnly && adminRow && onRemoveFolder ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="small"
+                icon
+                aria-label={t('settings.machines.unlinkFolder', 'Remove folder')}
+                onClick={() => onRemoveFolder(adminRow)}
+              >
+                <Trash2 aria-hidden {...stylex.props(styles.actionIcon)} />
+              </Button>
+            ) : null}
+          </>
         )}
       </div>
     );

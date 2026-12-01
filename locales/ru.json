@@ -4488,6 +4488,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "Вы успешно вышли из рабочего пространства",
   "workspace.danger.leaveWorkspace.title": "Покинуть рабочее пространство",
   "workspace.danger.leaveWorkspace.encryptedDescription": "После выхода ваши устройства больше не смогут расшифровывать новое содержимое в этом рабочем пространстве.",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "Чтобы покинуть зашифрованное рабочее пространство, попросите владельца или администратора удалить вас в настройках шифрования.",
   "workspace.danger.title": "Опасная зона",
   "workspace.delete": "Удалить",
   "workspace.info.name": "Название рабочего пространства",

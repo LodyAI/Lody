@@ -1443,6 +1443,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requesterUserId: string,
     operation: RemoteAutomationOperation
   ): Promise<RemoteAutomationResult> => {
+    if (deps.protectedContent) {
+      throw new Error('Remote automation control is not supported in encrypted workspaces.');
+    }
     if ((await resolveMachineTargetPlane(machineId)) === 'local')
       throw new Error('Remote automation control cannot target the local machine.');
     if (
@@ -2522,16 +2525,22 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error('Local Machine RPC is not available.');
     }
     const supportsSorbetRpc = machineSupportsProtocolCapability(
-      { protocolCapabilities }, MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc, SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetCredentials
-      : supportsSorbetRpc ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc : 'sorbetCredentialsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetCredentialsRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        supportsSorbetRpc && !local ? SORBET_REMOTE_RPC_PROTOCOL_VERSION : SORBET_CREDENTIALS_PROTOCOL_VERSION
+        supportsSorbetRpc && !local
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : SORBET_CREDENTIALS_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet credentials are unsupported on this machine.');
@@ -2586,19 +2595,25 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error('Local Machine RPC is not available.');
     }
     const supportsSorbetRpc = machineSupportsProtocolCapability(
-      { protocolCapabilities }, MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc, SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
-      : supportsSorbetRpc ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc : 'sorbetProvidersRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetProvidersRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
         // Editing an endpoint arrived later than the rest of the catalog.
-        !local && supportsSorbetRpc ? SORBET_REMOTE_RPC_PROTOCOL_VERSION : request.method === 'sorbet/providers-update'
-          ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-          : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
+        !local && supportsSorbetRpc
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : request.method === 'sorbet/providers-update'
+            ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+            : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
@@ -2640,16 +2655,22 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error('Local Machine RPC is not available.');
     }
     const supportsSorbetRpc = machineSupportsProtocolCapability(
-      { protocolCapabilities }, MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc, SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
-      : supportsSorbetRpc ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc : 'sorbetHostSettingsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetHostSettingsRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        supportsSorbetRpc && !local ? SORBET_REMOTE_RPC_PROTOCOL_VERSION : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+        supportsSorbetRpc && !local
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet Host settings are unsupported on this machine.');

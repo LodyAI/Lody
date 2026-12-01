@@ -4489,6 +4489,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "You have left the workspace successfully",
   "workspace.danger.leaveWorkspace.title": "Leave Workspace",
   "workspace.danger.leaveWorkspace.encryptedDescription": "After leaving, your devices can no longer decrypt new content in this workspace.",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "To leave an encrypted workspace, ask a workspace owner or admin to remove you from Encryption Settings.",
   "workspace.danger.title": "Danger Zone",
   "workspace.delete": "Delete",
   "workspace.info.name": "Workspace Name",

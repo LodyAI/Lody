@@ -113,6 +113,7 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -2717,11 +2718,13 @@ export function ProjectShareControl({
   readonly onOpenMachineSettings?: (machineId: MachineId) => void;
 }) {
   const { t } = useTranslation();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   // Sharing is a cloud team surface; hide the control entirely on the local
-  // (open-source) platform instead of rendering a permanently disabled switch.
+  // (open-source) platform or encrypted workspaces (which use E2EE machine sharing).
   const teamSharingAvailable = useAppCapability('teamSharing');
 
-  if (!teamSharingAvailable) {
+  if (!teamSharingAvailable || !legacyQueriesEnabled) {
     return null;
   }
 

@@ -4488,6 +4488,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "Has abandonado el espacio de trabajo correctamente",
   "workspace.danger.leaveWorkspace.title": "Abandonar espacio de trabajo",
   "workspace.danger.leaveWorkspace.encryptedDescription": "Después de abandonarlo, tus dispositivos ya no podrán descifrar contenido nuevo en este espacio de trabajo.",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "Para salir de un espacio de trabajo cifrado, pide a un propietario o administrador que te elimine desde la configuración de cifrado.",
   "workspace.danger.title": "Zona de peligro",
   "workspace.delete": "Eliminar",
   "workspace.info.name": "Nombre del espacio de trabajo",
