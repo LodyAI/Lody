@@ -262,6 +262,11 @@ const styles = stylex.create({
   editable: { outline: 'none', cursor: 'text' },
   handle: { cursor: 'pointer', touchAction: 'none' },
   blockSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)` },
+  blockSelectedMobile: {
+    boxShadow: `-8px 0 0 0 color-mix(in srgb, ${colors.accent} 14%, transparent), 8px 0 0 0 color-mix(in srgb, ${colors.accent} 14%, transparent)`,
+  },
+  selectMarkOn: { color: colors.onAccent, fill: colors.accent, flexShrink: 0 },
+  selectMarkOff: { color: colors.tertiaryLabel, flexShrink: 0 },
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
   sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: '20px', paddingBottom: space[1] },
@@ -835,6 +840,7 @@ const TodayRow = memo(function TodayRow(props: {
           styles.rowMobile,
           title && styles.rowTitle,
           selected && styles.blockSelected,
+          selected && styles.blockSelectedMobile,
           selected && props.joinsPrevious && styles.joinTop,
           selected && props.joinsNext && styles.joinBottom
         )}
@@ -935,9 +941,9 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {selected ? (
-              <CheckCircle2 size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              <CheckCircle2 size={18} {...stylex.props(styles.selectMarkOn)} />
             ) : (
-              <Circle size={16} style={{ color: 'var(--muted-foreground)', flexShrink: 0 }} />
+              <Circle size={18} strokeWidth={1.5} {...stylex.props(styles.selectMarkOff)} />
             )}
           </button>
         ) : parent && node ? (
