@@ -2168,6 +2168,7 @@ const RemoteBootstrapData = z
     signingPublicKey: z.string().regex(/^[0-9a-f]{64}$/),
     machineId: z.string().min(1).max(128),
     deploymentUrl: z.string().url(),
+    ingressUrl: z.string().url().optional(),
   })
   .strict();
 const RemoteBootstrap = RemoteBootstrapData.extend({
@@ -2183,6 +2184,7 @@ const remoteBootstrapBytes = (value: z.infer<typeof RemoteBootstrapData>) =>
       value.signingPublicKey,
       value.machineId,
       value.deploymentUrl,
+      ...(value.ingressUrl !== undefined ? [value.ingressUrl] : []),
     ])
   );
 function withMachineBootstrapLease<A>(
