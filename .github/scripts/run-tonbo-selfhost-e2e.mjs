@@ -1,6 +1,10 @@
 import { pathToFileURL } from 'node:url';
 
 const PUBLIC_LINE_PREFIXES = ['[selfhost-e2e] ', '[tonbo-e2e] '];
+const GATE_SCRIPT_PATHS = new Set([
+  '/workspace/bootstrap-selfhost-gate.sh',
+  '/workspace/run-selfhost-e2e.sh',
+]);
 
 export function filterPublicOutputLines(rawOutput) {
   if (!rawOutput) return [];
@@ -10,60 +14,61 @@ export function filterPublicOutputLines(rawOutput) {
     .filter((line) => PUBLIC_LINE_PREFIXES.some((prefix) => line.startsWith(prefix)));
 }
 
+export function isGateProcess(proc) {
+  return (
+    proc?.state === 'running' &&
+    Array.isArray(proc?.argv_preview) &&
+    GATE_SCRIPT_PATHS.has(proc.argv_preview[0])
+  );
+}
+
+export function getProcessTier(proc) {
+  if (!Array.isArray(proc?.argv_preview)) return 'nightly';
+  const idx = proc.argv_preview.indexOf('--tier');
+  if (idx >= 0 && typeof proc.argv_preview[idx + 1] === 'string') {
+    return proc.argv_preview[idx + 1];
+  }
+  return 'nightly';
+}
+
 export function buildProcessRequest({
   candidateSha,
-  mode = 'e2e',
-  shardIndex = '1',
-  shardTotal = '3',
+  mode = 'all',
+  tier = 'nightly',
+  shardIndex = '',
+  shardTotal = '',
   suiteLabel,
-  selfhostE2eEnabled,
-  checkElectronChangelog,
   lodyE2eRetry,
-  lodyAuthUrl,
-  lodyAuthSiteUrl,
-  lodyServerUrl,
-  siteUrl,
-  electronUpdateUrl,
   runId,
   serverUrl,
   repository,
   feishuWebhookUrl,
   feishuWebhookSecret,
-  timeoutSeconds,
+  timeoutSeconds = 3600,
 }) {
   if (!/^[0-9a-f]{40}$/iu.test(candidateSha || '')) {
     throw new Error('CANDIDATE_SHA must be a 40-char git commit SHA');
   }
-  if (mode !== 'e2e' && mode !== 'cloud' && mode !== 'full-gate') {
-    throw new Error(`SELFHOST_MODE must be "e2e", "cloud", or "full-gate" (got ${mode})`);
+  if (mode !== 'all' && mode !== 'e2e' && mode !== 'cloud') {
+    throw new Error(`SELFHOST_MODE must be "all", "e2e", or "cloud" (got ${mode})`);
   }
-  const isFullGate = mode === 'full-gate';
-  const effectiveTimeout = timeoutSeconds ?? (isFullGate ? 5100 : 3300);
+  if (tier !== 'production' && tier !== 'staging' && tier !== 'nightly') {
+    throw new Error(`TONBO_TIER must be "production", "staging", or "nightly" (got ${tier})`);
+  }
   const env = {
     CANDIDATE_SHA: candidateSha,
     SELFHOST_MODE: mode,
-    SHARD_INDEX: String(shardIndex),
-    SHARD_TOTAL: String(shardTotal),
     SELFHOST_SUITE_LABEL:
       suiteLabel ||
-      (isFullGate
-        ? 'linux-gate'
+      (mode === 'all'
+        ? 'selfhost-tonbo-gate'
         : mode === 'cloud'
           ? 'selfhost-cloud'
-          : `selfhost-e2e-${shardIndex}of${shardTotal}`),
+          : `selfhost-e2e-${shardIndex || '1'}of${shardTotal || '3'}`),
     LODY_LORO_STREAMS_WS_ENABLED: '1',
-    ...(selfhostE2eEnabled !== undefined
-      ? { SELFHOST_E2E_ENABLED: String(selfhostE2eEnabled) }
-      : {}),
-    ...(checkElectronChangelog !== undefined
-      ? { CHECK_ELECTRON_CHANGELOG: String(checkElectronChangelog) }
-      : {}),
+    ...(shardIndex ? { SHARD_INDEX: String(shardIndex) } : {}),
+    ...(shardTotal ? { SHARD_TOTAL: String(shardTotal) } : {}),
     ...(lodyE2eRetry ? { LODY_E2E_RETRY: String(lodyE2eRetry) } : {}),
-    ...(lodyAuthUrl ? { LODY_AUTH_URL: String(lodyAuthUrl) } : {}),
-    ...(lodyAuthSiteUrl ? { LODY_AUTH_SITE_URL: String(lodyAuthSiteUrl) } : {}),
-    ...(lodyServerUrl ? { LODY_SERVER_URL: String(lodyServerUrl) } : {}),
-    ...(siteUrl ? { SITE_URL: String(siteUrl) } : {}),
-    ...(electronUpdateUrl ? { ELECTRON_UPDATE_URL: String(electronUpdateUrl) } : {}),
     ...(runId ? { GITHUB_RUN_ID: String(runId) } : {}),
     ...(serverUrl ? { GITHUB_SERVER_URL: String(serverUrl) } : {}),
     ...(repository ? { GITHUB_REPOSITORY: String(repository) } : {}),
@@ -71,9 +76,9 @@ export function buildProcessRequest({
     ...(feishuWebhookSecret ? { FEISHU_ALERT_WEBHOOK_SECRET: String(feishuWebhookSecret) } : {}),
   };
   return {
-    command: [isFullGate ? '/workspace/run-linux-gate.sh' : '/workspace/run-selfhost-e2e.sh'],
+    command: ['/workspace/bootstrap-selfhost-gate.sh', '--tier', tier],
     cwd: '/workspace',
-    timeout_seconds: effectiveTimeout,
+    timeout_seconds: timeoutSeconds,
     env,
   };
 }
@@ -81,16 +86,19 @@ export function buildProcessRequest({
 async function waitForIdleMachineSlot({
   baseUrl,
   authHeaders,
-  commandPath,
-  deadline,
+  tier,
+  slotWaitMs,
   slotPollIntervalMs,
   jitterMs,
   fetchImpl,
   sleepImpl,
   log,
 }) {
+  const slotDeadline = Date.now() + slotWaitMs;
+  const preemptedIds = new Set();
   let announced = false;
-  while (Date.now() < deadline) {
+
+  while (Date.now() < slotDeadline) {
     const listRes = await fetchImpl(`${baseUrl}/processes`, { headers: authHeaders });
     if (!listRes.ok) return;
     const payload = await listRes.json();
@@ -99,22 +107,34 @@ async function waitForIdleMachineSlot({
       : Array.isArray(payload)
         ? payload
         : [];
-    const busy = rows.some(
-      (proc) =>
-        proc?.state === 'running' &&
-        Array.isArray(proc?.argv_preview) &&
-        (proc.argv_preview[0] === commandPath ||
-          proc.argv_preview[0] === '/workspace/run-selfhost-e2e.sh' ||
-          proc.argv_preview[0] === '/workspace/run-linux-gate.sh')
-    );
-    if (!busy) return;
+    const activeGates = rows.filter(isGateProcess);
+    if (activeGates.length === 0) return;
+
+    if (tier === 'production') {
+      for (const proc of activeGates) {
+        const procId = proc?.process;
+        if (procId && getProcessTier(proc) !== 'production' && !preemptedIds.has(procId)) {
+          const killRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(procId)}`, {
+            method: 'DELETE',
+            headers: authHeaders,
+          });
+          if (killRes.ok || killRes.status === 404) {
+            preemptedIds.add(procId);
+            log(`[tonbo-e2e] preempted_process process=${procId} for_tier=production`);
+          }
+        }
+      }
+    }
+
     if (!announced) {
-      log('[tonbo-e2e] waiting_for_idle_slot');
+      log(`[tonbo-e2e] waiting_for_idle_slot tier=${tier}`);
       announced = true;
     }
     const jitter = jitterMs > 0 ? Math.floor(Math.random() * jitterMs) : 0;
     await sleepImpl(slotPollIntervalMs + jitter);
   }
+
+  throw new Error(`Timed out after ${Math.round(slotWaitMs / 1000)}s waiting for idle slot`);
 }
 
 export async function runTonboSelfhostE2e({
@@ -123,20 +143,22 @@ export async function runTonboSelfhostE2e({
   apiKey,
   idempotencyKey,
   requestBody,
+  tier = 'nightly',
   pollIntervalMs = 5000,
+  slotWaitMs = 1_800_000,
   slotPollIntervalMs = 10_000,
   slotJitterMs = 5000,
   maxStartAttempts = 5,
   retryBaseDelayMs = 10_000,
-  maxWaitMs = 3_420_000,
+  execMaxWaitMs,
   fetchImpl = fetch,
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   log = console.log,
 }) {
   const baseUrl = `${apiOrigin.replace(/\/+$/u, '')}/v1/machines/${encodeURIComponent(machine)}`;
   const authHeaders = { Authorization: `Bearer ${apiKey}` };
-  const deadline = Date.now() + maxWaitMs;
-  const commandPath = requestBody?.command?.[0] ?? '/workspace/run-selfhost-e2e.sh';
+  const effectiveExecMaxWaitMs =
+    execMaxWaitMs ?? ((requestBody?.timeout_seconds ?? 3600) + 180) * 1000;
 
   let processId = null;
   let record = null;
@@ -169,17 +191,14 @@ export async function runTonboSelfhostE2e({
     await waitForIdleMachineSlot({
       baseUrl,
       authHeaders,
-      commandPath,
-      deadline,
+      tier,
+      slotWaitMs,
       slotPollIntervalMs,
       jitterMs: slotJitterMs,
       fetchImpl,
       sleepImpl,
       log,
     });
-    if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for idle slot on ${machine}`);
-    }
 
     const attemptKey = attempt === 0 ? idempotencyKey : `${idempotencyKey}-r${attempt}`;
     const startRes = await fetchImpl(`${baseUrl}/processes`, {
@@ -209,10 +228,11 @@ export async function runTonboSelfhostE2e({
     }
     outputOffset = 0;
     pendingLine = '';
-    log(`[tonbo-e2e] started machine=${machine} process=${processId}`);
+    log(`[tonbo-e2e] started machine=${machine} tier=${tier} process=${processId}`);
 
+    const execDeadline = Date.now() + effectiveExecMaxWaitMs;
     record = null;
-    while (Date.now() < deadline) {
+    while (Date.now() < execDeadline) {
       const pollRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(processId)}`, {
         headers: authHeaders,
       });
@@ -227,7 +247,7 @@ export async function runTonboSelfhostE2e({
 
     if (!record || record.state !== 'ended') {
       throw new Error(
-        `Tonbo process ${processId} did not finish within ${Math.round(maxWaitMs / 1000)}s`
+        `Tonbo process ${processId} did not finish within ${Math.round(effectiveExecMaxWaitMs / 1000)}s`
       );
     }
 
@@ -268,38 +288,33 @@ async function main() {
   }
   const machine = process.env.TONBO_MACHINE?.trim() || 'lody-cicd';
   const apiOrigin = process.env.TONBO_API_ORIGIN?.trim() || 'https://api.us-east-1.tonbo.sh';
-  const mode = process.env.SELFHOST_MODE?.trim() || 'e2e';
+  const mode = process.env.SELFHOST_MODE?.trim() || 'all';
+  const tier = process.env.TONBO_TIER?.trim() || 'nightly';
   const candidateSha = process.env.CANDIDATE_SHA?.trim() || '';
-  const shardIndex = process.env.SHARD_INDEX?.trim() || '1';
-  const shardTotal = process.env.SHARD_TOTAL?.trim() || '3';
+  const shardIndex = process.env.SHARD_INDEX?.trim() || '';
+  const shardTotal = process.env.SHARD_TOTAL?.trim() || '';
+  const slotWaitSeconds = Number(process.env.TONBO_SLOT_WAIT_SECONDS || '1800');
+  const execTimeoutSeconds = Number(process.env.TONBO_EXEC_TIMEOUT_SECONDS || '3600');
   const runId = process.env.GITHUB_RUN_ID?.trim() || `local-${Date.now()}`;
   const attempt = process.env.GITHUB_RUN_ATTEMPT?.trim() || '1';
-  const idempotencyKey =
-    mode === 'full-gate'
-      ? `lody-linux-gate-${runId}-${attempt}`
-      : mode === 'cloud'
-        ? `lody-cloud-${runId}-${attempt}`
-        : `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
+  const shardSuffix = shardIndex && shardTotal ? `-s${shardIndex}of${shardTotal}` : '';
+  const idempotencyKey = `lody-${tier}-${mode}-${runId}-${attempt}${shardSuffix}`;
 
   const requestBody = buildProcessRequest({
     candidateSha,
     mode,
+    tier,
     shardIndex,
     shardTotal,
     suiteLabel: process.env.SELFHOST_SUITE_LABEL?.trim(),
-    selfhostE2eEnabled: process.env.SELFHOST_E2E_ENABLED?.trim(),
-    checkElectronChangelog: process.env.CHECK_ELECTRON_CHANGELOG?.trim(),
     lodyE2eRetry: process.env.LODY_E2E_RETRY?.trim(),
-    lodyAuthUrl: process.env.LODY_AUTH_URL?.trim(),
-    lodyAuthSiteUrl: process.env.LODY_AUTH_SITE_URL?.trim(),
-    lodyServerUrl: process.env.LODY_SERVER_URL?.trim(),
-    siteUrl: process.env.SITE_URL?.trim(),
-    electronUpdateUrl: process.env.ELECTRON_UPDATE_URL?.trim(),
     runId: process.env.GITHUB_RUN_ID,
     serverUrl: process.env.GITHUB_SERVER_URL,
     repository: process.env.GITHUB_REPOSITORY,
     feishuWebhookUrl: process.env.FEISHU_ALERT_WEBHOOK_URL,
     feishuWebhookSecret: process.env.FEISHU_ALERT_WEBHOOK_SECRET,
+    timeoutSeconds:
+      Number.isFinite(execTimeoutSeconds) && execTimeoutSeconds > 0 ? execTimeoutSeconds : 3600,
   });
 
   const result = await runTonboSelfhostE2e({
@@ -308,7 +323,9 @@ async function main() {
     apiKey,
     idempotencyKey,
     requestBody,
-    maxWaitMs: (requestBody.timeout_seconds + 180) * 1000,
+    tier,
+    slotWaitMs:
+      (Number.isFinite(slotWaitSeconds) && slotWaitSeconds > 0 ? slotWaitSeconds : 1800) * 1000,
   });
   if (!result.ok) process.exit(1);
 }

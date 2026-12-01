@@ -12,60 +12,41 @@ test('filterPublicOutputLines keeps only sanitized selfhost/tonbo status lines',
       'private stack trace /workspace/lody/secret.ts:12',
       '[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed',
       'Authorization: Bearer topsecret',
-      '[tonbo-e2e] sync=2s',
+      '[tonbo-e2e] stage=selfhost-e2e status=passed duration_s=120',
     ].join('\n')
   );
   assert.deepEqual(lines, [
     '[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed',
-    '[tonbo-e2e] sync=2s',
+    '[tonbo-e2e] stage=selfhost-e2e status=passed duration_s=120',
   ]);
 });
 
-test('buildProcessRequest validates 40-char SHA and sets deterministic command', () => {
-  assert.throws(
-    () => buildProcessRequest({ candidateSha: 'not-a-sha', shardIndex: 1, shardTotal: 3 }),
-    /40-char/
-  );
-  const body = buildProcessRequest({
-    candidateSha: 'a'.repeat(40),
-    shardIndex: 2,
-    shardTotal: 3,
-    runId: '12345',
-  });
-  assert.deepEqual(body.command, ['/workspace/run-selfhost-e2e.sh']);
-  assert.equal(body.cwd, '/workspace');
-  assert.equal(body.env.SELFHOST_MODE, 'e2e');
-  assert.equal(body.env.SHARD_INDEX, '2');
-  assert.equal(body.env.SHARD_TOTAL, '3');
-
-  const cloudBody = buildProcessRequest({
-    candidateSha: 'a'.repeat(40),
-    mode: 'cloud',
-    lodyE2eRetry: '1',
-  });
-  assert.equal(cloudBody.env.SELFHOST_MODE, 'cloud');
-  assert.equal(cloudBody.env.SELFHOST_SUITE_LABEL, 'selfhost-cloud');
-  assert.equal(cloudBody.env.LODY_E2E_RETRY, '1');
-
-  const fullGateBody = buildProcessRequest({
-    candidateSha: 'a'.repeat(40),
-    mode: 'full-gate',
-    selfhostE2eEnabled: 'true',
-    checkElectronChangelog: 'true',
-  });
-  assert.deepEqual(fullGateBody.command, ['/workspace/run-linux-gate.sh']);
-  assert.equal(fullGateBody.timeout_seconds, 5100);
-  assert.equal(fullGateBody.env.SELFHOST_MODE, 'full-gate');
-  assert.equal(fullGateBody.env.SELFHOST_E2E_ENABLED, 'true');
-  assert.equal(fullGateBody.env.CHECK_ELECTRON_CHANGELOG, 'true');
-
+test('buildProcessRequest validates SHA, mode, and tier and targets bootstrapper', () => {
+  assert.throws(() => buildProcessRequest({ candidateSha: 'not-a-sha' }), /40-char/);
   assert.throws(
     () => buildProcessRequest({ candidateSha: 'a'.repeat(40), mode: 'invalid' }),
     /SELFHOST_MODE/
   );
+  assert.throws(
+    () => buildProcessRequest({ candidateSha: 'a'.repeat(40), tier: 'invalid' }),
+    /TONBO_TIER/
+  );
+
+  const body = buildProcessRequest({
+    candidateSha: 'a'.repeat(40),
+    mode: 'all',
+    tier: 'production',
+    lodyE2eRetry: '1',
+    timeoutSeconds: 3600,
+  });
+  assert.deepEqual(body.command, ['/workspace/bootstrap-selfhost-gate.sh', '--tier', 'production']);
+  assert.equal(body.cwd, '/workspace');
+  assert.equal(body.timeout_seconds, 3600);
+  assert.equal(body.env.SELFHOST_MODE, 'all');
+  assert.equal(body.env.LODY_E2E_RETRY, '1');
 });
 
-test('runTonboSelfhostE2e starts process, polls until ended, and filters public logs', async () => {
+test('runTonboSelfhostE2e starts process, streams sanitized output, and returns exit status', async () => {
   const logs = [];
   let pollCount = 0;
   const fetchImpl = async (url, init = {}) => {
@@ -100,11 +81,8 @@ test('runTonboSelfhostE2e starts process, polls until ended, and filters public 
     machine: 'lody-cicd',
     apiKey: 'tb_test',
     idempotencyKey: 'key-1',
-    requestBody: buildProcessRequest({
-      candidateSha: 'b'.repeat(40),
-      shardIndex: 1,
-      shardTotal: 3,
-    }),
+    tier: 'nightly',
+    requestBody: buildProcessRequest({ candidateSha: 'b'.repeat(40), tier: 'nightly' }),
     pollIntervalMs: 1,
     sleepImpl: async () => {},
     fetchImpl,
@@ -113,7 +91,7 @@ test('runTonboSelfhostE2e starts process, polls until ended, and filters public 
 
   assert.equal(result.ok, true);
   assert.deepEqual(logs, [
-    '[tonbo-e2e] started machine=lody-cicd process=proc-1',
+    '[tonbo-e2e] started machine=lody-cicd tier=nightly process=proc-1',
     '[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed',
     '[tonbo-e2e] ended process=proc-1 reason=exited exitCode=0',
   ]);
@@ -129,7 +107,13 @@ test('runTonboSelfhostE2e waits for busy slot and retries never_started with new
       listCalls++;
       const rows =
         listCalls === 1
-          ? [{ state: 'running', argv_preview: ['/workspace/run-selfhost-e2e.sh'] }]
+          ? [
+              {
+                process: 'proc-old',
+                state: 'running',
+                argv_preview: ['/workspace/bootstrap-selfhost-gate.sh', '--tier', 'nightly'],
+              },
+            ]
           : [];
       return new Response(JSON.stringify({ data: rows }), { status: 200 });
     }
@@ -171,11 +155,8 @@ test('runTonboSelfhostE2e waits for busy slot and retries never_started with new
     machine: 'lody-cicd',
     apiKey: 'tb_test',
     idempotencyKey: 'key-1',
-    requestBody: buildProcessRequest({
-      candidateSha: 'c'.repeat(40),
-      shardIndex: 1,
-      shardTotal: 3,
-    }),
+    tier: 'nightly',
+    requestBody: buildProcessRequest({ candidateSha: 'c'.repeat(40), tier: 'nightly' }),
     pollIntervalMs: 1,
     slotPollIntervalMs: 1,
     slotJitterMs: 0,
@@ -188,11 +169,80 @@ test('runTonboSelfhostE2e waits for busy slot and retries never_started with new
   assert.equal(result.ok, true);
   assert.deepEqual(postKeys, ['key-1', 'key-1-r1']);
   assert.deepEqual(logs, [
-    '[tonbo-e2e] waiting_for_idle_slot',
-    '[tonbo-e2e] started machine=lody-cicd process=proc-1',
+    '[tonbo-e2e] waiting_for_idle_slot tier=nightly',
+    '[tonbo-e2e] started machine=lody-cicd tier=nightly process=proc-1',
     '[tonbo-e2e] retry_start reason=never_started process=proc-1 attempt=1',
-    '[tonbo-e2e] started machine=lody-cicd process=proc-2',
+    '[tonbo-e2e] started machine=lody-cicd tier=nightly process=proc-2',
     '[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed',
     '[tonbo-e2e] ended process=proc-2 reason=exited exitCode=0',
+  ]);
+});
+
+test('production tier preempts a running nightly process instead of waiting behind it', async () => {
+  const logs = [];
+  const deleted = [];
+  let nightlyRunning = true;
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/processes') && (!init.method || init.method === 'GET')) {
+      const rows = nightlyRunning
+        ? [
+            {
+              process: 'proc-nightly',
+              state: 'running',
+              argv_preview: ['/workspace/bootstrap-selfhost-gate.sh', '--tier', 'nightly'],
+            },
+          ]
+        : [];
+      return new Response(JSON.stringify({ data: rows }), { status: 200 });
+    }
+    if (url.endsWith('/processes/proc-nightly') && init.method === 'DELETE') {
+      deleted.push('proc-nightly');
+      nightlyRunning = false;
+      return new Response(null, { status: 204 });
+    }
+    if (url.endsWith('/processes') && init.method === 'POST') {
+      return new Response(JSON.stringify({ data: { process: 'proc-stable' } }), { status: 201 });
+    }
+    if (url.endsWith('/processes/proc-stable')) {
+      return new Response(
+        JSON.stringify({ data: { state: 'ended', end: { reason: 'exited', exit_code: 0 } } }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/processes/proc-stable/output?offset=0')) {
+      return new Response('[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed\n', {
+        status: 200,
+        headers: { 'tonbo-output-next-offset': '57' },
+      });
+    }
+    if (url.includes('/processes/proc-stable/output?offset=57')) {
+      return new Response('', { status: 200, headers: { 'tonbo-output-next-offset': '57' } });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const result = await runTonboSelfhostE2e({
+    apiOrigin: 'https://api.us-east-1.tonbo.sh',
+    machine: 'lody-cicd',
+    apiKey: 'tb_test',
+    idempotencyKey: 'stable-1',
+    tier: 'production',
+    requestBody: buildProcessRequest({ candidateSha: 'd'.repeat(40), tier: 'production' }),
+    pollIntervalMs: 1,
+    slotPollIntervalMs: 1,
+    slotJitterMs: 0,
+    sleepImpl: async () => {},
+    fetchImpl,
+    log: (line) => logs.push(line),
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(deleted, ['proc-nightly']);
+  assert.deepEqual(logs, [
+    '[tonbo-e2e] preempted_process process=proc-nightly for_tier=production',
+    '[tonbo-e2e] waiting_for_idle_slot tier=production',
+    '[tonbo-e2e] started machine=lody-cicd tier=production process=proc-stable',
+    '[selfhost-e2e] status=passed exitCode=0 suites=e2e:passed',
+    '[tonbo-e2e] ended process=proc-stable reason=exited exitCode=0',
   ]);
 });

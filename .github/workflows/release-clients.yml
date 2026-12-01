@@ -114,6 +114,68 @@ jobs:
     if:
       github.repository == 'LodyAI/Lody' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') &&
       vars.CLIENT_RELEASES_ENABLED == 'true'
+  validate-app-redirects:
+    needs: release
+    permissions:
+      contents: read
+    if: ${{ needs.release.outputs.publish_requested == 'true' && needs.release.outputs.skip_validate != 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      LODY_PLATFORM: cloud
+      VITE_LODY_PLATFORM: cloud
+      LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.release.outputs.checkout_sha }}
+          submodules: recursive
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - name: Install validation dependencies
+        run: corepack pnpm install --frozen-lockfile --prefer-offline
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+      - name: Run independent validation
+        env:
+          CHECK: ${{ matrix.check }}
+          TARGET_ENVIRONMENT: ${{ needs.release.outputs.target_environment }}
+          CHECK_ELECTRON_CHANGELOG: ${{ needs.release.outputs.target_environment == 'production' && (github.event_name != 'workflow_dispatch' || inputs.component == 'electron') }}
+          GOMAXPROCS: '2'
+          GOMEMLIMIT: 3GiB
+        shell: bash
+        run: >
+          set -euo pipefail
+
+          case "$CHECK" in
+            lint)
+              corepack pnpm check:quick
+              if [[ "$CHECK_ELECTRON_CHANGELOG" == "true" ]]; then
+                node --input-type=module -e "import { readFileSync } from 'node:fs'; import { loadElectronUpdateReleaseInfo } from './apps/electron/update-changelog.mjs'; const { version } = JSON.parse(readFileSync('apps/electron/package.json', 'utf8')); const info = loadElectronUpdateReleaseInfo({ repoRoot: '.', version }); console.log('Validated Stable changelog:', version, info.releaseDate, Object.keys(info.vendor.lodyChangelog.locales).join(','));"
+              fi
+              ;;
+            typecheck-desktop-cli)
+              corepack pnpm --dir apps/cli prepare:acp-adapters
+              corepack pnpm -r --no-sort --workspace-concurrency=2 --filter '!{**/acp-extension-*}' --filter '!./apps/mobile-capacitor' run typecheck
+              ;;
+            typecheck-mobile) corepack pnpm --dir apps/mobile-capacitor typecheck ;;
+            *) exit 1 ;;
+          esac
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - lint
+          - typecheck-desktop-cli
+          - typecheck-mobile
+    name: validate-app-redirects (${{ matrix.check }})
   e2e-gate:
     needs: release
     if: ${{ needs.release.outputs.publish_requested == 'true' && needs.release.outputs.skip_validate != 'true' }}
@@ -121,16 +183,16 @@ jobs:
     with:
       source-sha: ${{ needs.release.outputs.checkout_sha }}
       target-environment: ${{ needs.release.outputs.target_environment == 'production' && 'cloud-production' || 'cloud-staging' }}
-      check-electron-changelog: ${{ needs.release.outputs.target_environment == 'production' && (github.event_name != 'workflow_dispatch' || inputs.component == 'electron') }}
     secrets: inherit
   e2e-gate-passed:
     needs:
       - release
+      - validate-app-redirects
       - e2e-gate
     if: >-
       ${{ !cancelled() && needs.release.result == 'success' &&
-      (needs.e2e-gate.result == 'success' ||
-      (needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
+      ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
+      (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
       needs.release.outputs.publish_requested == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -191,6 +253,7 @@ jobs:
   publish-cli:
     needs:
       - release
+      - validate-app-redirects
       - e2e-gate
       - verify-daemon-installation
     permissions:
@@ -198,8 +261,8 @@ jobs:
       id-token: write
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
-        (needs.e2e-gate.result == 'success' ||
-        (needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
+        ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
+        (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
         needs.verify-daemon-installation.result == 'success' &&
         (
           needs.release.outputs.publish_requested == 'true' &&
@@ -1692,6 +1755,7 @@ jobs:
   notify-feishu:
     needs:
       - release
+      - validate-app-redirects
       - e2e-gate
       - e2e-gate-passed
       - publish-daemon
