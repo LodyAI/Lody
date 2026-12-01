@@ -34,40 +34,56 @@ export type SearchableSelectProps<TOption extends SearchableSelectOption> = {
   optionEndContent?: (option: TOption) => ReactNode;
   /** Text a query also matches beyond the label and value (a provider name). */
   searchText?: (option: TOption) => ReadonlyArray<string | null | undefined>;
-  'aria-invalid'?: boolean;
 };
-
-/** A `Select` that gains the composer's fuzzy search from `OPTION_SEARCH_MIN_OPTIONS` rows. */
-export function SearchableSelect<TOption extends SearchableSelectOption>(
-  props: SearchableSelectProps<TOption>
-) {
-  const sections = useMemo<readonly SearchableSelectGroup<TOption>[]>(
-    () => props.groups ?? [{ key: '', label: null, options: props.options ?? [] }],
-    [props.groups, props.options]
-  );
-  const all = useMemo(() => sections.flatMap((section) => section.options), [sections]);
-  return shouldOfferOptionSearch(all.length) ? (
-    <SearchList {...props} sections={sections} all={all} />
-  ) : (
-    <PlainList {...props} sections={sections} all={all} />
-  );
-}
 
 type ListProps<TOption extends SearchableSelectOption> = SearchableSelectProps<TOption> & {
   sections: readonly SearchableSelectGroup<TOption>[];
-  all: readonly TOption[];
+  byValue: ReadonlyMap<string, TOption>;
 };
 
-const labelOf = <TOption extends SearchableSelectOption>(
-  all: readonly TOption[],
-  value: string | null
-) => all.find((option) => option.value === value);
+/**
+ * A `Select` that gains the composer's fuzzy search from `OPTION_SEARCH_MIN_OPTIONS`
+ * rows. Short lists stay a `Select`: a Combobox popup without its search input
+ * takes focus away from the rows, so the keyboard could no longer move through them.
+ */
+export function SearchableSelect<TOption extends SearchableSelectOption>(
+  props: SearchableSelectProps<TOption>
+) {
+  const { groups, options } = props;
+  const sections = useMemo<readonly SearchableSelectGroup<TOption>[]>(
+    () => groups ?? [{ key: '', label: null, options: options ?? [] }],
+    [groups, options]
+  );
+  const byValue = useMemo(
+    () => new Map(sections.flatMap((section) => section.options.map((o) => [o.value, o] as const))),
+    [sections]
+  );
+  const List = shouldOfferOptionSearch(byValue.size) ? SearchList : PlainList;
+  return <List {...props} sections={sections} byValue={byValue} />;
+}
+
+function renderSections<TOption extends SearchableSelectOption>(
+  sections: readonly SearchableSelectGroup<TOption>[],
+  parts: typeof Select | typeof Combobox,
+  row: (option: TOption) => ReactNode
+) {
+  return sections.map((section) =>
+    section.label == null ? (
+      section.options.map(row)
+    ) : (
+      <parts.Group key={section.key}>
+        <parts.GroupLabel>{section.label}</parts.GroupLabel>
+        {section.options.map(row)}
+      </parts.Group>
+    )
+  );
+}
 
 function PlainList<TOption extends SearchableSelectOption>({
   value,
   onChange,
   sections,
-  all,
+  byValue,
   ariaLabel,
   placeholder,
   disabled,
@@ -76,30 +92,22 @@ function PlainList<TOption extends SearchableSelectOption>({
   renderValue,
   renderOption,
   optionEndContent,
-  'aria-invalid': ariaInvalid,
 }: ListProps<TOption>) {
-  const selected = labelOf(all, value);
-  const rows = (options: readonly TOption[]) =>
-    options.map((option) => (
-      <Select.Item
-        key={option.value}
-        value={option.value}
-        disabled={option.disabled}
-        endContent={optionEndContent?.(option)}
-      >
-        {renderOption ? renderOption(option) : option.label}
-      </Select.Item>
-    ));
+  const selected = value == null ? undefined : byValue.get(value);
+  const items = useMemo(
+    () => [...byValue.values()].map((option) => ({ value: option.value, label: option.label })),
+    [byValue]
+  );
   return (
     <Select.Root
-      items={all.map((option) => ({ value: option.value, label: option.label }))}
+      items={items}
       value={value}
       disabled={disabled}
       onValueChange={(next) => {
         if (next != null) onChange(String(next));
       }}
     >
-      <Select.Trigger size={size} aria-label={ariaLabel} aria-invalid={ariaInvalid}>
+      <Select.Trigger size={size} aria-label={ariaLabel}>
         {renderValue && selected ? (
           renderValue(selected)
         ) : (
@@ -107,16 +115,16 @@ function PlainList<TOption extends SearchableSelectOption>({
         )}
       </Select.Trigger>
       <Select.Content align={align}>
-        {sections.map((section) =>
-          section.label == null ? (
-            rows(section.options)
-          ) : (
-            <Select.Group key={section.key}>
-              <Select.GroupLabel>{section.label}</Select.GroupLabel>
-              {rows(section.options)}
-            </Select.Group>
-          )
-        )}
+        {renderSections(sections, Select, (option) => (
+          <Select.Item
+            key={option.value}
+            value={option.value}
+            disabled={option.disabled}
+            endContent={optionEndContent?.(option)}
+          >
+            {renderOption ? renderOption(option) : option.label}
+          </Select.Item>
+        ))}
       </Select.Content>
     </Select.Root>
   );
@@ -126,7 +134,7 @@ function SearchList<TOption extends SearchableSelectOption>({
   value,
   onChange,
   sections,
-  all,
+  byValue,
   ariaLabel,
   searchPlaceholder,
   emptyText,
@@ -138,41 +146,31 @@ function SearchList<TOption extends SearchableSelectOption>({
   renderOption,
   optionEndContent,
   searchText,
-  'aria-invalid': ariaInvalid,
 }: ListProps<TOption>) {
   const [query, setQuery] = useState('');
-  const matches = useMemo(() => {
-    const ranked = filterFuzzyOptions(all, query, (option) => ({
-      primary: option.label,
-      secondary: [option.value, ...(searchText?.(option) ?? [])],
-    }));
-    return new Set(ranked);
-  }, [all, query, searchText]);
+  const allValues = useMemo(() => [...byValue.keys()], [byValue]);
+  const matches = useMemo(
+    () =>
+      new Set(
+        filterFuzzyOptions([...byValue.values()], query, (option) => ({
+          primary: option.label,
+          secondary: [option.value, ...(searchText?.(option) ?? [])],
+        }))
+      ),
+    [byValue, query, searchText]
+  );
   const visible = sections
     .map((section) => ({
       ...section,
       options: section.options.filter((option) => matches.has(option)),
     }))
     .filter((section) => section.options.length > 0);
-  const visibleValues = visible.flatMap((section) => section.options.map((option) => option.value));
-  const selected = labelOf(all, value);
-
-  const rows = (options: readonly TOption[]) =>
-    options.map((option) => (
-      <Combobox.Item
-        key={option.value}
-        value={option.value}
-        disabled={option.disabled}
-        endContent={optionEndContent?.(option)}
-      >
-        {renderOption ? renderOption(option) : option.label}
-      </Combobox.Item>
-    ));
+  const selected = value == null ? undefined : byValue.get(value);
 
   return (
     <Combobox.Root
-      items={all.map((option) => option.value)}
-      filteredItems={visibleValues}
+      items={allValues}
+      filteredItems={visible.flatMap((section) => section.options.map((option) => option.value))}
       inputValue={query}
       onInputValueChange={setQuery}
       onOpenChange={(open) => {
@@ -181,17 +179,12 @@ function SearchList<TOption extends SearchableSelectOption>({
       autoHighlight
       value={value}
       disabled={disabled}
-      itemToStringLabel={(item: string) => labelOf(all, item)?.label ?? item}
+      itemToStringLabel={(item: string) => byValue.get(item)?.label ?? item}
       onValueChange={(next: string | null) => {
         if (next != null) onChange(next);
       }}
     >
-      <Combobox.Button
-        size={size}
-        aria-label={ariaLabel}
-        aria-invalid={ariaInvalid}
-        placeholder={placeholder}
-      >
+      <Combobox.Button size={size} aria-label={ariaLabel} placeholder={placeholder}>
         {renderValue && selected ? () => renderValue(selected) : undefined}
       </Combobox.Button>
       <Combobox.Content
@@ -199,16 +192,16 @@ function SearchList<TOption extends SearchableSelectOption>({
         search={<Combobox.Search aria-label={searchPlaceholder} placeholder={searchPlaceholder} />}
         empty={<Combobox.Empty>{emptyText}</Combobox.Empty>}
       >
-        {visible.map((section) =>
-          section.label == null ? (
-            rows(section.options)
-          ) : (
-            <Combobox.Group key={section.key}>
-              <Combobox.GroupLabel>{section.label}</Combobox.GroupLabel>
-              {rows(section.options)}
-            </Combobox.Group>
-          )
-        )}
+        {renderSections(visible, Combobox, (option) => (
+          <Combobox.Item
+            key={option.value}
+            value={option.value}
+            disabled={option.disabled}
+            endContent={optionEndContent?.(option)}
+          >
+            {renderOption ? renderOption(option) : option.label}
+          </Combobox.Item>
+        ))}
       </Combobox.Content>
     </Combobox.Root>
   );

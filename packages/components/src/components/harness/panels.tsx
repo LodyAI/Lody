@@ -6,7 +6,7 @@
  * Every panel takes a `scope`: the shared profile, or one device. In device
  * scope a value that differs from the profile is marked and can be reset.
  */
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -863,17 +863,24 @@ function ModelSelect({
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
-  const groups = modelGroups(models);
-  const groupOf = new Map(
-    groups.flatMap((group) => group.models.map((model) => [model.id, group] as const))
+  const groups = useMemo(
+    () =>
+      modelGroups(models).map((group) => ({
+        key: group.key,
+        label: group.label,
+        options: group.models.map((model) => ({
+          value: model.id,
+          label: model.name,
+          model,
+          group,
+        })),
+      })),
+    [models]
   );
-  const mark = (model: HarnessModel, size: number) => {
-    const provider = groupOf.get(model.id)?.provider;
-    return provider ? <ProviderMark provider={provider} size={size} /> : null;
-  };
-  const meta = (model: HarnessModel) =>
+  const mark = ({ group }: ModelOption, size: number) =>
+    group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
+  const meta = ({ model }: ModelOption) =>
     model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined;
-  const toOption = (model: HarnessModel) => ({ value: model.id, label: model.name, model });
 
   return (
     <SearchableSelect
@@ -884,31 +891,31 @@ function ModelSelect({
       disabled={disabled}
       placeholder={placeholder}
       onChange={onChange}
-      groups={groups.map((group) => ({
-        key: group.key,
-        label: group.label,
-        options: group.models.map(toOption),
-      }))}
-      searchText={({ model }) => [groupOf.get(model.id)?.label]}
+      groups={groups}
+      searchText={modelOptionSearchText}
       searchPlaceholder={t('chat.runConfig.modelSearchPlaceholder', 'Search models')}
       emptyText={t('chat.runConfig.modelSearchEmpty', 'No models match')}
-      renderValue={({ model }) => (
+      renderValue={(option) => (
         <span {...stylex.props(ps.modelValue)}>
-          {mark(model, 16)}
-          <span {...stylex.props(ps.modelName)}>{model.name}</span>
-          {meta(model)}
+          {mark(option, 16)}
+          <span {...stylex.props(ps.modelName)}>{option.label}</span>
+          {meta(option)}
         </span>
       )}
-      renderOption={({ model }) => (
+      renderOption={(option) => (
         <>
-          {mark(model, 14)}
-          {model.name}
+          {mark(option, 14)}
+          {option.label}
         </>
       )}
-      optionEndContent={({ model }) => meta(model)}
+      optionEndContent={meta}
     />
   );
 }
+
+type ModelOption = { value: string; label: string; model: HarnessModel; group: ModelGroup };
+
+const modelOptionSearchText = ({ group }: ModelOption) => [group.label];
 
 /**
  * Which catalogue provider a model id belongs to. Sorbet's ids are
