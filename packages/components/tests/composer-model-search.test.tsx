@@ -257,8 +257,6 @@ describe('composer model picker search', () => {
     expect(list?.querySelector('button[aria-label="Clear"]')).toBeNull();
   });
 
-  /* ── Settings: the Agent Role editor's Model field ── */
-
   const roleValue: AgentRoleFormValue = {
     ...EMPTY_AGENT_ROLE_FORM_VALUE,
     name: 'Reviewer',

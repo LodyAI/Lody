@@ -30,7 +30,6 @@ export type SearchableSelectProps<TOption extends SearchableSelectOption> = {
   align?: 'start' | 'center' | 'end';
   /** Trigger content for the selected option; defaults to its label, or the placeholder. */
   renderValue?: (option: TOption) => ReactNode;
-  /** Row content; defaults to the label. */
   renderOption?: (option: TOption) => ReactNode;
   optionEndContent?: (option: TOption) => ReactNode;
   /** Text a query also matches beyond the label and value (a provider name). */
@@ -38,12 +37,7 @@ export type SearchableSelectProps<TOption extends SearchableSelectOption> = {
   'aria-invalid'?: boolean;
 };
 
-/**
- * A settings value picked from a list that can grow long — a model catalogue.
- * Short lists stay a plain `Select`; from `OPTION_SEARCH_MIN_OPTIONS` rows the
- * same trigger opens a list with a search field, ranked by the composer's
- * fuzzy matcher so `opus 5` and a model id the row does not show both find it.
- */
+/** A `Select` that gains the composer's fuzzy search from `OPTION_SEARCH_MIN_OPTIONS` rows. */
 export function SearchableSelect<TOption extends SearchableSelectOption>(
   props: SearchableSelectProps<TOption>
 ) {
@@ -154,7 +148,6 @@ function SearchList<TOption extends SearchableSelectOption>({
     }));
     return new Set(ranked);
   }, [all, query, searchText]);
-  // Sections keep their order; a query only removes rows (and emptied sections).
   const visible = sections
     .map((section) => ({
       ...section,
