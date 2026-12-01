@@ -297,6 +297,15 @@ describe('buildDaemonStartPassthroughArgs', () => {
       ])
     ).toEqual(['--machine-name', 'build-host', '--debug']);
   });
+
+  it('forwards --paired-workspace alongside machine name and unknown flags', () => {
+    expect(
+      buildDaemonStartPassthroughArgs(
+        { pairedWorkspace: 'acct-1/ws-1', machineName: 'build-host' },
+        ['--debug']
+      )
+    ).toEqual(['--machine-name', 'build-host', '--paired-workspace', 'acct-1/ws-1', '--debug']);
+  });
 });
 
 describe('formatDaemonBackendStatus', () => {
