@@ -318,6 +318,7 @@ export async function fetchAcpCapabilities(
       terminalManager: noopTerminalManager,
       terminalEnabled: false,
       discoverAuthenticationMethods: cliType === 'builtin' && agentType === 'sorbet',
+      probeOptionsOnly: !options.sessionDefaults && !options.readModelOptions,
       onUpdateMessage: () => {},
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });

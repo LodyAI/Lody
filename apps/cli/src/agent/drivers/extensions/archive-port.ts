@@ -6,10 +6,12 @@
  */
 
 import * as acp from '@agentclientprotocol/sdk/unstable';
+import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SessionArchivePort } from '@lody/shared/agent-domain';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import { z } from 'zod';
 import { parseLodyExtensionCapabilities } from '../../lody-acp-extension';
+import { negotiateWireDriverOnStream } from '../negotiate-connection';
 import type { WireConnectionHandle } from '../protocol-driver';
 
 const EmptyStrictObjectSchema = z.object({}).strict();
@@ -36,8 +38,8 @@ export type StandaloneSessionArchiveResult =
   | 'superseded';
 
 /**
- * Initialize a standalone sessionless ACP connection on `stream` and apply
- * `_lody/session/archive` or `_lody/session/unarchive` using the SDK App API.
+ * Initialize a standalone sessionless ACP connection on `stream` (V2-first with V1 fallback)
+ * and apply P2 V2 `session/archive` / `session/unarchive` or P3 `_lody/session/archive`.
  */
 export const initializeAndSetStandaloneSessionArchived = async (
   stream: acp.Stream,
@@ -47,33 +49,90 @@ export const initializeAndSetStandaloneSessionArchived = async (
     readonly shouldApply: () => Promise<boolean>;
     readonly signal?: AbortSignal;
   }
-): Promise<StandaloneSessionArchiveResult> =>
-  await acp
-    .client({ name: 'lody-session-archive' })
-    .onRequest(acp.methods.client.session.requestPermission, async () => ({
-      outcome: { outcome: 'cancelled' as const },
-    }))
-    .onNotification(acp.methods.client.session.update, async () => {})
-    .connectWith(stream, async (agent) => {
-      const initialized = await agent.request(acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientCapabilities: {
-          terminal: false,
-          fs: { readTextFile: false, writeTextFile: false },
-        },
-      });
-      const capability = parseLodyExtensionCapabilities(
-        initialized.agentCapabilities?._meta
+): Promise<StandaloneSessionArchiveResult> => {
+  const v2InitRequest: v2.InitializeRequest = {
+    protocolVersion: 2,
+    info: { name: 'lody-session-archive', title: 'Lody', version: '2.0.0' },
+    capabilities: {},
+  };
+  const v1InitRequest: acp.InitializeRequest = {
+    protocolVersion: acp.PROTOCOL_VERSION,
+    clientCapabilities: {
+      terminal: false,
+      fs: { readTextFile: false, writeTextFile: false },
+    },
+  };
+
+  const handshake = await negotiateWireDriverOnStream({
+    target: stream,
+    v2InitRequest,
+    v1InitRequest,
+    v2Callbacks: {
+      sessionUpdate: async () => {},
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    },
+    v1Callbacks: {
+      sessionUpdate: async () => {},
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    },
+  });
+
+  try {
+    if (handshake.protocolVersion === 2) {
+      if (handshake.initResponse.capabilities?.session?.archive != null) {
+        if (!(await options.shouldApply())) return 'superseded';
+        options.signal?.throwIfAborted();
+        if (options.archived) {
+          await handshake.connection.archiveSession(
+            { sessionId: options.nativeSessionId },
+            options.signal
+              ? { cancellationSignal: options.signal, stopWaitingOnCancel: true }
+              : undefined
+          );
+        } else {
+          await handshake.connection.unarchiveSession(
+            { sessionId: options.nativeSessionId },
+            options.signal
+              ? { cancellationSignal: options.signal, stopWaitingOnCancel: true }
+              : undefined
+          );
+        }
+        return 'native';
+      }
+
+      const extCapability = parseLodyExtensionCapabilities(
+        handshake.initResponse.capabilities?._meta as Record<string, unknown> | null | undefined
       ).sessionArchive;
-      if (!capability) return 'unsupported';
+      if (!extCapability) return 'unsupported';
       if (!(await options.shouldApply())) return 'superseded';
       options.signal?.throwIfAborted();
-      const raw = await agent.request(
+      const raw = await handshake.connection.rawRequest(
         options.archived
           ? LODY_EXTENSION_METHODS.sessionArchive
           : LODY_EXTENSION_METHODS.sessionUnarchive,
-        { sessionId: options.nativeSessionId }
+        { sessionId: options.nativeSessionId },
+        options.signal ? { signal: options.signal } : undefined
       );
       EmptyStrictObjectSchema.parse(raw);
-      return capability.mode;
-    });
+      return extCapability.mode;
+    }
+
+    const capability = parseLodyExtensionCapabilities(
+      handshake.initResponse.agentCapabilities?._meta
+    ).sessionArchive;
+    if (!capability) return 'unsupported';
+    if (!(await options.shouldApply())) return 'superseded';
+    options.signal?.throwIfAborted();
+    const raw = await handshake.connection.rawRequest(
+      options.archived
+        ? LODY_EXTENSION_METHODS.sessionArchive
+        : LODY_EXTENSION_METHODS.sessionUnarchive,
+      { sessionId: options.nativeSessionId },
+      options.signal ? { signal: options.signal } : undefined
+    );
+    EmptyStrictObjectSchema.parse(raw);
+    return capability.mode;
+  } finally {
+    handshake.connection.close();
+  }
+};

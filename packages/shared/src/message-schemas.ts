@@ -1326,6 +1326,8 @@ const AcpCapabilityCacheEntrySchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),
@@ -1484,6 +1486,8 @@ export const MachineAcpCapabilitiesRefreshResponseSchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),
