@@ -419,6 +419,11 @@ export class ScrollController {
     // keyboard/composer clamp cannot look like downward reader movement.
     this.sampleViewportHeight();
     const scrollTop = this.readScrollTop();
+    const inBounds = Math.abs(this.host.readScrollTop() - scrollTop) < 0.5;
+    if (this.contentShift !== 0 && inBounds && !this.momentum && !this.touchActive) {
+      this.run('origin-settle', true);
+      return;
+    }
     const last = this.lastObserved;
     // Our own write's event reports the offset we accepted: not movement.
     if (last && Math.abs(scrollTop - last.scrollTop) < 0.5 && !this.pendingExternalMove) return;
@@ -441,10 +446,7 @@ export class ScrollController {
       // near-edge snapping and stale-range recovery wait for scrollend.
       this.setIntent({ kind: 'follow' }, true);
     }
-    if (
-      (this.contentShift > 0 && scrollTop <= 0.5) ||
-      this.shiftGapNear(scrollTop, this.contentShift)
-    ) {
+    if (inBounds && this.shiftGapNear(scrollTop, this.contentShift)) {
       this.run('origin-boundary', true);
       return;
     }
@@ -907,35 +909,39 @@ export class ScrollController {
     this.host.setExtent(Math.max(extentBefore, total));
     this.host.setReplyRoom(Math.max(roomBefore, room));
     // Layout changes above a touch reader must not write the native offset:
-    // WebKit ends its fling on compensation. Shift the content origin instead;
-    // a shrink's gap above the first row stays an overscan above the viewport.
+    // WebKit ends its fling on compensation and discards writes while
+    // overscrolled. Shift the content origin instead until the gesture ends in
+    // bounds; a shrink's gap above the first row stays an overscan away.
     const nativeTouch = this.momentum || this.touchActive;
+    const elastic = Math.abs(tx.sampled - tx.logicalSampled) >= 0.5;
+    const keepable =
+      tx.relative ||
+      (this.intent.kind === 'follow' && !this.glide && !NAVIGATION_REASONS.has(tx.reason));
+    let releasedShift = false;
     const absorbShift = () => {
       this.contentTop += this.contentShift;
+      // Removing a shrink's gap shrinks the scroll range: write first.
+      if (this.contentShift < 0) releasedShift = true;
+      else this.host.setContentShift?.(0);
       this.contentShift = 0;
-      this.host.setContentShift?.(0);
       target = this.targetScrollTop();
     };
     if (
       this.contentShift !== 0 &&
-      (!nativeTouch ||
-        !tx.relative ||
-        tx.logicalSampled <= 0.5 ||
-        this.shiftGapNear(tx.logicalSampled, this.contentShift))
+      (!keepable ||
+        (!elastic && (!nativeTouch || this.shiftGapNear(tx.logicalSampled, this.contentShift))))
     ) {
       absorbShift();
     }
     if (
       this.host.setContentShift &&
-      nativeTouch &&
-      (this.gesture !== null || this.contentShift !== 0) &&
+      (nativeTouch || elastic) &&
+      (this.gesture !== null || this.contentShift !== 0 || elastic) &&
       tx.relative &&
-      tx.logicalSampled > 0.5 &&
-      Math.abs(target - tx.logicalSampled) >= 0.5 &&
-      Math.abs(tx.sampled - tx.logicalSampled) < 0.5
+      Math.abs(target - tx.logicalSampled) >= 0.5
     ) {
       const change = target - tx.logicalSampled;
-      if (this.shiftGapNear(tx.logicalSampled, this.contentShift + change)) {
+      if (!elastic && this.shiftGapNear(tx.logicalSampled, this.contentShift + change)) {
         if (this.contentShift !== 0) absorbShift();
       } else {
         this.contentShift += change;
@@ -964,6 +970,7 @@ export class ScrollController {
       expected = target;
       if (Math.abs(this.readScrollTop() - target) >= 0.5) this.host.writeScrollTop(target);
     }
+    if (releasedShift && this.contentShift === 0) this.host.setContentShift?.(0);
     this.host.setExtent(total);
     this.host.setReplyRoom(room);
     this.extent = total;

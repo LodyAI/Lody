@@ -233,26 +233,28 @@ for (const change of ['growth', 'shrinkage'] as const) {
         height: viewport.scrollHeight,
         origin: content.style.marginTop,
       };
-      // Keep the deferred prefix reachable and the shrink gap unseen: growth is
-      // absorbed at physical zero, shrinkage while its gap is an overscan away.
+      // Growth is held at physical zero until the gesture ends; shrinkage is
+      // absorbed while its gap is still an overscan away.
       viewport.scrollTop = change === 'growth' ? 0 : 400;
       controller.onScrollEvent();
+      flush();
+      const atEdge = content.style.marginTop;
+      controller.onScrollEnd();
       flush();
       const boundary = {
         top: viewport.scrollTop,
         origin: content.style.marginTop,
         hit: document.elementFromPoint(100, 4)?.closest('[data-key]')?.getAttribute('data-key'),
       };
-      controller.onScrollEnd();
-      flush();
       controller.dispose();
-      return { top, before, during, boundary };
+      return { top, before, during, atEdge, boundary };
     }, change);
     expect(result.during.top).toBe(result.top);
     expect(result.during.line).toBe(result.before);
     expect(result.during.writes).toEqual([]);
     expect(result.during.height).toBe(8000);
     expect(result.during.origin).toBe(change === 'growth' ? '-536px' : '60px');
+    expect(result.atEdge).toBe(change === 'growth' ? '-536px' : '0px');
     expect(result.boundary.top).toBe(change === 'growth' ? 536 : 340);
     expect(result.boundary.origin).toBe('0px');
     expect(result.boundary.hit).toBeTruthy();

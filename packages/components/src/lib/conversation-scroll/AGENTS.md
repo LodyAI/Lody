@@ -14,11 +14,14 @@ Design, invariants I1–I8 and the coverage lemma:
 - Every written position is derived from an anchor (`read`, `follow`, `sent`, glide
   frames interpolate `screenY`). Layout compensation in `read` is relative
   (`scrollBy`), navigation absolute.
-  On iOS hosts with native `scrollend`, read compensation during touch scrolling
-  shifts the content origin (up for growth, down for shrinkage) instead of
-  writing the offset. Absorb that shift at scroll end, physical top, cancellation
-  or navigation. A shrink shift's gap above the first row stays an overscan above
-  the viewport; nearer, absorb or write immediately ([decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md#touch-shifts-in-both-directions-2026-12-01)).
+  On iOS hosts, read compensation during touch scrolling or overscroll shifts the
+  content origin (up for growth, down for shrinkage) instead of writing the
+  offset. The gesture ends at native `scrollend`; without it, the adapter's touch
+  tail ends it 150ms after the last scroll event and movement, and a late first
+  fling frame reopens it within 1s. Absorb the shift once the gesture has ended
+  in bounds, or on cancellation or navigation; a follow intent keeps it. A shrink
+  shift's gap above the first row stays an overscan above the viewport; nearer,
+  absorb or write immediately ([decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md#touch-shifts-in-both-directions-2026-12-01)).
   Snapshot `contentTop` includes the shift.
   Handle offsets, sizes and `onScroll` use unshifted coordinates; `contentOffset`
   supplies their item origin. Native input checks use physical offsets.
@@ -31,7 +34,8 @@ Design, invariants I1–I8 and the coverage lemma:
   `lastObserved` records only covered positions, and `onScroll` fires only for those.
   A React re-render that did not change the list must not start a new cycle (that
   layout-effect `onScroll` → setState loop is React #185). Never add timers, frame
-  retries or a hidden/reveal gate; the viewport is never hidden.
+  retries or a hidden/reveal gate; the viewport is never hidden. The touch tail
+  only ends input; it never retries layout.
 - The synchronous commit budget spans row changes and transaction restarts. Its
   microtask only resets bookkeeping, never retries layout. Exhaustion records
   `update-loop` and throws to the message-list boundary; only explicit retry
@@ -63,8 +67,10 @@ Design, invariants I1–I8 and the coverage lemma:
   not clamp upward, and shrinks as content grows or the reader scrolls; layout
   changes must not re-arm follow.
 - Upward conversation touch input releases follow before the first scroll event;
-  post-touch momentum is reader input too. Taps, pinches, horizontal gestures,
-  cancelled touches and nested scrolling must not arm conversation momentum.
+  post-touch momentum is reader input too. Touch listeners run in the capture
+  phase, and `touchcancel` after conversation movement ends the drag like
+  `touchend`. Taps, pinches, horizontal gestures, cancelled touches without
+  movement and nested scrolling must not arm conversation momentum.
   Explicit follow navigation supersedes old momentum even without `scrollend`.
 - Automatic follow requires conversation input evidence. Elastic offsets are
   sampled in the valid scroll range and must not trigger correction writes.
