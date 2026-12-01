@@ -526,15 +526,17 @@ function leaves(value: unknown): unknown[] {
   return Object.values(value).flatMap(leaves);
 }
 
-it('the mobile console port offers file, passkey and password creation while leaving replacement unsupported', async () => {
+it('the mobile console port offers file, passkey and password creation plus vault replacement', async () => {
   const f = await fixture();
   const { port, dispose } = consolePort(f, []);
   expect(port.create).toBeTypeOf('function');
   expect(port.createWithPasskey).toBeTypeOf('function');
   expect(port.createWithPassword).toBeTypeOf('function');
   expect(port.saveFile).toBeTypeOf('function');
-  expect(port.replacement).toBeNull();
-  // A replacement started elsewhere is not one this host can continue.
+  expect(port.replacement).not.toBeNull();
+  expect(port.replacement?.replace).toBeTypeOf('function');
+  expect(port.replacement?.continue).toBeTypeOf('function');
+  expect(port.replacement?.abandon).toBeTypeOf('function');
   expect(await port.plan()).toMatchObject({ hasVault: true, replacing: false });
   dispose();
 });

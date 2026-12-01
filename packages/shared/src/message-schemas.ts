@@ -1202,42 +1202,34 @@ export const MachineUpgradeResponseSchema = z
   })
   .strict();
 
-const AcpModeSchema = z
-  .object({
-    id: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpModeSchema = z.object({
+  id: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+});
 
-const AcpModelSchema = z
-  .object({
-    modelId: SharedStringSchema,
-    name: SharedOptionalStringSchema,
-    description: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpModelSchema = z.object({
+  modelId: SharedStringSchema,
+  name: SharedOptionalStringSchema,
+  description: SharedOptionalStringSchema,
+});
 
-const AcpConfigOptionValueSummarySchema = z
-  .object({
-    value: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-    group: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpConfigOptionValueSummarySchema = z.object({
+  value: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+  group: SharedOptionalStringSchema,
+});
 
-const AcpConfigOptionSummarySchema = z
-  .object({
-    id: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-    category: SharedOptionalStringSchema,
-    type: z.enum(['select', 'boolean']),
-    currentValue: AcpConfigOptionValueSchema,
-    options: z.array(AcpConfigOptionValueSummarySchema),
-  })
-  .strict();
+const AcpConfigOptionSummarySchema = z.object({
+  id: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+  category: SharedOptionalStringSchema,
+  type: z.enum(['select', 'boolean']),
+  currentValue: AcpConfigOptionValueSchema,
+  options: z.array(AcpConfigOptionValueSummarySchema),
+});
 
 const MachineAcpAuthMethodSummarySchema = z
   .object({
@@ -1249,37 +1241,33 @@ const MachineAcpAuthMethodSummarySchema = z
   })
   .strict();
 
-const AcpCapabilityCacheEntrySchema = z
-  .object({
-    cliType: AgentConfigCliTypeSchema,
-    agentType: SharedTrimmedNonEmptyStringSchema,
-    cacheVersion: z.number().optional(),
-    provenance: z.literal('runtime').optional(),
-    sourceVersion: SharedOptionalStringSchema,
-    modes: z.array(AcpModeSchema),
-    models: z.array(AcpModelSchema),
-    configOptions: z.array(AcpConfigOptionSummarySchema).optional(),
-    modelReasoningEfforts: z.record(SharedStringSchema, z.array(SharedStringSchema)).optional(),
-    availableCommands: z
-      .array(
-        z
-          .object({
-            name: SharedStringSchema,
-            description: SharedOptionalStringSchema,
-          })
-          .strict()
-      )
-      .optional(),
-    authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
-    sessionFork: z.boolean().optional(),
-    acknowledgedSteer: z.boolean().optional(),
-    sessionTitle: z.boolean().optional(),
-    rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),
-    goalActions: z.array(z.enum(SESSION_GOAL_ACTIONS)).optional(),
-    sessionForkWorktree: z.boolean().optional(),
-    fetchedAt: z.number(),
-  })
-  .strict();
+const AcpCapabilityCacheEntrySchema = z.object({
+  cliType: AgentConfigCliTypeSchema,
+  agentType: SharedTrimmedNonEmptyStringSchema,
+  cacheVersion: z.number().optional(),
+  provenance: z.literal('runtime').optional(),
+  sourceVersion: SharedOptionalStringSchema,
+  modes: z.array(AcpModeSchema),
+  models: z.array(AcpModelSchema),
+  configOptions: z.array(AcpConfigOptionSummarySchema).optional(),
+  modelReasoningEfforts: z.record(SharedStringSchema, z.array(SharedStringSchema)).optional(),
+  availableCommands: z
+    .array(
+      z.object({
+        name: SharedStringSchema,
+        description: SharedOptionalStringSchema,
+      })
+    )
+    .optional(),
+  authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
+  sessionFork: z.boolean().optional(),
+  acknowledgedSteer: z.boolean().optional(),
+  sessionTitle: z.boolean().optional(),
+  rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),
+  goalActions: z.array(z.enum(SESSION_GOAL_ACTIONS)).optional(),
+  sessionForkWorktree: z.boolean().optional(),
+  fetchedAt: z.number(),
+});
 
 const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
   z
@@ -1401,40 +1389,38 @@ export const MachineAcpCapabilitiesRefreshRequestSchema = z
   })
   .strict();
 
-export const MachineAcpCapabilitiesRefreshResponseSchema = z
-  .object({
-    type: z.literal('machine/acp-capabilities-refresh_response'),
-    machineId: MachineIdSchema,
-    configId: AgentConfigIdSchema,
-    cliType: AgentConfigCliTypeSchema,
-    agentType: SharedTrimmedNonEmptyStringSchema,
-    success: z.boolean(),
-    modes: z.array(AcpModeSchema).optional(),
-    models: z.array(AcpModelSchema).optional(),
-    configOptions: z
-      .array(
-        z.object({
-          id: SharedStringSchema,
-          name: SharedStringSchema,
-          category: SharedOptionalStringSchema,
-          optionCount: z.number(),
-        })
-      )
-      .optional(),
-    capability: AcpCapabilityCacheEntrySchema.optional(),
-    availableCommands: z
-      .array(
-        z.object({
-          name: SharedStringSchema,
-          description: SharedOptionalStringSchema,
-        })
-      )
-      .optional(),
-    authRequired: z.boolean().optional(),
-    authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
-    error: SharedOptionalStringSchema,
-  })
-  .strict();
+export const MachineAcpCapabilitiesRefreshResponseSchema = z.object({
+  type: z.literal('machine/acp-capabilities-refresh_response'),
+  machineId: MachineIdSchema,
+  configId: AgentConfigIdSchema,
+  cliType: AgentConfigCliTypeSchema,
+  agentType: SharedTrimmedNonEmptyStringSchema,
+  success: z.boolean(),
+  modes: z.array(AcpModeSchema).optional(),
+  models: z.array(AcpModelSchema).optional(),
+  configOptions: z
+    .array(
+      z.object({
+        id: SharedStringSchema,
+        name: SharedStringSchema,
+        category: SharedOptionalStringSchema,
+        optionCount: z.number(),
+      })
+    )
+    .optional(),
+  capability: AcpCapabilityCacheEntrySchema.optional(),
+  availableCommands: z
+    .array(
+      z.object({
+        name: SharedStringSchema,
+        description: SharedOptionalStringSchema,
+      })
+    )
+    .optional(),
+  authRequired: z.boolean().optional(),
+  authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
+  error: SharedOptionalStringSchema,
+});
 
 const MachineAcpAuthenticateRequestBaseSchema = z.object({
   type: z.literal('machine/acp-authenticate'),

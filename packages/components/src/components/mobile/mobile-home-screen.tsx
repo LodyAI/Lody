@@ -14,6 +14,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   Archive,
   BellRing,
+  CalendarDays,
   CircleHelp,
   CircleCheckBig,
   Check,
@@ -1501,6 +1502,7 @@ export type MobileHomeScreenLabels = {
   schedulesTab?: string;
   /** aria-label for the header plus button on the Schedules tab. */
   newSchedule?: string;
+  todayEntry?: string;
   settingsTab?: string;
   /** aria-label for the archive-toggle chip in the header. Toggles the
      Chat tab between active and archived conversations. */
@@ -1672,6 +1674,7 @@ export type MobileHomeScreenProps = {
   /** Archive a chat from the swipe-to-reveal drawer (or from the
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
+  onChatAddToToday?: (chatId: string) => void;
   /** Restore (un-archive) a chat from the swipe-to-reveal drawer shown
      on rows of the *archived* Chat list. */
   onChatRestore?: (chatId: string) => void;
@@ -1681,6 +1684,7 @@ export type MobileHomeScreenProps = {
      confirmation UX; this prop only carries out the destructive
      action. */
   onChatPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
+  onTodayOpen?: () => void;
   /** Fires when the gear chip in the top header is tapped. Navigates to
      the settings surface. */
   onSettingsOpen?: () => void;
@@ -2487,8 +2491,10 @@ export function MobileHomeScreen({
   chatStatusPreferable,
   chatScopeHiddenCounts,
   onChatArchive,
+  onChatAddToToday,
   onChatRestore,
   onChatPermanentDelete,
+  onTodayOpen,
   onSettingsOpen,
   onNewChat,
   onboardingDownloadUrl,
@@ -2757,6 +2763,20 @@ export function MobileHomeScreen({
                 </GlassIconButton>
               ) : null}
 
+              {onTodayOpen ? (
+                <GlassIconButton
+                  label={labels.todayEntry ?? '每日笔记'}
+                  onClick={onTodayOpen}
+                  data-testid="mobile-home-today-entry"
+                >
+                  <CalendarDays
+                    className={stylex.props(styles.icon5).className}
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                  />
+                </GlassIconButton>
+              ) : null}
+
               {onSettingsOpen ? (
                 <GlassIconButton label={labels.settingsTab ?? '设置'} onClick={onSettingsOpen}>
                   <Settings
@@ -2951,6 +2971,7 @@ export function MobileHomeScreen({
                     statusPreferable={chatStatusPreferable}
                     scopeHiddenCounts={chatScopeHiddenCounts}
                     onArchive={onChatArchive}
+                    onAddToToday={onChatAddToToday}
                     onRestore={onChatRestore}
                     archived={showArchived}
                     splitTargets={
@@ -3476,6 +3497,7 @@ function ChatsFlatView({
   onSelect,
   onTogglePin,
   onArchive,
+  onAddToToday,
   onRestore,
   archived,
   onPermanentDelete,
@@ -3500,6 +3522,7 @@ function ChatsFlatView({
   onSelect?: (chatId: string) => void;
   onTogglePin?: (chatId: string, nextPinned: boolean) => void;
   onArchive?: (chatId: string) => void;
+  onAddToToday?: (chatId: string) => void;
   onRestore?: (chatId: string) => void;
   archived?: boolean;
   onPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
@@ -3587,7 +3610,7 @@ function ChatsFlatView({
         flatHeading={archived ? (labels.archivedChatsHeading ?? '归档对话') : undefined}
         firstGroupTrailing={firstGroupTrailing}
         onSelect={onSelect}
-        rowActions={{ onTogglePin, onArchive, onRestore }}
+        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore }}
         archived={archived}
         onPermanentDelete={onPermanentDelete}
         selectionLabels={labels.archiveSelection}

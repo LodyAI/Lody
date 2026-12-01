@@ -1,5 +1,8 @@
 import { SessionId } from '@lody/shared';
-import { LORO_WASM_HARD_LIMIT_BYTES } from '@lody/shared/loro-wasm-budget';
+import {
+  LORO_WASM_MAX_HEAP_BYTES,
+  LORO_WASM_MAX_LINEAR_BYTES,
+} from '@lody/shared/loro-wasm-budget';
 import { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
@@ -11,6 +14,11 @@ import {
   type MemoryPressureSnapshot,
 } from '@/utils/memory';
 import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sampler';
+import type { LoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
+import type {
+  LoroMemoryRecoveryOutcome,
+  LoroMemoryRecoveryTrigger,
+} from '@/lib/loro/wasm-memory-recovery';
 
 /**
  * Session Garbage Collection Manager
@@ -85,13 +93,18 @@ export interface SessionGCConfig {
   /** Delay between those re-samples (default: 500ms). */
   pressureRecheckDelayMs: number;
   /**
-   * Loro WebAssembly heap size at which the idle sweep shortens its timeout to
-   * `wasmPressureIdleTimeoutMs` (default: 75% of the Loro hard budget). Host memory
-   * says nothing about this heap: it fills on a 128 GiB machine while host
-   * pressure never fires.
+   * Loro live WebAssembly heap at which a sweep becomes a recovery pass
+   * (default: 75% of `LORO_WASM_MAX_HEAP_BYTES`). Host memory says nothing about
+   * this heap: it fills on a 128 GiB machine while host pressure never fires.
    */
   wasmPressureHeapBytes: number;
-  /** Idle timeout once the WebAssembly heap is past `wasmPressureHeapBytes` (default: 2 minutes). */
+  /**
+   * Loro WebAssembly linear memory at which a sweep becomes a recovery pass
+   * (default: 75% of `LORO_WASM_MAX_LINEAR_BYTES`). Linear memory never shrinks,
+   * so past this the pass repeats every sweep until restart.
+   */
+  wasmPressureLinearBytes: number;
+  /** Idle timeout of a recovery pass (default: 2 minutes). */
   wasmPressureIdleTimeoutMs: number;
 }
 
@@ -130,12 +143,14 @@ export interface SessionGCDeps {
   cleanSession: (sessionId: SessionId) => Promise<void>;
   getSessionIds: () => SessionId[];
   memoryPressure: MemoryPressureSnapshotSource;
+  /** Loro's live heap and linear memory, or `null` when unknown. */
+  readWasmMemory?: () => LoroWasmMemoryStats | null;
   /**
-   * Current Loro WebAssembly heap size, or `null` when unknown. WebAssembly memory
-   * never shrinks, so once past the threshold the sweep stays aggressive until
-   * the process restarts; freed space is reused for later documents.
+   * Process-wide recovery (`lib/loro/wasm-memory-recovery.ts`). Under WebAssembly
+   * pressure a sweep hands over to it; it runs `evictIdleForWasmPressure` on every
+   * hosted workspace, then reclaims and decides whether a restart is required.
    */
-  readWasmHeapBytes?: () => number | null;
+  requestWasmRecovery?: (trigger: LoroMemoryRecoveryTrigger) => Promise<LoroMemoryRecoveryOutcome>;
   logger: Logger;
   /** Injectable so the pressure re-check backoff never needs a real sleep in tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -219,7 +234,11 @@ export function loadGCConfig(): SessionGCConfig {
     ),
     wasmPressureHeapBytes: readEnvNumber(
       'LODY_SESSION_GC_WASM_HEAP_BYTES',
-      LORO_WASM_HARD_LIMIT_BYTES * 0.75
+      LORO_WASM_MAX_HEAP_BYTES * 0.75
+    ),
+    wasmPressureLinearBytes: readEnvNumber(
+      'LODY_SESSION_GC_WASM_LINEAR_BYTES',
+      LORO_WASM_MAX_LINEAR_BYTES * 0.75
     ),
     wasmPressureIdleTimeoutMs: readEnvNumber(
       'LODY_SESSION_GC_WASM_PRESSURE_IDLE_TIMEOUT_MS',
@@ -425,14 +444,35 @@ export class SessionGCManager {
 
   /**
    * Periodic sweep: clean all sessions that have been idle longer than `idleTimeoutMs`.
+   * Under Loro WebAssembly pressure the sweep becomes a process-wide recovery pass instead.
    */
   async sweep(): Promise<void> {
+    if (this.isUnderWasmPressure()) {
+      if (this.deps.requestWasmRecovery) await this.deps.requestWasmRecovery('pressure');
+      else await this.evictIdleForWasmPressure();
+      return;
+    }
+    await this.cleanIdleSessions(this.config.idleTimeoutMs);
+  }
+
+  /**
+   * Clean every eligible session idle for `wasmPressureIdleTimeoutMs`, now. The
+   * Loro recovery pass calls this on every hosted workspace; it shares the idle
+   * sweep's eligibility rules and their re-check right before each cleanup.
+   */
+  async evictIdleForWasmPressure(): Promise<number> {
+    if (!this.config.enabled) return 0;
+    return await this.cleanIdleSessions(
+      Math.min(this.config.idleTimeoutMs, this.config.wasmPressureIdleTimeoutMs)
+    );
+  }
+
+  private async cleanIdleSessions(idleTimeoutMs: number): Promise<number> {
     const sweepStart = Date.now();
-    const idleTimeoutMs = this.currentIdleTimeoutMs();
     const candidates = await this.getIdleCandidates(idleTimeoutMs);
 
     if (candidates.length === 0) {
-      return;
+      return 0;
     }
 
     // Clean longest-idle first
@@ -464,6 +504,7 @@ export class SessionGCManager {
     this.deps.logger.debug(
       `[GC] Sweep completed: cleaned ${cleaned}/${candidates.length} sessions in ${sweepDuration}ms`
     );
+    return cleaned;
   }
 
   /**
@@ -753,21 +794,26 @@ export class SessionGCManager {
     );
   }
 
-  /** The idle timeout for this sweep: shortened while the WebAssembly heap is near its limit. */
-  private currentIdleTimeoutMs(): number {
-    const heapBytes = this.deps.readWasmHeapBytes?.() ?? null;
-    if (heapBytes === null || heapBytes < this.config.wasmPressureHeapBytes) {
-      return this.config.idleTimeoutMs;
-    }
+  /** Live heap or linear memory past its pressure threshold. Each is compared with its own ceiling. */
+  private isUnderWasmPressure(): boolean {
+    const stats = this.deps.readWasmMemory?.() ?? null;
+    if (stats === null) return false;
+    const heapHigh = stats.liveHeapBytes >= this.config.wasmPressureHeapBytes;
+    const linearHigh =
+      stats.linearExceeded || stats.linearBytes >= this.config.wasmPressureLinearBytes;
+    if (!heapHigh && !linearHigh) return false;
     if (!this.wasmPressureLogged) {
       this.wasmPressureLogged = true;
+      const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
       this.deps.logger.warn(
-        `[GC] Loro WebAssembly heap is ${Math.round(heapBytes / 1024 / 1024)}MB; ` +
+        `[GC] Loro WebAssembly live heap ${mib(stats.liveHeapBytes)}MiB ` +
+          `(pressure at ${mib(this.config.wasmPressureHeapBytes)}MiB), linear ` +
+          `${mib(stats.linearBytes)}MiB (pressure at ${mib(this.config.wasmPressureLinearBytes)}MiB); ` +
           `collecting sessions idle for ${Math.round(this.config.wasmPressureIdleTimeoutMs / 1000)}s ` +
-          'until restart'
+          'and reclaiming Loro memory'
       );
     }
-    return Math.min(this.config.idleTimeoutMs, this.config.wasmPressureIdleTimeoutMs);
+    return true;
   }
 
   /**

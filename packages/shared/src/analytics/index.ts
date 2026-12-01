@@ -5,8 +5,11 @@ export {
   isTelemetryNativePlatform,
   isTelemetryPlatform,
   normalizeTelemetryAgentType,
+  projectProductTelemetryProperties,
+  type TelemetryBillingEntrySource,
   type TelemetryCliType,
   type TelemetryNativePlatform,
+  type TelemetryPaywallKind,
   type TelemetryPlatform,
 } from './posthog-events';
 

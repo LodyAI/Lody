@@ -8,6 +8,7 @@ export type * from './session-mirror';
 export type * from './session-control-plane';
 export * from './session-cancel-request';
 export * from './roost-cloud-history';
+export * from './roost-stream-format';
 
 export type {
   AbsolutePath,

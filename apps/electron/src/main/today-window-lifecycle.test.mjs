@@ -177,18 +177,6 @@ void test('parking a fullscreen window leaves fullscreen before hiding', () => {
   assert.equal(window.visible, false)
 })
 
-void test('disabling Today closes a visible or parked window for good', () => {
-  const { lifecycle } = setup()
-  for (const parked of [false, true]) {
-    const window = lifecycle.open({ workspace: 'w' })
-    lifecycle.committed(window, 0)
-    if (parked) window.close()
-    lifecycle.close(window)
-    assert.equal(window.destroyed, true)
-    assert.equal(lifecycle.has(window), false)
-  }
-})
-
 void test('a reloaded Today window can park again', () => {
   const { lifecycle } = setup()
   const window = lifecycle.open({ workspace: 'w' })

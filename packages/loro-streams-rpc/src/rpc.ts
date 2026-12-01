@@ -210,6 +210,8 @@ import {
   SessionHistoryReadQuerySchema,
   SessionHistoryWriteResponseSchema,
   SessionHistoryWriteOperationSchema,
+  SorbetRemoteControlResponseSchema,
+  type SorbetRemoteControlResponse,
 } from '@lody/shared';
 import {
   encryptRpcSecret,
@@ -313,6 +315,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-capabilities-refresh',
   'machine/acp-capabilities-refresh-cancel',
   'machine/acp-authenticate',
+  'machine/sorbet-control',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
@@ -508,6 +511,22 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         authenticationRequestId: z.string().trim().min(1).max(1024),
         interactionId: z.string().trim().min(1).max(1024),
         authenticationInputEnvelope: RpcSecretEnvelopeSchema,
+      })
+      .strict(),
+  ]),
+}).strict();
+
+export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/sorbet-control'),
+  params: z.discriminatedUnion('action', [
+    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
+    z
+      .object({
+        action: z.literal('execute'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        operationEnvelope: RpcSecretEnvelopeSchema,
+        responseKey: RpcSecretPublicKeySchema,
       })
       .strict(),
   ]),
@@ -923,6 +942,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpCapabilitiesRefreshRpcRequestSchema,
   LoroMachineAcpCapabilitiesRefreshCancelRpcRequestSchema,
   LoroMachineAcpAuthenticateRpcRequestSchema,
+  LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
@@ -1833,6 +1853,7 @@ export type LoroMachineRpcResult =
   | MemoryProviderResponse
   | MachinePiExtensionsResponse
   | MachineBugReportResponse
+  | SorbetRemoteControlResponse
   | SessionCancelResponse
   | LoroSessionLiveStatusRpcResponse
   | SessionWithdrawInputResponse
@@ -2296,6 +2317,10 @@ const parseRpcSuccessResult = async (
   if (response.method === 'machine/acp-authenticate') {
     const parsed = MachineAcpAuthenticateResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as MachineAcpAuthenticateResponse) : null;
+  }
+  if (response.method === 'machine/sorbet-control') {
+    const parsed = SorbetRemoteControlResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/acp-binary-status') {
     const parsed = MachineAcpBinaryStatusResponseSchema.safeParse(response.result);
@@ -3429,6 +3454,25 @@ export class LoroStreamsMachineRpcClient {
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
+  async requestMachineSorbetControl(
+    params:
+      | { action: 'prepare'; requestId: string }
+      | {
+          action: 'execute';
+          requestId: string;
+          runtimeNonce: string;
+          operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
+          responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
+        },
+    timeoutMs = 35_000
+  ): Promise<SorbetRemoteControlResponse | null> {
+    return (await this.sendRequest({
+      method: 'machine/sorbet-control',
+      params,
+      timeoutMs,
+    })) as SorbetRemoteControlResponse | null;
+  }
+
   async requestMachineAcpCapabilitiesRefresh(options: {
     configId: AgentConfigId;
     force?: boolean;
@@ -4417,6 +4461,19 @@ export class LoroStreamsMachineRpcClient {
               };
         }
       | {
+          method: 'machine/sorbet-control';
+          timeoutMs: number;
+          params:
+            | { action: 'prepare'; requestId: string }
+            | {
+                action: 'execute';
+                requestId: string;
+                runtimeNonce: string;
+                operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
+                responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
+              };
+        }
+      | {
           method: 'machine/acp-binary-status';
           timeoutMs: number;
           params: {
@@ -4955,6 +5012,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/acp-authenticate':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/sorbet-control':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/acp-binary-status':

@@ -137,10 +137,56 @@ jobs:
           set -euo pipefail
           xvfb-run -a node .github/scripts/cloud-electron-smoke.mjs
 
+  mobile-smoke-web:
+    name: Mobile smoke web bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NODE_VERSION: '22.23.4'
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+    steps:
+      - name: Checkout LodyAI/Lody
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install mobile dependencies
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+
+      - name: Build placeholder mobile smoke web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack pnpm --filter @lody/mobile-capacitor run build:smoke:web
+          tar -czf "${RUNNER_TEMP}/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist .
+
+      - name: Upload mobile smoke web bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-gate-mobile-smoke-web-${{ github.run_id }}
+          path: ${{ runner.temp }}/mobile-smoke-web.tar.gz
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   mobile-ios-smoke:
     name: Mobile iOS Simulator startup smoke
+    needs:
+      - mobile-smoke-web
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       NODE_VERSION: '22.23.4'
@@ -165,6 +211,20 @@ jobs:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
         run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
 
+      - name: Download prebuilt mobile smoke web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-gate-mobile-smoke-web-${{ github.run_id }}
+          path: ${{ runner.temp }}/mobile-smoke-web
+
+      - name: Extract prebuilt mobile smoke web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf apps/mobile-capacitor/dist
+          mkdir -p apps/mobile-capacitor/dist
+          tar -xzf "${RUNNER_TEMP}/mobile-smoke-web/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist
+
       - name: Ensure CocoaPods
         shell: bash
         run: |
@@ -176,6 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           corepack pnpm --filter @lody/mobile-capacitor run test:smoke:ios -- \
+            --skip-build \
             --timeout 120000 \
             --artifact-dir "${RUNNER_TEMP}/ios-simulator-smoke"
 
@@ -189,6 +250,8 @@ jobs:
 
   mobile-android-smoke:
     name: Mobile Android Emulator startup smoke
+    needs:
+      - mobile-smoke-web
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -229,6 +292,20 @@ jobs:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
         run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
 
+      - name: Download prebuilt mobile smoke web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-gate-mobile-smoke-web-${{ github.run_id }}
+          path: ${{ runner.temp }}/mobile-smoke-web
+
+      - name: Extract prebuilt mobile smoke web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf apps/mobile-capacitor/dist
+          mkdir -p apps/mobile-capacitor/dist
+          tar -xzf "${RUNNER_TEMP}/mobile-smoke-web/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist
+
       - name: Prepare Android Emulator AVD
         shell: bash
         run: |
@@ -254,6 +331,7 @@ jobs:
         run: |
           set -euo pipefail
           corepack pnpm --filter @lody/mobile-capacitor run test:smoke:android -- \
+            --skip-build \
             --avd lody-smoke \
             --artifact-dir "${RUNNER_TEMP}/android-emulator-smoke"
 
@@ -465,11 +543,102 @@ jobs:
         shell: bash
         run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-e2e.log"
 
+  selfhost-mobile-smoke-web:
+    name: Self-host Mobile iOS smoke web bundle
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.target-environment }}
+    timeout-minutes: 20
+    env:
+      NODE_VERSION: '22.23.4'
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+    steps:
+      - name: Checkout LodyAI/Lody
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Setup Node.js
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Checkout self-host E2E harness (read-only deploy key)
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: loro-dev/lody
+          ref: main
+          path: .selfhost-e2e
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Build self-host Mobile iOS smoke web bundle (redacted public logs)
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.source-sha }}
+          SELFHOST_DIR: ${{ github.workspace }}/.selfhost-e2e
+          SELFHOST_LOG: ${{ runner.temp }}/selfhost-mobile-smoke-web.log
+          SELFHOST_SUITE_LABEL: selfhost-mobile-smoke-web
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
+          FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          OSS_WORKTREE="$(pwd)"
+          set +e
+          (
+            set -euo pipefail
+            rm -rf "${SELFHOST_DIR}/lody-oss"
+            git clone --no-checkout "${OSS_WORKTREE}" "${SELFHOST_DIR}/lody-oss"
+            git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
+            git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
+            cd "${SELFHOST_DIR}"
+            corepack pnpm --filter '{.}' --filter '{./lody-oss/apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+            node local-stack/scripts/test-mobile-ios-auth-smoke.mjs \
+              --build-web-only \
+              --web-out-dir "${RUNNER_TEMP}/selfhost-mobile-web"
+            tar -czf "${RUNNER_TEMP}/selfhost-mobile-web.tar.gz" -C "${RUNNER_TEMP}/selfhost-mobile-web" .
+          ) >"${SELFHOST_LOG}" 2>&1
+          EXIT_CODE=$?
+          set -e
+          if [[ "${EXIT_CODE}" -ne 0 ]]; then
+            node .github/scripts/selfhost-e2e-report.mjs "${SELFHOST_DIR}" "${EXIT_CODE}" "${SELFHOST_LOG}"
+          else
+            echo "[selfhost-e2e] status=passed exitCode=0 suites=selfhost-mobile-smoke-web:passed"
+          fi
+
+      - name: Upload self-host Mobile iOS smoke web bundle
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-gate-selfhost-mobile-web-${{ github.run_id }}
+          path: ${{ runner.temp }}/selfhost-mobile-web.tar.gz
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Cleanup self-host E2E checkout and logs
+        if: always() && vars.SELFHOST_E2E_ENABLED == 'true'
+        shell: bash
+        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-smoke-web.log" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web.tar.gz"
+
   selfhost-mobile-ios-smoke:
     name: Self-host Mobile iOS authenticated startup smoke
+    needs:
+      - selfhost-mobile-smoke-web
     runs-on: xcode-27
     environment: ${{ inputs.target-environment }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       NODE_VERSION: '22.23.4'
@@ -498,6 +667,22 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
+
+      - name: Download prebuilt self-host Mobile iOS smoke web bundle
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-gate-selfhost-mobile-web-${{ github.run_id }}
+          path: ${{ runner.temp }}/selfhost-mobile-web-archive
+
+      - name: Extract prebuilt self-host Mobile iOS smoke web bundle
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/selfhost-mobile-web"
+          mkdir -p "${RUNNER_TEMP}/selfhost-mobile-web"
+          tar -xzf "${RUNNER_TEMP}/selfhost-mobile-web-archive/selfhost-mobile-web.tar.gz" -C "${RUNNER_TEMP}/selfhost-mobile-web"
 
       - name: Install self-host mobile prerequisites (mkcert + CocoaPods + convex-local-backend)
         if: vars.SELFHOST_E2E_ENABLED == 'true'
@@ -542,6 +727,7 @@ jobs:
           SELFHOST_SUITE_LABEL: selfhost-mobile-ios-smoke
           LODY_LORO_STREAMS_WS_ENABLED: '1'
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          LODY_MOBILE_AUTH_SMOKE_WEB_DIR: ${{ runner.temp }}/selfhost-mobile-web
           FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
           FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
         run: |
@@ -566,4 +752,4 @@ jobs:
       - name: Cleanup self-host E2E checkout and logs
         if: always() && vars.SELFHOST_E2E_ENABLED == 'true'
         shell: bash
-        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log"
+        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web-archive"

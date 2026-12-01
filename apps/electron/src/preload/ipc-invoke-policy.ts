@@ -95,6 +95,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'inspectRecoveryFile',
       'recoveryReplacementPlan',
       'beginRecoveryReplacement',
+      'replaceRecoveryVault',
       'continueRecoveryReplacement',
       'abandonRecoveryReplacement',
       'recentAccountSecurityEvents',

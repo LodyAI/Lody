@@ -1,6 +1,7 @@
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
   LORO_STREAMS_BUCKET_ID,
@@ -426,13 +427,7 @@ export async function withMachineRpcClient<T>(
             webSocketEnabled,
             baseUrl,
             args.workspaceId,
-            wsAuthCallback
-              ? async ({ reason, previousToken }) =>
-                  await wsAuthCallback({
-                    reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                    previousToken,
-                  })
-              : undefined
+            wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),
@@ -932,10 +927,16 @@ export async function syncWorkspaceMetaForRead(
 export async function syncDocForRead(
   manager: Pick<LoroDocumentManager, 'syncDocOrThrow'>,
   docId: string,
-  reason: string
+  reason: string,
+  options: { retainLoadedDocs?: boolean } = {}
 ): Promise<void> {
   try {
-    await manager.syncDocOrThrow(docId, { reason });
+    await manager.syncDocOrThrow(docId, {
+      reason,
+      ...(options.retainLoadedDocs !== undefined
+        ? { retainLoadedDocs: options.retainLoadedDocs }
+        : {}),
+    });
   } catch (error) {
     throw buildOfflineHint(error);
   }

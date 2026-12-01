@@ -7,6 +7,7 @@ import {
   type SessionGCDeps,
   evaluateMemoryPressure,
 } from './session-gc-manager';
+import type { LoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
 
 // Mock the memory utility
 vi.mock('@/utils/memory', () => ({
@@ -23,6 +24,7 @@ vi.mock('@/utils/memory', () => ({
 import { getMemoryPressureSnapshot } from '@/utils/memory';
 
 const mockedGetMemoryPressureSnapshot = vi.mocked(getMemoryPressureSnapshot);
+const MIB = 1024 * 1024;
 
 describe('SessionGCManager', () => {
   let cleanMock: ReturnType<typeof vi.fn<(sessionId: SessionId) => Promise<void>>>;
@@ -84,7 +86,8 @@ describe('SessionGCManager', () => {
       maxEvictionsPerCall: 100,
       pressureRecheckAttempts: 0,
       pressureRecheckDelayMs: 500,
-      wasmPressureHeapBytes: 3 * 1024 * 1024 * 1024,
+      wasmPressureHeapBytes: 384 * MIB,
+      wasmPressureLinearBytes: 1536 * MIB,
       wasmPressureIdleTimeoutMs: 2 * 60 * 1000,
       ...config,
     };
@@ -194,31 +197,69 @@ describe('SessionGCManager', () => {
       expect(cleanMock).toHaveBeenCalledWith(s1);
     });
 
-    it('shortens the idle timeout once the Loro WebAssembly heap nears its limit', async () => {
-      let heapBytes: number | null = 1024 ** 3;
+    it('collects sessions idle for 2 minutes once either Loro metric nears its own ceiling', async () => {
+      let stats: LoroWasmMemoryStats | null = {
+        liveHeapBytes: 100 * MIB,
+        linearBytes: 900 * MIB,
+        linearExceeded: false,
+      };
       const manager = createManager(undefined, 'linux', {
-        readWasmHeapBytes: () => heapBytes,
+        readWasmMemory: () => stats,
         cleanSession: async (sessionId) => {
           await cleanMock(sessionId);
           sessionActivities.delete(sessionId);
         },
       });
       const recent = 'recent' as SessionId;
+      const older = 'older' as SessionId;
       const active = 'active' as SessionId;
       sessionActivities.set(recent, Date.now() - 5 * 60_000);
+      sessionActivities.set(older, Date.now() - 6 * 60_000);
       sessionActivities.set(active, Date.now() - 10 * 60_000);
       activeTurns.add(active);
 
-      // Host memory is plentiful; only the 32-bit heap is filling.
+      // Linear memory of 900MiB is far from its 2GiB ceiling and the live heap is small.
       await manager.sweep();
       expect(cleanMock).not.toHaveBeenCalled();
 
-      heapBytes = 3.5 * 1024 ** 3;
+      stats = { liveHeapBytes: 400 * MIB, linearBytes: 900 * MIB, linearExceeded: false };
+      await manager.sweep();
+      expect(cleanMock.mock.calls).toEqual([[older], [recent]]);
+
+      sessionActivities.set(recent, Date.now() - 5 * 60_000);
+      stats = { liveHeapBytes: 100 * MIB, linearBytes: 1600 * MIB, linearExceeded: false };
       await manager.sweep();
       await manager.sweep();
-      expect(cleanMock.mock.calls).toEqual([[recent]]);
-      // The heap never shrinks, so entering this mode is announced once, not per sweep.
+      expect(cleanMock.mock.calls).toEqual([[older], [recent], [recent]]);
+      // Announced once per process, not per sweep.
       expect(loggerMock.warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('hands a pressured sweep to process-wide Loro recovery, which evicts without a heap read', async () => {
+      const requested: string[] = [];
+      const manager = createManager(undefined, 'linux', {
+        readWasmMemory: () => ({
+          liveHeapBytes: 450 * MIB,
+          linearBytes: 600 * MIB,
+          linearExceeded: false,
+        }),
+        requestWasmRecovery: async (trigger) => {
+          requested.push(trigger);
+          return 'recovered';
+        },
+      });
+      const idle = 'idle' as SessionId;
+      const fresh = 'fresh' as SessionId;
+      sessionActivities.set(idle, Date.now() - 3 * 60_000);
+      sessionActivities.set(fresh, Date.now() - 30_000);
+
+      await manager.sweep();
+      expect(requested).toEqual(['pressure']);
+      // The sweep itself cleaned nothing; recovery owns the pass.
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      await expect(manager.evictIdleForWasmPressure()).resolves.toBe(1);
+      expect(cleanMock.mock.calls).toEqual([[idle]]);
     });
 
     it('does not clean sessions with active turns', async () => {

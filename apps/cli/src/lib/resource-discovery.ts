@@ -7,6 +7,7 @@ import {
   summarizeAgentRunConfigCapabilities,
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  isAntigravityQuotaDisabledEntryType,
   parseRateLimitEntryKey,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
@@ -538,7 +539,9 @@ export function agentConfigQuotaResetAt(
   let latest: number | undefined;
   for (const [key, value] of Object.entries(rateLimits)) {
     if (!isCurrentRateLimit(value)) continue;
-    if (parseRateLimitEntryKey(key).agentConfigId !== agentConfigId) continue;
+    const parsed = parseRateLimitEntryKey(key);
+    if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) continue;
+    if (parsed.agentConfigId !== agentConfigId) continue;
     for (const window of value.windows) {
       if (window.usedPercent < 100) continue;
       const reset = quotaResetMs(window, nowMs);
@@ -551,7 +554,10 @@ export function agentConfigQuotaResetAt(
 export function summarizeMachineQuota(rateLimits: Record<string, unknown>) {
   const nowMs = Date.now();
   return Object.entries(rateLimits)
-    .filter((entry): entry is [string, RateLimit] => isCurrentRateLimit(entry[1]))
+    .filter((entry): entry is [string, RateLimit] => {
+      if (!isCurrentRateLimit(entry[1])) return false;
+      return !isAntigravityQuotaDisabledEntryType(parseRateLimitEntryKey(entry[0]).cliType);
+    })
     .flatMap(([key, limit]) => {
       const { agentConfigId } = parseRateLimitEntryKey(key);
       return limit.windows.map((window) => {

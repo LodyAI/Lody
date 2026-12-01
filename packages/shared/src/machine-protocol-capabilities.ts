@@ -27,6 +27,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
+  sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
   builtinPi: 'builtinPi',
@@ -121,6 +122,8 @@ export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCO
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
+/** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
+export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 1;
@@ -137,7 +140,9 @@ export const PROVIDER_SETUP_PROTOCOL_VERSION = 1;
 const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 // v3 supports frozen full-message one-time schedules.
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+// v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
+const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
@@ -780,6 +785,17 @@ export function machineSupportsScheduledMessagesProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULED_MESSAGES_PROTOCOL_VERSION
+  );
+}
+
+/** Older strict schedule schemas reject `definition.mcpServerIds`, so explicit selections require v4. */
+export function machineSupportsScheduleMcpProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_MCP_PROTOCOL_VERSION
   );
 }
 

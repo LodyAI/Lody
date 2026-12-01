@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Cause, Effect, Exit, Layer, ManagedRuntime } from 'effect';
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { ConvexHttpClient } from 'convex/browser';
 import { ConvexError } from 'convex/values';
@@ -10,7 +10,12 @@ import type { RecoveryVaultCiphertextDto } from '@lody/cloud-api';
 import { RecoveryVaults } from '@lody/e2ee-core';
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services';
 import { decodeRecoveryVaultCiphertext, encodeRecoveryVaultCiphertext } from '@lody/e2ee-core/host';
-import { parseRecoveryFile } from '@lody/e2ee-core/protocol';
+import { Bytes, parseRecoveryFile, signGenesisRecord } from '@lody/e2ee-core/protocol';
+import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
+import { personalEntryPins } from '../src/entry-pins';
+import { recoveryWorkspacesPort } from '../src/recovery-port';
+import type { E2eePasskeyPort } from '@lody/platform/e2ee-passkey';
+import { createHmac } from 'node:crypto';
 
 beforeEach(() => {
   vi.stubGlobal('indexedDB', new IDBFactory());
@@ -181,6 +186,12 @@ for (const surface of ['vault', 'workspaces'] as const) {
         setup: async () => {
           throw new Error('unexpected setup');
         },
+        revokeOtherRecoveryDevices: async () => {
+          throw new Error('unexpected revoke');
+        },
+        abandonRecovery: async () => {
+          throw new Error('unexpected abandon');
+        },
       },
     });
     const clock = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
@@ -328,6 +339,8 @@ it('bounds hung vault and workspace recovery RPCs at 90s while preserving 30s Un
           throw new Error('unused');
         },
         setup: async () => ({ outcome: 'Committed', recoverable: true }),
+        revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+        abandonRecovery: async () => ({ outcome: 'Committed' }),
       },
     });
     let resolveSlow!: (value: unknown) => void;
@@ -524,3 +537,428 @@ it('createWithPassword skips redundant reopen, methods batches slot reads, and S
   expect(methodPaths.filter((path) => path === 'e2eeRecoveryVault:readEntry')).toHaveLength(1);
   expect(methodPaths.filter((path) => path === 'e2eeRecoveryVault:readIndex')).toHaveLength(1);
 }, 30_000);
+
+function syntheticPasskeyPort(): E2eePasskeyPort {
+  const credentials: { id: string; userHandle: Uint8Array; secret: Buffer }[] = [];
+  return {
+    available: async () => true,
+    register: async (input) => {
+      const id = Buffer.alloc(16, credentials.length + 1).toString('base64url');
+      credentials.push({
+        id,
+        userHandle: new Uint8Array(input.userHandle),
+        secret: Buffer.alloc(32, credentials.length + 5),
+      });
+      return { credentialId: id, prfEnabled: true };
+    },
+    authenticate: async (input) => {
+      const chosen =
+        input.allowCredentialIds.length > 0
+          ? credentials.find((c) => input.allowCredentialIds.includes(c.id))
+          : credentials.at(-1);
+      if (!chosen) throw new Error('missing synthetic passkey');
+      const prf = createHmac('sha256', chosen.secret).update(input.prfInput).digest();
+      return {
+        credentialId: chosen.id,
+        userHandle: new Uint8Array(chosen.userHandle),
+        userVerified: true,
+        prfFirst: new Uint8Array(prf),
+      };
+    },
+  };
+}
+
+function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
+  const entriesByVault = new Map<string, Map<string, RecoveryVaultCiphertextDto>>();
+  const indexByVault = new Map<string, RecoveryVaultCiphertextDto | null>();
+  let currentVault: string | null = null;
+  let replacingVault: string | null = null;
+  const vaultEntries = (id: string) => {
+    let map = entriesByVault.get(id);
+    if (!map) {
+      map = new Map();
+      entriesByVault.set(id, map);
+    }
+    return map;
+  };
+  const mutations: string[] = [];
+  const client = new ConvexHttpClient('https://synthetic.test', {
+    fetch: async (_url, init) => {
+      const {
+        path,
+        args: [args],
+      } = JSON.parse(String(init?.body));
+      mutations.push(path);
+      let value: unknown;
+      if (path === 'e2eeMembers:workspaces')
+        value = [{ id: 'w1', name: 'Alpha', genesisHash: 'a'.repeat(64) }];
+      else if (path === 'e2eeRecoveryVault:hasAccountVault')
+        value = { exists: currentVault !== null };
+      else if (path === 'e2eeRecoveryVault:replacementState')
+        value = { current: currentVault, replacing: replacingVault };
+      else if (path === 'e2eeRecoveryVault:reserveReplacementVault') {
+        if (!currentVault) throw new Error('e2ee_recovery_missing');
+        if (replacingVault) throw new Error('e2ee_recovery_replacing');
+        replacingVault = String(args.vaultId);
+        value = { ok: true };
+      } else if (path === 'e2eeRecoveryVault:finishReplacement') {
+        if (
+          currentVault !== args.oldVaultId ||
+          replacingVault !== args.newVaultId ||
+          !indexByVault.get(String(args.newVaultId))
+        )
+          throw new Error('e2ee_recovery_conflict');
+        currentVault = String(args.newVaultId);
+        replacingVault = null;
+        value = { ok: true };
+      } else if (path === 'e2eeRecoveryVault:abandonReplacement') {
+        if (replacingVault !== args.vaultId) throw new Error('e2ee_recovery_conflict');
+        replacingVault = null;
+        value = { ok: true };
+      } else if (path === 'e2eeRecoveryVault:putImmutable') {
+        const id = String(args.vaultId);
+        if (!currentVault && !replacingVault) currentVault = id;
+        vaultEntries(id).set(args.entry.entryId, args.entry);
+        value = { ok: true };
+      } else if (path === 'e2eeRecoveryVault:readEntry') {
+        value = vaultEntries(String(args.vaultId)).get(String(args.entryId)) ?? null;
+      } else if (path === 'e2eeRecoveryVault:readEntries') {
+        const map = vaultEntries(String(args.vaultId));
+        value = (args.entryIds as string[]).map((id) => map.get(id) ?? null);
+      } else if (path === 'e2eeRecoveryVault:readIndex') {
+        value = indexByVault.get(String(args.vaultId)) ?? null;
+      } else if (path === 'e2eeRecoveryVault:compareAndSwapIndex') {
+        indexByVault.set(String(args.vaultId), args.next);
+        value = { outcome: 'Committed' };
+      } else if (path === 'e2eeRecoveryVault:deleteUnreferenced') {
+        vaultEntries(String(args.vaultId)).delete(String(args.entryId));
+        value = { ok: true };
+      } else throw new Error('unexpected synthetic operation: ' + path);
+      return new Response(JSON.stringify({ status: 'success', value }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  return {
+    client,
+    mutations,
+    state: () => ({ current: currentVault, replacing: replacingVault }),
+    setState: (next: { current: string | null; replacing: string | null }) => {
+      currentVault = next.current;
+      replacingVault = next.replacing;
+    },
+    entriesByVault,
+    indexByVault,
+    passkey: options?.passkey,
+  };
+}
+
+async function seedReadyPin(accountId: string, workspaceId: string) {
+  const pins = personalEntryPins('lody-e2ee:web:v1:entry-pins');
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+  const offer = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const device = yield* importBrowserDevice({
+          signingPrivate: new Uint8Array(32).fill(7),
+          encryptionPrivate: new Uint8Array(32).fill(8),
+        });
+        const signed = yield* signGenesisRecord({
+          signer: device,
+          encryptionPublicKey: device.enc,
+          initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(9))),
+          membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(7))),
+          userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),
+        });
+        return {
+          version: 1 as const,
+          workspaceId,
+          genesisHash: toHex(signed.genesis.toBytes()),
+          genesisRecordHex: toHex(signed.record),
+          endorser: toHex(device.publicKey.toBytes()),
+          membershipId: toHex(new Uint8Array(16).fill(7)),
+          pairingSessionId: toHex(new Uint8Array(16).fill(10)),
+        };
+      })
+    )
+  );
+  try {
+    await Effect.runPromise(pins.prepare(accountId, offer));
+    await Effect.runPromise(pins.finish(accountId, offer, 'ready'));
+  } finally {
+    pins.close();
+  }
+}
+
+it('one-step replaces vaults across file->password->passkey->file and resumes mid-way Pending crash on state.replacing only', async () => {
+  const passkey = syntheticPasskeyPort();
+  const f = replacementFixture({ passkey });
+  await seedReadyPin('abc', 'w1');
+  let setupOutcome: 'Committed' | 'Pending' = 'Committed';
+  const calls: string[] = [];
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    passkey,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async (_ws, input) => {
+        calls.push(`setup:${input.vault.vaultId}`);
+        return { outcome: setupOutcome, recoverable: setupOutcome === 'Committed' };
+      },
+      revokeOtherRecoveryDevices: async (_ws, input) => {
+        calls.push(`revoke:${input.vault.vaultId}`);
+        return { outcome: 'Committed' };
+      },
+      abandonRecovery: async (_ws, input) => {
+        calls.push(`abandon:${input.vaultId}`);
+        return { outcome: 'Committed' };
+      },
+    },
+  });
+  let file1 = new Uint8Array();
+  let file2 = new Uint8Array();
+  const created = await Effect.runPromise(
+    engine.create(async (bytes) => {
+      file1 = bytes.slice();
+      return bytes.slice();
+    })
+  );
+  const v1 = created.vaultId;
+  expect(f.state()).toEqual({ current: v1, replacing: null });
+
+  const r1 = await Effect.runPromise(
+    engine.replaceVault({
+      create: { method: 'password', password: 'new-vault-passphrase-1' },
+      compromised: false,
+    })
+  );
+  expect(r1).toEqual({ outcome: 'Committed' });
+  const v2 = f.state().current!;
+  expect(v2).not.toBe(v1);
+  expect(f.state().replacing).toBeNull();
+  expect((await Effect.runPromise(engine.plan())).methods).toEqual({
+    hasFile: false,
+    hasPassword: true,
+    hasPasskey: false,
+  });
+
+  const r2 = await Effect.runPromise(
+    engine.replaceVault({
+      create: { method: 'passkey', label: 'YubiKey' },
+      compromised: false,
+    })
+  );
+  expect(r2).toEqual({ outcome: 'Committed' });
+  const v3 = f.state().current!;
+  expect(v3).not.toBe(v2);
+  expect((await Effect.runPromise(engine.plan())).methods).toEqual({
+    hasFile: false,
+    hasPassword: false,
+    hasPasskey: true,
+  });
+
+  setupOutcome = 'Pending';
+  const pending = await Effect.runPromise(
+    engine.replaceVault({
+      create: {
+        method: 'file',
+        saveAndRead: async (bytes) => {
+          file2 = bytes.slice();
+          return bytes.slice();
+        },
+      },
+      compromised: false,
+    })
+  );
+  expect(pending).toEqual({ outcome: 'Pending', step: 'setup', workspace: 'Alpha' });
+  const v4 = f.state().replacing!;
+  expect(v4).toMatch(/^[0-9a-f]{64}$/);
+  expect(f.state().current).toBe(v3);
+
+  const planMid = await Effect.runPromise(engine.plan());
+  expect(planMid.replacing).toBe(true);
+  expect(planMid.replacingMethods).toEqual({
+    hasFile: true,
+    hasPassword: false,
+    hasPasskey: false,
+  });
+
+  setupOutcome = 'Committed';
+  await expect(
+    Effect.runPromise(
+      engine.continueReplacement({ unlock: { file: file1.slice() }, compromised: false })
+    )
+  ).rejects.toThrow('e2ee_recovery_authentication');
+
+  const unwiredPort = recoveryWorkspacesPort({
+    engine: async () => engine,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  expect(unwiredPort.replacement).toBeNull();
+
+  let chooseCalledSync = false;
+  const port = recoveryWorkspacesPort({
+    engine: async () => engine,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => {
+      chooseCalledSync = true;
+      return Promise.resolve(file2.slice());
+    },
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+    supportsReplacement: true,
+  });
+  const continuePromise = port.replacement!.continue({ compromised: false, method: 'file' });
+  expect(chooseCalledSync).toBe(true);
+  expect(await continuePromise).toEqual({ outcome: 'Committed' });
+  expect(f.state()).toEqual({ current: v4, replacing: null });
+
+  file1.fill(0);
+  file2.fill(0);
+  engine.dispose();
+}, 60_000);
+
+it('reports shell-vault replacingMethods all-false for abandon, infers passkey rev-0, and fails closed on corrupt pins or non-access-loss errors', async () => {
+  const f = replacementFixture();
+  await seedReadyPin('abc', 'w1');
+  let failSetupWith: unknown = null;
+  const abandonedVaults: string[] = [];
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async () => {
+        if (failSetupWith) throw failSetupWith;
+        return { outcome: 'Committed', recoverable: true };
+      },
+      revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      abandonRecovery: async (_ws, input) => {
+        abandonedVaults.push(input.vaultId);
+        return { outcome: 'Committed' };
+      },
+    },
+  });
+
+  const v1 = (await Effect.runPromise(engine.create(async (b) => b.slice()))).vaultId;
+  const shellId = '1'.repeat(64);
+  f.setState({ current: v1, replacing: shellId });
+
+  const shellPlan = await Effect.runPromise(engine.plan());
+  expect(shellPlan.replacing).toBe(true);
+  expect(shellPlan.replacingMethods).toEqual({
+    hasFile: false,
+    hasPassword: false,
+    hasPasskey: false,
+  });
+
+  f.indexByVault.set(shellId, {
+    ...f.entriesByVault.get(v1)!.get(v1)!,
+    entryId: 'a'.repeat(64),
+    revision: 0,
+  });
+  const inferredPlan = await Effect.runPromise(engine.plan());
+  expect(inferredPlan.replacingMethods).toEqual({
+    hasFile: false,
+    hasPassword: false,
+    hasPasskey: true,
+  });
+  f.indexByVault.delete(shellId);
+
+  expect(await Effect.runPromise(engine.abandonReplacement())).toEqual({ outcome: 'Committed' });
+  expect(abandonedVaults).toEqual([shellId]);
+  expect(f.state()).toEqual({ current: v1, replacing: null });
+
+  failSetupWith = new Error('transient_disk_error');
+  const finishBefore = f.mutations.filter(
+    (m) => m === 'e2eeRecoveryVault:finishReplacement'
+  ).length;
+  await expect(
+    Effect.runPromise(
+      engine.replaceVault({
+        create: { method: 'file', saveAndRead: async (b) => b.slice() },
+        compromised: false,
+      })
+    )
+  ).rejects.toThrow('e2ee_recovery_failed');
+  expect(f.mutations.filter((m) => m === 'e2eeRecoveryVault:finishReplacement')).toHaveLength(
+    finishBefore
+  );
+  failSetupWith = null;
+  await Effect.runPromise(engine.abandonReplacement());
+
+  const dbReq = indexedDB.open('lody-e2ee:web:v1:entry-pins', 1);
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    dbReq.onsuccess = () => resolve(dbReq.result);
+    dbReq.onerror = () => reject(dbReq.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('pins', 'readwrite');
+    tx.objectStore('pins').put({ broken: true }, JSON.stringify(['abc', 'w-corrupt']));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+
+  await expect(
+    Effect.runPromise(
+      engine.replaceVault({
+        create: { method: 'file', saveAndRead: async (b) => b.slice() },
+        compromised: false,
+      })
+    )
+  ).rejects.toThrow('e2ee_recovery_storage');
+  expect(f.state().replacing).toBeNull();
+  expect(f.mutations.filter((m) => m === 'e2eeRecoveryVault:finishReplacement')).toHaveLength(
+    finishBefore
+  );
+  engine.dispose();
+}, 60_000);
+
+it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Convex finishReplacement succeeds', async () => {
+  const f = replacementFixture();
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async () => ({ outcome: 'Committed', recoverable: true }),
+      revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      abandonRecovery: async () => ({ outcome: 'Committed' }),
+    },
+  });
+  const v1 = (await Effect.runPromise(engine.create(async (b) => b.slice()))).vaultId;
+  const replaced = await Effect.runPromise(
+    engine.replaceVault({
+      create: { method: 'file', saveAndRead: async (b) => b.slice() },
+      compromised: false,
+    })
+  );
+  expect(replaced).toEqual({ outcome: 'Committed' });
+  expect(f.state().current).not.toBe(v1);
+  expect(f.state().replacing).toBeNull();
+  expect(f.indexByVault.get(f.state().current!)).toBeTruthy();
+  engine.dispose();
+});

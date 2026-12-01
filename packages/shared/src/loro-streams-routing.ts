@@ -33,6 +33,7 @@ export const LORO_STREAMS_REMOTE_CURSOR_HISTORICAL_ALIAS_BASE_URLS = [
 export const LORO_STREAMS_LARGE_POST_SHARD_MIN_BYTES = 64 * 1024;
 export const LORO_META_STREAM_SUFFIX = 'meta';
 export const LORO_SESSION_STREAM_SEGMENT = 's';
+export const LORO_SESSION_HISTORY_STREAM_SEGMENT = 'sh';
 export {
   LORO_CODE_COLLAB_FILE_INDEX_STREAM_SEGMENT,
   LORO_CODE_COLLAB_FILE_INDEX_SIGNAL_STREAM_SEGMENT,
@@ -205,6 +206,8 @@ export const getLoroStreamsShardUrls = (
 };
 
 const MAX_LORO_STREAMS_RESOURCE_ID_BYTES = 512;
+const LORO_STREAMS_SPACE_ID_PATTERN = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,127}$/;
+const LORO_STREAMS_PRINTABLE_SEGMENT_PATTERN = /^[\x21-\x7e]+$/;
 const loroStreamsResourceIdEncoder = new TextEncoder();
 
 // Durable Streams path-segment rules (formerly enforced by the removed
@@ -215,6 +218,16 @@ const isValidLoroStreamsResourceId = (id: string): boolean =>
   loroStreamsResourceIdEncoder.encode(id).byteLength <= MAX_LORO_STREAMS_RESOURCE_ID_BYTES &&
   !id.includes('/') &&
   !id.includes('\0') &&
+  !id.includes('..');
+
+export const isValidLoroStreamsSpaceId = (id: string): boolean =>
+  typeof id === 'string' && LORO_STREAMS_SPACE_ID_PATTERN.test(id);
+
+const isValidSessionHistoryIdSegment = (id: string): boolean =>
+  typeof id === 'string' &&
+  LORO_STREAMS_PRINTABLE_SEGMENT_PATTERN.test(id) &&
+  !id.includes(':') &&
+  !id.includes('/') &&
   !id.includes('..');
 
 /**
@@ -293,6 +306,40 @@ export const getLoroMetaStreamId = (workspaceId: WorkspaceId) =>
   `${workspaceId}:${LORO_META_STREAM_SUFFIX}`;
 export const getLoroSessionStreamId = (workspaceId: WorkspaceId, sessionId: SessionId) =>
   `${workspaceId}:${LORO_SESSION_STREAM_SEGMENT}:${sessionId}`;
+export const getLoroSessionHistoryStreamId = (
+  workspaceId: WorkspaceId,
+  sessionId: SessionId
+): string => {
+  if (!isValidLoroStreamsSpaceId(workspaceId)) {
+    throw new Error(`invalid Loro Streams workspaceId: ${JSON.stringify(workspaceId)}`);
+  }
+  if (!isValidSessionHistoryIdSegment(sessionId)) {
+    throw new Error(`invalid Loro Streams sessionId: ${JSON.stringify(sessionId)}`);
+  }
+  const streamId = `${workspaceId}:${LORO_SESSION_HISTORY_STREAM_SEGMENT}:${sessionId}`;
+  if (!isValidLoroStreamsResourceId(streamId)) {
+    throw new Error(`invalid Loro Streams session history streamId: ${JSON.stringify(streamId)}`);
+  }
+  return streamId;
+};
+export const parseLoroSessionHistoryStreamId = (
+  value: string
+): { workspaceId: WorkspaceId; sessionId: SessionId } | null => {
+  if (typeof value !== 'string' || !isValidLoroStreamsResourceId(value)) return null;
+  const parts = value.split(':');
+  if (parts.length !== 3 || parts[1] !== LORO_SESSION_HISTORY_STREAM_SEGMENT) return null;
+  const workspaceId = parts[0]!;
+  const sessionId = parts[2]!;
+  if (!isValidLoroStreamsSpaceId(workspaceId) || !isValidSessionHistoryIdSegment(sessionId)) {
+    return null;
+  }
+  return {
+    workspaceId: workspaceId as WorkspaceId,
+    sessionId: sessionId as SessionId,
+  };
+};
+export const isLoroSessionHistoryStreamId = (value: string): boolean =>
+  parseLoroSessionHistoryStreamId(value) !== null;
 export const getCodeCollabFileIndexFlockDocId = (
   workspaceId: WorkspaceId,
   masterSessionId: SessionId

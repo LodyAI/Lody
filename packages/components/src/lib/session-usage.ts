@@ -1,6 +1,7 @@
 import type { AcpCapabilityCacheEntry } from '@lody/shared';
 import {
   CODEX_SPARK_LIMIT_ID,
+  isAntigravityQuotaDisabledEntryType,
   isSubscriptionQuotaEligible,
   normalizePersistedRateLimit,
   parseRateLimitEntryKey,
@@ -167,9 +168,11 @@ export function getAgentRateLimitEntries(
   agentType: string,
   agentConfigId?: AgentConfigId | null
 ): AgentRateLimitEntry[] {
+  if (isAntigravityQuotaDisabledEntryType(agentType)) return [];
   return Object.entries(rateLimits ?? {})
     .flatMap(([key, value]) => {
       const parsed = parseRateLimitEntryKey(key);
+      if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) return [];
       const limits = normalizePersistedRateLimit(parsed.cliType, parsed.limitId, value);
       return limits
         ? [

@@ -8,10 +8,15 @@ import { Provider, createStore } from 'jotai';
 import { LoroRepo } from 'loro-repo';
 
 import {
+  ACP_CAPABILITY_CACHE_VERSION,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getAcpCapabilityCacheKey,
+  getAgentConfigRoomId,
   getScheduleRegistryFlockDocId,
+  getServerNow,
   getSessionRoomId,
   scheduleOwnSessionId,
+  type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
   type ScheduleDocument,
@@ -27,7 +32,12 @@ import en from '../../../locales/en.json';
 import zh from '../../../locales/zh_CN.json';
 
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
+import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
+import {
+  WINDOW_DRAG_REGION_CLASS,
+  WINDOWS_CAPTION_PAD_CLASS,
+} from '../src/ui/window-drag-region';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -42,11 +52,16 @@ import {
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
-import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { agentConfigMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
 import { TestCloudPlatformProvider } from './test-platform';
 
-const layout = vi.hoisted(() => ({ mobile: false, macElectron: false }));
+const layout = vi.hoisted(() => ({
+  mobile: false,
+  macElectron: false,
+  windowsElectron: false,
+  fullscreen: false,
+}));
 const workspaceHarness = vi.hoisted(() => ({
   workspaceId: 'ws-test' as WorkspaceId,
   machines: new Map<MachineId, MachineViewMeta>(),
@@ -61,7 +76,10 @@ vi.mock('../src/lib/electron', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/electron')>();
   return {
     ...actual,
+    isElectronRenderer: () => layout.macElectron || layout.windowsElectron,
     isMacOSElectronRenderer: () => layout.macElectron,
+    isWindowsElectronRenderer: () => layout.windowsElectron,
+    useElectronFullscreen: () => layout.fullscreen,
   };
 });
 vi.mock('@tanstack/react-router', () => ({
@@ -954,6 +972,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     scheduleId: string;
     title: string;
     destination: ScheduleRegistryRow['destination'];
+    agent?: ScheduleDocument['definition']['agent'];
   }) => {
     const repository = new ScheduleRepository(repo, workspaceId);
     const saved = await repository.save({
@@ -968,7 +987,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         prompt: 'Run check',
         trigger: { kind: 'manual' },
         machineId,
-        agent: { agentConfigId: 'agent-1' },
+        agent: args.agent ?? { agentConfigId: 'agent-1' },
         destination: args.destination,
         misfirePolicy: { kind: 'run_once' },
         overlapPolicy: 'queue_one',
@@ -1305,5 +1324,213 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(findDialog()).toBeNull();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('Disk write failed');
     expect(await manualRequestsFor('sched-detail')).toHaveLength(0);
+  });
+
+  it('repairs stale persisted Pi options when re-saving under authoritative capabilities, and preserves them when capabilities are unavailable', async () => {
+    const piAgent: AgentConfigMeta = {
+      id: 'pi-agent' as never,
+      machineId,
+      name: 'Pi',
+      cliType: 'builtin',
+      agentType: 'pi',
+    } as AgentConfigMeta;
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId(piAgent.id)]: piAgent,
+    });
+    const staleAgent = {
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'max' },
+    };
+
+    const offlineDoc = await seedSchedule({
+      scheduleId: 'sched-offline',
+      title: 'Offline Pi Task',
+      destination: { kind: 'new_session' },
+      agent: staleAgent,
+    });
+    workspaceHarness.detailDoc = offlineDoc;
+    await mountWorkspace('sched-offline');
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    const repository = new ScheduleRepository(repo, workspaceId);
+    expect((await repository.read('sched-offline'))?.definition.agent).toEqual(staleAgent);
+
+    workspaceHarness.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'MacBook Pro',
+          ownerUserId: 'owner',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          acpCapabilities: {
+            [getAcpCapabilityCacheKey('pi-agent')]: {
+              modes: [],
+              models: [
+                { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                { modelId: 'openai/o3-mini', name: 'o3-mini' },
+              ],
+              configOptions: [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: 'anthropic/claude-opus-4-6',
+                  options: [
+                    { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                    { value: 'openai/o3-mini', name: 'o3-mini' },
+                  ],
+                },
+                {
+                  id: 'thinking',
+                  name: 'Thinking',
+                  category: 'thought_level',
+                  type: 'select',
+                  currentValue: 'high',
+                  options: [
+                    { value: 'low', name: 'Low' },
+                    { value: 'high', name: 'High' },
+                    { value: 'max', name: 'Max' },
+                  ],
+                },
+              ],
+              declaredModelControls: {
+                'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+                'openai/o3-mini': { effortValues: ['off', 'high'] },
+              },
+              cliType: 'builtin',
+              agentType: 'pi',
+              cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+              provenance: 'runtime',
+              updatedAt: getServerNow(),
+            },
+          },
+        } as unknown as MachineViewMeta,
+      ],
+    ]);
+    const brokenDoc = await seedSchedule({
+      scheduleId: 'sched-broken',
+      title: 'Broken Pi Task',
+      destination: { kind: 'new_session' },
+      agent: staleAgent,
+    });
+    workspaceHarness.detailDoc = brokenDoc;
+    await mountWorkspace('sched-broken');
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    expect((await repository.read('sched-broken'))?.definition.agent).toEqual({
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+  });
+});
+
+describe('schedule header Windows caption clearance', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized)
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    layout.windowsElectron = false;
+    layout.fullscreen = false;
+    layout.mobile = false;
+  });
+
+  it('replaces the responsive header right padding with the Windows caption inset on ScheduleListView', () => {
+    const renderHeaderClasses = (fullscreen: boolean) => {
+      layout.windowsElectron = true;
+      layout.fullscreen = fullscreen;
+      act(() =>
+        root.render(
+          <I18nextProvider i18n={i18next}>
+            <ScheduleListView
+              rows={[timed]}
+              runtimes={[]}
+              ready
+              onOpen={vi.fn()}
+              onNew={vi.fn()}
+              onToggle={vi.fn()}
+              onRun={vi.fn()}
+              onDelete={vi.fn()}
+              onClearEnded={vi.fn()}
+              onOpenSession={vi.fn()}
+              contextForRow={context}
+              now={NOW}
+            />
+          </I18nextProvider>
+        )
+      );
+      return [...container.querySelector('header')!.classList];
+    };
+
+    const fullscreenClasses = renderHeaderClasses(true);
+    const windowedClasses = renderHeaderClasses(false);
+    const windowedSet = new Set(windowedClasses);
+
+    expect(fullscreenClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(windowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(windowedClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    const replacedClasses = fullscreenClasses.filter((cls) => !windowedSet.has(cls));
+    expect(replacedClasses).toHaveLength(2);
+  });
+
+  it('pads ScheduleDetailHeader on narrow Windows Electron panes but leaves desktop modals untouched', () => {
+    const renderDetailHeader = (mobile: boolean, fullscreen: boolean) => {
+      layout.windowsElectron = true;
+      layout.fullscreen = fullscreen;
+      act(() =>
+        root.render(
+          <I18nextProvider i18n={i18next}>
+            <ScheduleDetailHeader
+              kind="task"
+              title="Nightly review"
+              actions={[]}
+              onClose={vi.fn()}
+              mobile={mobile}
+            />
+          </I18nextProvider>
+        )
+      );
+      return [...container.firstElementChild!.classList];
+    };
+
+    const mobileFullscreenClasses = renderDetailHeader(true, true);
+    const mobileWindowedClasses = renderDetailHeader(true, false);
+    const mobileWindowedSet = new Set(mobileWindowedClasses);
+    expect(mobileWindowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(mobileWindowedClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    expect(mobileFullscreenClasses.filter((cls) => !mobileWindowedSet.has(cls))).toHaveLength(1);
+
+    const desktopModalClasses = renderDetailHeader(false, false);
+    expect(desktopModalClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
   });
 });

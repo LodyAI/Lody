@@ -44,15 +44,6 @@ export function openTodayWindow(target: TodayDesktopTarget): boolean {
   return true;
 }
 
-export function closeTodayWindow(): void {
-  const services = getIpcServices();
-  if (!services) {
-    window.close();
-    return;
-  }
-  void services.app.closeTodayWindow().catch(console.error);
-}
-
 export function revealTodayWindow(bindingId: number): void {
   if (!isTodayWindow()) return;
   void getIpcServices()?.app.revealTodayWindow(bindingId).catch(console.error);

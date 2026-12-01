@@ -7,6 +7,7 @@ import { text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
+import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -19,6 +20,7 @@ import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
+import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   Suspense,
@@ -118,6 +120,8 @@ import {
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
+import { useOpenToday } from '@/components/today/use-open-today';
+import { appendSessionToToday } from '@/lib/today/append-session-to-today';
 import { docMetaCacheReadyAtom, sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
 import {
@@ -938,8 +942,8 @@ function WorkspaceChatLanding({
   /** An encrypted workspace's read role cannot seal a pin either; elsewhere pins are preferences. */
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
-  // An embedded landing is a desktop surface (Today has no mobile layout in v1).
   const isMobile = viewportIsMobile && !isEmbedded;
+  const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
   const usesMobileKeyboardAction = isMobile || isNativeAppShell();
   const hidesBillingUi = usesMobileKeyboardAction;
@@ -1584,6 +1588,7 @@ function WorkspaceChatLanding({
   });
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
+  const firePaywallShownOnce = useFireOncePerKey();
   const previousContextTypeRef = useRef(contextType);
   const preSelectionAppliedRef = useRef<string | null>(null);
   const previousPreSelectionKeyRef = useRef<string | null>(null);
@@ -4066,6 +4071,15 @@ function WorkspaceChatLanding({
       });
       console.error('Failed to start session', error);
       if (error instanceof SessionCreateBillingError) {
+        const wallKind =
+          error.code === 'workspace_payment_required' ? 'checkout_pending' : 'free_session_limit';
+        if (postHog && firePaywallShownOnce(`${workspaceId ?? 'unknown'}:${wallKind}`)) {
+          capturePaywallShown(
+            postHog,
+            wallKind,
+            error.code !== 'workspace_payment_required' && !hidesBillingUi
+          );
+        }
         if (error.code === 'workspace_payment_required') {
           toast.error(
             t(
@@ -4097,13 +4111,18 @@ function WorkspaceChatLanding({
               : {
                   action: {
                     label: t('sessions.freeTurnLimitUpgrade'),
-                    onClick: () => openSettings('billing'),
+                    onClick: () => {
+                      capturePaywallUpgradeClicked(postHog, 'free_session_limit');
+                      openSettings('billing');
+                    },
                   },
                 }),
           });
         }
       } else {
-        const errMsg = error instanceof Error ? error.message : String(error);
+        const errMsg =
+          formatAttachmentWorkspaceAccessError(error, t) ??
+          (error instanceof Error ? error.message : String(error));
         toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
@@ -6826,6 +6845,11 @@ function WorkspaceChatLanding({
   });
   const sessionLimitReached =
     !sessionLimitAdmission.allowed && sessionLimitAdmission.reason === 'limit_reached';
+  useEffect(() => {
+    if (isEmbedded || !postHog || !workspaceId || !sessionLimitReached) return;
+    if (!firePaywallShownOnce(`${workspaceId}:free_session_limit`)) return;
+    capturePaywallShown(postHog, 'free_session_limit', !hidesBillingUi);
+  }, [firePaywallShownOnce, hidesBillingUi, isEmbedded, postHog, sessionLimitReached, workspaceId]);
   const sessionLimitNoticeNode = sessionLimitReached ? (
     <SessionLimitNotice
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
@@ -6833,11 +6857,7 @@ function WorkspaceChatLanding({
       })}
       actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
       onUpgrade={() => {
-        capturePostHogEvent(postHog, 'session/free_session_limit_upgrade_clicked', {
-          user_id: userId,
-          workspace_id: workspaceId,
-          entrypoint: 'chat_landing',
-        });
+        capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');
       }}
     />
@@ -7513,6 +7533,7 @@ function WorkspaceChatLanding({
             schedulesTab: t('schedules.title', 'Schedules'),
             newSchedule: t('schedules.new', 'New schedule'),
             recentProjectsHeading: t('chat.mobileHome.recentProjectsHeading', '最近常用'),
+            todayEntry: t('today.nav', 'Today'),
             settingsTab: t('settings.title', 'Settings'),
             projectRemoving: t('sidebar.localProjects.remove.removing', 'Removing…'),
             projectRemovalWaiting: t(
@@ -7643,8 +7664,32 @@ function WorkspaceChatLanding({
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
+          onChatAddToToday={
+            runtime && currentUser?.id
+              ? (chatId) => {
+                  const userId = currentUser.id;
+                  void appendSessionToToday({
+                    todayPages: runtime.todayPages,
+                    userId,
+                    sessionId: chatId as SessionId,
+                  })
+                    .then(() => {
+                      toast.success(t('today.mobile.addedToToday', 'Added to Today'), {
+                        action: {
+                          label: t('today.mobile.viewToday', 'View'),
+                          onClick: () => openToday({ workspaceSlug, sameWorkspace: true }),
+                        },
+                      });
+                    })
+                    .catch((error: unknown) => {
+                      toast.error(error instanceof Error ? error.message : String(error));
+                    });
+                }
+              : undefined
+          }
           onChatRestore={handleMobileChatRestore}
           onChatPermanentDelete={handleMobileChatPermanentDelete}
+          onTodayOpen={() => openToday({ workspaceSlug, sameWorkspace: true })}
           onSettingsOpen={() => {
             void navigate({
               to: '/$workspaceName/settings',
