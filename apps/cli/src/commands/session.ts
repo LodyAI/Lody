@@ -3448,7 +3448,7 @@ async function resolveAgentConfigForCreate(args: {
     rankAgentConfigCandidates(
       configs,
       args.machineId,
-      await listSessionMetasForWorkspace(args.manager)
+      await listSessionMetasForWorkspace(args.manager).catch(() => [])
     )
   );
 }
