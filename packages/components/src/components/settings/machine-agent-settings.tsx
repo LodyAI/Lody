@@ -913,8 +913,7 @@ export function MachineAgentSettings({
   useLayoutEffect(() => {
     if (dialogMode && dialogMachineAvailable) setDialogOpen(true);
   }, [dialogMode, dialogMachineAvailable]);
-  // Every channel's latest release: each machine is compared with, and updated
-  // within, its own channel, not the initiating client's.
+  // Compare and update each machine within its own release channel.
   const [latestByChannel, setLatestByChannel] = useState<Partial<
     Record<DaemonChannel, string>
   > | null>(null);
@@ -1066,8 +1065,7 @@ export function MachineAgentSettings({
 
   const [batchUpdateOpen, setBatchUpdateOpen] = useState(false);
   useEffect(() => {
-    // Feeds only remote upgrade affordances; skipped without remote lifecycle.
-    // Opening the batch dialog refreshes it in place.
+    // Feeds remote upgrade affordances only; refreshed in place by the batch dialog.
     if (!remoteMachinesAvailable) return undefined;
     let cancelled = false;
     void Promise.all(
@@ -1860,8 +1858,7 @@ export function MachineAgentSettings({
     [pingMachine, pingingMachineIds, t]
   );
 
-  // The list badge means "a newer release exists in this machine's own channel";
-  // whether it can be updated remotely is decided when the machine is opened.
+  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
   const updateMachineIds = useMemo(
     () =>
       new Set(
