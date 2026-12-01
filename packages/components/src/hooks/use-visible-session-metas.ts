@@ -1,6 +1,6 @@
 import { useMemo, useRef } from 'react';
 import { useAtomValue } from 'jotai';
-import type { MachineId, SessionMeta, WorkspaceId } from '@lody/shared';
+import type { MachineId, SessionMeta } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { allActiveSessionsAtom, archivedSessionListAtom, sessionListAtom } from '@/atoms/doc-meta';
 import {
@@ -12,7 +12,10 @@ import {
 } from '@/lib/session-visibility';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
 import { useVisibleMachineMetas } from './use-visible-machine-metas';
-import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
+import {
+  useResolvedWorkspaceScope,
+  type WorkspaceScopeOptions,
+} from './use-resolved-workspace-scope';
 import { useSessionAccess } from './use-session-access';
 import type { SessionAccessView } from '@lody/platform';
 import { useWorkspaceHistoryAccess } from './use-workspace-history-access';
@@ -45,10 +48,7 @@ type VisibleArchivedSessionMetasResult = {
   isLoading: boolean;
 };
 
-type WorkspaceVisibilityOptions = {
-  workspaceId?: WorkspaceId | null;
-  enabled?: boolean;
-};
+type WorkspaceVisibilityOptions = WorkspaceScopeOptions;
 
 /** Read grants do not add machine or management authority. */
 function useHistoryOnlySessionIds(
@@ -100,6 +100,7 @@ export function useVisibleMachineIdSet(options: WorkspaceVisibilityOptions = {})
     includeMachineFlock: false,
     workspaceId: options.workspaceId,
     enabled: options.enabled,
+    docMetaRequired: options.docMetaRequired,
   });
 
   // `accessByMachineId` is a fresh Map on every Loro machine-meta tick even
@@ -141,6 +142,7 @@ export function useVisibleLocalProjectKeySet(options: WorkspaceVisibilityOptions
     includeMachineFlock: false,
     workspaceId: options.workspaceId,
     enabled: options.enabled,
+    docMetaRequired: options.docMetaRequired,
   });
 
   const prevRef = useRef<Set<string>>(new Set());
@@ -158,11 +160,22 @@ export function useVisibleLocalProjectKeySet(options: WorkspaceVisibilityOptions
 export function useVisibleSessionMetas(
   options: WorkspaceVisibilityOptions = {}
 ): VisibleSessionMetasResult {
-  const scope = useResolvedWorkspaceScope(options);
-  const workspaceHistoryReadable = useWorkspaceHistoryAccess(scope);
-  const { views: readSharedSessions, loading: sessionAccessLoading } = useSessionAccess(scope);
   const sessions = useAtomValue(sessionListAtom);
   const allActiveSessions = useAtomValue(allActiveSessionsAtom);
+  return useVisibleSessionRows(sessions, allActiveSessions, options);
+}
+
+export function useVisibleSessionRows(
+  sessions: SessionListEntry[],
+  allActiveSessions: SessionMeta[],
+  options: WorkspaceVisibilityOptions
+): VisibleSessionMetasResult {
+  const scope = {
+    ...useResolvedWorkspaceScope(options),
+    docMetaRequired: options.docMetaRequired,
+  };
+  const workspaceHistoryReadable = useWorkspaceHistoryAccess(scope);
+  const { views: readSharedSessions, loading: sessionAccessLoading } = useSessionAccess(scope);
   const {
     visibleMachineIds,
     ownedMachineIds,

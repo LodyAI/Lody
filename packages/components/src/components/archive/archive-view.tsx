@@ -50,7 +50,11 @@ import {
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useVisibleArchivedSessionMetas } from '@/hooks/use-visible-session-metas';
+import {
+  usePagedArchivedSessions,
+  type ArchiveGroupMode,
+  type ArchiveSortMode,
+} from '@/hooks/use-paged-archived-sessions';
 import { availableLocalHistoryMachineIds } from '@/lib/session-visibility';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
@@ -85,6 +89,7 @@ export type ArchivedSessionGroup = {
     available: boolean;
   };
   sessions: SessionMeta[];
+  totalCount?: number;
   collapsed: boolean;
 };
 
@@ -597,9 +602,6 @@ const PR_STATUS_META: Record<PrStatus, PrStatusMeta> = {
     label: 'Draft',
   },
 };
-
-type ArchiveSortMode = 'newest' | 'oldest' | 'title';
-type ArchiveGroupMode = 'project' | 'flat';
 
 function sessionActivityTime(session: SessionMeta): number {
   return typeof session.lastMessageAt === 'number' ? session.lastMessageAt : 0;
@@ -1350,7 +1352,9 @@ function ArchivedSessionGroupHeader({
         ) : (
           <span {...stylex.props(styles.headerLabel)}>{label}</span>
         )}
-        <span {...stylex.props(styles.headerCount)}>({group.sessions.length})</span>
+        <span {...stylex.props(styles.headerCount)}>
+          ({group.totalCount ?? group.sessions.length})
+        </span>
         {!restoreAvailable ? (
           <Badge icon={<CircleAlert {...stylex.props(styles.badgeGlyph)} aria-hidden="true" />}>
             {removedProjectLabel}
@@ -1565,6 +1569,8 @@ export type ArchiveSessionListProps = Omit<
   listScopeId: string;
   onToggleCollapse: (groupKey: string) => void;
   resetScrollKey?: string;
+  hasMore?: boolean;
+  onEndReached?: () => void;
 };
 
 export function ArchiveSessionList({
@@ -1591,6 +1597,8 @@ export function ArchiveSessionList({
   hideGroupHeader,
   listScopeId,
   resetScrollKey,
+  hasMore,
+  onEndReached,
 }: ArchiveSessionListProps) {
   const rows = useMemo(
     () => flattenVisibleArchiveRows(groups, { hideGroupHeader }),
@@ -1697,6 +1705,8 @@ export function ArchiveSessionList({
       listScopeId={listScopeId}
       renderRow={renderRow}
       resetScrollKey={resetScrollKey}
+      hasMore={hasMore}
+      onEndReached={onEndReached}
     />
   );
 }
@@ -1708,13 +1718,25 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const [archiveScope, setArchiveScope] = useAtom(archiveScopeAtom);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<ArchiveSortMode>('newest');
+  const [groupMode, setGroupMode] = useState<ArchiveGroupMode>('flat');
   const {
     archivedSessions,
     workspaceHistoryReadable,
     historyOnlySessionIds,
     visibleMachineIds,
     visibleLocalProjectKeys,
-  } = useVisibleArchivedSessionMetas();
+    hasMore: archiveHasMore,
+    loadMore: loadMoreArchived,
+    groupTotals,
+  } = usePagedArchivedSessions({
+    archiveScope,
+    sortMode,
+    groupMode,
+    searchQuery,
+  });
   const rejectHistoryWrite = useCallback(
     (ids: string[]) => {
       if (!ids.some((id) => historyOnlySessionIds.has(id))) return false;
@@ -1726,10 +1748,6 @@ export function ArchiveView() {
   const { restoreSession, deleteArchivedSession } = useSessionActions();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const [deleteConfirmSession, setDeleteConfirmSession] = useState<SessionMeta | null>(null);
-  const [archiveScope, setArchiveScope] = useAtom(archiveScopeAtom);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [sortMode, setSortMode] = useState<ArchiveSortMode>('newest');
-  const [groupMode, setGroupMode] = useState<ArchiveGroupMode>('flat');
   const { activeOrganization } = useOrganization();
   const { members: directoryMembers } = useWorkspaceMembers();
   const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
@@ -1918,9 +1936,10 @@ export function ArchiveView() {
   const groupedSessions: ArchivedSessionGroup[] = useMemo(() => {
     return baseGroups.map((group) => ({
       ...group,
+      totalCount: groupMode === 'project' ? groupTotals?.get(group.key) : undefined,
       collapsed: collapsedState[group.key] ?? false,
     }));
-  }, [baseGroups, collapsedState]);
+  }, [baseGroups, collapsedState, groupMode, groupTotals]);
 
   const handleToggleCollapse = (groupKey: string) => {
     setCollapsedState((prev) => ({
@@ -2330,6 +2349,8 @@ export function ArchiveView() {
           hideGroupHeader={groupMode === 'flat'}
           listScopeId={listScopeId}
           resetScrollKey={`${archiveScope}:${groupMode}:${sortMode}:${normalizedSearchQuery}`}
+          hasMore={archiveHasMore}
+          onEndReached={loadMoreArchived}
         />
       )}
     </div>

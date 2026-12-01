@@ -36,6 +36,8 @@ import { EAGER_SYNC_ADMISSION_DB } from '../providers/eager-sync-admission';
 import { EAGER_SYNC_CACHE_DB } from '../providers/eager-sync-snapshot-cache';
 import { replaceAppWindowLocation } from './app-location';
 import { getRegisteredAuthClient } from './auth-client-singleton';
+import { ARCHIVE_SESSION_INDEX_PREFIX } from './archive-session-index';
+import { SIDEBAR_SESSION_INDEX_PREFIX } from './sidebar-session-index';
 import { getIpcServices } from './electron-ipc-client';
 import { isWarmWindow } from './desktop-window';
 import { ROOST_HISTORY_CACHE_DB } from './roost-history-cache';
@@ -160,6 +162,8 @@ const LOCAL_STORAGE_CACHE_KEYS = [
 ];
 
 const LOCAL_STORAGE_CACHE_KEY_PREFIXES = [
+  SIDEBAR_SESSION_INDEX_PREFIX,
+  ARCHIVE_SESSION_INDEX_PREFIX,
   'lody:scheduledMessageDraft:',
   // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
   `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,

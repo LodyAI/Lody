@@ -203,6 +203,8 @@ export type ArchiveListWindowProps = {
   renderRow: (row: ArchiveVirtualRow) => ReactNode;
   virtualizeThreshold?: number;
   resetScrollKey?: string;
+  hasMore?: boolean;
+  onEndReached?: () => void;
 };
 
 export function ArchiveListWindow({
@@ -212,8 +214,12 @@ export function ArchiveListWindow({
   renderRow,
   virtualizeThreshold = ARCHIVE_LIST_VIRTUALIZE_THRESHOLD,
   resetScrollKey,
+  hasMore = false,
+  onEndReached,
 }: ArchiveListWindowProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const onEndReachedRef = useRef(onEndReached);
+  onEndReachedRef.current = onEndReached;
   const shouldVirtualize = shouldVirtualizeVisibleArchiveRows(rows.length, virtualizeThreshold);
   const rowVirtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
@@ -229,6 +235,26 @@ export function ArchiveListWindow({
     scrollRef.current?.scrollTo({ top: 0 });
   }, [resetScrollKey]);
 
+  const checkScrollProximity = useCallback(() => {
+    if (!hasMore) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    if (el.scrollHeight > 0 && el.scrollHeight - el.scrollTop - el.clientHeight <= 360) {
+      onEndReachedRef.current?.();
+    }
+  }, [hasMore]);
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const lastVirtualIndex = virtualItems.at(-1)?.index;
+  useEffect(() => {
+    if (!hasMore || rows.length === 0) return;
+    if (shouldVirtualize && lastVirtualIndex !== undefined && lastVirtualIndex >= rows.length - 12) {
+      onEndReachedRef.current?.();
+      return;
+    }
+    checkScrollProximity();
+  }, [checkScrollProximity, hasMore, lastVirtualIndex, rows.length, shouldVirtualize]);
+
   useListKeyboardNavigation({ scopeId: listScopeId, enabled: !shouldVirtualize });
   const scrollToIndex = useCallback(
     (index: number) => {
@@ -243,7 +269,6 @@ export function ArchiveListWindow({
     scrollToIndex,
   });
 
-  const virtualItems = rowVirtualizer.getVirtualItems();
   // Phones keep the flat list of the rest of the mobile shell: a swipe row's
   // content is opaque on the page, so it cannot sit on a card.
   const drawCards = !isMobile;
@@ -312,7 +337,12 @@ export function ArchiveListWindow({
   };
 
   return (
-    <div ref={scrollRef} data-archive-list-scroll="" {...stylex.props(styles.scroll)}>
+    <div
+      ref={scrollRef}
+      data-archive-list-scroll=""
+      onScroll={hasMore ? checkScrollProximity : undefined}
+      {...stylex.props(styles.scroll)}
+    >
       <FocusScope id={listScopeId} {...stylex.props(styles.fill)}>
         {shouldVirtualize ? (
           <div

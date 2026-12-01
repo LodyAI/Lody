@@ -155,7 +155,22 @@ import { TodayConvertDialog } from '../src/components/today/today-convert-dialog
 import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
-import { chatScopeAtom, archiveScopeAtom } from '../src/atoms/sidebar-state';
+import {
+  chatScopeAtom,
+  archiveScopeAtom,
+  taskOwnerSelectionAtom,
+} from '../src/atoms/sidebar-state';
+import {
+  readSidebarSessionIndex,
+  saveSidebarSessionIndex,
+  SIDEBAR_SESSION_INDEX_PREFIX,
+  SIDEBAR_SESSION_PAGE_SIZE,
+} from '../src/lib/sidebar-session-index';
+import {
+  ARCHIVE_SESSION_INDEX_PREFIX,
+  ARCHIVE_SESSION_PAGE_SIZE,
+} from '../src/lib/archive-session-index';
+import { unhydratedArchivedRoomsAtom } from '../src/atoms/doc-meta';
 
 const previousScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
 let root: Root;
@@ -185,7 +200,8 @@ async function renderLanding(
   configure?: (store: ReturnType<typeof createTourStore>) => void,
   surface: 'chat' | 'archive' | 'sidebar' = 'chat',
   landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />,
-  e2eeRuntime?: E2eeWorkspaceRuntime
+  e2eeRuntime?: E2eeWorkspaceRuntime,
+  sidebarReady = true
 ) {
   const store = createTourStore(DEFAULT_TOUR_IDENTITY);
   store.set(runtimeAtom, {
@@ -214,7 +230,7 @@ async function renderLanding(
       runtime: store.get(runtimeAtom)!,
       workspaceId: TOUR_WORKSPACE_ID,
       workspaceSlug: TOUR_WORKSPACE_SLUG,
-      ready: true,
+      ready: sidebarReady,
     });
   const refused: string[] = [];
   const notifications: string[] = [];
@@ -226,7 +242,11 @@ async function renderLanding(
       notifications.push(operation.name);
       return (operation.name === 'inbox:listMine' ? [] : null) as never;
     }
-    if (args !== 'skip' && /^(machines:|localProjects:|inbox:|github:)/.test(operation.name)) {
+    if (
+      store.get(runtimeAtom)?.contentMode === 'e2ee' &&
+      args !== 'skip' &&
+      /^(machines:|localProjects:|inbox:|github:)/.test(operation.name)
+    ) {
       refused.push(operation.name);
       throw Object.assign(new Error('e2ee_control_only'), { data: { code: 'e2ee_control_only' } });
     }
@@ -315,6 +335,253 @@ async function renderLanding(
   });
   return { store, refused, router, notifications };
 }
+
+it('shows the admitted sidebar page without a paging control during full metadata loading', async () => {
+  const repo = await LoroRepo.create({});
+  const own = {
+    id: 'sidebar-own' as SessionId,
+    title: 'Recently opened conversation',
+    userId: TOUR_USER_ID,
+    machineId: TOUR_MACHINE_ID,
+    createdAt: '2026-11-25T00:00:00Z',
+    isPinned: true,
+  } as SessionMeta;
+  const hidden = {
+    ...own,
+    id: 'sidebar-hidden' as SessionId,
+    title: 'Unshared conversation',
+    userId: 'another-owner',
+    machineId: 'unshared-machine' as SessionMeta['machineId'],
+  };
+  const older = {
+    ...own,
+    id: 'sidebar-older' as SessionId,
+    title: 'Older conversation outside the first page',
+    isPinned: false,
+  };
+  const recent = Array.from({ length: SIDEBAR_SESSION_PAGE_SIZE - 2 }, (_, i) => ({
+    ...older,
+    id: `sidebar-recent-${i}` as SessionId,
+    title: `Recent conversation ${i}`,
+  }));
+  const candidates = [own, hidden, ...recent, older];
+  try {
+    for (const row of candidates) await repo.upsertDocMeta(getSessionRoomId(row.id), row);
+    const getDocMeta = vi.spyOn(repo, 'getDocMeta');
+    const { store } = await renderLanding(
+      (store) => {
+        const runtime = { ...store.get(runtimeAtom)!, repo, contentMode: 'plaintext' as const };
+        store.set(runtimeAtom, runtime);
+        store.set(docMetaCacheReadyAtom, false);
+        store.set(sessionMetaCacheAtom, {});
+        store.set(taskOwnerSelectionAtom, { scope: 'team', memberIds: [] });
+        store.set(workspaceContentModeAtom, {
+          accountId: TOUR_USER_ID,
+          workspaceId: TOUR_WORKSPACE_ID,
+          workspaceSlug: TOUR_WORKSPACE_SLUG,
+          descriptor: null,
+        });
+        saveSidebarSessionIndex(runtime, candidates, (candidate) => (candidate === older ? -1 : 0));
+        expect(readSidebarSessionIndex(runtime)).toHaveLength(candidates.length);
+      },
+      'sidebar',
+      undefined,
+      undefined,
+      false
+    );
+    expect(container.textContent).not.toContain(own.title);
+    await act(async () => {
+      store.set(workspaceContentModeAtom, {
+        accountId: TOUR_USER_ID,
+        workspaceId: TOUR_WORKSPACE_ID,
+        workspaceSlug: TOUR_WORKSPACE_SLUG,
+        descriptor: {
+          workspaceId: TOUR_WORKSPACE_ID,
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        },
+      });
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain(own.title);
+    });
+    expect(container.textContent).not.toContain(hidden.title);
+    expect(container.textContent).not.toContain('Show more');
+    expect(getDocMeta).not.toHaveBeenCalledWith(getSessionRoomId(older.id));
+    expect(container.querySelector('[data-testid="workspace-ready"]')).toBeNull();
+    expect(store.get(docMetaCacheReadyAtom)).toBe(false);
+  } finally {
+    localStorage.removeItem(
+      SIDEBAR_SESSION_INDEX_PREFIX + JSON.stringify([TOUR_USER_ID, TOUR_WORKSPACE_ID])
+    );
+    await repo.destroy();
+  }
+});
+
+it('shows cold-start encrypted sidebar preview after E2EE admission without touching localStorage or legacy catalogs', async () => {
+  const repo = await LoroRepo.create({});
+  const e2eePinned = {
+    id: 'e2ee-pinned' as SessionId,
+    title: 'Encrypted pinned conversation',
+    userId: TOUR_USER_ID,
+    machineId: TOUR_MACHINE_ID,
+    createdAt: '2026-11-25T00:00:00Z',
+    isPinned: true,
+    lastMessageAt: 10,
+  } as SessionMeta;
+  const e2eeRecent = {
+    ...e2eePinned,
+    id: 'e2ee-recent' as SessionId,
+    title: 'Encrypted recent conversation',
+    isPinned: false,
+    lastMessageAt: 100,
+  };
+  try {
+    await repo.upsertDocMeta(getSessionRoomId(e2eePinned.id), e2eePinned);
+    await repo.upsertDocMeta(getSessionRoomId(e2eeRecent.id), e2eeRecent);
+    const { store, refused } = await renderLanding(
+      (store) => {
+        const runtime = { ...store.get(runtimeAtom)!, repo, contentMode: 'e2ee' as const };
+        store.set(runtimeAtom, runtime);
+        store.set(docMetaCacheReadyAtom, false);
+        store.set(sessionMetaCacheAtom, {});
+        store.set(taskOwnerSelectionAtom, { scope: 'team', memberIds: [] });
+        store.set(workspaceContentModeAtom, {
+          accountId: TOUR_USER_ID,
+          workspaceId: TOUR_WORKSPACE_ID,
+          workspaceSlug: TOUR_WORKSPACE_SLUG,
+          descriptor: null,
+        });
+      },
+      'sidebar',
+      undefined,
+      undefined,
+      false
+    );
+    expect(container.textContent).not.toContain(e2eePinned.title);
+
+    await act(async () => {
+      store.set(workspaceContentModeAtom, {
+        accountId: TOUR_USER_ID,
+        workspaceId: TOUR_WORKSPACE_ID,
+        workspaceSlug: TOUR_WORKSPACE_SLUG,
+        descriptor: {
+          workspaceId: TOUR_WORKSPACE_ID,
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+        },
+      });
+    });
+
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain(e2eePinned.title);
+      expect(container.textContent).toContain(e2eeRecent.title);
+    });
+    expect(refused).toEqual([]);
+    expect(
+      Object.keys(localStorage).some(
+        (key) =>
+          key.startsWith(SIDEBAR_SESSION_INDEX_PREFIX) ||
+          key.startsWith(ARCHIVE_SESSION_INDEX_PREFIX)
+      )
+    ).toBe(false);
+    expect(container.querySelector('[data-testid="workspace-ready"]')).toBeNull();
+  } finally {
+    await repo.destroy();
+  }
+});
+
+it('pages unhydrated archived sessions with validate-then-count ACL filtering, search, and scroll loadMore', async () => {
+  const repo = await LoroRepo.create({});
+  const unhydratedMap = new Map<string, string | null>();
+  try {
+    for (let i = 0; i < 5; i++) {
+      const id = `arch-hidden-${i}` as SessionId;
+      const roomId = getSessionRoomId(id);
+      await repo.upsertDocMeta(roomId, {
+        id,
+        title: `Hidden archived ${i}`,
+        userId: 'foreign-user',
+        machineId: 'foreign-machine' as SessionMeta['machineId'],
+        createdAt: '2026-11-25T00:00:00Z',
+        lastMessageAt: 100_000 + i,
+        isArchived: true,
+      });
+      unhydratedMap.set(roomId, 'foreign-user');
+    }
+
+    const totalVisible = ARCHIVE_SESSION_PAGE_SIZE + 12;
+    for (let i = 0; i < totalVisible; i++) {
+      const id = `arch-visible-${String(i).padStart(3, '0')}` as SessionId;
+      const roomId = getSessionRoomId(id);
+      await repo.upsertDocMeta(roomId, {
+        id,
+        title: i === 0 ? 'Oldest unique needle archive' : `Visible archived ${i}`,
+        userId: TOUR_USER_ID,
+        machineId: TOUR_MACHINE_ID,
+        createdAt: '2026-11-25T00:00:00Z',
+        lastMessageAt: 1_000 + i,
+        isArchived: true,
+      });
+      unhydratedMap.set(roomId, TOUR_USER_ID);
+    }
+
+    const getDocMeta = vi.spyOn(repo, 'getDocMeta');
+    await renderLanding(
+      (store) => {
+        const runtime = {
+          ...store.get(runtimeAtom)!,
+          repo,
+          contentMode: 'e2ee' as const,
+          readSessionOperationTargets: (target: SessionId, kind: Parameters<typeof readSessionOperationTargets>[2]) =>
+            readSessionOperationTargets(repo, target, kind),
+        };
+        store.set(runtimeAtom, runtime);
+        store.set(sessionMetaCacheAtom, {});
+        store.set(unhydratedArchivedRoomsAtom, unhydratedMap);
+        store.set(archiveScopeAtom, 'team');
+      },
+      'archive'
+    );
+
+    const newestVisibleTitle = `Visible archived ${totalVisible - 1}`;
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain(newestVisibleTitle);
+    });
+    expect(container.textContent).not.toContain('Hidden archived 0');
+    expect(getDocMeta).not.toHaveBeenCalledWith(getSessionRoomId('arch-visible-000' as SessionId));
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(searchInput).not.toBeNull();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      nativeSetter.call(searchInput, 'unique needle');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain('Oldest unique needle archive');
+    });
+    expect(container.textContent).not.toContain(newestVisibleTitle);
+
+    await act(async () => {
+      nativeSetter.call(searchInput, '');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain(newestVisibleTitle);
+    });
+    expect(
+      Object.keys(localStorage).some((key) => key.startsWith(ARCHIVE_SESSION_INDEX_PREFIX))
+    ).toBe(false);
+  } finally {
+    await repo.destroy();
+  }
+});
 
 it('renders encrypted chat with its own Inbox while legacy machine, project and GitHub catalogs stay closed', async () => {
   const { refused, notifications } = await renderLanding();

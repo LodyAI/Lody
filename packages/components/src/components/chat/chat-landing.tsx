@@ -493,10 +493,11 @@ import {
   usePendingLocalProjectRemovals,
 } from '@/hooks/use-remove-local-project';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
+import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import {
-  useVisibleArchivedSessionMetas,
-  useVisibleSessionMetas,
-} from '@/hooks/use-visible-session-metas';
+  useArchivedSessionSummaryCounts,
+  usePagedArchivedSessions,
+} from '@/hooks/use-paged-archived-sessions';
 import { useReportVisibleSessionsForEagerSync } from '@/hooks/use-report-visible-sessions-for-eager-sync';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
@@ -1047,8 +1048,8 @@ function WorkspaceChatLanding({
     visibleActiveSessions,
     visibleAllActiveSessions
   );
-  const { archivedSessions: visibleArchivedSessions, historyOnlySessionIds: archivedReadOnlyIds } =
-    useVisibleArchivedSessionMetas();
+  const { ownArchivedSessionCount, archivedSessionCountForEmptyCheck } =
+    useArchivedSessionSummaryCounts();
   const showProjectSharing =
     legacyQueriesEnabled &&
     shouldShowSessionSharing({
@@ -1123,15 +1124,12 @@ function WorkspaceChatLanding({
   // remains the source of truth; this only lets the Web funnel define "first".
   const ownPriorSessionCount = useMemo(() => {
     if (!userId) return 0;
-    let count = 0;
+    let count = ownArchivedSessionCount;
     for (const session of visibleActiveSessions) {
       if (session.userId === userId) count += 1;
     }
-    for (const session of visibleArchivedSessions) {
-      if (session.userId === userId) count += 1;
-    }
     return count;
-  }, [userId, visibleActiveSessions, visibleArchivedSessions]);
+  }, [ownArchivedSessionCount, userId, visibleActiveSessions]);
   const ownPriorSessionCountRef = useRef(ownPriorSessionCount);
   ownPriorSessionCountRef.current = ownPriorSessionCount;
   const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
@@ -1206,7 +1204,7 @@ function WorkspaceChatLanding({
       machineCount: machines.size,
       localProjectCount: visibleLocalProjectMap.size,
       activeSessionCount: visibleActiveSessions.length,
-      archivedSessionCount: visibleArchivedSessions.length,
+      archivedSessionCount: archivedSessionCountForEmptyCheck,
       githubRepositoryCount: repositories?.length ?? 0,
     });
     const teamHasNoVisibleLocalResources = getSharingReviewTeamHasNoVisibleLocalResources({
@@ -1250,7 +1248,7 @@ function WorkspaceChatLanding({
     showProjectSharing,
     userId,
     visibleActiveSessions.length,
-    visibleArchivedSessions.length,
+    archivedSessionCountForEmptyCheck,
     visibleLocalProjectAccess,
     visibleLocalProjectMap.size,
     visibleLocalProjectsLoading,
@@ -5544,6 +5542,11 @@ function WorkspaceChatLanding({
      one doesn't leak into the other. */
   const [mobileHomeShowArchived, setMobileHomeShowArchived] = useState(false);
   const [mobileProjectShowArchived, setMobileProjectShowArchived] = useState(false);
+  const { archivedSessions: visibleArchivedSessions, historyOnlySessionIds: archivedReadOnlyIds } =
+    usePagedArchivedSessions({
+      enabled: isMobile && (mobileHomeShowArchived || mobileProjectShowArchived),
+      archiveScope: chatScope,
+    });
 
   /* Member lookup table for the conversation row's owner avatar. The
      row only renders the avatar when the chat scope is 'team' (i.e.

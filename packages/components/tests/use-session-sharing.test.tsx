@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { patchDocMetaByRoomIdAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { act, useEffect, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
@@ -185,6 +185,7 @@ async function render(
       </PlatformContext.Provider>
     )
   );
+  return store;
 }
 describe.each(['plaintext', 'e2ee'] as const)('single-session sharing in %s', (mode) => {
   it('adds and removes one member independently of team access and refuses a nonowner', async () => {
@@ -261,6 +262,24 @@ describe.each(['plaintext', 'e2ee'] as const)('single-session sharing in %s', (m
       expect(result.resolve(child).access).toBe('read');
     }
   );
+  it('drops inherited access when a live update moves the parent to another machine', async () => {
+    const child = {
+      ...session,
+      id: 'child' as SessionMeta['id'],
+      parentSessionId: session.id,
+    };
+    view = { ...view, canManage: false, readSharedSessionIds: [session.id] };
+    const store = await render(mode, [session, child], 'reader');
+    expect(result.resolve(child)).toMatchObject({ sessionId: session.id, access: 'read' });
+
+    await act(async () => {
+      store.set(patchDocMetaByRoomIdAtom, getSessionRoomId(session.id), {
+        machineId: 'other-machine',
+      });
+    });
+    expect(result.resolve(child)).toMatchObject({ sessionId: child.id, access: 'private' });
+  });
+
   it('refuses a non-owner even when a visible control retains its callback', async () => {
     await render(mode);
     const retained = result.resolve(session);

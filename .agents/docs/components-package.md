@@ -597,3 +597,15 @@ forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
 tests.
+
+## Session metadata bootstrap and archive paging
+
+`docMetaSubscriptionAtom` hydrates machines, agent configs, active sessions, and archived
+child tabs into 128 hash buckets (`atoms/session-meta-cache.ts`), while deferring archived
+root sessions into the disjoint `unhydratedArchivedRoomsAtom` map so billable quota counts
+stay exact and deep-linked archived routes hydrate on demand. Sidebar startup previews at
+most 20 validated root sessions from local plaintext hints or Stage 1 Flock scalar reads
+(including cold and verified E2EE runtimes, without writing E2EE IDs to `localStorage`),
+and `/archive` pages archived root sessions 50 at a time with `validate-then-count` ACL
+checks. Rationale, rejected shared-Meta index alternatives, and 1×/5×/10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).

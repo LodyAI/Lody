@@ -18,10 +18,15 @@ import {
   docMetaCacheScopeAtom,
   docMetaSubscriptionAtom,
   readReadyDocMetaCache,
+  waitForDocMetaCache,
   machineMetaCacheAtom,
+  ownUnhydratedArchivedCountAtomFamily,
   sessionListAtom,
+  sessionMetaAtomFamily,
   sessionMetaCacheAtom,
+  sessionMetaCountAtom,
   triggerDocMetaRescanAtom,
+  unhydratedArchivedRoomsAtom,
 } from '../src/atoms/doc-meta';
 import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
@@ -33,6 +38,7 @@ import {
   setSessionRunConfigDraftAccountAtom,
 } from '../src/atoms/session-run-config-drafts';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+import { readSessionAndMachineMetas } from '../src/lib/doc-meta-batch';
 
 type RepoWithSyncRunner = LoroRepo & {
   syncRunner: {
@@ -377,7 +383,7 @@ describe('docMetaSubscriptionAtom', () => {
     }
   });
 
-  it('lends the ready projection only to its own runtime repo', async () => {
+  it('lets background startup share the current repo projection without rescanning', async () => {
     const sessionId = 'lent-session' as SessionId;
     const docId = getSessionRoomId(sessionId);
     let finishScan!: () => void;
@@ -394,17 +400,32 @@ describe('docMetaSubscriptionAtom', () => {
       { docId, exists: true, meta: { id: sessionId, title: 'Before', createdAt: '2026-09-23' } },
     ]);
     const otherRepo = new CompatRepoDouble([]);
+    const listDoc = vi.spyOn(repo, 'listDoc');
     const store = createStore();
     const unmount = store.sub(docMetaSubscriptionAtom, () => {});
 
     try {
       store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
       await flush();
-      // Still bootstrapping: a reader must scan for itself.
       expect(readReadyDocMetaCache(store, repo as unknown as LoroRepo)).toBeNull();
+      const readCache = (target: LoroRepo, signal?: AbortSignal) =>
+        waitForDocMetaCache(store, target, signal);
+      const startupRead = readSessionAndMachineMetas(repo as unknown as LoroRepo, readCache);
+      const controller = new AbortController();
+      const cancelled = readSessionAndMachineMetas(
+        repo as unknown as LoroRepo,
+        readCache,
+        controller.signal
+      );
+      controller.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(readCache(otherRepo as unknown as LoroRepo)).resolves.toBeNull();
+      expect(listDoc).toHaveBeenCalledTimes(1);
 
       finishScan();
-      await flush();
+      const projection = await startupRead;
+      expect(projection.sessions[docId]?.title).toBe('Before');
+      expect(listDoc).toHaveBeenCalledTimes(1);
       repo.emit({ kind: 'doc-metadata', docId, patch: { title: 'Live' }, by: 'live' });
       await flush();
 
@@ -899,6 +920,81 @@ describe('session metadata identity projection', () => {
       expect(openCalls).toBe(2);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps pre-archived root sessions unhydrated with exact quota counts, hydrates on demand, and tracks live restore/delete', async () => {
+    const repo = await LoroRepo.create({});
+    const activeId = 'active-root' as SessionId;
+    const archivedA = 'archived-a' as SessionId;
+    const archivedB = 'archived-b' as SessionId;
+    const archivedC = 'archived-c' as SessionId;
+    await repo.upsertDocMeta(getSessionRoomId(activeId), {
+      id: activeId,
+      title: 'Active Root',
+      userId: 'user-1',
+      isArchived: false,
+    });
+    await repo.upsertDocMeta(getSessionRoomId(archivedA), {
+      id: archivedA,
+      title: 'Archived A',
+      userId: 'user-1',
+      isArchived: true,
+    });
+    await repo.upsertDocMeta(getSessionRoomId(archivedB), {
+      id: archivedB,
+      title: 'Archived B',
+      userId: 'user-1',
+      isArchived: true,
+    });
+    await repo.upsertDocMeta(getSessionRoomId(archivedC), {
+      id: archivedC,
+      title: 'Archived C',
+      userId: 'user-2',
+      isArchived: true,
+    });
+
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+
+      expect(Object.keys(store.get(sessionMetaCacheAtom))).toEqual([getSessionRoomId(activeId)]);
+      expect(store.get(unhydratedArchivedRoomsAtom).size).toBe(3);
+      expect(store.get(sessionMetaCountAtom)).toBe(4);
+      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(2);
+      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-2'))).toBe(1);
+      expect(store.get(sessionMetaCacheSettledAtomFamily(archivedA))).toBe(false);
+
+      const unsubA = store.sub(sessionMetaAtomFamily(getSessionRoomId(archivedA)), () => {});
+      await vi.waitFor(() => {
+        expect(store.get(sessionMetaAtomFamily(getSessionRoomId(archivedA)))?.title).toBe(
+          'Archived A'
+        );
+      });
+      unsubA();
+      expect(store.get(sessionMetaCacheSettledAtomFamily(archivedA))).toBe(true);
+      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedA))).toBe(false);
+      expect(store.get(sessionMetaCountAtom)).toBe(4);
+      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(1);
+
+      await repo.upsertDocMeta(getSessionRoomId(archivedB), { isArchived: false });
+      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(archivedB);
+      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedB))).toBe(false);
+      expect(store.get(sessionMetaCountAtom)).toBe(4);
+      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(0);
+
+      await repo.deleteDoc(getSessionRoomId(archivedC));
+      await flush();
+      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedC))).toBe(false);
+      expect(store.get(sessionMetaCountAtom)).toBe(3);
+      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-2'))).toBe(0);
+    } finally {
+      unmount();
+      await repo.destroy();
     }
   });
 });

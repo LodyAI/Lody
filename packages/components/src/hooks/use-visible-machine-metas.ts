@@ -30,6 +30,7 @@ import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 export type { MachineVisibilityAccess };
 
 const EMPTY_ACCESS_ROWS: MachineVisibilityAccess[] = [];
+const EMPTY_MACHINE_METAS: VisibleMachineIndex['machines'] = new Map();
 
 type UseVisibleMachineMetasOptions = {
   includeMachineFlock?: boolean;
@@ -37,6 +38,7 @@ type UseVisibleMachineMetasOptions = {
   machineFlockFamilies?: readonly MachineFlockRowFamily[];
   workspaceId?: WorkspaceId | null;
   enabled?: boolean;
+  docMetaRequired?: boolean;
 };
 
 const DEFAULT_MACHINE_FLOCK_FAMILIES = [
@@ -63,7 +65,10 @@ export function useVisibleMachineMetas(
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
   const canQuery =
     enabled && legacyQueriesEnabled && canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated);
-  const rawMachines = useAtomValue(getMachineMetaMapAtom);
+  const cachedMachines = useAtomValue(getMachineMetaMapAtom);
+  // Before the full projection is scoped, use the authenticated access rows
+  // only. A machine cache from a previous runtime cannot grant visibility.
+  const rawMachines = options.docMetaRequired === false ? EMPTY_MACHINE_METAS : cachedMachines;
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const queriedAccessRows = useLegacyWorkspaceQuery(
