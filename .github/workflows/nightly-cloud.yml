@@ -122,6 +122,7 @@ jobs:
       !cancelled() &&
       needs.candidate.result == 'success' &&
       needs.candidate.outputs.publish == 'true' &&
+      needs.e2e-gate.outputs.preempted != 'true' &&
       ((needs.validate.result == 'success' && needs.e2e-gate.result == 'success') ||
       (needs.validate.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.candidate.outputs.skip-validate == 'true'))
   e2e-gate:
@@ -966,5 +967,6 @@ jobs:
           RELEASE_MODE: ${{ needs.candidate.outputs.mode || 'verified' }}
           RELEASE_REASON: ${{ inputs.reason || '' }}
           SOURCE_SHA: ${{ needs.candidate.outputs.oss-sha || github.sha }}
+          GATE_PREEMPTED: ${{ needs.e2e-gate.outputs.preempted || '' }}
           JOB_RESULTS_JSON: ${{ toJSON(needs) }}
         run: node .github/scripts/feishu-alert.mjs
