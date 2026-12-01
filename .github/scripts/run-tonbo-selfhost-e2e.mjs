@@ -12,25 +12,34 @@ export function filterPublicOutputLines(rawOutput) {
 
 export function buildProcessRequest({
   candidateSha,
-  shardIndex,
-  shardTotal,
+  mode = 'e2e',
+  shardIndex = '1',
+  shardTotal = '3',
   suiteLabel,
+  lodyE2eRetry,
   runId,
   serverUrl,
   repository,
   feishuWebhookUrl,
   feishuWebhookSecret,
-  timeoutSeconds = 2400,
+  timeoutSeconds = 3300,
 }) {
   if (!/^[0-9a-f]{40}$/iu.test(candidateSha || '')) {
     throw new Error('CANDIDATE_SHA must be a 40-char git commit SHA');
   }
+  if (mode !== 'e2e' && mode !== 'cloud') {
+    throw new Error(`SELFHOST_MODE must be "e2e" or "cloud" (got ${mode})`);
+  }
   const env = {
     CANDIDATE_SHA: candidateSha,
+    SELFHOST_MODE: mode,
     SHARD_INDEX: String(shardIndex),
     SHARD_TOTAL: String(shardTotal),
-    SELFHOST_SUITE_LABEL: suiteLabel || `selfhost-e2e-${shardIndex}of${shardTotal}`,
+    SELFHOST_SUITE_LABEL:
+      suiteLabel ||
+      (mode === 'cloud' ? 'selfhost-cloud' : `selfhost-e2e-${shardIndex}of${shardTotal}`),
     LODY_LORO_STREAMS_WS_ENABLED: '1',
+    ...(lodyE2eRetry ? { LODY_E2E_RETRY: String(lodyE2eRetry) } : {}),
     ...(runId ? { GITHUB_RUN_ID: String(runId) } : {}),
     ...(serverUrl ? { GITHUB_SERVER_URL: String(serverUrl) } : {}),
     ...(repository ? { GITHUB_REPOSITORY: String(repository) } : {}),
@@ -52,7 +61,7 @@ export async function runTonboSelfhostE2e({
   idempotencyKey,
   requestBody,
   pollIntervalMs = 5000,
-  maxWaitMs = 2_520_000,
+  maxWaitMs = 3_420_000,
   fetchImpl = fetch,
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   log = console.log,
@@ -136,18 +145,24 @@ async function main() {
   }
   const machine = process.env.TONBO_MACHINE?.trim() || 'lody-cicd';
   const apiOrigin = process.env.TONBO_API_ORIGIN?.trim() || 'https://api.us-east-1.tonbo.sh';
+  const mode = process.env.SELFHOST_MODE?.trim() || 'e2e';
   const candidateSha = process.env.CANDIDATE_SHA?.trim() || '';
   const shardIndex = process.env.SHARD_INDEX?.trim() || '1';
   const shardTotal = process.env.SHARD_TOTAL?.trim() || '3';
   const runId = process.env.GITHUB_RUN_ID?.trim() || `local-${Date.now()}`;
   const attempt = process.env.GITHUB_RUN_ATTEMPT?.trim() || '1';
-  const idempotencyKey = `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
+  const idempotencyKey =
+    mode === 'cloud'
+      ? `lody-cloud-${runId}-${attempt}`
+      : `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
 
   const requestBody = buildProcessRequest({
     candidateSha,
+    mode,
     shardIndex,
     shardTotal,
     suiteLabel: process.env.SELFHOST_SUITE_LABEL?.trim(),
+    lodyE2eRetry: process.env.LODY_E2E_RETRY?.trim(),
     runId: process.env.GITHUB_RUN_ID,
     serverUrl: process.env.GITHUB_SERVER_URL,
     repository: process.env.GITHUB_REPOSITORY,

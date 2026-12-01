@@ -34,8 +34,23 @@ test('buildProcessRequest validates 40-char SHA and sets deterministic command',
   });
   assert.deepEqual(body.command, ['/workspace/run-selfhost-e2e.sh']);
   assert.equal(body.cwd, '/workspace');
+  assert.equal(body.env.SELFHOST_MODE, 'e2e');
   assert.equal(body.env.SHARD_INDEX, '2');
   assert.equal(body.env.SHARD_TOTAL, '3');
+
+  const cloudBody = buildProcessRequest({
+    candidateSha: 'a'.repeat(40),
+    mode: 'cloud',
+    lodyE2eRetry: '1',
+  });
+  assert.equal(cloudBody.env.SELFHOST_MODE, 'cloud');
+  assert.equal(cloudBody.env.SELFHOST_SUITE_LABEL, 'selfhost-cloud');
+  assert.equal(cloudBody.env.LODY_E2E_RETRY, '1');
+
+  assert.throws(
+    () => buildProcessRequest({ candidateSha: 'a'.repeat(40), mode: 'invalid' }),
+    /SELFHOST_MODE/
+  );
 });
 
 test('runTonboSelfhostE2e starts process, polls until ended, and filters public logs', async () => {
