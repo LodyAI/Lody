@@ -282,7 +282,7 @@ lody git-identity set --workspace my-team --mode github-noreply --override
 # Use a custom Git name and email (as fallback on your own machines, or always on shared machines)
 lody git-identity set --workspace my-team --mode custom --name "Alice Work" --email "alice@company.com" --no-override
 
-# Reset back to default (Lody account fallback; prefer machine/repo Git config on your own machines)
+# Reset back to default (auto: machine/repo Git config -> GitHub noreply -> Lody account)
 lody git-identity reset --workspace my-team
 ```
 

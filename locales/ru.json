@@ -4063,6 +4063,7 @@
   "settings.general.gitIdentity.openGithubSettings": "Открыть настройки GitHub",
   "settings.general.gitIdentity.customPrompt": "Укажите имя и email для коммитов Git.",
   "settings.general.gitIdentity.localNoAccountHelper": "Использует Git-конфигурацию машины; задайте свой профиль ниже, если нужен резервный вариант или переопределение.",
+  "settings.general.gitIdentity.mode.auto": "Авто (GitHub noreply, затем аккаунт Lody)",
   "settings.general.gitIdentity.mode.account": "Аккаунт Lody",
   "settings.general.gitIdentity.mode.machineDefault": "Только Git-конфигурация машины",
   "settings.general.gitIdentity.mode.githubNoreply": "Анонимный GitHub (noreply)",

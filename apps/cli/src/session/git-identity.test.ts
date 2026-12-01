@@ -16,6 +16,10 @@ const requester = {
   githubAccountId: '4324',
   githubLogin: 'requester-gh',
 };
+const requesterWithoutGitHub = {
+  name: 'Requester',
+  email: 'requester@example.com',
+};
 const machine = { name: 'Owner Machine', email: 'owner@example.com' };
 
 const machineSource = (
@@ -55,7 +59,7 @@ describe('resolveSessionGitIdentity', () => {
     ).toEqual({ ...machine, inject: false, source: 'repository_config' });
   });
 
-  it('falls back to the Lody account identity when the owner machine has no Git identity', () => {
+  it('falls back to github_noreply then Lody account when the owner machine has no Git identity', () => {
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
@@ -63,7 +67,19 @@ describe('resolveSessionGitIdentity', () => {
       })
     ).toEqual({
       name: requester.name,
-      email: requester.email,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: true,
+        machine: machineSource({}),
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
       inject: true,
       source: 'lody_account',
     });
@@ -148,7 +164,21 @@ describe('resolveSessionGitIdentity', () => {
       })
     ).toEqual({
       name: requester.name,
-      email: requester.email,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: true,
+        machine: machineSource(
+          { email: 'fixture@example.com' },
+          { untrusted: true, userLevel: {} }
+        ),
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
       inject: true,
       source: 'lody_account',
     });
@@ -166,17 +196,22 @@ describe('resolveSessionGitIdentity', () => {
     ).toEqual(neutral);
   });
 
-  it('falls back to the owner machine when overrideMyMachine is enabled but the chosen Lody identity is unavailable', () => {
+  it('falls back to the owner machine without exposing account email when strict github_noreply is unavailable', () => {
     expect(
-      resolveSessionGitIdentity(
-        { name: 'Requester', email: '' },
-        {
-          preferMachineIdentity: true,
-          preference: { mode: 'github_noreply', overrideMyMachine: true },
-          machine: machineSource(machine),
-        }
-      )
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: true,
+        preference: { mode: 'github_noreply', overrideMyMachine: true },
+        machine: machineSource(machine),
+      })
     ).toEqual({ ...machine, inject: false, source: 'host_config' });
+
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: false,
+        preference: { mode: 'github_noreply', overrideMyMachine: false },
+        machine: machineSource(machine),
+      })
+    ).toEqual(neutral);
   });
 
   it('exports LodyAI when neither machine config nor Lody identity is usable', () => {
@@ -196,6 +231,29 @@ describe('resolveSessionGitIdentity', () => {
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: false,
+        machine: repository,
+      })
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: false,
+        machine: repository,
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
+      inject: true,
+      source: 'lody_account',
+    });
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: false,
+        preference: { mode: 'account', overrideMyMachine: false },
         machine: repository,
       })
     ).toEqual({

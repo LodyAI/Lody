@@ -7,11 +7,12 @@ import {
   DEFAULT_AI_GIT_AUTHOR_EMAIL,
   DEFAULT_AI_GIT_AUTHOR_NAME,
   DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE,
+  isMissingEmail,
   isUsableCommitEmail,
   resolveConfiguredLodyGitIdentity,
-  type GitCommitIdentityMode,
   type GitIdentityAccountProfile,
   type MemberGitIdentityPreference,
+  type ResolvedLodyGitIdentityKind,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextSyncLegacy } from '@lody/shared/node/process';
@@ -54,7 +55,7 @@ export type GitIdentityPreferenceInput = Pick<
 export type GitIdentityResolutionOptions = {
   /** Only machine-owner turns may use the machine's Git identity. */
   preferMachineIdentity: boolean;
-  /** Requester's workspace Git commit identity preference (defaults to account, no override). */
+  /** Requester's workspace Git commit identity preference (defaults to auto, no override). */
   preference?: GitIdentityPreferenceInput;
   /** Session workdir whose effective Git configuration the owner keeps. */
   workdir?: string;
@@ -86,11 +87,7 @@ const trimNonEmpty = (value?: string | null): string | undefined => {
 };
 
 const normalizeName = (name: string | undefined, email: string): string => {
-  if (
-    name !== undefined &&
-    isUsableCommitEmail(email) &&
-    !name.endsWith('@missing-email.lody.invalid')
-  ) {
+  if (name !== undefined && isUsableCommitEmail(email) && !isMissingEmail(name)) {
     return name;
   }
   return email;
@@ -252,11 +249,15 @@ export const probeMachineGitIdentity = (workdir: string): MachineGitIdentity => 
     (name !== undefined && REPOSITORY_SCOPES.has(name.scope)) ||
     (email !== undefined && REPOSITORY_SCOPES.has(email.scope));
   const untrusted = repositoryScoped && isLodyManagedSharedClone(workdir);
+  let cachedUserLevel: PartialGitIdentity | undefined;
   return {
     effective: { name: env.name ?? name?.value, email: env.email ?? email?.value },
     untrustedRepositoryIdentity: untrusted,
     repositoryIdentity: repositoryScoped && !untrusted,
-    userLevel: () => readHostDefaultGitIdentity(workdir),
+    userLevel: () => {
+      cachedUserLevel ??= readHostDefaultGitIdentity(workdir);
+      return cachedUserLevel;
+    },
   };
 };
 
@@ -290,22 +291,34 @@ const resolveMachineIdentity = (machine: MachineGitIdentity): SessionGitIdentity
   return userLevel ? { ...userLevel, inject: true, source: 'host_config' } : undefined;
 };
 
-const mapConfiguredSource = (kind: GitCommitIdentityMode): GitIdentityResolutionSource =>
+const mapConfiguredSource = (kind: ResolvedLodyGitIdentityKind): GitIdentityResolutionSource =>
   kind === 'account' ? 'lody_account' : kind;
 
-const probeMachineForWorkdir = (workdir?: string): MachineGitIdentity =>
-  workdir !== undefined
-    ? probeMachineGitIdentity(workdir)
-    : {
-        effective: readHostDefaultGitIdentity(),
-        untrustedRepositoryIdentity: false,
-        repositoryIdentity: false,
-        userLevel: () => readHostDefaultGitIdentity(),
-      };
+const probeMachineForWorkdir = (workdir?: string): MachineGitIdentity => {
+  if (workdir !== undefined) {
+    return probeMachineGitIdentity(workdir);
+  }
+  const hostDefault = readHostDefaultGitIdentity();
+  return {
+    effective: hostDefault,
+    untrustedRepositoryIdentity: false,
+    repositoryIdentity: false,
+    userLevel: () => hostDefault,
+  };
+};
 
-/** Returns true when the owner's machine/repo already supplies a usable Git identity. */
+export const inspectMachineGitIdentity = (
+  workdir?: string
+): { machine: MachineGitIdentity; usable: boolean } => {
+  const machine = probeMachineForWorkdir(workdir);
+  return {
+    machine,
+    usable: resolveMachineIdentity(machine) !== undefined,
+  };
+};
+
 export const hasUsableMachineGitIdentity = (workdir?: string): boolean =>
-  resolveMachineIdentity(probeMachineForWorkdir(workdir)) !== undefined;
+  inspectMachineGitIdentity(workdir).usable;
 
 /**
  * Commit identity resolution:

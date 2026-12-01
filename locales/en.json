@@ -4064,6 +4064,7 @@
   "settings.general.gitIdentity.openGithubSettings": "Open GitHub settings",
   "settings.general.gitIdentity.customPrompt": "Enter the name and email to use for Git commits.",
   "settings.general.gitIdentity.localNoAccountHelper": "Uses your machine Git config; configure a custom identity below if you want a fallback or override.",
+  "settings.general.gitIdentity.mode.auto": "Auto (GitHub noreply, then Lody account)",
   "settings.general.gitIdentity.mode.account": "Lody account",
   "settings.general.gitIdentity.mode.machineDefault": "Machine Git config only",
   "settings.general.gitIdentity.mode.githubNoreply": "GitHub anonymous (noreply)",

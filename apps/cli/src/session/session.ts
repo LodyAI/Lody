@@ -431,15 +431,18 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       preferMachineIdentity: boolean;
       preference?: import('@lody/shared').MemberGitIdentityPreference;
       accountProfile?: import('@lody/shared').GitIdentityAccountProfile;
+      machine?: import('./git-identity').MachineGitIdentity;
     }
   ): void {
     const configEnv = this.config.env ?? {};
     const requested = options.accountProfile ?? { name: userName, email: userEmail };
     let workdir: string | undefined;
-    try {
-      workdir = this.getWorkdir();
-    } catch {
-      workdir = undefined;
+    if (!options.machine) {
+      try {
+        workdir = this.getWorkdir();
+      } catch {
+        workdir = undefined;
+      }
     }
     // Only an explicit decision is exported: GIT_AUTHOR_*/GIT_COMMITTER_* beat every Git
     // config scope. An owner's own Git setup is left to Git unless they opt into overriding
@@ -448,6 +451,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       preferMachineIdentity: options.preferMachineIdentity,
       preference: options.preference,
       workdir,
+      machine: options.machine,
     });
     for (const [key, value] of [
       ['GIT_AUTHOR_NAME', identity.name],

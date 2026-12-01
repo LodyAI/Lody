@@ -4063,6 +4063,7 @@
   "settings.general.gitIdentity.openGithubSettings": "GitHub 設定を開く",
   "settings.general.gitIdentity.customPrompt": "Git コミットに使用する名前とメールアドレスを入力してください。",
   "settings.general.gitIdentity.localNoAccountHelper": "マシンの Git 設定を使用します。フォールバックや上書きが必要な場合は下でカスタムIDを設定してください。",
+  "settings.general.gitIdentity.mode.auto": "自動（GitHub noreply を優先、次に Lody アカウント）",
   "settings.general.gitIdentity.mode.account": "Lody アカウント",
   "settings.general.gitIdentity.mode.machineDefault": "マシンの Git 設定のみ",
   "settings.general.gitIdentity.mode.githubNoreply": "GitHub 匿名メール (noreply)",

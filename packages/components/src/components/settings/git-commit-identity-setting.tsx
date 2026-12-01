@@ -94,7 +94,7 @@ const styles = stylex.create({
 });
 
 const isGitCommitIdentityMode = (value: unknown): value is GitCommitIdentityMode =>
-  value === 'account' || value === 'github_noreply' || value === 'custom';
+  value === 'auto' || value === 'account' || value === 'github_noreply' || value === 'custom';
 
 function useMemberGitIdentitySettings() {
   const { t } = useTranslation();
@@ -182,7 +182,7 @@ function useMemberGitIdentitySettings() {
       if (!runtime || !userId) return;
       setSaving(true);
       try {
-        if (next.mode === 'account' && !next.overrideMyMachine) {
+        if (next.mode === 'auto' && !next.overrideMyMachine) {
           await deleteWorkspaceMemberGitIdentity(
             { workspaceId: runtime.workspaceId, writer: runtime.writer, repo: runtime.repo },
             userId
@@ -305,19 +305,26 @@ function useMemberGitIdentitySettings() {
     const options: Array<{ value: GitCommitIdentityMode; label: string }> = [];
     if (hasCloudAccount) {
       options.push({
+        value: 'auto',
+        label: t(
+          'settings.general.gitIdentity.mode.auto',
+          'Auto (GitHub noreply, then Lody account)'
+        ),
+      });
+      if (hasGithubIntegration) {
+        options.push({
+          value: 'github_noreply',
+          label: t('settings.general.gitIdentity.mode.githubNoreply', 'GitHub anonymous (noreply)'),
+        });
+      }
+      options.push({
         value: 'account',
         label: t('settings.general.gitIdentity.mode.account', 'Lody account'),
       });
     } else {
       options.push({
-        value: 'account',
+        value: 'auto',
         label: t('settings.general.gitIdentity.mode.machineDefault', 'Machine Git config only'),
-      });
-    }
-    if (hasGithubIntegration) {
-      options.push({
-        value: 'github_noreply',
-        label: t('settings.general.gitIdentity.mode.githubNoreply', 'GitHub anonymous (noreply)'),
       });
     }
     options.push({

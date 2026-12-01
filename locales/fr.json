@@ -4063,6 +4063,7 @@
   "settings.general.gitIdentity.openGithubSettings": "Ouvrir les paramètres GitHub",
   "settings.general.gitIdentity.customPrompt": "Saisissez le nom et l’adresse e-mail à utiliser pour les commits Git.",
   "settings.general.gitIdentity.localNoAccountHelper": "Utilise la configuration Git de votre machine ; configurez une identité personnalisée ci-dessous pour un repli ou un remplacement.",
+  "settings.general.gitIdentity.mode.auto": "Automatique (GitHub noreply, puis compte Lody)",
   "settings.general.gitIdentity.mode.account": "Compte Lody",
   "settings.general.gitIdentity.mode.machineDefault": "Configuration Git de la machine uniquement",
   "settings.general.gitIdentity.mode.githubNoreply": "GitHub anonyme (noreply)",

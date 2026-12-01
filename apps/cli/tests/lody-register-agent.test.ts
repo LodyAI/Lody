@@ -612,7 +612,7 @@ describe('Lody workspace cloud-port composition', () => {
         const sessions = runtime.sessionManagerFactory();
         expect(await sessions.resolveGitIdentityOptions('user-1')).toMatchObject({
           preferMachineIdentity: true,
-          preference: { mode: 'account', overrideMyMachine: false },
+          preference: { mode: 'auto', overrideMyMachine: false },
         });
         expect(runtime.handlerConfig.cloudPort?.githubTokens).toBe(
           lody.options.cloudPort.githubTokens
@@ -630,7 +630,7 @@ describe('Lody workspace cloud-port composition', () => {
           ).toEqual({ personalEnabled: false });
           expect(await sessions.resolveGitIdentityOptions('another-user')).toMatchObject({
             preferMachineIdentity: false,
-            preference: { mode: 'account', overrideMyMachine: false },
+            preference: { mode: 'auto', overrideMyMachine: false },
           });
         } else {
           expect(lody.options.cloudPort.githubTokens).toBe(cloudPort.githubTokens);

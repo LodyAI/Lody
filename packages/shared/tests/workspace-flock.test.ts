@@ -323,7 +323,7 @@ describe('member git commit identity preferences', () => {
     });
   });
 
-  it('resolves account, github_noreply, custom, and missing-email fallback identities', () => {
+  it('resolves auto (github_noreply -> account), account, strict github_noreply, and custom identities', () => {
     expect(buildGitHubNoreplyEmail('4324', 'ada')).toBe('4324+ada@users.noreply.github.com');
     expect(buildGitHubNoreplyEmail('not-a-num', 'ada')).toBeUndefined();
 
@@ -333,6 +333,22 @@ describe('member git commit identity preferences', () => {
       githubAccountId: '4324',
       githubLogin: 'ada',
     };
+    // Default `auto` prefers GitHub noreply when linked, falling back to Lody account when unlinked.
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'auto' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'auto' },
+        { name: 'Ada Lovelace', email: 'ada@example.com' }
+      )
+    ).toEqual({
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      kind: 'account',
+    });
     expect(resolveConfiguredLodyGitIdentity({ mode: 'account' }, profile)).toEqual({
       name: 'Ada Lovelace',
       email: 'ada@example.com',
@@ -343,6 +359,13 @@ describe('member git commit identity preferences', () => {
       email: '4324+ada@users.noreply.github.com',
       kind: 'github_noreply',
     });
+    // Strict `github_noreply` never silently falls back to real account email when unlinked.
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'github_noreply' },
+        { name: 'Ada Lovelace', email: 'ada@example.com' }
+      )
+    ).toBeUndefined();
     expect(
       resolveConfiguredLodyGitIdentity(
         { mode: 'account' },

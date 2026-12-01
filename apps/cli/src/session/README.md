@@ -486,23 +486,26 @@ synchronously via `workspace-git-identity-store.ts`).
 - On the requester's own machine (`requesterUserId === machineOwnerUserId`):
   - `overrideMyMachine: false` (default): prefers native repository/worktree and host Git
     config (replacing untrusted Lody shared-clone `bare.git` repo config with the owner's
-    user-level config), then falls back to the member's configured Lody identity (`account`,
-    `github_noreply`, or `custom`), then neutral `LodyAI <agent@lody.ai>`.
+    user-level config), then falls back to the member's configured Lody identity (default
+    `auto`: GitHub noreply → Lody account; or explicit `github_noreply`, `account`, `custom`),
+    then neutral `LodyAI <agent@lody.ai>`.
   - `overrideMyMachine: true`: always exports the member's configured Lody identity over both
     host and repository Git config, falling back to native machine config then LodyAI only if
     the chosen identity is unavailable.
 - On another member's or shared machine (`requesterUserId !== machineOwnerUserId`): never
   reads or inherits machine Git config; always exports the requester's configured Lody
-  identity (defaulting to their Lody account) or LodyAI.
+  identity (default `auto`: GitHub noreply → Lody account) or LodyAI.
 
 Only an explicit decision is exported as `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; otherwise the
 owner's native Git setup is left to Git (`session.ts` `updateGitIdentity`, re-applied per
-turn via `session-execution-service.ts`). `git-identity-policy.ts` bounds on-demand cloud
-account profile lookups to 3 seconds (skipped on `custom` mode or when an owner machine with
-`overrideMyMachine: false` already has usable Git config), backed by a short-TTL cache with
-stale-while-error fallback. Startup publishes `Resolving Git identity`; cancellation interrupts
-waiting lookups without side effects. Identity changes update the host Session environment
-without restarting ACP or its sandbox; existing ACP children retain their launch environment.
+turn via `session-execution-service.ts`, reusing a single `inspectMachineGitIdentity` probe).
+`git-identity-policy.ts` bounds both the WorkspaceFlock preference read and on-demand cloud
+account profile lookups to 3 seconds each (cloud lookup skipped on `custom` mode or when an
+owner machine with `overrideMyMachine: false` already has usable Git config), backed by a
+5-minute TTL cache with stale-while-error fallback. Startup publishes `Resolving Git identity`;
+cancellation interrupts waiting lookups without side effects. Identity changes update the host
+Session environment without restarting ACP or its sandbox; existing ACP children retain their
+launch environment.
 
 ### Start failures
 

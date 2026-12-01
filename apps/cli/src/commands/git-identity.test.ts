@@ -37,6 +37,8 @@ class FakeFlock implements WorkspaceFlockWritableFlock {
 
 describe('lody git-identity CLI helpers and workspace store', () => {
   it('parses CLI mode aliases and rejects unknown modes', () => {
+    expect(parseGitIdentityModeOption('auto')).toBe('auto');
+    expect(parseGitIdentityModeOption('default')).toBe('auto');
     expect(parseGitIdentityModeOption('account')).toBe('account');
     expect(parseGitIdentityModeOption('github-noreply')).toBe('github_noreply');
     expect(parseGitIdentityModeOption('github_noreply')).toBe('github_noreply');

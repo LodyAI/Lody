@@ -54,6 +54,8 @@ type GitIdentityContext = {
 };
 
 const CLI_MODE_ALIASES: Record<string, GitCommitIdentityMode> = {
+  auto: 'auto',
+  default: 'auto',
   account: 'account',
   'github-noreply': 'github_noreply',
   github_noreply: 'github_noreply',
@@ -65,7 +67,7 @@ export function parseGitIdentityModeOption(raw: string): GitCommitIdentityMode {
   const mode = CLI_MODE_ALIASES[normalized];
   if (!mode) {
     throw new Error(
-      `Invalid --mode value: ${raw}. Expected one of: account, github-noreply, custom.`
+      `Invalid --mode value: ${raw}. Expected one of: auto, account, github-noreply, custom.`
     );
   }
   return mode;
@@ -173,6 +175,8 @@ async function resolveCliAccountProfile(
 
 function formatModeForHuman(mode: GitCommitIdentityMode): string {
   switch (mode) {
+    case 'auto':
+      return 'auto (GitHub noreply, then Lody account)';
     case 'account':
       return 'account (Lody account)';
     case 'github_noreply':
@@ -279,7 +283,7 @@ const showCommand = addCommonOptions(
 const setCommand = addCommonOptions(
   new Command('set').description('Configure your Git commit identity preference for a workspace')
 )
-  .option('--mode <mode>', 'Identity mode: account, github-noreply, or custom')
+  .option('--mode <mode>', 'Identity mode: auto, account, github-noreply, or custom')
   .option('--name <name>', 'Custom Git author/committer name (used with --mode custom)')
   .option('--email <email>', 'Custom Git author/committer email (used with --mode custom)')
   .option('--override', 'Always override Git config on your own machines')
@@ -340,7 +344,7 @@ const resetCommand = addCommonOptions(
       options,
       { workspaceId, userId: auth.userId, preference: DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE },
       result.changed
-        ? 'Reset Git commit identity preference to default (account, prefer machine config on your own machines).'
+        ? 'Reset Git commit identity preference to default (auto: machine config -> GitHub noreply -> Lody account).'
         : 'Git commit identity preference is already at default.',
       result
     );

@@ -4064,6 +4064,7 @@
   "settings.general.gitIdentity.openGithubSettings": "打开 GitHub 设置",
   "settings.general.gitIdentity.customPrompt": "填写用于 Git 提交的姓名和邮箱。",
   "settings.general.gitIdentity.localNoAccountHelper": "默认使用本机 Git 配置；如需兜底或覆盖，可在下方配置自定义身份。",
+  "settings.general.gitIdentity.mode.auto": "自动（优先 GitHub 匿名邮箱，其次 Lody 账户）",
   "settings.general.gitIdentity.mode.account": "Lody 账户",
   "settings.general.gitIdentity.mode.machineDefault": "仅使用本机 Git 配置",
   "settings.general.gitIdentity.mode.githubNoreply": "GitHub 匿名邮箱 (noreply)",

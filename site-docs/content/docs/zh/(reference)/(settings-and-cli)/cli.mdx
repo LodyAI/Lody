@@ -260,7 +260,7 @@ lody git-identity set --workspace my-team --mode github-noreply --override
 # 使用自定义姓名和邮箱（自己的机器默认优先本机配置、未配置时兜底；共享机器始终生效）
 lody git-identity set --workspace my-team --mode custom --name "Alice Work" --email "alice@company.com" --no-override
 
-# 重置为默认（默认优先本机 Git 配置，未配置时回退到 Lody 账户）
+# 重置为默认（auto：优先本机/仓库 Git 配置，其次 GitHub 匿名邮箱，再其次 Lody 账户）
 lody git-identity reset --workspace my-team
 ```
 

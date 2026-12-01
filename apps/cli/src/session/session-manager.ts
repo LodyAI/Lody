@@ -8,8 +8,11 @@ import {
   projectGroupDirectory,
   resolveProjectGroupRepositories,
 } from './worktree/project-worktrees';
-import { resolveAccountProfileLegacy } from './git-identity-policy';
-import { hasUsableMachineGitIdentity } from './git-identity';
+import {
+  resolveAccountProfileLegacy,
+  resolveGitIdentityPreferenceLegacy,
+} from './git-identity-policy';
+import { inspectMachineGitIdentity, type MachineGitIdentity } from './git-identity';
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
@@ -217,10 +220,12 @@ const PENDING_CREATE_TERMINATE_TIMED_OUT = Symbol('pending-create-terminate-time
 
 export type GitIdentityOptions = {
   preferMachineIdentity: boolean;
-  /** Requester's workspace Git commit identity preference (defaults to account, no override). */
+  /** Requester's workspace Git commit identity preference (defaults to auto, no override). */
   preference?: MemberGitIdentityPreference;
   /** Resolved cloud account profile (name, email, githubLogin, githubAccountId). */
   accountProfile?: GitIdentityAccountProfile;
+  /** Pre-probed machine/repository Git identity to avoid duplicate `git config` subprocesses. */
+  machine?: MachineGitIdentity;
 };
 
 type SessionWorktreeTarget = {
@@ -436,6 +441,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
   private readonly archiveTransitionLifetime = new AbortController();
   private readonly syncAgentSessionArchive: typeof setLocalAcpSessionArchived;
+  private readonly now: () => number;
   private requestPermissionHandler?: (
     sessionId: SessionId,
     requestId: string,
@@ -453,6 +459,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       sessionSandboxFactory?: SessionSandboxFactory;
       cloudPort: CloudPort;
       syncAgentSessionArchive?: typeof setLocalAcpSessionArchived;
+      now?: () => number;
     }
   ) {
     super();
@@ -465,6 +472,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
     this.cloudPort = options.cloudPort;
     this.syncAgentSessionArchive = options.syncAgentSessionArchive ?? setLocalAcpSessionArchived;
+    this.now = options.now ?? Date.now;
     this.mcpAuthentication = new McpAuthenticationLegacy({
       machineId,
       workspaceId,
@@ -1137,17 +1145,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
     let preference: MemberGitIdentityPreference | undefined;
     if (typeof this.workspaceDocument?.repo?.openFlockDoc === 'function') {
-      try {
-        preference = await readWorkspaceMemberGitIdentity(
-          this.workspaceDocument.repo,
-          this.workspaceId,
-          requesterUserId
-        );
-      } catch (error) {
-        this.logger.debug(
-          `[${context}] Failed to read workspace Git identity preference for ${requesterUserId}: ${formatErrorMessage(error)}`
-        );
-      }
+      preference = await resolveGitIdentityPreferenceLegacy(
+        () =>
+          readWorkspaceMemberGitIdentity(
+            this.workspaceDocument.repo,
+            this.workspaceId,
+            requesterUserId
+          ),
+        this.logger,
+        context,
+        signal
+      );
     }
     signal?.throwIfAborted();
 
@@ -1155,12 +1163,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (effectivePreference.mode === 'custom') {
       return { preferMachineIdentity, preference: effectivePreference };
     }
-    if (
-      preferMachineIdentity &&
-      !effectivePreference.overrideMyMachine &&
-      hasUsableMachineGitIdentity(workdir)
-    ) {
-      return { preferMachineIdentity, preference: effectivePreference };
+    let probedMachine: MachineGitIdentity | undefined;
+    if (preferMachineIdentity && !effectivePreference.overrideMyMachine) {
+      const inspected = inspectMachineGitIdentity(workdir);
+      probedMachine = inspected.machine;
+      if (inspected.usable) {
+        return {
+          preferMachineIdentity,
+          preference: effectivePreference,
+          machine: probedMachine,
+        };
+      }
     }
 
     const accountProfile = await this.resolveGitIdentityAccountProfile(
@@ -1168,7 +1181,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       context,
       signal
     );
-    return { preferMachineIdentity, preference: effectivePreference, accountProfile };
+    return {
+      preferMachineIdentity,
+      preference: effectivePreference,
+      accountProfile,
+      ...(probedMachine ? { machine: probedMachine } : {}),
+    };
   }
 
   private async resolveGitIdentityAccountProfile(
@@ -1179,7 +1197,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const normalizedUserId = requesterUserId.trim();
     if (!normalizedUserId) return undefined;
 
-    const now = Date.now();
+    const now = this.now();
     const cached = this.gitIdentityProfileCache.get(normalizedUserId);
     if (cached && now < cached.expiresAt) {
       return cached.profile;
@@ -1206,7 +1224,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (resolved) {
       this.gitIdentityProfileCache.set(normalizedUserId, {
         profile: resolved,
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: this.now() + 5 * 60_000,
       });
       return resolved;
     }

@@ -4063,6 +4063,7 @@
   "settings.general.gitIdentity.openGithubSettings": "開啟 GitHub 設定",
   "settings.general.gitIdentity.customPrompt": "輸入用於 Git 提交的姓名與電子郵件。",
   "settings.general.gitIdentity.localNoAccountHelper": "預設使用本機 Git 設定；如需備援或覆蓋，可在下方設定自訂身分。",
+  "settings.general.gitIdentity.mode.auto": "自動（優先 GitHub 匿名信箱，其次 Lody 帳戶）",
   "settings.general.gitIdentity.mode.account": "Lody 帳號",
   "settings.general.gitIdentity.mode.machineDefault": "僅使用本機 Git 設定",
   "settings.general.gitIdentity.mode.githubNoreply": "GitHub 匿名信箱 (noreply)",

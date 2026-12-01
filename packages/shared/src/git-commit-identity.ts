@@ -4,10 +4,10 @@ import { isMissingEmail } from './auth';
 export const DEFAULT_AI_GIT_AUTHOR_NAME = 'LodyAI';
 export const DEFAULT_AI_GIT_AUTHOR_EMAIL = 'agent@lody.ai';
 
-export const GIT_COMMIT_IDENTITY_MODES = ['account', 'github_noreply', 'custom'] as const;
+export const GIT_COMMIT_IDENTITY_MODES = ['auto', 'account', 'github_noreply', 'custom'] as const;
 export type GitCommitIdentityMode = (typeof GIT_COMMIT_IDENTITY_MODES)[number];
 
-export type GitCommitIdentityModeWire = 'a' | 'gh' | 'c';
+export type GitCommitIdentityModeWire = 'd' | 'a' | 'gh' | 'c';
 
 export const MAX_GIT_IDENTITY_FIELD_LENGTH = 256;
 
@@ -33,7 +33,7 @@ export type MemberGitIdentityFlockRowValue = {
 };
 
 export const DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE: Readonly<MemberGitIdentityPreference> = {
-  mode: 'account',
+  mode: 'auto',
   overrideMyMachine: false,
   updatedAt: 0,
 };
@@ -46,12 +46,15 @@ export type GitIdentityAccountProfile = {
 };
 
 const MODE_TO_WIRE: Record<GitCommitIdentityMode, GitCommitIdentityModeWire> = {
+  auto: 'd',
   account: 'a',
   github_noreply: 'gh',
   custom: 'c',
 };
 
 const WIRE_TO_MODE: Record<string, GitCommitIdentityMode> = {
+  d: 'auto',
+  auto: 'auto',
   a: 'account',
   account: 'account',
   gh: 'github_noreply',
@@ -205,11 +208,20 @@ export const serializeMemberGitIdentityRow = (
   return row;
 };
 
-/** Resolve the concrete `{ name, email }` represented by a Lody identity preference and account profile. */
+export type ResolvedLodyGitIdentityKind = 'account' | 'github_noreply' | 'custom';
+
+/**
+ * Resolve the concrete `{ name, email }` represented by a Lody identity preference and
+ * account profile:
+ * - `auto` (default): GitHub noreply first, then Lody account email.
+ * - `github_noreply`: strictly GitHub noreply (never leaks real account email).
+ * - `account`: Lody account email (falling back to GitHub noreply only if account email is missing).
+ * - `custom`: user-configured name and email.
+ */
 export const resolveConfiguredLodyGitIdentity = (
   preference: Pick<MemberGitIdentityPreference, 'mode' | 'customName' | 'customEmail'>,
   profile?: GitIdentityAccountProfile | null
-): { name: string; email: string; kind: GitCommitIdentityMode } | undefined => {
+): { name: string; email: string; kind: ResolvedLodyGitIdentityKind } | undefined => {
   if (preference.mode === 'custom') {
     const name = normalizeGitIdentityName(preference.customName);
     const email = normalizeGitIdentityEmail(preference.customEmail);
@@ -217,33 +229,34 @@ export const resolveConfiguredLodyGitIdentity = (
     return { name, email, kind: 'custom' };
   }
 
-  if (preference.mode === 'github_noreply') {
-    const email = buildGitHubNoreplyEmail(profile?.githubAccountId, profile?.githubLogin);
-    if (!email) return undefined;
-    const name =
-      normalizeGitIdentityName(profile?.name) ??
-      normalizeGitIdentityName(profile?.githubLogin) ??
-      email;
-    return { name, email, kind: 'github_noreply' };
-  }
-
-  const accountEmail = normalizeGitIdentityEmail(profile?.email);
-  if (accountEmail) {
-    const name =
-      normalizeGitIdentityName(profile?.name) ??
-      normalizeGitIdentityName(profile?.githubLogin) ??
-      accountEmail;
-    return { name, email: accountEmail, kind: 'account' };
-  }
-
-  // Account with missing/synthetic email gracefully degrades to GitHub noreply when linked.
   const noreplyEmail = buildGitHubNoreplyEmail(profile?.githubAccountId, profile?.githubLogin);
+  const accountEmail = normalizeGitIdentityEmail(profile?.email);
+  const pickName = (email: string) =>
+    normalizeGitIdentityName(profile?.name) ??
+    normalizeGitIdentityName(profile?.githubLogin) ??
+    email;
+
+  if (preference.mode === 'github_noreply') {
+    if (!noreplyEmail) return undefined;
+    return { name: pickName(noreplyEmail), email: noreplyEmail, kind: 'github_noreply' };
+  }
+
+  if (preference.mode === 'auto') {
+    if (noreplyEmail) {
+      return { name: pickName(noreplyEmail), email: noreplyEmail, kind: 'github_noreply' };
+    }
+    if (accountEmail) {
+      return { name: pickName(accountEmail), email: accountEmail, kind: 'account' };
+    }
+    return undefined;
+  }
+
+  if (accountEmail) {
+    return { name: pickName(accountEmail), email: accountEmail, kind: 'account' };
+  }
+
   if (noreplyEmail) {
-    const name =
-      normalizeGitIdentityName(profile?.name) ??
-      normalizeGitIdentityName(profile?.githubLogin) ??
-      noreplyEmail;
-    return { name, email: noreplyEmail, kind: 'github_noreply' };
+    return { name: pickName(noreplyEmail), email: noreplyEmail, kind: 'github_noreply' };
   }
 
   return undefined;

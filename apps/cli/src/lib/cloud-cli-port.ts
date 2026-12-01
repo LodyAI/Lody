@@ -1363,22 +1363,6 @@ export function createCloudRemoteMachinePairingClaim(options: {
 }
 
 /** Ordinary source-daemon preflight; metadata is routing evidence under the UI trust model. */
-export async function resolveWorkspaceUserProfileForCli(input: {
-  token: string;
-  workspaceId: string;
-  userId: string;
-}): Promise<CloudWorkspaceUserProfile | null> {
-  const authUrl = LODY_AUTH_URL;
-  if (!authUrl) return null;
-  const client = new ConvexHttpClient(authUrl);
-  const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
-    cliToken: input.token,
-    workspaceId: input.workspaceId,
-    userId: input.userId,
-  });
-  return raw ?? null;
-}
-
 export async function canReadSessionForCliRequester(input: {
   token: string;
   authBaseUrl?: string;
@@ -1401,4 +1385,20 @@ export async function canReadSessionForCliRequester(input: {
         { ...target, cliToken: token }
       )
     ).allowed;
+}
+
+export async function resolveWorkspaceUserProfileForCli(input: {
+  token: string;
+  workspaceId: string;
+  userId: string;
+}): Promise<CloudWorkspaceUserProfile | null> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) return null;
+  const client = new ConvexHttpClient(authUrl);
+  const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    userId: input.userId,
+  });
+  return raw ?? null;
 }
