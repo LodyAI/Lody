@@ -14,10 +14,12 @@ Design, invariants I1–I8 and the coverage lemma:
 - Every written position is derived from an anchor (`read`, `follow`, `sent`, glide
   frames interpolate `screenY`). Layout compensation in `read` is relative
   (`scrollBy`), navigation absolute.
-  On iOS hosts with native `scrollend`, positive read compensation during touch
-  scrolling shifts the content origin upward instead of writing the offset.
-  Absorb that shift at scroll end, physical top, cancellation or navigation;
-  shrinkage still writes immediately. Snapshot `contentTop` includes the shift.
+  On iOS hosts with native `scrollend`, read compensation during touch scrolling
+  shifts the content origin (up for growth, down for shrinkage) instead of
+  writing the offset. Absorb that shift at scroll end, physical top, cancellation
+  or navigation. A shrink shift's gap above the first row stays an overscan above
+  the viewport; nearer, absorb or write immediately ([decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md#touch-shifts-in-both-directions-2026-12-01)).
+  Snapshot `contentTop` includes the shift.
   Handle offsets, sizes and `onScroll` use unshifted coordinates; `contentOffset`
   supplies their item origin. Native input checks use physical offsets.
   Relative writes use the raw host offset as their baseline, while anchors and

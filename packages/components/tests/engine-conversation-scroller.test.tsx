@@ -836,6 +836,63 @@ it.each([
   }
 );
 
+it('keeps iPhone touch momentum offsets while hydrated history above shrinks', async () => {
+  vi.stubGlobal('navigator', {
+    userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15',
+    platform: 'iPhone',
+    maxTouchPoints: 5,
+    vendor: 'Apple Computer, Inc.',
+  });
+  const scrollEndDescriptor = Object.getOwnPropertyDescriptor(
+    document.documentElement,
+    'onscrollend'
+  );
+  Object.defineProperty(document.documentElement, 'onscrollend', {
+    configurable: true,
+    value: null,
+  });
+  const rowHeights = new Map<string, number>();
+  const ctx = mount(
+    'engine-ios-shrink' as SessionId,
+    Array.from({ length: 80 }, (_, i) => `t${i}`),
+    undefined,
+    { rowHeights }
+  );
+  try {
+    await ctx.settle();
+    act(() => ctx.handle.current!.scrollRowToTop(40, { smooth: false, offset: 0 }));
+    await ctx.settle();
+    await act(() => ctx.viewport().dispatchEvent(touch('touchstart', [[100, 100]])));
+    ctx.harness.nativeScrollTo(ctx.harness.scrollTop - 120);
+    await ctx.settle();
+    await act(() => ctx.viewport().dispatchEvent(touch('touchend', [[100, 160]])));
+    const top = ctx.harness.scrollTop;
+    const row = () =>
+      ctx.viewport().querySelector<HTMLElement>('[data-row-key="t40"]')!.parentElement!;
+    const line = row().getBoundingClientRect().top;
+    const writes = ctx.harness.writes.length;
+    // A placeholder taller than its hydrated turn: the fling must not be written.
+    rowHeights.set('t35', 40);
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(top);
+    expect(ctx.harness.writes.length).toBe(writes);
+    expect(row().getBoundingClientRect().top).toBe(line);
+    expect((ctx.viewport().firstElementChild as HTMLElement).style.marginTop).toBe('60px');
+    expect(ctx.handle.current!.scrollOffset).toBe(top - 60);
+    expect(ctx.scrolls.at(-1)).toBe(top - 60);
+    await act(() => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(top - 60);
+    expect(row().getBoundingClientRect().top).toBe(line);
+    expect((ctx.viewport().firstElementChild as HTMLElement).style.marginTop).toBe('0px');
+  } finally {
+    unmount(ctx);
+    if (scrollEndDescriptor)
+      Object.defineProperty(document.documentElement, 'onscrollend', scrollEndDescriptor);
+    else delete (document.documentElement as unknown as Record<string, unknown>).onscrollend;
+  }
+});
+
 it.each([
   [
     'a held scrollbar thumb',

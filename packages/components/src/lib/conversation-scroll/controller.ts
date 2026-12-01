@@ -79,7 +79,11 @@ export interface ScrollHost {
   readPaddingBottom(): number;
   /** Current heights of the given mounted rows; undefined for a row not in the DOM. */
   measure(keys: readonly string[]): ReadonlyArray<number | undefined>;
-  /** Positive-only origin shift; hosts opt in only with reliable native scrollend. */
+  /**
+   * Signed origin shift: positive moves the rows up (growth above a touch
+   * reader), negative moves them down (shrinkage). Hosts opt in only with
+   * reliable native scrollend.
+   */
   setContentShift?(px: number): void;
   setExtent(px: number): void;
   setReplyRoom(px: number): void;
@@ -441,7 +445,10 @@ export class ScrollController {
       // near-edge snapping and stale-range recovery wait for scrollend.
       this.setIntent({ kind: 'follow' }, true);
     }
-    if (this.contentShift > 0 && scrollTop <= 0.5) {
+    if (
+      (this.contentShift > 0 && scrollTop <= 0.5) ||
+      this.shiftGapNear(scrollTop, this.contentShift)
+    ) {
       this.run('origin-boundary', true);
       return;
     }
@@ -541,7 +548,7 @@ export class ScrollController {
       this.compensationPendingCheck = false;
       this.momentumStats = { compensations: 0, interruptions: 0 };
     }
-    if (!active && !continuesAfterRelease && this.contentShift > 0) {
+    if (!active && !continuesAfterRelease && this.contentShift !== 0) {
       this.run('origin-settle', true);
     }
   }
@@ -559,7 +566,7 @@ export class ScrollController {
     this.compensationPendingCheck = false;
     this.momentumStats = { compensations: 0, interruptions: 0 };
     this.rearmAtGestureBottom();
-    if (this.contentShift > 0) this.run('origin-settle', true);
+    if (this.contentShift !== 0) this.run('origin-settle', true);
   }
 
   // ---- Commands -----------------------------------------------------------
@@ -903,31 +910,45 @@ export class ScrollController {
     this.recordBottom(Math.max(0, this.host.readScrollHeight() - this.viewportHeight));
     this.host.setExtent(Math.max(extentBefore, total));
     this.host.setReplyRoom(Math.max(roomBefore, room));
-    // Growing history above a touch reader must not write the native offset:
-    // WebKit ends its fling on compensation. Move only the content origin up,
-    // keeping every logical row at the same screen line. A positive shift never
-    // opens a leading hole. Shrinkage still compensates immediately.
+    // Layout changes above a touch reader must not write the native offset:
+    // WebKit ends its fling on compensation. Move only the content origin,
+    // keeping every logical row at the same screen line. Growth shifts it up;
+    // shrinkage shifts it down, leaving a gap above the first row that must
+    // stay an overscan above the viewport, so a shrink near the top writes.
     const nativeTouch = this.momentum || this.touchActive;
-    if (this.contentShift > 0 && (!nativeTouch || !tx.relative || tx.logicalSampled <= 0.5)) {
+    const absorbShift = () => {
       this.contentTop += this.contentShift;
       this.contentShift = 0;
       this.host.setContentShift?.(0);
       target = this.targetScrollTop();
+    };
+    if (
+      this.contentShift !== 0 &&
+      (!nativeTouch ||
+        !tx.relative ||
+        tx.logicalSampled <= 0.5 ||
+        this.shiftGapNear(tx.logicalSampled, this.contentShift))
+    ) {
+      absorbShift();
     }
     if (
       this.host.setContentShift &&
       nativeTouch &&
-      (this.gesture !== null || this.contentShift > 0) &&
+      (this.gesture !== null || this.contentShift !== 0) &&
       tx.relative &&
       tx.logicalSampled > 0.5 &&
-      target > tx.logicalSampled &&
+      Math.abs(target - tx.logicalSampled) >= 0.5 &&
       Math.abs(tx.sampled - tx.logicalSampled) < 0.5
     ) {
-      const growth = target - tx.logicalSampled;
-      this.contentShift += growth;
-      this.contentTop -= growth;
-      this.host.setContentShift(this.contentShift);
-      target = this.targetScrollTop();
+      const change = target - tx.logicalSampled;
+      if (this.shiftGapNear(tx.logicalSampled, this.contentShift + change)) {
+        if (this.contentShift !== 0) absorbShift();
+      } else {
+        this.contentShift += change;
+        this.contentTop -= change;
+        this.host.setContentShift(this.contentShift);
+        target = this.targetScrollTop();
+      }
     }
     let expected: number;
     if (tx.relative) {
@@ -1062,6 +1083,17 @@ export class ScrollController {
     tx.supplementary += 1;
     this.host.requestCommit(true);
     return true;
+  }
+
+  /**
+   * Whether `shift` would leave its gap within an overscan of the viewport at
+   * physical offset `scrollTop`. Only a negative (shrink) shift has a gap: the
+   * empty space between the unshifted content origin and the shifted first row.
+   */
+  private shiftGapNear(scrollTop: number, shift: number): boolean {
+    if (shift >= 0) return false;
+    const shiftedTop = this.contentTop + this.contentShift - shift;
+    return scrollTop - this.overscan < shiftedTop;
   }
 
   private reportScroll(physicalOffset: number): void {
