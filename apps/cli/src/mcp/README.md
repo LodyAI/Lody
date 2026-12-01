@@ -519,6 +519,15 @@ mention-compatible and at most 60 characters after trimming; descriptions allow 
 Machine/config IDs must be nonempty and at most 128 characters after trimming.
 Unsupported fields are rejected.
 
+## Entity selector resolution
+
+`entity-selector.ts` resolves Session, Agent Role, Machine, Agent configuration, Local Project, and workspace MCP server selectors to canonical IDs at the MCP Session, `lody_catalog`, and CLI `session` boundary before Operation fingerprints or CRDT writes are persisted ([decision](../../../../.agents/notes/implemented/feature/2026-11-29-mcp-entity-selector-resolution.md)):
+
+- Exact canonical IDs and `lody://session/<id>` links (including full `[@Title](lody://session/...)` Markdown mentions) resolve first.
+- Sanitized `MessageTextSpan` records in the driving Turn (`sourceTurnId`) and up to 25 recent user turns in the calling Session resolve `@slug` and chip labels next, disambiguating same-titled Sessions and binding both `roleId` and `machineId` from multi-machine Role mention chips.
+- Unique `@slug`, target `alias`, or case-insensitive `name` values and unique short ID prefixes (4–35 characters) resolve against the authorized catalog; cold-replica misses in `lody_session_create` fall through to `validateSessionCreateOptions` so unconfirmed caches still return retryable `SYNC_UNAVAILABLE`.
+- Ambiguous or unknown selectors fail closed inside the strict `LodyErrorSchema` message with `Did you mean` JSON candidates (`shortId`, `name`/`title`, `slug`) ranked by prefix/substring match and bounded Damerau-Levenshtein distance over `canReadAgentRole` and authorized Sessions/Machines only.
+
 ## Session management authority
 
 Single/batch rename and archive derive the requester from the active Turn, then
