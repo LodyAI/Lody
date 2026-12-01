@@ -7,7 +7,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionConfigOption,
-} from '@agentclientprotocol/sdk';
+} from './drivers/protocol-driver';
 import {
   LODY_EXTENSION_METHODS,
   LODY_SUBAGENT_EVENT_METHOD,

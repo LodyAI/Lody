@@ -8,7 +8,7 @@ reader needs to place a change.
 Protocol reference: context/acp-protocol.md. Per-agent edit-payload quirks:
 context/acp-agent-edit-evidence.md. Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
-context/message-flow.md "Upstream".
+context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |

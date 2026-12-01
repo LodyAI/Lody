@@ -7,7 +7,10 @@ import {
   type AcpConfigOptionSummary,
   type SessionGoalAction,
 } from '@lody/shared';
-import type { SessionConfigOption, SessionConfigSelectGroup } from '@agentclientprotocol/sdk';
+import type {
+  SessionConfigOption,
+  SessionConfigSelectGroup,
+} from '@/agent/drivers/protocol-driver';
 import { z } from 'zod';
 import { filterAcpConfigOptions } from '@/agent/acp-config-option-filter';
 import { getAntigravityQuotaCapability } from './antigravity-quota';

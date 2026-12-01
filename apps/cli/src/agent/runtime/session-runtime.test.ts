@@ -27,6 +27,8 @@ import {
 import { assembleSessionPorts } from './port-assembler';
 import {
   AgentOperationTimeoutError,
+  AgentPromptRejectedBeforeInsertError,
+  AgentPromptTransportAmbiguousError,
   AgentRuntimeClosedError,
   AgentSessionRuntime,
   withAgentTransportRetry,
@@ -706,5 +708,153 @@ describe('ProtocolNegotiator child Scope lifecycle and ProtocolVersionCache', ()
       'builtin:legacy-agent@0.4.0': 1,
       'builtin:legacy-agent@0.5.0': 2,
     });
+  });
+});
+
+describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
+  it('pre-registers idle waiter before submitEffect resolves, suppresses prompt echo, and ignores subagent idle', async () => {
+    const scope = rootSessionScope('v2-turn-1');
+    const subScope = childSessionScope('v2-sub-1', 'v2-turn-1');
+    const observedOutcomes: string[] = [];
+
+    const snapshot = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession('v2-turn-1', '/workspace');
+
+        /** Case 1: `state_update(idle)` arrives INSIDE `submitEffect` (0-chunk fast turn race). */
+        const fastIdle = yield* rt.submitForegroundTurn({
+          scope,
+          submitEffect: Effect.gen(function* () {
+            yield* rt.ingestEvent({
+              kind: 'activity_changed',
+              scope: subScope,
+              snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
+            });
+            yield* rt.ingestEvent({
+              kind: 'activity_changed',
+              scope,
+              snapshot: { state: 'idle', stopReason: 'max_tokens', background: [] },
+            });
+            return { status: 'inserted' as const, messageId: 'msg-fast-1' };
+          }),
+          onOutcome: (outcome) =>
+            Effect.sync(() => {
+              observedOutcomes.push(outcome.status);
+            }),
+        });
+        expect(fastIdle).toEqual({ state: 'idle', stopReason: 'max_tokens', background: [] });
+
+        /** Prompt echo matching `msg-fast-1` is marked `isAcknowledgedLocalEcho: true` via `acknowledgePromptEcho`. */
+        const echoStep = yield* rt.ingestEvent({
+          kind: 'message_chunk',
+          scope,
+          role: 'user',
+          messageId: 'msg-fast-1',
+          block: { kind: 'text', text: 'echoed user prompt' },
+        });
+        expect(echoStep.transitions).toHaveLength(1);
+        expect(echoStep.transitions[0]).toMatchObject({
+          kind: 'message_changed',
+          entity: { messageId: 'msg-fast-1', isAcknowledgedLocalEcho: true },
+        });
+
+        return fastIdle;
+      }).pipe(Effect.provide(makeRuntimeTestLayer('lody-turn-1')))
+    );
+
+    expect(snapshot.stopReason).toBe('max_tokens');
+    expect(observedOutcomes).toEqual(['inserted']);
+  });
+
+  it('classifies rejected_before_insert vs transport_ambiguous outcomes into typed Effect errors', async () => {
+    const scope = rootSessionScope('v2-turn-err');
+
+    const [rejectedExit, ambiguousExit] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession('v2-turn-err', '/workspace');
+
+        const rej = yield* Effect.exit(
+          rt.submitForegroundTurn({
+            scope,
+            submitEffect: Effect.succeed({
+              status: 'rejected_before_insert' as const,
+              code: -32000,
+              reason: 'Authentication required',
+              isAuthRequired: true,
+            }),
+          })
+        );
+
+        const amb = yield* Effect.exit(
+          rt.submitForegroundTurn({
+            scope,
+            submitEffect: Effect.succeed({
+              status: 'transport_ambiguous' as const,
+              message: 'Connection reset before RPC response',
+            }),
+          })
+        );
+
+        return [rej, amb] as const;
+      }).pipe(Effect.provide(makeRuntimeTestLayer('lody-turn-err')))
+    );
+
+    expect(Exit.isFailure(rejectedExit)).toBe(true);
+    if (Exit.isFailure(rejectedExit)) {
+      const err = Exit.findErrorOption(rejectedExit);
+      expect(err._tag).toBe('Some');
+      if (err._tag === 'Some') {
+        expect(err.value).toBeInstanceOf(AgentPromptRejectedBeforeInsertError);
+        expect(err.value).toMatchObject({
+          sessionId: 'v2-turn-err',
+          code: -32000,
+          isAuthRequired: true,
+        });
+      }
+    }
+
+    expect(Exit.isFailure(ambiguousExit)).toBe(true);
+    if (Exit.isFailure(ambiguousExit)) {
+      const err = Exit.findErrorOption(ambiguousExit);
+      expect(err._tag).toBe('Some');
+      if (err._tag === 'Some') {
+        expect(err.value).toBeInstanceOf(AgentPromptTransportAmbiguousError);
+        expect(err.value).toMatchObject({
+          sessionId: 'v2-turn-err',
+          message: 'Connection reset before RPC response',
+        });
+      }
+    }
+  });
+
+  it('unblocks active submitForegroundTurn waiters immediately on abortActiveTurns', async () => {
+    const scope = rootSessionScope('v2-turn-abort');
+
+    const exit = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession('v2-turn-abort', '/workspace');
+        const insertedGate = yield* Deferred.make<void>();
+
+        const turnFiber = yield* Effect.forkChild(
+          rt.submitForegroundTurn({
+            scope,
+            submitEffect: Effect.succeed({
+              status: 'inserted' as const,
+              messageId: 'msg-abort-1',
+            }),
+            onOutcome: () => Deferred.succeed(insertedGate, undefined).pipe(Effect.asVoid),
+          })
+        );
+
+        yield* Deferred.await(insertedGate);
+        yield* rt.abortActiveTurns(new Error('peer stdio closed unexpectedly'));
+        return yield* Fiber.await(turnFiber);
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-turn-abort')))
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
   });
 });

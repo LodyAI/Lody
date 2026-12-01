@@ -86,7 +86,7 @@ import {
 } from './session-start-stage';
 import type { Logger } from '@/utils/logger';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
-import type { AuthMethod, ContentBlock } from '@agentclientprotocol/sdk';
+import type { AuthMethod, ContentBlock } from '@/agent/drivers/protocol-driver';
 import type { ModelInfo } from '@lody/shared';
 import {
   type AcpCapabilityCacheEntry,
@@ -5804,7 +5804,13 @@ export class SessionExecutionService {
                             runtime.rawPromptCompletion = raw.then(
                               () => undefined,
                               (cause) => {
-                                runtime.disconnectedTransport = isAgentDisconnectedError(cause);
+                                const verdict = agentClient.getLastSubmissionOutcome?.();
+                                runtime.disconnectedTransport =
+                                  verdict?.status === 'rejected_before_insert'
+                                    ? false
+                                    : verdict?.status === 'transport_ambiguous'
+                                      ? true
+                                      : isAgentDisconnectedError(cause);
                               }
                             );
                             void self.clientLossRawWork.track(runtime.rawPromptCompletion);

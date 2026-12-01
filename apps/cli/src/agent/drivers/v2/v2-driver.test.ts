@@ -30,7 +30,12 @@ import {
   MCP_HTTP_WORKSPACE_ID_HEADER,
 } from '../../../mcp/lody-mcp-http-protocol';
 import { normalizeAcpSessionCapabilities } from '../../acp-capability-normalization';
-import { AgentClient, AgentSteerNotDeliveredError, type NativeAgentWork } from '../../agent-client';
+import {
+  AcpAuthenticationRequiredError,
+  AgentClient,
+  AgentSteerNotDeliveredError,
+  type NativeAgentWork,
+} from '../../agent-client';
 import { createProtocolVersionCacheStore } from '../../runtime/negotiator';
 import { initializeAndSetStandaloneSessionArchived } from '../extensions/archive-port';
 import { initializeAndQueryAcpRateLimits } from '../extensions/rate-limits-port';
@@ -1217,5 +1222,127 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     }
 
     expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
+  });
+
+  it('surfaces V2 prompt SubmissionOutcome receipt before turn completion and classifies pre-insert auth refusal', async () => {
+    let requireAuth = false;
+    let releaseTurnIdle: (() => void) | undefined;
+    const turnIdleGate = new Promise<void>((resolve) => {
+      releaseTurnIdle = resolve;
+    });
+
+    const v2TurnAgent = v2
+      .agent({ name: 'v2-receipt-agent', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-receipt-agent', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [
+          {
+            methodId: 'oauth',
+            name: 'Sign in with OAuth',
+          },
+        ],
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-receipt-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        if (requireAuth) {
+          throw new v2.RequestError(-32000, 'Authentication required');
+        }
+        void (async () => {
+          await turnIdleGate;
+          await client.notify(v2.methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'a-1',
+              content: { type: 'text', text: 'completed after receipt' },
+            },
+          });
+          await client.notify(v2.methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'end_turn',
+            },
+          });
+        })();
+        return { messageId: 'u-inserted-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const { clientStream, agentStream } = createDuplexStreams();
+    const agentConn = v2TurnAgent.connect(agentStream);
+    const eventsOrder: string[] = [];
+
+    const client = new AgentClient({
+      sessionId: 'lody-receipt-1' as SessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: (u) => {
+        if (u.update.sessionUpdate === 'agent_message_chunk') {
+          eventsOrder.push('assistant_chunk');
+        }
+      },
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+
+    try {
+      await client.startSession(clientStream, '/workspace');
+
+      let resolveInsertedReceipt: (() => void) | undefined;
+      const insertedReceiptSeen = new Promise<void>((resolve) => {
+        resolveInsertedReceipt = resolve;
+      });
+
+      const promptPromise = client.prompt(
+        'v2-receipt-sess' as ACPSessionId,
+        [{ type: 'text', text: 'hello receipt' }],
+        {
+          onSubmissionOutcome: (outcome) => {
+            eventsOrder.push(
+              `outcome:${outcome.status}:${'messageId' in outcome ? outcome.messageId : ''}`
+            );
+            resolveInsertedReceipt?.();
+          },
+        }
+      );
+
+      await insertedReceiptSeen;
+      /** Receipt arrives immediately upon `session/prompt` response, BEFORE assistant chunk or idle! */
+      expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1']);
+      expect(client.getLastSubmissionOutcome()).toEqual({
+        status: 'inserted',
+        messageId: 'u-inserted-1',
+      });
+
+      releaseTurnIdle?.();
+      const res = await promptPromise;
+      expect(res?.stopReason).toBe('end_turn');
+      expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1', 'assistant_chunk']);
+
+      /** Pre-insertion refusal (`-32000`) emits `rejected_before_insert` and raises `AcpAuthenticationRequiredError`. */
+      requireAuth = true;
+      const authOutcomes: unknown[] = [];
+      await expect(
+        client.prompt('v2-receipt-sess' as ACPSessionId, [{ type: 'text', text: 'needs auth' }], {
+          onSubmissionOutcome: (outcome) => {
+            authOutcomes.push(outcome);
+          },
+        })
+      ).rejects.toBeInstanceOf(AcpAuthenticationRequiredError);
+
+      expect(authOutcomes).toEqual([
+        expect.objectContaining({
+          status: 'rejected_before_insert',
+          code: -32000,
+          isAuthRequired: true,
+        }),
+      ]);
+    } finally {
+      await client.shutdownRuntime();
+      agentConn.close();
+    }
   });
 });

@@ -1,10 +1,20 @@
 import type { ChildProcess } from 'child_process';
 import path from 'path';
 import * as fs from 'fs/promises';
-import * as acp from '@agentclientprotocol/sdk/unstable';
-import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk/unstable';
-import type { SessionInfo } from '@agentclientprotocol/sdk/unstable';
+import {
+  ACP_V1_PROTOCOL_VERSION,
+  ndJsonStream,
+  type AcpWireSessionId,
+  type InitializeResponse,
+  type RequestPermissionResponse,
+  type SessionConfigOption,
+  type SessionInfo,
+  type SessionNotification,
+  type Stream,
+  type V2InitializeResponse,
+  type V2RequestPermissionResponse,
+  type V2UpdateSessionNotification,
+} from '@/agent/drivers/protocol-driver';
 import {
   negotiateWireDriverOnStream,
   type NegotiatedWireHandshake,
@@ -99,19 +109,19 @@ class AcpReplayCollectorClient {
   private replayCompleted = false;
   private replayCompleteWaiters: Array<() => void> = [];
 
-  async requestPermission(): Promise<acp.RequestPermissionResponse> {
+  async requestPermission(): Promise<RequestPermissionResponse> {
     return { outcome: { outcome: 'cancelled' } };
   }
 
-  async v2RequestPermission(): Promise<v2.RequestPermissionResponse> {
+  async v2RequestPermission(): Promise<V2RequestPermissionResponse> {
     return { outcome: { outcome: 'cancelled' } };
   }
 
-  async sessionUpdate(params: acp.SessionNotification): Promise<void> {
+  async sessionUpdate(params: SessionNotification): Promise<void> {
     this.notifications.push(parseSessionNotification(params));
   }
 
-  async v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
+  async v2SessionUpdate(params: V2UpdateSessionNotification): Promise<void> {
     const known = asKnownV2(params.update);
     if (known.sessionUpdate === 'replay_complete') {
       this.replayCompleted = true;
@@ -292,7 +302,7 @@ async function createHistoryAcpConnection(args: {
                 capabilities: {},
               },
               v1InitRequest: {
-                protocolVersion: acp.PROTOCOL_VERSION,
+                protocolVersion: ACP_V1_PROTOCOL_VERSION,
                 clientCapabilities: {
                   terminal: false,
                   fs: {
@@ -383,7 +393,7 @@ function extractLodyHistoryMethodFromMeta(meta: unknown): string | null {
     : null;
 }
 
-function getLodyReadSessionHistoryMethod(initResponse: acp.InitializeResponse): string | null {
+function getLodyReadSessionHistoryMethod(initResponse: InitializeResponse): string | null {
   return extractLodyHistoryMethodFromMeta(initResponse.agentCapabilities?._meta);
 }
 
@@ -392,7 +402,7 @@ export async function requestHistorySessionReplayV2(args: {
   acpSessionId: ACPSessionId;
   cwd: string;
   connection: HistoryReplayV2Connection;
-  initResponse: v2.InitializeResponse;
+  initResponse: V2InitializeResponse;
   waitForReplayComplete?: () => Promise<void>;
 }): Promise<SessionAcpRuntimeConfigPatch | undefined> {
   const method = extractLodyHistoryMethodFromMeta(args.initResponse.capabilities?._meta);
@@ -426,7 +436,7 @@ export async function requestHistorySessionReplayV2(args: {
   await args.connection.closeSession({ sessionId: args.acpSessionId }).catch(() => {});
   const legacyOptions = toLegacyConfigOptions(
     response.configOptions ?? []
-  ) as unknown as acp.SessionConfigOption[];
+  ) as unknown as SessionConfigOption[];
   return getAcpRuntimeConfigPatchFromOptions(args.acpSessionId, legacyOptions);
 }
 
@@ -435,7 +445,7 @@ export async function requestHistorySessionReplay(args: {
   acpSessionId: ACPSessionId;
   cwd: string;
   connection: HistoryReplayConnection;
-  initResponse: acp.InitializeResponse;
+  initResponse: InitializeResponse;
 }): Promise<SessionAcpRuntimeConfigPatch | undefined> {
   const method = getLodyReadSessionHistoryMethod(args.initResponse);
   if (
@@ -450,7 +460,7 @@ export async function requestHistorySessionReplay(args: {
     }
     await withTimeout(
       args.connection.request(method, {
-        sessionId: args.acpSessionId as unknown as acp.SessionId,
+        sessionId: args.acpSessionId as unknown as AcpWireSessionId,
       }),
       `${getProviderLabel(args.provider)} ACP session history read (${args.acpSessionId})`
     );
@@ -462,7 +472,7 @@ export async function requestHistorySessionReplay(args: {
   }
   const response = await withTimeout(
     args.connection.loadSession({
-      sessionId: args.acpSessionId as unknown as acp.SessionId,
+      sessionId: args.acpSessionId as unknown as AcpWireSessionId,
       cwd: args.cwd,
       mcpServers: [],
     }),
