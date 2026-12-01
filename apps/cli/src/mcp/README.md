@@ -53,6 +53,8 @@ schema: every type, enum, bound and required list, plus the short phrase on each
 top-level argument. Prose on nested fields (batch items, work contexts, unions),
 `$schema`, and generated patterns already named by a `format` are left to help, which
 returns the full description and complete schema kept once per registration.
+Discovery also normalizes non-nullable multi-type `type` arrays into `anyOf` and drops
+boolean `const` keywords for stricter MCP-to-model FunctionDeclaration converters.
 Validation always uses the original schema.
 Each registration supplies an explicit purpose summary, independent of its display
 title. Agents see these summaries in the tool list before reading help, and

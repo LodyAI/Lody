@@ -450,6 +450,9 @@ const SessionWorkContextInputSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
+const CONFIG_OPTION_VALUES_DESCRIPTION =
+  'runConfig.configOptions ids/choices (string or boolean values), including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.';
+
 /**
  * Single and batch creates share semantic controls and explicit ACP selectors.
  * Discovery reports the target's advertised ids and values; the shared CLI create
@@ -467,9 +470,7 @@ const SessionRunConfigInputShape = {
   configOptionValues: z
     .record(z.string().min(1), z.union([z.string(), z.boolean()]))
     .optional()
-    .describe(
-      'runConfig.configOptions ids/choices, including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.'
-    ),
+    .describe(CONFIG_OPTION_VALUES_DESCRIPTION),
   modelId: z.string().trim().min(1).optional().describe('runConfig.models id.'),
   reasoningEffort: z
     .string()
@@ -484,6 +485,11 @@ const SessionRunConfigInputShape = {
     .describe('Speed tier choice; requires runConfig.speedTiers support.'),
   planMode: z.boolean().optional().describe('Plan on/off; requires runConfig.planMode support.'),
 };
+
+const PublishedConfigOptionValuesSchema = z
+  .record(z.string().min(1), z.unknown())
+  .optional()
+  .describe(CONFIG_OPTION_VALUES_DESCRIPTION);
 
 const SessionCreateOptionsToolInputSchema = z
   .object({
@@ -678,6 +684,7 @@ const SessionCreateRuntimeInputSchema = z.xor([
 const SessionCreateToolInputSchema = z
   .object({
     ...SessionCreateCommandInputShape,
+    configOptionValues: PublishedConfigOptionValuesSchema,
     // Preserve absence for resume: the runtime command branches apply the default.
     prompt: z
       .string()
@@ -692,7 +699,7 @@ const SessionCreateToolInputSchema = z
       .optional()
       .describe('Set to true to resume an accepted Operation without resending its input.'),
     wait: z
-      .literal(true)
+      .boolean()
       .optional()
       .describe('Wait for the assistant reply using the temporary legacy adapter.'),
     timeoutSeconds: z
@@ -941,6 +948,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
 const SessionCreateBatchPublishedItemSchema = z
   .object({
     ...SessionCreateBatchItemShape,
+    configOptionValues: PublishedConfigOptionValuesSchema,
     useCurrentSessionAsParent: z
       .boolean()
       .optional()

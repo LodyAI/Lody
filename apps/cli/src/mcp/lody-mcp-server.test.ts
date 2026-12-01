@@ -369,6 +369,100 @@ describe('Lody MCP tool catalog', () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+
+  it('publishes cross-client compatible JSON Schemas across the entire Lody MCP catalog', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'schema-compat-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const violations: string[] = [];
+      const inspect = (node: unknown, path: string, inSchemaMap = false) => {
+        if (Array.isArray(node)) {
+          node.forEach((item, index) => inspect(item, `${path}[${index}]`, false));
+          return;
+        }
+        if (!node || typeof node !== 'object') return;
+        const record = node as Record<string, unknown>;
+        if (!inSchemaMap) {
+          if (
+            Array.isArray(record.type) &&
+            record.type.filter((entry) => entry !== 'null').length > 1
+          ) {
+            violations.push(`${path}.type=${JSON.stringify(record.type)}`);
+          }
+          if (typeof record.const === 'boolean') {
+            violations.push(`${path}.const=${JSON.stringify(record.const)}`);
+          }
+        }
+        for (const [key, value] of Object.entries(record)) {
+          if (key === 'const' || key === 'default' || key === 'enum' || key === 'examples') {
+            continue;
+          }
+          const nextIsMap =
+            !inSchemaMap &&
+            (key === 'properties' ||
+              key === 'patternProperties' ||
+              key === 'dependentSchemas' ||
+              key === '$defs' ||
+              key === 'definitions');
+          inspect(value, `${path}.${key}`, nextIsMap);
+        }
+      };
+
+      for (const tool of tools) {
+        inspect(tool.inputSchema, tool.name);
+      }
+      expect(violations).toEqual([]);
+
+      const createTool = tools.find((tool) => tool.name === 'lody_session_create');
+      expect(createTool?.inputSchema).toMatchObject({
+        properties: {
+          configOptionValues: { type: 'object', additionalProperties: {} },
+          wait: { type: 'boolean' },
+          defaults: {
+            properties: {
+              configOptionValues: { type: 'object', additionalProperties: {} },
+            },
+          },
+          items: {
+            items: {
+              properties: {
+                configOptionValues: { type: 'object', additionalProperties: {} },
+              },
+            },
+          },
+        },
+      });
+      const waitProp = (
+        createTool?.inputSchema as { properties?: Record<string, Record<string, unknown>> }
+      )?.properties?.wait;
+      expect(waitProp).not.toHaveProperty('const');
+
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          operationId: 'op-bad-config-value',
+          prompt: 'run',
+          configOptionValues: { fast: 123 },
+        }).success
+      ).toBe(false);
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          operationId: 'op-bad-batch-config-value',
+          items: [{ prompt: 'run', configOptionValues: { nested: { a: 1 } } }],
+        }).success
+      ).toBe(false);
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          prompt: 'run',
+          wait: false,
+        }).success
+      ).toBe(false);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });
 
 describe('merged single/batch and get/list tool modes', () => {
