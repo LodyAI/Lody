@@ -11,6 +11,10 @@ on:
         description: GitHub Environment providing optional read-only private self-host E2E credentials
         required: true
         type: string
+    outputs:
+      preempted:
+        description: True when a lower-priority Tonbo gate run was preempted by a Stable release
+        value: ${{ jobs.selfhost-tonbo-gate.outputs.preempted }}
 
 permissions:
   contents: read
@@ -359,6 +363,8 @@ jobs:
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
     timeout-minutes: 95
+    outputs:
+      preempted: ${{ steps.tonbo.outputs.preempted || 'false' }}
     steps:
       - name: Checkout LodyAI/Lody
         if: vars.SELFHOST_E2E_ENABLED == 'true'
@@ -368,6 +374,7 @@ jobs:
           persist-credentials: false
 
       - name: Run self-host E2EE & Cloud E2E on Tonbo (redacted public logs)
+        id: tonbo
         if: vars.SELFHOST_E2E_ENABLED == 'true'
         shell: bash
         env:

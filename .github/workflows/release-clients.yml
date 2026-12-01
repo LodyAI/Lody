@@ -191,6 +191,7 @@ jobs:
       - e2e-gate
     if: >-
       ${{ !cancelled() && needs.release.result == 'success' &&
+      needs.e2e-gate.outputs.preempted != 'true' &&
       ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
       (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
       needs.release.outputs.publish_requested == 'true' }}
@@ -261,6 +262,7 @@ jobs:
       id-token: write
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.e2e-gate.outputs.preempted != 'true' &&
         ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
         (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
         needs.verify-daemon-installation.result == 'success' &&
@@ -1786,5 +1788,6 @@ jobs:
           RELEASE_CHANNEL: stable
           RELEASE_MODE: ${{ needs.release.outputs.skip_validate == 'true' && 'emergency' || 'verified' }}
           SOURCE_SHA: ${{ needs.release.outputs.checkout_sha || github.sha }}
+          GATE_PREEMPTED: ${{ needs.e2e-gate.outputs.preempted || '' }}
           JOB_RESULTS_JSON: ${{ toJSON(needs) }}
         run: node .github/scripts/feishu-alert.mjs

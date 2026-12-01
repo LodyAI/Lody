@@ -246,3 +246,75 @@ test('production tier preempts a running nightly process instead of waiting behi
     '[tonbo-e2e] ended process=proc-stable reason=exited exitCode=0',
   ]);
 });
+
+test('preempted nightly reports preempted=true without failing, while killed production fails closed', async () => {
+  const makeFetch =
+    (procId, output) =>
+    async (url, init = {}) => {
+      if (url.endsWith('/processes') && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.endsWith('/processes') && init.method === 'POST') {
+        return new Response(JSON.stringify({ data: { process: procId } }), { status: 201 });
+      }
+      if (url.endsWith(`/processes/${procId}`)) {
+        return new Response(
+          JSON.stringify({ data: { state: 'ended', end: { reason: 'killed', exit_code: null } } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes(`/processes/${procId}/output?offset=0`)) {
+        return new Response(output, {
+          status: 200,
+          headers: { 'tonbo-output-next-offset': String(output.length) },
+        });
+      }
+      if (url.includes(`/processes/${procId}/output`)) {
+        return new Response('', {
+          status: 200,
+          headers: { 'tonbo-output-next-offset': String(output.length) },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+  const nightlyLogs = [];
+  const nightlyRes = await runTonboSelfhostE2e({
+    apiOrigin: 'https://api.us-east-1.tonbo.sh',
+    machine: 'lody-cicd',
+    apiKey: 'tb_test',
+    idempotencyKey: 'nightly-preempted',
+    tier: 'nightly',
+    requestBody: buildProcessRequest({ candidateSha: 'e'.repeat(40), tier: 'nightly' }),
+    pollIntervalMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: makeFetch(
+      'proc-n',
+      '[tonbo-e2e] status=preempted reason=preempted_by_higher_tier tier=nightly\n'
+    ),
+    log: (line) => nightlyLogs.push(line),
+  });
+  assert.equal(nightlyRes.ok, true);
+  assert.equal(nightlyRes.preempted, true);
+  assert.deepEqual(nightlyLogs, [
+    '[tonbo-e2e] started machine=lody-cicd tier=nightly process=proc-n',
+    '[tonbo-e2e] status=preempted reason=preempted_by_higher_tier tier=nightly',
+    '[tonbo-e2e] ended process=proc-n reason=killed preempted=true',
+  ]);
+
+  const prodLogs = [];
+  const prodRes = await runTonboSelfhostE2e({
+    apiOrigin: 'https://api.us-east-1.tonbo.sh',
+    machine: 'lody-cicd',
+    apiKey: 'tb_test',
+    idempotencyKey: 'prod-killed',
+    tier: 'production',
+    requestBody: buildProcessRequest({ candidateSha: 'f'.repeat(40), tier: 'production' }),
+    pollIntervalMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: makeFetch('proc-p', ''),
+    log: (line) => prodLogs.push(line),
+  });
+  assert.equal(prodRes.ok, false);
+  assert.equal(prodRes.preempted, false);
+});

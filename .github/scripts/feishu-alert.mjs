@@ -105,6 +105,7 @@ export function classifyWorkflowNotification({
   runUrl = '',
   jobResults = {},
   notifyOnSuccess = false,
+  gatePreempted = false,
 }) {
   const failedJobs = Object.entries(jobResults)
     .filter(([, info]) => {
@@ -139,6 +140,10 @@ export function classifyWorkflowNotification({
         ],
       },
     };
+  }
+
+  if (gatePreempted) {
+    return { shouldSend: false, card: null };
   }
 
   if (mode === 'emergency') {
@@ -247,10 +252,15 @@ async function runFromActionsEnv() {
     runUrl,
     jobResults,
     notifyOnSuccess: env.FEISHU_NOTIFY_ON_SUCCESS === '1',
+    gatePreempted: env.GATE_PREEMPTED === 'true',
   });
 
   if (!decision.shouldSend) {
-    console.log('[feishu-alert] workflow succeeded in verified mode; no alert needed');
+    console.log(
+      env.GATE_PREEMPTED === 'true'
+        ? '[feishu-alert] gate was preempted by a higher-priority release; skipping alert'
+        : '[feishu-alert] workflow succeeded in verified mode; no alert needed'
+    );
     return;
   }
 

@@ -17,7 +17,10 @@ await test('signs Feishu webhook payloads using timestamp + newline + secret HMA
 
 await test('rejects non-HTTPS webhook URLs except localhost', () => {
   assert.throws(() => validateFeishuWebhookUrl(''), /not configured/u);
-  assert.throws(() => validateFeishuWebhookUrl('http://open.feishu.cn/hook/abc'), /must use https/u);
+  assert.throws(
+    () => validateFeishuWebhookUrl('http://open.feishu.cn/hook/abc'),
+    /must use https/u
+  );
   assert.equal(
     validateFeishuWebhookUrl('https://open.feishu.cn/open-apis/bot/v2/hook/test'),
     'https://open.feishu.cn/open-apis/bot/v2/hook/test'
@@ -62,6 +65,35 @@ await test('classifies failed jobs into red alert cards and emergency passes int
     jobResults: { 'e2e-gate': { result: 'success' }, publish: { result: 'success' } },
   });
   assert.equal(quietPass.shouldSend, false);
+
+  const preemptedQuiet = classifyWorkflowNotification({
+    channel: 'nightly',
+    mode: 'verified',
+    sha: 'd'.repeat(40),
+    notifyOnSuccess: true,
+    gatePreempted: true,
+    jobResults: {
+      validate: { result: 'success' },
+      'e2e-gate': { result: 'success' },
+      prepare: { result: 'skipped' },
+      publish: { result: 'skipped' },
+    },
+  });
+  assert.equal(preemptedQuiet.shouldSend, false);
+
+  const preemptedWithRealFailure = classifyWorkflowNotification({
+    channel: 'nightly',
+    mode: 'verified',
+    sha: 'e'.repeat(40),
+    notifyOnSuccess: true,
+    gatePreempted: true,
+    jobResults: {
+      validate: { result: 'failure' },
+      'e2e-gate': { result: 'success' },
+    },
+  });
+  assert.equal(preemptedWithRealFailure.shouldSend, true);
+  assert.equal(preemptedWithRealFailure.card.template, 'red');
 });
 
 await test('delivers signed interactive card and fails on non-zero Feishu business code', async () => {

@@ -1,3 +1,4 @@
+import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const PUBLIC_LINE_PREFIXES = ['[selfhost-e2e] ', '[tonbo-e2e] '];
@@ -164,6 +165,16 @@ export async function runTonboSelfhostE2e({
   let record = null;
   let outputOffset = 0;
   let pendingLine = '';
+  let sawPreemptedLine = false;
+
+  const emitFilteredLines = (text) => {
+    for (const line of filterPublicOutputLines(text)) {
+      if (line.startsWith('[tonbo-e2e] status=preempted')) {
+        sawPreemptedLine = true;
+      }
+      log(line);
+    }
+  };
 
   const drainOutput = async (maxPages) => {
     for (let page = 0; page < maxPages; page++) {
@@ -177,9 +188,7 @@ export async function runTonboSelfhostE2e({
         const combined = pendingLine + chunk;
         const parts = combined.split(/\r?\n/u);
         pendingLine = parts.pop() ?? '';
-        for (const line of filterPublicOutputLines(parts.join('\n'))) {
-          log(line);
-        }
+        emitFilteredLines(parts.join('\n'));
       }
       const nextOffset = Number(outRes.headers.get('tonbo-output-next-offset') ?? NaN);
       if (!Number.isFinite(nextOffset) || nextOffset <= outputOffset || chunk.length === 0) break;
@@ -265,19 +274,43 @@ export async function runTonboSelfhostE2e({
 
   await drainOutput(16);
   if (pendingLine) {
-    for (const line of filterPublicOutputLines(pendingLine)) {
-      log(line);
-    }
+    emitFilteredLines(pendingLine);
   }
 
   const reason = record?.end?.reason ?? 'unknown';
   const exitCode = record?.end?.exit_code ?? 1;
+  const preempted = tier !== 'production' && (reason === 'killed' || sawPreemptedLine);
+
+  if (preempted) {
+    if (!sawPreemptedLine) {
+      log(`[tonbo-e2e] status=preempted reason=preempted_by_higher_tier tier=${tier}`);
+    }
+    log(`[tonbo-e2e] ended process=${processId} reason=${reason} preempted=true`);
+    return { ok: true, preempted: true, processId, reason, exitCode };
+  }
+
   log(`[tonbo-e2e] ended process=${processId} reason=${reason} exitCode=${exitCode}`);
 
   if (reason !== 'exited' || exitCode !== 0) {
-    return { ok: false, processId, reason, exitCode };
+    return { ok: false, preempted: false, processId, reason, exitCode };
   }
-  return { ok: true, processId, reason, exitCode: 0 };
+  return { ok: true, preempted: false, processId, reason, exitCode: 0 };
+}
+
+function recordActionsPreempted(processId, tier) {
+  console.log(
+    `::notice::[tonbo-e2e] status=preempted — this ${tier} self-host gate was preempted by a higher-priority Stable release on Tonbo (not a test failure; publish skipped).`
+  );
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, 'preempted=true\n', 'utf8');
+  }
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `### Preempted by Stable release\n\nThis \`${tier}\` self-host E2E gate (\`${processId}\`) was preempted by a higher-priority \`production\` (Stable) release on \`lody-cicd\`. **This is not a test failure**; downstream publish jobs are skipped automatically.\n`,
+      'utf8'
+    );
+  }
 }
 
 async function main() {
@@ -327,6 +360,13 @@ async function main() {
     slotWaitMs:
       (Number.isFinite(slotWaitSeconds) && slotWaitSeconds > 0 ? slotWaitSeconds : 1800) * 1000,
   });
+  if (result.preempted) {
+    recordActionsPreempted(result.processId, tier);
+    return;
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, 'preempted=false\n', 'utf8');
+  }
   if (!result.ok) process.exit(1);
 }
 
