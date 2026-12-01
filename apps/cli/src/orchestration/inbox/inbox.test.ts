@@ -16,12 +16,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LodyOperationStore } from '../operation-store';
+import { previewOutput } from '../output-preview';
 import { inboxRepositoryLayer } from '../platform/inbox-repository';
 import { OrchestrationStorageFailure } from '../storage-error';
 import { InboxSqlite } from './sqlite';
 import { ExecutionMembers, makeExecutionOwner } from './execution-owner';
 import {
   batchDepth,
+  batchHistoryMembers,
   batchPreview,
   INBOX_PREVIEW_BYTES,
   type InboxInput,
@@ -1449,6 +1451,33 @@ it('includes the header and omission footer in the complete 64 KiB preview budge
   expect(Buffer.byteLength(preview, 'utf8')).toBeLessThanOrEqual(INBOX_PREVIEW_BYTES);
   expect(preview).toContain('Shown 0/1.');
   expect(f.sql.members(batch)).toHaveLength(1);
+});
+
+it('gives agents the output continuation but keeps the history copy in the older preview shape', () => {
+  const f = fixture();
+  f.start();
+  const target = { sessionId: 'B' as SessionId, userTurnId: 'b-input' };
+  f.add('long', 0, [
+    {
+      status: 'succeeded',
+      target,
+      assistantTurnId: 'assistant:b-input',
+      output: previewOutput('finding '.repeat(4_000), 8 * 1024, {
+        sessionId: 'B',
+        turnId: 'assistant:b-input',
+      }),
+    },
+  ]);
+  const batch = f.sql.prepare(f.input, 'owner')!;
+  const members = f.sql.members(batch);
+  expect(batchPreview(batch, members)).toContain(
+    '"continue":{"sessionId":"B","turnId":"assistant:b-input"'
+  );
+  const [history] = batchHistoryMembers(batch, members);
+  if (history?.completion.type !== 'result') throw new Error('expected result');
+  const item = history.completion.value.items[0];
+  if (item?.status !== 'succeeded' || !item.output) throw new Error('expected output');
+  expect(Object.keys(item.output)).toEqual(['text', 'truncated']);
 });
 
 describe('manual Stop receipts', () => {

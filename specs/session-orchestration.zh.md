@@ -98,7 +98,9 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
 - **历史读取。** `lody_session_history` 接受 `direction`（默认 `backward` 从新到旧分页，
   或 `forward` 从最早开始）、`role`、`since` 和 `maxChars`。游标保存绝对位置，后来的
   输入不会让分页错位。超过 `maxChars` 的文本被截断并带上 `truncated` 与原始长度，
-  而不是被丢弃。
+  而不是被丢弃。`turnId` 从字符 `offset` 起读取单条记录，而不是读取一页。被截断的
+  Operation 输出预览会写明省略的范围，以及读回该范围的 `turnId`/`offset` 读取方式，
+  因此结果的任何部分都不会无法读取。
 - **短会话 ID。** 工作区内唯一的会话 ID 前缀解析为该会话。有歧义的前缀以
   `SESSION_ID_AMBIGUOUS` 失败，并列出最多八个带 ID 和标题的候选。
 - **排队输入。** 请求方可以列出、撤回或替换自己尚未开始的排队输入。已开始的输入
