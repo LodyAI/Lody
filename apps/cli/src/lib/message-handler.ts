@@ -3526,6 +3526,7 @@ export class MessageHandler {
       };
       if (typeof command.machineId === 'string') options.machine = command.machineId;
       if (typeof command.agentConfigId === 'string') options.agentConfig = command.agentConfigId;
+      if (typeof command.title === 'string') options.title = command.title;
       if (typeof command.agentRoleId === 'string') options.agentRoleId = command.agentRoleId;
       if (typeof command.agentRoleRevision === 'number') {
         options.agentRoleRevision = command.agentRoleRevision;
