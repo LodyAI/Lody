@@ -4405,6 +4405,7 @@ function WorkspaceChatLanding({
       requestProjectEditor({
         kind: 'create',
         onCreated: (projectId) => handleDesktopProjectChange({ kind: 'group', projectId }),
+        onFolderReady: (folder) => handleDesktopProjectChange({ kind: 'local', ...folder }),
       }),
     [handleDesktopProjectChange, requestProjectEditor]
   );

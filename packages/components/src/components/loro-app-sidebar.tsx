@@ -1452,7 +1452,10 @@ export const LocalProjectItem = memo(function LocalProjectItem({
     [sessionsForProject]
   );
   const revealPath = onRevealProject && formattedPath ? formattedPath : null;
-  const editProjectLabel = t('sidebar.localProjects.editProject', 'Edit project…');
+  const editProjectLabel = t(
+    'sidebar.localProjects.editProject',
+    'Combine with other folders or repositories…'
+  );
   const showProjectMenu =
     !isMobile &&
     (canRemoveProject ||
@@ -3795,14 +3798,20 @@ export function LoroAppSidebar({
     (projectId: string) => requestProjectEditor({ kind: 'delete', projectId }),
     [requestProjectEditor]
   );
+  const handleFolderReady = useCallback(
+    (folder: { machineId: MachineId; localProjectId: string }) =>
+      handleNavigateToProject(folder.machineId, folder.localProjectId),
+    [handleNavigateToProject]
+  );
   const handleEditLocalProject = useCallback(
     (machineId: MachineId, localProjectId: string, name: string) =>
       requestProjectEditor({
         kind: 'create',
         seedSourceKey: `local:${machineId}:${localProjectId}`,
         seedName: name,
+        onFolderReady: handleFolderReady,
       }),
-    [requestProjectEditor]
+    [handleFolderReady, requestProjectEditor]
   );
   const handleEditRepoProject = useCallback(
     (repoFullName: string) =>
@@ -3810,8 +3819,9 @@ export function LoroAppSidebar({
         kind: 'create',
         seedSourceKey: `github:${repoFullName.toLowerCase()}`,
         seedName: repoFullName.split('/').pop() ?? repoFullName,
+        onFolderReady: handleFolderReady,
       }),
-    [requestProjectEditor]
+    [handleFolderReady, requestProjectEditor]
   );
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
