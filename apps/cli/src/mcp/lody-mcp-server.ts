@@ -557,26 +557,32 @@ const SessionCreateCommandInputShape = {
     .trim()
     .min(1)
     .optional()
-    .describe('Workspace Role id; overrides target/run config as described above.'),
+    .describe(
+      'Workspace Role ID, @mention/alias, unique name, or ID prefix; overrides target/run config as described above.'
+    ),
   agentRoleMachineId: z
     .string()
     .trim()
     .min(1)
     .optional()
-    .describe('Role target machine: required for multi-machine Roles; otherwise must match.'),
+    .describe(
+      'Role target machine ID, unique name, alias, or ID prefix: required for multi-machine Roles unless implied by a target @mention/alias; otherwise must match.'
+    ),
   machineId: z
     .string()
     .trim()
     .min(1)
     .optional()
-    .describe('Execution machine; defaults to caller. Ignored with agentRoleId; no file transfer.'),
+    .describe(
+      'Execution machine ID, unique name, or ID prefix; defaults to caller. Ignored with agentRoleId; no file transfer.'
+    ),
   agentConfigId: z
     .string()
     .trim()
     .min(1)
     .optional()
     .describe(
-      'Target agent config; required if ambiguous, ignored with agentRoleId. Defaults above.'
+      'Target agent config ID, unique name, or ID prefix; required if ambiguous, ignored with agentRoleId. Defaults above.'
     ),
   ...SessionRunConfigInputShape,
 };
@@ -808,18 +814,8 @@ const SessionCreateBatchItemShape = {
     .min(1)
     .optional()
     .describe('Self-contained task/context; required after defaults merge.'),
-  agentRoleId: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe('Workspace Role id; overrides target/run config.'),
-  agentRoleMachineId: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe('Role target machine; required for multi-machine Roles.'),
+  agentRoleId: SessionCreateCommandInputShape.agentRoleId,
+  agentRoleMachineId: SessionCreateCommandInputShape.agentRoleMachineId,
   machineId: SessionCreateCommandInputShape.machineId,
   agentConfigId: SessionCreateCommandInputShape.agentConfigId,
   ...SessionRunConfigInputShape,
@@ -1039,7 +1035,12 @@ const SessionChatCombinedToolInputSchema = z
     ...SessionChatToolInputSchema.shape,
     // Absence must survive to batch validation, which rejects a top-level prompt.
     prompt: z.string().trim().optional().describe('User prompt; optional with attachments.'),
-    sessionId: z.string().trim().min(1).optional().describe('Target session id (single mode).'),
+    sessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Target session ID, @mention, lody:// link, or ID prefix (single mode).'),
     defaults: SessionChatManyToolInputSchema.shape.defaults.describe(
       'Batch mode: item defaults; items override fields shallowly.'
     ),
@@ -1254,7 +1255,7 @@ const SessionHistoryToolInputSchema = z
       .min(1)
       .optional()
       .describe(
-        'Target session id, or current. Defaults to current. Accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.'
+        'Target session ID, @mention, ID prefix, or current. Defaults to current. Also accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.'
       ),
     cursor: OptionalPageCursorSchema,
     limit: z
@@ -6567,7 +6568,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       summary: 'Read messages from one conversation for task context or evidence, with pagination.',
       title: 'Read Lody session history',
       description: [
-        'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare ids, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
+        'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare IDs, unique ID prefixes, @mention tokens, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
         `Reply: {sessionId,items,nextCursor?}. Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, whole response at most 128 KiB. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
         'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Increase maxChars within its allowed bounds or narrow the read, and report any remaining limit rather than treating a preview as complete. Paging retrieves omitted entries, not missing text within a truncated entry.',

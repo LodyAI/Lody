@@ -493,40 +493,38 @@ export async function resolveMcpAgentRoleSelection(args: {
 
   const canDisclose = canReadAgentRole(matched, args.requesterUserId);
   const allTargets = getAgentRoleTargets(matched);
+  let allowedP: Promise<typeof allTargets> | undefined;
+  const getAllowed = () =>
+    (allowedP ??= canDisclose
+      ? Promise.all(allTargets.map((t) => canUse(t.machineId))).then((f) =>
+          allTargets.filter((_, i) => f[i])
+        )
+      : Promise.resolve([]));
   const resolveTarget = async (raw: string | undefined): Promise<MachineId | undefined> => {
     const sel = normalizeCliValue(raw);
     if (!sel) return undefined;
     const exact = allTargets.find((t) => t.machineId === sel);
     if (exact) return exact.machineId;
-    if (!canDisclose) return undefined;
-    const flags = await Promise.all(allTargets.map((t) => canUse(t.machineId)));
-    const allowed = allTargets.filter((_, i) => flags[i]);
+    const allowed = await getAllowed();
     const tok = stripAt(sel);
     const byLabel = allowed.filter((t) =>
-      [t.alias, rawNames.get(t.machineId)].some(
-        (f) => f && (f === tok || f.toLowerCase() === tok.toLowerCase())
-      )
+      [t.alias, rawNames.get(t.machineId)].some((f) => sameLabel(f, tok, tok.toLowerCase(), ''))
     );
     if (byLabel.length === 1) return byLabel[0]!.machineId;
-    if (byLabel.length > 1) return undefined;
-    const pre = prefixMatches(allowed, (t) => t.machineId, sel);
-    return pre.length === 1 ? pre[0]!.machineId : undefined;
+    return !byLabel.length && prefixMatches(allowed, (t) => t.machineId, sel).length === 1
+      ? prefixMatches(allowed, (t) => t.machineId, sel)[0]!.machineId
+      : undefined;
   };
-  const failTarget = async (
-    code: 'AGENT_ROLE_MACHINE_NOT_FOUND' | 'AGENT_ROLE_MACHINE_REQUIRED',
-    sel?: string
-  ): Promise<never> => {
-    const flags = canDisclose ? await Promise.all(allTargets.map((t) => canUse(t.machineId))) : [];
-    const vis = allTargets
-      .filter((_, i) => flags[i])
-      .map((t) =>
-        withShortId({ id: t.machineId, name: rawNames.get(t.machineId), alias: t.alias })
-      );
+  const failTarget = async (code: string, sel?: string): Promise<never> => {
+    const vis = (await getAllowed()).map((t) =>
+      withShortId({ id: t.machineId, name: rawNames.get(t.machineId), alias: t.alias })
+    );
+    const ids = vis.map((x) => x.id).join(', ');
     return fail(
       code,
       code === 'AGENT_ROLE_MACHINE_REQUIRED'
-        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${vis.length ? ` (one of: ${vis.map((x) => x.id).join(', ')})` : ''}.`
-        : `Agent Role ${matched!.id} does not run on machine ${sel}${vis.length ? ` (machines: ${vis.map((x) => x.id).join(', ')}). Did you mean: ${JSON.stringify(vis)}` : '.'}`
+        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${ids ? ` (one of: ${ids})` : ''}.`
+        : `Agent Role ${matched!.id} does not run on machine ${sel}${ids ? ` (machines: ${ids}). Did you mean: ${JSON.stringify(vis)}` : '.'}`
     );
   };
 
@@ -600,37 +598,35 @@ export const resolveMcpAgentConfigSelection = (raw: string, configs: readonly Ag
   resolveNamedOrPrefixed(raw, configs, 'AGENT_CONFIG_AMBIGUOUS', 'Agent config');
 export const resolveMcpLocalProjectSelection = (
   raw: string,
-  projects: readonly LocalProjectMeta[],
+  p: readonly LocalProjectMeta[],
   pre?: readonly LocalProjectMeta[]
 ) =>
   resolveNamedOrPrefixed(
     raw,
-    projects,
+    p,
     'PROJECT_AMBIGUOUS',
     'Local project',
-    (p) => withShortId({ id: p.id, name: p.name, rootPath: p.rootPath }),
+    (x) => withShortId({ id: x.id, name: x.name, rootPath: x.rootPath }),
     pre
   );
-
-export function resolveMcpServerIdsSelection(
+export const resolveMcpServerIdsSelection = (
   rawIds: readonly string[],
   servers: readonly WorkspaceMcpServerMeta[]
-): string[] {
-  return [
-    ...new Set(
-      rawIds.map((raw) => {
-        const sel = normalizeCliValue(raw);
-        if (!sel) fail('MCP_SERVER_NOT_FOUND', 'Empty MCP server selector.');
-        const hit = resolveNamedOrPrefixed(sel, servers, 'MCP_SERVER_AMBIGUOUS', 'MCP server');
-        if (hit) return hit.id;
-        return fail(
-          'MCP_SERVER_NOT_FOUND',
-          `Workspace MCP server not found: ${sel}.${formatDidYouMeanSuffix(
-            sel,
-            servers.map((s) => ({ id: s.id, name: s.name }))
-          )}`
-        );
-      })
-    ),
-  ];
-}
+): string[] => [
+  ...new Set(
+    rawIds.map((raw) => {
+      const sel = normalizeCliValue(raw);
+      if (!sel) fail('MCP_SERVER_NOT_FOUND', 'Empty MCP server selector.');
+      const hit = resolveNamedOrPrefixed(sel, servers, 'MCP_SERVER_AMBIGUOUS', 'MCP server');
+      return hit
+        ? hit.id
+        : fail(
+            'MCP_SERVER_NOT_FOUND',
+            `Workspace MCP server not found: ${sel}.${formatDidYouMeanSuffix(
+              sel,
+              servers.map((s) => ({ id: s.id, name: s.name }))
+            )}`
+          );
+    })
+  ),
+];

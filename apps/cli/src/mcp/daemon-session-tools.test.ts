@@ -2882,28 +2882,17 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       }
     );
 
-    await ok('lody_session_create', {
-      operationId: 'op-1',
-      prompt: 'D',
-      agentRoleId: '@Code-Reviewer-Daemon',
-    });
-    await ok('lody_session_create', {
-      operationId: 'op-2',
-      prompt: 'L',
-      agentRoleId: '@Reviewer-Linux',
-    });
-    await ok('lody_session_create', {
-      operationId: 'op-2',
-      prompt: 'L',
-      agentRoleId: multiRoleId,
-      agentRoleMachineId: rem,
-    });
-    await ok('lody_session_create', {
-      operationId: 'op-3',
-      prompt: 'P',
-      agentRoleId: '88442211',
-      agentRoleMachineId: 'Linux Studio',
-    });
+    const mk = (operationId: string, agentRoleId: string, agentRoleMachineId?: string) =>
+      ok('lody_session_create', {
+        operationId,
+        prompt: operationId,
+        agentRoleId,
+        ...(agentRoleMachineId ? { agentRoleMachineId } : {}),
+      });
+    await mk('op-1', '@Code-Reviewer-Daemon');
+    await mk('op-2', '@Reviewer-Linux');
+    await mk('op-2', multiRoleId, rem);
+    await mk('op-3', '88442211', 'Linux Studio');
     expect(created).toEqual([
       { machine: machineId, agentConfig: cfgD, roleId: multiRoleId },
       { machine: rem, agentConfig: cfgL, roleId: multiRoleId },
@@ -2919,29 +2908,20 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(typo.body.error.message).toContain('"shortId":"88442211"');
     expect(typo.body.error.message).not.toContain('Hidden Private Role');
 
+    const cat = (action: string, a: Record<string, unknown>) =>
+      call('lody_catalog', { action, arguments: a });
     expect(
       (await call('lody_session_create_options', { machineId: '9a8b7c6d' })).body.machines
     ).toEqual([expect.objectContaining({ id: rem, name: 'Linux Studio' })]);
-    expect(
-      (await call('lody_catalog', { action: 'agent_roles', arguments: { id: '@Reviewer-Linux' } }))
-        .body.item
-    ).toMatchObject({ id: multiRoleId });
-    expect(
-      (
-        await call('lody_catalog', {
-          action: 'agent_configs',
-          arguments: { machineId: 'Linux Studio' },
-        })
-      ).body.items[0]?.id
-    ).toBe(cfgL);
-    expect(
-      (
-        await call('lody_catalog', {
-          action: 'agent_roles',
-          arguments: { id: '@Hidden-Private-Role' },
-        })
-      ).text
-    ).not.toContain(privateOtherRoleId);
+    expect((await cat('agent_roles', { id: '@Reviewer-Linux' })).body.item).toMatchObject({
+      id: multiRoleId,
+    });
+    expect((await cat('agent_configs', { machineId: 'Linux Studio' })).body.items[0]?.id).toBe(
+      cfgL
+    );
+    expect((await cat('agent_roles', { id: '@Hidden-Private-Role' })).text).not.toContain(
+      privateOtherRoleId
+    );
 
     const cancelled: string[] = [];
     vi.spyOn(sessionCommands, 'cancelSessionTurn').mockImplementation(
