@@ -1329,6 +1329,15 @@ jobs:
         run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
         env:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
       - name: Reject existing or uncertain iOS uploads before build
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -1544,7 +1553,7 @@ jobs:
         run: |
           set -euo pipefail
           node apps/mobile-capacitor/scripts/set-app-icon.mjs ios stable
-          pnpm --filter @lody/mobile-capacitor exec cap sync ios
+          node apps/mobile-capacitor/scripts/cap-sync-ios.mjs
       - name: Run iOS Simulator startup smoke test
         shell: bash
         run: |

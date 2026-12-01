@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { parseCapSyncIosArgs, syncCapacitorIos } from './cap-sync-ios.mjs';
 import {
   SMOKE_PRESERVED_COOKIE_KEY,
   SMOKE_REVOKED_SESSION_TOKEN,
@@ -9,7 +13,9 @@ import {
   collectRedirectOrigins,
   evaluateAuthRequest,
   injectSmokeProbeHtml,
+  isTransientCocoaPodsError,
   parseSmokeCliArgs,
+  runWithTransientRetry,
   selectIosSimulatorTarget,
   startSmokeStubServer,
 } from './native-startup-smoke-lib.mjs';
@@ -255,5 +261,199 @@ test('startSmokeStubServer resetScenario verifies revoked bearer token send and 
     );
   } finally {
     await stub.close();
+  }
+});
+
+test('isTransientCocoaPodsError matches transient curl/CDN download failures and rejects config/404 errors', () => {
+  assert.equal(
+    isTransientCocoaPodsError(
+      '[!] Error installing IONFilesystemLib\n[!] /usr/bin/curl -f -L -o /tmp/file.zip https://github.com/ionic-team/ion-ios-filesystem/releases/download/1.1.4/IONFilesystemLib.zip\ncurl: (56) The requested URL returned error: 618'
+    ),
+    true
+  );
+  assert.equal(isTransientCocoaPodsError('curl: (22) The requested URL returned error: 503'), true);
+  assert.equal(isTransientCocoaPodsError('curl: (22) The requested URL returned error: 429'), true);
+  assert.equal(
+    isTransientCocoaPodsError("CDN: trunk URL couldn't be downloaded: https://cdn.cocoapods.org/"),
+    true
+  );
+  assert.equal(
+    isTransientCocoaPodsError('curl: (28) Operation timed out after 30001 milliseconds'),
+    true
+  );
+  assert.equal(
+    isTransientCocoaPodsError('curl: (22) The requested URL returned error: 404'),
+    false
+  );
+  assert.equal(
+    isTransientCocoaPodsError(
+      '[!] CocoaPods could not find compatible versions for pod "Capacitor"'
+    ),
+    false
+  );
+  assert.equal(
+    isTransientCocoaPodsError('[!] Invalid `Podfile` file: syntax error, unexpected end'),
+    false
+  );
+  assert.equal(isTransientCocoaPodsError(''), false);
+});
+
+test('runWithTransientRetry retries bounded transient CocoaPods errors and succeeds once recovered', async () => {
+  const attempts = [];
+  const delays = [];
+  const result = await runWithTransientRetry(
+    async (attempt) => {
+      attempts.push(attempt);
+      if (attempt < 3) {
+        return {
+          status: 1,
+          output: 'curl: (56) The requested URL returned error: 618',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      }
+      return { status: 0, output: 'Sync finished', error: null };
+    },
+    {
+      maxRetries: 2,
+      baseDelayMs: 3_000,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    }
+  );
+  assert.equal(result.status, 0);
+  assert.deepEqual(attempts, [1, 2, 3]);
+  assert.deepEqual(delays, [3_000, 6_000]);
+});
+
+test('runWithTransientRetry does not retry non-transient errors and stops after maxRetries', async () => {
+  const nonTransientAttempts = [];
+  await assert.rejects(
+    runWithTransientRetry(
+      async (attempt) => {
+        nonTransientAttempts.push(attempt);
+        return {
+          status: 1,
+          output: '[!] Invalid `Podfile` file: syntax error',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      },
+      {
+        maxRetries: 2,
+        sleep: async () => {},
+      }
+    ),
+    /cap sync ios exited with code 1/
+  );
+  assert.deepEqual(nonTransientAttempts, [1]);
+
+  const exhaustedAttempts = [];
+  await assert.rejects(
+    runWithTransientRetry(
+      async (attempt) => {
+        exhaustedAttempts.push(attempt);
+        return {
+          status: 1,
+          output: 'curl: (56) The requested URL returned error: 618',
+          error: null,
+          errorMessage: 'cap sync ios exited with code 1',
+        };
+      },
+      {
+        maxRetries: 2,
+        sleep: async () => {},
+      }
+    ),
+    /cap sync ios exited with code 1/
+  );
+  assert.deepEqual(exhaustedAttempts, [1, 2, 3]);
+});
+
+test('parseCapSyncIosArgs parses retry/update flags and forwards Capacitor args', () => {
+  const parsed = parseCapSyncIosArgs([
+    '--',
+    '--update-only',
+    '--restore-podfiles',
+    '--max-retries',
+    '3',
+    '--base-delay-ms',
+    '1500',
+    '--deployment',
+  ]);
+  assert.equal(parsed.command, 'update');
+  assert.equal(parsed.restorePodfiles, true);
+  assert.equal(parsed.maxRetries, 3);
+  assert.equal(parsed.baseDelayMs, 1_500);
+  assert.deepEqual(parsed.extraArgs, ['--deployment']);
+  assert.throws(() => parseCapSyncIosArgs(['--max-retries', '-1']), /Invalid --max-retries/);
+});
+
+test('syncCapacitorIos restores Podfiles on retry and cleans placeholder public dir in update mode', async () => {
+  const scratchAppDir = mkdtempSync(join(tmpdir(), 'lody-cap-sync-ios-test-'));
+  try {
+    const iosAppDir = join(scratchAppDir, 'ios', 'App');
+    const iosPublicDir = join(iosAppDir, 'App', 'public');
+    const iosCapConfigPath = join(iosAppDir, 'App', 'capacitor.config.json');
+    mkdirSync(join(iosAppDir, 'App'), { recursive: true });
+    const podfilePath = join(iosAppDir, 'Podfile');
+    const podfileLockPath = join(iosAppDir, 'Podfile.lock');
+    writeFileSync(podfilePath, 'original-podfile\n', 'utf8');
+    writeFileSync(podfileLockPath, 'original-lock\n', 'utf8');
+
+    const observed = [];
+    const delays = [];
+    await syncCapacitorIos({
+      appDir: scratchAppDir,
+      command: 'update',
+      extraArgs: ['--deployment'],
+      restorePodfiles: true,
+      maxRetries: 2,
+      baseDelayMs: 500,
+      podfileSnapshots: [
+        { abs: podfilePath, content: readFileSync(podfilePath) },
+        { abs: podfileLockPath, content: readFileSync(podfileLockPath) },
+      ],
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+      runCommand: async (_cmd, args) => {
+        observed.push({
+          args,
+          publicExists: existsSync(iosPublicDir),
+          capConfigExists: existsSync(iosCapConfigPath),
+          podfileBefore: readFileSync(podfilePath, 'utf8'),
+        });
+        writeFileSync(podfilePath, `mutated-attempt-${observed.length}\n`, 'utf8');
+        if (observed.length === 1) {
+          return {
+            status: 1,
+            output: 'curl: (56) The requested URL returned error: 618',
+            error: null,
+            errorMessage: 'cap update ios exited with code 1',
+          };
+        }
+        return { status: 0, output: 'Update finished', error: null };
+      },
+    });
+
+    assert.equal(observed.length, 2);
+    assert.deepEqual(observed[0].args, [
+      './node_modules/@capacitor/cli/bin/capacitor',
+      'update',
+      'ios',
+      '--deployment',
+    ]);
+    assert.equal(observed[0].publicExists, true);
+    assert.equal(observed[0].capConfigExists, true);
+    assert.equal(observed[1].podfileBefore, 'original-podfile\n');
+    assert.deepEqual(delays, [500]);
+    assert.equal(existsSync(iosPublicDir), false);
+    assert.equal(existsSync(iosCapConfigPath), false);
+    assert.equal(readFileSync(podfilePath, 'utf8'), 'original-podfile\n');
+    assert.equal(readFileSync(podfileLockPath, 'utf8'), 'original-lock\n');
+  } finally {
+    rmSync(scratchAppDir, { recursive: true, force: true });
   }
 });
