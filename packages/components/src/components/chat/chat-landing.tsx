@@ -551,6 +551,10 @@ import { SessionUsagePopover } from '@/components/sessions/session-usage-popover
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
 import { MachinePairingDialog } from './machine-pairing-dialog';
 import {
+  E2eeRemoteMachinePairingDialog,
+  hasE2eeRemoteMachinePairing,
+} from '@/components/pages/e2ee-remote-machine-pairing';
+import {
   DATE_BUCKET_THIS_MONTH,
   DATE_BUCKET_THIS_WEEK,
   DATE_BUCKET_TODAY,
@@ -920,6 +924,7 @@ function WorkspaceChatLanding({
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
   const { state: localCliState } = useElectronCliDaemon();
@@ -961,6 +966,7 @@ function WorkspaceChatLanding({
   const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
   const authToken = useAtomValue(authTokenAtom);
   const [machinePairingDialogOpen, setMachinePairingDialogOpen] = useState(false);
+  const [e2eeMachinePairingDialogOpen, setE2eeMachinePairingDialogOpen] = useState(false);
   const [machinePairingCreating, setMachinePairingCreating] = useState(false);
   const [machinePairingCreateError, setMachinePairingCreateError] = useState<string | null>(null);
   const [machinePairing, setMachinePairing] = useState<{
@@ -973,7 +979,7 @@ function WorkspaceChatLanding({
   const machinePairingSelectedRef = useRef<string | null>(null);
   const observedMachinePairing = useCloudQuery(
     cloudOperations.machinePairing.getRequest,
-    machinePairing ? { requestId: machinePairing.requestId } : 'skip'
+    !isE2eeWorkspace && machinePairing ? { requestId: machinePairing.requestId } : 'skip'
   );
   const cancelMachinePairingRequest = useCloudMutation(
     cloudOperations.machinePairing.cancelRequest
@@ -996,6 +1002,8 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
+  const e2eeRemoteMachinePairingRuntime =
+    isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
@@ -2575,7 +2583,12 @@ function WorkspaceChatLanding({
     handleMachineChange(projectGroupPinnedMachineId as MachineId);
   }, [handleMachineChange, machines, projectGroupPinnedMachineId, selectedMachineId]);
 
+  useEffect(() => {
+    setE2eeMachinePairingDialogOpen(false);
+  }, [workspaceId, isE2eeWorkspace]);
+
   const createNewMachinePairing = useCallback(async () => {
+    if (isE2eeWorkspace) return;
     setMachinePairingDialogOpen(true);
     setMachinePairingCreating(true);
     setMachinePairingCreateError(null);
@@ -2598,9 +2611,15 @@ function WorkspaceChatLanding({
       ...buildDaemonInstallCommands({ auth: result.value.token }),
       expiresAt: result.value.request.expiresAt,
     });
-  }, [authToken, workspaceId]);
+  }, [authToken, isE2eeWorkspace, workspaceId]);
 
   const handleAddMachine = useCallback(() => {
+    if (isE2eeWorkspace) {
+      if (e2eeRemoteMachinePairingRuntime) {
+        setE2eeMachinePairingDialogOpen(true);
+      }
+      return;
+    }
     if (
       machinePairing &&
       (machinePairingStatus === 'pending' ||
@@ -2611,7 +2630,13 @@ function WorkspaceChatLanding({
       return;
     }
     void createNewMachinePairing();
-  }, [createNewMachinePairing, machinePairing, machinePairingStatus]);
+  }, [
+    createNewMachinePairing,
+    e2eeRemoteMachinePairingRuntime,
+    isE2eeWorkspace,
+    machinePairing,
+    machinePairingStatus,
+  ]);
 
   useEffect(() => {
     if (
@@ -4685,7 +4710,13 @@ function WorkspaceChatLanding({
           options={desktopMachineOptions}
           onChange={handleMachineChange}
           disabled={isInitialDataLoading}
-          onAddMachine={handleAddMachine}
+          onAddMachine={
+            isE2eeWorkspace
+              ? e2eeRemoteMachinePairingRuntime
+                ? handleAddMachine
+                : undefined
+              : handleAddMachine
+          }
         />
         {/* Embedded, the project label is the one that gives way first, but
             never below its icon and a few characters. */}
@@ -7888,27 +7919,39 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      <MachinePairingDialog
-        open={machinePairingDialogOpen}
-        onOpenChange={handleMachinePairingOpenChange}
-        requestId={machinePairing?.requestId ?? null}
-        status={machinePairingStatus}
-        machineId={pairedMachineId}
-        machineName={observedMachinePairing?.machineName}
-        command={machinePairingStatus === 'pending' ? (machinePairing?.command ?? null) : null}
-        windowsCommand={
-          machinePairingStatus === 'pending' ? (machinePairing?.windowsCommand ?? null) : null
-        }
-        expiresAt={machinePairing?.expiresAt ?? null}
-        creating={machinePairingCreating}
-        createError={machinePairingCreateError}
-        onRetry={() => void createNewMachinePairing()}
-        onCancelRequest={async () => {
-          if (!machinePairing) return;
-          await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
-        }}
-        onConfigureAgents={() => openSettings('agents')}
-      />
+      {isE2eeWorkspace ? (
+        e2eeRemoteMachinePairingRuntime && workspaceId ? (
+          <E2eeRemoteMachinePairingDialog
+            key={workspaceId}
+            open={e2eeMachinePairingDialogOpen}
+            onOpenChange={setE2eeMachinePairingDialogOpen}
+            workspaceId={workspaceId}
+            runtime={e2eeRemoteMachinePairingRuntime}
+          />
+        ) : null
+      ) : (
+        <MachinePairingDialog
+          open={machinePairingDialogOpen}
+          onOpenChange={handleMachinePairingOpenChange}
+          requestId={machinePairing?.requestId ?? null}
+          status={machinePairingStatus}
+          machineId={pairedMachineId}
+          machineName={observedMachinePairing?.machineName}
+          command={machinePairingStatus === 'pending' ? (machinePairing?.command ?? null) : null}
+          windowsCommand={
+            machinePairingStatus === 'pending' ? (machinePairing?.windowsCommand ?? null) : null
+          }
+          expiresAt={machinePairing?.expiresAt ?? null}
+          creating={machinePairingCreating}
+          createError={machinePairingCreateError}
+          onRetry={() => void createNewMachinePairing()}
+          onCancelRequest={async () => {
+            if (!machinePairing) return;
+            await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
+          }}
+          onConfigureAgents={() => openSettings('agents')}
+        />
+      )}
       <AgentRoleEditorDialog
         editor={agentRoleEditor}
         accessibleRoles={workspaceAgentRoles}
