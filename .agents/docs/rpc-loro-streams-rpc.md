@@ -9,6 +9,12 @@ Workspace/machine-level JSON RPC over Loro Streams. Code Collab v2 uses it as
 ordinary Machine RPC; the old session-scoped Code Collab Host RPC ingress has
 been removed.
 
+`machine/sorbet-control` is available to shared members only in ordinary
+workspaces whose target advertises `sorbetRemoteRpc`. It accepts the closed
+Sorbet management DTO set, not arbitrary method names. A prepare/execute
+handshake seals both DTO and result to one-time ECDH keys before they enter the
+shared streams. Encrypted workspaces continue using the owner-verified E2EE path.
+
 ## File responsibilities
 
 - `src/rpc.ts` — method schemas, request/response stream helpers, client transport,

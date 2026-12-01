@@ -20,6 +20,7 @@ export const ScheduleDraftSchema = ScheduleDefinitionSchema.pick({
   overlapPolicy: true,
   agent: true,
   project: true,
+  mcpServerIds: true,
   destination: true,
   retryPolicy: true,
 })

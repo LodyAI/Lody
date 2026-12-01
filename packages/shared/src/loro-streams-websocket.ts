@@ -8,12 +8,56 @@ export type LoroStreamsWebSocketAuthContext = {
 export const isLoroStreamsWebSocketEnabled = (explicit?: boolean, environment?: unknown): boolean =>
   explicit ?? (environment === '1' || environment === 'true');
 
+export const loroStreamsWebSocketAuthPoolKey = (
+  workspaceId: string,
+  accountId?: string | null
+): string => (accountId ? `${workspaceId}:${accountId}` : workspaceId);
+
 /** WebSocket transport options shared across @loro-dev/streams-crdt and loro-repo. */
 export type LoroStreamsWebSocketOptions = {
   readonly enabled: true;
   readonly url: string;
   readonly authPoolKey: string;
   readonly auth?: (context: LoroStreamsWebSocketAuthContext) => string | Promise<string>;
+};
+
+export type LoroStreamsWebSocketTokenSource = (context: {
+  readonly reason: 'request' | 'unauthorized';
+  readonly previousToken?: string;
+}) => string | undefined | Promise<string | undefined>;
+
+export const createLoroStreamsWebSocketAuth = (
+  source: LoroStreamsWebSocketTokenSource,
+  emptyTokenErrorMessage = 'loro_streams_websocket_token_unavailable'
+): NonNullable<LoroStreamsWebSocketOptions['auth']> => {
+  let lastToken: string | undefined;
+  return async ({ reason, previousToken }) => {
+    const priorToken = previousToken ?? lastToken;
+    const resolveToken = async (
+      mappedReason: 'request' | 'unauthorized',
+      rejectedToken?: string
+    ): Promise<string> => {
+      const token = await source({
+        reason: mappedReason,
+        ...(rejectedToken === undefined ? {} : { previousToken: rejectedToken }),
+      });
+      if (!token?.trim()) throw new Error(emptyTokenErrorMessage);
+      return token;
+    };
+
+    if (reason === 'reauth') {
+      const token = await resolveToken('unauthorized', priorToken);
+      lastToken = token;
+      return token;
+    }
+
+    let token = await resolveToken('request', previousToken);
+    if (reason === 'renew' && priorToken !== undefined && token === priorToken) {
+      token = await resolveToken('unauthorized', priorToken);
+    }
+    lastToken = token;
+    return token;
+  };
 };
 
 /** Keep the key absent for legacy SDKs and HTTP-only callers unless opted in. */

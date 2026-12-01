@@ -123,6 +123,14 @@ export interface PersonalEntryRecovery {
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['setup']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['setup']>>>;
+  revokeOtherRecoveryDevices(
+    workspaceId: string,
+    input: Parameters<PersonalRuntimeRecovery['revokeOtherRecoveryDevices']>[0]
+  ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['revokeOtherRecoveryDevices']>>>;
+  abandonRecovery(
+    workspaceId: string,
+    input: Parameters<PersonalRuntimeRecovery['abandonRecovery']>[0]
+  ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['abandonRecovery']>>>;
 }
 const recoveries = new WeakMap<E2eeWorkspaceRuntime, PersonalEntryRecovery>();
 /** Closed commands borrowing the application's existing identity owner. */
@@ -1303,6 +1311,26 @@ export function personalEntry(options: PersonalEntryOptions) {
       facade.irohCall = (id, target, envelope, timeoutMs) =>
         call(id, 'irohCall', [id, target, envelope, timeoutMs]);
     }
+    const withTemporaryReader = async <A>(
+      workspaceId: string,
+      work: (commands: PersonalRuntimeRecovery) => Effect.Effect<A, unknown>
+    ) => {
+      const opened = await get(workspaceId);
+      const commands = personalRuntimeRecovery(opened.runtime);
+      if (!commands) throw fail('unsupported');
+      const reader = crypto.randomUUID();
+      try {
+        await opened.runtime.open(workspaceId, undefined, opened.accountId, reader);
+        check(opened.accountId);
+        if (opened.entry.retired) throw fail('closed');
+        const result = await execute(work(commands));
+        check(opened.accountId);
+        if (opened.entry.retired) throw fail('closed');
+        return result;
+      } finally {
+        await opened.runtime.close(workspaceId, opened.accountId, reader);
+      }
+    };
     recoveries.set(facade, {
       restore: async (workspaceId, offer, input) => {
         const opened = await get(workspaceId, { kind: 'reconcile-pin', source: offer });
@@ -1320,23 +1348,18 @@ export function personalEntry(options: PersonalEntryOptions) {
         }
         return result;
       },
-      setup: async (workspaceId, input) => {
-        const opened = await get(workspaceId);
-        const commands = personalRuntimeRecovery(opened.runtime);
-        if (!commands) throw fail('unsupported');
-        const reader = crypto.randomUUID();
-        try {
-          await opened.runtime.open(workspaceId, undefined, opened.accountId, reader);
-          check(opened.accountId);
-          if (opened.entry.retired) throw fail('closed');
-          const result = await execute(commands.setup({ ...input, skipInitialRefresh: true }));
-          check(opened.accountId);
-          if (opened.entry.retired) throw fail('closed');
-          return result;
-        } finally {
-          await opened.runtime.close(workspaceId, opened.accountId, reader);
-        }
-      },
+      setup: (workspaceId, input) =>
+        withTemporaryReader(workspaceId, (commands) =>
+          commands.setup({ ...input, skipInitialRefresh: true })
+        ),
+      revokeOtherRecoveryDevices: (workspaceId, input) =>
+        withTemporaryReader(workspaceId, (commands) =>
+          commands.revokeOtherRecoveryDevices({ ...input, skipInitialRefresh: true })
+        ),
+      abandonRecovery: (workspaceId, input) =>
+        withTemporaryReader(workspaceId, (commands) =>
+          commands.abandonRecovery({ ...input, skipInitialRefresh: true })
+        ),
     });
     facades.set(session, facade);
     return facade;

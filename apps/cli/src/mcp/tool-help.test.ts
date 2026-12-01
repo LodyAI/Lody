@@ -339,4 +339,93 @@ describe('Lody command help over MCP', () => {
       await handler.close();
     }
   });
+
+  it('normalizes multi-type arrays and boolean consts in eager schemas without relaxing validation', async () => {
+    const server = new McpServer({ name: 'lody-help-compat-test', version: '1' });
+    const received: unknown[] = [];
+    createToolHelpServer(server).registerTool(
+      'lody_compat_probe',
+      {
+        summary: 'Probe eager schema normalization.',
+        inputSchema: z
+          .object({
+            options: z
+              .record(z.string().min(1), z.union([z.string(), z.boolean()]))
+              .optional()
+              .describe('String or boolean values.'),
+            cursor: z.string().nullable().optional().describe('Nullable cursor.'),
+            wait: z.literal(true).optional().describe('Legacy wait flag.'),
+            kind: z.literal('chat').describe('Discriminator.'),
+          })
+          .strict(),
+      },
+      async (args) => {
+        received.push(args);
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }
+    );
+    const client = new Client({ name: 'compat-test-client', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const probe = tools.find(({ name }) => name === 'lody_compat_probe');
+      expect(probe?.inputSchema).toEqual({
+        type: 'object',
+        properties: {
+          options: {
+            description: 'String or boolean values.',
+            type: 'object',
+            propertyNames: { type: 'string', minLength: 1 },
+            additionalProperties: { anyOf: [{ type: 'string' }, { type: 'boolean' }] },
+          },
+          cursor: {
+            description: 'Nullable cursor.',
+            type: ['string', 'null'],
+          },
+          wait: {
+            description: 'Legacy wait flag.',
+            type: 'boolean',
+          },
+          kind: {
+            description: 'Discriminator.',
+            type: 'string',
+            const: 'chat',
+          },
+        },
+        required: ['kind'],
+        additionalProperties: false,
+      });
+
+      const badOption = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', options: { bad: 123 } },
+        })
+      );
+      expect(badOption.isError).toBe(true);
+
+      const badWait = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', wait: false },
+        })
+      );
+      expect(badWait.isError).toBe(true);
+      expect(received).toEqual([]);
+
+      const ok = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', wait: true, options: { mode: 'fast', enabled: true } },
+        })
+      );
+      expect(ok.isError).not.toBe(true);
+      expect(received).toEqual([
+        { kind: 'chat', wait: true, options: { mode: 'fast', enabled: true } },
+      ]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

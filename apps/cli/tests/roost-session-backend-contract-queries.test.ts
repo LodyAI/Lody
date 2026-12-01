@@ -1364,4 +1364,25 @@ describe('Production Roost dispatch projection', () => {
       turn: { status: 'handled' },
     });
   });
+
+  it('clamps oversized directory page limits on the local Node Roost reader', async () => {
+    const fixture = await nativeFixture();
+    try {
+      for (let i = 0; i < 45; i++)
+        await fixture.backend.appendHistoryTurn(nativeUser(`clamp-turn-${i}`));
+      await fixture.backend.flushLocalWrites();
+      const latest = await fixture.backend.history.readLatestDirectoryPage!(40);
+      expect(latest.rows).toHaveLength(40);
+      expect(latest.hasMoreOlder).toBe(true);
+      const older = await fixture.backend.history.readOlderDirectoryPage!(latest.cursor!, 8000);
+      expect(older.startPosition).toBe(0);
+      expect(older.rows).toHaveLength(5);
+      expect(older.hasMoreOlder).toBe(false);
+      const fullLatest = await fixture.backend.history.readLatestDirectoryPage!(8000);
+      expect(fullLatest.startPosition).toBe(0);
+      expect(fullLatest.rows).toHaveLength(45);
+    } finally {
+      await fixture.close();
+    }
+  });
 });

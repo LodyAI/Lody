@@ -108,6 +108,15 @@ jobs:
         run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
         env:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
       - name: Normalize mobile auth base URL
         shell: bash
         run: |

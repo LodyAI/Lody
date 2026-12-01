@@ -67,66 +67,8 @@ describe('SessionUsagePopover', () => {
     expect(container.querySelector('button')).toBeNull();
   });
 
-  it('shows named model-group quota windows alongside context for a supported provider', async () => {
-    const agentConfigId = 'custom-quota-provider' as AgentConfigId;
-    const limits: MachineRateLimits = {
-      [getRateLimitEntryKey('custom-quota', 'custom-quota', agentConfigId)]: {
-        limitId: 'custom-quota',
-        scope: { providerId: 'custom-quota' },
-        windows: [
-          {
-            label: 'Primary Models',
-            usedPercent: 25,
-            windowDurationSeconds: 604_800,
-            resetsAtEpochSeconds: null,
-          },
-          {
-            label: 'Primary Models',
-            usedPercent: 10,
-            windowDurationSeconds: 18_000,
-            resetsAtEpochSeconds: null,
-          },
-          {
-            label: 'Secondary Models',
-            usedPercent: 0,
-            windowDurationSeconds: 604_800,
-            resetsAtEpochSeconds: null,
-          },
-          {
-            label: 'Secondary Models',
-            usedPercent: 0,
-            windowDurationSeconds: 18_000,
-            resetsAtEpochSeconds: null,
-          },
-        ],
-      },
-    };
-    await renderUsage({
-      agentType: 'custom-quota',
-      agentConfigId,
-      modelId: 'primary-model',
-      contextWindowUsage: { used: 100, size: 1000 },
-      rateLimits: limits,
-    });
-    await act(async () => {
-      container
-        .querySelector('button')
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    const meters = document.body
-      .querySelector('[aria-label="Usage"]')
-      ?.querySelectorAll('[role="progressbar"]');
-    expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
-      'Context: 10% used',
-      'Weekly · Primary Models: 25% used',
-      'Weekly · Secondary Models: 0% used',
-      '5 hours · Primary Models: 10% used',
-      '5 hours · Secondary Models: 0% used',
-    ]);
-  });
-
   it.each(['antigravity', 'antigravity-acp'])(
-    'hides stale cached %s quota windows while keeping context usage visible',
+    'shows both model groups and both quota windows alongside context for %s',
     async (agentType) => {
       const agentConfigId = 'antigravity-provider' as AgentConfigId;
       const limits: MachineRateLimits = {
@@ -138,6 +80,24 @@ describe('SessionUsagePopover', () => {
               label: 'Gemini Models',
               usedPercent: 25,
               windowDurationSeconds: 604_800,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Gemini Models',
+              usedPercent: 10,
+              windowDurationSeconds: 18_000,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 0,
+              windowDurationSeconds: 604_800,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 0,
+              windowDurationSeconds: 18_000,
               resetsAtEpochSeconds: null,
             },
           ],
@@ -160,6 +120,10 @@ describe('SessionUsagePopover', () => {
         ?.querySelectorAll('[role="progressbar"]');
       expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
         'Context: 10% used',
+        'Weekly · Gemini Models: 25% used',
+        'Weekly · Claude and GPT models: 0% used',
+        '5 hours · Gemini Models: 10% used',
+        '5 hours · Claude and GPT models: 0% used',
       ]);
     }
   );

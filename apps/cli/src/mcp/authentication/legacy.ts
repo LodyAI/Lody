@@ -136,7 +136,7 @@ export class McpAuthenticationLegacy {
         observedAt: this.now(),
       });
     } catch {
-      /* A status summary must never fail the authentication request. */
+      return;
     }
   }
   getAuthRevision(serverId: string): number {

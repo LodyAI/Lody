@@ -9,10 +9,11 @@ import {
   resolveProjectGroupRepositories,
 } from './worktree/project-worktrees';
 import {
-  resolveApprovedOwnerIdentityLegacy,
-  resolveGitIdentityPolicyLegacy,
+  resolveAccountProfileLegacy,
+  resolveGitIdentityPreferenceLegacy,
 } from './git-identity-policy';
-import { sessionUserProfileFromCloud } from './session-user-resolver';
+import { inspectMachineGitIdentity, type MachineGitIdentity } from './git-identity';
+import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
   nativeSessionCredentials,
@@ -31,6 +32,9 @@ import { randomUUID } from 'node:crypto';
 import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
 
 import {
+  DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE,
+  type GitIdentityAccountProfile,
+  type MemberGitIdentityPreference,
   SessionId,
   ACPSessionId,
   type AcpSessionNotification,
@@ -217,9 +221,12 @@ const PENDING_CREATE_TERMINATE_TIMED_OUT = Symbol('pending-create-terminate-time
 
 export type GitIdentityOptions = {
   preferMachineIdentity: boolean;
-  personalIdentityEnabled: boolean;
-  /** The approved owner's account identity; owner dispatch profiles are placeholders. */
-  personalIdentity?: { name: string; email: string };
+  /** Requester's workspace Git commit identity preference (defaults to auto, no override). */
+  preference?: MemberGitIdentityPreference;
+  /** Resolved cloud account profile (name, email, githubLogin, githubAccountId). */
+  accountProfile?: GitIdentityAccountProfile;
+  /** Pre-probed machine/repository Git identity to avoid duplicate `git config` subprocesses. */
+  machine?: MachineGitIdentity;
 };
 
 type SessionWorktreeTarget = {
@@ -410,6 +417,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private githubTokenManager: CloudGithubTokenManager | null = null;
   private gitCredentialBroker: GitCredentialBroker | null = null;
   private readonly sessions = new Map<SessionId, Session>();
+  private readonly gitIdentityProfileCache = new Map<
+    string,
+    { profile: GitIdentityAccountProfile; expiresAt: number }
+  >();
   /** Per-instance listener teardown for `detachSession`; see `registerSessionEvents`. */
   private readonly sessionEventDetachers = new WeakMap<ISession, () => void>();
   private readonly pendingSessionCreates = new Map<SessionId, Promise<ISession>>();
@@ -431,6 +442,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
   private readonly archiveTransitionLifetime = new AbortController();
   private readonly syncAgentSessionArchive: typeof setLocalAcpSessionArchived;
+  private readonly now: () => number;
   private requestPermissionHandler?: (
     sessionId: SessionId,
     requestId: string,
@@ -448,6 +460,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       sessionSandboxFactory?: SessionSandboxFactory;
       cloudPort: CloudPort;
       syncAgentSessionArchive?: typeof setLocalAcpSessionArchived;
+      now?: () => number;
     }
   ) {
     super();
@@ -460,6 +473,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
     this.cloudPort = options.cloudPort;
     this.syncAgentSessionArchive = options.syncAgentSessionArchive ?? setLocalAcpSessionArchived;
+    this.now = options.now ?? Date.now;
     this.mcpAuthentication = new McpAuthenticationLegacy({
       machineId,
       workspaceId,
@@ -861,7 +875,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const gitIdentityOptions = await this.resolveGitIdentityOptions(
         config.requesterUserId,
         signal,
-        sessionId
+        sessionId,
+        session.getWorkdir()
       );
       signal?.throwIfAborted();
       session.updateGitIdentity(
@@ -1123,50 +1138,106 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   /**
-   * Commit identity follows the same precedence as GitHub credentials: a
-   * requester who approved "Act as you" commits as themselves; otherwise the
-   * machine owner keeps the machine's Git configuration, and everyone else
-   * commits as LodyAI. Lookup failures degrade to "not approved" rather than
-   * blocking the turn.
+   * Resolve the requester's workspace Git commit identity preference from WorkspaceFlock
+   * and fetch their cloud account profile only when needed (custom mode and machine-owner
+   * turns with an already-configured local/host Git identity skip the cloud query).
    */
   async resolveGitIdentityOptions(
     requesterUserId: string,
     signal?: AbortSignal,
-    sessionId?: SessionId
+    sessionId?: SessionId,
+    workdir?: string
   ): Promise<GitIdentityOptions> {
     signal?.throwIfAborted();
     const preferMachineIdentity = requesterUserId === this.cloudPort.identity.userId;
-    const tokenManager = this.getGitHubTokenManager();
-    if (!tokenManager) return { preferMachineIdentity, personalIdentityEnabled: false };
     const context = sessionId ?? 'git-identity';
-    const policy = await resolveGitIdentityPolicyLegacy(
-      (attemptSignal) =>
-        tokenManager.getCredentialPolicy(
-          { requesterUserId, machineId: this.machineId },
-          attemptSignal
-        ),
-      this.logger,
+
+    let preference: MemberGitIdentityPreference | undefined;
+    if (typeof this.workspaceDocument?.repo?.openFlockDoc === 'function') {
+      preference = await resolveGitIdentityPreferenceLegacy(
+        () =>
+          readWorkspaceMemberGitIdentity(
+            this.workspaceDocument.repo,
+            this.workspaceId,
+            requesterUserId
+          ),
+        this.logger,
+        context,
+        signal
+      );
+    }
+    signal?.throwIfAborted();
+
+    const effectivePreference = preference ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
+    if (effectivePreference.mode === 'custom') {
+      return { preferMachineIdentity, preference: effectivePreference };
+    }
+    let probedMachine: MachineGitIdentity | undefined;
+    if (preferMachineIdentity && !effectivePreference.overrideMyMachine) {
+      const inspected = inspectMachineGitIdentity(workdir);
+      probedMachine = inspected.machine;
+      if (inspected.usable) {
+        return {
+          preferMachineIdentity,
+          preference: effectivePreference,
+          machine: probedMachine,
+        };
+      }
+    }
+
+    const accountProfile = await this.resolveGitIdentityAccountProfile(
+      requesterUserId,
       context,
       signal
     );
-    if (!policy.personalEnabled || !preferMachineIdentity) {
-      return { preferMachineIdentity, personalIdentityEnabled: policy.personalEnabled };
+    return {
+      preferMachineIdentity,
+      preference: effectivePreference,
+      accountProfile,
+      ...(probedMachine ? { machine: probedMachine } : {}),
+    };
+  }
+
+  private async resolveGitIdentityAccountProfile(
+    requesterUserId: string,
+    context: string,
+    signal?: AbortSignal
+  ): Promise<GitIdentityAccountProfile | undefined> {
+    const normalizedUserId = requesterUserId.trim();
+    if (!normalizedUserId) return undefined;
+
+    const now = this.now();
+    const cached = this.gitIdentityProfileCache.get(normalizedUserId);
+    if (cached && now < cached.expiresAt) {
+      return cached.profile;
     }
-    const personalIdentity = await resolveApprovedOwnerIdentityLegacy(
+
+    const resolved = await resolveAccountProfileLegacy(
       async () => {
         const profile = await this.cloudPort.access.resolveWorkspaceUser({
           workspaceId: this.workspaceId,
-          userId: requesterUserId,
+          userId: normalizedUserId,
         });
         if (!profile) return null;
-        const { name, email } = sessionUserProfileFromCloud(requesterUserId, profile);
-        return isMissingEmail(email) ? null : { name, email };
+        return {
+          name: profile.name,
+          email: profile.email,
+          githubLogin: profile.githubLogin,
+          githubAccountId: profile.githubAccountId,
+        };
       },
       this.logger,
       context,
       signal
     );
-    return { preferMachineIdentity, personalIdentityEnabled: true, personalIdentity };
+    if (resolved) {
+      this.gitIdentityProfileCache.set(normalizedUserId, {
+        profile: resolved,
+        expiresAt: this.now() + 5 * 60_000,
+      });
+      return resolved;
+    }
+    return cached?.profile;
   }
 
   private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {

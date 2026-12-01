@@ -48,6 +48,20 @@ function withoutDescriptions(node: unknown): unknown {
   for (const [key, value] of Object.entries(node)) {
     if (key === 'description' && typeof value === 'string') continue;
     if (key === 'pattern' && typeof node.format === 'string') continue;
+    if (key === 'const' && typeof value === 'boolean') {
+      if (node.type === undefined) copy.type = 'boolean';
+      continue;
+    }
+    if (
+      key === 'type' &&
+      Array.isArray(value) &&
+      value.every((entry): entry is string => typeof entry === 'string') &&
+      value.filter((entry) => entry !== 'null').length > 1 &&
+      !('anyOf' in node)
+    ) {
+      copy.anyOf = value.map((type) => ({ type }));
+      continue;
+    }
     if (DATA_KEYWORDS.has(key)) copy[key] = value;
     else if (SCHEMA_MAP_KEYWORDS.has(key) && isJsonSchemaNode(value))
       copy[key] = Object.fromEntries(

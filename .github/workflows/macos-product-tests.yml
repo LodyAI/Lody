@@ -59,6 +59,15 @@ jobs:
         run: |
           set -euo pipefail
           command -v pod >/dev/null 2>&1 || brew install cocoapods
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
       - name: Run iOS Simulator startup smoke test
         shell: bash
         run: |

@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { useAtomValue } from 'jotai';
 import type { LoroRepo } from 'loro-repo';
-import type { LoroStreamsWebSocketAuthContext } from '@lody/shared';
+import { createLoroStreamsWebSocketAuth, loroStreamsWebSocketAuthPoolKey } from '@lody/shared';
 import type { PromptShortcutRuntime, ShortcutRuntimeSnapshot } from '@lody/shared/prompt-shortcuts';
 import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/access';
 import { usePlatform, usePlatformSession } from '@lody/platform/react';
@@ -113,6 +113,7 @@ export function PromptShortcutProvider({
   const localDataScope = workspaceRuntime?.localDataScope;
   const waitForContentAdmission = workspaceRuntime?.waitForContentAdmission;
   const workspaceGrantProvider = workspaceRuntime?.getWorkspaceStreamsGrant;
+  const workspaceWebSocketAuth = workspaceRuntime?.streamsWebSocketAuth;
   const shortcutRole = workspaceRuntime?.shortcutRole;
   const canWrite =
     useSyncExternalStore(
@@ -121,6 +122,7 @@ export function PromptShortcutProvider({
     ) === 'write';
   const cloudSyncEnabled = cloud && workspaceRuntime?.cloudStreamsEnabled !== false;
   const streamsWebSocketEnabled = workspaceRuntime?.streamsWebSocketEnabled === true;
+  const wsAuthPoolAccountId = workspaceRuntime?.accountId ?? userId;
   const legacyStatus = useLegacyWorkspaceQueryStatus(scope.workspaceId);
   const auth = useOptionalAuthenticatedConvex();
   const tokenSession = useRef({ userId, id: auth?.authSessionId ?? null });
@@ -211,22 +213,28 @@ export function PromptShortcutProvider({
       )
         throw new Error('Shortcut identity changed');
     };
-    let lastWsToken: string | undefined;
-    const webSocketAuth = workspaceGrantProvider
-      ? async (context: LoroStreamsWebSocketAuthContext) => {
-          const priorToken = context.previousToken ?? lastWsToken;
-          let token = (
-            await workspaceGrantProvider({
-              forceRefresh: context.reason === 'reauth',
-            })
-          ).token;
-          if (context.reason === 'renew' && token === priorToken) {
-            token = (await workspaceGrantProvider({ forceRefresh: true })).token;
-          }
-          lastWsToken = token;
-          return token;
-        }
-      : undefined;
+    const webSocketAuth =
+      workspaceWebSocketAuth ??
+      (workspaceGrantProvider
+        ? createLoroStreamsWebSocketAuth(async ({ reason, previousToken }) => {
+            const identity = platform.identity.session.get();
+            if (
+              current.current.workspaceId !== workspaceId ||
+              current.current.userId !== userId ||
+              identity.status !== 'authenticated' ||
+              identity.user.id !== userId
+            )
+              throw new Error('Shortcut identity changed');
+            return (
+              await workspaceGrantProvider({
+                forceRefresh: reason === 'unauthorized',
+                ...(reason === 'unauthorized' && previousToken !== undefined
+                  ? { previousToken }
+                  : {}),
+              })
+            ).token;
+          })
+        : undefined);
     const opening = (async () => {
       await previousClose;
       if (encrypted) await waitForContentAdmission?.();
@@ -255,6 +263,7 @@ export function PromptShortcutProvider({
             canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
             repo,
             workspaceId,
+            authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
             webSocketEnabled: streamsWebSocketEnabled,
             webSocketAuth,
             now: Date.now,
@@ -346,7 +355,9 @@ export function PromptShortcutProvider({
     authSessionId,
     cloudSyncEnabled,
     streamsWebSocketEnabled,
+    wsAuthPoolAccountId,
     workspaceGrantProvider,
+    workspaceWebSocketAuth,
     platform,
     generation,
     encrypted,

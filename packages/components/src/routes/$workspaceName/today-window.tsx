@@ -1,11 +1,9 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { useAtomValue } from 'jotai';
-import { lazy, useEffect } from 'react';
+import { lazy } from 'react';
 import { RouteSuspense } from '@/components/route-suspense';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { validateTodaySearch } from '@/components/today/today-stream';
 import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
-import { closeTodayWindow, isTodayWindow } from '@/lib/desktop-window';
+import { isTodayWindow } from '@/lib/desktop-window';
 
 const loadTodayWindow = () =>
   import('@/components/today/today-window').then(({ TodayWindow }) => ({ default: TodayWindow }));
@@ -29,14 +27,8 @@ export const Route = createFileRoute('/$workspaceName/today-window')({
 });
 
 function TodayWindowRoute() {
-  const enabled = useAtomValue(todayFeatureEnabledAtom);
   const search = Route.useSearch();
   markTodayWindowBoot('route');
-  useEffect(() => {
-    // Turning the experiment off unmounts every Today surface: the window closes.
-    if (!enabled) closeTodayWindow();
-  }, [enabled]);
-  if (!enabled) return null;
   return (
     <RouteSuspense>
       <LazyTodayWindow

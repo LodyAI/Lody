@@ -100,52 +100,6 @@ describe('resource discovery across MCP and CLI', () => {
     ]);
   });
 
-  it('ignores stale Antigravity rate-limit rows in discovery availability and machine quota summary', async () => {
-    const resetsAtEpochSeconds = 4_102_444_800;
-    const discovery = new ResourceDiscovery(
-      source({
-        configs: async (id) =>
-          id === 'one'
-            ? [
-                { ...config('agy-builtin'), cliType: 'builtin', agentType: 'antigravity' },
-                { ...config('agy-legacy'), cliType: 'registry', agentType: 'antigravity-acp' },
-                config('codex-agent'),
-              ]
-            : [],
-        rateLimits: async () => ({
-          'provider::agy-builtin::antigravity::antigravity': {
-            limitId: 'antigravity',
-            scope: { providerId: 'antigravity' },
-            windows: [{ usedPercent: 100, windowDurationSeconds: 604800, resetsAtEpochSeconds }],
-          },
-          'provider::agy-legacy::antigravity-acp::antigravity-acp': {
-            limitId: 'antigravity-acp',
-            scope: { providerId: 'antigravity' },
-            windows: [{ usedPercent: 100, windowDurationSeconds: 18000, resetsAtEpochSeconds }],
-          },
-          'provider::codex-agent::codex::weekly': {
-            limitId: 'weekly',
-            scope: { providerId: 'codex' },
-            windows: [{ usedPercent: 40, windowDurationSeconds: 604800, resetsAtEpochSeconds }],
-          },
-        }),
-      })
-    );
-
-    const agents = await discovery.list('agent_config', {});
-    expect(agents.items.find((item) => item.id === 'agy-builtin')?.availability).toEqual({
-      state: 'available',
-    });
-    expect(agents.items.find((item) => item.id === 'agy-legacy')?.availability).toEqual({
-      state: 'available',
-    });
-
-    const machines = await discovery.list('machine', {});
-    expect(machines.items[0]?.quota).toEqual([
-      expect.objectContaining({ provider: 'codex', agentConfigId: 'codex-agent', usedPercent: 40 }),
-    ]);
-  });
-
   it('reports quota windows and opt-in machine resources without failing on an unavailable machine', async () => {
     const discovery = new ResourceDiscovery(
       source({

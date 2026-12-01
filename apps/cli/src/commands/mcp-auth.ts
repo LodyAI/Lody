@@ -158,7 +158,6 @@ export async function runMcpSignIn(
         break;
       }
       if (next.line === undefined) {
-        // No more input: keep waiting for the browser on this machine.
         const status = await polled;
         if (status) return status;
         break;

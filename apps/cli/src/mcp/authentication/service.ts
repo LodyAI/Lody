@@ -407,7 +407,6 @@ export function mcpAuthenticationLayer(options: {
                 attempt.status = waiting;
                 remember(server, { ...waiting, authorizationUrl: undefined });
                 yield* Deferred.succeed(ready, waiting);
-                // Whichever arrives first wins; the attempt then ends and closes the other.
                 const callback = yield* Effect.raceFirst(
                   external((signal) => endpoint.wait(signal)),
                   Deferred.await(attempt.pasted)
@@ -510,7 +509,6 @@ export function mcpAuthenticationLayer(options: {
               ...(pasted.iss ? { iss: pasted.iss } : {}),
             });
           else return yield* new McpAuthenticationError({ reason: 'oauth_required' });
-          // The exchange has its own network deadlines; this only bounds the reply.
           if (attempt.fiber)
             yield* Fiber.await(attempt.fiber).pipe(Effect.timeout('1 minute'), Effect.ignore);
           const { authorizationUrl: _url, ...settled } = attempt.status;

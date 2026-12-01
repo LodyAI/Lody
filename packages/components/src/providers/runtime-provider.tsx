@@ -1231,12 +1231,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               nativeReaderOwner = requestedReader;
               nativeLeasePreallocated = true;
             }
-            // The prefetched Streams token reaches Loro Repo only after open verification.
             runtimeModulePromise = import('./create-workspace-runtime');
-            const prefetchedStreamsToken =
-              typeof native.contentStreamsToken === 'function'
-                ? native.contentStreamsToken(effectiveWorkspaceId).catch(() => null)
-                : undefined;
             const status = await native.open(
               effectiveWorkspaceId,
               undefined,
@@ -1281,6 +1276,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
+            const prefetchedStreamsToken =
+              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+                ? native.contentStreamsToken(effectiveWorkspaceId).catch(() => null)
+                : undefined;
             localIdentity = {
               accountId: accountId!,
               workspaceId: effectiveWorkspaceId,

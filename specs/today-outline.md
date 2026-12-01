@@ -1,4 +1,4 @@
-# Today outline notes (experimental)
+# Today outline notes
 
 Status: draft
 Translation: current
@@ -10,29 +10,26 @@ Translation: current
 When users open Lody each day they need a place to jot things down: prompts they plan to send later, memos,
 and the conversations they are driving. Today is a minimal outline note, paged by day for each member. A node
 can reference a Lody conversation and show its live status, and a node holding a written prompt can be
-converted into a task in one step. It mounts as an experimental feature that can be switched on and off at
-any time; when off it changes none of the app's existing behavior.
+converted into a task in one step.
 
 ## Behavior
 
-### Switch and entry
+### Entry and surfaces
 
-- Settings → "Experimental features" has its own "Today" row, stored on this device only. When on, a "Today"
-  entry appears in the sidebar's top navigation; when off, the entry, the page and every subscription unmount
-  immediately. The switch controls only the UI: data still syncs, exports and migrates.
+- A "Today" entry appears in the sidebar's top navigation on desktop and Web without requiring an experimental
+  toggle; any legacy device-local opt-out has no effect.
 - In the Chinese UI the feature is named 每日笔记 ("daily notes"; Obsidian likewise renders its "Today" short name
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
   bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It acts, and is listed in the shortcuts list and the command palette, only while the experiment is
-  on; when pinned it moves the column like the sidebar entry.
+  shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
-- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. Mobile and native iOS
-  expose the same device-local "Today" switch under Settings → "Experimental features"; when on, a shortcut button
-  appears in the home top bar and pushes Today (without taking a bottom tab), and when off the entry, page and
-  subscriptions unmount immediately.
+- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. On mobile Web,
+  Capacitor and native iOS, a shortcut button appears directly in the home top bar and pushes Today (without
+  taking a bottom tab).
 - Today can fill the main area, or be pinned with the pin button at its top as a column right of the left
   sidebar (layout: left sidebar | Today | main area). Pinned state and column width are stored on this device
   only; the width is resizable. The pinned column is a page card like the main area's (the darker
@@ -59,7 +56,7 @@ any time; when off it changes none of the app's existing behavior.
   stream, and its pin instead keeps the window above all other windows. Conversations its mentions open, by click
   or Enter, show in the primary window; Convert to task keeps Today in place. The window loads none of the workspace
   shell (sidebar, notifications, badges, command palette) and starts no background conversation prefetch: it
-  syncs only the pages, metadata and live status it shows. Turning the experiment off closes it.
+  syncs only the pages, metadata and live status it shows.
 
 ### Page stream and dates
 
@@ -120,8 +117,8 @@ any time; when off it changes none of the app's existing behavior.
   a to-do starts another unchecked to-do, and Enter on an empty to-do turns it back into text. Copies write Markdown
   task markers (`- [ ]`, `- [x]`), and pasting reads them back.
 - Selection bar (user decision): once the pointer is released, a block selection shows a small bar floating above
-  it (below when its top is scrolled out of view) with the to-do step, Convert to task, Copy and Delete. The bar never
-  takes focus, so the selection's keys keep working.
+  it (below when its top is scrolled out of view) with the to-do step, Convert to task, Move to today (on any other
+  day), Copy and Delete. The bar never takes focus, so the selection's keys keep working.
 - A bullet shows a halo under the pointer, marking it as a control. A line with no text, no children and no to-do
   state hides its dot until its row is hovered, edited or selected (user decision).
 - Fold state is stored in the page document and synced with it, and a page opens with its stored folds; but a
@@ -152,7 +149,7 @@ any time; when off it changes none of the app's existing behavior.
   The pinned column and the Today window keep it in their own state.
 - Hovering a row shows a "⋯" button left of its fold toggle (at the row's end when the column sits at the window's
   edge, where there is no margin); it and a right-click on the bullet open the node's menu: Zoom in, the to-do step,
-  Convert to task, Copy and Delete. The node shows selected while the menu is open.
+  Convert to task, Move to today (on any other day), Copy and Delete. The node shows selected while the menu is open.
 
 ### Node drag and drop
 
@@ -162,8 +159,13 @@ any time; when off it changes none of the app's existing behavior.
   pointer's horizontal position; the node lands at the depth the line shows. A node with children, or folded,
   moves with its whole subtree; dragging a selected node carries every selected block. When the drop would make
   the node a child of a folded node, that node expands after a ~0.5s hover.
-- Dragging works only within one day; over another date it shows "Can't move to another date" and the card
-  flies back on release. Esc during a drag only cancels the drag.
+- A node can also be dragged into any other day shown in the stream, onto a line between two of its nodes with
+  the same depth rules (user decision). It leaves its own day and arrives with its subtree, folds, to-dos and
+  mentions. Where no day is under the pointer it shows "Can't drop here" and the card flies back on release. Esc
+  during a drag only cancels the drag.
+- "Move to today" (user decision) moves the node, or every selected block, to the end of today's page of the same
+  member (the member whose Today is shown), where they stay selected. It appears for nodes of any day other than
+  the viewer's today, also when today is not in the stream (the calendar jumped to an earlier day).
 - Dragging a conversation from any section of the left sidebar between two nodes creates a node holding its
   mention. Its depth follows the dragged card's left edge, not the pointer inside the card: a card aligned with
   the node above lands as its sibling.
@@ -278,14 +280,14 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
     Android omits that button and relies on system Back / IME dismiss. Tapping toolbar buttons never steals focus.
 - **Touch drag, node menu and multi-block selection**:
   - In browse mode, long-pressing anywhere on a row, its text or its tree slot (~300ms with light haptic) lifts it: releasing in place opens
-    the node menu (Zoom in, to-do step, Convert to task, Select, Copy, Delete), while dragging past threshold enters
-    same-day reorder and dismisses the keyboard. Grabbing the row body keeps the left indent ladder uncovered by the
+    the node menu (Zoom in, to-do step, Convert to task, Move to today on another day, Select, Copy, Delete), while
+    dragging past threshold enters reorder, also into other days in the stream, and dismisses the keyboard. Grabbing the row body keeps the left indent ladder uncovered by the
     thumb; a dragged subtree collapses into an offset compact card with a child-count badge, paired with a
     full-width insertion line, highlighted parent guide line and per-depth haptic ticks. Selecting part of a node's
     text uses the native text selection of edit mode (tap the text first).
   - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
     Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
-    up/down, Convert to task when single-selected, Copy and Delete).
+    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete).
 - **Inline mentions, calendar, member switching and Convert to task**:
   - A conversation mention flows inline and wraps naturally across lines with surrounding prose (never forced onto
     its own truncated line with orphaned punctuation); its leading status icon and Later countdown stay attached
@@ -344,8 +346,10 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `@datalayer/lexical-loro` and `@llui/lexical-loro` are not used; they are incompatible with this repository's
   Lexical 0.53.
 - One Loro `UndoManager` per page, with Lexical's own history disabled. Split, merge, multi-line paste and
-  conversion are each one undo step; undo and redo restore the node and caret. A cut and paste across dates is
-  one step on each page, with no linked undo.
+  conversion are each one undo step; undo and redo restore the node and caret. A move between dates (a drag or
+  Move to today) is one step on each page, joined: one undo or redo on either page steps both pages, as long as
+  neither page changed since (by this client or a peer); after that each page undoes on its own. A cut and paste
+  across dates stays one step on each page, with no linked undo.
 - The stream lazy-loads on scroll and releases documents far out of view; a date holding focus, a selection or a
   drag source is never released.
 - Performance target (user decision): a single day of 30,000 nodes, 7 levels deep and about a million characters
@@ -363,7 +367,7 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 ## Out of scope
 
 - Inline formatting, images. Hiding or archiving done nodes; completing a parent does not touch its children.
-- Dragging across dates, a "move to date" action.
+- Moving to tomorrow or to a chosen date; a backlog area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
 - Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
 
@@ -379,7 +383,6 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - Doc metadata registration and reads: `packages/components/src/lib/doc-meta-batch.ts`,
   `packages/shared/src/repo-doc-meta.ts`
 - Encrypted room classification: `packages/shared/src/workspace-streams-content.ts`
-- Experimental switch: `packages/components/src/components/settings/experimental-features-setting.tsx`
 - Session mention source and links: `packages/components/src/components/mentions/mention-session-source.ts`,
   `packages/shared/src/session-link.ts`
 - New-conversation defaults and selectors: `packages/components/src/lib/chat-landing-defaults.ts`,
@@ -387,3 +390,7 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - Sidebar drag bridge: `packages/components/src/lib/session-mention-drag.ts`
 - Live status: `packages/shared/src/live-activity-summary.ts`; status grouping in PR #2948
 - Today window: `apps/electron/src/main/today-windows.ts`, `packages/components/src/routes/$workspaceName/today-window.tsx`
+- Moves between dates and their joined undo: `packages/shared/src/today-outline.ts` (`moveTodayNodesBetweenPages`,
+  `createTodayLinkedHistory`), `packages/components/src/components/today/editor/today-editor-controller.ts`;
+  validated by `packages/shared/tests/today-outline.test.ts` and `packages/components/tests/today-editor.test.ts`
+  ("Today move between days", "Today moves between days")

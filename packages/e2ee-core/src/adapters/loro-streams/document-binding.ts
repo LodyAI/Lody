@@ -10,15 +10,15 @@ export { makeStreamsUpdateBinding };
 export interface StreamsDocumentBindingOptions {
   /** Stable logical document id (not a transport URL). */
   readonly resource: string;
-  readonly model: 'loro' | 'flock';
+  readonly model: 'loro' | 'flock' | 'roost';
   /** A number pins writes to that epoch; `'current'` selects the genuine current epoch per seal. */
   readonly writeEpoch: number | 'current';
 }
 
 /**
  * The payload-protection binding a current catalog `@loro-dev/streams-crdt` document uses
- * to seal updates (header 3) and snapshots (header 4) and to open what it
- * reads, wired to this composition's services: the device signer, the verified
+ * to seal updates (header 3) and Loro/Flock snapshots (header 4; `roost` rejects snapshots),
+ * wired to this composition's services: the device signer, the verified
  * ledger and installed epoch keys (including recovered history).
  *
  * Every seal checks current write permission before encryption and again after

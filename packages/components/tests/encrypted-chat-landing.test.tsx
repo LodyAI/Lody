@@ -11,7 +11,12 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { createStaticStore, type CloudApi, type PlatformProvider } from '@lody/platform';
+import {
+  createStaticStore,
+  type CloudApi,
+  type E2eeWorkspaceRuntime,
+  type PlatformProvider,
+} from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -27,7 +32,10 @@ import {
   buildTourMachine,
 } from '../src/components/onboarding/tour/tour-fixtures';
 import { runtimeAtom } from '../src/atoms/runtime';
+import { runtimeInitializingAtom } from '../src/atoms/control-connection';
+import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import {
+  docMetaCacheReadyAtom,
   docMetaCacheScopeAtom,
   machineMetaCacheAtom,
   sessionMetaCacheAtom,
@@ -80,6 +88,7 @@ vi.mock('../src/providers/convex-provider', async (original) => ({
 vi.mock('../src/components/chat/chat-landing-view', () => ({
   ChatLandingView: (props: ChatLandingViewProps) => (
     <div data-layout={props.layout ?? 'page'}>
+      {props.topSelector}
       <textarea
         aria-label="New chat"
         id={props.promptId}
@@ -128,10 +137,20 @@ vi.mock('../src/components/mobile/mobile-home-screen', () => ({
         Delete history
       </button>
       <button onClick={() => props.onChatTogglePin?.('private-history', true)}>Pin history</button>
+      {props.onOnboardingConnectMachine ? (
+        <button
+          type="button"
+          data-testid="mobile-onboarding-connect"
+          onClick={props.onOnboardingConnectMachine}
+        >
+          Connect E2EE machine
+        </button>
+      ) : null}
     </>
   ),
 }));
 import { ChatLanding } from '../src/components/chat/chat-landing';
+import * as cliApiKey from '../src/lib/cli-api-key';
 import { TodayConvertDialog } from '../src/components/today/today-convert-dialog';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
@@ -164,7 +183,8 @@ function SidebarReadAccessProbe() {
 async function renderLanding(
   configure?: (store: ReturnType<typeof createTourStore>) => void,
   surface: 'chat' | 'archive' | 'sidebar' = 'chat',
-  landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />
+  landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />,
+  e2eeRuntime?: E2eeWorkspaceRuntime
 ) {
   const store = createTourStore(DEFAULT_TOUR_IDENTITY);
   store.set(runtimeAtom, {
@@ -213,6 +233,14 @@ async function renderLanding(
   };
   const platform: PlatformProvider = {
     ...TEST_CLOUD_PLATFORM,
+    ...(e2eeRuntime
+      ? {
+          e2eeWorkspaces: {
+            ...TEST_CLOUD_PLATFORM.e2eeWorkspaces,
+            runtime: e2eeRuntime,
+          } as PlatformProvider['e2eeWorkspaces'],
+        }
+      : {}),
     identity: {
       ...TEST_CLOUD_PLATFORM.identity,
       session: createStaticStore({ status: 'authenticated', user: { id: TOUR_USER_ID } }),
@@ -767,4 +795,164 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
   } finally {
     await landing.repo.destroy();
   }
+});
+
+it('routes Add machine in an E2EE workspace to E2EE remote machine pairing and preserves in-progress state across close/reopen', async () => {
+  const createMachinePairingSpy = vi.spyOn(cliApiKey, 'createMachinePairing');
+  const beginCalls: string[] = [];
+  const e2eeRuntime = {
+    beginRemoteMachinePairing: async (workspaceId: string) => {
+      beginCalls.push(workspaceId);
+      return {
+        pairingSessionId: 'pair-1',
+        command: 'lody join --synthetic-e2ee-token',
+      };
+    },
+    inspectRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-1',
+      status: 'pending' as const,
+    }),
+    approveRemoteMachinePairing: async () => {},
+    cancelRemoteMachinePairing: async () => {},
+  } as unknown as E2eeWorkspaceRuntime;
+
+  try {
+    await renderLanding(
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(localProbeAttemptedAtom, true);
+        store.set(docMetaCacheScopeAtom, {
+          runtime: store.get(runtimeAtom)!,
+          workspaceId: TOUR_WORKSPACE_ID,
+          workspaceSlug: TOUR_WORKSPACE_SLUG,
+          ready: true,
+        });
+      },
+      'chat',
+      undefined,
+      e2eeRuntime
+    );
+    const openAddMachine = async () => {
+      const trigger = container.querySelector<HTMLButtonElement>(
+        '[data-testid="chat-machine-trigger"]'
+      )!;
+      expect(trigger.disabled).toBe(false);
+      await act(async () => trigger.click());
+      const addItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent?.includes('Add machine')
+      );
+      expect(addItem).toBeDefined();
+      await act(async () => addItem!.click());
+    };
+
+    await openAddMachine();
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+
+    const dialog = () =>
+      document.querySelector<HTMLElement>('[data-testid="e2ee-remote-machine-pairing-dialog"]');
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain('Remote machine pairing');
+
+    const createButton = [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === 'Create connection command'
+    );
+    expect(createButton).toBeDefined();
+    await act(async () => createButton!.click());
+
+    expect(beginCalls).toEqual([TOUR_WORKSPACE_ID]);
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+    expect(dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent).toBe(
+      'lody join --synthetic-e2ee-token'
+    );
+
+    const closeButton = dialog()!.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+    expect(closeButton).not.toBeNull();
+    await act(async () => closeButton!.click());
+    expect(dialog()).toBeNull();
+
+    await openAddMachine();
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent).toBe(
+      'lody join --synthetic-e2ee-token'
+    );
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+  } finally {
+    createMachinePairingSpy.mockRestore();
+  }
+});
+
+it('omits Add machine in an E2EE workspace when the platform runtime lacks remote machine pairing', async () => {
+  const createMachinePairingSpy = vi.spyOn(cliApiKey, 'createMachinePairing');
+  const partialRuntime = {
+    beginRemoteMachinePairing: async () => ({
+      pairingSessionId: 'unused',
+      command: 'unused',
+    }),
+  } as unknown as E2eeWorkspaceRuntime;
+  try {
+    await renderLanding(
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(localProbeAttemptedAtom, true);
+        store.set(localProbeResultAtom, {
+          ok: true,
+          machineId: TOUR_MACHINE_ID,
+          workspaceId: TOUR_WORKSPACE_ID,
+        });
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(TOUR_MACHINE_ID)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            ownerUserId: TOUR_USER_ID,
+          },
+        });
+      },
+      'chat',
+      undefined,
+      partialRuntime
+    );
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-machine-trigger"]'
+    )!;
+    expect(trigger.disabled).toBe(false);
+    await act(async () => trigger.click());
+
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.some((item) => item.textContent?.includes('Add machine'))).toBe(false);
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+  } finally {
+    createMachinePairingSpy.mockRestore();
+  }
+});
+
+it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboarding opens it', async () => {
+  mobile.enabled = true;
+  const e2eeRuntime = {
+    beginRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      command: 'lody join --mobile-e2ee',
+    }),
+    inspectRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      status: 'pending' as const,
+    }),
+    approveRemoteMachinePairing: async () => {},
+    cancelRemoteMachinePairing: async () => {},
+  } as unknown as E2eeWorkspaceRuntime;
+
+  await renderLanding(undefined, 'chat', undefined, e2eeRuntime);
+  const connectButton = container.querySelector<HTMLButtonElement>(
+    '[data-testid="mobile-onboarding-connect"]'
+  );
+  expect(connectButton).not.toBeNull();
+  await act(async () => connectButton!.click());
+
+  const dialog = document.querySelector<HTMLElement>(
+    '[data-testid="e2ee-remote-machine-pairing-dialog"]'
+  );
+  expect(dialog).not.toBeNull();
+  expect(dialog!.textContent).toContain('Remote machine pairing');
 });

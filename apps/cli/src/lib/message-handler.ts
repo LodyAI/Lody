@@ -3,6 +3,7 @@ import { readManagedOperation } from './managed-daemon-release';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   sessionHistoryWriteIntentDigest,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
@@ -199,6 +200,8 @@ import {
   SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+  MACHINE_PROTOCOL_CAPABILITIES,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalMachineRpcResult,
@@ -4073,14 +4076,12 @@ export class MessageHandler {
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
-      const wsAuthCallback =
-        streamsWebSocketEnabled && streamsTokenProvider
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+      const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
+            ...(authCallback ? { auth: authCallback } : {}),
             getBaseUrl: () =>
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
@@ -4090,18 +4091,7 @@ export class MessageHandler {
                   webSocket: {
                     enabled: true,
                     authPoolKey: this.workspaceId,
-                    ...(wsAuthCallback
-                      ? {
-                          auth: async ({
-                            reason,
-                            previousToken,
-                          }: import('@lody/shared').LoroStreamsWebSocketAuthContext) =>
-                            await wsAuthCallback({
-                              reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                              previousToken,
-                            }),
-                        }
-                      : {}),
+                    ...(authCallback ? { auth: createLoroStreamsWebSocketAuth(authCallback) } : {}),
                   },
                 }
               : {}),
@@ -4142,6 +4132,19 @@ export class MessageHandler {
               )
             ),
         },
+        controlSorbet:
+          this.encryptedAttachments || !this.sorbetCredentials
+            ? undefined
+            : async (operation) => {
+                const response = await this.handleLocalMachineRpc({
+                  ...operation,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                  timeoutMs: 35_000,
+                } as LocalMachineRpcRequestValidated);
+                if (!response.ok) throw new Error('Sorbet remote operation failed.');
+                return response.result;
+              },
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -4743,7 +4746,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -7169,6 +7175,13 @@ export class MessageHandler {
         );
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
+      ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
+        ? {
+            triggerCatchUp: async (signal: AbortSignal) => {
+              await sessionDoc.syncRoostHistory?.({ timeoutMs: 2_000, signal });
+            },
+          }
+        : {}),
       onBeforeOpen: async (_reason, signal) => {
         await this.writeAssistantEntryForTurn(
           sessionId,
@@ -7308,7 +7321,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),

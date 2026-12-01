@@ -10,7 +10,16 @@ import {
   resolveSessionGitIdentity,
 } from './git-identity';
 
-const requester = { name: 'Requester', email: 'requester@example.com' };
+const requester = {
+  name: 'Requester',
+  email: 'requester@example.com',
+  githubAccountId: '4324',
+  githubLogin: 'requester-gh',
+};
+const requesterWithoutGitHub = {
+  name: 'Requester',
+  email: 'requester@example.com',
+};
 const machine = { name: 'Owner Machine', email: 'owner@example.com' };
 
 const machineSource = (
@@ -26,46 +35,101 @@ const machineSource = (
   repositoryIdentity: options.repository ?? false,
   userLevel: () => options.userLevel ?? {},
 });
-const neutral = { name: 'LodyAI', email: DEFAULT_AI_GIT_AUTHOR_EMAIL, inject: true };
+const neutral = {
+  name: 'LodyAI',
+  email: DEFAULT_AI_GIT_AUTHOR_EMAIL,
+  inject: true,
+  source: 'neutral_fallback' as const,
+};
 
 describe('resolveSessionGitIdentity', () => {
-  it('exports an approved requester identity over the owner machine configuration', () => {
+  it('prefers the owner machine and repository Git configuration by default', () => {
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
-        personalIdentityEnabled: true,
         machine: machineSource(machine),
       })
-    ).toEqual({ ...requester, inject: true });
+    ).toEqual({ ...machine, inject: false, source: 'host_config' });
+
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: true,
+        machine: machineSource(machine, { repository: true }),
+      })
+    ).toEqual({ ...machine, inject: false, source: 'repository_config' });
   });
 
-  it('lets the owner repository identity win over an approved account identity', () => {
+  it('falls back to github_noreply then Lody account when the owner machine has no Git identity', () => {
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: true,
+        machine: machineSource({}),
+      })
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: true,
+        machine: machineSource({}),
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
+      inject: true,
+      source: 'lody_account',
+    });
+  });
+
+  it('always overrides host and repository config on the owner machine when overrideMyMachine is enabled', () => {
     const repository = machineSource(machine, { repository: true });
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
-        personalIdentityEnabled: true,
+        preference: { mode: 'account', overrideMyMachine: true },
         machine: repository,
       })
-    ).toEqual({ ...machine, inject: false });
-    // The owner's repository config never applies to someone else's turn.
-    expect(
-      resolveSessionGitIdentity(requester, {
-        preferMachineIdentity: false,
-        personalIdentityEnabled: true,
-        machine: repository,
-      })
-    ).toEqual({ ...requester, inject: true });
-  });
+    ).toEqual({
+      name: requester.name,
+      email: requester.email,
+      inject: true,
+      source: 'lody_account',
+    });
 
-  it('leaves the owner identity to Git instead of overriding repository config', () => {
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
-        personalIdentityEnabled: false,
-        machine: machineSource(machine),
+        preference: { mode: 'github_noreply', overrideMyMachine: true },
+        machine: repository,
       })
-    ).toEqual({ ...machine, inject: false });
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: true,
+        preference: {
+          mode: 'custom',
+          overrideMyMachine: true,
+          customName: 'Work Me',
+          customEmail: 'work@corp.example',
+        },
+        machine: repository,
+      })
+    ).toEqual({
+      name: 'Work Me',
+      email: 'work@corp.example',
+      inject: true,
+      source: 'custom',
+    });
   });
 
   it('exports the email as name when the owner configured only an email', () => {
@@ -74,17 +138,22 @@ describe('resolveSessionGitIdentity', () => {
         preferMachineIdentity: true,
         machine: machineSource({ email: machine.email }),
       })
-    ).toEqual({ name: machine.email, email: machine.email, inject: true });
+    ).toEqual({
+      name: machine.email,
+      email: machine.email,
+      inject: true,
+      source: 'host_config',
+    });
   });
 
-  it('replaces agent-writable shared-clone identity with the user-level identity', () => {
+  it('replaces agent-writable shared-clone identity with the user-level identity or Lody fallback', () => {
     const polluted = machineSource(
       { name: 'Fixture', email: 'fixture@example.com' },
       { untrusted: true, userLevel: machine }
     );
     expect(
       resolveSessionGitIdentity(requester, { preferMachineIdentity: true, machine: polluted })
-    ).toEqual({ ...machine, inject: true });
+    ).toEqual({ ...machine, inject: true, source: 'host_config' });
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
@@ -93,53 +162,141 @@ describe('resolveSessionGitIdentity', () => {
           { untrusted: true, userLevel: {} }
         ),
       })
-    ).toEqual(neutral);
-  });
-
-  it('falls back to the owner machine when the approved account has no usable email', () => {
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: true,
+        machine: machineSource(
+          { email: 'fixture@example.com' },
+          { untrusted: true, userLevel: {} }
+        ),
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
+      inject: true,
+      source: 'lody_account',
+    });
     expect(
       resolveSessionGitIdentity(
-        { name: 'Requester', email: '' },
+        { name: '', email: '' },
         {
           preferMachineIdentity: true,
-          personalIdentityEnabled: true,
-          machine: machineSource(machine),
+          machine: machineSource(
+            { email: 'fixture@example.com' },
+            { untrusted: true, userLevel: {} }
+          ),
         }
       )
-    ).toEqual({ ...machine, inject: false });
+    ).toEqual(neutral);
   });
 
-  it('exports LodyAI when the owner has no Git identity', () => {
+  it('falls back to the owner machine without exposing account email when strict github_noreply is unavailable', () => {
     expect(
-      resolveSessionGitIdentity(requester, {
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
         preferMachineIdentity: true,
-        machine: machineSource({}),
+        preference: { mode: 'github_noreply', overrideMyMachine: true },
+        machine: machineSource(machine),
+      })
+    ).toEqual({ ...machine, inject: false, source: 'host_config' });
+
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: false,
+        preference: { mode: 'github_noreply', overrideMyMachine: false },
+        machine: machineSource(machine),
       })
     ).toEqual(neutral);
   });
 
-  it('never gives a non-owner the machine identity or an unapproved account email', () => {
+  it('exports LodyAI when neither machine config nor Lody identity is usable', () => {
     expect(
-      resolveSessionGitIdentity(requester, {
-        preferMachineIdentity: false,
-        personalIdentityEnabled: false,
-        machine: machineSource(machine),
-      })
+      resolveSessionGitIdentity(
+        { name: '', email: '' },
+        {
+          preferMachineIdentity: true,
+          machine: machineSource({}),
+        }
+      )
     ).toEqual(neutral);
+  });
+
+  it('never reads machine identity for non-owners and always applies the requester preference', () => {
+    const repository = machineSource(machine, { repository: true });
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: false,
-        personalIdentityEnabled: true,
-        machine: machineSource(machine),
+        machine: repository,
       })
-    ).toEqual({ ...requester, inject: true });
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+    expect(
+      resolveSessionGitIdentity(requesterWithoutGitHub, {
+        preferMachineIdentity: false,
+        machine: repository,
+      })
+    ).toEqual({
+      name: requesterWithoutGitHub.name,
+      email: requesterWithoutGitHub.email,
+      inject: true,
+      source: 'lody_account',
+    });
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: false,
+        preference: { mode: 'account', overrideMyMachine: false },
+        machine: repository,
+      })
+    ).toEqual({
+      name: requester.name,
+      email: requester.email,
+      inject: true,
+      source: 'lody_account',
+    });
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: false,
+        preference: { mode: 'github_noreply', overrideMyMachine: false },
+        machine: repository,
+      })
+    ).toEqual({
+      name: requester.name,
+      email: '4324+requester-gh@users.noreply.github.com',
+      inject: true,
+      source: 'github_noreply',
+    });
+    expect(
+      resolveSessionGitIdentity(requester, {
+        preferMachineIdentity: false,
+        preference: {
+          mode: 'custom',
+          overrideMyMachine: false,
+          customName: 'Teammate Custom',
+          customEmail: 'custom@team.example',
+        },
+        machine: repository,
+      })
+    ).toEqual({
+      name: 'Teammate Custom',
+      email: 'custom@team.example',
+      inject: true,
+      source: 'custom',
+    });
     expect(
       resolveSessionGitIdentity(
         { name: 'x', email: '' },
         {
           preferMachineIdentity: false,
-          personalIdentityEnabled: true,
-          machine: machineSource(machine),
+          machine: repository,
         }
       )
     ).toEqual(neutral);
@@ -225,7 +382,10 @@ describe('readHostDefaultGitIdentity', () => {
     expect(
       execFileSync('git', ['config', '--global', '--get', 'user.name'], { encoding: 'utf8' }).trim()
     ).toBe(requester.name);
-    expect(readHostDefaultGitIdentity()).toEqual(requester);
+    expect(readHostDefaultGitIdentity()).toEqual({
+      name: requester.name,
+      email: requester.email,
+    });
 
     process.env.GIT_CONFIG_GLOBAL = '';
     expect(readHostDefaultGitIdentity()).toEqual({ name: undefined, email: undefined });
@@ -278,13 +438,23 @@ describe('readHostDefaultGitIdentity', () => {
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
-        personalIdentityEnabled: true,
+        preference: { mode: 'account', overrideMyMachine: true },
         workdir: dir,
       })
-    ).toEqual({ name: machine.name, email: 'repo@example.com', inject: false });
+    ).toEqual({
+      name: requester.name,
+      email: requester.email,
+      inject: true,
+      source: 'lody_account',
+    });
     expect(
       resolveSessionGitIdentity(requester, { preferMachineIdentity: true, workdir: dir })
-    ).toEqual({ name: machine.name, email: 'repo@example.com', inject: false });
+    ).toEqual({
+      name: machine.name,
+      email: 'repo@example.com',
+      inject: false,
+      source: 'repository_config',
+    });
 
     execFileSync('git', ['config', '--unset', 'user.email']);
     writeConfig(path.join(home, 'work-identity'), '[user]\nemail = work@example.com\n');
@@ -322,11 +492,11 @@ describe('readHostDefaultGitIdentity', () => {
     });
     expect(
       resolveSessionGitIdentity(requester, { preferMachineIdentity: true, workdir: worktree })
-    ).toEqual({ ...machine, inject: true });
+    ).toEqual({ ...machine, inject: true, source: 'host_config' });
 
     execFileSync('git', ['-C', bare, 'config', '--unset', 'user.email']);
     expect(
       resolveSessionGitIdentity(requester, { preferMachineIdentity: true, workdir: worktree })
-    ).toEqual({ ...machine, inject: false });
+    ).toEqual({ ...machine, inject: false, source: 'host_config' });
   });
 });

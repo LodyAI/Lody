@@ -231,6 +231,16 @@ jobs:
           set -euo pipefail
           command -v pod >/dev/null 2>&1 || brew install cocoapods
 
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
+
       - name: Run iOS Simulator startup smoke test
         shell: bash
         run: |
@@ -707,6 +717,18 @@ jobs:
           chmod +x "${CONVEX_DIR}/convex-local-backend"
           rm -f "${RUNNER_TEMP}/convex-local-backend.zip"
 
+      - name: Cache CocoaPods
+        id: cocoapods-cache
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
+
       - name: Checkout self-host E2E harness (read-only deploy key)
         if: vars.SELFHOST_E2E_ENABLED == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -728,6 +750,7 @@ jobs:
           LODY_LORO_STREAMS_WS_ENABLED: '1'
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
           LODY_MOBILE_AUTH_SMOKE_WEB_DIR: ${{ runner.temp }}/selfhost-mobile-web
+          COCOAPODS_CACHE_HIT: ${{ steps.cocoapods-cache.outputs.cache-hit }}
           FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
           FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
         run: |
@@ -743,6 +766,9 @@ jobs:
             cd "${SELFHOST_DIR}"
             corepack pnpm install --frozen-lockfile --prefer-offline
             corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
+            if [[ "${COCOAPODS_CACHE_HIT:-}" != "true" ]]; then
+              node "${SELFHOST_DIR}/lody-oss/apps/mobile-capacitor/scripts/cap-sync-ios.mjs" --update-only --restore-podfiles
+            fi
             corepack pnpm verify:release -- --only mobile-ios-smoke
           ) >"${SELFHOST_LOG}" 2>&1
           EXIT_CODE=$?

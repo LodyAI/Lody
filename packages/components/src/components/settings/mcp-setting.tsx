@@ -256,8 +256,6 @@ export function McpSetting() {
           enabled_by_default: entry.enabledByDefault,
           has_description: Boolean(entry.description),
         });
-        // An OAuth service is only usable after this machine signs in: stay on
-        // the editor so its sign-in section is the next thing on screen.
         if (
           editor.template?.authentication === 'oauth' &&
           entry.connection?.authentication === 'local'

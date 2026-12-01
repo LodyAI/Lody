@@ -11,12 +11,10 @@ import { Switch } from '@lody/ui/switch';
 import { toast } from '@/lib/toast';
 import {
   electronSessionCompletionNotificationsEnabledAtom,
-  experimentalFeaturesEnabledAtom,
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
-  todayExperimentEnabledAtom,
   userAtom,
 } from '@/atoms';
 import {
@@ -43,6 +41,7 @@ import { isMobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { QueuedMessageBehaviorControl } from '@/components/settings/queued-message-behavior-control';
+import { MobileGitCommitIdentitySection } from '@/components/settings/git-commit-identity-setting';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
@@ -109,10 +108,6 @@ export function MobileGeneralSettings() {
     sessionSidebarCodeChangesOnlyAtom
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
-  const [experimentalFeaturesEnabled, setExperimentalFeaturesEnabled] = useAtom(
-    experimentalFeaturesEnabledAtom
-  );
-  const [todayExperimentEnabled, setTodayExperimentEnabled] = useAtom(todayExperimentEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -738,38 +733,7 @@ export function MobileGeneralSettings() {
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
 
-            <MobileSettingsSection
-              title={t('settings.experimental.title', 'Experimental features')}
-            >
-              <MobileSettingsRowGroup>
-                <MobileSettingsRow
-                  label={t('settings.experimental.enable', 'Enable experimental features')}
-                >
-                  <Switch
-                    id="mobile-experimental-features-toggle"
-                    checked={experimentalFeaturesEnabled}
-                    onCheckedChange={setExperimentalFeaturesEnabled}
-                    aria-label={t('settings.experimental.enable', 'Enable experimental features')}
-                  />
-                </MobileSettingsRow>
-                {experimentalFeaturesEnabled ? (
-                  <MobileSettingsRow
-                    label={t('settings.experimental.today', 'Today')}
-                    helper={t(
-                      'settings.experimental.todayHelper',
-                      'A daily outline for notes, prompts and conversations. Turning it off only hides it; your notes keep syncing.'
-                    )}
-                  >
-                    <Switch
-                      id="mobile-experimental-today-toggle"
-                      checked={todayExperimentEnabled}
-                      onCheckedChange={setTodayExperimentEnabled}
-                      aria-label={t('settings.experimental.today', 'Today')}
-                    />
-                  </MobileSettingsRow>
-                ) : null}
-              </MobileSettingsRowGroup>
-            </MobileSettingsSection>
+            <MobileGitCommitIdentitySection />
 
             {isElectron && (
               <MobileSettingsSection title={t('settings.general.autoLaunch.title', 'Startup')}>

@@ -8,6 +8,7 @@ export type * from './session-mirror';
 export type * from './session-control-plane';
 export * from './session-cancel-request';
 export * from './roost-cloud-history';
+export * from './roost-stream-format';
 
 export type {
   AbsolutePath,
@@ -213,6 +214,7 @@ export * from './message-author';
 export * from './magpie-import';
 
 export * from './workspace-project';
+export * from './git-commit-identity';
 
 export * from './project-path';
 

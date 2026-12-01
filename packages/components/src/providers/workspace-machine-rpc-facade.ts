@@ -35,8 +35,10 @@ import {
   SorbetCredentialsResultSchema,
   SorbetHostSettingsResultSchema,
   SorbetProvidersResultSchema,
+  SorbetRemoteControlOperationSchema,
+  SorbetRemoteControlResultSchema,
 } from '@lody/shared/local-machine-rpc';
-import { createRpcSecretRecipient } from '@lody/loro-streams-rpc';
+import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
 import type {
   PreviewControlOperation,
   SessionHistoryPublication,
@@ -59,6 +61,7 @@ import {
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
@@ -1440,6 +1443,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requesterUserId: string,
     operation: RemoteAutomationOperation
   ): Promise<RemoteAutomationResult> => {
+    if (deps.protectedContent) {
+      throw new Error('Remote automation control is not supported in encrypted workspaces.');
+    }
     if ((await resolveMachineTargetPlane(machineId)) === 'local')
       throw new Error('Remote automation control cannot target the local machine.');
     if (
@@ -2461,6 +2467,46 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     );
   };
 
+  const requestSorbetRemoteRpc = async (machineId: MachineId, operation: unknown) => {
+    const parsedOperation = SorbetRemoteControlOperationSchema.parse(operation);
+    const client = await getMachineRpcClient(machineId);
+    const requestId = crypto.randomUUID();
+    const prepared = await client.requestMachineSorbetControl({ action: 'prepare', requestId });
+    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== machineId)
+      throw new Error('Sorbet remote request could not be prepared.');
+    const responseRecipient = await createRpcSecretRecipient();
+    const context = JSON.stringify([
+      'machine/sorbet-control',
+      workspaceId,
+      machineId,
+      requestId,
+      prepared.runtimeNonce,
+    ]);
+    const operationEnvelope = await encryptRpcSecret(
+      prepared.operationPublicKey,
+      JSON.stringify(parsedOperation),
+      context
+    );
+    const executed = await client.requestMachineSorbetControl({
+      action: 'execute',
+      requestId,
+      runtimeNonce: prepared.runtimeNonce,
+      operationEnvelope,
+      responseKey: responseRecipient.publicKey,
+    });
+    if (
+      !executed ||
+      executed.action !== 'execute' ||
+      executed.machineId !== machineId ||
+      executed.requestId !== requestId
+    )
+      throw new Error('Sorbet remote operation returned an invalid response.');
+    const decoded = JSON.parse(
+      await responseRecipient.decrypt(executed.resultEnvelope, context)
+    ) as { result?: unknown };
+    return SorbetRemoteControlResultSchema.parse(decoded.result);
+  };
+
   const requestLocalSorbetCredentials = async (
     machineId: MachineId,
     request:
@@ -2478,14 +2524,23 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetCredentials
-      : 'sorbetCredentialsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetCredentialsRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        SORBET_CREDENTIALS_PROTOCOL_VERSION
+        supportsSorbetRpc && !local
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : SORBET_CREDENTIALS_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet credentials are unsupported on this machine.');
@@ -2494,6 +2549,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet credentials transport unavailable.');
@@ -2537,17 +2594,26 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
-      : 'sorbetProvidersRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetProvidersRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
         // Editing an endpoint arrived later than the rest of the catalog.
-        request.method === 'sorbet/providers-update'
-          ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-          : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
+        !local && supportsSorbetRpc
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : request.method === 'sorbet/providers-update'
+            ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+            : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
@@ -2556,6 +2622,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet providers transport unavailable.');
@@ -2586,14 +2654,23 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
-      : 'sorbetHostSettingsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetHostSettingsRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+        supportsSorbetRpc && !local
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet Host settings are unsupported on this machine.');
@@ -2602,6 +2679,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet Host settings transport unavailable.');

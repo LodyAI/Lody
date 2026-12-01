@@ -1036,6 +1036,18 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
       if (!user) {
         throw new Error('User not available');
       }
+      const targetOrganization =
+        organizations?.find((organization) => organization.id === organizationId) ??
+        (resolvedActiveOrganization?.id === organizationId ? resolvedActiveOrganization : null);
+      if (
+        targetOrganization &&
+        'contentMode' in targetOrganization &&
+        targetOrganization.contentMode === 'e2ee'
+      ) {
+        throw new Error(
+          'Non-owner members cannot leave an encrypted workspace directly; ask an owner or admin to remove you from Encryption Settings.'
+        );
+      }
       const draftOwner = workspaceContextStore.get(sessionRunConfigDraftAccountAtom);
       setIsMutating(true);
       setMutationError(null);

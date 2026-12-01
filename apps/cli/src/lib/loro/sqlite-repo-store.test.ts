@@ -516,4 +516,35 @@ describe('SQLite Loro repo store', () => {
       await repo.destroy();
     }
   });
+
+  it('resolves a lazy E2EE bucketId getter at purge time after construction saw undefined', async () => {
+    const workspaceId = 'ws-e2ee-lazy-bucket' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(workspaceId);
+    const repo = await LoroRepo.create({ storageAdapter: store.storageAdapter });
+    try {
+      let resolvedBucket: string | undefined;
+      const maintenanceStore = createSqliteRepoMaintenanceStore(
+        store,
+        'shared-durable',
+        () => resolvedBucket
+      );
+      const docId = 'session-e2ee-deleted';
+      const streamUrl = createLoroStreamUrl({
+        bucketId: 'lody-ec',
+        baseUrl: 'https://streams.example.test',
+        streamId: getLoroStreamIdForDocId(workspaceId, docId),
+      });
+      await store.sharedDocumentRemoteCursorStore.save({
+        streamUrl,
+        nextOffset: '00000000000000000010',
+        serverLowerBoundVersion: {},
+        updatedAtMs: Date.now(),
+      });
+      resolvedBucket = 'lody-ec';
+      await maintenanceStore.purgeStoredDoc(docId);
+      expect(await store.sharedDocumentRemoteCursorStore.load(streamUrl)).toBeNull();
+    } finally {
+      await repo.destroy();
+    }
+  });
 });

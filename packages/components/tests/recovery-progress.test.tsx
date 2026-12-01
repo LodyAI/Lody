@@ -228,6 +228,8 @@ it('identifies the blocking workspace when vault replacement returns Pending and
     replacement: {
       begin: async () => ({ outcome: 'begun' }),
       finish: async () => nextFinishResult,
+      replace: async () => nextFinishResult,
+      continue: async () => nextFinishResult,
       abandon: async () => ({ outcome: 'Committed' }),
     },
     setupWorkspace: never,

@@ -10,9 +10,12 @@
   Detail reads ignore late results after source changes/unmount and offer retry;
   full runs live only in the mounted detail, never in a global cache.
 - The shipped implementation is `createConversationViewFromReader`. Its index
-  comes from directory reads; bodies are acquired by window. Loro imports its
-  document and reads an O(total) directory. Roost opens the latest active-branch
-  page and loads older pages at the viewport edge. Complete index/fact/search
+  comes from directory reads; bodies are acquired by window. Loro and Roost both
+  open the latest directory page and load older pages at the viewport edge; Loro
+  still imports the whole document first. A structural change refreshes hydrated
+  survivors only from its reported position; earlier rows keep their objects. A
+  paged view allocates loaded rows only (a stable sentinel per requested hole);
+  whole-history loops start at `loadedFrom` (`loadedStart`), never at 0. Complete index/fact/search
   consumers hold an `acquireDirectory` lease; saved-anchor restoration requests
   that turn before accepting the first viewport report. Unloaded absolute slots are
   sentinels, never messages, body-read targets, or proof of complete fact coverage.
@@ -52,6 +55,14 @@
   Structure updates prune deleted ids and restart incomplete coverage. Search
   refreshes membership/positions after structure changes. Directory leases and
   retry timers stop on release/dispose; a page failure is never complete coverage.
+- Every whole-conversation consumer re-renders per view change, so work over a long
+  history must not announce per chunk. A structure event starts where membership
+  moved or the caller reported, never at 0 by default: consumers drop what they
+  derived inside it. A content flush that finds the length changed re-keys from its
+  lowest reported turn. Directory leases double their page size. The fact table's
+  background pass reads bodies through `readDetached`, which never hydrates, retains
+  or announces them; a fenced read is omitted and the pass reruns. Its background
+  notifications are throttled; foreground changes and completion notify at once.
 - Roost's renderer bridge retains a durable read projection scoped by account,
   workspace, machine and session. Persist page bodies, positions and owner revision
   together with an owner-issued checkpoint. Negotiate `sessionHistoryIncremental`

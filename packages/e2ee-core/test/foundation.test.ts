@@ -590,6 +590,7 @@ describe('v0 content context and signature', () => {
       'doc-snapshot',
       'flock-update',
       'flock-snapshot',
+      'roost-update',
     ] as const) {
       expect(ok(contentKeyInfo({ ...scope, purpose }))).toEqual(ok(contentKeyInfo(scope)));
       if (purpose !== scope.purpose)
@@ -597,6 +598,9 @@ describe('v0 content context and signature', () => {
           ok(contentAad(scope, new Uint8Array()))
         );
     }
+    expect(toHex(ok(encodeContentContext({ ...scope, purpose: 'roost-update' })))).toBe(
+      vector.context.slice(0, -2) + '0a'
+    );
     expect(toHex(ok(contentKeyInfo(scope)))).toBe(
       toHex(new TextEncoder().encode('lody-document-key/v0\0')) + vector.context.slice(0, -2)
     );
@@ -608,6 +612,7 @@ describe('v0 content context and signature', () => {
     { resource: 'other' },
     { epoch: 2 },
     { purpose: 'doc-snapshot' as ContentPurpose },
+    { purpose: 'roost-update' as ContentPurpose },
     { purpose: 'rpc-request' as ContentPurpose },
   ])('rejects substituted trusted context %j', (change) => {
     expect(Result.isFailure(verifyContentSignature(frame(), { ...scope, ...change }, key))).toBe(

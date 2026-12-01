@@ -18,8 +18,12 @@ import {
   type LexicalEditor,
 } from 'lexical';
 import {
+  createTodayLinkedHistory,
+  getTodayDocId,
+  moveTodayNodesBetweenPages,
   sliceTodayRich,
   type FocusIntent,
+  type TodayMoveTarget,
   type TodayFragment,
   type TodayDate,
   type TodayNodeView,
@@ -193,6 +197,10 @@ export class TodayEditorController {
   private pointerSelecting = false;
   /** Workspace whose session links may be pasted into a node. */
   workspaceId: string | null = null;
+  /** The viewer's local date (set by the host): where "Move to today" goes. */
+  today: TodayDate | null = null;
+  /** The last move between two days: one undo or redo steps both pages. */
+  private readonly linked = createTodayLinkedHistory<TodayPageStore>();
   /** Plain-text form of a mention in copies and the Convert to task prompt (set by the host). */
   mentionText: TodayMentionText = (mention) => `@${mention.id}`;
   private pendingCaret: CaretTarget = 'end';
@@ -567,14 +575,15 @@ export class TodayEditorController {
     return target;
   }
 
-  /** Move nodes (or insert a node holding a mention) where a drop target points. */
+  /** Move nodes (or insert a mention node) at a drop target; `source` may be another day. */
   private dropAt(
     store: TodayPageStore,
     target: TodayDropTarget,
     ids: readonly TodayNodeId[] | null,
-    sessionId?: string
+    sessionId?: string,
+    source: TodayPageStore = store
   ) {
-    const moving = new Set<string>(ids ?? []);
+    const moving = new Set<string>(source === store ? (ids ?? []) : []);
     const parentId = (target.parentId ?? this.zoomRoot(store)) as TodayNodeId | null;
     const siblings = store.outline.childIds(parentId).filter((id) => !moving.has(id));
     const index =
@@ -583,6 +592,10 @@ export class TodayEditorController {
         : target.after === 'end'
           ? siblings.length
           : siblings.indexOf(target.after as TodayNodeId) + 1;
+    if (ids && source !== store) {
+      this.moveAcross(source, ids, store, { parentId, index }, target.expandParent);
+      return;
+    }
     store.undo.structural(() => {
       if (target.expandParent && parentId) store.outline.setCollapsed(parentId, false);
       if (ids) store.outline.moveTo(ids, { parentId, index });
@@ -592,9 +605,72 @@ export class TodayEditorController {
     });
   }
 
+  /** Move subtrees to another day's page; the moved nodes end up selected there. */
+  private moveAcross(
+    source: TodayPageStore,
+    ids: readonly TodayNodeId[],
+    target: TodayPageStore,
+    at: TodayMoveTarget,
+    expandParent = false
+  ): TodayNodeId[] {
+    this.clearBlockSelection();
+    source.undo.setSelection({ blockSelect: [...ids] });
+    const moved = moveTodayNodesBetweenPages(source, ids, target, at, {
+      within: this.zoomRoot(source) ?? undefined,
+      expandParent,
+    });
+    if (moved.length === 0) return moved;
+    this.linked.record(source, target);
+    if (this.days.get(target.date) === target) this.selectBlocks(target, moved);
+    return moved;
+  }
+
+  canMoveToToday(store: TodayPageStore): boolean {
+    return this.today !== null && store.date !== this.today;
+  }
+
+  async moveSelectionToToday(): Promise<void> {
+    const selection = this.selection;
+    if (!selection) return;
+    await this.moveToToday(selection.store, selection.ids);
+  }
+
+  async moveToToday(store: TodayPageStore, nodeIds: readonly TodayNodeId[]): Promise<void> {
+    const today = this.today;
+    if (!today || !this.canMoveToToday(store)) return;
+    const ids = topLevelSelection(this.rowsOf(store), [...nodeIds]).filter(
+      (id) => id !== this.zoomRoot(store)
+    );
+    if (ids.length === 0) return;
+    const shown = this.days.get(today);
+    if (shown?.userId === store.userId) {
+      this.moveAcross(store, ids, shown, {
+        parentId: null,
+        index: shown.outline.childIds(null).length,
+      });
+      return;
+    }
+    // The stream starts at an earlier day: today's page is not open yet.
+    const docId = getTodayDocId(store.userId, today);
+    const target = await this.cache.acquire(docId);
+    try {
+      this.moveAcross(store, ids, target, {
+        parentId: null,
+        index: target.outline.childIds(null).length,
+      });
+    } finally {
+      this.cache.releaseRef(docId);
+    }
+  }
+
+  private dropDayAt(from: TodayPageStore, x: number, y: number) {
+    const located = this.dayAt(x, y);
+    return located && located.store.userId === from.userId ? located : null;
+  }
+
   /**
    * Bullet pressed: after 5px it drags the node (or the whole block selection
-   * it belongs to) within its day; a press without movement zooms into the node.
+   * it belongs to) to any day of the stream; a press without movement zooms into the node.
    */
   beginNodeDrag(
     store: TodayPageStore,
@@ -617,17 +693,18 @@ export class TodayEditorController {
       start.clientX - (store.outline.getNode(ids[0]!)?.depth ?? 0) * TODAY_INDENT_PX;
     let dragging = false;
     let target: TodayDropTarget | null = null;
+    let into = store;
     // A drop into a folded node unfolds it once the pointer rests there.
     let unfoldFor: string | null = null;
     let unfoldTimer: ReturnType<typeof setTimeout> | undefined;
-    const aimUnfold = (parentId: string | null) => {
+    const aimUnfold = (page: TodayPageStore, parentId: string | null) => {
       if (parentId === unfoldFor) return;
       clearTimeout(unfoldTimer);
       unfoldFor = parentId;
       if (!parentId) return;
       unfoldTimer = setTimeout(() => {
         unfoldTimer = undefined;
-        store.outline.setCollapsed(parentId as TodayNodeId, false);
+        page.outline.setCollapsed(parentId as TodayNodeId, false);
       }, DRAG_UNFOLD_DELAY_MS);
     };
     const finish = (commit: boolean) => {
@@ -652,7 +729,7 @@ export class TodayEditorController {
             : { ...ghost, x: start.clientX, y: start.clientY, settling: true }
         );
       } else if (wasDragging) this.notify();
-      if (drop) this.dropAt(store, drop, ids);
+      if (drop) this.dropAt(into, drop, ids, undefined, store);
       if (commit && !wasDragging) {
         if (this.onZoom) this.onZoom(store, nodeId);
         else if (!this.isBlockSelected(store, nodeId)) this.selectBlocks(store, [nodeId]);
@@ -672,21 +749,21 @@ export class TodayEditorController {
         this.cancelSettle?.();
         this.deactivate(false);
       }
-      const rect = day.getBoundingClientRect();
-      const inside = event.clientY >= rect.top && event.clientY <= rect.bottom;
-      if (inside) {
+      const over = this.dropDayAt(store, event.clientX, event.clientY);
+      if (over) {
+        into = over.store;
         target = this.project(
-          store,
-          day,
+          into,
+          over.day,
           { x: event.clientX, y: event.clientY },
-          new Set(ids),
+          new Set(into === store ? ids : []),
           depthOrigin
         );
       } else {
         target = null;
         this.dropIndicator = { kind: 'blocked', x: event.clientX, y: event.clientY };
       }
-      aimUnfold(target?.expandParent ? target.parentId : null);
+      aimUnfold(into, target?.expandParent ? target.parentId : null);
       this.dragGhost = { x: event.clientX, y: event.clientY, label, count: ids.length };
       this.notify();
     };
@@ -738,6 +815,7 @@ export class TodayEditorController {
     const descendantCount = ids.reduce((sum, id) => sum + countDescendants(id), 0);
     const depthOrigin = start.clientX - (firstNode?.depth ?? 0) * TODAY_MOBILE_INDENT_PX;
     let target: TodayDropTarget | null = null;
+    let into = store;
     let lastDepth: number | null = firstNode?.depth ?? null;
     let unfoldFor: string | null = null;
     let unfoldTimer: ReturnType<typeof setTimeout> | undefined;
@@ -755,14 +833,14 @@ export class TodayEditorController {
     };
     this.notify();
 
-    const aimUnfold = (parentId: string | null) => {
+    const aimUnfold = (page: TodayPageStore, parentId: string | null) => {
       if (parentId === unfoldFor) return;
       clearTimeout(unfoldTimer);
       unfoldFor = parentId;
       if (!parentId) return;
       unfoldTimer = setTimeout(() => {
         unfoldTimer = undefined;
-        store.outline.setCollapsed(parentId as TodayNodeId, false);
+        page.outline.setCollapsed(parentId as TodayNodeId, false);
       }, DRAG_UNFOLD_DELAY_MS);
     };
 
@@ -804,19 +882,19 @@ export class TodayEditorController {
       } else {
         this.notify();
       }
-      if (drop) this.dropAt(store, drop, ids);
+      if (drop) this.dropAt(into, drop, ids, undefined, store);
     };
 
     const move = (event: PointerEvent) => {
       lastY = event.clientY;
-      const rect = day.getBoundingClientRect();
-      const inside = event.clientY >= rect.top && event.clientY <= rect.bottom;
-      if (inside) {
+      const over = this.dropDayAt(store, event.clientX, event.clientY);
+      if (over) {
+        into = over.store;
         target = this.project(
-          store,
-          day,
+          into,
+          over.day,
           { x: event.clientX, y: event.clientY },
-          new Set(ids),
+          new Set(into === store ? ids : []),
           depthOrigin
         );
         if (target && target.depth !== lastDepth) {
@@ -829,7 +907,7 @@ export class TodayEditorController {
         target = null;
         this.dropIndicator = { kind: 'blocked', x: event.clientX, y: event.clientY };
       }
-      aimUnfold(target?.expandParent ? target.parentId : null);
+      aimUnfold(into, target?.expandParent ? target.parentId : null);
       this.dragGhost = {
         x: event.clientX,
         y: event.clientY,
@@ -1837,10 +1915,14 @@ export class TodayEditorController {
     const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
     if (!store) return false;
     queueMicrotask(() => {
-      const stop = store.undo.onRestore((intent) => this.apply(store, intent));
-      if (direction === 'undo') store.undo.undo();
-      else store.undo.redo();
-      stop();
+      const partner = this.linked.partner(store);
+      const pages = partner ? [store, partner] : [store];
+      const stops = pages.map((page) => page.undo.onRestore((intent) => this.apply(page, intent)));
+      if (!this.linked.step(store, direction)) {
+        if (direction === 'undo') store.undo.undo();
+        else store.undo.redo();
+      }
+      for (const stop of stops) stop();
     });
     return true;
   }

@@ -1,9 +1,13 @@
 import { isWorkspaceCodeCollabFlockDocId } from './code-collab-rooms';
+import {
+  getLoroSessionHistoryStreamId,
+  parseLoroSessionHistoryStreamId,
+} from './loro-streams-routing';
 import { getWorkspaceShortcutIndexStreamId } from './prompt-shortcuts/access';
 import { parseMachineFlockDocId } from './machine-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { getWorkspaceFlockDocId } from './workspace-flock';
-import type { WorkspaceId } from './ids';
+import type { SessionId, WorkspaceId } from './ids';
 import type { SnapshotCodec, SnapshotUploadOptions } from '@loro-dev/streams-crdt';
 import type {
   StreamsRoomIdentity,
@@ -48,35 +52,86 @@ export function encryptedWorkspaceNamespace(genesisHash: string): string {
   return `lody-e2ee:${genesisHash}`;
 }
 
+export type RoostHistoryRoomIdentity = {
+  readonly kind: 'roost';
+  readonly streamId: string;
+};
+
 /** The M2 content domain. This also validates foreign IPC room identities. */
 export function encryptedWorkspaceRoom(
   workspaceId: string,
   room: StreamsRoomIdentity
 ): { resource: string; model: 'loro' | 'flock' } {
-  if (room?.kind === 'meta') return { resource: 'meta', model: 'flock' };
   if (
-    room?.kind === 'doc' &&
-    typeof room.docId === 'string' &&
-    room.docId.length > 0 &&
-    room.docId.length <= 1000
-  )
-    return { resource: `doc:${room.docId}`, model: 'loro' };
-  if (
-    room?.kind === 'flock' &&
-    typeof room.flockDocId === 'string' &&
-    room.flockDocId.length <= 1000
+    typeof workspaceId !== 'string' ||
+    typeof room !== 'object' ||
+    room === null ||
+    !Object.hasOwn(room, 'kind')
   ) {
-    const machine = parseMachineFlockDocId(room.flockDocId);
-    if (
-      (machine && machine.workspaceId === workspaceId) ||
-      room.flockDocId === getWorkspaceFlockDocId(workspaceId as WorkspaceId) ||
-      room.flockDocId === getScheduleRegistryFlockDocId(workspaceId as WorkspaceId) ||
-      isWorkspaceCodeCollabFlockDocId(workspaceId, room.flockDocId) ||
-      room.flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId)
-    )
-      return { resource: `flock:${room.flockDocId}`, model: 'flock' };
+    throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+  }
+  const kind = (room as { kind: unknown }).kind;
+  if (kind === 'meta') return { resource: 'meta', model: 'flock' };
+  if (kind === 'doc' && Object.hasOwn(room, 'docId')) {
+    const docId = (room as { docId: unknown }).docId;
+    if (typeof docId === 'string' && docId.length > 0 && docId.length <= 1000) {
+      return { resource: `doc:${docId}`, model: 'loro' };
+    }
+  }
+  if (kind === 'flock' && Object.hasOwn(room, 'flockDocId')) {
+    const flockDocId = (room as { flockDocId: unknown }).flockDocId;
+    if (typeof flockDocId === 'string' && flockDocId.length <= 1000) {
+      const machine = parseMachineFlockDocId(flockDocId);
+      if (
+        (machine && machine.workspaceId === workspaceId) ||
+        flockDocId === getWorkspaceFlockDocId(workspaceId as WorkspaceId) ||
+        flockDocId === getScheduleRegistryFlockDocId(workspaceId as WorkspaceId) ||
+        isWorkspaceCodeCollabFlockDocId(workspaceId, flockDocId) ||
+        flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId)
+      ) {
+        return { resource: `flock:${flockDocId}`, model: 'flock' };
+      }
+    }
   }
   throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+}
+
+/** Validate and bind a Roost session history room identity without widening Stage 1 `encryptedWorkspaceRoom` IPC. */
+export function encryptedRoostRoom(
+  workspaceId: string,
+  room: RoostHistoryRoomIdentity
+): { resource: string; model: 'roost' } {
+  if (
+    typeof workspaceId === 'string' &&
+    typeof room === 'object' &&
+    room !== null &&
+    Object.hasOwn(room, 'kind') &&
+    (room as { kind: unknown }).kind === 'roost' &&
+    Object.hasOwn(room, 'streamId')
+  ) {
+    const streamId = (room as { streamId: unknown }).streamId;
+    if (typeof streamId === 'string') {
+      const parsed = parseLoroSessionHistoryStreamId(streamId);
+      if (parsed && parsed.workspaceId === workspaceId) {
+        return { resource: `roost:${parsed.workspaceId}:sh:${parsed.sessionId}`, model: 'roost' };
+      }
+    }
+  }
+  throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+}
+
+/** Resolve the content-v0 resource binding for one workspace Roost session history stream. */
+export function encryptedRoostHistoryRoom(
+  workspaceId: WorkspaceId,
+  sessionId: SessionId
+): { resource: string; model: 'roost' } {
+  let streamId: string;
+  try {
+    streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+  } catch {
+    throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+  }
+  return encryptedRoostRoom(workspaceId, { kind: 'roost', streamId });
 }
 
 /** Build a fail-closed encrypted-only selector without a plaintext default. */

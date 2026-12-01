@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -8,6 +9,8 @@ import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import * as stylex from '@stylexjs/stylex';
 
+import { currentWorkspaceIdAtom } from '@/atoms';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { MobileSettingsRow, MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { AgentIcon } from '@/components/icons/agent-icon';
@@ -626,7 +629,9 @@ function MobileProjectRow({
     </div>
   );
 
-  const shareControl = (
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const shareControl = legacyQueriesEnabled ? (
     <div {...stylex.props(styles.shareControl)}>
       {row.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
@@ -650,7 +655,7 @@ function MobileProjectRow({
         }}
       />
     </div>
-  );
+  ) : null;
 
   return (
     <div {...stylex.props(hasDivider && styles.rowDivider)}>

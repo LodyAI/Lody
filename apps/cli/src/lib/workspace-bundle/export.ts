@@ -83,14 +83,23 @@ export async function exportWorkspaceBundle(
     await check();
     if (!prepared(entry.docId, docFailures)) continue;
     const doc = await repo.openDetachedDoc(entry.docId);
-    // After a successful sync an empty body is genuinely empty; Meta carries it.
-    if (doc.frontiers().length === 0) continue;
-    await writer.addRoom(
-      { id: entry.docId, model: 'loro', codec: room.codec, encoding: room.encoding },
-      doc.export({ mode: 'snapshot' })
-    );
-    if (room.codec === 'session/v1' && input.sessionBlobs)
-      await input.sessionBlobs(entry.docId.slice('session-'.length), doc, writer);
+    let empty = false;
+    try {
+      // After a successful sync an empty body is genuinely empty; Meta carries it.
+      if (doc.frontiers().length === 0) {
+        empty = true;
+      } else {
+        await writer.addRoom(
+          { id: entry.docId, model: 'loro', codec: room.codec, encoding: room.encoding },
+          doc.export({ mode: 'snapshot' })
+        );
+        if (room.codec === 'session/v1' && input.sessionBlobs)
+          await input.sessionBlobs(entry.docId.slice('session-'.length), doc, writer);
+      }
+    } finally {
+      doc.free();
+    }
+    if (empty) continue;
     if (room.codec === 'session/v1' && entry.meta.historyBackend === 'roost')
       await exportRoostTurns(entry.docId, input);
     input.onProgress?.({ phase: 'docs', done, total: docs.length });

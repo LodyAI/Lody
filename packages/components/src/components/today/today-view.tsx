@@ -2,6 +2,7 @@ import { duration, ease, radius, space, text } from '@lody/ui/tokens/scales.styl
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import {
+  CalendarArrowUp,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -349,6 +350,9 @@ export function TodayView(props: {
   const cache = runtime?.todayPages ?? null;
   const jotai = useStore();
   const [controller, setController] = useState<TodayEditorController | null>(null);
+  useEffect(() => {
+    if (controller) controller.today = today;
+  }, [controller, today]);
   useEffect(() => {
     if (!cache) return undefined;
     const created = new TodayEditorController(cache);
@@ -913,6 +917,18 @@ function TodayNodeMenu(props: {
         >
           {t('today.convertToTask', 'Convert to task')}
         </Menu.Item>
+        {controller.canMoveToToday(store) && controller.zoomRoot(store) !== nodeId ? (
+          <Menu.Item
+            icon={<CalendarArrowUp size={16} />}
+            onClick={() => {
+              props.onClose(false);
+              // After the menu's own close clears the selection, so the moved nodes stay selected.
+              queueMicrotask(() => void controller.moveToToday(store, [nodeId]));
+            }}
+          >
+            {t('today.moveToToday', 'Move to today')}
+          </Menu.Item>
+        ) : null}
         <Menu.Separator />
         <Menu.Item
           icon={<Copy size={16} />}
@@ -1237,7 +1253,7 @@ function TodayDragLayer() {
           {...stylex.props(dragStyles.blocked)}
           style={{ top: indicator.y + 16, left: indicator.x + 12 }}
         >
-          {t('today.cannotMoveToOtherDay', "Can't move to another date")}
+          {t('today.cannotDropHere', "Can't drop here")}
         </div>
       ) : null}
       {ghost ? (

@@ -1,6 +1,7 @@
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
   LORO_STREAMS_BUCKET_ID,
@@ -415,24 +416,17 @@ export async function withMachineRpcClient<T>(
           process.env.LODY_LORO_RPC_CONNECT_TIMEOUT_MS ?? '',
           10
         );
-        const wsAuthCallback = webSocketEnabled
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+        const authCallback = streamsTokenProvider.createAuthCallback();
         return createLoroStreamsJsonStreamClient({
           bucketId: LORO_STREAMS_BUCKET_ID,
           getToken: () => streamsTokenProvider.getToken(),
+          auth: authCallback,
           getBaseUrl: () => streamsTokenProvider.getGatewayBaseUrl() ?? baseUrl,
           ...loroStreamsWebSocketOptions(
             webSocketEnabled,
             baseUrl,
             args.workspaceId,
-            wsAuthCallback
-              ? async ({ reason, previousToken }) =>
-                  await wsAuthCallback({
-                    reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                    previousToken,
-                  })
-              : undefined
+            webSocketEnabled ? createLoroStreamsWebSocketAuth(authCallback) : undefined
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),
@@ -932,10 +926,16 @@ export async function syncWorkspaceMetaForRead(
 export async function syncDocForRead(
   manager: Pick<LoroDocumentManager, 'syncDocOrThrow'>,
   docId: string,
-  reason: string
+  reason: string,
+  options: { retainLoadedDocs?: boolean } = {}
 ): Promise<void> {
   try {
-    await manager.syncDocOrThrow(docId, { reason });
+    await manager.syncDocOrThrow(docId, {
+      reason,
+      ...(options.retainLoadedDocs !== undefined
+        ? { retainLoadedDocs: options.retainLoadedDocs }
+        : {}),
+    });
   } catch (error) {
     throw buildOfflineHint(error);
   }

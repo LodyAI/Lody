@@ -21,7 +21,12 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
-import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
+import {
+  SorbetRemoteControlOperationSchema,
+  type SessionWithdrawInputResponse,
+  type SorbetRemoteControlOperation,
+} from '@lody/shared/local-machine-rpc';
+import type { SorbetRemoteControlResponse } from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
 import {
   FileDownloadRequestSchema,
@@ -254,6 +259,9 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   ) {
     return { method: request.method, params: '[REDACTED PREVIEW CONTROL]' };
   }
+  if (request.method === 'machine/sorbet-control') {
+    return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
+  }
   if (
     (request.method !== 'machine/acp-authenticate' &&
       request.method !== 'machine/acp-capabilities-refresh') ||
@@ -413,6 +421,7 @@ type RpcServerDeps = {
   maxPendingRequests?: number;
   /** Required for history writes; retain a refusal until the original request expires. */
   historyRequestRejections?: SessionHistoryRpcRejectionStore;
+  controlSorbet?: (operation: SorbetRemoteControlOperation) => Promise<unknown>;
   getMachineStatus: (args?: {
     includeDisk?: boolean;
     includeDaemonUpdate?: boolean;
@@ -706,6 +715,10 @@ export class LoroStreamsMachineRpcServer {
   private readonly inFlightRequests = new Set<Promise<void>>();
   private readonly historyRequests = new Map<string, { identity: string; task: Promise<void> }>();
   private readonly acpAuthorizationCodeRecipients = new Map<string, RpcSecretRecipient>();
+  private readonly sorbetRecipients = new Map<
+    string,
+    { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
+  >();
   private readonly acpCapabilitiesRefreshControllers = new Map<string, AbortController>();
   private requestLoopFailure: {
     message: string;
@@ -761,6 +774,7 @@ export class LoroStreamsMachineRpcServer {
     }
     this.stopped = true;
     this.acpAuthorizationCodeRecipients.clear();
+    this.sorbetRecipients.clear();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
     }
@@ -1291,6 +1305,65 @@ export class LoroStreamsMachineRpcServer {
         }
       }
       switch (request.method) {
+        case 'machine/sorbet-control': {
+          const params = request.params;
+          if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
+          if (params.action === 'prepare') {
+            for (const [id, entry] of this.sorbetRecipients) {
+              if (entry.expiresAt <= this.now()) this.sorbetRecipients.delete(id);
+            }
+            if (this.sorbetRecipients.size >= 128 || this.sorbetRecipients.has(params.requestId))
+              throw new Error('Sorbet remote request could not be prepared.');
+            const recipient = await createRpcSecretRecipient();
+            const runtimeNonce = crypto.randomUUID();
+            const expiresAt = this.now() + 60_000;
+            this.sorbetRecipients.set(params.requestId, {
+              recipient,
+              nonce: runtimeNonce,
+              expiresAt,
+            });
+            await appendResultResponse(request.replyTo, request.id, request.method, {
+              type: 'machine/sorbet-control_response',
+              machineId: this.deps.machineId,
+              success: true,
+              action: 'prepare',
+              requestId: params.requestId,
+              runtimeNonce,
+              operationPublicKey: recipient.publicKey,
+              expiresAt,
+            });
+            return;
+          }
+          const pending = this.sorbetRecipients.get(params.requestId);
+          this.sorbetRecipients.delete(params.requestId);
+          if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce)
+            throw new Error('Sorbet remote request expired.');
+          const context = JSON.stringify([
+            'machine/sorbet-control',
+            this.deps.workspaceId,
+            this.deps.machineId,
+            params.requestId,
+            params.runtimeNonce,
+          ]);
+          const plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
+          const operation = SorbetRemoteControlOperationSchema.parse(JSON.parse(plaintext));
+          const result = await this.deps.controlSorbet(operation);
+          const resultEnvelope = await encryptRpcSecret(
+            params.responseKey,
+            JSON.stringify({ result }),
+            context
+          );
+          await appendResultResponse(request.replyTo, request.id, request.method, {
+            type: 'machine/sorbet-control_response',
+            machineId: this.deps.machineId,
+            success: true,
+            action: 'execute',
+            requestId: params.requestId,
+            runtimeNonce: params.runtimeNonce,
+            resultEnvelope,
+          });
+          return;
+        }
         case 'machine/status': {
           const response = await this.deps.getMachineStatus(request.params);
           await appendResultResponse(request.replyTo, request.id, request.method, response);
@@ -2718,6 +2791,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpCapabilitiesRefreshResponse
       | MachineAcpAuthenticateResponse
       | MachineAcpAuthenticationProgressMessage
+      | SorbetRemoteControlResponse
       | MachineRestartResponse
       | MachineUpgradeResponse
       | MachineAcpBinaryStatusResponse
