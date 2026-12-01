@@ -10,7 +10,7 @@ import { Button } from '@lody/ui/button';
 import { Toggle } from '@lody/ui/toggle';
 import { sidebarCollapsedAtom } from '@/atoms/sidebar-state';
 import { TodayPinnedCard } from '@/components/today/today-pinned-column';
-import { TodayToolbar } from '@/components/today/today-view';
+import { TodayNodeActions, TodayToolbar } from '@/components/today/today-view';
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { getTodayDocId, openTodayOutline, parseTodayPasteText, type TodayDate } from '@lody/shared';
 import { TodayEditorContext } from '@/components/today/editor/today-editor-context';
@@ -24,7 +24,8 @@ const TODAY = '2026-11-20' as TodayDate;
 const PAGES: Record<string, string> = {
   [getTodayDocId(USER, TODAY)]:
     'Release checklist\n  Check the nightly build\n  Draft notes\nPrompt for later\n  Refactor the sync retry so a failed join never caches\n  Keep the test deterministic',
-  [getTodayDocId(USER, '2026-11-18' as TodayDate)]: 'Ideas\n  Pin Today next to the sidebar',
+  [getTodayDocId(USER, '2026-11-18' as TodayDate)]:
+    'Ideas\n  Pin Today next to the sidebar\n  Drag nodes between days',
 };
 
 /** In-memory pages so the stream renders without a workspace runtime. */
@@ -74,6 +75,7 @@ function DayStream(props: {
   const [controller, setController] = useState<TodayEditorController | null>(null);
   useEffect(() => {
     const created = new TodayEditorController(cache);
+    created.today = TODAY;
     setController(created);
     return () => created.dispose();
   }, [cache]);
@@ -105,6 +107,10 @@ function DayStream(props: {
             />
           ))}
         </TodayOutlineSurface>
+        <TodayNodeActions
+          pinned={props.placement !== undefined && props.placement !== 'page'}
+          ConvertDialog={() => null}
+        />
       </div>
     </TodayEditorContext.Provider>
   );

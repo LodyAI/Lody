@@ -29,6 +29,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A mention drags out only through `startSessionMentionDrag` with `source: 'today'`, never a private
   channel; the outline surface refuses that source (no line, no drop, no editor text drop), and the
   editor's `DRAGSTART_COMMAND` leaves a drag from `[data-today-mention]` alone.
+- Nodes move between two days' pages only through `moveTodayNodesBetweenPages`, followed by recording
+  the controller's `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete
+  across pages by hand.
 - Folds go through `TodayOutline.setCollapsed` (a `sys:` commit, never an undo step); a peer's fold
   change never refolds an open page's view (`viewFolds` in the outline).
 - `TodayToolbar` takes `surface: 'page' | 'pinned' | 'standalone'`: every surface is a window-top

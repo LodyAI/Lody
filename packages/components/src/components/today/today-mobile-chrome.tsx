@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ArrowUpCircle,
   AtSign,
+  CalendarArrowUp,
   CalendarDays,
   Check,
   CheckCircle2,
@@ -1068,6 +1069,17 @@ export function TodayMobileBatchBar(props: {
           <MessageSquarePlus size={18} strokeWidth={1.75} />
           <span>{t('today.mobile.convertShort', 'Task')}</span>
         </button>
+        {controller.canMoveToToday(store) ? (
+          <button
+            type="button"
+            aria-label={t('today.moveToToday', 'Move to today')}
+            {...stylex.props(styles.batchBtn)}
+            onClick={() => void controller.moveSelectionToToday()}
+          >
+            <CalendarArrowUp size={18} strokeWidth={1.75} />
+            <span>{t('today.mobile.moveToTodayShort', 'Today')}</span>
+          </button>
+        ) : null}
         <button
           type="button"
           {...stylex.props(styles.batchBtn)}
@@ -1321,6 +1333,20 @@ export function TodayMobileNodeMenuSheet(props: {
         props.onConvert();
       },
     },
+    ...(!isZoomRoot && controller.canMoveToToday(store)
+      ? [
+          {
+            id: 'move-to-today',
+            icon: <CalendarArrowUp size={16} />,
+            label: t('today.moveToToday', 'Move to today'),
+            onClick: () => {
+              props.onClose(false);
+              // After the sheet's own close clears the selection, so the moved nodes stay selected.
+              queueMicrotask(() => void controller.moveToToday(store, [nodeId]));
+            },
+          },
+        ]
+      : []),
     ...(!isZoomRoot
       ? [
           {
