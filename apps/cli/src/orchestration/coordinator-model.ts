@@ -1,5 +1,6 @@
 import type {
   LodyError,
+  LodyOperationOutputPreview,
   MachineId,
   MessageContent,
   SessionHistoryInput,
@@ -12,54 +13,38 @@ import {
   type OperationProgressStatusByTarget,
 } from '@lody/shared/session-data';
 import type { DepthLimitedIntent } from './inbox/model';
+import { previewOutput, type OutputContinuation } from './output-preview';
 const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
-const truncateTargetOutput = (
-  text: string
-): { text: string; truncated?: true; omittedBytes?: number } => {
-  const originalBytes = Buffer.byteLength(text, 'utf8');
-  if (originalBytes <= TARGET_OUTPUT_PREVIEW_MAX_BYTES) return { text };
-  const marker = '\n…\n';
-  const characters = Array.from(text);
-  const render = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    return `${characters.slice(0, headCount).join('')}${marker}${characters
-      .slice(characters.length - tailCount)
-      .join('')}`;
-  };
-  let low = 0;
-  let high = characters.length;
-  let best = 0;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(render(middle), 'utf8') <= TARGET_OUTPUT_PREVIEW_MAX_BYTES) {
-      best = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  const headCount = Math.ceil(best / 2);
-  const tailCount = best - headCount;
-  const kept = `${characters.slice(0, headCount).join('')}${characters
-    .slice(characters.length - tailCount)
-    .join('')}`;
-  return {
-    text: render(best),
-    truncated: true,
-    omittedBytes: originalBytes - Buffer.byteLength(kept, 'utf8'),
-  };
-};
 
-export const assistantOutputPreview = (
-  assistant: Pick<SessionHistoryInput, 'items'>
-): ReturnType<typeof truncateTargetOutput> | undefined => {
+/**
+ * The assistant output an Operation previews: every visible text item, joined. A
+ * `lody_session_history` read by turnId pages this same text, so preview offsets apply.
+ */
+export const assistantOutputText = (assistant: {
+  readonly items?: readonly unknown[];
+}): string | undefined => {
   const text = (assistant.items ?? [])
-    .filter((item): item is Extract<MessageContent, { type: 'text' }> => item.type === 'text')
+    .filter(
+      (item): item is Extract<MessageContent, { type: 'text' }> =>
+        typeof item === 'object' &&
+        item !== null &&
+        (item as { type?: unknown }).type === 'text' &&
+        typeof (item as { text?: unknown }).text === 'string'
+    )
     .map((item) => item.text)
     .filter((item) => item.length > 0)
     .join('\n\n');
-  return text.length > 0 ? truncateTargetOutput(text) : undefined;
+  return text.length > 0 ? text : undefined;
+};
+
+export const assistantOutputPreview = (
+  assistant: Pick<SessionHistoryInput, 'items'>,
+  continuation: OutputContinuation
+): LodyOperationOutputPreview | undefined => {
+  const text = assistantOutputText(assistant);
+  return text === undefined
+    ? undefined
+    : previewOutput(text, TARGET_OUTPUT_PREVIEW_MAX_BYTES, continuation);
 };
 
 const failureReferenceMs = (output: readonly SessionHistoryInput[], fallbackMs: number): number => {

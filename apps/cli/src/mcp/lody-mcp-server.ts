@@ -184,7 +184,10 @@ import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
 import { registerAutomationTools } from './automation-tools';
 import { LODY_SKILL_INSTRUCTIONS, registerLodySkills } from './skills/server';
 import { truncateSessionHistoryText as truncateUtf8HeadTail } from '@/mcp/session-history-page';
-import { buildSessionHistoryForReader } from '@/mcp/session-history-handler';
+import {
+  buildSessionHistoryForReader,
+  readSessionHistoryTurn,
+} from '@/mcp/session-history-handler';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import { buildChainDepthNotice } from '@/orchestration/coordinator-model';
 import { createSessionBackend } from '@/session/session-backend';
@@ -1321,10 +1324,39 @@ const SessionHistoryToolInputSchema = z
       .max(100_000)
       .optional()
       .describe(
-        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars.'
+        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: characters to read (default 8000).'
       ),
+    turnId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        "Read one entry by id (an item id, or a completion's assistantTurnId) instead of a page."
+      ),
+    offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('With turnId: character offset to read from, such as output.continue.offset.'),
+    verbose: z.boolean().optional().describe('Return complete author records.'),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.turnId === undefined) {
+      if (value.offset !== undefined)
+        ctx.addIssue({ code: 'custom', path: ['offset'], message: 'offset requires turnId' });
+      return;
+    }
+    for (const key of ['cursor', 'limit', 'direction', 'role', 'since'] as const)
+      if (value[key] !== undefined && value[key] !== null)
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `${key} pages a transcript; turnId reads one entry`,
+        });
+  });
 
 type PreviewToolInput = z.infer<typeof PreviewToolInputSchema>;
 type ImageUploadToolInput = z.infer<typeof ImageUploadToolInputSchema>;
@@ -2681,6 +2713,16 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
         auth.machineId,
         async (sessionDoc) => {
           const backend = await createSessionBackend(sessionDoc, session);
+          if (input.turnId !== undefined)
+            return await readSessionHistoryTurn({
+              sessionId,
+              history: backend.history,
+              turnId: input.turnId,
+              offset: input.offset,
+              maxChars: input.maxChars,
+              maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
+              verbose: input.verbose,
+            });
           // Bounded business paging: `limit` counts displayable turns, the cursor is a
           // raw position, and entries removed by the 128 KiB byte cap stay reachable.
           return await buildSessionHistoryForReader({
@@ -2693,6 +2735,7 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
             since: input.since,
             maxChars: input.maxChars,
             maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
+            verbose: input.verbose,
           });
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
@@ -5452,7 +5495,7 @@ const SESSION_CHAT_BATCH_MODE_GUIDANCE =
 
 const OPERATION_SNAPSHOT_GUIDANCE = [
   'Interpretation: state=active carries items and, for multiple items, progress.totalItems/terminalItems. inputDurable=true means an input was stored for the target, not that it ran or finished. state=finished carries completion: type=result has per-item statuses succeeded/failed/cancelled; type=error is an orchestration failure; type=cancelled may include partial items captured at cancellation. finished alone never means every task succeeded. A succeeded item records a completed agent turn, not independent verification of its claims.',
-  'Output: target.sessionId/userTurnId identify the work; succeeded items also have assistantTurnId and may have an output preview. output.truncated or completion.truncation marks omitted text. Read lody_session_history for additional available target output; batch_get retrieves notification members omitted from the inline batch, not text already truncated inside a stored completion. TARGET_TIMEOUT means the target was not terminal or readable at the deadline, not proof that it never ran or has stopped.',
+  'Output: target.sessionId/userTurnId identify the work; succeeded items also have assistantTurnId and may have an output preview of the start and end of the reply. A truncated preview lists totalChars, the omitted character range and continue {sessionId,turnId,offset}: lody_session_history with those arguments returns the missing text from offset: pass maxChars=omitted.to-omitted.from (at most 100000 per read) and continue with nextOffset until it reaches omitted.to. completion.truncation marks text omitted to bound the whole completion. batch_get retrieves notification members omitted from the inline batch, not text already truncated inside a stored completion. TARGET_TIMEOUT means the target was not terminal or readable at the deadline, not proof that it never ran or has stopped.',
   'Delivery: completion is stored before being injected into the requester conversation at a permitted input boundary. A finished snapshot does not prove the agent has already received that notification. Take an occasional diagnostic snapshot when necessary; let automatic delivery handle normal waiting. Do not poll or recreate work to recover a missing notification.',
 ].join('\n\n');
 
@@ -6604,7 +6647,9 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare IDs, unique ID prefixes, @mention tokens, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
         `Reply: {sessionId,items,nextCursor?}. Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, whole response at most 128 KiB. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
-        'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Increase maxChars within its allowed bounds or narrow the read, and report any remaining limit rather than treating a preview as complete. Paging retrieves omitted entries, not missing text within a truncated entry.',
+        'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Paging retrieves omitted entries, not missing text within a truncated entry; read that text with turnId.',
+        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
+        'Authors are compact by default: kind, name, Role, model, and the source Session/Turn of an agent-origin input. verbose=true returns the complete author record.',
         'Failure interpretation: item.isError/errorReason describes a failed target turn, not necessarily a failed history request. A successful read is not evidence the task succeeded. Missing access, unavailable sync or invalid cursors can fail the tool call; an unavailable read is not an empty transcript. Use the documented retry classification instead of searching provider-local databases or widening filesystem permissions to recover conversation context.',
       ].join('\n\n'),
       inputSchema: SessionHistoryToolInputSchema,

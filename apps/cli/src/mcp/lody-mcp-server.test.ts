@@ -1688,6 +1688,14 @@ describe('session MCP input schemas', () => {
     expect(SessionHistoryToolInputSchema.safeParse({ limit: 51 }).success).toBe(false);
     expect(SessionHistoryToolInputSchema.safeParse({ all: true }).success).toBe(false);
     expect(
+      SessionHistoryToolInputSchema.safeParse({ turnId: 'assistant:t', offset: 8_000 }).success
+    ).toBe(true);
+    expect(SessionHistoryToolInputSchema.safeParse({ offset: 10 }).success).toBe(false);
+    for (const extra of [{ cursor: 'c' }, { limit: 5 }, { direction: 'forward' }, { role: 'user' }])
+      expect(
+        SessionHistoryToolInputSchema.safeParse({ turnId: 'assistant:t', ...extra }).success
+      ).toBe(false);
+    expect(
       SessionChatToolInputSchema.safeParse({
         sessionId: 'target-session',
         prompt: 'follow up',

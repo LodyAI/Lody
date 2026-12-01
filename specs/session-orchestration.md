@@ -132,7 +132,9 @@ lock tasks or reject sends as duplicates.
   default newest-first paging, or `forward` from the oldest), `role`, `since` and
   `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
   Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped.
+  never dropped. `turnId` reads one entry from a character `offset` instead of a
+  page. A truncated Operation output preview names the omitted range and the
+  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.

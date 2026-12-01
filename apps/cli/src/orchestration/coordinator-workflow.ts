@@ -676,7 +676,10 @@ export class CoordinatorWorkflow {
       if (handoff?._tag === 'Failed') return targetFailed();
       if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
       if (handoff?._tag === 'Done') {
-        const output = assistantOutputPreview(handoff.assistant);
+        const output = assistantOutputPreview(handoff.assistant, {
+          sessionId: item.target.sessionId,
+          turnId: handoff.assistant.id,
+        });
         return {
           status: 'succeeded',
           ...(item.label ? { label: item.label } : {}),
