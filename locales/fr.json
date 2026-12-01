@@ -4488,6 +4488,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "Vous avez bien quitté l'espace de travail",
   "workspace.danger.leaveWorkspace.title": "Quitter l'espace de travail",
   "workspace.danger.leaveWorkspace.encryptedDescription": "Après votre départ, vos appareils ne pourront plus déchiffrer les nouveaux contenus de cet espace de travail.",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "Pour quitter un espace de travail chiffré, demandez à un propriétaire ou administrateur de vous retirer depuis les paramètres de chiffrement.",
   "workspace.danger.title": "Zone de danger",
   "workspace.delete": "Supprimer",
   "workspace.info.name": "Nom de l'espace de travail",

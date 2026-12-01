@@ -4489,6 +4489,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "您已成功退出工作区",
   "workspace.danger.leaveWorkspace.title": "退出工作区",
   "workspace.danger.leaveWorkspace.encryptedDescription": "退出后，你的设备无法再解密这个工作区的新内容。",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "如需退出加密工作空间，请让工作空间所有者或管理员在加密设置中将你移除。",
   "workspace.danger.title": "危险区域",
   "workspace.delete": "删除",
   "workspace.info.name": "工作区名称",

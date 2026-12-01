@@ -4488,6 +4488,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "워크스페이스에서 성공적으로 나갔습니다",
   "workspace.danger.leaveWorkspace.title": "워크스페이스 나가기",
   "workspace.danger.leaveWorkspace.encryptedDescription": "나간 후에는 기기에서 이 워크스페이스의 새 콘텐츠를 더 이상 복호화할 수 없습니다.",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "암호화된 워크스페이스에서 나가려면 워크스페이스 소유자나 관리자에게 암호화 설정에서 제거를 요청하세요.",
   "workspace.danger.title": "위험 구역",
   "workspace.delete": "삭제",
   "workspace.info.name": "워크스페이스 이름",

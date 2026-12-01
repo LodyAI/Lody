@@ -137,6 +137,15 @@ vi.mock('../src/components/mobile/mobile-home-screen', () => ({
         Delete history
       </button>
       <button onClick={() => props.onChatTogglePin?.('private-history', true)}>Pin history</button>
+      {props.onOnboardingConnectMachine ? (
+        <button
+          type="button"
+          data-testid="mobile-onboarding-connect"
+          onClick={props.onOnboardingConnectMachine}
+        >
+          Connect E2EE machine
+        </button>
+      ) : null}
     </>
   ),
 }));
@@ -917,4 +926,33 @@ it('omits Add machine in an E2EE workspace when the platform runtime lacks remot
   } finally {
     createMachinePairingSpy.mockRestore();
   }
+});
+
+it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboarding opens it', async () => {
+  mobile.enabled = true;
+  const e2eeRuntime = {
+    beginRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      command: 'lody join --mobile-e2ee',
+    }),
+    inspectRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      status: 'pending' as const,
+    }),
+    approveRemoteMachinePairing: async () => {},
+    cancelRemoteMachinePairing: async () => {},
+  } as unknown as E2eeWorkspaceRuntime;
+
+  await renderLanding(undefined, 'chat', undefined, e2eeRuntime);
+  const connectButton = container.querySelector<HTMLButtonElement>(
+    '[data-testid="mobile-onboarding-connect"]'
+  );
+  expect(connectButton).not.toBeNull();
+  await act(async () => connectButton!.click());
+
+  const dialog = document.querySelector<HTMLElement>(
+    '[data-testid="e2ee-remote-machine-pairing-dialog"]'
+  );
+  expect(dialog).not.toBeNull();
+  expect(dialog!.textContent).toContain('Remote machine pairing');
 });

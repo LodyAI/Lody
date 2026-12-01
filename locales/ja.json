@@ -4488,6 +4488,7 @@
   "workspace.danger.leaveWorkspace.successDescription": "ワークスペースから正常に退出しました",
   "workspace.danger.leaveWorkspace.title": "ワークスペースから退出",
   "workspace.danger.leaveWorkspace.encryptedDescription": "退出後は、お使いのデバイスでこのワークスペースの新しいコンテンツを復号できなくなります。",
+  "workspace.danger.leaveWorkspace.encryptedMemberGuidance": "暗号化ワークスペースから退出するには、ワークスペースのオーナーまたは管理者に暗号化設定から削除を依頼してください。",
   "workspace.danger.title": "危険な操作",
   "workspace.delete": "削除",
   "workspace.info.name": "ワークスペース名",
