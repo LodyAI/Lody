@@ -437,7 +437,7 @@ jobs:
             git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
             git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
             cd "${SELFHOST_DIR}"
-            corepack pnpm install --frozen-lockfile --prefer-offline
+            node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}"
             corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
             corepack pnpm --dir lody-oss/e2e exec playwright install --with-deps chromium
             xvfb-run -a corepack pnpm verify:release -- --only cloud
@@ -540,7 +540,7 @@ jobs:
             git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
             git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
             cd "${SELFHOST_DIR}"
-            corepack pnpm install --frozen-lockfile --prefer-offline
+            node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}"
             corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
             corepack pnpm verify:release -- --only e2e --shard "${SHARD_INDEX}/${SHARD_TOTAL}"
           ) >"${SELFHOST_LOG}" 2>&1
@@ -612,7 +612,8 @@ jobs:
             git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
             git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
             cd "${SELFHOST_DIR}"
-            corepack pnpm --filter '{.}' --filter '{./lody-oss/apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+            node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}" -- \
+              --filter '{.}' --filter '{./lody-oss/apps/mobile-capacitor}...' --fail-if-no-match
             node local-stack/scripts/test-mobile-ios-auth-smoke.mjs \
               --build-web-only \
               --web-out-dir "${RUNNER_TEMP}/selfhost-mobile-web"
@@ -764,7 +765,7 @@ jobs:
             git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
             git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
             cd "${SELFHOST_DIR}"
-            corepack pnpm install --frozen-lockfile --prefer-offline
+            node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}"
             corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
             if [[ "${COCOAPODS_CACHE_HIT:-}" != "true" ]]; then
               node "${SELFHOST_DIR}/lody-oss/apps/mobile-capacitor/scripts/cap-sync-ios.mjs" --update-only --restore-podfiles
