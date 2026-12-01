@@ -12,6 +12,7 @@ export type LiveActivityAgentLogoKind =
   | 'mimo'
   | 'minimax'
   | 'glm'
+  | 'antigravity'
   | 'agent';
 
 export type LiveActivityConversationItem = {
@@ -170,6 +171,7 @@ function resolveAgentLogoText(
   if (session.cliType === 'builtin' && session.agentType === 'codex') return 'CX';
   if (session.cliType === 'builtin' && session.agentType === 'claude') return 'CC';
   if (session.cliType === 'registry' && session.agentType === 'claude-p') return 'IC';
+  if (session.agentType === 'antigravity') return 'AG';
 
   const source =
     normalizeText(agentConfig?.name) ||
@@ -201,6 +203,7 @@ function resolveAgentLogoKind(
   if (session.cliType === 'builtin' && session.agentType === 'codex') return 'codex';
   if (session.cliType === 'builtin' && session.agentType === 'claude') return 'claude';
   if (session.cliType === 'registry' && session.agentType === 'claude-p') return 'claude';
+  if (session.agentType === 'antigravity') return 'antigravity';
   return 'agent';
 }
 
