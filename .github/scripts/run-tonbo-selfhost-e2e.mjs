@@ -16,20 +16,29 @@ export function buildProcessRequest({
   shardIndex = '1',
   shardTotal = '3',
   suiteLabel,
+  selfhostE2eEnabled,
+  checkElectronChangelog,
   lodyE2eRetry,
+  lodyAuthUrl,
+  lodyAuthSiteUrl,
+  lodyServerUrl,
+  siteUrl,
+  electronUpdateUrl,
   runId,
   serverUrl,
   repository,
   feishuWebhookUrl,
   feishuWebhookSecret,
-  timeoutSeconds = 3300,
+  timeoutSeconds,
 }) {
   if (!/^[0-9a-f]{40}$/iu.test(candidateSha || '')) {
     throw new Error('CANDIDATE_SHA must be a 40-char git commit SHA');
   }
-  if (mode !== 'e2e' && mode !== 'cloud') {
-    throw new Error(`SELFHOST_MODE must be "e2e" or "cloud" (got ${mode})`);
+  if (mode !== 'e2e' && mode !== 'cloud' && mode !== 'full-gate') {
+    throw new Error(`SELFHOST_MODE must be "e2e", "cloud", or "full-gate" (got ${mode})`);
   }
+  const isFullGate = mode === 'full-gate';
+  const effectiveTimeout = timeoutSeconds ?? (isFullGate ? 5100 : 3300);
   const env = {
     CANDIDATE_SHA: candidateSha,
     SELFHOST_MODE: mode,
@@ -37,9 +46,24 @@ export function buildProcessRequest({
     SHARD_TOTAL: String(shardTotal),
     SELFHOST_SUITE_LABEL:
       suiteLabel ||
-      (mode === 'cloud' ? 'selfhost-cloud' : `selfhost-e2e-${shardIndex}of${shardTotal}`),
+      (isFullGate
+        ? 'linux-gate'
+        : mode === 'cloud'
+          ? 'selfhost-cloud'
+          : `selfhost-e2e-${shardIndex}of${shardTotal}`),
     LODY_LORO_STREAMS_WS_ENABLED: '1',
+    ...(selfhostE2eEnabled !== undefined
+      ? { SELFHOST_E2E_ENABLED: String(selfhostE2eEnabled) }
+      : {}),
+    ...(checkElectronChangelog !== undefined
+      ? { CHECK_ELECTRON_CHANGELOG: String(checkElectronChangelog) }
+      : {}),
     ...(lodyE2eRetry ? { LODY_E2E_RETRY: String(lodyE2eRetry) } : {}),
+    ...(lodyAuthUrl ? { LODY_AUTH_URL: String(lodyAuthUrl) } : {}),
+    ...(lodyAuthSiteUrl ? { LODY_AUTH_SITE_URL: String(lodyAuthSiteUrl) } : {}),
+    ...(lodyServerUrl ? { LODY_SERVER_URL: String(lodyServerUrl) } : {}),
+    ...(siteUrl ? { SITE_URL: String(siteUrl) } : {}),
+    ...(electronUpdateUrl ? { ELECTRON_UPDATE_URL: String(electronUpdateUrl) } : {}),
     ...(runId ? { GITHUB_RUN_ID: String(runId) } : {}),
     ...(serverUrl ? { GITHUB_SERVER_URL: String(serverUrl) } : {}),
     ...(repository ? { GITHUB_REPOSITORY: String(repository) } : {}),
@@ -47,9 +71,9 @@ export function buildProcessRequest({
     ...(feishuWebhookSecret ? { FEISHU_ALERT_WEBHOOK_SECRET: String(feishuWebhookSecret) } : {}),
   };
   return {
-    command: ['/workspace/run-selfhost-e2e.sh'],
+    command: [isFullGate ? '/workspace/run-linux-gate.sh' : '/workspace/run-selfhost-e2e.sh'],
     cwd: '/workspace',
-    timeout_seconds: timeoutSeconds,
+    timeout_seconds: effectiveTimeout,
     env,
   };
 }
@@ -79,7 +103,9 @@ async function waitForIdleMachineSlot({
       (proc) =>
         proc?.state === 'running' &&
         Array.isArray(proc?.argv_preview) &&
-        proc.argv_preview[0] === commandPath
+        (proc.argv_preview[0] === commandPath ||
+          proc.argv_preview[0] === '/workspace/run-selfhost-e2e.sh' ||
+          proc.argv_preview[0] === '/workspace/run-linux-gate.sh')
     );
     if (!busy) return;
     if (!announced) {
@@ -114,6 +140,30 @@ export async function runTonboSelfhostE2e({
 
   let processId = null;
   let record = null;
+  let outputOffset = 0;
+  let pendingLine = '';
+
+  const drainOutput = async (maxPages) => {
+    for (let page = 0; page < maxPages; page++) {
+      const outRes = await fetchImpl(
+        `${baseUrl}/processes/${encodeURIComponent(processId)}/output?offset=${outputOffset}`,
+        { headers: authHeaders }
+      );
+      if (!outRes.ok) break;
+      const chunk = await outRes.text();
+      if (chunk.length > 0) {
+        const combined = pendingLine + chunk;
+        const parts = combined.split(/\r?\n/u);
+        pendingLine = parts.pop() ?? '';
+        for (const line of filterPublicOutputLines(parts.join('\n'))) {
+          log(line);
+        }
+      }
+      const nextOffset = Number(outRes.headers.get('tonbo-output-next-offset') ?? NaN);
+      if (!Number.isFinite(nextOffset) || nextOffset <= outputOffset || chunk.length === 0) break;
+      outputOffset = nextOffset;
+    }
+  };
 
   for (let attempt = 0; attempt < maxStartAttempts; attempt++) {
     await waitForIdleMachineSlot({
@@ -157,6 +207,8 @@ export async function runTonboSelfhostE2e({
     if (!processId || typeof processId !== 'string') {
       throw new Error('Tonbo process start returned no process id');
     }
+    outputOffset = 0;
+    pendingLine = '';
     log(`[tonbo-e2e] started machine=${machine} process=${processId}`);
 
     record = null;
@@ -169,6 +221,7 @@ export async function runTonboSelfhostE2e({
         record = payload?.data ?? payload;
         if (record?.state === 'ended') break;
       }
+      await drainOutput(4);
       await sleepImpl(pollIntervalMs);
     }
 
@@ -190,23 +243,11 @@ export async function runTonboSelfhostE2e({
     break;
   }
 
-  let outputText = '';
-  let offset = 0;
-  for (let page = 0; page < 16; page++) {
-    const outRes = await fetchImpl(
-      `${baseUrl}/processes/${encodeURIComponent(processId)}/output?offset=${offset}`,
-      { headers: authHeaders }
-    );
-    if (!outRes.ok) break;
-    const chunk = await outRes.text();
-    outputText += chunk;
-    const nextOffset = Number(outRes.headers.get('tonbo-output-next-offset') ?? NaN);
-    if (!Number.isFinite(nextOffset) || nextOffset <= offset || chunk.length === 0) break;
-    offset = nextOffset;
-  }
-
-  for (const line of filterPublicOutputLines(outputText)) {
-    log(line);
+  await drainOutput(16);
+  if (pendingLine) {
+    for (const line of filterPublicOutputLines(pendingLine)) {
+      log(line);
+    }
   }
 
   const reason = record?.end?.reason ?? 'unknown';
@@ -234,9 +275,11 @@ async function main() {
   const runId = process.env.GITHUB_RUN_ID?.trim() || `local-${Date.now()}`;
   const attempt = process.env.GITHUB_RUN_ATTEMPT?.trim() || '1';
   const idempotencyKey =
-    mode === 'cloud'
-      ? `lody-cloud-${runId}-${attempt}`
-      : `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
+    mode === 'full-gate'
+      ? `lody-linux-gate-${runId}-${attempt}`
+      : mode === 'cloud'
+        ? `lody-cloud-${runId}-${attempt}`
+        : `lody-e2e-${runId}-${attempt}-s${shardIndex}of${shardTotal}`;
 
   const requestBody = buildProcessRequest({
     candidateSha,
@@ -244,7 +287,14 @@ async function main() {
     shardIndex,
     shardTotal,
     suiteLabel: process.env.SELFHOST_SUITE_LABEL?.trim(),
+    selfhostE2eEnabled: process.env.SELFHOST_E2E_ENABLED?.trim(),
+    checkElectronChangelog: process.env.CHECK_ELECTRON_CHANGELOG?.trim(),
     lodyE2eRetry: process.env.LODY_E2E_RETRY?.trim(),
+    lodyAuthUrl: process.env.LODY_AUTH_URL?.trim(),
+    lodyAuthSiteUrl: process.env.LODY_AUTH_SITE_URL?.trim(),
+    lodyServerUrl: process.env.LODY_SERVER_URL?.trim(),
+    siteUrl: process.env.SITE_URL?.trim(),
+    electronUpdateUrl: process.env.ELECTRON_UPDATE_URL?.trim(),
     runId: process.env.GITHUB_RUN_ID,
     serverUrl: process.env.GITHUB_SERVER_URL,
     repository: process.env.GITHUB_REPOSITORY,
@@ -258,6 +308,7 @@ async function main() {
     apiKey,
     idempotencyKey,
     requestBody,
+    maxWaitMs: (requestBody.timeout_seconds + 180) * 1000,
   });
   if (!result.ok) process.exit(1);
 }

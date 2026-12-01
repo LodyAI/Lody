@@ -47,6 +47,18 @@ test('buildProcessRequest validates 40-char SHA and sets deterministic command',
   assert.equal(cloudBody.env.SELFHOST_SUITE_LABEL, 'selfhost-cloud');
   assert.equal(cloudBody.env.LODY_E2E_RETRY, '1');
 
+  const fullGateBody = buildProcessRequest({
+    candidateSha: 'a'.repeat(40),
+    mode: 'full-gate',
+    selfhostE2eEnabled: 'true',
+    checkElectronChangelog: 'true',
+  });
+  assert.deepEqual(fullGateBody.command, ['/workspace/run-linux-gate.sh']);
+  assert.equal(fullGateBody.timeout_seconds, 5100);
+  assert.equal(fullGateBody.env.SELFHOST_MODE, 'full-gate');
+  assert.equal(fullGateBody.env.SELFHOST_E2E_ENABLED, 'true');
+  assert.equal(fullGateBody.env.CHECK_ELECTRON_CHANGELOG, 'true');
+
   assert.throws(
     () => buildProcessRequest({ candidateSha: 'a'.repeat(40), mode: 'invalid' }),
     /SELFHOST_MODE/
