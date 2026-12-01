@@ -227,6 +227,7 @@ export function createConversationViewFromReader(
   let cursorAddressed = false;
   let cursorDirectoryEntries: SessionDirectoryRow[] = [];
   let rebasePending = false;
+  let rebaseEpoch = 0;
   let absoluteStart = 0;
   let pageTotalCount = 0;
   let olderCursor: string | null = null;
@@ -337,6 +338,7 @@ export function createConversationViewFromReader(
    */
   const dirtyIds = new Set<string>();
   let flushRunning = false;
+  let activeFlushPromise: Promise<void> | undefined;
   let flushRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let flushRetryPending = false;
   let flushRetryDelayMs = 50;
@@ -1036,6 +1038,8 @@ export function createConversationViewFromReader(
     pageOptions: {
       readonly refreshSurvivors?: boolean;
       readonly expectedStructureEpoch?: number;
+      readonly rebasing?: boolean;
+      readonly rebaseEpochAtStart?: number;
     } = {}
   ): Promise<boolean> => {
     if (
@@ -1065,33 +1069,36 @@ export function createConversationViewFromReader(
       nextIds.push(row.id);
     }
 
+    const resolvedNextCursor = nextHasMoreOlder ? nextOlderCursor : null;
     const structureChanged =
       previousIds.length !== nextIds.length ||
       previousIds.some((id, index) => id !== nextIds[index]) ||
-      hasMoreOlder !== (nextHasMoreOlder && nextOlderCursor !== null);
+      hasMoreOlder !== (nextHasMoreOlder && resolvedNextCursor !== null) ||
+      olderCursor !== resolvedNextCursor;
     const structuralSignal =
-      structureChanged || !directoryInitialized || pageOptions.refreshSurvivors === true;
+      structureChanged || !directoryInitialized || pageOptions.rebasing === true || rebasePending;
 
-    let structureFrom = nextIds.length;
     const minLen = Math.min(previousIds.length, nextIds.length);
+    let structureFrom = minLen;
     for (let i = 0; i < minLen; i += 1) {
       if (previousIds[i] !== nextIds[i]) {
         structureFrom = i;
         break;
       }
     }
-    if (structureFrom === nextIds.length && previousIds.length !== nextIds.length) {
-      structureFrom = minLen;
+    if (structureFrom === nextIds.length && previousIds.length === nextIds.length) {
+      structureFrom = 0;
     }
-    if (structureFrom === nextIds.length) structureFrom = 0;
 
     const touchedSurvivors: string[] = [];
+    const changedIds: string[] = [];
     for (let index = 0; index < nextRows.length; index += 1) {
       const row = nextRows[index]!;
       const old = previousById.get(row.id);
       const refresh = pageOptions.refreshSurvivors === true && old !== undefined;
       if (rowChanged(old, row) || refresh) {
         bumpTurn(row.id);
+        changedIds.push(row.id);
         if (hydrated.has(row.id)) touchedSurvivors.push(row.id);
         else row.summary = undefined;
       }
@@ -1108,9 +1115,14 @@ export function createConversationViewFromReader(
     ids = nextIds;
     directoryInitialized = true;
     absoluteStart = 0;
-    olderCursor = nextHasMoreOlder ? nextOlderCursor : null;
+    olderCursor = resolvedNextCursor;
     hasMoreOlder = nextHasMoreOlder && olderCursor !== null;
-    rebasePending = false;
+    if (
+      pageOptions.rebaseEpochAtStart === undefined ||
+      rebaseEpoch === pageOptions.rebaseEpochAtStart
+    ) {
+      rebasePending = false;
+    }
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
@@ -1126,14 +1138,29 @@ export function createConversationViewFromReader(
     if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
     if (disposed) return false;
-    if (structuralSignal) structuralFlushing = false;
+    const touchedSet = new Set(touchedSurvivors);
+    const preStructureEvictedChanges =
+      structuralSignal && structureFrom > 0
+        ? changedIds.filter((id) => {
+            const pos = indexById.get(id);
+            return pos !== undefined && pos < structureFrom && !touchedSet.has(id);
+          })
+        : [];
+    if (structuralSignal || pageOptions.refreshSurvivors === true) structuralFlushing = false;
     bump();
+    if (preStructureEvictedChanges.length > 0) {
+      emit({
+        kind: 'changed',
+        ids: preStructureEvictedChanges,
+        indexIds: nextIds,
+      });
+    }
     emit(
       structuralSignal
         ? { kind: 'structure', from: structureFrom, to: ids.length }
         : {
             kind: 'changed',
-            ids: touchedSurvivors,
+            ids: changedIds,
             indexIds: nextIds,
           }
     );
@@ -1327,8 +1354,10 @@ export function createConversationViewFromReader(
       const structureBefore = structureEpoch;
       try {
         if (cursorAddressed) {
+          const rebasing = rebasePending;
+          const rebaseEpochAtStart = rebaseEpoch;
           const retainedCount = cursorDirectoryEntries.length;
-          const targetCount = rebasePending
+          const targetCount = rebasing
             ? DIRECTORY_PAGE_SIZE
             : Math.max(DIRECTORY_PAGE_SIZE, retainedCount);
           const firstLimit = Math.min(targetCount, SESSION_HISTORY_READ_MAX_PAGE);
@@ -1341,7 +1370,7 @@ export function createConversationViewFromReader(
           }
           if (isPositionalPage(latest)) {
             cursorAddressed = false;
-            rebasePending = false;
+            if (rebaseEpoch === rebaseEpochAtStart) rebasePending = false;
             const applied = await applyPagedWindow(latest, {
               refreshSurvivors: true,
               clearFrom: Math.max(0, from),
@@ -1354,8 +1383,16 @@ export function createConversationViewFromReader(
           let collectedCount = latest.rows.length;
           let nextHasMore = latest.hasMoreOlder;
           let nextCursor = latest.cursor;
-          while (!rebasePending && nextHasMore && nextCursor && collectedCount < targetCount) {
-            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, targetCount - collectedCount);
+          let desiredCount = targetCount;
+          if (!rebasing && ids.length > 0 && latest.rows.length > 0) {
+            const latestFirstId = rowFromDirectory(latest.rows[0]!, 0).id;
+            const overlapIndex = ids.indexOf(latestFirstId);
+            if (overlapIndex > 0) {
+              desiredCount = Math.max(desiredCount, latest.rows.length + overlapIndex);
+            }
+          }
+          while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
+            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount);
             const older = await pagedReader.readOlder(nextCursor, remaining);
             validatePage(older);
             if (disposed) return;
@@ -1377,6 +1414,8 @@ export function createConversationViewFromReader(
           const applied = await applyCursorWindow(mergedEntries, nextHasMore, nextCursor, {
             refreshSurvivors: true,
             expectedStructureEpoch: structureBefore,
+            rebasing,
+            rebaseEpochAtStart,
           });
           if (applied) noteFlushSuccess();
           return;
@@ -1550,31 +1589,36 @@ export function createConversationViewFromReader(
     noteFlushSuccess();
   };
 
-  const flushDirty = async () => {
-    if (flushRunning) return;
+  const flushDirty = (): Promise<void> => {
+    if (flushRunning) return activeFlushPromise ?? Promise.resolve();
     flushRunning = true;
-    try {
-      while (dirtyFrom <= dirtyTo || dirtyIds.size > 0) {
-        if (disposed) break;
-        if (flushRetryPending) return;
-        if (dirtyFrom <= dirtyTo) {
-          const from = dirtyFrom;
-          const to = dirtyTo;
-          structuralFlushing = true;
-          dirtyFrom = Infinity;
-          dirtyTo = -1;
-          try {
-            await flushStructural(from, to);
-          } finally {
-            structuralFlushing = false;
+    const run = (async () => {
+      try {
+        while (dirtyFrom <= dirtyTo || dirtyIds.size > 0) {
+          if (disposed) break;
+          if (flushRetryPending) return;
+          if (dirtyFrom <= dirtyTo) {
+            const from = dirtyFrom;
+            const to = dirtyTo;
+            structuralFlushing = true;
+            dirtyFrom = Infinity;
+            dirtyTo = -1;
+            try {
+              await flushStructural(from, to);
+            } finally {
+              structuralFlushing = false;
+            }
+            continue;
           }
-          continue;
+          await flushContent();
         }
-        await flushContent();
+      } finally {
+        flushRunning = false;
+        activeFlushPromise = undefined;
       }
-    } finally {
-      flushRunning = false;
-    }
+    })();
+    activeFlushPromise = run;
+    return run;
   };
 
   const onDataChange = (change: SessionDataChange) => {
@@ -1698,11 +1742,24 @@ export function createConversationViewFromReader(
   };
 
   const loadOlder = (limit = DIRECTORY_PAGE_SIZE): Promise<boolean> => {
-    if (!pagedReader || !hasMoreOlder || !olderCursor || disposed) return Promise.resolve(false);
+    if (!pagedReader || disposed) return Promise.resolve(false);
     if (olderPageRequest) return olderPageRequest;
-    const cursor = olderCursor;
-    const structureBefore = structureEpoch;
     const request = (async () => {
+      if (cursorAddressed) {
+        if (rebasePending && flushRetryPending) {
+          if (flushRetryTimer) clearTimeout(flushRetryTimer);
+          flushRetryTimer = undefined;
+          flushRetryPending = false;
+        }
+        while (!disposed && (structuralFlushing || dirtyFrom <= dirtyTo)) {
+          if (flushRetryPending) break;
+          await flushDirty();
+        }
+        if (rebasePending) return false;
+      }
+      if (!hasMoreOlder || !olderCursor || disposed) return false;
+      const cursor = olderCursor;
+      const structureBefore = structureEpoch;
       let page: SessionHistoryDirectoryPage;
       try {
         page = await pagedReader.readOlder(cursor, limit);
@@ -1712,6 +1769,7 @@ export function createConversationViewFromReader(
         // Rebase the loaded window and its cursor after a fork, expired cursor,
         // or recoverable read failure. Never recover by fetching the full prefix.
         rebasePending = true;
+        rebaseEpoch += 1;
         mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
         scheduleFlushRetry();
         throw error;
@@ -1719,7 +1777,38 @@ export function createConversationViewFromReader(
       if (disposed || structureEpoch !== structureBefore) return false;
       if (cursorAddressed || !isPositionalPage(page)) {
         cursorAddressed = true;
-        return applyCursorOlderPage(page, structureBefore);
+        const beforeCount = ids.length;
+        let currentCursor = cursor;
+        let applied = applyCursorOlderPage(page, structureBefore);
+        for (
+          let step = 0;
+          step < 7 &&
+          applied &&
+          ids.length === beforeCount &&
+          !disposed &&
+          hasMoreOlder &&
+          olderCursor &&
+          olderCursor !== currentCursor;
+          step += 1
+        ) {
+          currentCursor = olderCursor;
+          const nextEpoch = structureEpoch;
+          let nextPage: SessionHistoryDirectoryPage;
+          try {
+            nextPage = await pagedReader.readOlder(currentCursor, limit);
+            validatePage(nextPage);
+          } catch (error) {
+            if (disposed || structureEpoch !== nextEpoch) return ids.length > beforeCount;
+            rebasePending = true;
+            rebaseEpoch += 1;
+            mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+            scheduleFlushRetry();
+            throw error;
+          }
+          if (disposed || structureEpoch !== nextEpoch) return ids.length > beforeCount;
+          applied = applyCursorOlderPage(nextPage, nextEpoch) || applied;
+        }
+        return ids.length > beforeCount || !hasMoreOlder;
       }
       if (
         page.totalCount !== pageTotalCount ||

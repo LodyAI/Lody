@@ -8,6 +8,7 @@ import {
   LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenAuthError,
   RoostCloudHistoryRequestError,
+  RoostCloudHistoryTransportError,
   decodeRoostStreamItems,
   encodeRoostStreamItems,
   getLoroSessionHistoryStreamId,
@@ -63,16 +64,38 @@ function backwardHistoryPage(
 function sseControlStream(
   nextOffset: string,
   signal?: AbortSignal | null,
-  onCloseRegister?: (close: () => void) => void
+  onRegister?: (handle: {
+    close: () => void;
+    push: (body: Uint8Array, updatedOffset: string) => void;
+  }) => void,
+  initialBodies: readonly Uint8Array[] = []
 ): Response {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      let closed = false;
       const close = () => {
+        if (closed) return;
+        closed = true;
         try {
           controller.close();
         } catch {}
       };
-      onCloseRegister?.(close);
+      const push = (body: Uint8Array, updatedOffset: string) => {
+        if (closed) return;
+        try {
+          controller.enqueue(
+            encoder.encode(
+              `event: data\ndata: ${Buffer.from(body).toString('base64')}\n\nevent: control\ndata: ${JSON.stringify({ streamNextOffset: updatedOffset, upToDate: true })}\n\n`
+            )
+          );
+        } catch {}
+      };
+      onRegister?.({ close, push });
+      for (const body of initialBodies) {
+        controller.enqueue(
+          encoder.encode(`event: data\ndata: ${Buffer.from(body).toString('base64')}\n\n`)
+        );
+      }
       controller.enqueue(
         encoder.encode(
           `event: control\ndata: ${JSON.stringify({ streamNextOffset: nextOffset, upToDate: true })}\n\n`
@@ -87,7 +110,10 @@ function sseControlStream(
   });
   return new Response(stream, {
     status: 200,
-    headers: { 'content-type': 'text/event-stream' },
+    headers: {
+      'content-type': 'text/event-stream',
+      'stream-sse-data-encoding': 'base64',
+    },
   });
 }
 
@@ -107,7 +133,10 @@ function createMockRoostStreamsServer() {
   let postGate: Promise<void> | null = null;
   const backwardRequests: number[] = [];
   const postedBatches: Uint8Array[][] = [];
-  const sseClosers = new Set<() => void>();
+  const sseHandles = new Set<{
+    close: () => void;
+    push: (body: Uint8Array, updatedOffset: string) => void;
+  }>();
   let forwardReadCount = 0;
 
   const appendItems = (items: readonly Uint8Array[]) => {
@@ -121,6 +150,8 @@ function createMockRoostStreamsServer() {
       endOffset: totalBytes,
       body,
     });
+    const nextOffset = streamOffset(totalBytes);
+    for (const handle of sseHandles) handle.push(body, nextOffset);
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -230,9 +261,21 @@ function createMockRoostStreamsServer() {
     forwardReadCount += 1;
     const live = url.searchParams.get('live');
     if (live === 'sse') {
-      return sseControlStream(streamOffset(totalBytes), init?.signal, (close) => {
-        sseClosers.add(close);
-      });
+      const sseOffset = url.searchParams.get('offset');
+      const requestedSse =
+        sseOffset && sseOffset !== 'now' && sseOffset !== '-1' ? Number(sseOffset) : totalBytes;
+      const initialBodies =
+        sseOffset && sseOffset !== 'now'
+          ? chunks.filter((chunk) => chunk.startOffset >= requestedSse).map((chunk) => chunk.body)
+          : [];
+      return sseControlStream(
+        streamOffset(totalBytes),
+        init?.signal,
+        (handle) => {
+          sseHandles.add(handle);
+        },
+        initialBodies
+      );
     }
 
     const offsetParam = url.searchParams.get('offset');
@@ -273,13 +316,12 @@ function createMockRoostStreamsServer() {
       postGate = gate;
     },
     closeSseStreams() {
-      for (const close of sseClosers) close();
-      sseClosers.clear();
+      for (const handle of sseHandles) handle.close();
+      sseHandles.clear();
     },
   };
 }
 
-/** Deterministic in-memory Web Locks implementation with FIFO grant and AbortSignal support. */
 function createFakeLockManager() {
   const queues = new Map<
     string,
@@ -568,11 +610,8 @@ describe('createRoostHistoryReplica (M4)', () => {
           fileDiff: [],
         }),
       });
-      // Chunk 0 contains ONLY seq 0 (the header/creation frame).
       server.appendItems(await pullChunk());
 
-      // Chunk 1 contains seq 1 (appendText) and seq 2 (seal), plus 40 newer sealed turns so
-      // visible count reaches PAGE_SIZE even before the split turn becomes visible.
       await history.append(created.turnId, 1n, [
         {
           kind: 'appendText',
@@ -616,7 +655,6 @@ describe('createRoostHistoryReplica (M4)', () => {
 
     try {
       await replica.prepareLatestWindow();
-      // Even though chunk 1 already had 40 visible primaries, the seq 0 gap forced fetching chunk 0.
       expect(server.backwardRequests).toEqual([1, 0]);
       const read = await replica.history.readTurn('assistant-split');
       expect(read).toMatchObject({
@@ -823,26 +861,22 @@ describe('createRoostHistoryReplica (M4)', () => {
     const tabA = makeTab();
     const tabB = makeTab();
     try {
-      // Tab A wins the lock and runs initial tail-join (chunks 2 and 1).
       await tabA.prepareLatestWindow();
       expect(server.backwardRequests).toEqual([2, 1]);
       const forwardAfterA = server.forwardReadCount;
 
-      // Tab B is follower: reuses initialized IDB state without running a duplicate Streams join.
       await tabB.prepareLatestWindow();
       expect(server.forwardReadCount).toBe(forwardAfterA);
       const latestFromB = await tabB.history.readLatestDirectoryPage!(40);
       expect(latestFromB.rows).toHaveLength(40);
       expect(latestFromB.hasMoreOlder).toBe(true);
 
-      // Follower delegates older page read to leader over BroadcastChannel.
       const olderFromB = await tabB.history.readOlderDirectoryPage!(latestFromB.cursor!, 20);
       expect(olderFromB.rows).toHaveLength(5);
       expect(olderFromB.rows[0]!.turnId).toBe('tab-turn-00');
       expect(olderFromB.hasMoreOlder).toBe(false);
       expect(server.backwardRequests).toEqual([2, 1, 0]);
 
-      // Follower writes directly to IDB and gets upload ACK via leader.
       const followerTurn = makeUserTurn('follower-u-1', 'written on tab B', 10);
       const acceptedB = await tabB.acceptUserTurn(followerTurn);
       expect(await acceptedB.waitForUploadAck(5_000)).toBe(true);
@@ -853,7 +887,6 @@ describe('createRoostHistoryReplica (M4)', () => {
       const postsBeforeFailover = server.postedBatches.length;
       expect(postsBeforeFailover).toBeGreaterThan(0);
 
-      // Dispose Tab A -> Web Lock releases -> Tab B promotes to leader and uploads directly.
       tabA.dispose();
       const postFailoverTurn = makeUserTurn('promoted-u-2', 'after failover', 11);
       const acceptedPromoted = await tabB.acceptUserTurn(postFailoverTurn);
@@ -1025,8 +1058,15 @@ describe('createRoostHistoryReplica (M4)', () => {
     try {
       await roReplica.prepareLatestWindow();
       const accepted = await roReplica.acceptUserTurn(makeUserTurn('u-ro-write', 'blocked write', 1));
-      expect(await accepted.waitForUploadAck(200)).toBe(false);
-      expect(roReplica.syncStatus().phase).not.toBe('refused');
+      await expect(accepted.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
+      expect(roReplica.syncStatus()).toMatchObject({
+        phase: 'ready',
+        httpStatus: 403,
+        writeBlocked: true,
+      });
+      await expect(
+        roReplica.acceptUserTurn(makeUserTurn('u-ro-write-2', 'blocked write 2', 2))
+      ).rejects.toMatchObject({ status: 403 });
       expect(await roReplica.history.readTurn('ro-turn')).toMatchObject({ state: 'ready' });
     } finally {
       roReplica.dispose();
@@ -1198,9 +1238,13 @@ describe('createRoostHistoryReplica (M4)', () => {
       ).rejects.toBeInstanceOf(StoreError);
 
       const writeRes = await leader.acceptUserTurn(makeUserTurn('u-ro-r2', 'blocked', 3));
-      expect(await writeRes.waitForUploadAck(150)).toBe(false);
+      await expect(writeRes.waitForUploadAck(150)).rejects.toMatchObject({ status: 403 });
       await vi.waitFor(() => {
-        expect(leader.syncStatus()).toMatchObject({ phase: 'ready', httpStatus: 403 });
+        expect(leader.syncStatus()).toMatchObject({
+          phase: 'ready',
+          httpStatus: 403,
+          writeBlocked: true,
+        });
       });
 
       roThenRevoke.setRefuseStatus(401);
@@ -1320,6 +1364,270 @@ describe('createRoostHistoryReplica (M4)', () => {
       });
     } finally {
       coldReplica.dispose();
+    }
+  });
+
+  it(
+    'suspends sync on sign-out, enforces cold-read refusal and backfill, and emits changed for live streaming edits',
+    { timeout: 15_000 },
+    async () => {
+    const workspaceId = 'ws-r4' as WorkspaceId;
+    const sessionId = 'sess-r4' as SessionId;
+    const server = createMockRoostStreamsServer();
+    let streamTurnId!: Uint8Array;
+    let streamHistory!: LodyHistory;
+    let pullStreamChunk!: () => Promise<Uint8Array[]>;
+    const producerIdb = new IDBFactory();
+    Object.assign(globalThis, { indexedDB: producerIdb, IDBKeyRange });
+    let clock = 1_700_000_000_000n;
+    const producerStorage = await IndexedDbStorage.open('producer-r4-stream');
+    const producerStore = new Store(producerStorage, () => true, {
+      clock: () => {
+        clock += 10n;
+        return clock;
+      },
+      randomBytes: () => globalThis.crypto.getRandomValues(new Uint8Array(16)),
+    });
+    const producerExplicit = new ExplicitSync(producerStorage);
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const producerStream = producerStore.stream(physicalStreamId);
+    const producerIdentity = Identity.fromSeed(new Uint8Array(32).fill(41));
+    streamHistory = new LodyHistory(producerStream, producerIdentity);
+    const producerScope = logicalWorkScope(new Uint8Array(16).fill(41), physicalStreamId);
+    pullStreamChunk = async () => {
+      const items: Uint8Array[] = [];
+      for (;;) {
+        const pulled = await producerExplicit.pullPendingBatch(producerStream, producerScope, {
+          maxBytes: 1024 * 1024,
+          partial: true,
+        });
+        if (!pulled || pulled.items.length === 0) break;
+        items.push(...pulled.items);
+        await producerExplicit.confirmPendingBatch(producerScope, pulled.receipt);
+      }
+      return items;
+    };
+    try {
+      for (let i = 0; i < 45; i += 1) {
+        await streamHistory.accept(
+          {
+            kind: 'message',
+            businessId: `r4-turn-${String(i).padStart(2, '0')}`,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(
+              makeUserTurn(`r4-turn-${String(i).padStart(2, '0')}`, `msg-${i}`, i)
+            ),
+          },
+          { seal: true }
+        );
+        if (i === 19 || i === 44) server.appendItems(await pullStreamChunk());
+      }
+      const createdAssistant = await streamHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'r4-stream-assistant',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'r4-stream-assistant',
+            role: 'assistant',
+            timestamp: '2026-11-01T00:10:00.000Z',
+            finished: false,
+            items: [{ type: 'text', text: 'hello' }],
+            fileDiff: [],
+          }),
+        },
+        { seal: false }
+      );
+      streamTurnId = createdAssistant.turnId;
+      server.appendItems(await pullStreamChunk());
+
+      const sharedIdb = new IDBFactory();
+      const fakeLocks = createFakeLockManager();
+      Object.assign(globalThis, { indexedDB: sharedIdb, IDBKeyRange });
+      vi.stubGlobal('navigator', { locks: fakeLocks });
+
+      let allowed = true;
+      let grantCalls = 0;
+      const replica = createRoostHistoryReplica({
+        workspaceId,
+        sessionId,
+        dbName: 'lody-roost-replica-v2:r4-main',
+        deviceSeed: new Uint8Array(32).fill(42),
+        webSocketEnabled: false,
+        isSyncAllowed: () => allowed,
+        fetch: server.fetch,
+        resolveStreamsTransport: async () => {
+          grantCalls += 1;
+          return { gatewayBaseUrl: BASE_URL, token: 'tok-r4' };
+        },
+      });
+      const events: { kind: string; ids?: readonly string[] }[] = [];
+      let obs: ReturnType<typeof replica.history.observe> | undefined;
+      try {
+        obs = replica.history.observe((change) => {
+          events.push({ kind: change.kind, ...(change.kind === 'changed' ? { ids: change.ids } : {}) });
+        });
+        await obs.initialPage!;
+        events.length = 0;
+
+        Object.assign(globalThis, { indexedDB: producerIdb, IDBKeyRange });
+        await streamHistory.append(streamTurnId, 1n, [
+          { kind: 'appendText', path: [{ key: 'items' }, { index: 0n }, { key: 'text' }], text: ' world' },
+        ]);
+        const editFrames = await pullStreamChunk();
+        Object.assign(globalThis, { indexedDB: sharedIdb, IDBKeyRange });
+        server.appendItems(editFrames);
+        server.closeSseStreams();
+        replica.refresh();
+        await vi.waitFor(() => {
+          expect(events.some((e) => e.kind === 'changed' && e.ids?.includes('r4-stream-assistant'))).toBe(
+            true
+          );
+        });
+        expect(events.some((e) => e.kind === 'structure')).toBe(false);
+
+        allowed = false;
+        await replica.suspendSync();
+        expect(replica.syncStatus().phase).toBe('idle');
+        const callsAfterSuspend = grantCalls;
+        replica.refresh();
+        await expect(replica.prepareLatestWindow()).rejects.toBeInstanceOf(
+          RoostCloudHistoryTransportError
+        );
+        await expect(
+          replica.acceptUserTurn(makeUserTurn('signed-out-u1', 'blocked', 1))
+        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        expect(grantCalls).toBe(callsAfterSuspend);
+
+        allowed = true;
+        await replica.prepareLatestWindow();
+        expect(replica.syncStatus().phase).toBe('ready');
+
+        let transient503 = false;
+        const serverRo = createMockRoostStreamsServer();
+        serverRo.setReadOnlyPosts(true);
+        const roFetch: typeof fetch = async (input, init) => {
+          if (transient503 && (!init?.method || init.method === 'GET')) {
+            return new Response('unavailable', { status: 503 });
+          }
+          return serverRo.fetch(input, init);
+        };
+        let followerAllowed = true;
+        const leaderRo = createRoostHistoryReplica({
+          workspaceId: 'ws-r4-wb' as WorkspaceId,
+          sessionId: 'sess-r4-wb' as SessionId,
+          dbName: 'lody-roost-replica-v2:r4-wb',
+          deviceSeed: new Uint8Array(32).fill(44),
+          webSocketEnabled: false,
+          fetch: roFetch,
+          resolveStreamsTransport: async () => ({ gatewayBaseUrl: BASE_URL, token: 'tok-wb' }),
+        });
+        const followerRo = createRoostHistoryReplica({
+          workspaceId: 'ws-r4-wb' as WorkspaceId,
+          sessionId: 'sess-r4-wb' as SessionId,
+          dbName: 'lody-roost-replica-v2:r4-wb',
+          deviceSeed: new Uint8Array(32).fill(45),
+          webSocketEnabled: false,
+          isSyncAllowed: () => followerAllowed,
+          fetch: roFetch,
+          resolveStreamsTransport: async () => ({ gatewayBaseUrl: BASE_URL, token: 'tok-wb' }),
+        });
+        try {
+          await Promise.all([leaderRo.prepareLatestWindow(), followerRo.prepareLatestWindow()]);
+          const wbTurn = makeUserTurn('wb-u1', 'blocked', 1);
+          const wbWrite = await leaderRo.acceptUserTurn(wbTurn);
+          await expect(wbWrite.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
+          expect(leaderRo.syncStatus()).toMatchObject({ writeBlocked: true, httpStatus: 403 });
+          await expect(leaderRo.lookupUserTurn(wbTurn)).rejects.toMatchObject({ status: 403 });
+
+          transient503 = true;
+          serverRo.closeSseStreams();
+          leaderRo.refresh();
+          await vi.waitFor(() => {
+            expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+          });
+          transient503 = false;
+
+          followerAllowed = false;
+          await followerRo.suspendSync();
+          expect(followerRo.syncStatus().phase).toBe('idle');
+          serverRo.closeSseStreams();
+          leaderRo.refresh();
+          await vi.waitFor(() => {
+            expect(leaderRo.syncStatus().phase).toBe('ready');
+          });
+          expect(followerRo.syncStatus().phase).toBe('idle');
+          expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+
+          serverRo.setReadOnlyPosts(false);
+          expect(await leaderRo.lookupUserTurn(wbTurn)).toMatchObject({
+            status: 'accepted',
+            turnId: wbTurn.id,
+            active: true,
+          });
+          expect(leaderRo.syncStatus().writeBlocked).toBeUndefined();
+          const recoveredTurn = makeUserTurn('wb-u2', 'recovered', 2);
+          const recoveredWrite = await leaderRo.acceptUserTurn(recoveredTurn);
+          expect(await recoveredWrite.waitForUploadAck(2_000)).toBe(true);
+        } finally {
+          leaderRo.dispose();
+          followerRo.dispose();
+        }
+      } finally {
+        obs?.unsubscribe();
+        replica.dispose();
+      }
+
+      const coldIdb = new IDBFactory();
+      Object.assign(globalThis, { indexedDB: coldIdb, IDBKeyRange });
+      const coldReader = createRoostHistoryReplica({
+        workspaceId,
+        sessionId,
+        dbName: 'lody-roost-replica-v2:r4-cold-read',
+        deviceSeed: new Uint8Array(32).fill(43),
+        disableWebLocks: true,
+        webSocketEnabled: false,
+        fetch: server.fetch,
+        resolveStreamsTransport: async () => ({ gatewayBaseUrl: BASE_URL, token: 'tok-r4-cold' }),
+      });
+      try {
+        expect(await coldReader.history.readTurn('r4-turn-00')).toMatchObject({
+          state: 'ready',
+          turn: { id: 'r4-turn-00' },
+        });
+        expect(await coldReader.history.count()).toBe(46);
+      } finally {
+        coldReader.dispose();
+      }
+
+      server.setRefuseStatus(403);
+      const revokedCold = createRoostHistoryReplica({
+        workspaceId,
+        sessionId,
+        dbName: 'lody-roost-replica-v2:r4-cold-read',
+        deviceSeed: new Uint8Array(32).fill(43),
+        disableWebLocks: true,
+        webSocketEnabled: false,
+        fetch: server.fetch,
+        resolveStreamsTransport: async () => ({ gatewayBaseUrl: BASE_URL, token: 'tok-revoked' }),
+      });
+      try {
+        await expect(revokedCold.history.readTurn('r4-turn-00')).rejects.toMatchObject({
+          status: 403,
+        });
+        await expect(revokedCold.history.count()).rejects.toMatchObject({ status: 403 });
+        await expect(
+          revokedCold.respondPermission('req-cold', { outcome: 'cancelled' })
+        ).rejects.toMatchObject({ status: 403 });
+      } finally {
+        revokedCold.dispose();
+      }
+    } finally {
+      Object.assign(globalThis, { indexedDB: producerIdb, IDBKeyRange });
+      await producerStore.close().catch(() => {});
+      await producerStorage.close().catch(() => {});
     }
   });
 });

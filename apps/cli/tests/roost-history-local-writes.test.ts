@@ -1260,6 +1260,151 @@ describe('local Roost release-candidate binding', () => {
       const afterSyncedInsert = (await backendA.readHistory()).map((entry) => entry.id);
       expect(afterSyncedInsert.slice(-2)).toEqual(['synced-notice-before', 'long-u-replacement']);
 
+      // 10. Multi-writer duplicate primaries deduplicate in paged directory reads and supersede all copies on remove-turn.
+      const dupPrimaryTurn: SessionHistoryInput = {
+        id: 'dup-primary-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:00.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'duplicate primary v1' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(dupPrimaryTurn);
+      const dupPrimaryB = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: dupPrimaryTurn.id,
+          segmentId: 'primary:peer-b',
+          parents: [],
+          content: fromApplicationJson({
+            ...dupPrimaryTurn,
+            items: [{ type: 'text', text: 'duplicate primary v2' }],
+          }),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([dupPrimaryB.turnId]));
+      await backendA.flushLocalWrites();
+      const dupPage = await backendA.history.readLatestDirectoryPage!(40);
+      expect(dupPage.rows.filter((row) => row.turnId === dupPrimaryTurn.id)).toHaveLength(1);
+      await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: dupPrimaryTurn.id });
+      expect(await backendA.readTurn(dupPrimaryTurn.id)).toEqual({ state: 'missing' });
+
+      // 11. inputAcceptance.lookup stays active after upsert-turn rewrites mutable status with same user content.
+      const statusRewriteUser: SessionHistoryInput = {
+        id: 'status-rewrite-user',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:10.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'keep my text' }],
+        fileDiff: [],
+      };
+      await backendA.inputAcceptance!.accept(statusRewriteUser);
+      await backendA.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: { ...statusRewriteUser, status: 'handled' },
+      });
+      expect(await backendA.inputAcceptance!.lookup(statusRewriteUser)).toMatchObject({
+        status: 'accepted',
+        turnId: statusRewriteUser.id,
+        active: true,
+      });
+
+      // 12. Repeated append -> remove -> append -> remove -> append with same id & content succeeds via segmentId disambiguation.
+      const repeatTurn: SessionHistoryInput = {
+        id: 'repeat-same-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:20.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'repeat identical body' }],
+        fileDiff: [],
+      };
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        await backendA.appendHistoryTurn(repeatTurn);
+        expect(await backendA.readTurn(repeatTurn.id)).toMatchObject({
+          state: 'ready',
+          turn: { id: repeatTurn.id, items: [{ type: 'text', text: 'repeat identical body' }] },
+        });
+        if (cycle < 2) {
+          await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: repeatTurn.id });
+          expect(await backendA.readTurn(repeatTurn.id)).toEqual({ state: 'missing' });
+        }
+      }
+
+      // 13. In-place upsert-turn replacing user content v1 -> v2 marks lookup(v1) inactive and rejects conflicting v2 identity.
+      const replacedV1: SessionHistoryInput = {
+        id: 'replaced-user-content',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:30.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'content-v1' }],
+        fileDiff: [],
+      };
+      const replacedV2: SessionHistoryInput = {
+        ...replacedV1,
+        items: [{ type: 'text', text: 'content-v2' }],
+      };
+      await backendA.inputAcceptance!.accept(replacedV1);
+      await backendA.applyHistoryAction({ kind: 'upsert-turn', turn: replacedV2 });
+      expect(await backendA.inputAcceptance!.lookup(replacedV1)).toMatchObject({
+        status: 'accepted',
+        turnId: replacedV1.id,
+        active: false,
+      });
+      await expect(backendA.inputAcceptance!.lookup(replacedV2)).rejects.toMatchObject({
+        code: 'conflict',
+      });
+
+      // 14. applyAgentBatch on a sealed assistant turn commits state segment and receipt atomically so replay does not duplicate text.
+      const sealedAgentTurn: SessionHistoryInput = {
+        id: 'sealed-agent-atomic',
+        role: 'assistant',
+        userTurnId: replacedV1.id,
+        timestamp: '2026-11-01T00:04:40.000Z',
+        finished: true,
+        items: [{ type: 'text', text: 'base' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(sealedAgentTurn);
+      await backendA.flushLocalWrites();
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: sealedAgentTurn.id,
+        operationIds: ['sealed-atomic-op-1'],
+        contents: [{ type: 'text', text: '+delta' }],
+      });
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: sealedAgentTurn.id,
+        operationIds: ['sealed-atomic-op-1'],
+        contents: [{ type: 'text', text: '+delta' }],
+      });
+      expect(await backendA.readTurn(sealedAgentTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: {
+          id: sealedAgentTurn.id,
+          items: [{ type: 'text', text: 'base+delta' }],
+        },
+      });
+
+      // 15. applyAgentBatch appending a new assistant turn with receipts records structural commitMetadata so readChanges exposes it.
+      const beforeAppendCheckpoint = await backendA.history.getCheckpoint!();
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: undefined,
+        operationIds: ['autonomous-append-op-1'],
+        contents: [{ type: 'text', text: 'autonomous-turn' }],
+      });
+      const changesAfterAppend = await backendA.history.readChanges!(beforeAppendCheckpoint);
+      expect(changesAfterAppend).toMatchObject({
+        state: 'ready',
+        structure: true,
+      });
+      if (changesAfterAppend.state === 'ready') {
+        expect(changesAfterAppend.from).toBeTypeOf('number');
+      }
+
       await doc.destroy({ preserveStatus: true });
     } finally {
       await ownerLease?.release();

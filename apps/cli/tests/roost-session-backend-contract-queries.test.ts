@@ -1385,4 +1385,69 @@ describe('Production Roost dispatch projection', () => {
       await fixture.close();
     }
   });
+
+  it('serves legacy v4 positional pages and strips v5 readChanges fields for v4 callers while keeping v5 cursor-addressed', async () => {
+    const fixture = await coldHistoryHandlerFixture(1);
+    const [sessionId] = [...fixture.docs.keys()];
+    const doc = sessionId && fixture.docs.get(sessionId);
+    if (!sessionId || !doc) throw new Error('Missing synthetic session');
+    try {
+      await fixture.ready(sessionId);
+      for (let i = 0; i < 45; i += 1) {
+        expect(
+          await fixture.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
+            entry: nativeUser(`v4-turn-${i}`),
+          })
+        ).toMatchObject({ success: true });
+      }
+
+      const legacyLatest = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readLatestPage',
+        limit: 20,
+        withCheckpoint: true,
+      });
+      expect(legacyLatest.success).toBe(true);
+      const legacyLatestPage = legacyLatest.result as SessionHistoryDirectoryPage;
+      expect(legacyLatestPage.startPosition).toBe(25);
+      expect(legacyLatestPage.totalCount).toBe(45);
+      expect(legacyLatestPage.rows[0]?.position).toBe(25);
+      expect(legacyLatestPage.hasMoreOlder).toBe(true);
+
+      const legacyOlder = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readOlderPage',
+        cursor: legacyLatestPage.cursor!,
+        limit: 20,
+      });
+      expect(legacyOlder.success).toBe(true);
+      const legacyOlderPage = legacyOlder.result as SessionHistoryDirectoryPage;
+      expect(legacyOlderPage.startPosition).toBe(5);
+      expect(legacyOlderPage.totalCount).toBe(45);
+      expect(legacyOlderPage.rows[0]?.position).toBe(5);
+
+      const v5Latest = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readLatestPage',
+        limit: 20,
+        cursorAddressed: true,
+      });
+      expect(v5Latest.success).toBe(true);
+      expect((v5Latest.result as SessionHistoryDirectoryPage).startPosition).toBeUndefined();
+
+      expect(
+        await fixture.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
+          entry: nativeUser('v4-turn-45'),
+        })
+      ).toMatchObject({ success: true });
+      const legacyChanges = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readChanges',
+        checkpoint: legacyLatestPage.checkpoint!,
+      });
+      expect(legacyChanges.success).toBe(true);
+      const legacyChangesObj = legacyChanges.result as Record<string, unknown>;
+      expect(legacyChangesObj.state).toBe('ready');
+      expect(legacyChangesObj.structure).toBeUndefined();
+      expect(legacyChangesObj.removedIds).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
+  });
 });

@@ -27,10 +27,15 @@ const scopeBytes = (scope: string) => {
 export const roostCheckpointCursor = (checkpoint: string): bigint =>
   BigInt(checkpointSchema.parse(JSON.parse(checkpoint))[1]);
 
-export function roostCommitMetadata(scope: string, ids: readonly string[]) {
+export function roostCommitMetadata(scope: string, ids: readonly string[], from?: number) {
   return {
     scope: scopeBytes(scope),
-    value: encode({ nonce: randomUUID(), reset: false, ids: [...new Set(ids)] }),
+    value: encode({
+      nonce: randomUUID(),
+      reset: false,
+      ids: [...new Set(ids)],
+      ...(from !== undefined ? { from } : {}),
+    }),
   };
 }
 

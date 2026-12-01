@@ -1,4 +1,5 @@
 import {
+  RoostCloudHistoryRequestError,
   getMachineRoomId,
   getSessionRoomId,
   isLoroRepoDocDeleted,
@@ -17,6 +18,7 @@ import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
 import {
+  ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS,
   deliverUserTurn,
   prepareSignedIntent,
   prepareUserTurnWrite,
@@ -184,7 +186,7 @@ export function createWorkspaceAcceptedInputs(args: {
           );
           return undefined;
         }
-        return runtime.sendResources.withSessionStore(
+        const delivered = await runtime.sendResources.withSessionStore(
           send.sessionId,
           (store) => {
             const port = store.sessionData.inputAcceptance;
@@ -194,26 +196,74 @@ export function createWorkspaceAcceptedInputs(args: {
           },
           signal
         );
+        if (delivered.status === 'accepted' && delivered.localReplica && delivered.active) {
+          await deliverUserTurn(
+            args.runtimeForDelivery?.(signal) ?? runtime,
+            send,
+            args.onGuideOutcome,
+            {
+              waitForUploadAck: delivered.waitForUploadAck,
+              signal,
+            }
+          );
+          return undefined;
+        }
+        return delivered;
       }
+      const replicaAckOptions =
+        receipt.status === 'accepted' && receipt.localReplica && receipt.waitForUploadAck
+          ? { waitForUploadAck: receipt.waitForUploadAck, signal }
+          : undefined;
+      const awaitReplicaUploadIfNeeded = async () => {
+        if (!replicaAckOptions?.waitForUploadAck) return;
+        try {
+          await replicaAckOptions.waitForUploadAck(
+            ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS,
+            replicaAckOptions.signal
+          );
+        } catch (error) {
+          if (error instanceof RoostCloudHistoryRequestError) throw error;
+        }
+        throwIfSendAborted(signal);
+      };
       const current = await runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => store.sessionData.history.readTurn(send.id),
         signal
       );
       if (current.state !== 'ready') {
-        if (current.state === 'missing') return undefined;
+        if (current.state === 'missing') {
+          if (send.delivery.kind === 'guide' && receipt.status === 'accepted' && receipt.active) {
+            throwIfSendAborted(signal);
+            await deliverUserTurn(
+              args.runtimeForDelivery?.(signal) ?? runtime,
+              send,
+              args.onGuideOutcome,
+              replicaAckOptions
+            );
+          } else {
+            await awaitReplicaUploadIfNeeded();
+          }
+          return undefined;
+        }
         throw new Error('Accepted Roost input history is not readable');
       }
       if (
         !isSessionHistoryStatusAwaitingStart(current.turn.status) &&
         send.delivery.kind !== 'guide'
-      )
+      ) {
+        await awaitReplicaUploadIfNeeded();
         return undefined;
+      }
       throwIfSendAborted(signal);
+      if (send.delivery.kind !== 'guide') {
+        await awaitReplicaUploadIfNeeded();
+      }
       await deliverUserTurn(
         args.runtimeForDelivery?.(signal) ?? runtime,
         send,
-        args.onGuideOutcome
+        args.onGuideOutcome,
+        replicaAckOptions
       );
       return undefined;
     },

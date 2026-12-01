@@ -2149,6 +2149,7 @@ export const SessionHistoryReadQuerySchema = z
         kind: z.literal('readLatestPage'),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
       })
       .strict(),
     z
@@ -2157,6 +2158,7 @@ export const SessionHistoryReadQuerySchema = z
         cursor: z.string().min(1),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
       })
       .strict(),
     z

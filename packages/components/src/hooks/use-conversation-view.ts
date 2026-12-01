@@ -88,13 +88,18 @@ export function useTurnRange(
             isUnloadedTurnId(view.index(anchor - 1)?.id ?? '');
           if (!hasSentinelHole && triggeredCursorPrepend) break;
           const before = view.structureVersion;
+          const beforeFirstId = view.index(0)?.id;
           const loaded = await view.loadOlder?.();
           if (!hasSentinelHole) {
-            if (loaded) {
+            if (loaded && view.index(0)?.id !== beforeFirstId) {
               triggeredCursorPrepend = true;
               break;
             }
-            if ((structureWhileLoadingOlder || view.structureVersion !== before) && cursorRetries < 3) {
+            if (!view.hasMoreOlder) break;
+            if (
+              (structureWhileLoadingOlder || view.structureVersion !== before || !loaded) &&
+              cursorRetries < 8
+            ) {
               cursorRetries += 1;
               continue;
             }
@@ -106,6 +111,10 @@ export function useTurnRange(
         console.error('Failed to load older conversation history', error);
       } finally {
         loadingOlder = false;
+      }
+      if (!disposed && structureWhileLoadingOlder && !triggeredCursorPrepend && view.hasMoreOlder) {
+        structureWhileLoadingOlder = false;
+        void loadOlder();
       }
     };
     const acquire = () => {

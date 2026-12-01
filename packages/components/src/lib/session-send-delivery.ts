@@ -1,5 +1,6 @@
 import { requestFailureCode } from './e2ee-actionable-failure';
 import {
+  RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
@@ -391,6 +392,7 @@ export async function dispatchUserTurn(
   sessionId: SessionId,
   userTurnId: string,
   options?: {
+    entry?: SessionHistory;
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
     onAccepted?: () => void;
@@ -403,7 +405,7 @@ export async function dispatchUserTurn(
     signal?: AbortSignal;
   }
 ): Promise<void> {
-  const entry = await readUserTurn(runtime, sessionId, userTurnId);
+  const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
   const inputConfig = options?.inputConfig ?? normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
@@ -416,9 +418,12 @@ export async function dispatchUserTurn(
         options.signal
       );
     } catch (error: unknown) {
+      if (error instanceof RoostCloudHistoryRequestError) throw error;
       log('roost upload ack wait failed for %s/%s: %o', sessionId, userTurnId, error);
     }
+    throwIfSendAborted(options.signal);
     const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
+    throwIfSendAborted(options.signal);
     let rpc: Promise<boolean> = Promise.resolve(false);
     if (uploadAcked && runtime.contentMode !== 'e2ee' && machineId && inputConfig && userId && timestamp) {
       const rpcArgs = { sessionId, userTurnId, userId, timestamp, inputConfig };
@@ -622,20 +627,47 @@ export async function steerUserTurn(
   sessionId: SessionId,
   expectedTurnId: string,
   userTurnId: string,
-  options?: { machineId?: MachineId | null; onApplied?: () => void }
+  options?: {
+    machineId?: MachineId | null;
+    onApplied?: () => void;
+    entry?: SessionHistory;
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
+  }
 ): Promise<boolean> {
-  const entry = await readUserTurn(runtime, sessionId, userTurnId);
+  const uploadAckPromise = options?.waitForUploadAck
+    ? options.waitForUploadAck(ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS, options.signal)
+    : undefined;
+  void uploadAckPromise?.catch(() => {});
+  const awaitUploadAckIfFatal = async (): Promise<void> => {
+    if (!uploadAckPromise) return;
+    try {
+      await uploadAckPromise;
+    } catch (error: unknown) {
+      if (error instanceof RoostCloudHistoryRequestError) throw error;
+      log('roost steer upload ack wait failed for %s/%s: %o', sessionId, userTurnId, error);
+    }
+    throwIfSendAborted(options?.signal);
+  };
+  const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
   const inputConfig = normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const existing = await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
   const meta = isLoroRepoDocDeleted(existing) ? undefined : (existing?.meta as SessionMeta | undefined);
   const machineId = options?.machineId ?? (meta?.machineId as MachineId | undefined) ?? null;
   const isRoost = meta?.historyBackend === 'roost';
-  if (!entry || !inputConfig || !userId || !machineId) return false;
+  throwIfSendAborted(options?.signal);
+  if (!entry || !inputConfig || !userId || !machineId) {
+    await awaitUploadAckIfFatal();
+    return false;
+  }
   if (runtime.isMachineRpcUnreachable?.(machineId)) {
     // Roost steer turns stay `pending_apply` when undelivered; only the
     // execution machine owns steer state transitions (never auto-promote).
-    if (isRoost) return false;
+    if (isRoost) {
+      await awaitUploadAckIfFatal();
+      return false;
+    }
     // The request is never sent, so it provably cannot have been applied.
     await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
     return false;
@@ -661,9 +693,13 @@ export async function steerUserTurn(
       );
     }
     options?.onApplied?.();
+    await awaitUploadAckIfFatal();
     return true;
   }
-  if (isRoost) return false;
+  if (isRoost) {
+    await awaitUploadAckIfFatal();
+    return false;
+  }
   if (
     !response?.recoveryOwned &&
     (response?.disposition === 'no-active-turn' ||
@@ -703,6 +739,7 @@ export async function deliverUserTurn(
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
+      entry: send.entry,
       machineId: send.targetMachineId ?? null,
       ...(deliveryOptions?.waitForUploadAck
         ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
@@ -714,6 +751,11 @@ export async function deliverUserTurn(
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, undefined);
     const applied = await steerUserTurn(runtime, send.sessionId, expectedTurnId, send.entry.id, {
       machineId: send.targetMachineId ?? null,
+      entry: send.entry,
+      ...(deliveryOptions?.waitForUploadAck
+        ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
+        : {}),
+      ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, applied);
   }

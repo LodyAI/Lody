@@ -1,4 +1,5 @@
 import {
+  RoostCloudHistoryRequestError,
   SESSION_HISTORY_READ_MAX_PAGE,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
@@ -95,6 +96,7 @@ type RoostHistoryObservationOptions = {
   readonly cacheNamespace?: string;
   readonly pollIntervalMs?: number;
   readonly coherentInspection?: boolean | (() => boolean);
+  readonly cursorPaging?: boolean | (() => boolean);
   readonly incremental?: boolean | (() => boolean);
   readonly live?: boolean | (() => boolean);
   readonly patches?: boolean | (() => boolean);
@@ -351,7 +353,8 @@ function routeRoostHistory(
       source === lastStatus?.source &&
       status.phase === lastStatus.phase &&
       status.httpStatus === lastStatus.httpStatus &&
-      status.newerVersionPending === lastStatus.newerVersionPending
+      status.newerVersionPending === lastStatus.newerVersionPending &&
+      status.writeBlocked === lastStatus.writeBlocked
     )
       return;
     lastStatus = { ...status, source };
@@ -690,14 +693,20 @@ function routeRoostHistory(
         reader === cloud.history ? cloud.readPublishedSnapshot() : readOwner()
       ),
     usingCloud: () => selection?.reader === cloud.history,
-    resolveCloudWrite: async () => {
+    resolveCloudWrite: async (writeOptions?: { readonly allowWriteBlocked?: boolean }) => {
       assertOpen();
       const allowed = await checkPlane();
       if (!allowed) return undefined;
-      if (cloud.syncStatus().phase === 'refused') {
-        throw new Error('Roost Streams write access was refused');
+      const syncStatus = cloud.syncStatus();
+      if (syncStatus.phase === 'refused') {
+        throw new RoostCloudHistoryRequestError(syncStatus.httpStatus ?? 403);
       }
-      if (selection && selection.reader !== cloud.history) return undefined;
+      if (selection && selection.reader !== cloud.history) {
+        if (!writeOptions?.allowWriteBlocked && syncStatus.writeBlocked) {
+          throw new RoostCloudHistoryRequestError(syncStatus.httpStatus ?? 403);
+        }
+        return undefined;
+      }
       if (!selection) select(cloud.history);
       return cloud;
     },
@@ -732,6 +741,10 @@ const createRoostSessionDataFactoryFromTransport =
       typeof options.incremental === 'function'
         ? options.incremental()
         : options.incremental === true;
+    const cursorPagingEnabled = () =>
+      typeof options.cursorPaging === 'function'
+        ? options.cursorPaging()
+        : (options.cursorPaging ?? incrementalEnabled());
     const coherentInspectionEnabled = () =>
       typeof options.coherentInspection === 'function'
         ? options.coherentInspection()
@@ -811,12 +824,19 @@ const createRoostSessionDataFactoryFromTransport =
       readOptions?: { readonly skipCacheCommit?: boolean }
     ): Promise<SessionHistoryReadResponse> => {
       const incremental = incrementalEnabled();
-      if (
+      const cursorPaging =
+        typeof options.cursorPaging === 'function'
+          ? options.cursorPaging()
+          : (options.cursorPaging ?? incremental);
+      if (query.kind === 'readLatestPage' || query.kind === 'readOlderPage') {
+        query = {
+          ...query,
+          ...(cursorPaging ? { cursorAddressed: true as const } : {}),
+          ...(incremental ? { withCheckpoint: true } : {}),
+        };
+      } else if (
         incremental &&
-        (query.kind === 'readLatestPage' ||
-          query.kind === 'readOlderPage' ||
-          query.kind === 'readOldestPage' ||
-          query.kind === 'readNewerPage')
+        (query.kind === 'readOldestPage' || query.kind === 'readNewerPage')
       )
         query = { ...query, withCheckpoint: true };
       const skipCacheCommit = readOptions?.skipCacheCommit === true;
@@ -1202,10 +1222,15 @@ const createRoostSessionDataFactoryFromTransport =
         ) {
           // Reconcile an exact older page against the cache transaction that installs it.
           // A tail-only edit in another tab does not invalidate this older page.
+          const cursorPaging =
+            typeof options.cursorPaging === 'function'
+              ? options.cursorPaging()
+              : (options.cursorPaging ?? incrementalEnabled());
           const response = await transport.readHistory({
             kind: 'readOlderPage',
             cursor: localHead.olderCursor,
             limit: query.limit,
+            ...(cursorPaging ? { cursorAddressed: true as const } : {}),
             ...(incrementalEnabled() ? { withCheckpoint: true as const } : {}),
           });
           if (disposed || replacingSnapshot) throw new HistoryRefreshSupersededError();
@@ -1773,23 +1798,28 @@ const createRoostSessionDataFactoryFromTransport =
         }
         const missing = [...new Set(turnIds.filter((id) => !resolved.has(id)))];
         if (missing.length > 0) {
-          try {
-            const raw = await readHistory({ kind: 'readTurns', turnIds: missing });
-            if (!Array.isArray(raw) || raw.length !== missing.length) {
-              throw new Error('Roost history readTurns returned mismatched batch');
+          if (cursorPagingEnabled()) {
+            for (let offset = 0; offset < missing.length; offset += READ_PAGE_SIZE) {
+              const chunk = missing.slice(offset, offset + READ_PAGE_SIZE);
+              const raw = await readHistory({ kind: 'readTurns', turnIds: chunk });
+              if (!Array.isArray(raw) || raw.length !== chunk.length) {
+                throw new Error('Roost history readTurns returned mismatched batch');
+              }
+              chunk.forEach((id, index) => {
+                resolved.set(id, validateTurnRead(raw[index], 'Roost history readTurns'));
+              });
             }
-            missing.forEach((id, index) => {
-              resolved.set(id, validateTurnRead(raw[index], 'Roost history readTurns'));
-            });
-          } catch {
-            const fallback = await Promise.all(
-              missing.map((id) =>
-                readHistory({ kind: 'readTurn', turnId: id }).then((item) =>
-                  validateTurnRead(item, 'Roost history readTurn')
-                )
-              )
-            );
-            missing.forEach((id, index) => resolved.set(id, fallback[index]!));
+          } else {
+            let nextIndex = 0;
+            const workerCount = Math.min(4, missing.length);
+            const runWorker = async (): Promise<void> => {
+              while (!disposed && nextIndex < missing.length) {
+                const id = missing[nextIndex++]!;
+                const item = await readHistory({ kind: 'readTurn', turnId: id });
+                resolved.set(id, validateTurnRead(item, 'Roost history readTurn'));
+              }
+            };
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
           }
         }
         return turnIds.map((id) => resolved.get(id) ?? { state: 'missing' });
@@ -1993,7 +2023,7 @@ const createRoostSessionDataFactoryFromTransport =
         accept: (entry) => acceptOnCloudOrOwner(entry, 'accept_input'),
         acceptAndDispatch: (entry) => acceptOnCloudOrOwner(entry, 'accept_input_and_dispatch'),
         lookup: async (entry) => {
-          const cloud = await routed?.resolveCloudWrite();
+          const cloud = await routed?.resolveCloudWrite({ allowWriteBlocked: true });
           if (cloud && routed?.usingCloud()) return cloud.lookupUserTurn(entry);
           return validateInputAcceptance(
             await readHistory({ kind: 'inputAcceptance', entry }),

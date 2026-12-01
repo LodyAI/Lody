@@ -81,6 +81,7 @@ import { isSessionHistoryPendingForDispatch } from '@lody/shared';
 import {
   NodeLodyHistory,
   isPrimarySegmentId,
+  stateSegmentId,
   toApplicationJson,
   type HistoryProjectedMessage,
   type VisibleMessageEntry,
@@ -101,7 +102,11 @@ import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
 } from './roost-session-backend';
-import { adaptRoostProjectedMessage, encodeRoostContent } from './roost-history-port';
+import {
+  adaptRoostProjectedMessage,
+  encodeRoostContent,
+  encodeRoostContentText,
+} from './roost-history-port';
 import {
   readInlineRoostHistory,
   RoostHistoryCatchup,
@@ -398,7 +403,10 @@ const createNodeServicesForLease = async (
     });
   };
   const decodedContents = new WeakMap<HistoryProjectedMessage, unknown>();
-  const permissionCache = new Map<string, Promise<RoostPermissionResponseRecord[]>>();
+  const permissionCache = new Map<
+    string,
+    { cursor: bigint; promise: Promise<RoostPermissionResponseRecord[]> }
+  >();
 
   const historyChanges = createRoostHistoryChanges(
     () => historyHost,
@@ -430,11 +438,13 @@ const createNodeServicesForLease = async (
   const readPermissionResponses = (
     source: NodeLodyHistory,
     requestId: string,
-    cache = true
+    cache = true,
+    cacheCursor?: bigint
   ): Promise<RoostPermissionResponseRecord[]> => {
-    if (cache && source === roostHistory) {
+    const canCache = cache && source === roostHistory && cacheCursor !== undefined;
+    if (canCache) {
       const existing = permissionCache.get(requestId);
-      if (existing) return existing;
+      if (existing && existing.cursor === cacheCursor) return existing.promise;
     }
     const promise = source.listPermissionResponses(requestId).then((messages) => {
       const parsed: RoostPermissionResponseRecord[] = [];
@@ -448,8 +458,12 @@ const createNodeServicesForLease = async (
       }
       return parsed;
     });
-    if (cache && source === roostHistory) {
-      permissionCache.set(requestId, promise);
+    if (canCache) {
+      const entry = { cursor: cacheCursor, promise };
+      permissionCache.set(requestId, entry);
+      void promise.catch(() => {
+        if (permissionCache.get(requestId) === entry) permissionCache.delete(requestId);
+      });
       while (permissionCache.size > 500)
         permissionCache.delete(permissionCache.keys().next().value!);
     }
@@ -473,7 +487,8 @@ const createNodeServicesForLease = async (
     source: NodeLodyHistory,
     visible: readonly VisibleMessageEntry[],
     detach = true,
-    cache = true
+    cache = true,
+    cacheCursor?: bigint
   ): Promise<SessionEntry[]> => {
     const result: SessionEntry[] = [];
     const projectOne = async (item: VisibleMessageEntry): Promise<SessionEntry> => {
@@ -482,7 +497,9 @@ const createNodeServicesForLease = async (
       if (pendingRequestIds.length) {
         const responses = (
           await Promise.all(
-            pendingRequestIds.map((requestId) => readPermissionResponses(source, requestId, cache))
+            pendingRequestIds.map((requestId) =>
+              readPermissionResponses(source, requestId, cache, cacheCursor)
+            )
           )
         ).flat();
         if (responses.length) {
@@ -838,7 +855,13 @@ const createNodeServicesForLease = async (
         : Math.max(dedupedPageEntries.length, rawNextCount - windowDupes);
     const primaries = nextPage.entries.map((item) => item.primary);
     const nextRows = decodeMessages(primaries);
-    const projected = await projectVisibleEntries(roostHistory, nextPage.entries);
+    const projected = await projectVisibleEntries(
+      roostHistory,
+      nextPage.entries,
+      true,
+      true,
+      cursor
+    );
     let change =
       previous.length === 0 && nextRows.length === 0
         ? undefined
@@ -1045,8 +1068,9 @@ const createNodeServicesForLease = async (
     readStable(async () => {
       if (fullEntriesCache) return fullEntriesCache.map((entry) => clone(entry));
       const generation = readGeneration;
+      const cursor = await roostHistory.observedEventCursor();
       const visible = dedupeVisibleEntries(await roostHistory.readVisiblePrimaries());
-      const projected = await projectVisibleEntries(roostHistory, visible);
+      const projected = await projectVisibleEntries(roostHistory, visible, true, true, cursor);
       if (generation === readGeneration) fullEntriesCache = projected.map((entry) => clone(entry));
       return projected.map((entry) => clone(entry));
     });
@@ -1163,8 +1187,11 @@ const createNodeServicesForLease = async (
       generation = readGeneration;
     const cursor = await source.observedEventCursor();
     const limit = Math.min(input?.limit ?? branchPageSize, SESSION_HISTORY_READ_MAX_PAGE);
-    const page = await source.readVisiblePrimaryPage({ ...input, limit });
-    const projected = await projectVisibleEntries(source, page.entries);
+    const rawPage = await source.readVisiblePrimaryPage({ ...input, limit });
+    const deduped = dedupeVisibleEntries(rawPage.entries);
+    const page: VisiblePrimaryPage =
+      deduped.length < rawPage.entries.length ? { ...rawPage, entries: deduped } : rawPage;
+    const projected = await projectVisibleEntries(source, page.entries, true, true, cursor);
     await historyGeneration.resolve();
     if (
       source !== historyGeneration.history ||
@@ -1284,9 +1311,8 @@ const createNodeServicesForLease = async (
               ? { kind: 'changed' as const, ids: [...head.change.businessIds] }
               : {
                   kind: 'structure' as const,
-                  ...(head.change.from !== undefined ? { from: head.change.from } : {}),
-                  ...(head.change.to !== undefined ? { to: head.change.to } : {}),
-                  ...(head.change.ids !== undefined ? { ids: [...head.change.ids] } : {}),
+                  from: head.change.from ?? 0,
+                  to: Math.max(head.change.from ?? 0, head.change.to ?? head.historyCount),
                 },
       };
     });
@@ -1354,7 +1380,7 @@ const createNodeServicesForLease = async (
         if (turnId) selectedTurnIds.push(turnId);
       }
       const visible = await hydrateVisibleByTurnIds(source, selectedTurnIds);
-      for (const entry of await projectVisibleEntries(source, visible)) {
+      for (const entry of await projectVisibleEntries(source, visible, true, true, cursor)) {
         result.set(entry.id, readyTurn(entry));
       }
       await historyGeneration.resolve();
@@ -1752,6 +1778,8 @@ const createNodeServicesForLease = async (
     excludeTurnId?: string
   ): Promise<T> => {
     const state = create();
+    const collected: SessionHistoryInput[] = [];
+    const lastIndexById = new Map<string, number>();
     let page = await source.readVisiblePrimaryPage({ oldest: true, limit: branchPageSize });
     for (;;) {
       if (closing || disposed) throw new Error('Roost session backend is disposed');
@@ -1759,13 +1787,19 @@ const createNodeServicesForLease = async (
       for (const entry of projected) {
         if (closing || disposed) throw new Error('Roost session backend is disposed');
         if (entry.id === excludeTurnId) continue;
-        visit(state, entry as SessionHistoryInput);
+        lastIndexById.set(entry.id, collected.length);
+        collected.push(entry as SessionHistoryInput);
       }
       if (!page.hasMore || !page.newestTurnId) break;
       page = await source.readVisiblePrimaryPage({
         after: page.newestTurnId,
         limit: branchPageSize,
       });
+    }
+    for (let i = 0; i < collected.length; i += 1) {
+      const entry = collected[i]!;
+      if (lastIndexById.get(entry.id) !== i) continue;
+      visit(state, entry);
     }
     return state;
   };
@@ -2056,7 +2090,7 @@ const createNodeServicesForLease = async (
           }
           return;
         } catch (failure) {
-          const committed = operationCompleted || (!idempotent && evidence?.hasCommitted());
+          const committed = operationCompleted || Boolean(evidence?.hasCommitted());
           const error =
             committed && failure instanceof Error && 'code' in failure && failure.code === 'stale'
               ? Object.assign(
@@ -2116,11 +2150,19 @@ const createNodeServicesForLease = async (
   const lookupVisibleEntry = async (
     businessId: string
   ): Promise<VisibleMessageEntry | undefined> => {
-    const inWindow = visibleWindow?.entries.find((item) => item.primary.businessId === businessId);
-    if (inWindow) return inWindow;
+    const windowEntries = visibleWindow?.entries;
+    if (windowEntries) {
+      for (let i = windowEntries.length - 1; i >= 0; i -= 1) {
+        const item = windowEntries[i]!;
+        if (item.primary.businessId === businessId) return item;
+      }
+    }
     const found = await roostHistory.readVisibleByBusinessId(businessId);
     return found.at(-1);
   };
+
+  const lookupAllVisibleEntries = async (businessId: string): Promise<VisibleMessageEntry[]> =>
+    roostHistory.readVisibleByBusinessId(businessId);
 
   const nextStateSuffix = (states: readonly HistoryProjectedMessage[]): string | undefined => {
     const ownStates = states.filter(isOwnedByLocal);
@@ -2157,11 +2199,34 @@ const createNodeServicesForLease = async (
     prepared: SessionHistoryInput
   ): Promise<string> => {
     const existing = await roostHistory.listSegments('message', businessId);
-    if (existing.some((seg) => seg.segmentId === 'primary')) {
-      return `primary:${operationDigest([operationId, prepared])}`;
+    const used = new Set(existing.map((seg) => seg.segmentId));
+    if (!used.has('primary')) return 'primary';
+    const base = `primary:${operationDigest([operationId, prepared])}`;
+    if (!used.has(base)) return base;
+    for (let attempt = 1; ; attempt += 1) {
+      const candidate = `${base}:${attempt}`;
+      if (!used.has(candidate)) return candidate;
     }
-    return 'primary';
   };
+
+  const lodyMessageBindingKey = (businessId: string, segmentId: string): Uint8Array =>
+    Buffer.from(JSON.stringify(['message', businessId, segmentId]), 'utf8');
+
+  const lodyMessageEnvelopeJson = (
+    businessId: string,
+    segmentId: string,
+    content: unknown
+  ): string =>
+    encodeRoostContentText({
+      lodyHistory: {
+        version: '1',
+        kind: 'message',
+        businessId,
+        segmentId,
+      },
+      content,
+      attachments: [],
+    });
 
   const refreshTurnProjections = async (
     changed: readonly string[],
@@ -2304,23 +2369,49 @@ const createNodeServicesForLease = async (
   };
   type QuerySnapshot = Awaited<ReturnType<typeof querySnapshot>>;
 
-  const commitAgentReceipts = async (receipts: readonly AgentReceiptSpec[]): Promise<void> => {
-    if (!receipts.length) return;
+  const verifyPendingAgentReceipts = async (
+    receipts: readonly AgentReceiptSpec[]
+  ): Promise<'pending' | 'replayed'> => {
+    if (!receipts.length) return 'pending';
+    let matchedCount = 0;
+    for (const spec of receipts) {
+      const prior = await historyGeneration.lookupOperation(spec.identity);
+      if (prior === undefined) continue;
+      if (!record(prior) || prior.digest !== spec.digest) {
+        throw Object.assign(new Error('Agent operation identity conflict'), { code: 'conflict' });
+      }
+      matchedCount += 1;
+    }
+    if (matchedCount === 0) return 'pending';
+    if (matchedCount === receipts.length) return 'replayed';
+    throw staleRead();
+  };
+
+  const commitAgentReceipts = async (receipts: readonly AgentReceiptSpec[]): Promise<boolean> => {
+    if (!receipts.length) return false;
     const puts = receipts.map((r) => agentReceiptPut(r.identity, r.digest));
-    await historyHost
-      .writeBatch([], {
-        indexPuts: puts,
-        receiptChecks: puts.map(({ table, key, value }) => ({ table, key, value })),
-        expectedIndexes: puts.map(({ table, key }) => ({ table, key, value: null })),
-      })
-      .catch((error) => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const commit = await historyHost.writeBatch([], {
+          indexPuts: puts,
+          receiptChecks: puts.map(({ table, key, value }) => ({ table, key, value })),
+          expectedIndexes: puts.map(({ table, key }) => ({ table, key, value: null })),
+        });
+        return commit.replayed?.some(Boolean) ?? false;
+      } catch (error) {
         if (error instanceof Error && 'code' in error && error.code === 'conflict') {
           throw Object.assign(new Error('Agent operation identity conflict', { cause: error }), {
             code: 'conflict',
           });
         }
+        if (attempt < 7 && error instanceof Error && 'code' in error && error.code === 'stale') {
+          await roostHistory.catchUpIndex();
+          continue;
+        }
         throw error;
-      });
+      }
+    }
+    throw staleRead();
   };
 
   const commitTurnChanges = async (
@@ -2687,6 +2778,7 @@ const createNodeServicesForLease = async (
       }
       pendingEdits.push({ entry, visible });
     }
+    if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
     if (hasUnsealedForeignPrimary) {
       if (await historyGeneration.isSyncedToCloud()) {
         throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
@@ -2710,6 +2802,7 @@ const createNodeServicesForLease = async (
       return true;
     }
 
+    const atomicFallbackWrites: Write[] = [];
     const changed: string[] = [];
     for (const { entry, visible } of pendingEdits) {
       const { primary, states } = visible;
@@ -2722,35 +2815,113 @@ const createNodeServicesForLease = async (
         );
         const ops = roostMessageStatePatches(decodedContent(latestState), stateContent);
         if (ops.length) {
-          await roostHistory.append(latestState.turnId, latestState.nextSeq, stripContentRoot(ops));
+          atomicFallbackWrites.push({
+            kind: 'edit',
+            turnId: latestState.turnId,
+            expectedNextSeq: latestState.nextSeq,
+            ops,
+          });
         }
       } else if (!latestState && !primary.sealed && isOwnedByLocal(primary)) {
         const ops = roostContentPatches(decodedContent(primary), entry);
         if (ops.length) {
-          await roostHistory.append(primary.turnId, primary.nextSeq, stripContentRoot(ops));
+          atomicFallbackWrites.push({
+            kind: 'edit',
+            turnId: primary.turnId,
+            expectedNextSeq: primary.nextSeq,
+            ops,
+          });
         }
         if (entry.finished === true) {
-          await roostHistory.finish(primary.turnId, primary.nextSeq + BigInt(ops.length));
+          atomicFallbackWrites.push({
+            kind: 'seal',
+            turnId: primary.turnId,
+            expectedNextSeq: primary.nextSeq + BigInt(ops.length),
+          });
         }
       } else {
         const suffix = nextStateSuffix(states);
+        const segmentId = stateSegmentId(primary.turnId, lease.owner, suffix);
         const stateContent = createRoostMessageState(
           decodedContent(primary),
           bytesHex(primary.turnId),
           entry
         );
-        await roostHistory.acceptState({
-          businessId: entry.id,
-          primaryTurnId: primary.turnId,
-          content: encodeRoostContent(stateContent),
-          ...(suffix ? { suffix } : {}),
+        atomicFallbackWrites.push({
+          kind: 'createOnce',
+          key: lodyMessageBindingKey(entry.id, segmentId),
           parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
-          seal: false,
+          contentJson: lodyMessageEnvelopeJson(entry.id, segmentId, stateContent),
         });
       }
       changed.push(entry.id);
     }
-    await commitAgentReceipts(extra);
+    if (extra.length > 0) {
+      if (atomicFallbackWrites.length || patchReceipts.length) {
+        const commit = await historyGeneration
+          .commitPatches(atomicFallbackWrites, patchReceipts, operationCursor, changed)
+          .catch((error) => {
+            if (
+              patchReceipts.length &&
+              error instanceof Error &&
+              'code' in error &&
+              error.code === 'conflict'
+            )
+              throw Object.assign(
+                new Error('Agent operation identity conflict', { cause: error }),
+                {
+                  code: 'conflict',
+                }
+              );
+            throw error;
+          });
+        if (commit.replayed?.some(Boolean)) throw staleRead();
+        await roostHistory.catchUpIndex();
+      }
+    } else {
+      for (const { entry, visible } of pendingEdits) {
+        const { primary, states } = visible;
+        const latestState = states.at(-1);
+        if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
+          const stateContent = createRoostMessageState(
+            decodedContent(primary),
+            bytesHex(primary.turnId),
+            entry
+          );
+          const ops = roostMessageStatePatches(decodedContent(latestState), stateContent);
+          if (ops.length) {
+            await roostHistory.append(
+              latestState.turnId,
+              latestState.nextSeq,
+              stripContentRoot(ops)
+            );
+          }
+        } else if (!latestState && !primary.sealed && isOwnedByLocal(primary)) {
+          const ops = roostContentPatches(decodedContent(primary), entry);
+          if (ops.length) {
+            await roostHistory.append(primary.turnId, primary.nextSeq, stripContentRoot(ops));
+          }
+          if (entry.finished === true) {
+            await roostHistory.finish(primary.turnId, primary.nextSeq + BigInt(ops.length));
+          }
+        } else {
+          const suffix = nextStateSuffix(states);
+          const stateContent = createRoostMessageState(
+            decodedContent(primary),
+            bytesHex(primary.turnId),
+            entry
+          );
+          await roostHistory.acceptState({
+            businessId: entry.id,
+            primaryTurnId: primary.turnId,
+            content: encodeRoostContent(stateContent),
+            ...(suffix ? { suffix } : {}),
+            parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
+            seal: false,
+          });
+        }
+      }
+    }
     if (!changed.length && !extra.length) return false;
     await refreshTurnProjections(changed);
     for (const entry of prepared) {
@@ -2806,31 +2977,193 @@ const createNodeServicesForLease = async (
         .slice(snapshot.rows.length)
         .map((entry) => (storedCopy ? entry : prepareTurn(undefined, entry)));
       if (!modifiedAfter.length && !appended.length && !extra.length) return false;
-      if (modifiedAfter.length) {
-        await commitTurnChanges(modifiedBefore, modifiedAfter, operationId);
-      }
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
       const appendedAccepted: {
         entry: SessionHistoryInput;
         turnId: Uint8Array;
         segmentId: string;
       }[] = [];
-      for (const entry of appended) {
-        const segmentId = await choosePrimarySegmentId(entry.id, operationId, entry);
-        const parents = await resolveParentsForNewTurn(entry);
-        const seal = entry.role !== 'assistant' || entry.finished === true;
-        const accepted = await roostHistory.accept(
-          {
-            kind: 'message',
-            businessId: entry.id,
-            segmentId,
+      if (extra.length > 0) {
+        const atomicWrites: Write[] = [];
+        const atomicChangedIds: string[] = [];
+        let hasUnsealedForeignInPrefix = false;
+        const resolvedModified: {
+          before: SessionHistoryInput;
+          entry: SessionHistoryInput;
+          visible: NonNullable<Awaited<ReturnType<typeof lookupVisibleEntry>>>;
+        }[] = [];
+        for (let i = 0; i < modifiedAfter.length; i += 1) {
+          const before = modifiedBefore[i]!;
+          const entry = modifiedAfter[i]!;
+          const visible = await lookupVisibleEntry(entry.id);
+          if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
+          if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+            hasUnsealedForeignInPrefix = true;
+          }
+          resolvedModified.push({ before, entry, visible });
+        }
+        if (hasUnsealedForeignInPrefix) {
+          if (await historyGeneration.isSyncedToCloud()) {
+            throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
+          }
+          const fullBefore = await readAll();
+          const modMap = new Map(modifiedAfter.map((entry) => [entry.id, entry]));
+          const fullNext = [...fullBefore.map((row) => modMap.get(row.id) ?? row), ...appended];
+          const receiptPuts = extra.map((r) => agentReceiptPut(r.identity, r.digest));
+          await historyGeneration.replace(fullNext, operationId, operationCursor, {
+            receipts: receiptPuts,
+          });
+          await reloadBranch({ publish: true });
+          goalProjection = projectLatestGoal(fullNext);
+          recordChange({
+            kind: 'structure',
+            from: 0,
+            to: fullNext.length,
+            ids: [...modMap.keys(), ...appended.map((entry) => entry.id)],
+          });
+          pendingModelSummary = true;
+          return true;
+        }
+        for (const { entry, visible } of resolvedModified) {
+          const { primary, states } = visible;
+          const latestState = states.at(-1);
+          if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
+            const stateContent = createRoostMessageState(
+              decodedContent(primary),
+              bytesHex(primary.turnId),
+              entry
+            );
+            const ops = roostMessageStatePatches(decodedContent(latestState), stateContent);
+            if (ops.length) {
+              atomicWrites.push({
+                kind: 'edit',
+                turnId: latestState.turnId,
+                expectedNextSeq: latestState.nextSeq,
+                ops,
+              });
+            }
+          } else if (!latestState && !primary.sealed && isOwnedByLocal(primary)) {
+            const ops = roostContentPatches(decodedContent(primary), entry);
+            if (ops.length) {
+              atomicWrites.push({
+                kind: 'edit',
+                turnId: primary.turnId,
+                expectedNextSeq: primary.nextSeq,
+                ops,
+              });
+            }
+            if (entry.finished === true) {
+              atomicWrites.push({
+                kind: 'seal',
+                turnId: primary.turnId,
+                expectedNextSeq: primary.nextSeq + BigInt(ops.length),
+              });
+            }
+          } else {
+            const suffix = nextStateSuffix(states);
+            const segmentId = stateSegmentId(primary.turnId, lease.owner, suffix);
+            const stateContent = createRoostMessageState(
+              decodedContent(primary),
+              bytesHex(primary.turnId),
+              entry
+            );
+            atomicWrites.push({
+              kind: 'createOnce',
+              key: lodyMessageBindingKey(entry.id, segmentId),
+              parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
+              contentJson: lodyMessageEnvelopeJson(entry.id, segmentId, stateContent),
+            });
+          }
+          atomicChangedIds.push(entry.id);
+        }
+        const appendedMeta: { entry: SessionHistoryInput; segmentId: string }[] = [];
+        for (const entry of appended) {
+          const segmentId = await choosePrimarySegmentId(entry.id, operationId, entry);
+          const parents = await resolveParentsForNewTurn(entry);
+          const seal = entry.role !== 'assistant' || entry.finished === true;
+          const key = lodyMessageBindingKey(entry.id, segmentId);
+          atomicWrites.push({
+            kind: 'createOnce',
+            key,
             parents,
-            content: encodeRoostContent(entry),
-          },
-          { seal }
-        );
-        appendedAccepted.push({ entry, turnId: accepted.turnId, segmentId });
+            contentJson: lodyMessageEnvelopeJson(entry.id, segmentId, entry),
+          });
+          if (seal) {
+            atomicWrites.push({ kind: 'sealOnce', key, expectedNextSeq: 1n });
+          }
+          appendedMeta.push({ entry, segmentId });
+          atomicChangedIds.push(entry.id);
+        }
+        const receiptPuts = extra.map((r) => agentReceiptPut(r.identity, r.digest));
+        const commit = await historyGeneration
+          .commitPatches(
+            atomicWrites,
+            receiptPuts,
+            operationCursor,
+            atomicChangedIds,
+            [],
+            [],
+            appended.length > 0 ? Math.max(0, snapshot.rows.length) : undefined
+          )
+          .catch((error) => {
+            if (error instanceof Error && 'code' in error && error.code === 'conflict')
+              throw Object.assign(
+                new Error('Agent operation identity conflict', { cause: error }),
+                {
+                  code: 'conflict',
+                }
+              );
+            throw error;
+          });
+        if (commit.replayed?.some(Boolean)) throw staleRead();
+        await roostHistory.catchUpIndex();
+        if (resolvedModified.length) {
+          const modifiedIds = resolvedModified.map(({ entry }) => entry.id);
+          await refreshTurnProjections(modifiedIds);
+          for (const { before, entry } of resolvedModified) {
+            const pos = positionById.get(entry.id);
+            rememberDispatch({
+              before,
+              after: dispatchEntry(entry),
+              inspection: inspectHistoryEntry(entry),
+              position:
+                pos === undefined ? pageEntries.get(entry.id)?.position : loadedStartPosition + pos,
+            });
+            rememberGoal(
+              entry,
+              pos === undefined ? pageEntries.get(entry.id)?.position : loadedStartPosition + pos
+            );
+          }
+          recordChange({ kind: 'changed', businessIds: modifiedIds });
+          pendingModelSummary = true;
+        }
+        for (const { entry, segmentId } of appendedMeta) {
+          const visible = (await roostHistory.readVisibleByBusinessId(entry.id)).at(-1);
+          if (visible) {
+            appendedAccepted.push({ entry, turnId: visible.primary.turnId, segmentId });
+          }
+        }
+      } else {
+        if (modifiedAfter.length) {
+          await commitTurnChanges(modifiedBefore, modifiedAfter, operationId);
+        }
+        for (const entry of appended) {
+          const segmentId = await choosePrimarySegmentId(entry.id, operationId, entry);
+          const parents = await resolveParentsForNewTurn(entry);
+          const seal = entry.role !== 'assistant' || entry.finished === true;
+          const accepted = await roostHistory.accept(
+            {
+              kind: 'message',
+              businessId: entry.id,
+              segmentId,
+              parents,
+              content: encodeRoostContent(entry),
+            },
+            { seal }
+          );
+          appendedAccepted.push({ entry, turnId: accepted.turnId, segmentId });
+        }
       }
-      await commitAgentReceipts(extra);
       if (appendedAccepted.length) {
         const from = snapshot.rows.length;
         await reloadBranch({ publish: false, preserveDispatchMembership: true });
@@ -2880,6 +3213,7 @@ const createNodeServicesForLease = async (
     }
     let hasUnsealedForeign = false;
     if (isInOrderSubset) {
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
       const keptIds = new Set(next.map((entry) => entry.id));
       const removedRows = snapshot.rows.filter((row) => !keptIds.has(row.entry.id));
       const removedPrimaries: {
@@ -2890,23 +3224,27 @@ const createNodeServicesForLease = async (
       }[] = [];
       let canSupersedeAll = removedRows.length > 0;
       for (const row of removedRows) {
-        const primary = (await lookupVisibleEntry(row.entry.id))?.primary;
-        if (!primary) {
+        const allVisible = await lookupAllVisibleEntries(row.entry.id);
+        if (!allVisible.length) {
           canSupersedeAll = false;
           break;
         }
-        const owned = isOwnedByLocal(primary);
-        if (!primary.sealed && !owned) {
-          hasUnsealedForeign = true;
-          canSupersedeAll = false;
-          break;
+        for (const item of allVisible) {
+          const primary = item.primary;
+          const owned = isOwnedByLocal(primary);
+          if (!primary.sealed && !owned) {
+            hasUnsealedForeign = true;
+            canSupersedeAll = false;
+            break;
+          }
+          removedPrimaries.push({
+            turnId: primary.turnId,
+            sealed: primary.sealed,
+            nextSeq: primary.nextSeq,
+            owned,
+          });
         }
-        removedPrimaries.push({
-          turnId: primary.turnId,
-          sealed: primary.sealed,
-          nextSeq: primary.nextSeq,
-          owned,
-        });
+        if (!canSupersedeAll) break;
       }
       const modifiedBefore: SessionHistoryInput[] = [];
       const modifiedAfter: SessionHistoryInput[] = [];
@@ -2979,6 +3317,7 @@ const createNodeServicesForLease = async (
       replacementTailRaw.length > 0 &&
       replacementTailRaw.length <= 64
     ) {
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
       const removedTailPrimaries: {
         turnId: Uint8Array;
         sealed: boolean;
@@ -2987,23 +3326,27 @@ const createNodeServicesForLease = async (
       }[] = [];
       let canRewriteTailInPlace = true;
       for (const row of removedTailRows) {
-        const primary = (await lookupVisibleEntry(row.entry.id))?.primary;
-        if (!primary) {
+        const allVisible = await lookupAllVisibleEntries(row.entry.id);
+        if (!allVisible.length) {
           canRewriteTailInPlace = false;
           break;
         }
-        const owned = isOwnedByLocal(primary);
-        if (!primary.sealed && !owned) {
-          hasUnsealedForeign = true;
-          canRewriteTailInPlace = false;
-          break;
+        for (const item of allVisible) {
+          const primary = item.primary;
+          const owned = isOwnedByLocal(primary);
+          if (!primary.sealed && !owned) {
+            hasUnsealedForeign = true;
+            canRewriteTailInPlace = false;
+            break;
+          }
+          removedTailPrimaries.push({
+            turnId: primary.turnId,
+            sealed: primary.sealed,
+            nextSeq: primary.nextSeq,
+            owned,
+          });
         }
-        removedTailPrimaries.push({
-          turnId: primary.turnId,
-          sealed: primary.sealed,
-          nextSeq: primary.nextSeq,
-          owned,
-        });
+        if (!canRewriteTailInPlace) break;
       }
       const prefixModifiedBefore: SessionHistoryInput[] = [];
       const prefixModifiedAfter: SessionHistoryInput[] = [];
@@ -3477,21 +3820,23 @@ const createNodeServicesForLease = async (
             nextSeq: bigint;
           }[] = [];
           for (const row of removedRows) {
-            const visible = await lookupVisibleEntry(row.entry.id);
-            if (!visible)
+            const allVisible = await lookupAllVisibleEntries(row.entry.id);
+            if (!allVisible.length)
               throw Object.assign(new Error('Editable tail target is missing'), {
                 code: 'stale_boundary',
               });
-            if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
-              throw Object.assign(new Error('Cannot supersede unsealed foreign turn'), {
-                code: 'stale_boundary',
+            for (const visible of allVisible) {
+              if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+                throw Object.assign(new Error('Cannot supersede unsealed foreign turn'), {
+                  code: 'stale_boundary',
+                });
+              }
+              resolvedTargets.push({
+                turnId: visible.primary.turnId.slice(),
+                sealed: visible.primary.sealed,
+                nextSeq: visible.primary.nextSeq,
               });
             }
-            resolvedTargets.push({
-              turnId: visible.primary.turnId.slice(),
-              sealed: visible.primary.sealed,
-              nextSeq: visible.primary.nextSeq,
-            });
           }
 
           let parents: ParentRef[] = [];
@@ -3507,15 +3852,19 @@ const createNodeServicesForLease = async (
               ];
             }
           }
-          const segmentId = await choosePrimarySegmentId(replacement.id, operationId, replacement);
+          const supersedes = resolvedTargets.map((target) => target.turnId);
+          const supersedeOpId = `${operationId}:${operationDigest(supersedes.map(bytesHex).sort())}`;
+          const segmentId = await choosePrimarySegmentId(
+            replacement.id,
+            supersedeOpId,
+            replacement
+          );
           writeAttempted = true;
           for (const target of resolvedTargets) {
             if (!target.sealed) {
               await roostHistory.finish(target.turnId, target.nextSeq);
             }
           }
-          const supersedes = resolvedTargets.map((target) => target.turnId);
-          const supersedeOpId = `${operationId}:${operationDigest(supersedes.map(bytesHex).sort())}`;
           await roostHistory.supersedeAndAppend({
             operationId: supersedeOpId,
             supersedes,
@@ -3762,6 +4111,7 @@ const createNodeServicesForLease = async (
       const operationId = `agent:${operationDigest(identified.map((event) => event.id))}`;
       const idempotent = {
         optimistic: Boolean(
+          historyGeneration.generationStreams.length <= 1 &&
           input.targetAssistantEntryId &&
           (positionById.has(input.targetAssistantEntryId) ||
             pageEntries.has(input.targetAssistantEntryId))
@@ -3914,15 +4264,34 @@ const createNodeServicesForLease = async (
     }
     return prepared;
   };
-  const verifyAcceptedInputActive = async (
-    turnId: string,
-    segmentActive: boolean
-  ): Promise<boolean> => {
-    if (!segmentActive) return false;
-    const read = await history.readTurn(turnId);
-    if (read.state === 'ready') return true;
+  const stripMutableUserTurnFields = (value: unknown): unknown => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const record = { ...(value as Record<string, unknown>) };
+    delete record.status;
+    delete record.cancellationReason;
+    delete record.read;
+    if (
+      record.fileDiff === undefined ||
+      (Array.isArray(record.fileDiff) && record.fileDiff.length === 0)
+    ) {
+      delete record.fileDiff;
+    }
+    if (
+      record.inputConfig &&
+      typeof record.inputConfig === 'object' &&
+      !Array.isArray(record.inputConfig)
+    ) {
+      const nextConfig = { ...(record.inputConfig as Record<string, unknown>) };
+      delete nextConfig._lodyDeliveryKind;
+      record.inputConfig = nextConfig;
+    }
+    return record;
+  };
+  const verifyAcceptedInputActive = async (prepared: SessionTurn): Promise<boolean> => {
+    const read = await history.readTurn(prepared.id);
     if (read.state === 'missing') return false;
-    throw new Error('Accepted Roost input history is not readable');
+    if (read.state !== 'ready') throw new Error('Accepted Roost input history is not readable');
+    return equal(stripMutableUserTurnFields(read.turn), stripMutableUserTurnFields(prepared));
   };
   const acceptInput = async (
     entry: SessionTurn,
@@ -3942,11 +4311,15 @@ const createNodeServicesForLease = async (
         const prior = priorMatch !== undefined;
         let created = false;
         if (dispatch && prior) {
-          if (!priorMatch.active) return false;
           const current = await readPrivateTurn(prepared.id);
           if (
             current.state === 'missing' ||
-            (current.state === 'ready' && !isSessionHistoryStatusAwaitingStart(current.turn.status))
+            (current.state === 'ready' &&
+              (!isSessionHistoryStatusAwaitingStart(current.turn.status) ||
+                !equal(
+                  stripMutableUserTurnFields(current.turn),
+                  stripMutableUserTurnFields(prepared)
+                )))
           )
             return false;
           if (current.state !== 'ready')
@@ -4046,11 +4419,7 @@ const createNodeServicesForLease = async (
     );
     await writeSerial;
     await historyGeneration.resolve();
-    const finalMatch = await historyGeneration.findAcceptedInput(prepared.id, matchesPrepared);
-    const active = await verifyAcceptedInputActive(
-      prepared.id,
-      finalMatch !== undefined && finalMatch !== 'conflict' && finalMatch.active
-    );
+    const active = await verifyAcceptedInputActive(prepared);
     return { status: 'accepted', turnId: prepared.id, active };
   };
   const inputAcceptance: import('@lody/shared/session-data').SessionInputAcceptance = {
@@ -4068,7 +4437,7 @@ const createNodeServicesForLease = async (
         ? {
             status: 'accepted',
             turnId: prepared.id,
-            active: await verifyAcceptedInputActive(prepared.id, match.active),
+            active: await verifyAcceptedInputActive(prepared),
           }
         : { status: 'unobserved' };
     },
@@ -4207,12 +4576,23 @@ const createNodeServicesForLease = async (
                 throw staleRead();
               if (tail.checkpoint === initial.checkpoint) return capture(response, tail);
               const from = Math.min(initial.from ?? Infinity, tail.from ?? Infinity);
+              const mergedIds = new Set(initial.ids);
+              const mergedRemoved = new Set(initial.removedIds ?? []);
+              for (const id of tail.removedIds ?? []) {
+                mergedRemoved.add(id);
+                mergedIds.delete(id);
+              }
+              for (const id of tail.ids) {
+                mergedIds.add(id);
+                mergedRemoved.delete(id);
+              }
               return capture(
                 reply(published, {
                   state: 'ready',
                   checkpoint: tail.checkpoint,
-                  ids: [...new Set([...initial.ids, ...tail.ids])],
+                  ids: [...mergedIds],
                   ...(from < Infinity ? { from, structure: true as const } : {}),
+                  ...(mergedRemoved.size > 0 ? { removedIds: [...mergedRemoved] } : {}),
                 }),
                 tail
               );

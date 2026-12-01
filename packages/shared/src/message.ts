@@ -843,12 +843,18 @@ export type SessionHistoryReadQuery =
       readonly transcriptVisibility?: boolean;
       readonly atCheckpoint?: string;
     }
-  | { readonly kind: 'readLatestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readLatestPage';
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
   | {
       readonly kind: 'readOlderPage';
       readonly cursor: string;
       readonly limit: number;
       readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
     }
   | { readonly kind: 'readOldestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
   | {

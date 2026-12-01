@@ -127,7 +127,8 @@ export function useConversationStreamItems(
           Math.abs(current.range.to - next.to) < VISIBLE_RANGE_HYSTERESIS_TURNS &&
           !(
             source.hasMoreOlder &&
-            ((next.from <= 2 && current.range.from > 2) ||
+            (next.from <= 2 ||
+              current.range.from <= 2 ||
               isUnloadedTurnId(source.index(next.from - 1)?.id ?? ''))
           )
         ) {

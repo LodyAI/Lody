@@ -1996,3 +1996,310 @@ it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sen
     view.dispose();
   }
 });
+
+it('preserves oldest retained turn on cursor-addressed live append, keeps loadOlder alive across streaming edits, and skips deduped older pages', async () => {
+  const hexCursor = (n: number) => n.toString(16).padStart(32, '0');
+  const allTurns: SessionHistory[] = Array.from({ length: 40 }, (_, i) => ({
+    id: `ca-${String(i).padStart(2, '0')}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    timestamp: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+    items: [{ type: 'text', text: `body-${i}` }],
+    fileDiff: [],
+  }));
+  const olderPrefix: SessionHistory[] = Array.from({ length: 4 }, (_, i) => ({
+    id: `ca-old-${i}`,
+    role: 'user',
+    timestamp: `2025-12-31T23:59:${String(i).padStart(2, '0')}.000Z`,
+    items: [{ type: 'text', text: `older-${i}` }],
+    fileDiff: [],
+  }));
+  const toRow = (turn: SessionHistory, turnKey: string): SessionDirectoryRow =>
+    createRoostDirectoryRow(undefined, turn as never, turnKey);
+  let notify: SessionDataChangeListener | undefined;
+  let releaseOlder: (() => void) | undefined;
+  let olderPhase = 0;
+
+  const reader: SessionHistoryReader = {
+    count: async () => {
+      throw new Error('count() should not be called');
+    },
+    readAt: async () => ({ state: 'missing' }),
+    readTurn: async (id) => {
+      const found = [...olderPrefix, ...allTurns].find((t) => t.id === id);
+      return found ? { state: 'ready', turn: found } : { state: 'missing' };
+    },
+    readTurns: async (ids) =>
+      ids.map((id) => {
+        const found = [...olderPrefix, ...allTurns].find((t) => t.id === id);
+        return found ? { state: 'ready', turn: found } : { state: 'missing' };
+      }),
+    readRange: async () => [],
+    readDirectory: async () => [],
+    readLatestDirectoryPage: async (limit) => {
+      const slice = allTurns.slice(-limit);
+      const hasMore = allTurns.length > slice.length;
+      const startIdx = allTurns.length - slice.length;
+      return {
+        rows: slice.map((t, idx) => toRow(t, hexCursor(100 + startIdx + idx))),
+        hasMoreOlder: hasMore,
+        cursor: hasMore ? hexCursor(100 + startIdx) : null,
+      };
+    },
+    readOlderDirectoryPage: async (cursor, limit) => {
+      if (cursor === hexCursor(101)) {
+        return {
+          rows: [toRow(allTurns[0]!, hexCursor(100))],
+          hasMoreOlder: false,
+          cursor: null,
+        };
+      }
+      if (cursor === 'dedup-start') {
+        olderPhase += 1;
+        await new Promise<void>((resolve) => {
+          releaseOlder = resolve;
+        });
+        return {
+          rows: [toRow(allTurns[0]!, hexCursor(100))],
+          hasMoreOlder: true,
+          cursor: 'dedup-next',
+        };
+      }
+      if (cursor === 'dedup-next') {
+        olderPhase += 1;
+        return {
+          rows: olderPrefix.slice(-limit).map((t, idx) => toRow(t, hexCursor(10 + idx))),
+          hasMoreOlder: false,
+          cursor: null,
+        };
+      }
+      return { rows: [], hasMoreOlder: false, cursor: null };
+    },
+    observe: (listener) => {
+      notify = listener;
+      const initialPage = Promise.resolve({
+        rows: allTurns.map((t, idx) => toRow(t, hexCursor(100 + idx))),
+        hasMoreOlder: false,
+        cursor: null,
+      });
+      return {
+        initial: initialPage.then((page) => page.rows),
+        initialPage,
+        unsubscribe: () => {
+          notify = undefined;
+        },
+      };
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+    expect(view.turnCount).toBe(40);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(view.index(0)?.id).toBe('ca-00');
+
+    allTurns.push({
+      id: 'ca-40',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:40.000Z',
+      items: [{ type: 'text', text: 'appended-40' }],
+      fileDiff: [],
+    });
+    notify?.({ kind: 'structure' });
+    await flushReaderChanges();
+    expect(view.turnCount).toBe(41);
+    expect(view.index(0)?.id).toBe('ca-00');
+    expect(view.index(40)?.id).toBe('ca-40');
+    expect(view.hasMoreOlder).toBe(false);
+
+    const streamReader: SessionHistoryReader = {
+      ...reader,
+      observe: (listener) => {
+        notify = listener;
+        const initialPage = Promise.resolve({
+          rows: allTurns.slice(0, 6).map((t, idx) => toRow(t, hexCursor(100 + idx))),
+          hasMoreOlder: true,
+          cursor: 'dedup-start',
+        });
+        return {
+          initial: initialPage.then((p) => p.rows),
+          initialPage,
+          unsubscribe: () => {
+            notify = undefined;
+          },
+        };
+      },
+    };
+    const streamView = createConversationViewFromReader(streamReader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 2,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    try {
+      await flushReaderChanges();
+      idle.runAll();
+      await streamView.ready;
+      const olderPromise = streamView.loadOlder!();
+      await Promise.resolve();
+      allTurns[5] = { ...allTurns[5]!, items: [{ type: 'text', text: 'streamed-in-flight' }] };
+      notify?.({ kind: 'changed', ids: [allTurns[5]!.id] });
+      await flushReaderChanges();
+      releaseOlder?.();
+      expect(await olderPromise).toBe(true);
+      expect(olderPhase).toBe(2);
+      expect(streamView.index(0)?.id).toBe('ca-old-0');
+      expect(streamView.turnCount).toBe(10);
+      expect(streamView.hasMoreOlder).toBe(false);
+    } finally {
+      streamView.dispose();
+    }
+  } finally {
+    view.dispose();
+  }
+});
+
+it('cursor-addressed rebase emits structure on same IDs and same-ID refresh includes evicted turn IDs in changed', async () => {
+  vi.useFakeTimers();
+  const allTurns: SessionHistoryEntry[] = Array.from({ length: 44 }, (_, idx) => ({
+    id: `ev-${String(idx).padStart(2, '0')}`,
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
+    items: [{ type: 'text', text: `body-${idx}` }],
+    fileDiff: [],
+  }));
+  const hexCursor = (n: number) => n.toString(16).padStart(32, '0');
+  const toRow = (turn: SessionHistoryEntry, cursor: string): SessionDirectoryRow =>
+    createRoostDirectoryRow(undefined, turn as never, cursor);
+  let notify: Parameters<SessionHistoryReader['observe']>[0] | undefined;
+  let failOlderOnce = true;
+
+  const reader: SessionHistoryReader = {
+    count: async () => allTurns.length,
+    readAt: async (pos) =>
+      allTurns[pos] ? { state: 'ready', turn: allTurns[pos]! } : { state: 'missing' },
+    readTurn: async (turnId) => {
+      const found = allTurns.find((t) => t.id === turnId);
+      return found ? { state: 'ready', turn: found } : { state: 'missing' };
+    },
+    readTurns: async (turnIds) =>
+      turnIds.map((id) => {
+        const found = allTurns.find((t) => t.id === id);
+        return found ? { state: 'ready', turn: found } : { state: 'missing' };
+      }),
+    readRange: async (from, to) => allTurns.slice(from, to),
+    readDirectory: async (from, to) =>
+      allTurns.slice(from, to).map((t, idx) => toRow(t, hexCursor(100 + from + idx))),
+    readAll: async () => [...allTurns],
+    readTurnOutput: async () => [],
+    readLatestDirectoryPage: async () => {
+      const slice = allTurns.slice(4);
+      return {
+        rows: slice.map((t, idx) => toRow(t, hexCursor(200 + idx))),
+        hasMoreOlder: true,
+        cursor: hexCursor(200),
+      };
+    },
+    readOlderDirectoryPage: async () => {
+      if (failOlderOnce) {
+        failOlderOnce = false;
+        throw new Error('stale older cursor');
+      }
+      return {
+        rows: allTurns.slice(0, 4).map((t, idx) => toRow(t, hexCursor(100 + idx))),
+        hasMoreOlder: false,
+        cursor: null,
+      };
+    },
+    observe: (listener) => {
+      notify = listener;
+      const initialPage = Promise.resolve({
+        rows: allTurns.slice(4).map((t, idx) => toRow(t, hexCursor(200 + idx))),
+        hasMoreOlder: true,
+        cursor: hexCursor(200),
+      });
+      return {
+        initial: initialPage.then((p) => p.rows),
+        initialPage,
+        unsubscribe: () => {
+          notify = undefined;
+        },
+      };
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    maxHydrated: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    for (let i = 0; i < 40 && !view.directoryReady; i += 1) await Promise.resolve();
+    idle.runAll();
+    await view.ready;
+    expect(view.turnCount).toBe(40);
+    expect(view.isHydrated(0)).toBe(false);
+
+    const events: Array<{ kind: string; ids?: readonly string[] }> = [];
+    const unsubscribe = view.subscribe((change) => {
+      events.push(
+        change.kind === 'changed' ? { kind: 'changed', ids: change.ids } : { kind: change.kind }
+      );
+    });
+
+    await expect(view.loadOlder!()).rejects.toThrow('stale older cursor');
+    await vi.advanceTimersByTimeAsync(100);
+    for (let i = 0; i < 40 && !events.some((e) => e.kind === 'structure'); i += 1) {
+      await Promise.resolve();
+    }
+    expect(events.some((e) => e.kind === 'structure')).toBe(true);
+    expect(view.hasMoreOlder).toBe(true);
+
+    events.length = 0;
+    allTurns[4] = { ...allTurns[4]!, items: [{ type: 'text', text: 'evicted-updated' }] };
+    notify?.({ kind: 'structure' });
+    for (
+      let i = 0;
+      i < 40 && !events.some((e) => e.kind === 'changed' && e.ids?.includes('ev-04'));
+      i += 1
+    ) {
+      await Promise.resolve();
+    }
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: 'changed', ids: expect.arrayContaining(['ev-04']) })
+    );
+
+    events.length = 0;
+    allTurns[4] = { ...allTurns[4]!, items: [{ type: 'text', text: 'evicted-mixed-append' }] };
+    allTurns.push({
+      id: 'ev-44',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:44.000Z',
+      items: [{ type: 'text', text: 'appended-tail' }],
+      fileDiff: [],
+    });
+    notify?.({ kind: 'structure' });
+    for (let i = 0; i < 40 && !events.some((e) => e.kind === 'structure'); i += 1) {
+      await Promise.resolve();
+    }
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: 'changed', ids: expect.arrayContaining(['ev-04']) })
+    );
+    expect(events.some((e) => e.kind === 'structure')).toBe(true);
+    unsubscribe();
+  } finally {
+    view.dispose();
+    vi.useRealTimers();
+  }
+});

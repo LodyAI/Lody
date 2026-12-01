@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
-import { getSessionRoomId, type MachineId, type SessionHistory, type SessionId } from '@lody/shared';
+import {
+  RoostCloudHistoryRequestError,
+  getSessionRoomId,
+  type MachineId,
+  type SessionHistory,
+  type SessionId,
+} from '@lody/shared';
 import {
   activateUserTurn,
   dispatchUserTurn,
@@ -297,5 +303,75 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     expect(unreachable.steerCalls).toEqual([]);
     expect(unreachable.historyActions).toEqual([]);
     expect(unreachable.dispatchCalls).toEqual([]);
+
+    const missingInReader = makeRoostRuntime({
+      turn: undefined,
+      historyBackend: 'roost',
+      steerResponse: { applied: true },
+    });
+    expect(
+      await steerUserTurn(missingInReader.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
+        entry: turn,
+      })
+    ).toBe(true);
+    expect(missingInReader.steerCalls).toHaveLength(1);
+  });
+
+  it('dispatchUserTurn and steerUserTurn propagate RoostCloudHistoryRequestError, abort cleanly, and steer never blocks RPC on upload ack', async () => {
+    const turn = userTurn('u-roost-blocked');
+    const blocked = makeRoostRuntime({
+      turn,
+      compareTurnOrder: async () => -1,
+    });
+    await expect(
+      dispatchUserTurn(blocked.runtime, 'sess-roost' as SessionId, turn.id, {
+        waitForUploadAck: async () => {
+          throw new RoostCloudHistoryRequestError(403);
+        },
+      })
+    ).rejects.toBeInstanceOf(RoostCloudHistoryRequestError);
+    expect(blocked.dispatchCalls).toHaveLength(0);
+    expect(blocked.upserts).toEqual([]);
+
+    const abortController = new AbortController();
+    const aborted = makeRoostRuntime({
+      turn,
+      compareTurnOrder: async () => -1,
+    });
+    await expect(
+      dispatchUserTurn(aborted.runtime, 'sess-roost' as SessionId, turn.id, {
+        signal: abortController.signal,
+        waitForUploadAck: async () => {
+          abortController.abort();
+          return false;
+        },
+      })
+    ).rejects.toThrow();
+    expect(aborted.dispatchCalls).toHaveLength(0);
+    expect(aborted.upserts).toEqual([]);
+
+    let rejectUpload!: (err: unknown) => void;
+    const uploadPending = new Promise<boolean>((_, reject) => {
+      rejectUpload = reject;
+    });
+    const blockedSteer = makeRoostRuntime({
+      turn: { ...turn, status: 'pending_apply' },
+      historyBackend: 'roost',
+      steerResponse: { applied: true },
+    });
+    const steerPromise = steerUserTurn(
+      blockedSteer.runtime,
+      'sess-roost' as SessionId,
+      'a-running',
+      turn.id,
+      {
+        waitForUploadAck: () => uploadPending,
+      }
+    );
+    await vi.waitFor(() => {
+      expect(blockedSteer.steerCalls).toHaveLength(1);
+    });
+    rejectUpload(new RoostCloudHistoryRequestError(403));
+    await expect(steerPromise).rejects.toBeInstanceOf(RoostCloudHistoryRequestError);
   });
 });

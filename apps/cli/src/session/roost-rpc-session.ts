@@ -207,7 +207,11 @@ export function createRoostRpcSessionServices(
             publication.checkpoint === checkpoint
           )
             return;
-          const response = await readResponse({ kind: 'readChanges', checkpoint: checkpoint! });
+          const response = await readResponse({
+            kind: 'readChanges',
+            checkpoint: checkpoint!,
+            includeBodies: false,
+          });
           if (controller.signal.aborted || disposed || !listeners.size) return;
           const change = SessionHistoryChangesSchema.parse(response.result);
           if (change.state === 'reset') {
@@ -281,22 +285,31 @@ export function createRoostRpcSessionServices(
     count: () => readResult<number>({ kind: 'count' }),
     readAt: (position) => readResult<SessionTurnRead>({ kind: 'readAt', position }),
     readTurn: (turnId) => readResult<SessionTurnRead>({ kind: 'readTurn', turnId }),
-    readTurns: (turnIds) =>
-      turnIds.length
-        ? readResult<readonly SessionTurnRead[]>({ kind: 'readTurns', turnIds: [...turnIds] })
-        : Promise.resolve([]),
+    readTurns: async (turnIds) => {
+      if (!turnIds.length) return [];
+      const results: SessionTurnRead[] = [];
+      for (let start = 0; start < turnIds.length; start += 500) {
+        const chunk = turnIds.slice(start, start + 500);
+        results.push(
+          ...(await readResult<readonly SessionTurnRead[]>({ kind: 'readTurns', turnIds: chunk }))
+        );
+      }
+      return results;
+    },
     readRange: (from, to) => readRange('readRange', from, to),
     readDirectory: (from, to) => readRange('readDirectory', from, to),
     readLatestDirectoryPage: (limit) =>
       readResult({
         kind: 'readLatestPage',
         limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
       }),
     readOlderDirectoryPage: (cursor, limit) =>
       readResult({
         kind: 'readOlderPage',
         cursor,
         limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
       }),
     readOldestDirectoryPage: (limit) =>
       readResult({
@@ -317,6 +330,7 @@ export function createRoostRpcSessionServices(
         kind: 'readLatestPage',
         limit: 40,
         withCheckpoint: true,
+        cursorAddressed: true,
       }).then((response) => {
         const page = response.result as SessionHistoryDirectoryPage;
         if (!page.checkpoint) throw new Error('Owner history checkpoint is unavailable');

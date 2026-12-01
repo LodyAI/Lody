@@ -95,7 +95,8 @@ export class RoostHistoryGeneration {
     cursor: bigint | undefined,
     changedIds: readonly string[],
     derivedIndexPuts: IndexPut[] = [],
-    expectedIndexes: IndexEntry[] = []
+    expectedIndexes: IndexEntry[] = [],
+    structuralFrom?: number
   ) {
     const through =
       cursor === undefined
@@ -113,7 +114,7 @@ export class RoostHistoryGeneration {
         ...receipts.map(({ table, key }) => ({ table, key, value: null })),
         ...expectedIndexes,
       ],
-      commitMetadata: roostCommitMetadata(this.observationScope, changedIds),
+      commitMetadata: roostCommitMetadata(this.observationScope, changedIds, structuralFrom),
       ...(through !== undefined && derivedIndexPuts.length
         ? {
             derivedIndexes: {
