@@ -33,6 +33,37 @@ function readMobileIosPhase(logPath) {
   return phase;
 }
 
+const MOBILE_IOS_FAILURE_REASONS = [
+  [/Rendered fatal startup error marker /u, 'fatal-startup-marker'],
+  [/Timed out after \d+ms waiting for ios authenticated startup/u, 'startup-timeout'],
+  [/Seeded authenticated session was not accepted/u, 'bounced-to-login'],
+  [/Unhandled promise rejection during ios authenticated startup/u, 'unhandled-rejection'],
+  [/Uncaught WebView error during ios authenticated startup/u, 'webview-error'],
+  [/Boot guard reported startup failure on ios/u, 'boot-failed'],
+  [/Convex WebSocket AuthError on ios/u, 'convex-ws-auth-error'],
+  [/Convex WebSocket FatalError on ios/u, 'convex-ws-fatal-error'],
+  [/Seeded authenticated session returned null user/u, 'null-session'],
+  [/crossDomain|capacitor-origin|missing Bearer/iu, 'auth-header-mismatch'],
+  [/simctl launch.*(?:ETIMEDOUT|timed out|killed)/iu, 'launch-timeout'],
+  [/Prebuilt simulator app|Prebuilt mobile web/u, 'prebuilt-artifact-invalid'],
+];
+
+export function readMobileIosFailureReason(logPath) {
+  let log;
+  try {
+    log = readFileSync(logPath, 'utf8');
+  } catch {
+    return 'unavailable';
+  }
+  const failLines = log
+    .split(/\r?\n/u)
+    .filter((line) => line.startsWith('[mobile-ios-auth-smoke] FAIL:'))
+    .join('\n');
+  if (!failLines) return 'unknown';
+  const match = MOBILE_IOS_FAILURE_REASONS.find(([pattern]) => pattern.test(failLines));
+  return match ? match[1] : 'unknown';
+}
+
 export function findLatestVerifySummary(selfhostDir) {
   const baseDir = join(selfhostDir, 'local-stack', '.state', 'verify-release');
   if (!existsSync(baseDir)) return null;
@@ -135,6 +166,7 @@ async function main() {
 
   if (process.env.SELFHOST_SUITE_LABEL === 'selfhost-mobile-ios-smoke') {
     console.log(`[selfhost-e2e] mobile-ios-phase=${readMobileIosPhase(logPath)}`);
+    console.log(`[selfhost-e2e] mobile-ios-reason=${readMobileIosFailureReason(logPath)}`);
   }
 
   const webhookUrl = process.env.FEISHU_ALERT_WEBHOOK_URL;

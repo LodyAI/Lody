@@ -634,7 +634,8 @@ describe('session request timeout recovery', () => {
     const wrappedFetch = createSessionTimeoutFetch({
       timeoutMs: 1_000,
       fetchImpl: async (input, init) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (url.endsWith('/organization/list')) {
           return abortableResponse(slowOrg.promise, init?.signal);
         }
@@ -654,5 +655,24 @@ describe('session request timeout recovery', () => {
     });
     caller.abort();
     await expect(abortedSession).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('invokes globalThis.fetch with globalThis as receiver for WebKit Window.fetch compatibility', async () => {
+    const receivers: unknown[] = [];
+    vi.stubGlobal('fetch', function (this: unknown) {
+      receivers.push(this);
+      if (this !== globalThis) {
+        throw new TypeError('Can only call Window.fetch on instances of Window');
+      }
+      return Promise.resolve(json(session('alice')));
+    });
+
+    const wrappedFetch = createSessionTimeoutFetch({ timeoutMs: 1_000 });
+    const sessionRes = await wrappedFetch('https://auth.example.test/api/auth/get-session');
+    const orgRes = await wrappedFetch('https://auth.example.test/api/auth/organization/list');
+
+    expect(sessionRes.ok).toBe(true);
+    expect(orgRes.ok).toBe(true);
+    expect(receivers).toEqual([globalThis, globalThis]);
   });
 });

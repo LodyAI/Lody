@@ -42,7 +42,7 @@ await test('iOS failure reporter exposes only the last recognized phase from the
         '[mobile-ios-auth-smoke] Ensuring selfhost stack (instance=internal-name)...',
         '[mobile-ios-auth-smoke] Preparing mobile iOS test-build for https://private.example...',
         '[mobile-ios-auth-smoke] Launching ai.lody.mobile on simulator...',
-        '[mobile-ios-auth-smoke] FAIL: auth of synthetic-account failed',
+        '[mobile-ios-auth-smoke] FAIL: Error: Timed out after 90000ms waiting for ios authenticated startup (route=/private-slug)',
         'unrelated output [mobile-ios-auth-smoke] PASS (should be ignored)',
       ].join('\n'),
       'utf8'
@@ -60,7 +60,9 @@ await test('iOS failure reporter exposes only the last recognized phase from the
     assert.deepEqual(result.stdout.trim().split('\n'), [
       '[selfhost-e2e] status=failed exitCode=1 suites=unavailable',
       '[selfhost-e2e] mobile-ios-phase=verify-auth',
+      '[selfhost-e2e] mobile-ios-reason=startup-timeout',
     ]);
+    assert.doesNotMatch(result.stdout, /private-slug/u);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
