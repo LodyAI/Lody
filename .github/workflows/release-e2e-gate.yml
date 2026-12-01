@@ -139,7 +139,7 @@ jobs:
 
   mobile-smoke-web:
     name: Mobile smoke web bundle
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.TONBO_RUNNER_ENABLED == 'true' && fromJSON('["self-hosted","linux","arm64","lody-cicd"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     env:
       NODE_VERSION: '22.23.4'
@@ -453,7 +453,7 @@ jobs:
 
   selfhost-e2e:
     name: Self-host E2EE & sync E2E (shard ${{ matrix.shard }}/3)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.TONBO_RUNNER_ENABLED == 'true' && fromJSON('["self-hosted","linux","arm64","lody-cicd"]') || 'ubuntu-24.04' }}
     environment: ${{ inputs.target-environment }}
     timeout-minutes: 30
     strategy:
@@ -495,16 +495,25 @@ jobs:
           CONVEX_BACKEND_VERSION: precompiled-2026-10-22-1447815
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mkcert libnss3-tools
+          if ! command -v mkcert >/dev/null 2>&1 || ! command -v certutil >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends mkcert libnss3-tools
+          fi
+          case "$(uname -m)" in
+            aarch64|arm64) CONVEX_ARCH="aarch64-unknown-linux-gnu" ;;
+            x86_64|amd64) CONVEX_ARCH="x86_64-unknown-linux-gnu" ;;
+            *) echo "Unsupported Linux arch: $(uname -m)" >&2; exit 1 ;;
+          esac
           CONVEX_DIR="${HOME}/.cache/convex/binaries/${CONVEX_BACKEND_VERSION}"
-          mkdir -p "${CONVEX_DIR}"
-          curl -fsSL \
-            "https://github.com/get-convex/convex-backend/releases/download/${CONVEX_BACKEND_VERSION}/convex-local-backend-x86_64-unknown-linux-gnu.zip" \
-            -o "${RUNNER_TEMP}/convex-local-backend.zip"
-          unzip -q -o "${RUNNER_TEMP}/convex-local-backend.zip" -d "${CONVEX_DIR}"
-          chmod +x "${CONVEX_DIR}/convex-local-backend"
-          rm -f "${RUNNER_TEMP}/convex-local-backend.zip"
+          if [[ ! -x "${CONVEX_DIR}/convex-local-backend" ]]; then
+            mkdir -p "${CONVEX_DIR}"
+            curl -fsSL --retry 3 --retry-all-errors \
+              "https://github.com/get-convex/convex-backend/releases/download/${CONVEX_BACKEND_VERSION}/convex-local-backend-${CONVEX_ARCH}.zip" \
+              -o "${RUNNER_TEMP}/convex-local-backend.zip"
+            unzip -q -o "${RUNNER_TEMP}/convex-local-backend.zip" -d "${CONVEX_DIR}"
+            chmod +x "${CONVEX_DIR}/convex-local-backend"
+            rm -f "${RUNNER_TEMP}/convex-local-backend.zip"
+          fi
 
       - name: Checkout self-host E2E harness (read-only deploy key)
         if: vars.SELFHOST_E2E_ENABLED == 'true'
@@ -555,7 +564,7 @@ jobs:
 
   selfhost-mobile-smoke-web:
     name: Self-host Mobile iOS smoke web bundle
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.TONBO_RUNNER_ENABLED == 'true' && fromJSON('["self-hosted","linux","arm64","lody-cicd"]') || 'ubuntu-24.04' }}
     environment: ${{ inputs.target-environment }}
     timeout-minutes: 20
     env:
