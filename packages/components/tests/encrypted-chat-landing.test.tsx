@@ -152,6 +152,7 @@ vi.mock('../src/components/mobile/mobile-home-screen', () => ({
 import { ChatLanding } from '../src/components/chat/chat-landing';
 import * as cliApiKey from '../src/lib/cli-api-key';
 import { TodayConvertDialog } from '../src/components/today/today-convert-dialog';
+import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
 import { chatScopeAtom, archiveScopeAtom } from '../src/atoms/sidebar-state';
@@ -793,6 +794,72 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
     expect(landing.router.state.location.pathname).toBe('/chat');
     landing.expectPageDraftUntouched();
   } finally {
+    await landing.repo.destroy();
+  }
+});
+
+it('on a phone, Convert to task opens the new-chat page as a sheet and takes over the open keyboard', async () => {
+  mobile.enabled = true;
+  // The Today row being edited: its keyboard is up when the toolbar button is tapped.
+  const row = document.createElement('div');
+  row.setAttribute('contenteditable', 'true');
+  row.tabIndex = 0;
+  document.body.append(row);
+  row.focus();
+  // jsdom never focuses a contenteditable without tabindex (browsers do), so
+  // record which element each focus request targets.
+  const focused: string[] = [];
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  focus.mockImplementation(function (this: HTMLElement) {
+    focused.push(this.id || this.tagName);
+  });
+  const presented: string[][] = [];
+  const openChanges: boolean[] = [];
+  const landing = await renderEmbeddedLanding(
+    async () => {},
+    undefined,
+    (accepted) => (
+      <TodayMobileContext.Provider value>
+        <TodayConvertDialog
+          open
+          prompt={'Write the guide'}
+          promptWithAncestors={'- Launch\n  - Write the guide'}
+          onAccepted={(sessionId) => accepted.push(sessionId)}
+          onOpenChange={(open) => openChanges.push(open)}
+          onPresented={() => presented.push([...focused])}
+        />
+      </TodayMobileContext.Provider>
+    )
+  );
+  try {
+    const sheet = document.querySelector('[data-testid="today-convert-dialog"]')!;
+    // The mobile new-chat page, not the desktop dialog layout.
+    expect(sheet.querySelector('[data-layout]')).toBeNull();
+    expect(sheet.querySelector('[aria-label="Machine"]')).not.toBeNull();
+    expect(sheet.textContent).toContain('Convert to task');
+    expect(sheet.querySelector('[data-testid="today-convert-ancestors"]')).not.toBeNull();
+    const prompt = sheet.querySelector<HTMLElement>('#today-convert-prompt')!;
+    expect(prompt).not.toBeNull();
+    // The mobile composer is rich text; the seeded draft is what it shows.
+    expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe(
+      '- Launch\n  - Write the guide'
+    );
+    expect(prompt.textContent).toContain('Write the guide');
+    // The open keyboard moves to the sheet's prompt before Today lets go of its row.
+    expect(presented).toEqual([['today-convert-prompt']]);
+
+    await act(async () => sheet.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+    expect(openChanges).toEqual([false]);
+    openChanges.length = 0;
+
+    await landing.send();
+    expect(landing.accepted).toEqual([RESERVED_ID]);
+    expect(openChanges).toEqual([false]);
+    expect(landing.router.state.location.pathname).toBe('/chat');
+    landing.expectPageDraftUntouched();
+  } finally {
+    focus.mockRestore();
+    row.remove();
     await landing.repo.destroy();
   }
 });

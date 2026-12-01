@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
@@ -39,6 +39,10 @@ import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { useTheme } from '@/theme-provider';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { Dialog } from '@/ui/dialog';
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
+import { TodayMobileContext } from '@/components/today/outline.stylex';
+import { InlinePageReview } from '../MobileNewChatSheet.stories';
+import { MOBILE_NEW_CHAT_PROMPT_ID } from '@/components/chat/submission/use-composer-navigation-focus';
 
 /**
  * Today's "Convert to task" dialog for Storybook: the product's own header,
@@ -176,6 +180,8 @@ export type ConvertDialogPreviewProps = {
   /** "Start task", with the prompt as sent. */
   onStart: (prompt: string) => void;
   hintType?: ChatLandingHintType;
+  /** Phone only: the sheet's prompt took over the keyboard (the product landing's handoff). */
+  onPresented?: () => void;
 };
 
 export function ConvertDialogPreview({
@@ -184,8 +190,35 @@ export function ConvertDialogPreview({
   onOpenChange,
   onStart,
   hintType = null,
+  onPresented,
 }: ConvertDialogPreviewProps) {
   const { t } = useTranslation();
+  const mobile = useContext(TodayMobileContext);
+  // The product's phone sheet: the mobile new-chat page pulled up over Today.
+  if (mobile) {
+    return (
+      <Drawer open={open} onOpenChange={onOpenChange} repositionInputs={false}>
+        <DrawerContent xstyle={previewStyles.mobileSheet} data-testid="today-convert-dialog">
+          <DrawerTitle visuallyHidden>{t('today.convertTitle', 'Convert to task')}</DrawerTitle>
+          <DrawerDescription visuallyHidden>
+            {t('today.convertTitle', 'Convert to task')}
+          </DrawerDescription>
+          {open ? <KeyboardHandoff onPresented={onPresented} /> : null}
+          {open ? (
+            <InlinePageReview
+              initialText={prompt}
+              fullRunConfig
+              onSend={(text) => onStart(text)}
+              sheet={{
+                title: t('today.convertTitle', 'Convert to task'),
+                onClose: () => onOpenChange(false),
+              }}
+            />
+          ) : null}
+        </DrawerContent>
+      </Drawer>
+    );
+  }
   return (
     <PlatformContext.Provider value={storyPlatform}>
       <Dialog.Root open={open} onOpenChange={(next) => onOpenChange(next)}>
@@ -210,6 +243,20 @@ export function ConvertDialogPreview({
       </Dialog.Root>
     </PlatformContext.Provider>
   );
+}
+
+/** The product landing's mount: move an open keyboard to the prompt, then tell the host. */
+function KeyboardHandoff({ onPresented }: { onPresented?: () => void }) {
+  const onPresentedRef = useRef(onPresented);
+  onPresentedRef.current = onPresented;
+  useEffect(() => {
+    const active = document.activeElement;
+    if (active?.closest('[contenteditable]:not([contenteditable="false"])')) {
+      document.getElementById(MOBILE_NEW_CHAT_PROMPT_ID)?.focus({ preventScroll: true });
+    }
+    onPresentedRef.current?.();
+  }, []);
+  return null;
 }
 
 function ConvertDialogBody({
@@ -386,4 +433,12 @@ const themeStyles = stylex.create({
 
 const previewStyles = stylex.create({
   layout: { display: 'contents' },
+  // The product sheet's sizing (`today-convert-dialog.tsx`).
+  mobileSheet: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: 'calc(100dvh - var(--safe-area-top, 0px) - 12px)',
+    maxHeight: 'none',
+    overflow: 'hidden',
+  },
 });

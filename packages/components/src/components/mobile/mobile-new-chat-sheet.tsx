@@ -8,13 +8,18 @@ import {
   type ReactNode,
 } from 'react';
 import { useDrag } from '@use-gesture/react';
+import { X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { withClassName } from '@/lib/stylex';
 import { getSessionChatInputAreaShellStyles } from '@/components/chat/composer-surface';
 import { BaseHeader } from '@/components/page-headers/base-header';
-import { MobileSessionHeaderBackButton } from '@/components/mobile/glass-icon-button';
+import {
+  GlassIconButton,
+  MobileSessionHeaderBackButton,
+} from '@/components/mobile/glass-icon-button';
 import { SessionConversationPage } from '@/components/sessions/session-conversation-page';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -28,6 +33,8 @@ export type MobileNewChatSheetLabels = {
   title?: string;
   description?: string;
   backAriaLabel?: string;
+  /** The sheet presentation's dismiss button. */
+  closeAriaLabel?: string;
 };
 
 export type MobileNewChatSheetProps = {
@@ -49,6 +56,12 @@ export type MobileNewChatSheetContentProps = {
   className?: string;
   scrollAreaClassName?: string;
   xstyle?: stylex.StyleXStyles;
+  /**
+   * `page` (default) fills the screen under the status bar with a Back chip;
+   * `sheet` sits in a bottom sheet below the status bar and dismisses with a
+   * close button.
+   */
+  presentation?: 'page' | 'sheet';
 };
 
 /* Keep in sync with `.mobile-drill-in` in `style/index.css`. */
@@ -67,13 +80,18 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-/** New-chat page over the still-mounted mobile home or project screen. */
+/**
+ * New-chat page over the still-mounted mobile home or project screen; with
+ * `presentation="sheet"` its content fills the host's bottom sheet instead.
+ */
 export function MobileNewChatSheet({
   open,
   onOpenChange,
   ...contentProps
 }: MobileNewChatSheetProps) {
   if (!open) return null;
+  if (contentProps.presentation === 'sheet')
+    return <MobileNewChatSheetContent {...contentProps} onClose={() => onOpenChange(false)} />;
   return <MobileNewChatPage {...contentProps} onClose={() => onOpenChange(false)} />;
 }
 
@@ -249,6 +267,7 @@ export function MobileNewChatSheetContent({
   className,
   scrollAreaClassName,
   xstyle,
+  presentation = 'page',
   onClose,
 }: MobileNewChatSheetContentProps & { onClose?: () => void }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -259,21 +278,36 @@ export function MobileNewChatSheetContent({
   }, []);
   const fold = useHorizontalFoldLayout(scrollArea, true);
   useKeyboardAwareScrollIntoView(scrollRef);
-  const headerInset = isNativeAppShell() ? 'calc(3rem + var(--safe-area-top, 0px))' : '3rem';
+  const { t } = useTranslation();
+  const sheet = presentation === 'sheet';
+  const headerInset =
+    !sheet && isNativeAppShell() ? 'calc(3rem + var(--safe-area-top, 0px))' : '3rem';
   return (
-    <div {...withClassName(stylex.props(styles.root, xstyle), className)}>
+    <div {...withClassName(stylex.props(styles.root, sheet && styles.flexFill, xstyle), className)}>
       <Coordinator>
         <SessionConversationPage xstyle={styles.flexFill}>
           <BaseHeader
             truncateTitle={false}
             hideMenuButton
             xstyle={styles.header}
-            style={{ height: headerInset, paddingTop: 'var(--safe-area-top, 0px)' }}
+            style={{
+              height: headerInset,
+              paddingTop: sheet ? undefined : 'var(--safe-area-top, 0px)',
+            }}
             leading={
-              <MobileSessionHeaderBackButton
-                label={labels.backAriaLabel}
-                onBack={() => onClose?.()}
-              />
+              sheet ? (
+                <GlassIconButton
+                  label={labels.closeAriaLabel ?? t('common.close', 'Close')}
+                  onClick={() => onClose?.()}
+                >
+                  <X {...stylex.props(styles.closeGlyph)} strokeWidth={1.75} />
+                </GlassIconButton>
+              ) : (
+                <MobileSessionHeaderBackButton
+                  label={labels.backAriaLabel}
+                  onBack={() => onClose?.()}
+                />
+              )
             }
             title={targetNode}
           />
@@ -364,4 +398,5 @@ const styles = stylex.create({
   description: { fontSize: '12px', lineHeight: '16px', color: themeColors.mutedForeground },
   summarySpacer: { minHeight: '24px', flex: '1 1 0%' },
   summaryBottom: { height: '24px', flexShrink: 0 },
+  closeGlyph: { width: 18, height: 18 },
 });
