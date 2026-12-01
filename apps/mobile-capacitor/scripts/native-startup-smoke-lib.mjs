@@ -397,7 +397,7 @@ export async function runWithTransientRetry(
       );
     }
     const delayMs = baseDelayMs * attempt;
-    onRetry?.({ attempt, maxRetries, delayMs, status: result.status, output });
+    await onRetry?.({ attempt, maxRetries, delayMs, status: result.status, output });
     await sleep(delayMs);
   }
 }

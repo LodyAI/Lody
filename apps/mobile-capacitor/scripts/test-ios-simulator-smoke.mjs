@@ -7,7 +7,7 @@
  * boot + Better Auth session probe converge cleanly to /login with zero
  * uncaught errors or unhandled promise rejections.
  */
-import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -28,12 +28,15 @@ import {
   buildSmokeProbeScript,
   collectRedirectOrigins,
   injectSmokeProbeHtml,
-  isTransientCocoaPodsError,
   parseSmokeCliArgs,
-  runWithTransientRetry,
   selectIosSimulatorTarget,
   startSmokeStubServer,
 } from './native-startup-smoke-lib.mjs';
+import {
+  captureCleanPodfileSnapshots,
+  restorePodfileSnapshots,
+  syncCapacitorIos,
+} from './cap-sync-ios.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -54,35 +57,6 @@ function runInherited(command, args, options = {}) {
   }
 }
 
-function runStreamingCapture(command, args, options = {}) {
-  return new Promise((resolve) => {
-    const chunks = [];
-    const child = spawn(command, args, {
-      stdio: ['inherit', 'pipe', 'pipe'],
-      ...options,
-    });
-    child.stdout?.on('data', (chunk) => {
-      process.stdout.write(chunk);
-      chunks.push(chunk);
-    });
-    child.stderr?.on('data', (chunk) => {
-      process.stderr.write(chunk);
-      chunks.push(chunk);
-    });
-    child.once('error', (error) => {
-      resolve({ status: null, output: Buffer.concat(chunks).toString('utf8'), error });
-    });
-    child.once('close', (status, signal) => {
-      resolve({
-        status,
-        output: Buffer.concat(chunks).toString('utf8'),
-        error: null,
-        errorMessage: `${command} ${args.join(' ')} exited with ${status === null ? `signal ${signal}` : `code ${status}`}`,
-      });
-    });
-  });
-}
-
 function runCapture(command, args, options = {}) {
   return execFileSync(command, args, {
     encoding: 'utf8',
@@ -101,14 +75,6 @@ async function launchApp(udid) {
   );
   process.stdout.write(stdout);
   process.stderr.write(stderr);
-}
-
-function isFileCleanInGit(repoDir, relPath) {
-  const res = spawnSync('git', ['status', '--porcelain', '--', relPath], {
-    cwd: repoDir,
-    encoding: 'utf8',
-  });
-  return res.status === 0 && res.stdout.trim().length === 0;
 }
 
 async function main() {
@@ -146,37 +112,14 @@ async function main() {
     }
 
     if (!options.skipSync) {
-      for (const rel of ['ios/App/Podfile', 'ios/App/Podfile.lock']) {
-        const abs = join(APP_DIR, rel);
-        if (existsSync(abs) && isFileCleanInGit(APP_DIR, rel)) {
-          podfileSnapshots.push({ abs, content: readFileSync(abs) });
-        }
-      }
+      podfileSnapshots.push(...captureCleanPodfileSnapshots(APP_DIR));
       console.log('[ios-simulator-smoke] Syncing Capacitor iOS project...');
-      await runWithTransientRetry(
-        () =>
-          runStreamingCapture(
-            process.execPath,
-            ['./node_modules/@capacitor/cli/bin/capacitor', 'sync', 'ios'],
-            {
-              cwd: APP_DIR,
-              env: buildEnv,
-            }
-          ),
-        {
-          maxRetries: 2,
-          baseDelayMs: 3_000,
-          isRetryable: isTransientCocoaPodsError,
-          onRetry: ({ attempt, maxRetries, delayMs }) => {
-            for (const snapshot of podfileSnapshots) {
-              writeFileSync(snapshot.abs, snapshot.content);
-            }
-            console.warn(
-              `[ios-simulator-smoke] Transient CocoaPods/network error during cap sync ios; retrying (${attempt}/${maxRetries}) in ${delayMs}ms...`
-            );
-          },
-        }
-      );
+      await syncCapacitorIos({
+        appDir: APP_DIR,
+        env: buildEnv,
+        podfileSnapshots,
+        logPrefix: '[ios-simulator-smoke]',
+      });
     }
 
     if (!existsSync(join(IOS_APP_DIR, 'App.xcworkspace'))) {
@@ -359,9 +302,7 @@ async function main() {
     if (stub) {
       await stub.close().catch(() => {});
     }
-    for (const snapshot of podfileSnapshots) {
-      writeFileSync(snapshot.abs, snapshot.content);
-    }
+    restorePodfileSnapshots(podfileSnapshots);
     rmSync(scratchDir, { recursive: true, force: true });
   }
 }
