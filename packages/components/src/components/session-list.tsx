@@ -5,13 +5,7 @@ import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { themeColors } from '../style/theme-colors.stylex';
-import {
-  themeDuration,
-  themeEasing,
-  themeFontWeight,
-  themeRadius,
-  themeSpace,
-} from '../style/theme-scale.stylex';
+import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
   DndContext,
@@ -178,7 +172,6 @@ const rowStyles = stylex.create({
     userSelect: 'none',
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 2)',
-    fontWeight: 'var(--font-weight-normal)',
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: 'var(--default-transition-duration)',
@@ -264,7 +257,6 @@ const rowStyles = stylex.create({
   fullWidth: { width: '100%' },
   dragging: { opacity: 0.6 },
   spacer: { flex: '1 1 0%' },
-  repoMedium: { fontWeight: themeFontWeight.medium },
   groupSpacing: { marginBottom: { default: themeSpace[3], ':last-child': 0 } },
   groupSpacingCollapsed: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   projectGroupSpacing: { marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
@@ -1984,6 +1976,7 @@ function ProjectGroupHeaderRow({
         'group',
         stylex.props(
           rowStyles.projectHeader,
+          sidebarSurface.heading,
           !selected && !isMobile
             ? rowStyles.projectHeaderInteractive
             : rowStyles.projectHeaderPlain,
@@ -2253,7 +2246,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const headerBaseColorClass = isGroupLabel ? SIDEBAR_GROUP_LABEL_COLOR_CLASS : undefined;
   const headerTypographyClass = isGroupLabel
     ? SIDEBAR_GROUP_LABEL_CLASS
-    : cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(rowStyles.repoMedium).className);
+    : cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(sidebarSurface.heading).className);
 
   return (
     <div
