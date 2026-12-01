@@ -44,11 +44,20 @@ export class AcpTimeoutError extends Error {
 }
 
 const toCommandSummaries = (
-  commands: readonly { readonly name: string; readonly description: string }[] | undefined
+  commands:
+    | readonly {
+        readonly kind?: 'command' | 'skill';
+        readonly name: string;
+        readonly description: string;
+        readonly inputHint?: string | null;
+      }[]
+    | undefined
 ): AcpCommandSummary[] | undefined =>
-  commands?.map(({ name, description }) => ({
+  commands?.map(({ kind, name, description, inputHint }) => ({
     name,
     ...(description ? { description } : {}),
+    ...(kind === 'skill' ? { kind } : {}),
+    ...(inputHint ? { inputHint } : {}),
   }));
 
 /**

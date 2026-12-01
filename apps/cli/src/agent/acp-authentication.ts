@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import * as acp from '@agentclientprotocol/sdk';
+import type * as acpUnstable from '@agentclientprotocol/sdk/unstable';
+import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AuthMethod } from '@agentclientprotocol/sdk';
+import { negotiateWireDriverOnStream } from './drivers/negotiate-connection';
+import { mapV2AuthMethod } from './drivers/v2/v2-event-mapper';
 import { z } from 'zod';
 import type {
   AgentConfigCliType,
@@ -242,9 +246,7 @@ function isAllowedAuthorizationUrl(value: string): boolean {
   }
 }
 
-function toAuthenticationForm(
-  request: acp.CreateElicitationRequest
-): MachineAcpAuthenticationForm | null {
+function toAuthenticationForm(request: unknown): MachineAcpAuthenticationForm | null {
   const rawRequest = asRecord(request);
   const schema = asRecord(rawRequest?.requestedSchema);
   const properties = asRecord(schema?.properties);
@@ -1267,89 +1269,186 @@ export class AcpAuthenticationManager {
                 throw new Error(`${options.agentType} ACP authentication streams are unavailable`);
               }
               let interactionError: string | undefined;
-              const app = acp
-                .client({ name: 'lody-authentication' })
-                .onRequest(acp.methods.client.elicitation.create, async ({ params }) => {
-                  const raw = asRecord(params);
-                  if (raw?.mode === 'url') {
-                    if (typeof raw.url !== 'string' || !isAllowedAuthorizationUrl(raw.url)) {
-                      const error = `${options.agentType} requested an unsafe authentication URL. Lody only opens HTTP and HTTPS authorization pages.`;
-                      interactionError = error;
-                      this.logger.debug(`[acp-auth] ${error}`);
-                      options.onProgress?.({ status: 'error', error });
-                      return { action: 'decline' as const };
-                    }
-                    const interactionId = randomUUID();
-                    const inputPromise = this.waitForAuthenticationInput(running, interactionId);
-                    if (!inputPromise) return { action: 'decline' as const };
-                    options.onProgress?.({
-                      status: 'authorization',
-                      authorizationUrl: raw.url,
-                      interactionId,
-                      message:
-                        typeof raw.message === 'string'
-                          ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
-                          : undefined,
-                      requiresAuthorizationConsent: true,
-                    });
-                    const input = await inputPromise;
-                    return input.action === 'accept'
-                      ? { action: 'accept' as const }
-                      : { action: input.action };
-                  }
-                  const form = toAuthenticationForm(params);
-                  if (!form) {
-                    const error = `${options.agentType} requested an unsupported authentication form or one larger than Lody's ${ACP_AUTHENTICATION_FORM_MAX_BYTES / 1024} KiB limit. Lody currently supports text, secret, and single-select fields.`;
+              const handleAuthElicitation = async (
+                params: unknown,
+                signal?: AbortSignal
+              ): Promise<v2.CreateElicitationResponse & acpUnstable.CreateElicitationResponse> => {
+                if (signal?.aborted) {
+                  return { action: 'cancel' };
+                }
+                const raw = asRecord(params);
+                if (raw?.mode === 'url') {
+                  if (typeof raw.url !== 'string' || !isAllowedAuthorizationUrl(raw.url)) {
+                    const error = `${options.agentType} requested an unsafe authentication URL. Lody only opens HTTP and HTTPS authorization pages.`;
                     interactionError = error;
                     this.logger.debug(`[acp-auth] ${error}`);
                     options.onProgress?.({ status: 'error', error });
-                    return { action: 'decline' as const };
+                    return { action: 'decline' };
                   }
                   const interactionId = randomUUID();
                   const inputPromise = this.waitForAuthenticationInput(running, interactionId);
-                  if (!inputPromise) return { action: 'decline' as const };
+                  if (!inputPromise) return { action: 'decline' };
+                  let onAbort: (() => void) | undefined;
+                  if (signal) {
+                    onAbort = () => {
+                      if (running.pendingInteraction?.id === interactionId) {
+                        running.pendingInteraction.resolve({ action: 'cancel' });
+                        running.pendingInteraction = undefined;
+                      }
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                  }
                   options.onProgress?.({
-                    status: 'input-required',
+                    status: 'authorization',
+                    authorizationUrl: raw.url,
                     interactionId,
                     message:
-                      typeof raw?.message === 'string'
+                      typeof raw.message === 'string'
                         ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
-                        : `Enter the information requested by ${options.agentType}`,
-                    form,
+                        : undefined,
+                    requiresAuthorizationConsent: true,
                   });
+                  try {
+                    const input = await inputPromise;
+                    return input.action === 'accept'
+                      ? { action: 'accept' }
+                      : input.action === 'cancel'
+                        ? { action: 'cancel' }
+                        : { action: 'decline' };
+                  } finally {
+                    if (signal && onAbort) {
+                      signal.removeEventListener('abort', onAbort);
+                    }
+                  }
+                }
+                const form = toAuthenticationForm(params);
+                if (!form) {
+                  const error = `${options.agentType} requested an unsupported authentication form or one larger than Lody's ${ACP_AUTHENTICATION_FORM_MAX_BYTES / 1024} KiB limit. Lody currently supports text, secret, and single-select fields.`;
+                  interactionError = error;
+                  this.logger.debug(`[acp-auth] ${error}`);
+                  options.onProgress?.({ status: 'error', error });
+                  return { action: 'decline' };
+                }
+                const interactionId = randomUUID();
+                const inputPromise = this.waitForAuthenticationInput(running, interactionId);
+                if (!inputPromise) return { action: 'decline' };
+                let onAbort: (() => void) | undefined;
+                if (signal) {
+                  onAbort = () => {
+                    if (running.pendingInteraction?.id === interactionId) {
+                      running.pendingInteraction.resolve({ action: 'cancel' });
+                      running.pendingInteraction = undefined;
+                    }
+                  };
+                  signal.addEventListener('abort', onAbort, { once: true });
+                }
+                options.onProgress?.({
+                  status: 'input-required',
+                  interactionId,
+                  message:
+                    typeof raw?.message === 'string'
+                      ? raw.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH)
+                      : `Enter the information requested by ${options.agentType}`,
+                  form,
+                });
+                try {
                   const input = await inputPromise;
                   return input.action === 'accept'
-                    ? { action: 'accept' as const, content: input.content ?? {} }
-                    : { action: input.action };
-                });
+                    ? {
+                        action: 'accept',
+                        content: (input.content ?? {}) as Record<
+                          string,
+                          v2.ElicitationContentValue
+                        >,
+                      }
+                    : input.action === 'cancel'
+                      ? { action: 'cancel' }
+                      : { action: 'decline' };
+                } finally {
+                  if (signal && onAbort) {
+                    signal.removeEventListener('abort', onAbort);
+                  }
+                }
+              };
+
               const stream = acp.ndJsonStream(
                 createStdinWritableStream(child.stdin),
                 createStdoutReadableStream(child.stdout)
               );
-              await Promise.race([
-                app.connectWith(stream, async (context) => {
-                  const initialized = await context
-                    .request(
-                      acp.methods.agent.initialize,
-                      {
-                        protocolVersion: acp.PROTOCOL_VERSION,
-                        clientCapabilities: {
-                          auth: {
-                            terminal: false,
-                            _meta: { lody: { credentialForm: { version: 1 } } },
-                          },
-                          elicitation: { form: {}, url: {} },
+
+              const abortPromise = new Promise<never>((_resolve, reject) => {
+                if (running.abortController.signal.aborted) {
+                  reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
+                  return;
+                }
+                running.abortController.signal.addEventListener(
+                  'abort',
+                  () => reject(new DOMException('ACP authentication was cancelled', 'AbortError')),
+                  { once: true }
+                );
+              });
+
+              const runProtocolAuth = async (): Promise<void> => {
+                const handshake = await negotiateWireDriverOnStream({
+                  target: stream,
+                  v2InitRequest: {
+                    protocolVersion: 2,
+                    info: { name: 'lody', title: 'Lody', version: '2.0.0' },
+                    capabilities: {
+                      auth: {
+                        _meta: {
+                          'ai.lody/credential_form': { version: 1 },
+                          lody: { credentialForm: { version: 1 } },
                         },
-                        clientInfo: { name: 'lody', title: 'Lody', version: '1' },
                       },
-                      { cancellationSignal: running.abortController.signal }
-                    )
-                    .catch(() => {
-                      throw new Error(
-                        `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
-                      );
-                    });
-                  const advertisedMethods = [...(initialized.authMethods ?? [])];
+                      elicitation: { form: {}, url: {} },
+                    },
+                  },
+                  v1InitRequest: {
+                    protocolVersion: acp.PROTOCOL_VERSION,
+                    clientCapabilities: {
+                      auth: {
+                        terminal: false,
+                        _meta: { lody: { credentialForm: { version: 1 } } },
+                      },
+                      elicitation: { form: {}, url: {} },
+                    },
+                    clientInfo: { name: 'lody', title: 'Lody', version: '1' },
+                  },
+                  v2Callbacks: {
+                    sessionUpdate: async () => {},
+                    requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+                    createElicitation: (params, signal) => handleAuthElicitation(params, signal),
+                  },
+                  v1Callbacks: {
+                    sessionUpdate: async () => {},
+                    requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+                    createElicitation: (params) => handleAuthElicitation(params),
+                  },
+                }).catch(() => {
+                  throw new Error(
+                    `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
+                  );
+                });
+
+                try {
+                  const advertisedMethods: AuthMethod[] =
+                    handshake.protocolVersion === 2
+                      ? (handshake.initResponse.authMethods ?? []).map((m) => {
+                          const mapped = mapV2AuthMethod(m);
+                          return {
+                            id: mapped.id,
+                            name: mapped.name,
+                            ...(mapped.description != null
+                              ? { description: mapped.description }
+                              : {}),
+                            type: mapped.type,
+                            ...(mapped.args ? { args: [...mapped.args] } : {}),
+                            ...(mapped.meta ? { _meta: mapped.meta } : {}),
+                          } as AuthMethod;
+                        })
+                      : [...(handshake.initResponse.authMethods ?? [])];
+
                   const methods = advertisedMethods.filter(
                     (method) => getAuthMethodType(method) === 'agent'
                   );
@@ -1383,9 +1482,6 @@ export class AcpAuthenticationManager {
                     );
                   }
                   let methodId: string | undefined;
-                  // A method picked before the flow started is honored only while
-                  // the agent still advertises it: the list the reader saw may
-                  // come from an older probe or an older agent build.
                   const requestedMethodId = options.methodId?.trim() || undefined;
                   if (
                     requestedMethodId &&
@@ -1431,26 +1527,31 @@ export class AcpAuthenticationManager {
                       `${options.agentType} no longer advertises authentication method ${methodId}`
                     );
                   }
-                  await context
-                    .request(
-                      acp.methods.agent.authenticate,
-                      { methodId },
-                      { cancellationSignal: running.abortController.signal }
-                    )
-                    .catch(() => {
-                      // The agent controls JSON-RPC error text and may echo submitted
-                      // credentials, including encoded or partial values. Never forward it.
-                      throw new Error(
-                        interactionError ??
-                          `${options.agentType} ACP authentication failed. Check the sign-in details and try again.`
-                      );
-                    });
+                  const executeLogin =
+                    handshake.protocolVersion === 2
+                      ? handshake.connection.loginAuth(
+                          { methodId },
+                          {
+                            cancellationSignal: running.abortController.signal,
+                            stopWaitingOnCancel: true,
+                          }
+                        )
+                      : handshake.connection.authenticate({ methodId });
+                  await executeLogin.catch(() => {
+                    throw new Error(
+                      interactionError ??
+                        `${options.agentType} ACP authentication failed. Check the sign-in details and try again.`
+                    );
+                  });
                   if (interactionError) {
                     throw new Error(interactionError);
                   }
-                }),
-                startupMonitor.abortPromise,
-              ]);
+                } finally {
+                  handshake.connection.close();
+                }
+              };
+
+              await Promise.race([runProtocolAuth(), abortPromise, startupMonitor.abortPromise]);
             } catch (error) {
               operationFailed = true;
               operationError = error;

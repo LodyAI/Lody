@@ -134,6 +134,7 @@ export interface V2WireConnection extends WireConnectionHandle {
     params: v2.DisableProviderRequest,
     options?: SendRequestOptions
   ): Promise<v2.DisableProviderResponse>;
+  registerMcpServer(options: v2.McpServerOptions): v2.McpServerRegistration;
 }
 
 export type V2WireConnector = (
@@ -160,6 +161,8 @@ export const connectV2WireDriver: V2WireConnector = (
    * apply strictly in receive order.
    */
   let updateChain: Promise<void> = Promise.resolve();
+  const mcpOverAcpProvider = new v2.McpOverAcpProvider();
+  const mcpRegistrations: v2.McpServerRegistration[] = [];
 
   let app = v2
     .client({ name: 'lody-cli' })
@@ -173,6 +176,12 @@ export const connectV2WireDriver: V2WireConnector = (
         return { outcome: { outcome: 'cancelled' } };
       }
       return await callbacks.requestPermission(params, signal);
+    })
+    .onRequest(v2.methods.client.mcp.message, async (ctx) => {
+      if (callbacks.mcpMessageRequest) {
+        return await callbacks.mcpMessageRequest(ctx.params, ctx.signal);
+      }
+      return await mcpOverAcpProvider.handleRequest(ctx);
     });
 
   if (callbacks.createElicitation) {
@@ -196,13 +205,6 @@ export const connectV2WireDriver: V2WireConnector = (
     const handler = callbacks.authStatusUpdate;
     app = app.onNotification(v2.methods.client.auth.statusUpdate, async ({ params }) => {
       await handler(params);
-    });
-  }
-
-  if (callbacks.mcpMessageRequest) {
-    const handler = callbacks.mcpMessageRequest;
-    app = app.onRequest(v2.methods.client.mcp.message, async ({ params, signal }) => {
-      return await handler(params, signal);
     });
   }
 
@@ -249,6 +251,9 @@ export const connectV2WireDriver: V2WireConnector = (
     signal: conn.signal,
     closed: conn.closed,
     close: (error?: unknown) => {
+      for (const reg of mcpRegistrations.splice(0)) {
+        void reg.dispose().catch(() => {});
+      }
       conn.close(error);
       if ('writable' in target && target.writable && !target.writable.locked) {
         void target.writable.close().catch(() => {});
@@ -318,6 +323,11 @@ export const connectV2WireDriver: V2WireConnector = (
       conn.agent.request(v2.methods.agent.providers.set, params, options),
     disableProvider: (params, options) =>
       conn.agent.request(v2.methods.agent.providers.disable, params, options),
+    registerMcpServer: (options) => {
+      const registration = mcpOverAcpProvider.registerServer(conn.agent, options);
+      mcpRegistrations.push(registration);
+      return registration;
+    },
   };
 };
 

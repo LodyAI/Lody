@@ -8,6 +8,10 @@ import {
   type StandaloneSessionArchiveResult,
 } from './drivers/extensions/archive-port';
 import { initializeAndQueryAcpRateLimits } from './drivers/extensions/rate-limits-port';
+import {
+  createProtocolVersionCacheStore,
+  type ProtocolVersionCacheStore,
+} from './runtime/negotiator';
 import { platformLayer, toShared } from '@/platform/process-options';
 import { Effect } from 'effect';
 import { z } from 'zod';
@@ -128,6 +132,9 @@ export type CreateAcpClientOptions = {
    */
   terminalEnabled?: boolean;
   discoverAuthenticationMethods?: boolean;
+  probeOptionsOnly?: boolean;
+  versionCache?: ProtocolVersionCacheStore;
+  agentVersionKey?: string;
   workspaceId?: WorkspaceId;
   machineId?: MachineId;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
@@ -155,9 +162,14 @@ export type CreateAcpClientOptions = {
   startupAbort?: Promise<never>;
 };
 
+export const daemonProtocolVersionCache: ProtocolVersionCacheStore =
+  createProtocolVersionCacheStore();
+
 export const createAcpClient = async (options: CreateAcpClientOptions) => {
   const sessionId = options.sessionId ?? (uuidV4() as SessionId);
   options.logger.debug(`[${sessionId}] createAcpClient: creating AgentClient`);
+  const effectiveVersionCache =
+    options.versionCache ?? (options.agentVersionKey ? daemonProtocolVersionCache : undefined);
   const client = new AgentClient({
     logger: options.logger,
     sessionId,
@@ -172,6 +184,9 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     launcher: options.launcher,
     terminalEnabled: options.terminalEnabled,
     discoverAuthenticationMethods: options.discoverAuthenticationMethods,
+    probeOptionsOnly: options.probeOptionsOnly,
+    versionCache: effectiveVersionCache,
+    agentVersionKey: options.agentVersionKey,
     onStartupStage: options.onStartupStage,
     onUpdateMessage: options.onUpdateMessage,
     onRequestPermission: options.onRequestPermission,
@@ -317,6 +332,8 @@ export type StartLocalAcpAgentOptions = {
   /** Set to false to disable terminal capability advertisement. Defaults to true. */
   terminalEnabled?: boolean;
   discoverAuthenticationMethods?: boolean;
+  probeOptionsOnly?: boolean;
+  versionCache?: ProtocolVersionCacheStore;
   onUsageUpdate?: CreateAcpClientOptions['onUsageUpdate'];
   onContextWindowUsageUpdate?: CreateAcpClientOptions['onContextWindowUsageUpdate'];
   onUpdateMessage(message: AcpSessionNotification): void;
@@ -392,13 +409,16 @@ type LocalAcpProtocolOptions = Omit<
 type LocalAcpConnectionOptions = Pick<
   CreateAcpClientOptions,
   'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts'
->;
+> & {
+  capabilitySourceVersion?: string;
+};
 
 export const startLocalAcpAgent = (options: StartLocalAcpAgentOptions) =>
   startLocalAcpProtocol(options, (connection) =>
     createAcpClient({
       ...options,
       ...connection,
+      agentVersionKey: connection.capabilitySourceVersion,
       agentConfig: { cliType: options.cliType, agentType: options.agentType },
     })
   );
@@ -834,6 +854,7 @@ async function startLocalAcpProtocol<T>(
         stream,
         launcher,
         startupTimeouts,
+        capabilitySourceVersion: launch.capabilitySourceVersion,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
           : startupMonitor.abortPromise,
@@ -964,6 +985,14 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
     options.logger.warn(
       `[${options.sessionLabel}] ACP agent process could not be terminated: ${formatErrorMessage(error)}`
     );
+  }
+
+  if (typeof options.client?.shutdownRuntime === 'function') {
+    try {
+      await options.client.shutdownRuntime();
+    } catch {
+      /** Best-effort runtime scope teardown after process termination. */
+    }
   }
 }
 import {

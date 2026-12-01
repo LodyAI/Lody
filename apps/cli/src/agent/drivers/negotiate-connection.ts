@@ -44,6 +44,12 @@ import {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const isValidV2InitializeResult = (result: Record<string, unknown>): boolean =>
+  result.protocolVersion === 2 &&
+  isRecord(result.info) &&
+  typeof result.info.name === 'string' &&
+  typeof result.info.version === 'string';
+
 const isJsonRpcStream = (target: unknown): target is acp.Stream =>
   isRecord(target) &&
   isRecord(target.readable) &&
@@ -154,12 +160,12 @@ const createDetachableNegotiationValve = (
           ) {
             if ('result' in value && isRecord(value.result)) {
               const ver = value.result.protocolVersion;
-              if (ver === 2) {
+              if (isValidV2InitializeResult(value.result)) {
                 handshakeResolved = true;
                 controller.enqueue(value);
                 continue;
               }
-              if (ver === 1) {
+              if (ver === 1 || ver === 2) {
                 handshakeResolved = true;
                 detachBothForFallback();
                 try {

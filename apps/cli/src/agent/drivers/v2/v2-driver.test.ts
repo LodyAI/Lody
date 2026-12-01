@@ -7,17 +7,33 @@
  * `agentProtocolRouter()` over duplex Web `TransformStream` pairs without mocks or timers.
  */
 
+import http from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
-import type { ACPSessionId, AcpSessionNotification, SessionId } from '@lody/shared';
+import type {
+  ACPSessionId,
+  AcpSessionNotification,
+  MachineId,
+  SessionId,
+  WorkspaceId,
+} from '@lody/shared';
 import { describe, expect, it } from 'vitest';
 import type { Logger } from '../../../utils/logger';
+import {
+  MCP_HTTP_MACHINE_ID_HEADER,
+  MCP_HTTP_SESSION_ID_HEADER,
+  MCP_HTTP_WORKDIR_B64_HEADER,
+  MCP_HTTP_WORKSPACE_ID_HEADER,
+} from '../../../mcp/lody-mcp-http-protocol';
+import { normalizeAcpSessionCapabilities } from '../../acp-capability-normalization';
 import { AgentClient, AgentSteerNotDeliveredError, type NativeAgentWork } from '../../agent-client';
 import { createProtocolVersionCacheStore } from '../../runtime/negotiator';
+import { initializeAndSetStandaloneSessionArchived } from '../extensions/archive-port';
+import { initializeAndQueryAcpRateLimits } from '../extensions/rate-limits-port';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -190,7 +206,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       expect(v2Calls).toEqual(['v2:initialize:2', 'v2:new:1']);
       expect(client.currentModel).toMatchObject({ modelId: 'pro-v2', name: 'Pro V2' });
       expect(client.getAvailableCommands()).toEqual([
-        { name: 'effect-ts', description: 'Effect workflows' },
+        { name: 'effect-ts', description: 'Effect workflows', kind: 'skill' },
       ]);
 
       const discovered = await client.querySessionOptions('/workspace');
@@ -825,5 +841,381 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       await client.shutdownRuntime();
       agentConn.close();
     }
+  });
+
+  it('probes V2 capabilities via session/options without session/new and encodes leading /skill prompts as V2 skill blocks', async () => {
+    const agentLog: string[] = [];
+    const observedPrompts: v2.ContentBlock[][] = [];
+
+    const skillV2Agent = v2
+      .agent({ name: 'skill-probe-v2', version: '2.2.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'skill-probe-v2', version: '2.2.0' },
+        capabilities: {
+          session: {
+            options: {},
+            prompt: { skill: {} },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.options, async ({ params }) => {
+        agentLog.push(`options:${params.cwd}`);
+        return {
+          configOptions: [
+            {
+              configId: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'v2-fast',
+              options: [{ value: 'v2-fast', name: 'V2 Fast' }],
+            },
+          ],
+          availableCommands: [
+            {
+              type: 'command',
+              name: 'compact',
+              description: 'Compact context',
+              input: { type: 'text', hint: '<branch>' },
+            },
+            {
+              type: 'skill',
+              name: 'review-pr',
+              description: 'Review PR changes',
+            },
+          ],
+        };
+      })
+      .onRequest(v2.methods.agent.session.new, async () => {
+        agentLog.push('new_session');
+        return {
+          sessionId: 'v2-skill-sess',
+          availableCommands: [
+            {
+              type: 'command',
+              name: 'compact',
+              description: 'Compact context',
+              input: { type: 'text', hint: '<branch>' },
+            },
+            {
+              type: 'skill',
+              name: 'review-pr',
+              description: 'Review PR changes',
+            },
+          ],
+        };
+      })
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        observedPrompts.push(params.prompt);
+        queueMicrotask(() => {
+          void client.notify(v2.methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+          });
+        });
+        return { messageId: `msg-${observedPrompts.length}` };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    /** Phase 1: `probeOptionsOnly: true` calls `session/options` and never `session/new`. */
+    const probePair = createDuplexStreams();
+    const probeConn = skillV2Agent.connect(probePair.agentStream);
+    const probeClient = new AgentClient({
+      sessionId: 'lody-probe-only' as SessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      probeOptionsOnly: true,
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    try {
+      const probeRes = await probeClient.startSession(probePair.clientStream, '/probe-dir');
+      expect(probeRes.sessionId).toBe('');
+      expect(agentLog).toEqual(['options:/probe-dir']);
+      const normalized = normalizeAcpSessionCapabilities(probeRes);
+      expect(normalized.models).toEqual([{ modelId: 'v2-fast', name: 'V2 Fast' }]);
+      expect(normalized.availableCommands).toEqual([
+        { name: 'compact', description: 'Compact context', inputHint: '<branch>' },
+        {
+          name: 'review-pr',
+          description: 'Review PR changes',
+          kind: 'skill',
+        },
+      ]);
+    } finally {
+      await probeClient.shutdownRuntime();
+      probeConn.close();
+    }
+
+    /** Phase 2: Real session encodes `/review-pr focus on auth` as `{ type: 'skill' }` + text, while `/compact` stays text. */
+    const livePair = createDuplexStreams();
+    const liveConn = skillV2Agent.connect(livePair.agentStream);
+    const liveClient = new AgentClient({
+      sessionId: 'lody-skill-live' as SessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    try {
+      await liveClient.startSession(livePair.clientStream, '/workspace');
+      await liveClient.prompt('v2-skill-sess' as ACPSessionId, [
+        { type: 'text', text: '/review-pr focus on auth' },
+      ]);
+      await liveClient.prompt('v2-skill-sess' as ACPSessionId, [
+        { type: 'text', text: '/compact' },
+      ]);
+      expect(observedPrompts).toEqual([
+        [
+          { type: 'skill', name: 'review-pr' },
+          { type: 'text', text: 'focus on auth' },
+        ],
+        [{ type: 'text', text: '/compact' }],
+      ]);
+    } finally {
+      await liveClient.shutdownRuntime();
+      liveConn.close();
+    }
+  });
+
+  it('bridges V2 mcp/message requests and SSE notifications out-of-process to lody-mcp-http-host and enforces session admission', async () => {
+    const observedHeaders: Record<string, string | string[] | undefined>[] = [];
+    const httpHost = http.createServer((req, res) => {
+      observedHeaders.push(req.headers);
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          id: string;
+          method: string;
+          params?: { name?: string };
+        };
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { step: 'querying-out-of-process-host' },
+          })}\n\n`
+        );
+        res.end(
+          `data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: `ok:${body.method}:${body.params?.name ?? ''}` }],
+            },
+          })}\n\n`
+        );
+      });
+    });
+
+    const port = await new Promise<number>((resolve, reject) => {
+      httpHost.once('error', reject);
+      httpHost.listen(0, '127.0.0.1', () => {
+        const addr = httpHost.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed to bind test HTTP host'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    const mcpCaller = new v2.McpOverAcpCaller({
+      clientInfo: { name: 'sandboxed-v2-agent', version: '2.0.0' },
+    });
+    let mountedServers: v2.McpServer[] = [];
+    const receivedNotifications: v2.McpNotification[] = [];
+    let spoofedErrorCode: number | undefined;
+
+    const sandboxedAgent = v2
+      .agent({ name: 'sandboxed-v2-agent', version: '2.0.0' })
+      .onNotification(v2.methods.agent.mcp.message, mcpCaller.handleNotification)
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'sandboxed-v2-agent', version: '2.0.0' },
+        capabilities: {
+          session: {
+            mcp: { acp: {} },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.new, async ({ params }) => {
+        mountedServers = params.mcpServers;
+        return { sessionId: 'v2-mcp-sess' };
+      })
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        const acpServer = mountedServers.find(v2.isMcpServerAcp);
+        if (!acpServer) {
+          throw new Error('Expected built-in Lody MCP server mounted with type=acp');
+        }
+        const outcome = await mcpCaller.request(
+          client,
+          acpServer.serverId,
+          'tools/call',
+          { name: 'lody_catalog', arguments: { action: 'projects' } },
+          {
+            sessionId: params.sessionId,
+            onNotification: (n) => receivedNotifications.push(n),
+          }
+        );
+
+        await mcpCaller
+          .request(
+            client,
+            acpServer.serverId,
+            'tools/call',
+            { name: 'lody_catalog', arguments: { action: 'projects' } },
+            { sessionId: 'spoofed-foreign-session' }
+          )
+          .catch((err: { code?: number }) => {
+            spoofedErrorCode = err.code;
+          });
+
+        const text =
+          'result' in outcome ? JSON.stringify(outcome.result) : `err:${outcome.error.message}`;
+        await client.notify(v2.methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message',
+            messageId: 'a-mcp',
+            content: [{ type: 'text', text }],
+          },
+        });
+        await client.notify(v2.methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+        });
+        return { messageId: 'u-mcp' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const { clientStream, agentStream } = createDuplexStreams();
+    const agentConn = sandboxedAgent.connect(agentStream);
+
+    const client = new AgentClient({
+      sessionId: 'lody-mcp-bridge' as SessionId,
+      workspaceId: 'ws-123' as WorkspaceId,
+      machineId: 'mach-456' as MachineId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      mcpHttpEndpointOverride: () => ({
+        url: `http://127.0.0.1:${port}/mcp`,
+        token: 'secret-host-bearer-token',
+      }),
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+
+    try {
+      await client.startSession(clientStream, '/sandbox/project');
+      expect(mountedServers).toHaveLength(1);
+      expect(mountedServers[0]).toMatchObject({ type: 'acp', name: 'lody' });
+
+      const promptRes = await client.prompt('v2-mcp-sess' as ACPSessionId, [
+        { type: 'text', text: 'call mcp' },
+      ]);
+      expect(promptRes?.stopReason).toBe('end_turn');
+      expect(observedHeaders).toHaveLength(1);
+      expect(observedHeaders[0]).toMatchObject({
+        authorization: 'Bearer secret-host-bearer-token',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'lody_catalog',
+        [MCP_HTTP_SESSION_ID_HEADER]: 'lody-mcp-bridge',
+        [MCP_HTTP_WORKSPACE_ID_HEADER]: 'ws-123',
+        [MCP_HTTP_MACHINE_ID_HEADER]: 'mach-456',
+        [MCP_HTTP_WORKDIR_B64_HEADER]: Buffer.from('/sandbox/project', 'utf8').toString(
+          'base64url'
+        ),
+      });
+      expect(receivedNotifications).toEqual([
+        {
+          method: 'notifications/progress',
+          params: { step: 'querying-out-of-process-host' },
+        },
+      ]);
+      expect(spoofedErrorCode).toBe(-32602);
+    } finally {
+      await client.shutdownRuntime();
+      agentConn.close();
+      await new Promise<void>((resolve) => {
+        httpHost.closeAllConnections();
+        httpHost.close(() => resolve());
+      });
+    }
+  });
+
+  it('supports standalone sessionless V2 archive/unarchive and rate-limit queries', async () => {
+    const standaloneLog: string[] = [];
+    const standaloneV2Agent = v2
+      .agent({ name: 'standalone-v2', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'standalone-v2', version: '2.0.0' },
+        capabilities: {
+          session: { archive: {} },
+          _meta: {
+            'ai.lody/rate_limits': { version: 1, query: true },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.archive, async ({ params }) => {
+        standaloneLog.push(`v2:archive:${params.sessionId}`);
+        return {};
+      })
+      .onRequest('*', async ({ method }) => {
+        if (method === LODY_EXTENSION_METHODS.rateLimitsGet) {
+          standaloneLog.push('ext:rate_limits');
+          return {
+            rateLimits: [
+              {
+                limitId: '5h',
+                scope: { providerId: 'synthetic' },
+                windows: [
+                  {
+                    label: '5h',
+                    usedPercent: 18,
+                    windowDurationSeconds: 18_000,
+                    resetsAtEpochSeconds: 1_900_000_000,
+                  },
+                ],
+              },
+            ],
+            fetchedAtEpochSeconds: 1_899_999_000,
+          };
+        }
+        return {};
+      });
+
+    const archivePair = createDuplexStreams();
+    const archiveConn = standaloneV2Agent.connect(archivePair.agentStream);
+    try {
+      const res = await initializeAndSetStandaloneSessionArchived(archivePair.clientStream, {
+        nativeSessionId: 'native-s-42',
+        archived: true,
+        shouldApply: async () => true,
+      });
+      expect(res).toBe('native');
+    } finally {
+      archiveConn.close();
+    }
+
+    const quotaPair = createDuplexStreams();
+    const quotaConn = standaloneV2Agent.connect(quotaPair.agentStream);
+    try {
+      const snapshot = await initializeAndQueryAcpRateLimits(quotaPair.clientStream);
+      expect(snapshot.rateLimits).toHaveLength(1);
+      expect(snapshot.rateLimits[0]).toMatchObject({
+        limitId: '5h',
+        scope: { providerId: 'synthetic' },
+      });
+    } finally {
+      quotaConn.close();
+    }
+
+    expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
   });
 });

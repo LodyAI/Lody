@@ -50,13 +50,14 @@ import {
   rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
+  type DomainContentBlock,
   type DomainMcpServerConfig,
   type NegotiatedAgentCapabilities,
   type SessionActivitySnapshot,
   type SessionScope,
 } from '@lody/shared/agent-domain';
 import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
-import { buildLodyMcpHttpHeaders } from '@/mcp/lody-mcp-http-protocol';
+import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
 import { TerminalManager, TerminalSpawnError } from '@/session/terminal-manager';
 import { reportError } from 'src/utils/telemetry';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -155,6 +156,7 @@ import {
   encodeInitialConfigOptionsForV2,
   encodeMcpServersForV2,
 } from './drivers/v2/v2-ports';
+import { registerOutOfProcessLodyMcpOverAcp } from './drivers/v2/mcp-over-acp-bridge';
 import {
   prefersV1ResumeOverLoad,
   resolveDefaultTerminalCapabilityEnabled,
@@ -455,6 +457,10 @@ export interface AgentClientOptions {
   terminalEnabled?: boolean;
   /** Capability probe only: discover authentication methods without authenticating. */
   discoverAuthenticationMethods?: boolean;
+  /** Capability probe only: prefer side-effect-free V2 `session/options` over `session/new`. */
+  probeOptionsOnly?: boolean;
+  /** Optional override for resolving the out-of-process `lody-mcp-http-host` endpoint. */
+  mcpHttpEndpointOverride?: () => LodyMcpHttpEndpoint | null;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission(
@@ -517,6 +523,7 @@ export class AgentClient {
   private connection: V1WireConnection | V2WireConnection | null = null;
   private v1Connection: V1WireConnection | null = null;
   private v2Connection: V2WireConnection | null = null;
+  private v2McpBridgeRegistration: v2.McpServerRegistration | null = null;
   private v2ActivitySnapshot: SessionActivitySnapshot | null = null;
   private readonly seenV2ToolCallIds = new Set<string>();
   private readonly childSessionParents = new Map<string, string>();
@@ -1110,6 +1117,14 @@ export class AgentClient {
           headers: (s.headers ?? []).map((h) => ({ name: h.name, value: h.value })),
         });
       } else if ('command' in s) {
+        if (s.name === 'lody' && !this.supportsHttpMcp && this.v2McpBridgeRegistration !== null) {
+          out.push({
+            type: 'acp',
+            name: this.v2McpBridgeRegistration.declaration.name,
+            serverId: this.v2McpBridgeRegistration.declaration.serverId,
+          });
+          continue;
+        }
         out.push({
           type: 'stdio',
           name: s.name,
@@ -1120,6 +1135,53 @@ export class AgentClient {
       }
     }
     return out;
+  }
+
+  private mapV2AvailableCommandsSummary(
+    rawCommands: readonly v2.AvailableCommand[]
+  ): AcpCommandSummary[] {
+    return mapV2AvailableCommands(rawCommands).map((cmd) => ({
+      name: cmd.name,
+      ...(cmd.description ? { description: cmd.description } : {}),
+      ...(cmd.kind === 'skill' ? { kind: 'skill' as const } : {}),
+      ...(cmd.inputHint ? { inputHint: cmd.inputHint } : {}),
+    }));
+  }
+
+  private expandLeadingSlashSkillBlocks(
+    blocks: readonly DomainContentBlock[]
+  ): readonly DomainContentBlock[] {
+    if (!this.negotiatedCapabilities?.promptContent.skillBlock || blocks.length === 0) {
+      return blocks;
+    }
+    const first = blocks[0];
+    if (!first || first.type !== 'text') {
+      return blocks;
+    }
+    const match = /^\s*\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(first.text);
+    if (!match) {
+      return blocks;
+    }
+    const rawSkillToken = match[1];
+    const trailingArgs = match[2];
+    if (!rawSkillToken) {
+      return blocks;
+    }
+    const matchedSkill = this.availableCommands?.find(
+      (cmd) =>
+        cmd.kind === 'skill' && (cmd.name === rawSkillToken || cmd.name === `/${rawSkillToken}`)
+    );
+    if (!matchedSkill) {
+      return blocks;
+    }
+    const normalizedSkillName = matchedSkill.name.replace(/^\//u, '');
+    const expandedHead: DomainContentBlock[] = [
+      { type: 'skill', name: normalizedSkillName },
+      ...(trailingArgs !== undefined && trailingArgs.trim().length > 0
+        ? [{ type: 'text' as const, text: trailingArgs }]
+        : []),
+    ];
+    return [...expandedHead, ...blocks.slice(1)];
   }
 
   private async v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
@@ -1209,13 +1271,7 @@ export class AgentClient {
       }
 
       if (update.sessionUpdate === 'available_commands_update') {
-        this.availableCommands = update.availableCommands.flatMap((rawCmd) => {
-          const cmd = asKnownV2(rawCmd);
-          if (cmd.type === 'command' || cmd.type === 'skill') {
-            return [{ name: cmd.name, description: cmd.description ?? undefined }];
-          }
-          return [];
-        });
+        this.availableCommands = this.mapV2AvailableCommandsSummary(update.availableCommands);
       }
 
       if (update.sessionUpdate === 'config_option_update') {
@@ -1864,10 +1920,11 @@ export class AgentClient {
         {
           kind: 'commands_updated',
           scope: rootSessionScope(sessionResponse.sessionId),
-          commands: initialCommands.map(({ name, description }) => ({
-            kind: 'command' as const,
+          commands: initialCommands.map(({ name, description, kind, inputHint }) => ({
+            kind: kind === 'skill' ? ('skill' as const) : ('command' as const),
             name,
             description: description ?? '',
+            ...(inputHint ? { inputHint } : {}),
           })),
         },
       ]);
@@ -1961,6 +2018,7 @@ export class AgentClient {
     this.negotiatedCapabilities = null;
     this.v1Connection = null;
     this.v2Connection = null;
+    this.v2McpBridgeRegistration = null;
     this.v2ActivitySnapshot = null;
     this.seenV2ToolCallIds.clear();
     this.childSessionParents.clear();
@@ -2696,6 +2754,122 @@ export class AgentClient {
 
     const newSessionStart = performance.now();
     this.options.onStartupStage?.({ type: 'new_session_start' });
+
+    const acpSessionCwd = this.isAntigravityServer()
+      ? await fs.realpath(workdir).catch(() => workdir)
+      : workdir;
+    this.antigravitySessionCwd = acpSessionCwd;
+
+    if (
+      this.options.probeOptionsOnly &&
+      !resumeSessionId &&
+      !forkSessionId &&
+      capabilities.session.optionsProbe
+    ) {
+      const ACP_OPTIONS_PROBE_TIMEOUT_MS = Math.max(
+        0,
+        args.timeoutOptions.newSessionTimeoutMs ?? DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS
+      );
+      let optionsRes: v2.SessionOptionsResponse;
+      try {
+        optionsRes = await this.sessionRuntime.runBounded(
+          () =>
+            withAbort(
+              v2Conn.getSessionOptions({
+                cwd: acpSessionCwd,
+              }),
+              args.startupAbort
+            ),
+          'connection.getSessionOptions',
+          ACP_OPTIONS_PROBE_TIMEOUT_MS
+        );
+      } catch (error) {
+        if (isAcpAuthenticationRequired(error)) {
+          this.authenticationRequired = true;
+          throw new AcpAuthenticationRequiredError(this.authMethods, { cause: error });
+        }
+        const reason = classifyAcpProtocolReason(error);
+        captureAcpSessionEstablishFailed({
+          ...args.startupAnalyticsProps,
+          sessionPath: 'new',
+          reason,
+        });
+        if (reason === 'timeout') {
+          captureAcpStartupTimeout({
+            ...args.startupAnalyticsProps,
+            timedOutOperation: 'new_session',
+          });
+        }
+        throw error;
+      }
+
+      this.authenticationRequired = false;
+      const probeDurationMs = performance.now() - newSessionStart;
+      this.options.onStartupStage?.({ type: 'new_session_end', durationMs: probeDurationMs });
+
+      const probeCommands = this.mapV2AvailableCommandsSummary(optionsRes.availableCommands ?? []);
+      this.availableCommands = probeCommands;
+      const probeScope = rootSessionScope('__options_probe__');
+      const probeEvents = [
+        ...(optionsRes.configOptions !== undefined
+          ? [
+              {
+                kind: 'config_options_updated' as const,
+                scope: probeScope,
+                configOptions: mapV2ConfigOptions(optionsRes.configOptions),
+              },
+            ]
+          : []),
+        {
+          kind: 'commands_updated' as const,
+          scope: probeScope,
+          commands: mapV2AvailableCommands(optionsRes.availableCommands ?? []),
+        },
+      ];
+      await this.sessionRuntime.ingestEvents(probeEvents);
+
+      const probeSynthesized: acp.NewSessionResponse = {
+        sessionId: '' as acp.SessionId,
+        ...(optionsRes.configOptions !== undefined
+          ? {
+              configOptions: toLegacyConfigOptions(
+                optionsRes.configOptions
+              ) as unknown as acp.SessionConfigOption[],
+            }
+          : {}),
+        ...(optionsRes.availableCommands !== undefined
+          ? ({ availableCommands: probeCommands } as Record<string, unknown>)
+          : {}),
+        ...(optionsRes._meta ? { _meta: optionsRes._meta } : {}),
+      };
+      this.applySessionResponseState(probeSynthesized);
+      this.acpSessionId = null;
+      this.sessionWorkdir = workdir;
+      return probeSynthesized;
+    }
+
+    const resolveEndpoint = this.options.mcpHttpEndpointOverride ?? getLodyMcpHttpEndpoint;
+    if (
+      capabilities.mcpTransports.acpChannel &&
+      this.options.workspaceId &&
+      this.options.machineId &&
+      resolveEndpoint() !== null
+    ) {
+      const workspaceId = this.options.workspaceId;
+      const machineId = this.options.machineId;
+      this.v2McpBridgeRegistration = registerOutOfProcessLodyMcpOverAcp(v2Conn, {
+        name: 'lody',
+        resolveEndpoint,
+        resolveSessionContext: () => ({
+          sessionId: this.options.sessionId,
+          workspaceId,
+          machineId,
+          workdir: this.sessionWorkdir ?? workdir,
+        }),
+        isAcceptedAcpSession: (sid) => this.isAcceptedV2SessionId(sid),
+      });
+    }
+
     const { servers: rawMcpServers, mount: mcpMount } = await this.buildMcpServers(
       workdir,
       args.externalMcpLoad
@@ -2722,11 +2896,6 @@ export class AgentClient {
       });
       throw new Error('[ACP_RESUME_UNSUPPORTED] agent_did_not_advertise_resume');
     }
-
-    const acpSessionCwd = this.isAntigravityServer()
-      ? await fs.realpath(workdir).catch(() => workdir)
-      : workdir;
-    this.antigravitySessionCwd = acpSessionCwd;
 
     const initialModelId = this.currentModel?.modelId ?? this.options.modelId;
     const initialValues: Record<string, string | boolean> = {
@@ -2913,6 +3082,11 @@ export class AgentClient {
     const newSessionDurationMs = performance.now() - newSessionStart;
     this.options.onStartupStage?.({ type: 'new_session_end', durationMs: newSessionDurationMs });
 
+    const mappedInitialCommands =
+      rawV2Commands !== undefined ? this.mapV2AvailableCommandsSummary(rawV2Commands) : undefined;
+    if (mappedInitialCommands !== undefined) {
+      this.availableCommands = mappedInitialCommands;
+    }
     const synthesizedResponse: acp.NewSessionResponse = {
       sessionId: establishedId as acp.SessionId,
       ...(rawV2ConfigOptions !== undefined
@@ -2922,17 +3096,11 @@ export class AgentClient {
             ) as unknown as acp.SessionConfigOption[],
           }
         : {}),
+      ...(mappedInitialCommands !== undefined
+        ? ({ availableCommands: mappedInitialCommands } as Record<string, unknown>)
+        : {}),
       ...(rawResponseMeta ? { _meta: rawResponseMeta } : {}),
     };
-    if (rawV2Commands !== undefined) {
-      this.availableCommands = rawV2Commands.flatMap((rawCmd) => {
-        const cmd = asKnownV2(rawCmd);
-        if (cmd.type === 'command' || cmd.type === 'skill') {
-          return [{ name: cmd.name, description: cmd.description ?? undefined }];
-        }
-        return [];
-      });
-    }
 
     await this.sessionRuntime.setActiveWireSession(establishedId, workdir);
     const startupEvents = [
@@ -3372,7 +3540,7 @@ export class AgentClient {
     }
 
     const ports = this.ports!;
-    const domainBlocks = prompt.map(upliftV1ContentBlock);
+    const domainBlocks = this.expandLeadingSlashSkillBlocks(prompt.map(upliftV1ContentBlock));
 
     let resolveRelease!: () => void;
     let released = false;
@@ -3655,13 +3823,12 @@ export class AgentClient {
       const allowInlineSkills = Boolean(
         this.negotiatedCapabilities?.promptContent.inlineSkillBlock
       );
-      const v2Blocks = effectiveBlocks.flatMap((block, index) => {
-        const domainBlock = upliftV1ContentBlock(block);
-        return encodeDomainContentBlockToV2(
-          domainBlock,
-          allowSkills && (index === 0 || allowInlineSkills)
-        );
-      });
+      const domainBlocks = this.expandLeadingSlashSkillBlocks(
+        effectiveBlocks.map(upliftV1ContentBlock)
+      );
+      const v2Blocks = domainBlocks.flatMap((domainBlock, index) =>
+        encodeDomainContentBlockToV2(domainBlock, allowSkills && (index === 0 || allowInlineSkills))
+      );
       const nonEmptyV2Blocks: v2.ContentBlock[] =
         v2Blocks.length > 0 ? v2Blocks : [{ type: 'text', text: ' ' }];
 
