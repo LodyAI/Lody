@@ -41,6 +41,7 @@ import { isMobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { QueuedMessageBehaviorControl } from '@/components/settings/queued-message-behavior-control';
+import { MobileGitCommitIdentitySection } from '@/components/settings/git-commit-identity-setting';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
@@ -731,6 +732,8 @@ export function MobileGeneralSettings() {
                 />
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
+
+            <MobileGitCommitIdentitySection />
 
             {isElectron && (
               <MobileSettingsSection title={t('settings.general.autoLaunch.title', 'Startup')}>

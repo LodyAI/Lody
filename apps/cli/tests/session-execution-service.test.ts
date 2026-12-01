@@ -2471,7 +2471,7 @@ describe('SessionExecutionService', () => {
       'Teammate',
       'teammate@example.com',
       'user-2',
-      { preferMachineIdentity: false, personalIdentityEnabled: false }
+      { preferMachineIdentity: false }
     );
   });
 

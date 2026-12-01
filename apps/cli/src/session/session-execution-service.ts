@@ -7719,19 +7719,25 @@ export class SessionExecutionService {
       let staleAcpPromptRecoveryAttempted = false;
 
       // A requester switch re-derives commit identity for this turn only;
-      // the bounded policy lookup falls back to owner rules on failure.
+      // failures fall back to default owner/requester rules without blocking the turn.
+      let readyWorkdir: string | undefined;
+      try {
+        readyWorkdir = readySession.getWorkdir();
+      } catch {
+        readyWorkdir = undefined;
+      }
       const gitIdentityOptions = yield* self.tryPromise(async (signal) => {
         try {
           return await self.deps.sessionManager.resolveGitIdentityOptions(
             message.userId,
             signal,
-            sessionId
+            sessionId,
+            readyWorkdir
           );
         } catch {
           signal.throwIfAborted();
           return {
             preferMachineIdentity: message.userId === self.deps.userId,
-            personalIdentityEnabled: false,
           };
         }
       });

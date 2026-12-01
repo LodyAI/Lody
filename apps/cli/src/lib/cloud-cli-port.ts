@@ -11,7 +11,7 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_SERVER_URL } from '@/utils/const';
+import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
 import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
@@ -52,6 +52,7 @@ import {
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
   type CloudUsageUpdateInput,
+  type CloudWorkspaceUserProfile,
   type WorkspaceSummary,
 } from '@lody/platform';
 import type { SessionUsageUpdate } from 'acp-extension-core';
@@ -1390,4 +1391,33 @@ export async function canReadSessionForCliRequester(input: {
         { ...target, cliToken: token }
       )
     ).allowed;
+}
+
+export async function resolveWorkspaceUserProfileForCli(input: {
+  token: string;
+  workspaceId: string;
+  userId: string;
+  signal?: AbortSignal;
+}): Promise<CloudWorkspaceUserProfile | null> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) return null;
+  const client = new ConvexHttpClient(authUrl, {
+    ...(input.signal
+      ? {
+          fetch: (resource, init) => {
+            const combined =
+              init?.signal && input.signal
+                ? AbortSignal.any([init.signal, input.signal])
+                : (input.signal ?? init?.signal);
+            return fetch(resource, { ...init, signal: combined });
+          },
+        }
+      : {}),
+  });
+  const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    userId: input.userId,
+  });
+  return raw ?? null;
 }
