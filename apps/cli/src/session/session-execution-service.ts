@@ -8577,6 +8577,9 @@ export class SessionExecutionService {
                   workdir,
                   branch: requestedBranch,
                   onBaseRefResolved: async (baseRef) => {
+                    // Worktree creation records the start ref it actually used; a retried
+                    // start must not reset it to the selection.
+                    if (project.useWorktree === true && existingMeta?.baseBranch?.trim()) return;
                     await self.upsertSessionMeta(sessionId, { baseBranch: baseRef });
                     await self.deps.workspaceDocument.persistPendingChanges(
                       'session-local-base-ref'

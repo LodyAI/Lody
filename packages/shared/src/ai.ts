@@ -1541,6 +1541,18 @@ export type AgentWarningMeta = {
   source?: string;
 };
 
+/** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
+export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
+  remoteAhead: 'localWorktreeBaseFromRemote',
+  localAhead: 'localWorktreeBaseLocalAhead',
+  diverged: 'localWorktreeBaseDiverged',
+  localUnused: 'localWorktreeBaseLocalUnused',
+  fetchFailed: 'localWorktreeBaseFetchFailed',
+} as const;
+
+export type LocalWorktreeBaseWarningSource =
+  (typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES)[keyof typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES];
+
 export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;
   sourceTurnId: string;

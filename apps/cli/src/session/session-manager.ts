@@ -122,7 +122,11 @@ import { createWorktreeScriptHistoryRecorder } from './worktree/worktree-script-
 import { createSessionBackend } from './session-backend';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
-import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import {
+  localProjectsLegacy,
+  type LocalProjectWorktreeBase,
+} from '@lody/shared/node/local-project';
+import { describeLocalWorktreeBaseRefresh } from './worktree/local-worktree-base-notice';
 import { ensureDefaultSessionWorkdir, Session } from './session';
 import {
   calculateAutomaticSessionSandboxLimits,
@@ -1628,6 +1632,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           sharedBaseRef,
           parentMeta?.branchName?.trim() || undefined
         );
+        if (sharedWorktree.localBase) {
+          if (sharedWorktree.localBase.baseRef !== sharedBaseRef) {
+            await parentSessionDoc.setBaseBranch(sharedWorktree.localBase.baseRef);
+            await this.workspaceDocument.persistPendingChanges('session-local-base-ref');
+          }
+          this.reportLocalWorktreeBase(config.sessionId!, sharedWorktree.localBase);
+        }
         await parentSessionDoc.setBranchName(sharedWorktree.branch);
         await parentSessionDoc.setIsWorktree(true);
         return sharedWorktree.hostPath;
@@ -1676,6 +1687,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
     const parentWorktreePath = worktreeManager.getWorktreeHostPath(config.parentSessionId);
     return parentWorktreePath;
+  }
+
+  /** Records the conversation notice for a fresh local worktree whose base differs. */
+  private reportLocalWorktreeBase(sessionId: SessionId, localBase: LocalProjectWorktreeBase): void {
+    const notice = describeLocalWorktreeBaseRefresh(localBase.refresh);
+    if (notice) this.emit('onAgentWarning', sessionId, notice);
   }
 
   private resolveLocalWorktreeSource(
@@ -1812,6 +1829,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (config.projectRun) {
       const prepared = await materializeProjectGroup({
         onProgress: (detail) => config.onPresencePhase?.('git-clone', detail),
+        onAgentWarning: (warning) => this.emit('onAgentWarning', config.sessionId!, warning),
         sessionId: config.parentSessionId ?? config.sessionId!,
         machineId: this.machineId,
         workspaceDocument: this.workspaceDocument,
@@ -1897,7 +1915,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);
         await sessionDoc.setIsWorktree(true);
+        if (worktreeInfo.localBase && worktreeInfo.localBase.baseRef !== config.branch)
+          await sessionDoc.setBaseBranch(worktreeInfo.localBase.baseRef);
       }
+      if (worktreeInfo.localBase)
+        this.reportLocalWorktreeBase(config.sessionId!, worktreeInfo.localBase);
       workdir = worktreeInfo.hostPath;
       this.logger.debug(`[${config.sessionId}] Using worktree as workdir: ${workdir}`);
       this.logger.debug(
