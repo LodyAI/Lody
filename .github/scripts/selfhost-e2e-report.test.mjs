@@ -42,6 +42,23 @@ await test('iOS failure reporter exposes only the last recognized phase from the
         '[mobile-ios-auth-smoke] Ensuring selfhost stack (instance=internal-name)...',
         '[mobile-ios-auth-smoke] Preparing mobile iOS test-build for https://private.example...',
         '[mobile-ios-auth-smoke] Launching ai.lody.mobile on simulator...',
+        '[mobile-ios-auth-smoke] Diagnostics saved to /private/diag.json:',
+        JSON.stringify(
+          {
+            authRequests: [
+              {
+                pathname: '/api/auth/get-session',
+                status: 0,
+                hasBearer: true,
+                networkError:
+                  'TimeoutError: Session request timed out after 8000ms for secret-user',
+              },
+            ],
+            convexWs: { openCount: 0, queryUpdatedCount: 0 },
+          },
+          null,
+          2
+        ),
         '[mobile-ios-auth-smoke] FAIL: Error: Timed out after 90000ms waiting for ios authenticated startup (route=/private-slug)',
         'unrelated output [mobile-ios-auth-smoke] PASS (should be ignored)',
       ].join('\n'),
@@ -61,8 +78,9 @@ await test('iOS failure reporter exposes only the last recognized phase from the
       '[selfhost-e2e] status=failed exitCode=1 suites=unavailable',
       '[selfhost-e2e] mobile-ios-phase=verify-auth',
       '[selfhost-e2e] mobile-ios-reason=startup-timeout',
+      '[selfhost-e2e] mobile-ios-auth=reqs=1 statuses=0 bearer=1 err=TimeoutError ws=0/0',
     ]);
-    assert.doesNotMatch(result.stdout, /private-slug/u);
+    assert.doesNotMatch(result.stdout, /private-slug|secret-user|diag\.json/u);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
