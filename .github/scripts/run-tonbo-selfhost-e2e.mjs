@@ -84,6 +84,20 @@ export function buildProcessRequest({
   };
 }
 
+async function safeFetch(fetchImpl, url, init = {}, requestTimeoutMs = 30_000) {
+  const signal =
+    init.signal ??
+    (typeof AbortSignal?.timeout === 'function'
+      ? AbortSignal.timeout(requestTimeoutMs)
+      : undefined);
+  try {
+    const res = await fetchImpl(url, signal ? { ...init, signal } : init);
+    return { res, error: null };
+  } catch (error) {
+    return { res: null, error };
+  }
+}
+
 async function waitForIdleMachineSlot({
   baseUrl,
   authHeaders,
@@ -91,6 +105,7 @@ async function waitForIdleMachineSlot({
   slotWaitMs,
   slotPollIntervalMs,
   jitterMs,
+  requestTimeoutMs,
   fetchImpl,
   sleepImpl,
   log,
@@ -100,9 +115,25 @@ async function waitForIdleMachineSlot({
   let announced = false;
 
   while (Date.now() < slotDeadline) {
-    const listRes = await fetchImpl(`${baseUrl}/processes`, { headers: authHeaders });
+    const { res: listRes, error: listErr } = await safeFetch(
+      fetchImpl,
+      `${baseUrl}/processes`,
+      { headers: authHeaders },
+      requestTimeoutMs
+    );
+    if (listErr) {
+      log('[tonbo-e2e] transient_network_error op=list');
+      await sleepImpl(slotPollIntervalMs);
+      continue;
+    }
     if (!listRes.ok) return;
-    const payload = await listRes.json();
+    let payload;
+    try {
+      payload = await listRes.json();
+    } catch {
+      await sleepImpl(slotPollIntervalMs);
+      continue;
+    }
     const rows = Array.isArray(payload?.data)
       ? payload.data
       : Array.isArray(payload)
@@ -115,11 +146,13 @@ async function waitForIdleMachineSlot({
       for (const proc of activeGates) {
         const procId = proc?.process;
         if (procId && getProcessTier(proc) !== 'production' && !preemptedIds.has(procId)) {
-          const killRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(procId)}`, {
-            method: 'DELETE',
-            headers: authHeaders,
-          });
-          if (killRes.ok || killRes.status === 404) {
+          const { res: killRes } = await safeFetch(
+            fetchImpl,
+            `${baseUrl}/processes/${encodeURIComponent(procId)}`,
+            { method: 'DELETE', headers: authHeaders },
+            requestTimeoutMs
+          );
+          if (killRes && (killRes.ok || killRes.status === 404)) {
             preemptedIds.add(procId);
             log(`[tonbo-e2e] preempted_process process=${procId} for_tier=production`);
           }
@@ -151,6 +184,8 @@ export async function runTonboSelfhostE2e({
   slotJitterMs = 5000,
   maxStartAttempts = 5,
   retryBaseDelayMs = 10_000,
+  requestTimeoutMs = 30_000,
+  maxConsecutivePollErrors = 12,
   execMaxWaitMs,
   fetchImpl = fetch,
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -178,12 +213,19 @@ export async function runTonboSelfhostE2e({
 
   const drainOutput = async (maxPages) => {
     for (let page = 0; page < maxPages; page++) {
-      const outRes = await fetchImpl(
+      const { res: outRes, error: outErr } = await safeFetch(
+        fetchImpl,
         `${baseUrl}/processes/${encodeURIComponent(processId)}/output?offset=${outputOffset}`,
-        { headers: authHeaders }
+        { headers: authHeaders },
+        requestTimeoutMs
       );
-      if (!outRes.ok) break;
-      const chunk = await outRes.text();
+      if (outErr || !outRes?.ok) break;
+      let chunk;
+      try {
+        chunk = await outRes.text();
+      } catch {
+        break;
+      }
       if (chunk.length > 0) {
         const combined = pendingLine + chunk;
         const parts = combined.split(/\r?\n/u);
@@ -204,21 +246,48 @@ export async function runTonboSelfhostE2e({
       slotWaitMs,
       slotPollIntervalMs,
       jitterMs: slotJitterMs,
+      requestTimeoutMs,
       fetchImpl,
       sleepImpl,
       log,
     });
 
     const attemptKey = attempt === 0 ? idempotencyKey : `${idempotencyKey}-r${attempt}`;
-    const startRes = await fetchImpl(`${baseUrl}/processes`, {
-      method: 'POST',
-      headers: {
-        ...authHeaders,
-        'Content-Type': 'application/json',
-        'Idempotency-Key': attemptKey,
-      },
-      body: JSON.stringify(requestBody),
-    });
+    let startRes = null;
+    for (let netTry = 0; netTry < 3; netTry++) {
+      const { res, error } = await safeFetch(
+        fetchImpl,
+        `${baseUrl}/processes`,
+        {
+          method: 'POST',
+          headers: {
+            ...authHeaders,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': attemptKey,
+          },
+          body: JSON.stringify(requestBody),
+        },
+        requestTimeoutMs
+      );
+      if (!error) {
+        startRes = res;
+        break;
+      }
+      log(`[tonbo-e2e] transient_network_error op=start try=${netTry + 1}`);
+      if (netTry + 1 < 3) {
+        await sleepImpl(Math.min(retryBaseDelayMs * (netTry + 1), 30_000));
+      }
+    }
+
+    if (!startRes) {
+      if (attempt + 1 < maxStartAttempts) {
+        const delayMs = Math.min(retryBaseDelayMs * 2 ** attempt, 60_000);
+        log(`[tonbo-e2e] retry_start reason=network_error attempt=${attempt + 1}`);
+        await sleepImpl(delayMs);
+        continue;
+      }
+      throw new Error('Tonbo process start failed due to repeated network errors');
+    }
 
     if (!startRes.ok) {
       if (startRes.status >= 500 && attempt + 1 < maxStartAttempts) {
@@ -240,15 +309,37 @@ export async function runTonboSelfhostE2e({
     log(`[tonbo-e2e] started machine=${machine} tier=${tier} process=${processId}`);
 
     const execDeadline = Date.now() + effectiveExecMaxWaitMs;
+    let consecutivePollErrors = 0;
     record = null;
     while (Date.now() < execDeadline) {
-      const pollRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(processId)}`, {
-        headers: authHeaders,
-      });
+      const { res: pollRes, error: pollErr } = await safeFetch(
+        fetchImpl,
+        `${baseUrl}/processes/${encodeURIComponent(processId)}`,
+        { headers: authHeaders },
+        requestTimeoutMs
+      );
+      if (pollErr) {
+        consecutivePollErrors++;
+        if (consecutivePollErrors === 1 || consecutivePollErrors % 4 === 0) {
+          log(`[tonbo-e2e] transient_network_error op=poll count=${consecutivePollErrors}`);
+        }
+        if (consecutivePollErrors >= maxConsecutivePollErrors) {
+          throw new Error(
+            `Tonbo status polling failed ${consecutivePollErrors} consecutive times: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`
+          );
+        }
+        await sleepImpl(pollIntervalMs);
+        continue;
+      }
       if (pollRes.ok) {
-        const payload = await pollRes.json();
-        record = payload?.data ?? payload;
-        if (record?.state === 'ended') break;
+        try {
+          const payload = await pollRes.json();
+          consecutivePollErrors = 0;
+          record = payload?.data ?? payload;
+          if (record?.state === 'ended') break;
+        } catch {
+          consecutivePollErrors++;
+        }
       }
       await drainOutput(4);
       await sleepImpl(pollIntervalMs);
