@@ -2,6 +2,7 @@
 
 Status: implemented
 Translation: current
+PR: https://github.com/LodyAI/Lody/pull/3680
 Language: [English](2026-12-02-flock-session-metadata-paging.md)
 
 ## 摘要
