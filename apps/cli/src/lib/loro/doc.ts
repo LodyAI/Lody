@@ -111,6 +111,7 @@ import {
   RepoDocHandle,
   RepoSyncError,
   RepoWatchHandle,
+  ResourceBusyError,
   type RepoSyncReport,
   type TransportConnectionStatus,
   type RepoRoomSubscription,
@@ -1452,6 +1453,34 @@ export class LoroDocumentManager {
     this.logger.debug(`[${this.workspaceId}] Unloaded doc ${docId} and invalidated its local room`);
   }
 
+  private isTransientDocOwned(docId: string, sessionId: SessionId | null): boolean {
+    return (
+      this.cleaningUp ||
+      (sessionId !== null &&
+        (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId))) ||
+      this.localDocRoomBridges.has(docId) ||
+      this.localRendererDocRooms.has(docId)
+    );
+  }
+
+  async releaseTransientDoc(docId: string): Promise<void> {
+    const sessionId = getSessionIdFromRoomId(docId);
+    if (this.isTransientDocOwned(docId, sessionId)) {
+      return;
+    }
+    await this.withLocalDocOwnership(docId, async () => {
+      if (this.isTransientDocOwned(docId, sessionId)) {
+        return;
+      }
+      try {
+        await this.unloadDocRoom(docId);
+      } catch (error) {
+        if (error instanceof ResourceBusyError) return;
+        throw error;
+      }
+    });
+  }
+
   /** Capture a remote confirmation boundary without treating local-only as disconnected. */
   getRemoteStreamsGeneration(): number | undefined {
     return this.remoteStreamsAttached ? this.remoteStreamsGeneration : undefined;
@@ -1568,33 +1597,62 @@ export class LoroDocumentManager {
 
   async syncDocOrThrow(
     docId: string,
-    options: { timeoutMs?: number; reason?: string } = {}
+    options: { timeoutMs?: number; reason?: string; retainLoadedDocs?: boolean } = {}
   ): Promise<void> {
     const reason = options.reason ?? 'explicit-sync';
     const timeoutMs =
       options.timeoutMs ??
       readTimeoutEnv('LODY_LORO_SYNC_DOC_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for document sync (doc=${docId})`;
+    let syncSettled = false;
+    const syncPromise = this.repo
+      .sync({
+        scope: 'doc',
+        docIds: [docId],
+      })
+      .finally(() => {
+        syncSettled = true;
+      });
+    const releasePromise =
+      options.retainLoadedDocs === false
+        ? syncPromise.then(
+            () => this.releaseTransientDoc(docId),
+            () =>
+              this.releaseTransientDoc(docId).catch((releaseError) => {
+                this.logger.debug(
+                  `[${this.workspaceId}] Transient doc release after failed sync failed for ${docId}: ${formatErrorMessage(releaseError)}`
+                );
+              })
+          )
+        : null;
+    if (releasePromise) {
+      releasePromise.catch((error) => {
+        this.logger.debug(
+          `[${this.workspaceId}] Deferred transient doc release failed for ${docId}: ${formatErrorMessage(error)}`
+        );
+      });
+    }
 
     try {
-      await withTimeout(
-        this.repo.sync({ scope: 'doc', docIds: [docId] }),
-        timeoutMs,
-        timeoutMessage
-      );
+      await withTimeout(syncPromise, timeoutMs, timeoutMessage);
     } catch (error) {
+      reportIfLoroMemoryLimit(error);
       throw new Error(
         `Document sync failed for ${docId} (${reason}): ${formatErrorMessage(error)}`,
         {
           cause: error,
         }
       );
+    } finally {
+      if (releasePromise && syncSettled) {
+        await releasePromise;
+      }
     }
   }
 
   async syncRemoteDocOrThrow(
     docId: string,
-    options: { timeoutMs?: number; reason?: string } = {}
+    options: { timeoutMs?: number; reason?: string; retainLoadedDocs?: boolean } = {}
   ): Promise<void> {
     if (!this.remoteStreamsAttached) {
       throw new Error(`Remote Streams transport is not attached (doc=${docId})`);
@@ -1621,6 +1679,7 @@ export class LoroDocumentManager {
       reason?: string;
       /** Require evidence for catalog-dependent validation, not ordinary local-cache reads. */
       requireRemoteConfirmation?: boolean;
+      retainLoadedDocs?: boolean;
     } = {}
   ): Promise<void> {
     const reason = options.reason ?? 'explicit-sync';
@@ -1633,7 +1692,13 @@ export class LoroDocumentManager {
     if (!activeSync) {
       const generation = this.remoteStreamsGeneration;
       const started: Promise<RepoSyncReport> = this.repo
-        .sync({ scope: 'doc', flockDocIds: [flockDocId] })
+        .sync({
+          scope: 'doc',
+          flockDocIds: [flockDocId],
+          ...(options.retainLoadedDocs !== undefined
+            ? { retainLoadedDocs: options.retainLoadedDocs }
+            : {}),
+        })
         .finally(() => {
           if (this.activeFlockDocSyncs.get(flockDocId)?.promise === started) {
             this.activeFlockDocSyncs.delete(flockDocId);
@@ -1679,6 +1744,7 @@ export class LoroDocumentManager {
         }
       }
     } catch (error) {
+      reportIfLoroMemoryLimit(error);
       throw new Error(
         `Flock document sync failed for ${flockDocId} (${reason}): ${formatErrorMessage(error)}`,
         { cause: error }

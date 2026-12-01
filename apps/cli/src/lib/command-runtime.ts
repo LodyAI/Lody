@@ -927,10 +927,16 @@ export async function syncWorkspaceMetaForRead(
 export async function syncDocForRead(
   manager: Pick<LoroDocumentManager, 'syncDocOrThrow'>,
   docId: string,
-  reason: string
+  reason: string,
+  options: { retainLoadedDocs?: boolean } = {}
 ): Promise<void> {
   try {
-    await manager.syncDocOrThrow(docId, { reason });
+    await manager.syncDocOrThrow(docId, {
+      reason,
+      ...(options.retainLoadedDocs !== undefined
+        ? { retainLoadedDocs: options.retainLoadedDocs }
+        : {}),
+    });
   } catch (error) {
     throw buildOfflineHint(error);
   }
