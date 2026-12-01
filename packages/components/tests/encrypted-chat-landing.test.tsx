@@ -800,14 +800,11 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
 
 it('on a phone, Convert to task opens the new-chat page as a sheet and takes over the open keyboard', async () => {
   mobile.enabled = true;
-  // The Today row being edited: its keyboard is up when the toolbar button is tapped.
   const row = document.createElement('div');
   row.setAttribute('contenteditable', 'true');
   row.tabIndex = 0;
   document.body.append(row);
   row.focus();
-  // jsdom never focuses a contenteditable without tabindex (browsers do), so
-  // record which element each focus request targets.
   const focused: string[] = [];
   const focus = vi.spyOn(HTMLElement.prototype, 'focus');
   focus.mockImplementation(function (this: HTMLElement) {
@@ -833,19 +830,16 @@ it('on a phone, Convert to task opens the new-chat page as a sheet and takes ove
   );
   try {
     const sheet = document.querySelector('[data-testid="today-convert-dialog"]')!;
-    // The mobile new-chat page, not the desktop dialog layout.
     expect(sheet.querySelector('[data-layout]')).toBeNull();
     expect(sheet.querySelector('[aria-label="Machine"]')).not.toBeNull();
     expect(sheet.textContent).toContain('Convert to task');
     expect(sheet.querySelector('[data-testid="today-convert-ancestors"]')).not.toBeNull();
     const prompt = sheet.querySelector<HTMLElement>('#today-convert-prompt')!;
     expect(prompt).not.toBeNull();
-    // The mobile composer is rich text; the seeded draft is what it shows.
     expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe(
       '- Launch\n  - Write the guide'
     );
     expect(prompt.textContent).toContain('Write the guide');
-    // The open keyboard moves to the sheet's prompt before Today lets go of its row.
     expect(presented).toEqual([['today-convert-prompt']]);
 
     await act(async () => sheet.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());

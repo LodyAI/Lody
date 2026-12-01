@@ -33,7 +33,6 @@ export type MobileNewChatSheetLabels = {
   title?: string;
   description?: string;
   backAriaLabel?: string;
-  /** The sheet presentation's dismiss button. */
   closeAriaLabel?: string;
 };
 
@@ -56,11 +55,6 @@ export type MobileNewChatSheetContentProps = {
   className?: string;
   scrollAreaClassName?: string;
   xstyle?: stylex.StyleXStyles;
-  /**
-   * `page` (default) fills the screen under the status bar with a Back chip;
-   * `sheet` sits in a bottom sheet below the status bar and dismisses with a
-   * close button.
-   */
   presentation?: 'page' | 'sheet';
 };
 
@@ -80,10 +74,7 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-/**
- * New-chat page over the still-mounted mobile home or project screen; with
- * `presentation="sheet"` its content fills the host's bottom sheet instead.
- */
+/** New-chat page over the still-mounted mobile home or project screen. */
 export function MobileNewChatSheet({
   open,
   onOpenChange,

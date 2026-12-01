@@ -254,7 +254,13 @@ function useMemberGitIdentitySettings() {
         }
       });
     },
-    [catalogReady, customEmail, customName, effectivePreference.overrideMyMachine, persistPreference]
+    [
+      catalogReady,
+      customEmail,
+      customName,
+      effectivePreference.overrideMyMachine,
+      persistPreference,
+    ]
   );
 
   const handleSaveCustom = useCallback(() => {
@@ -509,9 +515,7 @@ export function GitCommitIdentitySection() {
       </CompactRow>
 
       {state.selectedMode === 'custom' ? (
-        <CompactRow
-          label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}
-        >
+        <CompactRow label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}>
           <div {...stylex.props(styles.customForm)}>
             <div {...stylex.props(styles.customFields)}>
               <div {...stylex.props(styles.customInputWrap)}>
@@ -676,7 +680,10 @@ export function MobileGitCommitIdentitySection() {
                   state.setCustomEmail(event.target.value);
                   state.setValidationError(null);
                 }}
-                placeholder={t('settings.general.gitIdentity.emailPlaceholder', 'email@example.com')}
+                placeholder={t(
+                  'settings.general.gitIdentity.emailPlaceholder',
+                  'email@example.com'
+                )}
                 aria-label={t('settings.general.gitIdentity.emailPlaceholder', 'email@example.com')}
               />
               {state.validationError ? (

@@ -1417,7 +1417,6 @@ export function TodayNodeActions(props: {
         open={converting !== null}
         prompt={converting?.prompt ?? ''}
         promptWithAncestors={converting?.promptWithAncestors ?? null}
-        // The phone sheet has the keyboard now; Today's row and its toolbar let go.
         onPresented={() => controller?.deactivate()}
         onOpenChange={(open) => {
           if (!open) {

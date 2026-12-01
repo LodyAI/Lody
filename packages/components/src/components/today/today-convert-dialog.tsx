@@ -33,7 +33,6 @@ export type TodayConvertDialogProps = {
   /** Called once `startSession` has accepted the first turn, before the dialog closes. */
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
-  /** Phone only: the sheet's prompt has taken over the keyboard, so the host may let go of its row. */
   onPresented?: () => void;
 };
 
@@ -51,8 +50,6 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   hint: { color: colors.tertiaryLabel },
-  // Nearly the whole screen, like the new-chat page it holds: the status bar
-  // and a sliver of Today stay visible above it.
   mobileSheet: {
     display: 'flex',
     flexDirection: 'column',
@@ -68,8 +65,7 @@ const styles = stylex.create({
  * selectors as a pill row and a footer with Cancel and Start task. The
  * landing runs on its own surface draft, so the page's draft is untouched,
  * and it releases that draft when it unmounts; each open starts from
- * `prompt`. Closing is refused while a send is in flight. On a phone it is
- * instead the mobile new-chat page in a sheet pulled up over Today.
+ * `prompt`. Closing is refused while a send is in flight.
  */
 export function TodayConvertDialog({
   open,
@@ -212,7 +208,6 @@ export function TodayConvertDialog({
           if (!nextOpen) setLandingMounted(false);
           onOpenChange(nextOpen);
         }}
-        // The new-chat page lifts its own composer above the keyboard.
         repositionInputs={false}
       >
         <DrawerContent xstyle={styles.mobileSheet} data-testid="today-convert-dialog">

@@ -149,7 +149,11 @@ export function createConversationDerivation<F>(
       // Retain unchanged facts; invalidate hidden edits without reading bodies.
       if (change.kind === 'structure') {
         pruneRemoved();
-        for (let i = Math.max(view.loadedFrom ?? 0, change.from); i < Math.min(change.to, view.turnCount); i++) {
+        for (
+          let i = Math.max(view.loadedFrom ?? 0, change.from);
+          i < Math.min(change.to, view.turnCount);
+          i++
+        ) {
           const id = view.index(i)?.id;
           if (id !== undefined) {
             facts.delete(id);

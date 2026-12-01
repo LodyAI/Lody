@@ -524,9 +524,7 @@ export function ReferralOfferNotice({
         {retained && retained.policy.discountPercent !== (policy?.discountPercent ?? 10) ? (
           <p {...stylex.props(surface.rowHelper)}>
             {t(
-              interval === 'year'
-                ? 'referral.retainedCheckoutYearly'
-                : 'referral.retainedCheckout',
+              interval === 'year' ? 'referral.retainedCheckoutYearly' : 'referral.retainedCheckout',
               {
                 ...policyValues(retained.policy),
                 first: formatUsd(
@@ -663,15 +661,12 @@ export function PromoOfferNotice({
         discountPercent > 0 &&
         activeRetained.discountPercent !== discountPercent ? (
           <p {...stylex.props(surface.rowHelper)}>
-            {t(
-              interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout',
-              {
-                ...discountBadgeValues(activeRetained.discountPercent),
-                first: formatUsd(
-                  Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
-                ),
-              }
-            )}
+            {t(interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout', {
+              ...discountBadgeValues(activeRetained.discountPercent),
+              first: formatUsd(
+                Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
+              ),
+            })}
           </p>
         ) : null}
         <ReferralCampaignDates policy={dateRange} />

@@ -149,7 +149,9 @@ export function supportsSorbetEndpointEdit(
 ) {
   return machineSupportsProtocolCapability(
     machine,
-    machine.id === localMachineId ? 'sorbetProviders' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+    machine.id === localMachineId
+      ? 'sorbetProviders'
+      : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
     machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,
@@ -172,7 +174,9 @@ export function supportsSorbetHostSettings(
 ) {
   return machineSupportsProtocolCapability(
     machine,
-    machine.id === localMachineId ? 'sorbetHostSettings' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+    machine.id === localMachineId
+      ? 'sorbetHostSettings'
+      : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
     machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,

@@ -94,8 +94,8 @@ export function reconcileScheduleAgentRunRef(
     resolveDeclaredEffortSupport(capability, selectedModelId).state !== 'unknown' ||
     Boolean(
       selectedModelId &&
-        capability.modelReasoningEfforts &&
-        Object.hasOwn(capability.modelReasoningEfforts, selectedModelId)
+      capability.modelReasoningEfforts &&
+      Object.hasOwn(capability.modelReasoningEfforts, selectedModelId)
     );
   const fastKnown =
     hasModelOptionList ||

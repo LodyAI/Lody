@@ -180,7 +180,6 @@ export type ConvertDialogPreviewProps = {
   /** "Start task", with the prompt as sent. */
   onStart: (prompt: string) => void;
   hintType?: ChatLandingHintType;
-  /** Phone only: the sheet's prompt took over the keyboard (the product landing's handoff). */
   onPresented?: () => void;
 };
 
@@ -194,7 +193,6 @@ export function ConvertDialogPreview({
 }: ConvertDialogPreviewProps) {
   const { t } = useTranslation();
   const mobile = useContext(TodayMobileContext);
-  // The product's phone sheet: the mobile new-chat page pulled up over Today.
   if (mobile) {
     return (
       <Drawer open={open} onOpenChange={onOpenChange} repositionInputs={false}>
@@ -245,7 +243,6 @@ export function ConvertDialogPreview({
   );
 }
 
-/** The product landing's mount: move an open keyboard to the prompt, then tell the host. */
 function KeyboardHandoff({ onPresented }: { onPresented?: () => void }) {
   const onPresentedRef = useRef(onPresented);
   onPresentedRef.current = onPresented;
@@ -433,7 +430,6 @@ const themeStyles = stylex.create({
 
 const previewStyles = stylex.create({
   layout: { display: 'contents' },
-  // The product sheet's sizing (`today-convert-dialog.tsx`).
   mobileSheet: {
     display: 'flex',
     flexDirection: 'column',

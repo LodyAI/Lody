@@ -223,10 +223,7 @@ export async function authorizePlaintextAttachmentUpload(
   };
   const { saved } = evidence();
   if (!saved.descriptor) {
-    const remainingMs = Math.max(
-      1,
-      startedAt + WORKSPACE_MODE_ADMISSION_TIMEOUT_MS - Date.now()
-    );
+    const remainingMs = Math.max(1, startedAt + WORKSPACE_MODE_ADMISSION_TIMEOUT_MS - Date.now());
     const attempt = new AbortController();
     const forwardAbort = () => attempt.abort(signal?.reason);
     if (signal) {

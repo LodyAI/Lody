@@ -730,11 +730,6 @@ export type ChatLandingEmbedding = {
   submitLabel?: string;
   /** Dismisses the host; the dialog layout shows Cancel only when given. */
   onCancel?: () => void;
-  /**
-   * On a phone the landing is the mobile new-chat page in the host's sheet:
-   * this titles it, `accessory` sits under its target pickers, and
-   * `onPresented` runs once its prompt has taken over an open keyboard.
-   */
   title?: string;
   accessory?: ReactNode;
   onPresented?: () => void;
@@ -956,7 +951,6 @@ function WorkspaceChatLanding({
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
   const isMobile = viewportIsMobile && !isEmbedded;
-  /** An embedded landing on a phone renders the mobile new-chat page, not the dialog layout. */
   const embeddedMobile = isEmbedded && viewportIsMobile;
   const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
@@ -1914,9 +1908,6 @@ function WorkspaceChatLanding({
     [numberFormatter, prompt, setSessionState, t]
   );
 
-  // The host's row keeps the keyboard up while its button is pressed: the
-  // sheet's prompt takes it over (focus moves between fields without closing
-  // it) before the host lets go of that row.
   useEffect(() => {
     if (!embeddedMobile) return;
     const active = document.activeElement;

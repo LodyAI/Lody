@@ -495,7 +495,6 @@ export function InlinePageReview({
   initialRole?: boolean;
   fullRunConfig?: boolean;
   manyBranches?: boolean;
-  /** Fills a host's bottom sheet (Today's Convert to task) instead of pushing in as a page. */
   sheet?: { title: string; accessory?: ReactNode; onClose: () => void };
 }) {
   const { t } = useTranslation();

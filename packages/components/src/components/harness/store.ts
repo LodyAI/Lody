@@ -225,8 +225,7 @@ export const storeUnreadable = (s: Pick<HarnessState, 'status'>): boolean =>
   s.status === 'unsupported' || s.status === 'unreachable';
 
 /** The machine's store read through its own mirror rows: readable, never writable. */
-export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean =>
-  s.status === 'mirrored';
+export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean => s.status === 'mirrored';
 
 /**
  * Whether the store's write controls must be drawn disabled. A mirrored view is
