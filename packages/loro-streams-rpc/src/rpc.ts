@@ -85,6 +85,7 @@ import {
   type HeadStreamOutput,
   type StreamError,
   type StreamPart,
+  type StreamsAuthContext,
   type StreamsClientWebSocketOptions,
   type TimeoutConfig,
 } from '@loro-dev/streams-client';
@@ -1325,6 +1326,7 @@ const isCompatibleExistingJsonStream = (
 export function createLoroStreamsJsonStreamClient(options: {
   bucketId: string;
   getToken: () => Promise<string>;
+  auth?: (context?: StreamsAuthContext) => Promise<string | undefined>;
   getBaseUrl?: () => string | undefined;
   baseUrl?: string;
   fetchImpl?: FetchLike;
@@ -1387,7 +1389,13 @@ export function createLoroStreamsJsonStreamClient(options: {
     return {
       client: new StreamsClient({
         url,
-        auth: async () => await options.getToken(),
+        auth: options.auth
+          ? async (context) => {
+              const token = await options.auth!(context);
+              if (!token?.trim()) throw new Error('Loro Streams token unavailable');
+              return token;
+            }
+          : async () => await options.getToken(),
         fetch: fetchImpl as typeof fetch,
         ...(resolvedWebSocket ? { webSocket: resolvedWebSocket } : {}),
         // RPC appends retain their request deadline; SDK bulk uploads default to 60s.

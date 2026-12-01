@@ -10,6 +10,7 @@ import {
 import {
   LORO_STREAMS_BUCKET_ID,
   createLoroStreamUrl,
+  createLoroStreamsWebSocketAuth,
   getLoroMetaStreamId,
   getLoroStreamsPresenceBaseUrl,
   loroStreamsWebSocketOptions,
@@ -70,7 +71,8 @@ export class CliPromptSuggestions {
           process.env.LODY_LORO_STREAMS_WS_ENABLED
         ),
         options.streamsBaseUrl,
-        this.workspaceId
+        this.workspaceId,
+        options.webSocketAuth ?? createLoroStreamsWebSocketAuth(options.auth)
       ),
       // This source publishes only. Never import remote text into the local-origin snapshot.
       adaptor: { ...adaptor, applyRemoteUpdates: () => {} },

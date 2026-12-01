@@ -296,6 +296,7 @@ import {
   PresenceHost,
   PresenceTransport,
   PresenceReleaseFailed,
+  PresenceUnavailable,
   makeWorkspacePresence,
   type PresenceStream,
   type PresenceStats,
@@ -948,6 +949,74 @@ describe('CLI presence WebSocket opt-in composition', () => {
       }
     }
   );
+
+  it('fails closed when requireExplicitBucketId is set and bucketId is absent or plaintext', async () => {
+    const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+    try {
+      for (const bucketId of [undefined, 'lody', 'default']) {
+        const exit = await Effect.runPromiseExit(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const transport = yield* PresenceTransport;
+              return yield* transport.create(
+                'e2ee-ws' as WorkspaceId,
+                store,
+                {
+                  streamsBaseUrl: 'https://api.streams.test',
+                  bucketId,
+                  requireExplicitBucketId: true,
+                  auth: () => Effect.succeed('e2ee-token'),
+                },
+                1
+              );
+            }).pipe(Effect.provide(presencePlatformLayer(diagnosticLogger().logger)))
+          )
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const failure = exit.cause.reasons[0];
+          expect(failure && Cause.isFailReason(failure) && failure.error).toBeInstanceOf(
+            PresenceUnavailable
+          );
+        }
+      }
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('forwards an explicit shared webSocketAuth callback verbatim to makeEphemeralStream', async () => {
+    const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+    const sharedWsAuth = vi.fn(async () => 'shared-token');
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const transport = yield* PresenceTransport;
+            const stream = yield* transport.create(
+              'ws-shared' as WorkspaceId,
+              store,
+              {
+                streamsBaseUrl: 'https://api.streams.test',
+                webSocketEnabled: true,
+                webSocketAuth: sharedWsAuth,
+                auth: () => Effect.succeed('fallback'),
+              },
+              1
+            );
+            expect(sdkPresenceOptions.at(-1)?.webSocket).toMatchObject({
+              enabled: true,
+              authPoolKey: 'ws-shared',
+              auth: sharedWsAuth,
+            });
+            yield* stream.close;
+          }).pipe(Effect.provide(presencePlatformLayer(diagnosticLogger().logger)))
+        )
+      );
+    } finally {
+      store.destroy();
+    }
+  });
 
   it('falls back to the compiled cloud default when runtime env is unset and lets runtime env override it', () => {
     expect(resolveCliLoroStreamsWebSocketEnabled(undefined, undefined, false)).toBe(false);

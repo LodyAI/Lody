@@ -423,6 +423,7 @@ export function createCloudE2eePort(
       .optional(),
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
+    shardHostSuffix: z.string().min(1).max(253).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -805,6 +806,11 @@ export function createCloudE2eePort(
         let bucketId: string | undefined;
         const ports = makeLoroStreamsTokenWebPorts({
           credential: Effect.succeed(input.credential),
+          storage: {
+            getItem: () => null,
+            setItem: () => {},
+            removeItem: () => {},
+          },
           fetchImpl: async (_endpoint, init) => {
             const request = z
               .object({ workspaceId: z.string(), rejectedToken: z.string().optional() })
@@ -821,7 +827,7 @@ export function createCloudE2eePort(
           },
         });
         const provider = yield* makeLoroStreamsTokenProvider({
-          endpoint: authBaseUrl,
+          endpoint: input.rpcOnly ? `${authBaseUrl}#e2ee-rpc` : authBaseUrl,
           workspaceId: input.workspaceId,
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
