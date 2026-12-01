@@ -20,7 +20,7 @@ import {
 import { JsonLinesParser } from '../utils/json-lines-parser';
 import path from 'path';
 import { Logger } from '@/utils/logger';
-import { ndJsonStream } from '@agentclientprotocol/sdk';
+import { ndJsonStream } from '@/agent/drivers/protocol-driver';
 import * as fs from 'fs';
 import type { AcpStartupTimeoutOptions, AgentClient } from '@/agent/agent-client';
 import type { SessionMcpMount } from '@/agent/session-mcp-resolver';

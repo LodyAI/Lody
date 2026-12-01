@@ -29,7 +29,7 @@ import type {
   RequestPermissionResponse,
   SessionConfigOption,
   SessionConfigSelectGroup,
-} from '@agentclientprotocol/sdk';
+} from './drivers/protocol-driver';
 import { extractTextFromAgentResponse } from './response-utils';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';

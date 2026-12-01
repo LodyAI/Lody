@@ -17,6 +17,31 @@ import type {
   PermissionResolution,
 } from '@lody/shared/agent-domain';
 
+export {
+  ndJsonStream,
+  PROTOCOL_VERSION as ACP_V1_PROTOCOL_VERSION,
+} from '@agentclientprotocol/sdk/unstable';
+export type {
+  AuthMethod,
+  ContentBlock,
+  InitializeResponse,
+  NewSessionResponse,
+  PromptRequest,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  SessionConfigOption,
+  SessionConfigSelectGroup,
+  SessionId as AcpWireSessionId,
+  SessionInfo,
+  SessionNotification,
+  Stream,
+} from '@agentclientprotocol/sdk/unstable';
+export type {
+  InitializeResponse as V2InitializeResponse,
+  RequestPermissionResponse as V2RequestPermissionResponse,
+  UpdateSessionNotification as V2UpdateSessionNotification,
+} from '@agentclientprotocol/sdk/experimental/v2/unstable';
+
 /** Low-level connection lifecycle and raw JSON-RPC dispatch handle owned by a driver. */
 export interface WireConnectionHandle {
   readonly protocolVersion: AgentProtocolVersion;

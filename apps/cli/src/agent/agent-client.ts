@@ -55,6 +55,7 @@ import {
   type NegotiatedAgentCapabilities,
   type SessionActivitySnapshot,
   type SessionScope,
+  type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
 import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
@@ -140,7 +141,6 @@ import {
 } from './drivers/v2/v2-driver';
 import {
   asKnownV2,
-  encodeDomainContentBlockToV2,
   mapV2AuthMethod,
   mapV2AvailableCommands,
   mapV2ConfigOptions,
@@ -163,7 +163,11 @@ import {
   shouldResolveRealpathSessionCwd,
   usesLegacyV1ProtocolSetMode,
 } from './profiles/provider-profiles';
-import { AgentSessionRuntimeLegacy } from './runtime/legacy-facade';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  AgentPromptTransportAmbiguousError,
+  AgentSessionRuntimeLegacy,
+} from './runtime/legacy-facade';
 import type { ProtocolVersionCacheStore } from './runtime/negotiator';
 import { z } from 'zod';
 
@@ -512,13 +516,6 @@ export type AcpWriteTextFileEvidence = {
   readonly newText: string;
 };
 
-type V2TurnCompletionWaiter = {
-  readonly sessionId: string;
-  settledSnapshot: SessionActivitySnapshot | null;
-  resolve: (snapshot: SessionActivitySnapshot) => void;
-  reject: (error: unknown) => void;
-};
-
 export class AgentClient {
   private connection: V1WireConnection | V2WireConnection | null = null;
   private v1Connection: V1WireConnection | null = null;
@@ -527,7 +524,6 @@ export class AgentClient {
   private v2ActivitySnapshot: SessionActivitySnapshot | null = null;
   private readonly seenV2ToolCallIds = new Set<string>();
   private readonly childSessionParents = new Map<string, string>();
-  private readonly v2TurnWaiters = new Set<V2TurnCompletionWaiter>();
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private ports: AgentSessionPorts | null = null;
   private negotiatedCapabilities: NegotiatedAgentCapabilities | null = null;
@@ -562,6 +558,7 @@ export class AgentClient {
   private readonly steerApplicationWaiters = new Map<string, SteerApplicationWaiter>();
   private steerApplicationBarrier: Promise<void> | null = null;
   private activePromptCompletion: ActivePromptCompletion | null = null;
+  private lastSubmissionOutcomeValue: SubmissionOutcome | undefined = undefined;
   private readonly pendingPrompts = new Set<Promise<unknown>>();
   private sessionWorkdir: string | null = null;
   private agentMcpCapabilities: acp.McpCapabilities | undefined;
@@ -632,6 +629,11 @@ export class AgentClient {
   /** Uplifted `NegotiatedAgentCapabilities` from handshake negotiation. */
   getNegotiatedCapabilities(): NegotiatedAgentCapabilities | null {
     return this.negotiatedCapabilities;
+  }
+
+  /** Latest `SubmissionOutcome` receipt recorded for the most recent `prompt` invocation. */
+  getLastSubmissionOutcome(): SubmissionOutcome | undefined {
+    return this.lastSubmissionOutcomeValue;
   }
 
   /** Access the underlying L3 `AgentSessionRuntimeLegacy` facade. */
@@ -1217,14 +1219,6 @@ export class AgentClient {
         const currentWork = this.getNativeWork();
         if (previousWork !== currentWork) {
           this.options.onNativeWorkChanged?.(currentWork);
-        }
-        if (snapshot.state === 'idle') {
-          for (const waiter of [...this.v2TurnWaiters]) {
-            if (waiter.sessionId === params.sessionId) {
-              waiter.settledSnapshot = snapshot;
-              waiter.resolve(snapshot);
-            }
-          }
         }
         return;
       }
@@ -2209,10 +2203,9 @@ export class AgentClient {
       () => {
         if (this.connection === activeConnection) {
           this.markSubagentsDisconnected();
-          for (const waiter of [...this.v2TurnWaiters]) {
-            waiter.reject(new Error('ACP V2 connection closed during active turn'));
-          }
-          this.v2TurnWaiters.clear();
+          void this.sessionRuntime.abortActiveTurns(
+            new Error('ACP V2 connection closed during active turn')
+          );
         }
       },
       { once: true }
@@ -3668,8 +3661,11 @@ export class AgentClient {
        * capability get the `/goal …` bridge instead.
        */
       goalControl?: GoalPromptControl;
+      /** Receives the authoritative ACP v2 submission receipt (`inserted` / `rejected_before_insert` / `transport_ambiguous`) as soon as `session/prompt` settles. */
+      onSubmissionOutcome?: (outcome: SubmissionOutcome) => void;
     }
   ) {
+    this.lastSubmissionOutcomeValue = undefined;
     if (this.v2Connection) {
       return await this.promptV2(sessionId, prompt, options);
     }
@@ -3794,6 +3790,7 @@ export class AgentClient {
       signal?: AbortSignal;
       _meta?: acp.PromptRequest['_meta'];
       goalControl?: GoalPromptControl;
+      onSubmissionOutcome?: (outcome: SubmissionOutcome) => void;
     }
   ): Promise<acp.PromptResponse | undefined> {
     const goalPrompt = options?.goalControl
@@ -3809,8 +3806,8 @@ export class AgentClient {
 
     try {
       this.ensureSessionMatch(sessionId);
-      const v2Conn = this.v2Connection;
-      if (!v2Conn) {
+      const ports = this.ports;
+      if (!this.v2Connection || !ports) {
         span.end({ outcome: 'undefined-promise' });
         return undefined;
       }
@@ -3819,65 +3816,58 @@ export class AgentClient {
         throw new Error('Agent prompt aborted');
       }
 
-      const allowSkills = Boolean(this.negotiatedCapabilities?.promptContent.skillBlock);
-      const allowInlineSkills = Boolean(
-        this.negotiatedCapabilities?.promptContent.inlineSkillBlock
-      );
       const domainBlocks = this.expandLeadingSlashSkillBlocks(
         effectiveBlocks.map(upliftV1ContentBlock)
       );
-      const v2Blocks = domainBlocks.flatMap((domainBlock, index) =>
-        encodeDomainContentBlockToV2(domainBlock, allowSkills && (index === 0 || allowInlineSkills))
-      );
-      const nonEmptyV2Blocks: v2.ContentBlock[] =
-        v2Blocks.length > 0 ? v2Blocks : [{ type: 'text', text: ' ' }];
-
       const promptMeta = goalPrompt?._meta ?? options?._meta;
       const idempotencyKey = randomUUID();
-
-      let resolveTurn!: (snapshot: SessionActivitySnapshot) => void;
-      let rejectTurn!: (error: unknown) => void;
-      const turnWaiterPromise = new Promise<SessionActivitySnapshot>((resolve, reject) => {
-        resolveTurn = resolve;
-        rejectTurn = reject;
-      });
-      const waiter: V2TurnCompletionWaiter = {
-        sessionId,
-        settledSnapshot: null,
-        resolve: resolveTurn,
-        reject: rejectTurn,
-      };
-      this.v2TurnWaiters.add(waiter);
 
       let abortListener: (() => void) | undefined;
       let trackedPromptCompletion: ActivePromptCompletion | undefined;
 
       const runTurn = async (): Promise<acp.PromptResponse> => {
-        const submitPromise = v2Conn.prompt({
-          sessionId,
-          prompt: nonEmptyV2Blocks,
-          idempotencyKey,
-          ...(promptMeta ? { _meta: promptMeta } : {}),
-        });
-        this.trackPendingExecution(submitPromise);
-
-        const submitted = await submitPromise;
-        await this.sessionRuntime.acknowledgePromptEcho(
-          rootSessionScope(sessionId),
-          submitted.messageId
-        );
-
-        const idleSnapshot = waiter.settledSnapshot ?? (await turnWaiterPromise);
-        if (idleSnapshot.stopReason === 'error') {
-          const errMessage = idleSnapshot.error?.message ?? 'ACP V2 turn ended with error';
-          const err = Object.assign(new Error(errMessage), {
-            ...(idleSnapshot.error?.code !== undefined ? { code: idleSnapshot.error.code } : {}),
-            ...(idleSnapshot.error?.data !== undefined ? { data: idleSnapshot.error.data } : {}),
+        try {
+          const idleSnapshot = await this.sessionRuntime.runForegroundTurn({
+            scope: rootSessionScope(sessionId),
+            submit: () => {
+              const submitPromise = ports.prompt.submit({
+                sessionId,
+                content: domainBlocks,
+                idempotencyKey,
+                deliveryIntent: 'prompt',
+                ...(promptMeta ? { meta: promptMeta } : {}),
+              });
+              this.trackPendingExecution(submitPromise);
+              return submitPromise;
+            },
+            onOutcome: (outcome) => {
+              this.lastSubmissionOutcomeValue = outcome;
+              options?.onSubmissionOutcome?.(outcome);
+            },
           });
-          throw err;
+          if (idleSnapshot.stopReason === 'error') {
+            const errMessage = idleSnapshot.error?.message ?? 'ACP V2 turn ended with error';
+            const err = Object.assign(new Error(errMessage), {
+              ...(idleSnapshot.error?.code !== undefined ? { code: idleSnapshot.error.code } : {}),
+              ...(idleSnapshot.error?.data !== undefined ? { data: idleSnapshot.error.data } : {}),
+            });
+            throw err;
+          }
+          const stopReason = (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason;
+          return { stopReason };
+        } catch (error) {
+          if (error instanceof AgentPromptRejectedBeforeInsertError) {
+            if (error.isAuthRequired) {
+              this.authenticationRequired = true;
+              throw new AcpAuthenticationRequiredError(this.authMethods, { cause: error });
+            }
+            throw Object.assign(new Error(error.reason), { code: error.code });
+          }
+          if (error instanceof AgentPromptTransportAmbiguousError) {
+            throw error.cause ?? new Error(error.message);
+          }
+          throw error;
         }
-        const stopReason = (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason;
-        return { stopReason };
       };
 
       const rawTurnPromise = runTurn();
@@ -3902,7 +3892,6 @@ export class AgentClient {
         span.end({ outcome: 'returned' });
         return result;
       } finally {
-        this.v2TurnWaiters.delete(waiter);
         if (this.activePromptCompletion === trackedPromptCompletion) {
           this.activePromptCompletion = null;
         }

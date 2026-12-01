@@ -14,16 +14,21 @@ import type {
   AgentWireSessionId,
   SessionActivitySnapshot,
   SessionScope,
+  SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Scheduler } from 'effect';
 import {
   AgentOperationTimeoutError,
+  AgentPromptRejectedBeforeInsertError,
+  AgentPromptTransportAmbiguousError,
   AgentSessionRuntime,
   withAgentTransportRetry,
   withBoundedAgentOperation,
   type AgentRuntimeDiagnostics,
   type RuntimeShutdownHooks,
 } from './session-runtime';
+
+export { AgentPromptRejectedBeforeInsertError, AgentPromptTransportAmbiguousError };
 
 /**
  * Error thrown at the legacy Promise boundary when an ACP operation exceeds its deadline.
@@ -168,6 +173,45 @@ export class AgentSessionRuntimeLegacy {
   async acknowledgePromptEcho(scope: SessionScope, messageId: string): Promise<void> {
     await this.managed.runPromise(
       Effect.flatMap(AgentSessionRuntime, (rt) => rt.acknowledgePromptEcho(scope, messageId))
+    );
+  }
+
+  async runForegroundTurn(args: {
+    readonly scope: SessionScope;
+    readonly submit: () => Promise<SubmissionOutcome>;
+    readonly onOutcome?: (outcome: SubmissionOutcome) => void;
+    readonly signal?: AbortSignal;
+  }): Promise<SessionActivitySnapshot> {
+    const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
+      rt.submitForegroundTurn({
+        scope: args.scope,
+        submitEffect: Effect.tryPromise({
+          try: () => Promise.resolve().then(() => args.submit()),
+          catch: (cause) => cause,
+        }),
+        ...(args.onOutcome
+          ? {
+              onOutcome: (outcome) =>
+                Effect.sync(() => {
+                  args.onOutcome?.(outcome);
+                }),
+            }
+          : {}),
+      })
+    );
+    const exit = await this.managed.runPromiseExit(
+      program,
+      args.signal ? { signal: args.signal } : undefined
+    );
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    throw Cause.squash(exit.cause);
+  }
+
+  async abortActiveTurns(cause: unknown): Promise<void> {
+    await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.abortActiveTurns(cause))
     );
   }
 
