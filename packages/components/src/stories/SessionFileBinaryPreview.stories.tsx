@@ -11,7 +11,12 @@ import { useTranslation } from 'react-i18next';
 import { resolveRevealFileLabel } from '@/lib/session-file-actions';
 import { SessionFileBinaryPreview } from '@/components/sessions/session-file-binary-preview';
 import { SessionFileNoticeCard } from '@/components/sessions/session-file-error-state';
-import { sampleDocx, samplePptx, sampleXlsx } from './fixtures/office-viewer-files';
+import {
+  sampleDocx,
+  sampleMultiSheetXlsx,
+  samplePptx,
+  sampleXlsx,
+} from './fixtures/office-viewer-files';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from '@/components/sessions/pending-image-markup-dialog';
 
@@ -201,6 +206,13 @@ const acceptSelection = fn((selection: DocumentSelection) => {
   (window as Window & { documentSelection?: DocumentSelection }).documentSelection = selection;
   return true;
 });
+export const XlsxMultiSheetWorkbook: Story = {
+  args: {
+    path: '/tmp/financials.xlsx',
+    bytes: sampleMultiSheetXlsx(),
+    onAddSelectionToChat: acceptSelection,
+  },
+};
 export const PdfSelection: Story = {
   args: { ...PdfDocument.args, onAddSelectionToChat: acceptSelection },
 };
