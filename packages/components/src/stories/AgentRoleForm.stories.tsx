@@ -203,6 +203,33 @@ export const IncompatibleRunConfig: Story = {
   },
 };
 
+/**
+ * A provider publishing a long model catalogue: the Model field opens with a
+ * search field, and words match in any order (`codex 5`).
+ */
+export const LongModelCatalogue: Story = {
+  args: {
+    selectorOptions: {
+      ...selectorOptions,
+      modelOptions: [
+        { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+        { value: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
+        { value: 'gpt-5.5', label: 'GPT-5.5' },
+        { value: 'gpt-5.5-codex', label: 'GPT-5.5 Codex' },
+        { value: 'gpt-5.5-codex-mini', label: 'GPT-5.5 Codex Mini' },
+        { value: 'o5-pro', label: 'o5 Pro' },
+        { value: 'o5-mini', label: 'o5 Mini' },
+        { value: 'gpt-5.4', label: 'GPT-5.4' },
+      ],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const model = canvasElement.ownerDocument.querySelector<HTMLElement>('[aria-label="Model"]');
+    if (!model) throw new Error('Model field missing');
+    await userEvent.click(model);
+  },
+};
+
 export const DuplicateName: Story = {
   args: { errors: ['name_taken'], isEditing: true },
 };
