@@ -2203,6 +2203,7 @@ describe('Today moves between days', () => {
     const { TodayNodeActions } = await import('../src/components/today/today-view');
     const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
     const ctx = await setup();
+    ctx.controller.mobile = true;
     const host = document.createElement('div');
     document.body.append(host);
     const reactRoot = createRoot(host);
@@ -2235,12 +2236,61 @@ describe('Today moves between days', () => {
       store: ctx.yesterday,
       ids: [ctx.id(ctx.yesterday, 'keep')],
     });
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
     await act(async () =>
       ctx.controller.toggleBlockSelection(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'))
     );
     await act(async () => button('Move to today')!.click());
     expect(ctx.render(ctx.yesterday)).toBe('');
     expect(ctx.render(ctx.today)).toBe('first\nkeep\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()?.store).toBe(ctx.today);
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('the mobile node sheet moves one node to today without entering multi-select', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { Toast } = await import('@lody/ui');
+    const { toastManager } = await import('../src/lib/toast');
+    const ctx = await setup();
+    ctx.controller.mobile = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(Toast.Provider, { manager: toastManager }),
+            createElement(
+              TodayEditorContext.Provider,
+              { value: ctx.controller },
+              createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    await act(async () =>
+      ctx.controller.onNodeMenu?.(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'), { x: 10, y: 10 })
+    );
+    const move = [...document.querySelectorAll<HTMLElement>('button')].find(
+      (candidate) => candidate.textContent?.trim() === 'Move to today'
+    );
+    await act(async () => move!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()).toBeNull();
+    expect(ctx.controller.isMultiSelecting()).toBe(false);
+    expect(document.body.textContent).toContain('Moved to today');
 
     act(() => reactRoot.unmount());
     host.remove();
@@ -2393,15 +2443,22 @@ describe('Today mobile surface', () => {
     return { store, controller, host, events, done };
   }
 
-  it('once a node is selected, tapping any other row adds it to the selection instead of editing it', async () => {
+  it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
     const ctx = await renderMobile('first\nsecond\nthird');
     const id = (text: string) => ctx.store.outline.getAllNodes().find((n) => n.text === text)!.id;
     const row = (text: string) =>
       [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')].find(
         (candidate) => candidate.dataset.todayNode === id(text)
       )!;
+    const batchBar = () => ctx.host.querySelector('[data-testid="today-mobile-batch-bar"]');
     await act(async () => ctx.controller.selectBlocks(ctx.store, [id('first')]));
+    expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(0);
+    expect(batchBar()).toBeNull();
+    expect(ctx.host.textContent).not.toContain('1 selected');
+
+    await act(async () => ctx.controller.beginMultiSelect(ctx.store, [id('first')]));
     expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(3);
+    expect(batchBar()).not.toBeNull();
     await act(async () =>
       row('third').querySelector<HTMLElement>('[data-today-mobile-select]')!.click()
     );

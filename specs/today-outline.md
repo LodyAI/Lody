@@ -287,7 +287,15 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
     text uses the native text selection of edit mode (tap the text first).
   - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
     Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
-    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete).
+    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete; the buttons share
+    the width, so all of them fit a 360px screen).
+  - Multi-block selection is a mode entered only from Select in the node menu (or Select all); a long-press that
+    selects its node as the menu's target leaves the page as it is. In the mode every row shows its select control
+    and a tap on any row adds or removes it; the mode ends when the selection empties or on Cancel.
+  - Move to today and a drag into another day do not enter multi-block selection on touch: from the node menu the
+    node moves and a "Moved to today" toast confirms it (today may be off screen); from the batch bar the moved
+    nodes stay selected in today, still in the mode (user asked to fix these mobile issues; my decision). The
+    dragged card stays inside the screen.
 - **Inline mentions, calendar, member switching and Convert to task**:
   - A conversation mention flows inline and wraps naturally across lines with surrounding prose (never forced onto
     its own truncated line with orphaned punctuation); its leading status icon and Later countdown stay attached

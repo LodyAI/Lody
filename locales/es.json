@@ -7160,6 +7160,7 @@
   "today.convertSubmit": "Iniciar tarea",
   "today.convertToTask": "Convertir en tarea",
   "today.moveToToday": "Mover a hoy",
+  "today.movedToToday": "Movido a hoy",
   "today.openDay": "Abrir solo {{date}}",
   "today.zoomGone": "Este nodo se eliminó.",
   "today.zoomOut": "Volver al nodo padre",

@@ -7160,6 +7160,7 @@
   "today.convertSubmit": "タスクを開始",
   "today.convertToTask": "タスクに変換",
   "today.moveToToday": "今日に移動",
+  "today.movedToToday": "今日に移動しました",
   "today.openDay": "{{date}} を単独で開く",
   "today.zoomGone": "このノードは削除されました。",
   "today.zoomOut": "親ノードに戻る",

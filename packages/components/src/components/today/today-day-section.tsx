@@ -587,7 +587,7 @@ function TodayZoomedOutline(props: { store: TodayPageStore; root: TodayNodeId })
         title
         active={!!controller?.isActive(store, root)}
         selected={rootSelected}
-        selecting={!!controller?.getBlockSelection()}
+        selecting={!!controller?.isMultiSelecting()}
       />
       {subtree.visible.length === 0 ? (
         <TodayAddChild store={store} parentId={root} />
@@ -650,7 +650,7 @@ function rowState(
     node,
     active: !!controller?.isActive(store, node.id),
     selected,
-    selecting: !!controller?.getBlockSelection(),
+    selecting: !!controller?.isMultiSelecting(),
     // A run of selected rows reads as one block: only its ends are rounded.
     joinsPrevious: selected && isSelected(index - 1),
     joinsNext: selected && isSelected(index + 1),

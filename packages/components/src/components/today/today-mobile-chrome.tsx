@@ -333,9 +333,8 @@ const styles = stylex.create({
   batchScroll: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-around',
-    gap: space[1],
-    paddingInline: space[2],
+    justifyContent: 'space-between',
+    paddingInline: space[1],
     paddingBlock: space[2],
     overflowX: 'auto',
     scrollbarWidth: 'none',
@@ -346,16 +345,17 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
-    minWidth: 48,
+    flex: '1 1 0',
+    minWidth: 36,
     height: 44,
-    paddingInline: space[2],
+    paddingInline: 0,
     borderWidth: 0,
     borderRadius: radius.small,
     background: 'none',
     color: colors.label,
     fontSize: 11,
+    whiteSpace: 'nowrap',
     cursor: 'pointer',
-    flexShrink: 0,
   },
   batchBtnDestructive: {
     color: colors.destructive,
@@ -589,7 +589,7 @@ export function TodayMobileHeader(props: {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const active = controller?.getActive() ?? null;
-  const selection = controller?.getBlockSelection() ?? null;
+  const selection = controller?.isMultiSelecting() ? controller.getBlockSelection() : null;
   useSyncExternalStore(
     active?.store.subscribe ?? noopSubscribe,
     active?.store.getSnapshot ?? noSnapshot
@@ -1000,7 +1000,7 @@ export function TodayMobileBatchBar(props: {
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
-  const selection = controller?.getBlockSelection() ?? null;
+  const selection = controller?.isMultiSelecting() ? controller.getBlockSelection() : null;
   const snapshot = useSyncExternalStore(
     selection?.store.subscribe ?? noopSubscribe,
     selection?.store.getSnapshot ?? noSnapshot
@@ -1346,7 +1346,9 @@ export function TodayMobileNodeMenuSheet(props: {
             label: t('today.moveToToday', 'Move to today'),
             onClick: () => {
               close(false);
-              void controller.moveToToday(store, [nodeId]);
+              void controller.moveToToday(store, [nodeId]).then((moved) => {
+                if (moved.length > 0) toast.success(t('today.movedToToday', 'Moved to today'));
+              });
             },
           },
         ]
@@ -1360,7 +1362,7 @@ export function TodayMobileNodeMenuSheet(props: {
             separatorBefore: true,
             onClick: () => {
               close(true);
-              controller.selectBlocks(store, [nodeId]);
+              controller.beginMultiSelect(store, [nodeId]);
             },
           },
         ]
