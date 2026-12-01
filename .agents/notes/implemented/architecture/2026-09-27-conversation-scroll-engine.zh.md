@@ -806,6 +806,9 @@ TanStack 在元素到顶时写回。此前否决无条件延期，依据是视�
 （`tests/engine-conversation-scroller.test.tsx`）固定正 margin、未位移的 handle 与 `onScroll`
 坐标以及滚动结束后的恢复。浏览器回归（`tests/e2e/conversation-scroll-engine.spec.ts`）在
 Chromium 和 WebKit 的真实 CSS 布局中覆盖两个方向；其收缩用例在旧控制器上两个引擎都失败。
-实体设备的惯性验收仍未完成。
+在 iOS 26.5 的 iPhone 17 Pro 模拟器上，运行旧版生产控制器和补偿 helper 的 WKWebView
+测试壳由 XCUITest 原生甩动驱动：阅读位置上方一行从 300px 缩到 200px 时，触发一次 −100px
+写入，此后到 `scrollend` 原生惯性移动 0px；同样的甩动不缩小时继续移动 189px。该测试壳在本
+控制器上的复跑和实体设备的惯性验收仍未完成。
 
 PR：[#3630](https://github.com/LodyAI/Lody/pull/3630)。

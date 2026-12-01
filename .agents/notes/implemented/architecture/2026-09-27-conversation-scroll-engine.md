@@ -1161,6 +1161,11 @@ immediate write for a shrink near the top. The React adapter regression
 handle and `onScroll` coordinates, and scroll-end restoration. The browser
 regression (`tests/e2e/conversation-scroll-engine.spec.ts`) runs both directions
 against real CSS layout in Chromium and WebKit; its shrink case fails on the previous
-controller in both engines. Physical-device momentum acceptance remains open.
+controller in both engines. On an iOS 26.5 iPhone 17 Pro simulator, a WKWebView
+shell running the previous production controller and compensation helper, driven by
+an XCUITest native fling, compensated a 300px to 200px shrink above the reader with
+one −100px write, after which native momentum moved 0px before `scrollend`. The same
+fling without the shrink continued 189px. The simulator rerun on this controller and
+physical-device momentum acceptance remain open.
 
 PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).
