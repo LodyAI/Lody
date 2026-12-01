@@ -1018,64 +1018,58 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     expect(manager.getConnectedRoomCount()).toBe(0);
   });
 
-  it.each([false, true])(
-    'cleans up the local workspace independently of Roost upload drain (local metadata write: %s)',
-    async (hasLocalWrite) => {
-      const upload = Promise.withResolvers<void>();
-      const metadata = Promise.withResolvers<void>();
-      const stages: string[] = [];
-      const manager = new LoroDocumentManager({
-        repo: {
-          destroy: async () => {
-            stages.push('repo');
-          },
-        } as unknown as LoroDocumentManager['repo'],
-        workspaceId: 'cleanup-roost' as WorkspaceId,
-        userId: 'user-1',
-        metaSub: createMetaSubscription(),
-        logger: createSilentLogger(),
-        initialTransportStatus: 'connected',
-        initialMetaSyncPromise: Promise.resolve(true),
-        initialMetaSyncCompleted: true,
-      });
-      Object.assign(manager, {
-        roostCloudHistory: {
-          publisher: { close: () => upload.promise },
-          unsubscribe: () => stages.push('unsubscribe'),
+  it('cleans up the local workspace independently of Roost streams sync drain', async () => {
+    const syncDrain = Promise.withResolvers<void>();
+    const stages: string[] = [];
+    const manager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {
+          stages.push('repo');
         },
-        roostCloudHistoryMetaWrite: hasLocalWrite ? metadata.promise : undefined,
-        localLoroDataPlaneServer: {
-          disposeLegacy: async () => {
-            stages.push('data plane');
-          },
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId: 'cleanup-roost' as WorkspaceId,
+      userId: 'user-1',
+      metaSub: createMetaSubscription(),
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+    });
+    Object.assign(manager, {
+      roostCloudHistory: {
+        sync: { close: () => syncDrain.promise },
+        unsubscribe: () => stages.push('unsubscribe'),
+        unsubscribeOnline: () => stages.push('unsubscribeOnline'),
+      },
+      localLoroDataPlaneServer: {
+        disposeLegacy: async () => {
+          stages.push('data plane');
         },
-        presenceRuntime: {
-          stop: async () => {
-            stages.push('presence');
-          },
+      },
+      presenceRuntime: {
+        stop: async () => {
+          stages.push('presence');
         },
-      });
-      vi.useFakeTimers();
-      const cleanup = manager.cleanUp({ fast: true }).then(() => stages.push('complete'));
-      try {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(stages).toEqual([
-          'unsubscribe',
-          'data plane',
-          'presence',
-          ...(hasLocalWrite ? [] : ['repo', 'complete']),
-        ]);
-        metadata.resolve();
-        await vi.advanceTimersByTimeAsync(0);
-        expect(stages).toEqual(['unsubscribe', 'data plane', 'presence', 'repo', 'complete']);
-      } finally {
-        metadata.resolve();
-        upload.resolve();
-        await cleanup;
-        vi.useRealTimers();
-      }
+      },
+    });
+    vi.useFakeTimers();
+    const cleanup = manager.cleanUp({ fast: true }).then(() => stages.push('complete'));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stages).toEqual([
+        'unsubscribe',
+        'unsubscribeOnline',
+        'data plane',
+        'presence',
+        'repo',
+        'complete',
+      ]);
+    } finally {
+      syncDrain.resolve();
+      await cleanup;
+      vi.useRealTimers();
     }
-  );
+  });
 
   it('reports the presence release timeout retained inside the Effect cause', async () => {
     const manager = new LoroDocumentManager({
@@ -1395,14 +1389,13 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     }
   });
 
-  it('reattaches Streams before a Roost append settles and then resumes its pending work', async () => {
+  it('awaits Roost drain before closing Streams tokens on detach, fails sync while paused, and respects bounded drain on reattach', async () => {
     process.env.LODY_LORO_AUTO_RECONNECT_INTERVAL_MS = '0';
     const workspaceId = 'workspace-roost-reattach' as WorkspaceId;
     const sessionId = 'unfinished-roost-session' as SessionId;
     const removedId = 'removed-roost-session' as SessionId;
-    const upload = Promise.withResolvers<void>();
-    const resumed = Promise.withResolvers<void>();
-    const pending: { id: SessionId; removed: boolean }[] = [];
+    const events: string[] = [];
+    const closeGate = Promise.withResolvers<void>();
     const manager = new LoroDocumentManager({
       repo: {
         destroy: async () => {},
@@ -1422,10 +1415,76 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
     });
     Object.assign(manager, {
+      remoteStreamsTokens: {
+        legacy: {
+          close: async () => {
+            events.push('tokens-closed');
+          },
+        },
+      },
       roostCloudHistoryMachineId: 'synthetic-machine',
-      roostCloudHistoryCloud: {},
       roostCloudHistory: {
-        publisher: {
+        sync: {
+          pendingWork: () => new Map([[sessionId, false]]),
+          close: async () => {
+            await closeGate.promise;
+            events.push('roost-closed');
+          },
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+        createSync: () => ({
+          enqueue: () => {},
+          remove: () => {},
+          close: async () => {},
+        }),
+      },
+    });
+    try {
+      const detaching = manager.detachRemoteStreamsTransport();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(events).toEqual([]);
+      const syncWhilePaused = await (
+        manager as unknown as {
+          syncRoostCloudHistory: (id: SessionId) => Promise<boolean>;
+        }
+      ).syncRoostCloudHistory(sessionId);
+      expect(syncWhilePaused).toBe(false);
+      closeGate.resolve();
+      await detaching;
+      expect(events).toEqual(['roost-closed', 'tokens-closed']);
+    } finally {
+      closeGate.resolve();
+      await manager.cleanUp({ fast: true });
+    }
+
+    const upload = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    const pending: { id: SessionId; removed: boolean }[] = [];
+    const boundedManager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {},
+        addTransport: mocks.repoAddTransport,
+        removeTransport: mocks.repoRemoveTransport,
+        transportRooms: mocks.repoTransportRooms,
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      presenceRuntime: await createCliPresenceRuntimeLegacy(workspaceId),
+      streamsTokens: testStreamsTokens,
+      sqliteRepoStore: await createCliSqliteRepoStore(workspaceId),
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+    });
+    Object.assign(boundedManager, {
+      roostCloudHistoryDrainBudgetMs: 0,
+      roostCloudHistoryMachineId: 'synthetic-machine',
+      roostCloudHistory: {
+        sync: {
           pendingWork: () =>
             new Map([
               [sessionId, false],
@@ -1435,7 +1494,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         },
         pending: new Map(),
         unsubscribe: () => {},
-        createPublisher: () => ({
+        createSync: () => ({
           enqueue: (id: SessionId) => pending.push({ id, removed: false }),
           remove: (id: SessionId) => {
             pending.push({ id, removed: true });
@@ -1446,8 +1505,8 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       },
     });
     try {
-      await manager.detachRemoteStreamsTransport();
-      await manager.attachRemoteStreamsTransport();
+      await boundedManager.detachRemoteStreamsTransport();
+      await boundedManager.attachRemoteStreamsTransport();
       expect(pending).toEqual([]);
       upload.resolve();
       await resumed.promise;
@@ -1457,6 +1516,207 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       ]);
     } finally {
       upload.resolve();
+      await boundedManager.cleanUp({ fast: true });
+    }
+  });
+
+  it('routes idle historical Roost sessions to local-only backlog probes on startup and cold meta bootstrap while waking active turns', async () => {
+    const workspaceId = 'workspace-roost-demand' as WorkspaceId;
+    const machineId = 'machine-roost-demand';
+    const idleHistId = 'hist-idle-roost' as SessionId;
+    const activeStartId = 'active-start-roost' as SessionId;
+    const coldMetaIdleId = 'cold-meta-idle-roost' as SessionId;
+    const liveTurnId = 'live-turn-roost' as SessionId;
+    let observerCallback: ((event: unknown) => void) | undefined;
+
+    const probed: SessionId[] = [];
+    const woken: SessionId[] = [];
+    const enqueued: SessionId[] = [];
+    const { RoostStreamsSyncLegacy } = await import('../src/session/roost-streams-sync');
+    const probeSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'enqueueIfPendingLocal')
+      .mockImplementation((id) => {
+        probed.push(id);
+      });
+    const wakeSpy = vi.spyOn(RoostStreamsSyncLegacy.prototype, 'wake').mockImplementation((id) => {
+      woken.push(id);
+    });
+    const enqueueSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'enqueue')
+      .mockImplementation((id) => {
+        enqueued.push(id);
+      });
+
+    const removed: SessionId[] = [];
+    const removeSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'remove')
+      .mockImplementation((id) => {
+        removed.push(id);
+      });
+    const retiredMissingId = 'sess-retired-missing' as SessionId;
+    const restoredId = 'sess-restored' as SessionId;
+    const restoredDocs = new Map<
+      string,
+      { docId: string; deleted: boolean; meta: Record<string, unknown> }
+    >([
+      [
+        `session-${restoredId}`,
+        {
+          docId: `session-${restoredId}`,
+          deleted: false,
+          meta: {
+            machineId,
+            historyBackend: 'roost',
+            latestUserMsgId: 'u-old',
+            lastHandledUserMsgId: 'u-old',
+          },
+        },
+      ],
+    ]);
+
+    const manager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {},
+        getDocMeta: async () => undefined,
+        listDocSync: (query?: { prefix?: string }) => {
+          const hit = query?.prefix ? restoredDocs.get(query.prefix) : undefined;
+          return hit ? [hit] : [];
+        },
+        observeDocs: (cb: (event: unknown) => void) => {
+          observerCallback = cb;
+          return {
+            snapshot: [
+              {
+                docId: `session-${idleHistId}`,
+                deleted: false,
+                meta: {
+                  machineId,
+                  historyBackend: 'roost',
+                  latestUserMsgId: 'u-1',
+                  lastHandledUserMsgId: 'u-1',
+                },
+              },
+              {
+                docId: `session-${retiredMissingId}`,
+                deleted: false,
+                meta: {
+                  machineId,
+                  historyBackend: 'roost',
+                  processingUserMsgId: 'u-missing',
+                  lastMissingHistoryUserMsgId: 'u-missing',
+                  missingHistoryUserMsgIds: { 'u-missing': true },
+                },
+              },
+              {
+                docId: `session-${activeStartId}`,
+                deleted: false,
+                meta: {
+                  machineId,
+                  historyBackend: 'roost',
+                  latestUserMsgId: 'u-2',
+                  lastHandledUserMsgId: 'u-1',
+                },
+              },
+            ],
+            unsubscribe: () => {},
+          };
+        },
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      streamsTokens: testStreamsTokens,
+    });
+    Object.assign(manager, {
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok'),
+      },
+    });
+    try {
+      manager.enableRoostCloudHistory(machineId);
+      expect(probed).toEqual([idleHistId, retiredMissingId]);
+      expect(woken).toEqual([activeStartId]);
+      expect(enqueued).toEqual([]);
+
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${coldMetaIdleId}`,
+        patch: {
+          machineId,
+          historyBackend: 'roost',
+          latestUserMsgId: 'u-99',
+          lastHandledUserMsgId: 'u-99',
+        },
+      });
+      expect(probed).toEqual([idleHistId, retiredMissingId, coldMetaIdleId]);
+      expect(woken).toEqual([activeStartId]);
+      expect(enqueued).toEqual([]);
+
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${liveTurnId}`,
+        patch: {
+          machineId,
+          historyBackend: 'roost',
+          latestUserMsgId: 'u-live-1',
+        },
+      });
+      expect(woken).toEqual([activeStartId, liveTurnId]);
+      expect(enqueued).toEqual([]);
+
+      observerCallback?.({
+        kind: 'doc-existence-changed',
+        docId: `session-${restoredId}`,
+        from: 'deleted',
+        to: 'active',
+      });
+      expect(probed).toContain(restoredId);
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${restoredId}`,
+        patch: {
+          latestUserMsgId: 'u-restored-new',
+        },
+      });
+      expect(woken).toContain(restoredId);
+      observerCallback?.({
+        kind: 'doc-existence-changed',
+        docId: `session-${restoredId}`,
+        from: 'active',
+        to: 'deleted',
+      });
+      expect(removed).toEqual([restoredId]);
+
+      const pausedState = (
+        manager as unknown as {
+          roostCloudHistory?: {
+            sync?: RoostStreamsSyncLegacy;
+            pending: Map<SessionId, 'probe' | 'enqueue' | 'remove'>;
+          };
+        }
+      ).roostCloudHistory;
+      const savedSync = pausedState?.sync;
+      if (pausedState) pausedState.sync = undefined;
+      pausedState?.pending.set(restoredId, 'remove');
+      observerCallback?.({
+        kind: 'doc-existence-changed',
+        docId: `session-${restoredId}`,
+        from: 'deleted',
+        to: 'active',
+      });
+      expect(pausedState?.pending.get(restoredId)).toBe('probe');
+      if (pausedState) pausedState.sync = savedSync;
+    } finally {
+      probeSpy.mockRestore();
+      wakeSpy.mockRestore();
+      enqueueSpy.mockRestore();
+      removeSpy.mockRestore();
       await manager.cleanUp({ fast: true });
     }
   });

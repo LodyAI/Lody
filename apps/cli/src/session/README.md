@@ -103,6 +103,11 @@ A notification failure cannot replay Agent execution.
 - `session-dispatch-logic.ts` — pure decision functions for the watcher (testable).
 - `roost-node-session.ts` — owns Roost history reads/writes and its bounded active-branch
   page cache; `roost-session-backend.ts` joins it to the existing Loro control plane.
+- `roost-streams-sync.ts` — workspace-scoped Native Effect `@loro-dev/streams-crdt/effect`
+  (`makeDurableStream`, explicit mode) bidirectional sync over `roost-node` (`explicit-sync-v1`,
+  `any-owner-v1`, `purge-stream-v1`) on `{workspaceId}:sh:{sessionId}` sharing the workspace
+  Streams token and WebSocket multiplexer (`NO_ECHO`, `ACK.prev_offset`), with SQLite cursor
+  persistence, idle room eviction, and bounded full-replica hole repair.
 - `roost-content-patches.ts` preserves an existing text node through a verified
   tail-item split; `roost-message-state.ts` preserves an unchanged large patch
   when its array position changes. Both stage and compare the exact final JSON

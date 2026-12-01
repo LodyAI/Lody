@@ -1,0 +1,2092 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Duration, Effect, Exit, Fiber, Scope } from 'effect';
+import { TestClock } from 'effect/testing';
+import { describe, expect, it } from 'vitest';
+import { Identity } from '@loro-dev/roost';
+import { RoostNativeClient } from '@loro-dev/roost-node';
+import {
+  decodeRoostStreamItems,
+  encodeRoostStreamItems,
+  getLoroSessionHistoryStreamId,
+  roostHistorySourceId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import { getDefaultLogger } from '@/utils/logger';
+import { RoostHistoryGeneration } from './roost-history-generation';
+import {
+  ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
+  ROOST_STREAMS_EXPLICIT_SYNCED_TABLE,
+  RoostStreamsSyncLegacy,
+  createRoostExplicitAdapter,
+  makeRoostStreamsSync,
+  roostStreamsSyncRemoteId,
+  type RoostStreamsSyncOwner,
+} from './roost-streams-sync';
+
+const formatOffset = (value: number) => String(value).padStart(20, '0');
+
+type FakeStreamServer = {
+  readonly baseUrl: string;
+  readonly fetch: typeof fetch;
+  readonly requests: { method: string; path: string; offset: string | null; auth: string | null }[];
+  readonly streams: Map<string, { bodies: Uint8Array[]; offsets: number[]; totalBytes: number }>;
+  appendRaw(bucket: string, streamId: string, body: Uint8Array): void;
+  setWriteBlocked(status: 403 | 507 | null): void;
+  setRequireToken(token: string | null): void;
+  setHidePrefixBytes(count: number): void;
+};
+
+function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStreamServer {
+  const streams = new Map<
+    string,
+    { bodies: Uint8Array[]; offsets: number[]; totalBytes: number }
+  >();
+  const waiters = new Map<string, Set<() => void>>();
+  const notifyWaiters = (key: string) => {
+    const set = waiters.get(key);
+    if (!set) return;
+    waiters.delete(key);
+    for (const wake of set) wake();
+  };
+  const requests: FakeStreamServer['requests'] = [];
+  let writeBlockedStatus: 403 | 507 | null = null;
+  let requiredToken: string | null = null;
+  let hidePrefixBytes = 0;
+
+  const ensureEntry = (key: string) => {
+    let entry = streams.get(key);
+    if (!entry) {
+      entry = { bodies: [], offsets: [], totalBytes: 0 };
+      streams.set(key, entry);
+    }
+    return entry;
+  };
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    );
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('authorization');
+    requests.push({
+      method,
+      path: url.pathname,
+      offset: url.searchParams.get('offset'),
+      auth,
+    });
+    if (requiredToken !== null && auth !== `Bearer ${requiredToken}`) {
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    }
+    const key = url.pathname;
+    if (method === 'PUT') {
+      const existed = streams.has(key);
+      const entry = ensureEntry(key);
+      return new Response(null, {
+        status: existed ? 200 : 201,
+        headers: { 'Stream-Next-Offset': formatOffset(entry.totalBytes) },
+      });
+    }
+    if (method === 'POST') {
+      if (writeBlockedStatus === 403) {
+        return new Response(JSON.stringify({ code: 'space_read_only' }), {
+          status: 403,
+          headers: {
+            'Content-Type': 'application/json',
+            'Stream-Error-Code': 'space_read_only',
+          },
+        });
+      }
+      if (writeBlockedStatus === 507) {
+        return new Response(JSON.stringify({ code: 'insufficient_storage' }), {
+          status: 507,
+          headers: {
+            'Content-Type': 'application/json',
+            'Stream-Error-Code': 'insufficient_storage',
+          },
+        });
+      }
+      const entry = streams.get(key);
+      if (!entry) return new Response(null, { status: 404 });
+      const body =
+        init?.body instanceof Uint8Array
+          ? new Uint8Array(init.body)
+          : new Uint8Array(await new Response(init?.body).arrayBuffer());
+      const prev = entry.totalBytes;
+      entry.bodies.push(body);
+      entry.offsets.push(prev);
+      entry.totalBytes += body.byteLength;
+      notifyWaiters(key);
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Stream-Next-Offset': formatOffset(entry.totalBytes),
+          'Stream-Prev-Offset': formatOffset(prev),
+        },
+      });
+    }
+    const entry = streams.get(key);
+    if (!entry) return new Response(null, { status: 404 });
+    const live = url.searchParams.get('live');
+    const offsetParam = url.searchParams.get('offset');
+    const requestedFrom = offsetParam && offsetParam !== '-1' ? Number(offsetParam) : 0;
+    const effectiveFrom = Math.max(requestedFrom, hidePrefixBytes);
+    if (live === 'long-poll' && effectiveFrom >= entry.totalBytes) {
+      await new Promise<void>((resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        let set = waiters.get(key);
+        if (!set) {
+          set = new Set();
+          waiters.set(key, set);
+        }
+        const wake = () => {
+          init?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          waiters.get(key)?.delete(wake);
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        set.add(wake);
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    const slice = entry.bodies.filter((_, index) => entry.offsets[index]! >= effectiveFrom);
+    const merged = new Uint8Array(slice.reduce((sum, item) => sum + item.byteLength, 0));
+    let pos = 0;
+    for (const item of slice) {
+      merged.set(item, pos);
+      pos += item.byteLength;
+    }
+    return new Response(merged, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Stream-Next-Offset': formatOffset(entry.totalBytes),
+        'Stream-Up-To-Date': 'true',
+      },
+    });
+  };
+
+  return {
+    baseUrl,
+    fetch: fetchImpl,
+    requests,
+    streams,
+    appendRaw(bucket, streamId, body) {
+      const key = `/ds/${encodeURIComponent(bucket)}/${encodeURIComponent(streamId)}`;
+      const entry = ensureEntry(key);
+      entry.offsets.push(entry.totalBytes);
+      entry.bodies.push(new Uint8Array(body));
+      entry.totalBytes += body.byteLength;
+      notifyWaiters(key);
+    },
+    setWriteBlocked(status) {
+      writeBlockedStatus = status;
+    },
+    setRequireToken(token) {
+      requiredToken = token;
+    },
+    setHidePrefixBytes(count) {
+      hidePrefixBytes = count;
+    },
+  };
+}
+
+async function openNativeOwner(dbPath: string, seedByte: number): Promise<RoostStreamsSyncOwner> {
+  const seed = new Uint8Array(32).fill(seedByte);
+  const owner = Identity.fromSeed(seed).owner();
+  const client = new RoostNativeClient({
+    dbPath,
+    seed,
+    allowedOwners: 'any',
+    maxQueuedRequests: 32,
+    maxQueuedBytes: 8 * 1024 * 1024,
+  });
+  await client.ready;
+  return {
+    client,
+    owner,
+    release: () => client.close(),
+  };
+}
+
+const withTempDir = async (fn: (dir: string) => Promise<void>) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-roost-streams-sync-'));
+  try {
+    await fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+describe('RoostStreamsSync (Native Effect explicit mode)', () => {
+  const workspaceId = 'ws-roost-sync' as WorkspaceId;
+  const sessionId = 'sess-sync-01' as SessionId;
+  const localStreamId = `lody-session:${sessionId}`;
+
+  it('syncs bidirectionally over {workspaceId}:sh:{sessionId} with foreign owners and zero echo re-upload', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'a.sqlite3'), 11);
+      const ownerB = await openNativeOwner(join(dir, 'b.sqlite3'), 22);
+      const streamA = ownerA.client.stream(localStreamId);
+      const streamB = ownerB.client.stream(localStreamId);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const streamPath = `/ds/lody/${encodeURIComponent(physicalStreamId)}`;
+
+      const syncA = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('ws-token-1'),
+        isOwned: async (id) => id === sessionId,
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        const createdA = await streamA.create([], JSON.stringify({ from: 'daemon-a' }));
+        const turnA = createdA.updates[0]!.turnId;
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+
+        const stored = server.streams.get(streamPath);
+        expect(stored).toBeDefined();
+        expect(stored!.bodies).toHaveLength(1);
+        expect(decodeRoostStreamItems(stored!.bodies[0]!)).toHaveLength(1);
+        expect(server.requests.some((req) => req.method === 'PUT' && req.path === streamPath)).toBe(
+          true
+        );
+        expect(server.requests.every((req) => req.auth === 'Bearer ws-token-1')).toBe(true);
+
+        const createdB = await streamB.create([], JSON.stringify({ from: 'foreign-device-b' }));
+        const turnB = createdB.updates[0]!.turnId;
+        const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+        const pulledB = await streamB.pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+        expect(pulledB?.items).toHaveLength(1);
+        server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(pulledB!.items));
+
+        const postCountBefore = server.requests.filter((req) => req.method === 'POST').length;
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+
+        const readA = await streamA.readTurn(turnA);
+        const readB = await streamA.readTurn(turnB);
+        expect(readA.kind).toBe('found');
+        expect(readB.kind).toBe('found');
+        if (readB.kind === 'found') {
+          expect(JSON.parse(readB.turn.contentJson)).toEqual({ from: 'foreign-device-b' });
+        }
+        expect(server.requests.filter((req) => req.method === 'POST')).toHaveLength(
+          postCountBefore
+        );
+      } finally {
+        await syncA.close();
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('persists explicit cursor in SQLite without emitting events and resumes from saved offset across restart', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const dbPath = join(dir, 'restart.sqlite3');
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+
+      const owner1 = await openNativeOwner(dbPath, 31);
+      const stream1 = owner1.client.stream(localStreamId);
+      await stream1.create([], JSON.stringify({ step: 1 }));
+      const eventsBefore = (await stream1.eventsAfter(0n, 100n)).length;
+
+      const sync1 = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-restart'),
+        isOwned: async () => true,
+        acquireOwner: async () => owner1,
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+      await expect(sync1.syncSession(sessionId)).resolves.toBe(true);
+      const eventsAfter = (await stream1.eventsAfter(0n, 100n)).length;
+      expect(eventsAfter).toBe(eventsBefore);
+      const [cursorRaw] = await stream1.readIndex([
+        { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId },
+      ]);
+      expect(cursorRaw).not.toBeNull();
+      const savedNextOffset = JSON.parse(new TextDecoder().decode(cursorRaw!)).nextOffset as string;
+      await sync1.close();
+
+      server.requests.length = 0;
+      const owner2 = await openNativeOwner(dbPath, 31);
+      const sync2 = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-restart'),
+        isOwned: async () => true,
+        acquireOwner: async () => owner2,
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+      try {
+        await expect(sync2.syncSession(sessionId)).resolves.toBe(true);
+        const getOffsets = server.requests
+          .filter((req) => req.method === 'GET')
+          .map((req) => req.offset);
+        expect(getOffsets.length).toBeGreaterThan(0);
+        expect(getOffsets).not.toContain('-1');
+        expect(getOffsets[0]).toBe(savedNextOffset);
+      } finally {
+        await sync2.close();
+      }
+    });
+  });
+
+  it('keeps idle missing stream uncreated on 404, creates on first write, and reads after peer creation', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'idle.sqlite3'), 41);
+      const ownerB = await openNativeOwner(join(dir, 'writer.sqlite3'), 42);
+      const makeSync = (owner: RoostStreamsSyncOwner) =>
+        new RoostStreamsSyncLegacy({
+          workspaceId,
+          streamsBaseUrl: server.baseUrl,
+          webSocketEnabled: false,
+          auth: () => Effect.succeed('tok-404'),
+          isOwned: async () => true,
+          acquireOwner: async () => ({
+            client: owner.client,
+            owner: owner.owner,
+            release: async () => {},
+          }),
+          resolveLocalStream: async () => localStreamId,
+          fetch: server.fetch,
+          logger: getDefaultLogger(),
+          idleUnsubscribeMs: 0,
+        });
+      const syncA = makeSync(ownerA);
+      const syncB = makeSync(ownerB);
+      try {
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        expect(server.requests.filter((req) => req.method === 'PUT')).toHaveLength(0);
+
+        const createdB = await ownerB.client
+          .stream(localStreamId)
+          .create([], JSON.stringify({ created: 'by-b' }));
+        await expect(syncB.syncSession(sessionId)).resolves.toBe(true);
+        expect(server.requests.filter((req) => req.method === 'PUT')).toHaveLength(1);
+
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        const readOnA = await ownerA.client
+          .stream(localStreamId)
+          .readTurn(createdB.updates[0]!.turnId);
+        expect(readOnA.kind).toBe('found');
+      } finally {
+        await Promise.all([syncA.close(), syncB.close()]);
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('pauses uploads on 403 space_read_only while continuing to receive remote updates', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'ro-a.sqlite3'), 51);
+      const ownerB = await openNativeOwner(join(dir, 'ro-b.sqlite3'), 52);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+
+      const firstB = await ownerB.client.stream(localStreamId).create([], JSON.stringify({ n: 1 }));
+      const batch1 = await ownerB.client
+        .stream(localStreamId)
+        .pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+      await ownerB.client.stream(localStreamId).confirmPendingBatch({ remoteId }, batch1!.receipt);
+      server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(batch1!.items));
+
+      const syncA = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-ro'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        expect(
+          (await ownerA.client.stream(localStreamId).readTurn(firstB.updates[0]!.turnId)).kind
+        ).toBe('found');
+
+        server.setWriteBlocked(403);
+        await ownerA.client.stream(localStreamId).create([], JSON.stringify({ blocked: true }));
+        await expect(syncA.syncSession(sessionId, { timeoutMs: 2_000 })).resolves.toBe(false);
+
+        const secondB = await ownerB.client
+          .stream(localStreamId)
+          .create([], JSON.stringify({ n: 2 }));
+        const batch2 = await ownerB.client
+          .stream(localStreamId)
+          .pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+        server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(batch2!.items));
+
+        await syncA.syncSession(sessionId, { timeoutMs: 2_000 });
+        const readSecond = await ownerA.client
+          .stream(localStreamId)
+          .readTurn(secondB.updates[0]!.turnId);
+        expect(readSecond.kind).toBe('found');
+
+        server.setWriteBlocked(null);
+        syncA.nudgeOnline();
+        await expect(syncA.syncSession(sessionId, { timeoutMs: 2_000 })).resolves.toBe(true);
+        const streamPath = `/ds/lody/${encodeURIComponent(physicalStreamId)}`;
+        const bodiesText = (server.streams.get(streamPath)?.bodies ?? [])
+          .map((body) => new TextDecoder().decode(body))
+          .join('');
+        expect(bodiesText).toContain('"blocked":true');
+      } finally {
+        await syncA.close();
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('repairs missing full-replica dependencies via resetSyncState + resetCursor and bounds retries', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'hole-a.sqlite3'), 61);
+      const ownerB = await openNativeOwner(join(dir, 'hole-b.sqlite3'), 62);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+      const streamB = ownerB.client.stream(localStreamId);
+
+      const parentCreate = await streamB.create([], JSON.stringify({ role: 'parent' }));
+      const parentId = parentCreate.updates[0]!.turnId;
+      await streamB.seal(parentId, 1n);
+      const parentHeader = await streamB.readTurnHeader(parentId);
+      if (parentHeader.kind !== 'found' || !parentHeader.turn.sealed) {
+        throw new Error('Expected sealed parent');
+      }
+      const parentBatch = await streamB.pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+      await streamB.confirmPendingBatch({ remoteId }, parentBatch!.receipt);
+      const parentWire = encodeRoostStreamItems(parentBatch!.items);
+      server.appendRaw('lody', physicalStreamId, parentWire);
+
+      const childCreate = await streamB.create(
+        [{ id: parentId, hash: parentHeader.turn.sealed }],
+        JSON.stringify({ role: 'child' })
+      );
+      const childId = childCreate.updates[0]!.turnId;
+      const childBatch = await streamB.pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+      const childWire = encodeRoostStreamItems(childBatch!.items);
+      server.appendRaw('lody', physicalStreamId, childWire);
+
+      let fullGets = 0;
+      const gatedFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (
+          (init?.method ?? 'GET').toUpperCase() === 'GET' &&
+          url.searchParams.get('offset') === '-1'
+        ) {
+          fullGets += 1;
+          if (fullGets === 2) {
+            server.setHidePrefixBytes(0);
+          }
+        }
+        return server.fetch(input, init);
+      };
+      server.setHidePrefixBytes(parentWire.byteLength);
+
+      const syncA = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-hole'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: gatedFetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+        maxHoleRepairs: 2,
+      });
+
+      const permanentlyBrokenSession = 'sess-broken-hole' as SessionId;
+      const brokenPhysical = getLoroSessionHistoryStreamId(workspaceId, permanentlyBrokenSession);
+      const brokenLocal = `lody-session:${permanentlyBrokenSession}`;
+      server.appendRaw('lody', brokenPhysical, childWire);
+      const syncBroken = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-hole'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => brokenLocal,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+        maxHoleRepairs: 2,
+      });
+
+      try {
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        await expect(
+          (async () => {
+            for (let i = 0; i < 40; i++) {
+              const found = await ownerA.client.stream(localStreamId).readTurn(childId);
+              if (found.kind === 'found') return true;
+              await syncA.syncSession(sessionId, { timeoutMs: 2_000 });
+            }
+            return false;
+          })()
+        ).resolves.toBe(true);
+        expect(fullGets).toBeGreaterThanOrEqual(2);
+        expect(await ownerA.client.stream(localStreamId).pendingTurns(null, 10n)).toEqual([]);
+
+        const brokenPath = `/ds/lody/${encodeURIComponent(brokenPhysical)}`;
+        await expect(syncBroken.syncSession(permanentlyBrokenSession)).resolves.toBe(true);
+        for (let i = 0; i < 10; i++) {
+          await syncBroken.syncSession(permanentlyBrokenSession, { timeoutMs: 1_000 });
+        }
+        const brokenFullGets = server.requests.filter(
+          (req) => req.method === 'GET' && req.path === brokenPath && req.offset === '-1'
+        );
+        expect(brokenFullGets.length).toBeLessThanOrEqual(3);
+        expect((await ownerA.client.stream(brokenLocal).readTurn(childId)).kind).toBe('incomplete');
+      } finally {
+        await Promise.all([syncA.close(), syncBroken.close()]);
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('evicts idle rooms on TestClock, refreshes expired tokens, never caches failed joins, and purges local stream on remove', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      server.setRequireToken('tok-v2');
+      let tokenCalls = 0;
+      const owner = await openNativeOwner(join(dir, 'idle-evict.sqlite3'), 71);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+      let failOwnershipOnce = true;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: (ctx) =>
+              Effect.sync(() => {
+                tokenCalls += 1;
+                return ctx?.reason === 'unauthorized' ? 'tok-v2' : 'tok-v1';
+              }),
+            isOwned: async () => {
+              if (failOwnershipOnce) {
+                failOwnershipOnce = false;
+                throw new Error('transient metadata error');
+              }
+              return true;
+            },
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => localStreamId,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 1_000,
+          }).pipe(Scope.provide(scope));
+
+          expect(yield* sync.syncSession(sessionId)).toBe(false);
+          expect(sync.activeRoomCount()).toBe(0);
+
+          yield* Effect.promise(() =>
+            owner.client.stream(localStreamId).create([], JSON.stringify({ persisted: true }))
+          );
+          expect(yield* sync.syncSession(sessionId)).toBe(true);
+          expect(sync.activeRoomCount()).toBe(1);
+          expect(tokenCalls).toBeGreaterThanOrEqual(2);
+
+          yield* TestClock.adjust(Duration.millis(1_600));
+          expect(sync.activeRoomCount()).toBe(0);
+
+          yield* sync.remove(sessionId);
+          for (let i = 0; i < 40; i++) {
+            const headers = yield* Effect.promise(() =>
+              owner.client.stream(localStreamId).latestTurnHeaders(10n)
+            );
+            if (headers.length === 0) break;
+            yield* TestClock.adjust(Duration.millis(10));
+          }
+          expect(
+            yield* Effect.promise(() => owner.client.stream(localStreamId).latestTurnHeaders(10n))
+          ).toEqual([]);
+          const [cursorAfterPurge] = yield* Effect.promise(() =>
+            owner.client
+              .stream(localStreamId)
+              .readIndex([{ table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId }])
+          );
+          expect(cursorAfterPurge).toBeNull();
+          expect(server.streams.size).toBe(1);
+
+          yield* Scope.close(scope, undefined as never);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+      await owner.release();
+    });
+  });
+
+  it('passes workspace authPoolKey and explicit webSocket.auth into makeDurableStream when WS is enabled', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'ws.sqlite3'), 81);
+      let wsProbeCalls = 0;
+      const wsFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (url.pathname.endsWith('/ds/ws')) {
+          wsProbeCalls += 1;
+          return new Response(null, { status: 404 });
+        }
+        return server.fetch(input, init);
+      };
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: true,
+        auth: () => Effect.succeed('tok-ws'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: owner.client,
+          owner: owner.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: wsFetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+      try {
+        await owner.client.stream(localStreamId).create([], JSON.stringify({ ws: true }));
+        await expect(sync.syncSession(sessionId)).resolves.toBe(true);
+        expect(wsProbeCalls).toBeGreaterThanOrEqual(1);
+      } finally {
+        await sync.close();
+        await owner.release();
+      }
+    });
+  });
+
+  it('does not deadlock owner acquisition or leak lease when a caller interrupts syncSession', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'owner-int.sqlite3'), 82);
+      let releaseCount = 0;
+      const gate = Promise.withResolvers<void>();
+      let acquireCalls = 0;
+
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-int'),
+        isOwned: async () => true,
+        acquireOwner: async () => {
+          acquireCalls += 1;
+          await gate.promise;
+          return {
+            client: owner.client,
+            owner: owner.owner,
+            release: async () => {
+              releaseCount += 1;
+            },
+          };
+        },
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        const controller = new AbortController();
+        const firstSync = sync.syncSession(sessionId, { signal: controller.signal });
+        await Promise.resolve();
+        controller.abort();
+        await expect(firstSync).resolves.toBe(false);
+
+        await owner.client.stream(localStreamId).create([], JSON.stringify({ after: 'abort' }));
+        const secondSync = sync.syncSession(sessionId);
+        gate.resolve();
+        await expect(secondSync).resolves.toBe(true);
+        expect(acquireCalls).toBe(1);
+      } finally {
+        gate.resolve();
+        await sync.close();
+        expect(releaseCount).toBe(1);
+        await owner.release();
+      }
+    });
+  });
+
+  it('cleans up roomScope on interrupted join and returns false when syncSession races close', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'join-int.sqlite3'), 83);
+      const joinEntered = Promise.withResolvers<void>();
+      const joinRelease = Promise.withResolvers<void>();
+      let blockFirstResolve = true;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-join'),
+            isOwned: async () => true,
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => {
+              if (blockFirstResolve) {
+                blockFirstResolve = false;
+                joinEntered.resolve();
+                await joinRelease.promise;
+              }
+              return localStreamId;
+            },
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+          }).pipe(Scope.provide(scope));
+
+          const fiber = yield* Effect.forkChild(sync.syncSession(sessionId));
+          yield* Effect.promise(() => joinEntered.promise);
+          yield* Fiber.interrupt(fiber);
+          joinRelease.resolve();
+          expect(sync.activeRoomCount()).toBe(0);
+
+          const closeJoinEntered = Promise.withResolvers<void>();
+          const closeJoinRelease = Promise.withResolvers<void>();
+          const session2 = 'sess-race-close' as SessionId;
+          let closeRaceBlocking = true;
+          const raceScope = yield* Scope.make();
+          const raceSync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-race'),
+            isOwned: async () => {
+              if (closeRaceBlocking) {
+                closeRaceBlocking = false;
+                closeJoinEntered.resolve();
+                await closeJoinRelease.promise;
+              }
+              return true;
+            },
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => `lody-session:${session2}`,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+          }).pipe(Scope.provide(raceScope));
+
+          const racing = yield* Effect.forkChild(raceSync.syncSession(session2));
+          yield* Effect.promise(() => closeJoinEntered.promise);
+          const closing = yield* Effect.forkChild(raceSync.close);
+          closeJoinRelease.resolve();
+          const racedResult = yield* Fiber.join(racing);
+          yield* Fiber.join(closing);
+          expect(racedResult).toBe(false);
+          expect(raceSync.activeRoomCount()).toBe(0);
+
+          yield* Scope.close(raceScope, undefined as never);
+          yield* Scope.close(scope, undefined as never);
+        })
+      );
+      await owner.release();
+    });
+  });
+
+  it('coalesces concurrent wake during in-flight enqueue and closes room when ownership is revoked', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'coal-a.sqlite3'), 84);
+      const ownerB = await openNativeOwner(join(dir, 'coal-b.sqlite3'), 85);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+      const ownedGate = Promise.withResolvers<void>();
+      let gateFirstOwned = true;
+      let owned = true;
+
+      const syncA = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-coal'),
+        isOwned: async () => {
+          if (gateFirstOwned) {
+            gateFirstOwned = false;
+            await ownedGate.promise;
+          }
+          return owned;
+        },
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      const turnImported = Promise.withResolvers<void>();
+      let targetTurnId: Uint8Array | undefined;
+      const unsubscribeChanges = ownerA.client.onChanges(localStreamId, () => {
+        if (!targetTurnId) return;
+        void ownerA.client
+          .stream(localStreamId)
+          .readTurn(targetTurnId)
+          .then((read) => {
+            if (read.kind === 'found') turnImported.resolve();
+          });
+      });
+
+      try {
+        syncA.enqueue(sessionId);
+        await Promise.resolve();
+        syncA.wake(sessionId);
+
+        const createdB = await ownerB.client
+          .stream(localStreamId)
+          .create([], JSON.stringify({ from: 'peer-during-enqueue' }));
+        targetTurnId = createdB.updates[0]!.turnId;
+        const batch = await ownerB.client
+          .stream(localStreamId)
+          .pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+        server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(batch!.items));
+
+        ownedGate.resolve();
+        await turnImported.promise;
+        expect((await ownerA.client.stream(localStreamId).readTurn(targetTurnId)).kind).toBe(
+          'found'
+        );
+        expect(syncA.activeRoomCount()).toBe(1);
+
+        owned = false;
+        syncA.recheck(sessionId);
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        expect(syncA.activeRoomCount()).toBe(0);
+      } finally {
+        unsubscribeChanges();
+        ownedGate.resolve();
+        await syncA.close();
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('purges full generation chain in reverse order on remove and falls back to root when resolution fails', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'purge-chain.sqlite3'), 86);
+      const rootId = roostHistorySourceId(sessionId, 'root');
+      const gen1Id = `${rootId}:gen1`;
+      const gen2Id = `${rootId}:gen2`;
+      await owner.client.stream(rootId).create([], JSON.stringify({ g: 0 }));
+      await owner.client.stream(gen1Id).create([], JSON.stringify({ g: 1 }));
+      await owner.client.stream(gen2Id).create([], JSON.stringify({ g: 2 }));
+
+      const purgedOrder: string[] = [];
+      const chainPurged = Promise.withResolvers<void>();
+      const fallbackPurged = Promise.withResolvers<void>();
+      const originalPurge = owner.client.purgeStream.bind(owner.client);
+      const instrumentedClient = new Proxy(owner.client, {
+        get(target, prop, receiver) {
+          if (prop === 'purgeStream') {
+            return async (
+              streamId: string,
+              opts?: Parameters<typeof originalPurge>[1],
+              callOpts?: Parameters<typeof originalPurge>[2]
+            ) => {
+              purgedOrder.push(streamId);
+              const result = await originalPurge(streamId, opts, callOpts);
+              if (purgedOrder.length === 3) chainPurged.resolve();
+              return result;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const fallbackClient = new Proxy(owner.client, {
+        get(target, prop, receiver) {
+          if (prop === 'purgeStream') {
+            return async (
+              streamId: string,
+              opts?: Parameters<typeof originalPurge>[1],
+              callOpts?: Parameters<typeof originalPurge>[2]
+            ) => {
+              const result = await originalPurge(streamId, opts, callOpts);
+              fallbackPurged.resolve();
+              return result;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-purge'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: instrumentedClient,
+          owner: owner.owner,
+          release: async () => {},
+        }),
+        resolveGenerationChain: async () => [rootId, gen1Id, gen2Id],
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      const session2 = 'sess-purge-fallback' as SessionId;
+      const root2 = roostHistorySourceId(session2, 'root');
+      await owner.client.stream(root2).create([], JSON.stringify({ fallback: true }));
+      const syncFallback = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-purge'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: fallbackClient,
+          owner: owner.owner,
+          release: async () => {},
+        }),
+        resolveGenerationChain: async () => {
+          throw new Error('corrupt generation index');
+        },
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        sync.remove(sessionId);
+        await chainPurged.promise;
+        expect(purgedOrder).toEqual([gen2Id, gen1Id, rootId]);
+        expect(await owner.client.stream(rootId).latestTurnHeaders(10n)).toEqual([]);
+        expect(await owner.client.stream(gen1Id).latestTurnHeaders(10n)).toEqual([]);
+        expect(await owner.client.stream(gen2Id).latestTurnHeaders(10n)).toEqual([]);
+
+        syncFallback.remove(session2);
+        await fallbackPurged.promise;
+        expect(await owner.client.stream(root2).latestTurnHeaders(10n)).toEqual([]);
+      } finally {
+        await Promise.all([sync.close(), syncFallback.close()]);
+        await owner.release();
+      }
+    });
+  });
+
+  it('fails closed on post-sync generation rotation while allowing pre-sync generation replacement', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'gen-rotate.sqlite3'), 87);
+      const postSyncSession = 'sess-post-sync-gen' as SessionId;
+      const preSyncSession = 'sess-pre-sync-gen' as SessionId;
+      const postGen = new RoostHistoryGeneration(owner.client, owner.owner, postSyncSession);
+      const preGen = new RoostHistoryGeneration(owner.client, owner.owner, preSyncSession);
+
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-gen'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: owner.client,
+          owner: owner.owner,
+          release: async () => {},
+        }),
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        await postGen.resolve();
+        const gen1Id = postGen.observationStream;
+        const t1 = await owner.client.stream(gen1Id).create([], JSON.stringify({ gen: 1 }));
+        await expect(sync.syncSession(postSyncSession)).resolves.toBe(true);
+        const postCountAfterGen1 = server.requests.filter((req) => req.method === 'POST').length;
+
+        await postGen.replace([], 'op-post-sync-rotate');
+        const gen2Id = postGen.observationStream;
+        const t2 = await owner.client.stream(gen2Id).create([], JSON.stringify({ gen: 2 }));
+        await expect(sync.syncSession(postSyncSession)).resolves.toBe(false);
+        expect(server.requests.filter((req) => req.method === 'POST')).toHaveLength(
+          postCountAfterGen1
+        );
+        const postPath = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, postSyncSession))}`;
+        const postBodies = server.streams.get(postPath)?.bodies ?? [];
+        const uploadedText = postBodies.map((body) => new TextDecoder().decode(body)).join('');
+        expect(uploadedText).not.toContain('op-post-sync-rotate');
+        expect(uploadedText).not.toContain('"gen":2');
+        expect((await owner.client.stream(gen2Id).readTurn(t1.updates[0]!.turnId)).kind).toBe(
+          'notFound'
+        );
+        expect((await owner.client.stream(gen2Id).readTurn(t2.updates[0]!.turnId)).kind).toBe(
+          'found'
+        );
+
+        const postPhysical = getLoroSessionHistoryStreamId(workspaceId, postSyncSession);
+        const postRemoteId = roostStreamsSyncRemoteId('lody', postPhysical);
+        const cursorKey = { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: postRemoteId };
+        const syncedKey = { table: ROOST_STREAMS_EXPLICIT_SYNCED_TABLE, key: postRemoteId };
+        const [cursorBefore, syncedBefore] = await owner.client
+          .stream(gen1Id)
+          .readIndex([cursorKey, syncedKey]);
+        expect(syncedBefore).not.toBeNull();
+        expect(
+          await owner.client
+            .stream(gen1Id)
+            .compareAndWriteIndex(
+              [{ ...cursorKey, value: cursorBefore ?? null }],
+              [{ ...cursorKey, value: null }]
+            )
+        ).toBe(true);
+        const restartedSync = new RoostStreamsSyncLegacy({
+          workspaceId,
+          streamsBaseUrl: server.baseUrl,
+          webSocketEnabled: false,
+          auth: () => Effect.succeed('tok-gen'),
+          isOwned: async () => true,
+          acquireOwner: async () => ({
+            client: owner.client,
+            owner: owner.owner,
+            release: async () => {},
+          }),
+          fetch: server.fetch,
+          logger: getDefaultLogger(),
+          idleUnsubscribeMs: 0,
+        });
+        try {
+          await expect(restartedSync.syncSession(postSyncSession)).resolves.toBe(false);
+        } finally {
+          await restartedSync.close();
+        }
+
+        await preGen.resolve();
+        await expect(sync.syncSession(preSyncSession)).resolves.toBe(true);
+        const prePath = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, preSyncSession))}`;
+        expect(server.streams.get(prePath)).toBeUndefined();
+        await preGen.replace([], 'op-pre-sync-rotate');
+        const preGen2Id = preGen.observationStream;
+        await owner.client.stream(preGen2Id).create([], JSON.stringify({ preSync: true }));
+        await expect(sync.syncSession(preSyncSession)).resolves.toBe(true);
+        const preBodies = server.streams.get(prePath)?.bodies ?? [];
+        expect(preBodies).toHaveLength(1);
+        const preText = preBodies.map((body) => new TextDecoder().decode(body)).join('');
+        expect(preText).toContain('"preSync":true');
+        expect(preText).not.toContain('op-pre-sync-rotate');
+      } finally {
+        await sync.close();
+        await owner.release();
+      }
+    });
+  });
+
+  it('pins active sessions against idle eviction and preserves them in pendingWork', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'active-pin.sqlite3'), 88);
+      let active = true;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-active'),
+            isOwned: async () => true,
+            isSessionActive: () => active,
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => localStreamId,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 1_000,
+          }).pipe(Scope.provide(scope));
+
+          expect(yield* sync.syncSession(sessionId)).toBe(true);
+          expect(sync.activeRoomCount()).toBe(1);
+          expect(sync.pendingWork().get(sessionId)).toBe(false);
+
+          yield* TestClock.adjust(Duration.millis(2_500));
+          expect(sync.activeRoomCount()).toBe(1);
+
+          active = false;
+          yield* TestClock.adjust(Duration.millis(1_500));
+          expect(sync.activeRoomCount()).toBe(0);
+
+          yield* Scope.close(scope, undefined as never);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+      await owner.release();
+    });
+  });
+
+  it('imports multi-MiB remote batches cleanly in chunks without hitting worker queue limits', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const ownerA = await openNativeOwner(join(dir, 'chunk-a.sqlite3'), 89);
+      const ownerB = await openNativeOwner(join(dir, 'chunk-b.sqlite3'), 90);
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+
+      const largePayload = JSON.stringify({ blob: 'x'.repeat(600 * 1024) });
+      const turnIds: Uint8Array[] = [];
+      for (let i = 0; i < 5; i++) {
+        const created = await ownerB.client.stream(localStreamId).create([], largePayload);
+        turnIds.push(created.updates[0]!.turnId);
+      }
+      const batch = await ownerB.client
+        .stream(localStreamId)
+        .pullPendingBatch({ remoteId }, { maxBytes: 10 * 1024 * 1024 });
+      expect(batch?.items.length).toBe(5);
+      const totalRawBytes = batch!.items.reduce((sum, item) => sum + item.byteLength, 0);
+      expect(totalRawBytes).toBeGreaterThan(2 * 1024 * 1024);
+      server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(batch!.items));
+
+      const syncA = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-chunk'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({
+          client: ownerA.client,
+          owner: ownerA.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+
+      try {
+        await expect(syncA.syncSession(sessionId)).resolves.toBe(true);
+        for (const turnId of turnIds) {
+          expect((await ownerA.client.stream(localStreamId).readTurn(turnId)).kind).toBe('found');
+        }
+      } finally {
+        await syncA.close();
+        await Promise.all([ownerA.release(), ownerB.release()]);
+      }
+    });
+  });
+
+  it('evicts idle write-blocked rooms, bounds lock waits on cancel/close, awaits late owner release, and clears retries on disown', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'hardening.sqlite3'), 91);
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const wbScope = yield* Scope.make();
+          const wbSync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-wb'),
+            isOwned: async () => true,
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => localStreamId,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 1_000,
+          }).pipe(Scope.provide(wbScope));
+          yield* Effect.promise(() =>
+            owner.client.stream(localStreamId).create([], JSON.stringify({ seed: 1 }))
+          );
+          expect(yield* wbSync.syncSession(sessionId)).toBe(true);
+          server.setWriteBlocked(403);
+          yield* Effect.promise(() =>
+            owner.client.stream(localStreamId).create([], JSON.stringify({ seed: 2 }))
+          );
+          expect(yield* wbSync.syncSession(sessionId, { timeoutMs: 2_000 })).toBe(false);
+          expect(wbSync.activeRoomCount()).toBe(1);
+          yield* TestClock.adjust(Duration.millis(1_600));
+          expect(wbSync.activeRoomCount()).toBe(0);
+          expect(wbSync.pendingBacklogProbes().has(sessionId)).toBe(true);
+          const wbPath = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, sessionId))}`;
+          expect(server.streams.get(wbPath)?.bodies).toHaveLength(1);
+          server.setWriteBlocked(null);
+          yield* wbSync.nudgeOnline;
+          while ((server.streams.get(wbPath)?.bodies.length ?? 0) < 2) {
+            yield* Effect.yieldNow;
+          }
+          expect(server.streams.get(wbPath)?.bodies).toHaveLength(2);
+          yield* Scope.close(wbScope, undefined as never);
+
+          let retryOwnedState: 'throw' | 'false' = 'throw';
+          const retrySession = 'sess-disown-retry' as SessionId;
+          const retryScope = yield* Scope.make();
+          const retrySync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-retry'),
+            isOwned: async () => {
+              if (retryOwnedState === 'throw') throw new Error('transient');
+              return false;
+            },
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => `lody-session:${retrySession}`,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+          }).pipe(Scope.provide(retryScope));
+          yield* retrySync.enqueue(retrySession);
+          yield* TestClock.adjust(Duration.millis(1));
+          expect(retrySync.pendingWork().has(retrySession)).toBe(true);
+          retryOwnedState = 'false';
+          expect(yield* retrySync.syncSession(retrySession)).toBe(true);
+          expect(retrySync.pendingWork().has(retrySession)).toBe(false);
+          yield* Scope.close(retryScope, undefined as never);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+
+      const lockEntered = Promise.withResolvers<void>();
+      const lockRelease = Promise.withResolvers<void>();
+      let blockFirstOwned = true;
+      const lockSync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-lock'),
+        isOwned: async () => {
+          if (blockFirstOwned) {
+            blockFirstOwned = false;
+            lockEntered.resolve();
+            await lockRelease.promise;
+          }
+          return true;
+        },
+        acquireOwner: async () => ({
+          client: owner.client,
+          owner: owner.owner,
+          release: async () => {},
+        }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+        releaseTimeoutMs: 50,
+      });
+      try {
+        const holder = lockSync.syncSession(sessionId, { timeoutMs: 5_000 });
+        await lockEntered.promise;
+        lockSync.enqueue(sessionId);
+        const controller = new AbortController();
+        const waiter = lockSync.syncSession(sessionId, {
+          timeoutMs: 5_000,
+          signal: controller.signal,
+        });
+        await Promise.resolve();
+        controller.abort();
+        await expect(waiter).resolves.toBe(false);
+        const closedPromise = lockSync.close();
+        await expect(closedPromise).resolves.toBeUndefined();
+        lockRelease.resolve();
+        await expect(holder).resolves.toBe(false);
+      } finally {
+        lockRelease.resolve();
+        await lockSync.close();
+      }
+
+      const acquireGate = Promise.withResolvers<void>();
+      const releaseGate = Promise.withResolvers<void>();
+      const releaseStarted = Promise.withResolvers<void>();
+      let releaseFinished = false;
+      const lateOwnerSync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-late'),
+        isOwned: async () => true,
+        acquireOwner: async () => {
+          await acquireGate.promise;
+          return {
+            client: owner.client,
+            owner: owner.owner,
+            release: async () => {
+              releaseStarted.resolve();
+              await releaseGate.promise;
+              releaseFinished = true;
+            },
+          };
+        },
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+      try {
+        const syncPending = lateOwnerSync.syncSession(sessionId);
+        await Promise.resolve();
+        const closing = lateOwnerSync.close();
+        acquireGate.resolve();
+        await releaseStarted.promise;
+        expect(releaseFinished).toBe(false);
+        releaseGate.resolve();
+        await closing;
+        expect(releaseFinished).toBe(true);
+        await expect(syncPending).resolves.toBe(false);
+      } finally {
+        acquireGate.resolve();
+        releaseGate.resolve();
+        await lateOwnerSync.close();
+      }
+
+      const toctouSession = 'sess-toctou-replace' as SessionId;
+      const toctouGen = new RoostHistoryGeneration(owner.client, owner.owner, toctouSession);
+      await toctouGen.resolve();
+      const rawGen1 = owner.client.stream(toctouGen.observationStream);
+      let retiredNotified = 0;
+      let injectedReplace = false;
+      const toctouStream = new Proxy(rawGen1, {
+        get(target, prop, receiver) {
+          if (prop === 'pullPendingBatch') {
+            return async (
+              scopeArg: Parameters<typeof target.pullPendingBatch>[0],
+              optsArg: Parameters<typeof target.pullPendingBatch>[1],
+              callOptsArg: Parameters<typeof target.pullPendingBatch>[2]
+            ) => {
+              if (!injectedReplace) {
+                injectedReplace = true;
+                await toctouGen.replace([], 'op-toctou-race');
+              }
+              return await target.pullPendingBatch(scopeArg, optsArg, callOptsArg);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const toctouAdapter = createRoostExplicitAdapter({
+        client: owner.client,
+        localStreamId: toctouGen.observationStream,
+        localStream: toctouStream,
+        scope: {
+          remoteId: roostStreamsSyncRemoteId(
+            'lody',
+            getLoroSessionHistoryStreamId(workspaceId, toctouSession)
+          ),
+        },
+        partial: false,
+        onRetiredGeneration: () => {
+          retiredNotified += 1;
+        },
+      });
+      const pulledDuringToctou = await Effect.runPromise(
+        toctouAdapter.pullPendingBatch(
+          {
+            fromPromise: (fn) =>
+              Effect.tryPromise({
+                try: () => fn(new AbortController().signal),
+                catch: (error) => error,
+              }),
+            fromMaybe: (fn) =>
+              Effect.tryPromise({
+                try: () => Promise.resolve(fn()),
+                catch: (error) => error,
+              }),
+          },
+          { maxPlaintextBytes: 1024 * 1024 }
+        )
+      );
+      expect(pulledDuringToctou).toBeNull();
+      expect(retiredNotified).toBe(1);
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          let revMode: 'owned' | 'throw' | 'disowned' = 'owned';
+          const revSession = 'sess-retry-disown-open' as SessionId;
+          const revScope = yield* Scope.make();
+          const revSync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-rev'),
+            isOwned: async () => {
+              if (revMode === 'throw') {
+                revMode = 'disowned';
+                throw new Error('transient metadata error');
+              }
+              return revMode === 'owned';
+            },
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async () => `lody-session:${revSession}`,
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+          }).pipe(Scope.provide(revScope));
+
+          expect(yield* revSync.syncSession(revSession)).toBe(true);
+          expect(revSync.activeRoomCount()).toBe(1);
+          revMode = 'throw';
+          yield* revSync.recheck(revSession);
+          yield* TestClock.adjust(Duration.millis(1));
+          expect(revSync.activeRoomCount()).toBe(1);
+          expect(revSync.pendingWork().has(revSession)).toBe(true);
+
+          yield* TestClock.adjust(Duration.millis(2_500));
+          yield* TestClock.adjust(Duration.millis(10));
+          expect(revSync.activeRoomCount()).toBe(0);
+          expect(revSync.pendingWork().has(revSession)).toBe(false);
+          yield* Scope.close(revScope, undefined as never);
+
+          const idleSession = 'sess-idle-close-race' as SessionId;
+          const idleLocal = `lody-session:${idleSession}`;
+          const closeEntered = Promise.withResolvers<void>();
+          const closeDrainGate = Promise.withResolvers<void>();
+          const events: string[] = [];
+          const gatedCloseFetch: typeof fetch = async (input, init) => {
+            const url = new URL(
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+            );
+            if (url.searchParams.get('live') === 'long-poll') {
+              return await new Promise<Response>((_, reject) => {
+                const finishAbort = () => {
+                  closeEntered.resolve();
+                  void closeDrainGate.promise.then(() => {
+                    events.push('room-drained');
+                    reject(new DOMException('Aborted', 'AbortError'));
+                  });
+                };
+                if (init?.signal?.aborted) finishAbort();
+                else init?.signal?.addEventListener('abort', finishAbort, { once: true });
+              });
+            }
+            return server.fetch(input, init);
+          };
+          yield* Effect.promise(() =>
+            owner.client.stream(idleLocal).create([], JSON.stringify({ idle: true }))
+          );
+          const idleScope = yield* Scope.make();
+          const idleSync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-idle-race'),
+            isOwned: async () => true,
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {
+                events.push('owner-released');
+              },
+            }),
+            resolveLocalStream: async () => idleLocal,
+            fetch: gatedCloseFetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 1_000,
+          }).pipe(Scope.provide(idleScope));
+
+          expect(yield* idleSync.syncSession(idleSession)).toBe(true);
+          expect(idleSync.activeRoomCount()).toBe(1);
+          const closeRaceSweep = yield* Effect.forkChild(TestClock.adjust(Duration.millis(1_600)));
+          yield* Effect.promise(() => closeEntered.promise);
+          expect(idleSync.activeRoomCount()).toBe(0);
+          const closeFiber = yield* Effect.forkChild(idleSync.close);
+          yield* Effect.yieldNow;
+          expect(events).toEqual([]);
+          closeDrainGate.resolve();
+          yield* Fiber.join(closeFiber);
+          yield* Fiber.join(closeRaceSweep);
+          expect(events).toEqual(['room-drained', 'owner-released']);
+          yield* Scope.close(idleScope, undefined as never);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+
+      await owner.release();
+    });
+  });
+
+  it('contains DurableReleaseFailure defects across idle sweep, remove purge, and close without deadlocking or leaking owner lease', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'release-defect.sqlite3'), 92);
+      const stalledResolvers: (() => void)[] = [];
+      const stalledSessions = new Set<string>();
+      const stalledEntered = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+      const stallFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (url.searchParams.get('live') === 'long-poll') {
+          for (const sid of stalledSessions) {
+            if (url.pathname.includes(encodeURIComponent(sid))) {
+              stalledEntered.get(sid)?.resolve();
+              return await new Promise<Response>((_, reject) => {
+                stalledResolvers.push(() => reject(new DOMException('Released', 'AbortError')));
+              });
+            }
+          }
+        }
+        return server.fetch(input, init);
+      };
+
+      try {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const s1 = 'sess-defect-s1' as SessionId;
+            const s2 = 'sess-defect-s2' as SessionId;
+            const s3 = 'sess-defect-s3' as SessionId;
+            const s4 = 'sess-defect-s4' as SessionId;
+            stalledSessions.add(s1);
+            stalledSessions.add(s3);
+            stalledSessions.add(s4);
+            stalledEntered.set(s1, Promise.withResolvers<void>());
+            stalledEntered.set(s3, Promise.withResolvers<void>());
+            stalledEntered.set(s4, Promise.withResolvers<void>());
+
+            for (const sid of [s1, s2, s3, s4]) {
+              yield* Effect.promise(() =>
+                owner.client.stream(`lody-session:${sid}`).create([], JSON.stringify({ sid }))
+              );
+            }
+
+            let ownerReleased = 0;
+            const purgedS3 = Promise.withResolvers<void>();
+            const origPurge = owner.client.purgeStream.bind(owner.client);
+            const trackedClient = new Proxy(owner.client, {
+              get(target, prop, receiver) {
+                if (prop === 'purgeStream') {
+                  return async (
+                    streamId: string,
+                    opts?: Parameters<typeof origPurge>[1],
+                    callOpts?: Parameters<typeof origPurge>[2]
+                  ) => {
+                    const res = await origPurge(streamId, opts, callOpts);
+                    if (streamId === `lody-session:${s3}`) purgedS3.resolve();
+                    return res;
+                  };
+                }
+                const value = Reflect.get(target, prop, target);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
+            });
+
+            const scope = yield* Scope.make();
+            const sync = yield* makeRoostStreamsSync({
+              workspaceId,
+              streamsBaseUrl: server.baseUrl,
+              webSocketEnabled: false,
+              auth: () => Effect.succeed('tok-defect'),
+              isOwned: async () => true,
+              acquireOwner: async () => ({
+                client: trackedClient,
+                owner: owner.owner,
+                release: async () => {
+                  ownerReleased += 1;
+                },
+              }),
+              resolveLocalStream: async (_c, _o, sid) => `lody-session:${sid}`,
+              fetch: stallFetch,
+              logger: getDefaultLogger(),
+              idleUnsubscribeMs: 1_000,
+              releaseTimeoutMs: 50,
+            }).pipe(Scope.provide(scope));
+
+            expect(yield* sync.syncSession(s1)).toBe(true);
+            expect(yield* sync.syncSession(s2)).toBe(true);
+            yield* Effect.promise(() => stalledEntered.get(s1)!.promise);
+            expect(sync.activeRoomCount()).toBe(2);
+
+            yield* TestClock.adjust(Duration.millis(1_600));
+            yield* TestClock.adjust(Duration.millis(200));
+            expect(sync.activeRoomCount()).toBe(0);
+
+            expect(yield* sync.syncSession(s3)).toBe(true);
+            yield* Effect.promise(() => stalledEntered.get(s3)!.promise);
+            yield* sync.remove(s3);
+            yield* TestClock.adjust(Duration.millis(200));
+            yield* Effect.promise(() => purgedS3.promise);
+            expect(
+              yield* Effect.promise(() =>
+                owner.client.stream(`lody-session:${s3}`).latestTurnHeaders(10n)
+              )
+            ).toEqual([]);
+
+            expect(yield* sync.syncSession(s4)).toBe(true);
+            yield* Effect.promise(() => stalledEntered.get(s4)!.promise);
+            const closing = yield* Effect.forkChild(sync.close);
+            yield* TestClock.adjust(Duration.millis(200));
+            yield* Fiber.join(closing);
+            expect(ownerReleased).toBe(1);
+            yield* Scope.close(scope, Exit.void);
+
+            const s5 = 'sess-defect-s5-scope-only' as SessionId;
+            stalledSessions.add(s5);
+            stalledEntered.set(s5, Promise.withResolvers<void>());
+            yield* Effect.promise(() =>
+              owner.client.stream(`lody-session:${s5}`).create([], JSON.stringify({ sid: s5 }))
+            );
+            let scopeOnlyOwnerReleased = 0;
+            const scopeOnly = yield* Scope.make();
+            const scopeOnlySync = yield* makeRoostStreamsSync({
+              workspaceId,
+              streamsBaseUrl: server.baseUrl,
+              webSocketEnabled: false,
+              auth: () => Effect.succeed('tok-defect-scope'),
+              isOwned: async () => true,
+              acquireOwner: async () => ({
+                client: owner.client,
+                owner: owner.owner,
+                release: async () => {
+                  scopeOnlyOwnerReleased += 1;
+                },
+              }),
+              resolveLocalStream: async () => `lody-session:${s5}`,
+              fetch: stallFetch,
+              logger: getDefaultLogger(),
+              idleUnsubscribeMs: 0,
+              releaseTimeoutMs: 50,
+            }).pipe(Scope.provide(scopeOnly));
+
+            expect(yield* scopeOnlySync.syncSession(s5)).toBe(true);
+            yield* Effect.promise(() => stalledEntered.get(s5)!.promise);
+            const scopeClosing = yield* Effect.forkChild(Scope.close(scopeOnly, Exit.void));
+            yield* TestClock.adjust(Duration.millis(200));
+            yield* Fiber.join(scopeClosing);
+            expect(scopeOnlyOwnerReleased).toBe(1);
+          }).pipe(Effect.provide(TestClock.layer()))
+        );
+      } finally {
+        for (const release of stalledResolvers) release();
+        await owner.release();
+      }
+    });
+  });
+
+  it('probes idle local backlog without opening Streams rooms for clean sessions, drains dirty ones transiently, and enforces maxResidentRooms LRU cap', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'backlog-cap.sqlite3'), 93);
+      const cleanIds = Array.from({ length: 10 }, (_, i) => `sess-clean-${i}` as SessionId);
+      const dirtyA = 'sess-dirty-a' as SessionId;
+      const dirtyB = 'sess-dirty-b' as SessionId;
+      await owner.client
+        .stream(`lody-session:${dirtyA}`)
+        .create([], JSON.stringify({ dirty: 'a' }));
+      await owner.client
+        .stream(`lody-session:${dirtyB}`)
+        .create([], JSON.stringify({ dirty: 'b' }));
+
+      const dirtyClosed = Promise.withResolvers<void>();
+      let dirtyClosedCount = 0;
+      let probeChecked = 0;
+      const allProbesFinished = Promise.withResolvers<void>();
+      const totalProbes = cleanIds.length + 2;
+      const pinnedIds = new Set<SessionId>();
+      const origOnChanges = owner.client.onChanges.bind(owner.client);
+      const trackedOwnerClient = new Proxy(owner.client, {
+        get(target, prop) {
+          if (prop === 'onChanges') {
+            return (
+              streamId: string,
+              cb: Parameters<typeof origOnChanges>[1],
+              opts?: Parameters<typeof origOnChanges>[2]
+            ) => {
+              const unsub = origOnChanges(streamId, cb, opts);
+              return () => {
+                unsub();
+                if (
+                  streamId === `lody-session:${dirtyA}` ||
+                  streamId === `lody-session:${dirtyB}`
+                ) {
+                  dirtyClosedCount += 1;
+                  if (dirtyClosedCount === 2) dirtyClosed.resolve();
+                }
+              };
+            };
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-cap'),
+            isOwned: async () => true,
+            isSessionActive: (sid) => pinnedIds.has(sid),
+            acquireOwner: async () => ({
+              client: trackedOwnerClient,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async (_c, _o, sid) => {
+              probeChecked += 1;
+              if (probeChecked >= totalProbes) allProbesFinished.resolve();
+              return `lody-session:${sid}`;
+            },
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+            maxResidentRooms: 2,
+          }).pipe(Scope.provide(scope));
+
+          for (const cid of cleanIds) yield* sync.enqueueIfPendingLocal(cid);
+          yield* sync.enqueueIfPendingLocal(dirtyA);
+          yield* sync.enqueueIfPendingLocal(dirtyB);
+
+          yield* Effect.promise(() =>
+            Promise.all([allProbesFinished.promise, dirtyClosed.promise])
+          );
+          while (sync.pendingBacklogProbes().size > 0) {
+            yield* TestClock.adjust(Duration.millis(1));
+          }
+          expect(sync.activeRoomCount()).toBe(0);
+          const pathA = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, dirtyA))}`;
+          const pathB = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, dirtyB))}`;
+          expect(server.streams.get(pathA)?.bodies).toHaveLength(1);
+          expect(server.streams.get(pathB)?.bodies).toHaveLength(1);
+          for (const cid of cleanIds) {
+            const cleanPath = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, cid))}`;
+            expect(server.requests.some((req) => req.path === cleanPath)).toBe(false);
+          }
+
+          const capA = 'sess-cap-a' as SessionId;
+          const capB = 'sess-cap-b' as SessionId;
+          const capC = 'sess-cap-c' as SessionId;
+          pinnedIds.add(capA);
+          expect(yield* sync.syncSession(capA)).toBe(true);
+          yield* TestClock.adjust(Duration.millis(10));
+          expect(yield* sync.syncSession(capB)).toBe(true);
+          expect(sync.activeRoomCount()).toBe(2);
+
+          yield* TestClock.adjust(Duration.millis(10));
+          expect(yield* sync.syncSession(capC)).toBe(true);
+          expect(sync.activeRoomCount()).toBe(2);
+
+          yield* Scope.close(scope, Exit.void);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+      await owner.release();
+    });
+  });
+
+  it('closes failed offline backlog probes without leaking rooms, recovers via nudgeOnline, trims concurrent join bursts, and retains unsettled rooms in pendingWork', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'offline-probe-cap.sqlite3'), 94);
+      const offlineIds = Array.from(
+        { length: 5 },
+        (_, i) => `sess-offline-probe-${i}` as SessionId
+      );
+      for (const sid of offlineIds) {
+        await owner.client
+          .stream(`lody-session:${sid}`)
+          .create([], JSON.stringify({ offline: sid }));
+      }
+      const unsettledId = 'sess-unsettled-pinned' as SessionId;
+      await owner.client
+        .stream(`lody-session:${unsettledId}`)
+        .create([], JSON.stringify({ pinned: true }));
+
+      let offline = true;
+      let maxObservedRooms = 0;
+      const offlineFailedStreams = new Set<string>();
+      const onlineUploadedStreams = new Set<string>();
+      const allOnlineUploaded = Promise.withResolvers<void>();
+      let offlineFetchSignal = Promise.withResolvers<void>();
+      let offlineClosedCount = 0;
+      const allOfflineClosed = Promise.withResolvers<void>();
+      let onlineClosedCount = 0;
+      const allOnlineClosed = Promise.withResolvers<void>();
+      const offlineStreamIds = new Set(offlineIds.map((sid) => `lody-session:${sid}`));
+      const origOnChanges = owner.client.onChanges.bind(owner.client);
+      const trackedOwnerClient = new Proxy(owner.client, {
+        get(target, prop) {
+          if (prop === 'onChanges') {
+            return (
+              streamId: string,
+              cb: Parameters<typeof origOnChanges>[1],
+              opts?: Parameters<typeof origOnChanges>[2]
+            ) => {
+              const unsub = origOnChanges(streamId, cb, opts);
+              return () => {
+                unsub();
+                if (!offlineStreamIds.has(streamId)) return;
+                if (offline) {
+                  offlineClosedCount += 1;
+                  if (offlineClosedCount >= offlineIds.length) allOfflineClosed.resolve();
+                } else {
+                  onlineClosedCount += 1;
+                  if (onlineClosedCount >= offlineIds.length) allOnlineClosed.resolve();
+                }
+              };
+            };
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      const offlineProbeFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (offline) {
+          offlineFailedStreams.add(url.pathname);
+          offlineFetchSignal.resolve();
+          return new Response('unavailable', { status: 503 });
+        }
+        const response = await server.fetch(input, init);
+        if ((init?.method ?? 'GET').toUpperCase() === 'POST' && response.ok) {
+          for (const sid of offlineIds) {
+            const path = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, sid))}`;
+            if (url.pathname === path) {
+              onlineUploadedStreams.add(sid);
+              if (onlineUploadedStreams.size >= offlineIds.length) allOnlineUploaded.resolve();
+            }
+          }
+        }
+        return response;
+      };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-offline-probe'),
+            isOwned: async () => true,
+            acquireOwner: async () => ({
+              client: trackedOwnerClient,
+              owner: owner.owner,
+              release: async () => {},
+            }),
+            resolveLocalStream: async (_c, _o, sid) => {
+              maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
+              return `lody-session:${sid}`;
+            },
+            fetch: offlineProbeFetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 0,
+            maxResidentRooms: 2,
+            syncTimeoutMs: 50,
+          }).pipe(Scope.provide(scope));
+
+          for (const sid of offlineIds) yield* sync.enqueueIfPendingLocal(sid);
+          while (offlineClosedCount < offlineIds.length) {
+            yield* Effect.promise(() => offlineFetchSignal.promise);
+            offlineFetchSignal = Promise.withResolvers<void>();
+            maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
+            yield* TestClock.adjust(Duration.millis(60));
+          }
+          yield* Effect.promise(() => allOfflineClosed.promise);
+          yield* Effect.yieldNow;
+          expect(maxObservedRooms).toBeLessThanOrEqual(2);
+          expect(sync.activeRoomCount()).toBe(0);
+          expect(sync.pendingBacklogProbes().size).toBe(offlineIds.length);
+          for (const sid of offlineIds) {
+            expect(sync.pendingBacklogProbes().has(sid)).toBe(true);
+            expect(sync.pendingWork().has(sid)).toBe(false);
+          }
+
+          const unsettledFiber = yield* Effect.forkChild(
+            sync.syncSession(unsettledId, { timeoutMs: 50 })
+          );
+          yield* Effect.promise(() => offlineFetchSignal.promise);
+          yield* TestClock.adjust(Duration.millis(60));
+          expect(yield* Fiber.join(unsettledFiber)).toBe(false);
+          expect(sync.activeRoomCount()).toBe(1);
+          expect(sync.pendingWork().has(unsettledId)).toBe(true);
+
+          offline = false;
+          yield* sync.nudgeOnline;
+          yield* Effect.promise(() =>
+            Promise.all([allOnlineUploaded.promise, allOnlineClosed.promise])
+          );
+          while (sync.pendingBacklogProbes().size > 0) {
+            yield* TestClock.adjust(Duration.millis(1));
+          }
+          expect(sync.pendingBacklogProbes().size).toBe(0);
+          expect(yield* sync.syncSession(unsettledId, { timeoutMs: 2_000 })).toBe(true);
+
+          const burstIds = ['sess-burst-0', 'sess-burst-1', 'sess-burst-2', 'sess-burst-3'].map(
+            (id) => id as SessionId
+          );
+          const burstResults = yield* Effect.forEach(
+            burstIds,
+            (sid) => sync.syncSession(sid, { timeoutMs: 2_000 }),
+            { concurrency: 'unbounded' }
+          );
+          expect(burstResults).toEqual([true, true, true, true]);
+          expect(maxObservedRooms).toBeLessThanOrEqual(2);
+          expect(sync.activeRoomCount()).toBeLessThanOrEqual(2);
+
+          let dirtyGen = 0;
+          let racedOnce = false;
+          let drainedGen = -1;
+          const raceSession = 'sess-pull-dirty-race' as SessionId;
+          const raceStreamId = `lody-session:${raceSession}`;
+          const rawRaceStream = owner.client.stream(raceStreamId);
+          const racedStream = new Proxy(rawRaceStream, {
+            get(target, prop, receiver) {
+              if (prop === 'pullPendingBatch') {
+                return async (
+                  scopeArg: Parameters<typeof target.pullPendingBatch>[0],
+                  optsArg: Parameters<typeof target.pullPendingBatch>[1],
+                  callOptsArg: Parameters<typeof target.pullPendingBatch>[2]
+                ) => {
+                  if (!racedOnce) {
+                    racedOnce = true;
+                    dirtyGen += 1;
+                    await rawRaceStream.create([], JSON.stringify({ raced: true }));
+                    return null;
+                  }
+                  return await target.pullPendingBatch(scopeArg, optsArg, callOptsArg);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          const raceAdapter = createRoostExplicitAdapter({
+            client: owner.client,
+            localStreamId: raceStreamId,
+            localStream: racedStream,
+            scope: {
+              remoteId: roostStreamsSyncRemoteId(
+                'lody',
+                getLoroSessionHistoryStreamId(workspaceId, raceSession)
+              ),
+            },
+            partial: false,
+            getLocalWriteGeneration: () => dirtyGen,
+            onLocalBacklogDrained: (g) => {
+              drainedGen = g;
+            },
+          });
+          const racedPulled = yield* raceAdapter.pullPendingBatch(
+            {
+              fromPromise: (fn) =>
+                Effect.tryPromise({
+                  try: () => fn(new AbortController().signal),
+                  catch: (error) => error,
+                }),
+              fromMaybe: (fn) =>
+                Effect.tryPromise({
+                  try: () => Promise.resolve(fn()),
+                  catch: (error) => error,
+                }),
+            },
+            { maxPlaintextBytes: 1024 * 1024 }
+          );
+          expect(racedPulled?.items).toHaveLength(1);
+          expect(drainedGen).toBe(-1);
+
+          const cancelSession = 'sess-cancel-remove' as SessionId;
+          const cancelStreamId = `lody-session:${cancelSession}`;
+          const createdCancel = yield* Effect.promise(() =>
+            owner.client.stream(cancelStreamId).create([], JSON.stringify({ keep: true }))
+          );
+          const cancelTurnId = createdCancel.updates[0]!.turnId;
+          yield* sync.remove(cancelSession);
+          yield* sync.cancelRemove(cancelSession);
+          expect(yield* sync.syncSession(cancelSession, { timeoutMs: 2_000 })).toBe(true);
+          const preserved = yield* Effect.promise(() =>
+            owner.client.stream(cancelStreamId).readTurn(cancelTurnId)
+          );
+          expect(preserved.kind).toBe('found');
+
+          yield* Scope.close(scope, Exit.void);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+      await owner.release();
+    });
+  });
+});
