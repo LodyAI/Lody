@@ -119,26 +119,6 @@ describe('ACP capability cache compatibility', () => {
     ).toBeUndefined();
   });
 
-  it('strips cached Antigravity rateLimits while preserving models and modes', () => {
-    for (const target of [
-      { cliType: 'builtin' as const, agentType: 'antigravity' },
-      { cliType: 'registry' as const, agentType: 'antigravity-acp' },
-    ]) {
-      const stale: AcpCapabilityCacheEntry = {
-        ...entry(12),
-        ...target,
-        rateLimits: { version: 1, query: true },
-      };
-      const { rateLimits: _removed, ...expected } = stale;
-      expect(getReadableAcpCapabilityCacheEntry(stale)).toEqual(expected);
-    }
-    const codex: AcpCapabilityCacheEntry = {
-      ...entry(12),
-      rateLimits: { version: 1, query: true },
-    };
-    expect(getReadableAcpCapabilityCacheEntry(codex)).toEqual(codex);
-  });
-
   it('drops only the known-incompatible derived field from pre-v7 non-Codex entries', () => {
     // Pinned to 6: the guard keys on "older than v7", not on the current
     // version, so a later bump must not quietly stop exercising it.

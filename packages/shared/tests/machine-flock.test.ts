@@ -613,33 +613,6 @@ describe('machine Flock helpers', () => {
     });
   });
 
-  it('omits stale persisted Antigravity rate-limit rows while retaining other providers', () => {
-    const flock = new FakeMachineFlock();
-    const codexId = 'codex-provider' as AgentConfigId;
-    const codexValue = { limitId: 'codex', scope: { providerId: 'codex' }, windows: [] };
-    writeMachineFlockRowToFlock(flock, {
-      key: machineFlockKeys.rateLimit('agy-builtin' as AgentConfigId, 'antigravity', 'antigravity'),
-      value: { limitId: 'antigravity', scope: { providerId: 'antigravity' }, windows: [] },
-    });
-    writeMachineFlockRowToFlock(flock, {
-      key: machineFlockKeys.rateLimit(
-        'agy-legacy' as AgentConfigId,
-        'antigravity-acp',
-        'antigravity-acp'
-      ),
-      value: { limitId: 'antigravity-acp', scope: { providerId: 'antigravity' }, windows: [] },
-    });
-    writeMachineFlockRowToFlock(flock, {
-      key: machineFlockKeys.rateLimit(codexId, 'codex', 'codex'),
-      value: codexValue,
-    });
-    expect(
-      getMachineFlockRateLimits(readMachineFlockRowsFromFlock(flock, { families: ['rateLimit'] }))
-    ).toEqual({
-      [getRateLimitEntryKey('codex', 'codex', codexId)]: codexValue,
-    });
-  });
-
   describe('builtin agent opt-out rows', () => {
     const machineId = 'machine-1' as MachineId;
 

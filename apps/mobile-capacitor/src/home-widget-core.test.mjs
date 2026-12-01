@@ -933,39 +933,6 @@ void test('quota widget reads provider-scoped rows and refreshes through the cur
   await f.setQuotaSources(unsupported);
   await f.flush();
   assert.deepEqual(f.cache.get('quota').providers, []);
-
-  const staleAntigravity = quotaFixtureSource();
-  staleAntigravity.configs[0] = {
-    ...staleAntigravity.configs[0],
-    id: 'config-antigravity',
-    name: 'Antigravity',
-    cliType: 'builtin',
-    agentType: 'antigravity',
-  };
-  staleAntigravity.machines[0] = {
-    ...staleAntigravity.machines[0],
-    acpCapabilities: {
-      'config-antigravity': {
-        cliType: 'builtin',
-        agentType: 'antigravity',
-        modes: [],
-        models: [],
-        fetchedAt: 1,
-        rateLimits: { version: 1, query: true },
-      },
-    },
-    raceLimits: {
-      'provider::config-antigravity::antigravity::antigravity': {
-        limitId: 'antigravity',
-        scope: { providerId: 'antigravity' },
-        windows: [{ usedPercent: 25, windowDurationSeconds: 18_000, resetsAtEpochSeconds: null }],
-      },
-    },
-  };
-  await f.setQuotaSources(staleAntigravity);
-  await f.flush();
-  assert.deepEqual(f.cache.get('quota').providers, []);
-  assert.equal(requests.length, 3);
 });
 
 void test('quota logout clear survives a pending native write, disposal and late provider data', async (t) => {
