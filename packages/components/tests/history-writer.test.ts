@@ -1,4 +1,4 @@
-import { openReaderView, flushReaderChanges } from './conversation-view-fixtures';
+import { openReaderView } from './conversation-view-fixtures';
 import { describe, expect, it } from 'vitest';
 import { HistoryEntryWriteSchema, parseHistoryWrite, type SessionHistory } from '@lody/shared';
 import { LoroText, type LoroList, type LoroMap } from 'loro-crdt';
@@ -64,13 +64,24 @@ describe('createHistoryWriter', () => {
     const text = item.get('text') as LoroText;
     expect(text).toBeInstanceOf(LoroText);
     const cid = text.id;
+    const continuedText = 'Round 0: please inspect module-0. continued';
+    const readsContinued = () =>
+      (restoredView.turn(0)?.items?.[0] as { text?: string } | undefined)?.text === continuedText;
+    // The reader publishes a peer edit asynchronously; wait for its change notice.
+    const continuedVisible = new Promise<void>((resolve) => {
+      const unsubscribe = restoredView.subscribe(() => {
+        if (!readsContinued()) return;
+        unsubscribe();
+        resolve();
+      });
+    });
     text.insert(text.length, ' continued');
     restored.commit();
-    await flushReaderChanges();
+    await continuedVisible;
     expect((item.get('text') as LoroText).id).toBe(cid);
     expect(restoredView.turn(0)?.items?.[0]).toEqual({
       type: 'text',
-      text: 'Round 0: please inspect module-0. continued',
+      text: continuedText,
     });
     expect(mirrorHistoryOf(reimport(restored))[0]?.items?.[0]).toEqual(
       restoredView.turn(0)?.items?.[0]
