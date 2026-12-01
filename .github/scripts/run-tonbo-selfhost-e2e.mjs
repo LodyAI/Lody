@@ -54,6 +54,43 @@ export function buildProcessRequest({
   };
 }
 
+async function waitForIdleMachineSlot({
+  baseUrl,
+  authHeaders,
+  commandPath,
+  deadline,
+  slotPollIntervalMs,
+  jitterMs,
+  fetchImpl,
+  sleepImpl,
+  log,
+}) {
+  let announced = false;
+  while (Date.now() < deadline) {
+    const listRes = await fetchImpl(`${baseUrl}/processes`, { headers: authHeaders });
+    if (!listRes.ok) return;
+    const payload = await listRes.json();
+    const rows = Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    const busy = rows.some(
+      (proc) =>
+        proc?.state === 'running' &&
+        Array.isArray(proc?.argv_preview) &&
+        proc.argv_preview[0] === commandPath
+    );
+    if (!busy) return;
+    if (!announced) {
+      log('[tonbo-e2e] waiting_for_idle_slot');
+      announced = true;
+    }
+    const jitter = jitterMs > 0 ? Math.floor(Math.random() * jitterMs) : 0;
+    await sleepImpl(slotPollIntervalMs + jitter);
+  }
+}
+
 export async function runTonboSelfhostE2e({
   apiOrigin,
   machine,
@@ -61,6 +98,10 @@ export async function runTonboSelfhostE2e({
   idempotencyKey,
   requestBody,
   pollIntervalMs = 5000,
+  slotPollIntervalMs = 10_000,
+  slotJitterMs = 5000,
+  maxStartAttempts = 5,
+  retryBaseDelayMs = 10_000,
   maxWaitMs = 3_420_000,
   fetchImpl = fetch,
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -68,44 +109,85 @@ export async function runTonboSelfhostE2e({
 }) {
   const baseUrl = `${apiOrigin.replace(/\/+$/u, '')}/v1/machines/${encodeURIComponent(machine)}`;
   const authHeaders = { Authorization: `Bearer ${apiKey}` };
-
-  const startRes = await fetchImpl(`${baseUrl}/processes`, {
-    method: 'POST',
-    headers: {
-      ...authHeaders,
-      'Content-Type': 'application/json',
-      'Idempotency-Key': idempotencyKey,
-    },
-    body: JSON.stringify(requestBody),
-  });
-  if (!startRes.ok) {
-    throw new Error(`Tonbo process start failed with HTTP ${startRes.status}`);
-  }
-  const startPayload = await startRes.json();
-  const processId = startPayload?.data?.process ?? startPayload?.process;
-  if (!processId || typeof processId !== 'string') {
-    throw new Error('Tonbo process start returned no process id');
-  }
-  log(`[tonbo-e2e] started machine=${machine} process=${processId}`);
-
   const deadline = Date.now() + maxWaitMs;
-  let record = null;
-  while (Date.now() < deadline) {
-    const pollRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(processId)}`, {
-      headers: authHeaders,
-    });
-    if (pollRes.ok) {
-      const payload = await pollRes.json();
-      record = payload?.data ?? payload;
-      if (record?.state === 'ended') break;
-    }
-    await sleepImpl(pollIntervalMs);
-  }
+  const commandPath = requestBody?.command?.[0] ?? '/workspace/run-selfhost-e2e.sh';
 
-  if (!record || record.state !== 'ended') {
-    throw new Error(
-      `Tonbo process ${processId} did not finish within ${Math.round(maxWaitMs / 1000)}s`
-    );
+  let processId = null;
+  let record = null;
+
+  for (let attempt = 0; attempt < maxStartAttempts; attempt++) {
+    await waitForIdleMachineSlot({
+      baseUrl,
+      authHeaders,
+      commandPath,
+      deadline,
+      slotPollIntervalMs,
+      jitterMs: slotJitterMs,
+      fetchImpl,
+      sleepImpl,
+      log,
+    });
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for idle slot on ${machine}`);
+    }
+
+    const attemptKey = attempt === 0 ? idempotencyKey : `${idempotencyKey}-r${attempt}`;
+    const startRes = await fetchImpl(`${baseUrl}/processes`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': attemptKey,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!startRes.ok) {
+      if (startRes.status >= 500 && attempt + 1 < maxStartAttempts) {
+        const delayMs = Math.min(retryBaseDelayMs * 2 ** attempt, 60_000);
+        log(`[tonbo-e2e] retry_start reason=http_${startRes.status} attempt=${attempt + 1}`);
+        await sleepImpl(delayMs);
+        continue;
+      }
+      throw new Error(`Tonbo process start failed with HTTP ${startRes.status}`);
+    }
+
+    const startPayload = await startRes.json();
+    processId = startPayload?.data?.process ?? startPayload?.process;
+    if (!processId || typeof processId !== 'string') {
+      throw new Error('Tonbo process start returned no process id');
+    }
+    log(`[tonbo-e2e] started machine=${machine} process=${processId}`);
+
+    record = null;
+    while (Date.now() < deadline) {
+      const pollRes = await fetchImpl(`${baseUrl}/processes/${encodeURIComponent(processId)}`, {
+        headers: authHeaders,
+      });
+      if (pollRes.ok) {
+        const payload = await pollRes.json();
+        record = payload?.data ?? payload;
+        if (record?.state === 'ended') break;
+      }
+      await sleepImpl(pollIntervalMs);
+    }
+
+    if (!record || record.state !== 'ended') {
+      throw new Error(
+        `Tonbo process ${processId} did not finish within ${Math.round(maxWaitMs / 1000)}s`
+      );
+    }
+
+    const endReason = record?.end?.reason ?? 'unknown';
+    if (endReason === 'never_started' && attempt + 1 < maxStartAttempts) {
+      const delayMs = Math.min(retryBaseDelayMs * 2 ** attempt, 60_000);
+      log(
+        `[tonbo-e2e] retry_start reason=never_started process=${processId} attempt=${attempt + 1}`
+      );
+      await sleepImpl(delayMs);
+      continue;
+    }
+    break;
   }
 
   let outputText = '';
