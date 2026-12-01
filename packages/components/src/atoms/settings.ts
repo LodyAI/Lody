@@ -241,10 +241,15 @@ export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean
 // mount via the viewer reading this atom directly.
 export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer-word-wrap', true);
 
-// Mobile composer keyboard return key behavior.
-export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
+const mobileKeyboardActionStorageAtom = atomWithStorage<unknown>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
+);
+
+export const mobileKeyboardActionAtom = atom(
+  (get): MobileKeyboardAction =>
+    get(mobileKeyboardActionStorageAtom) === 'send' ? 'send' : 'newline',
+  (_get, set, nextValue: MobileKeyboardAction) => set(mobileKeyboardActionStorageAtom, nextValue)
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.

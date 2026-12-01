@@ -450,7 +450,15 @@ for (const stopPropagation of [false, true]) {
 
 for (const platform of ['desktop', 'narrow-browser', 'wide-native'] as const) {
   test(`landing navigation hands off focus only on desktop (${platform})`, async ({ page }) => {
-    if (platform === 'narrow-browser') await page.setViewportSize({ width: 390, height: 844 });
+    if (platform === 'narrow-browser') {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'userAgent', {
+          configurable: true,
+          value: 'iPhone Mobile',
+        });
+      });
+    }
     if (platform === 'wide-native') {
       await page.addInitScript(() => {
         Object.defineProperty(window, '__LODY_NATIVE__', { configurable: true, value: true });
@@ -461,7 +469,8 @@ for (const platform of ['desktop', 'narrow-browser', 'wide-native'] as const) {
     );
     const input = page.locator('[data-lody-composer-input]');
     await input.fill('Synthetic new conversation');
-    await input.press('Enter');
+    if (platform === 'desktop') await input.press('Enter');
+    else await page.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.getByText('Preparing session')).toBeVisible();
     await page.evaluate(() => window.dispatchEvent(new Event('storybook:composer-ready')));
     await expect(input).toBeVisible();
