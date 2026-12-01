@@ -4076,14 +4076,12 @@ export class MessageHandler {
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
-      const wsAuthCallback =
-        streamsWebSocketEnabled && streamsTokenProvider
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+      const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
+            ...(authCallback ? { auth: authCallback } : {}),
             getBaseUrl: () =>
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
@@ -4093,9 +4091,7 @@ export class MessageHandler {
                   webSocket: {
                     enabled: true,
                     authPoolKey: this.workspaceId,
-                    ...(wsAuthCallback
-                      ? { auth: createLoroStreamsWebSocketAuth(wsAuthCallback) }
-                      : {}),
+                    ...(authCallback ? { auth: createLoroStreamsWebSocketAuth(authCallback) } : {}),
                   },
                 }
               : {}),

@@ -62,6 +62,15 @@ export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): 
   const notificationAccountId = notifications ? port.identity.userId : undefined;
   return {
     ...port,
+    access: port.e2eeMachineScope
+      ? port.access
+      : {
+          watchWorkspaceAccess: port.access.watchWorkspaceAccess,
+          verifyMachineAccess: async () => ({ allowed: false, reason: 'not_visible' }),
+          registerMachineAccess: async () => {},
+          resolveWorkspaceUser: async () => null,
+        },
+    bugReports: null,
     streamsTokens: null,
     notifications: notifications
       ? {

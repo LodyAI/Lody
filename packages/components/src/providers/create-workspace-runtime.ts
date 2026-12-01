@@ -73,6 +73,7 @@ import {
   isLoroStreamsWebSocketEnabled,
   loroStreamsWebSocketAuthPoolKey,
   loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
 } from '@lody/shared';
@@ -749,9 +750,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // transport reports `unauthorized` without a `previousToken`. A callback
   // created per invocation always starts with an empty memory and would make
   // the provider return the rejected token unchanged.
-  let eagerSyncAuthCallback: ReturnType<
+  let streamsTokenAuthCallback: ReturnType<
     LoroStreamsTokenProviderLegacy['createAuthCallback']
   > | null = null;
+  let streamsWebSocketAuth: NonNullable<LoroStreamsWebSocketOptions['auth']> | null = null;
+  let lastStreamsToken: string | undefined;
   let jsonStreamClient: LoroStreamsJsonStreamClient | null = null;
   let machineRpcStreamsClientReady: Promise<LoroStreamsJsonStreamClient> | null = null;
   let transportStreamsBaseUrl: string | null = null;
@@ -1940,7 +1943,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               }),
             onEvent: logTokenProviderEvent,
           });
-      eagerSyncAuthCallback = streamsTokenProvider.createAuthCallback();
+      streamsTokenAuthCallback = streamsTokenProvider.createAuthCallback();
+      streamsWebSocketAuth = createLoroStreamsWebSocketAuth(streamsTokenAuthCallback);
     }
     return streamsTokenProvider;
   };
@@ -1957,7 +1961,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       throw new Error('Streams RPC client not ready: missing auth token');
     }
     const provider = ensureStreamsTokenProvider();
-    await provider.getToken();
+    lastStreamsToken = await provider.getToken();
     if (disposePromise || provider !== streamsTokenProvider) {
       throw new SupersededAttachError();
     }
@@ -1968,6 +1972,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const getWorkspaceStreamsGrant = async (options?: {
     forceRefresh?: boolean;
+    previousToken?: string;
     signal?: AbortSignal;
     write?: boolean;
   }): Promise<{
@@ -1980,17 +1985,46 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!cloudPlaneEnabled) {
       throw new Error('Streams access is disabled in local-only sync mode');
     }
+    const readGrantToken = async (provider: LoroStreamsTokenProviderLegacy): Promise<string> => {
+      if (!options?.forceRefresh) {
+        const token = await provider.getToken(options?.signal);
+        if (provider === streamsTokenProvider) lastStreamsToken = token;
+        return token;
+      }
+      const auth =
+        provider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : provider.createAuthCallback();
+      const priorToken =
+        options.previousToken ?? (provider === streamsTokenProvider ? lastStreamsToken : undefined);
+      const token = await auth(
+        {
+          reason: 'unauthorized',
+          ...(priorToken !== undefined ? { previousToken: priorToken } : {}),
+        },
+        options?.signal
+      );
+      if (!token) throw new Error('Loro Streams token unavailable');
+      if (provider === streamsTokenProvider) lastStreamsToken = token;
+      return token;
+    };
     if (protectedContent) {
-      const bucketId = deps.e2ee?.bucketId();
-      if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+      const initialBucketId = deps.e2ee?.bucketId();
+      if (initialBucketId === LORO_STREAMS_BUCKET_ID)
         throw new Error('e2ee_content_bucket_unavailable');
       if (options?.write && deps.e2ee?.codeCollabRole?.get() !== 'write')
         throw new Error('e2ee_shortcuts_read_only');
       const provider = ensureStreamsTokenProvider();
-      if (options?.forceRefresh) provider.invalidate('unauthorized');
-      const token = await provider.getToken(options?.signal);
-      if (disposePromise || provider !== streamsTokenProvider || deps.e2ee?.bucketId() !== bucketId)
+      const token = await readGrantToken(provider);
+      const bucketId = deps.e2ee?.bucketId();
+      if (
+        disposePromise ||
+        provider !== streamsTokenProvider ||
+        (initialBucketId && bucketId !== initialBucketId)
+      )
         throw new SupersededAttachError();
+      if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+        throw new Error('e2ee_content_bucket_unavailable');
       if (options?.write && deps.e2ee?.codeCollabRole?.get() !== 'write')
         throw new Error('e2ee_shortcuts_read_only');
       return {
@@ -2006,10 +2040,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     await transportReady.promise;
     const provider = ensureStreamsTokenProvider();
-    if (options?.forceRefresh) {
-      provider.invalidate('unauthorized');
-    }
-    const token = await provider.getToken(options?.signal);
+    const token = await readGrantToken(provider);
     if (disposePromise || provider !== streamsTokenProvider) {
       throw new SupersededAttachError();
     }
@@ -2021,22 +2052,40 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     };
   };
 
+  const workspaceStreamsWebSocketAuth: NonNullable<LoroStreamsWebSocketOptions['auth']> = async (
+    context
+  ) => {
+    await waitForContentAdmission();
+    if (!cloudPlaneEnabled) {
+      throw new Error('Streams access is disabled in local-only sync mode');
+    }
+    if (!protectedContent && !authToken) {
+      throw new Error('Streams access not ready: missing auth token');
+    }
+    ensureStreamsTokenProvider();
+    return await streamsWebSocketAuth!(context);
+  };
+
   const createMachineRpcJsonStreamClient = (
     provider: LoroStreamsTokenProviderLegacy,
     streamsBaseUrl: string
   ): LoroStreamsJsonStreamClient => {
     requireWorkspaceFeature({ mode: protectedContent ? 'protected' : 'plaintext' }, 'rpc');
     if (!jsonStreamClient) {
-      const wsAuthCallback = streamsWebSocketEnabled ? provider.createAuthCallback() : undefined;
+      const authCallback =
+        provider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : provider.createAuthCallback();
       jsonStreamClient = createLoroStreamsJsonStreamClient({
         bucketId: LORO_STREAMS_BUCKET_ID,
         getToken: async () => await provider.getToken(),
+        auth: authCallback,
         getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
         ...loroStreamsWebSocketOptions(
           streamsWebSocketEnabled,
           streamsBaseUrl,
           wsAuthPoolKey,
-          wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
+          streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined
         ),
         // The live transport for the RPC response stream is chosen per read by
         // the dispatcher's `LoroStreamsLiveModePolicy`, not by this static
@@ -2126,7 +2175,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         client: async (signal) => {
           if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
           const provider = (encryptedRpcToken ??= native.createRpcTokenProvider(signal));
-          await provider.getToken();
+          const authCallback = provider.createAuthCallback();
+          await authCallback({ reason: 'request' });
           const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
           const bucketId = native.bucketId();
           if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
@@ -2136,6 +2186,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             baseUrl: streamsBaseUrl,
             getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
             getToken: () => provider.getToken(),
+            auth: authCallback,
             fetchImpl: (url, init) =>
               fetch(url, {
                 ...init,
@@ -3781,10 +3832,19 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     // double-close the old provider nor lose their new provider to a late teardown.
     const providerToClose = invalidateTokenProvider ? streamsTokenProvider : null;
     const providerAbortToClose = invalidateTokenProvider ? streamsTokenAbort : null;
+    const closeEncryptedRpc = stopRpcClients || invalidateTokenProvider;
+    const encryptedDispatchToClose = closeEncryptedRpc ? encryptedDispatch : undefined;
+    const encryptedRpcTokenToClose = closeEncryptedRpc ? encryptedRpcToken : undefined;
     if (invalidateTokenProvider) {
       streamsTokenProvider = null;
       streamsTokenAbort = null;
-      eagerSyncAuthCallback = null;
+      streamsTokenAuthCallback = null;
+      streamsWebSocketAuth = null;
+      lastStreamsToken = undefined;
+    }
+    if (closeEncryptedRpc) {
+      encryptedDispatch = undefined;
+      encryptedRpcToken = undefined;
     }
 
     try {
@@ -3807,6 +3867,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         machineRpcClients.clear();
         machineRpcResponseDispatcher?.stop();
         machineRpcResponseDispatcher = null;
+      }
+      if (encryptedDispatchToClose) {
+        await encryptedDispatchToClose.close();
       }
       if (resetStreamsClient) {
         jsonStreamClient = null;
@@ -3867,6 +3930,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
       emitControlConnectionState();
     } finally {
+      if (encryptedRpcTokenToClose) {
+        await encryptedRpcTokenToClose.close();
+      }
       if (providerToClose) {
         providerAbortToClose?.abort();
         providerToClose.invalidate();
@@ -3919,33 +3985,29 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
     const bucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
     if (protectedContent && !bucketId) throw new Error('e2ee_content_configuration');
+    const sharedAuth = streamsTokenAuthCallback ?? streamsTokenProvider.createAuthCallback();
+    const sharedWsAuth = streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined;
     presenceTransport.start({
       ...(bucketId ? { bucketId } : {}),
-      webSocketEnabled: isLoroStreamsWebSocketEnabled(
-        deps.streamsWebSocketEnabled,
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
-      ),
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
     if (protectedContent) return;
     promptSuggestions.start({
-      webSocketEnabled: isLoroStreamsWebSocketEnabled(
-        deps.streamsWebSocketEnabled,
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
-      ),
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
     machineMonitorTransport.start({
-      webSocketEnabled: isLoroStreamsWebSocketEnabled(
-        deps.streamsWebSocketEnabled,
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
-      ),
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
   };
@@ -4036,10 +4098,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     durableStreamsBaseUrl = streamsBaseUrl;
     return createWorkspaceStreamsTransport({
       incompleteRecoveryStore,
-      webSocketEnabled: isLoroStreamsWebSocketEnabled(
-        deps.streamsWebSocketEnabled,
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
-      ),
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined,
       incompleteRecoveryScope,
       recoverFlockCheckpointsOnTimeout: true,
       content: deps.content,
@@ -4048,7 +4108,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       workspaceId,
       authPoolKey: wsAuthPoolKey,
       documentRemoteCursorStore: remoteCursorStore,
-      auth: activeStreamsTokenProvider.createAuthCallback(),
+      auth:
+        activeStreamsTokenProvider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : activeStreamsTokenProvider.createAuthCallback(),
       streamsBaseUrl,
       shardHostSuffix: getStreamsShardHostSuffixForProvider(activeStreamsTokenProvider),
     });
@@ -4346,7 +4409,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     streamsTokenProvider?.invalidate();
     await streamsTokenProvider?.close();
     streamsTokenProvider = null;
-    eagerSyncAuthCallback = null;
+    streamsTokenAuthCallback = null;
+    streamsWebSocketAuth = null;
+    lastStreamsToken = undefined;
   };
 
   const joinAndWatchMetaRoom = async (syncPhase: 'initial' | 'recovery') => {
@@ -5195,8 +5260,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           };
         },
         auth: async (context) => {
-          if (!cloudPlaneEnabled || !eagerSyncAuthCallback) return undefined;
-          return eagerSyncAuthCallback(context);
+          if (!cloudPlaneEnabled || !streamsTokenAuthCallback) return undefined;
+          return streamsTokenAuthCallback(context);
         },
       });
 
@@ -6458,6 +6523,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           encryptedAcpCloseCancellation = false;
         }
         await encryptedDispatch?.close();
+        encryptedDispatch = undefined;
       });
       await closeStep('readers', () => {
         sessionReaderAbort.abort();
@@ -6843,7 +6909,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       deps.streamsWebSocketEnabled,
       import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
     ),
-    ...(cloudPlaneEnabled ? { getWorkspaceStreamsGrant } : {}),
+    ...(cloudPlaneEnabled
+      ? {
+          getWorkspaceStreamsGrant,
+          streamsWebSocketAuth: workspaceStreamsWebSocketAuth,
+        }
+      : {}),
     ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
     ...(protectedContent && deps.e2ee?.signScheduleDeclaration
       ? { signScheduleDeclaration: deps.e2ee.signScheduleDeclaration }

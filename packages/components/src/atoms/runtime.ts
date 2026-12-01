@@ -248,8 +248,12 @@ export type WorkspaceRuntime = {
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
+  readonly streamsWebSocketAuth?: NonNullable<
+    import('@lody/shared').LoroStreamsWebSocketOptions['auth']
+  >;
   readonly getWorkspaceStreamsGrant?: (options?: {
     forceRefresh?: boolean;
+    previousToken?: string;
     signal?: AbortSignal;
     write?: boolean;
   }) => Promise<{

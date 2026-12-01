@@ -5,6 +5,7 @@ type Share = {
   readonly provider: LoroStreamsTokenProvider;
   readonly scope: Scope.Closeable;
   leases: number;
+  lastToken?: string;
 };
 
 const closedError = () =>
@@ -79,6 +80,11 @@ export function makeStreamsTokenShares(
             ),
             Effect.flatMap((read) =>
               restore(Fiber.join(read)).pipe(Effect.onInterrupt(() => Fiber.interrupt(read)))
+            ),
+            Effect.tap((token) =>
+              Effect.sync(() => {
+                share.lastToken = token;
+              })
             )
           );
         })
@@ -132,7 +138,7 @@ export function makeStreamsTokenShares(
         return (context) =>
           getToken(
             context?.reason === 'unauthorized'
-              ? { ...context, previousToken: context.previousToken ?? lastToken }
+              ? { ...context, previousToken: context.previousToken ?? lastToken ?? share.lastToken }
               : context
           ).pipe(
             Effect.tap((token) =>
