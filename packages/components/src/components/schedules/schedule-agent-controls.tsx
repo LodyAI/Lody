@@ -12,7 +12,10 @@ import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
-import { reconcileScheduleAgentRunRef, seedScheduleAgentRunRef } from './schedule-agent-defaults';
+import {
+  reconcileScheduleAgentRunRef,
+  seedScheduleAgentRunRef,
+} from './schedule-agent-defaults';
 
 /**
  * The composer's own Agent controls — the run-config menu (Agent, model,

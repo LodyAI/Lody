@@ -6,7 +6,9 @@ import * as stylex from '@stylexjs/stylex';
 import type { FunctionReturnType } from 'convex/server';
 import type { CloudApi, PromoCampaignName } from '@lody/cloud-api';
 
-type BillingOverview = NonNullable<FunctionReturnType<CloudApi['billing']['getBillingOverview']>>;
+type BillingOverview = NonNullable<
+  FunctionReturnType<CloudApi['billing']['getBillingOverview']>
+>;
 import { useCloudQueryState } from '@lody/platform/react';
 import { getServerNow } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
@@ -155,7 +157,9 @@ export function resolveSidebarPromoOffer(
     overview.effectivePlanTier === 'plus';
 
   if (!isPaid || canScheduleAfterGift) {
-    const yearlyPercent = overview.pricing.yearlyOfferKey ? 0 : (promo?.yearlyDiscountPercent ?? 0);
+    const yearlyPercent = overview.pricing.yearlyOfferKey
+      ? 0
+      : (promo?.yearlyDiscountPercent ?? 0);
     const monthlyPercent = overview.pricing.monthlyOfferKey
       ? 0
       : (promo?.monthlyDiscountPercent ?? 0);
@@ -333,22 +337,17 @@ export function SidebarPromoBanner({
           price: formatPromoUsd(offer.monthlyCents),
         });
       case 'upgrade_yearly':
-        return t(
-          'sidebar.promoBanner.descriptionUpgrade',
-          discountBadgeValues(offer.yearlyPercent)
-        );
+        return t('sidebar.promoBanner.descriptionUpgrade', discountBadgeValues(offer.yearlyPercent));
     }
   })();
 
   return (
-    <div
-      {...stylex.props(styles.banner)}
-      role="region"
-      aria-label={customTitle ?? t('billing.promoOfferTitle')}
-    >
+    <div {...stylex.props(styles.banner)} role="region" aria-label={customTitle ?? t('billing.promoOfferTitle')}>
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.titleGroup)}>
-          <span {...stylex.props(styles.title)}>{customTitle ?? t('billing.promoOfferTitle')}</span>
+          <span {...stylex.props(styles.title)}>
+            {customTitle ?? t('billing.promoOfferTitle')}
+          </span>
           <Badge tone="success">{badgeText}</Badge>
         </div>
         <button
@@ -389,11 +388,12 @@ function SidebarPromoBannerProbe({
   const bumpPolicyRefresh = useCallback(() => {
     setPolicyRefreshKey((prev) => prev + 1);
   }, []);
-  const canQuery =
-    billingAvailable && !isNativeAppShell() && Boolean(authSessionId) && Boolean(workspaceId);
+  const canQuery = billingAvailable && !isNativeAppShell() && Boolean(authSessionId) && Boolean(workspaceId);
   const { data: overview, error } = useCloudQueryState(
     cloudOperations.billing.getBillingOverview,
-    canQuery ? { workspaceId, ...(policyRefreshKey ? { policyRefreshKey } : {}) } : 'skip'
+    canQuery
+      ? { workspaceId, ...(policyRefreshKey ? { policyRefreshKey } : {}) }
+      : 'skip'
   );
   const nextBoundary =
     overview?.pricing.promo?.nextChangeAt ?? overview?.pricing.promo?.policy?.endsAt;

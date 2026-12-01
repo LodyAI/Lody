@@ -8,7 +8,10 @@ import {
   type IpcSendMap,
   type SendLocalSessionControlResult,
 } from '@lody/shared/electron-ipc';
-import { decodeExternalObject, formatBoundaryDecodeDiagnostic } from '@lody/shared/boundary-decode';
+import {
+  decodeExternalObject,
+  formatBoundaryDecodeDiagnostic,
+} from '@lody/shared/boundary-decode';
 import type { LocalSessionControlRequest, LocalSessionControlResponse } from '@lody/shared';
 import { LocalSessionControlResponseSchema } from '@lody/shared/message-schemas';
 import { recordClientLog } from './client-log';

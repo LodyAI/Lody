@@ -936,7 +936,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
 
   return (
-    <div className={cn(containerStyleProps.className, className)} style={containerStyleProps.style}>
+    <div
+      className={cn(containerStyleProps.className, className)}
+      style={containerStyleProps.style}
+    >
       <ScrollArea
         axis="horizontal"
         compact
