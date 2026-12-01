@@ -110,6 +110,7 @@ import {
   extractAskUserQuestionAnswersFromOutcome,
   parseAskUserQuestionPermissionMeta,
   SESSION_FILE_MAX_COUNT,
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
 } from '@lody/shared';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
 import { CommentReferenceCard } from './comment-reference-card';
@@ -5163,13 +5164,73 @@ const AgentWarningNoticeView = ({
   return <AgentWarningNoticeBody message={meta.message} source={meta.source} inTurn={inTurn} />;
 };
 
-/** Copy for the CLI's notice when a fresh local worktree's base differs from its remote. */
-function localWorktreeBaseNoticeCopy(
+/** Label and optional guidance for an `agent_warning` notice, by its source. */
+function agentWarningCopy(
   source: string | undefined,
   t: TFunction
-): { label: string; guidance: string } | null {
+): { label: string; guidance?: string } {
   switch (source) {
-    case 'localWorktreeBaseFromRemote':
+    case 'sessionCancelFailed':
+      return {
+        label: t('sessions.systemNotices.agentWarning.stopRequestFailed', 'Stop request failed'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.stopRequestFailedGuidance',
+          'The agent could not process the Stop request. Lody will keep trying to end the task.'
+        ),
+      };
+    case 'sessionStopTimedOut':
+      return {
+        label: t('sessions.systemNotices.agentWarning.stopTimedOut', 'Stopping took too long'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.stopTimedOutGuidance',
+          'The task has not stopped yet. Lody is trying to force it to end.'
+        ),
+      };
+    case 'sessionTerminationFailed':
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.stopTerminationFailed',
+          'Could not stop the task'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.stopTerminationFailedGuidance',
+          'The task may still be running. Try restarting Lody’s background service on this machine.'
+        ),
+      };
+    case 'nativeWorkInterrupted':
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.nativeWorkInterrupted',
+          'Background work was interrupted'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.nativeWorkInterruptedGuidance',
+          'The agent stopped before its background tasks finished, so their results may be missing.'
+        ),
+      };
+    case 'delegationChainResultsHeld':
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.delegationChainLimit',
+          'Delegation chain limit reached'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.delegationChainResultsHeldGuidance',
+          'Some delegated results were not handed to the agent automatically. They will be included with your next message.'
+        ),
+      };
+    case 'delegationChainDispatchRejected':
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.delegationChainLimit',
+          'Delegation chain limit reached'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.delegationChainDispatchRejectedGuidance',
+          'The agent could not delegate further from this turn. Send a new message to start a fresh chain.'
+        ),
+      };
+    case LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead:
       return {
         label: t(
           'sessions.systemNotices.agentWarning.localWorktreeBaseFromRemote',
@@ -5180,7 +5241,7 @@ function localWorktreeBaseNoticeCopy(
           'Your local branch was behind its remote, so this worktree starts from the remote version. Your local branch was not changed.'
         ),
       };
-    case 'localWorktreeBaseLocalAhead':
+    case LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead:
       return {
         label: t(
           'sessions.systemNotices.agentWarning.localWorktreeBaseLocalAhead',
@@ -5191,7 +5252,7 @@ function localWorktreeBaseNoticeCopy(
           'Your local branch has commits that are not on the remote yet, so this worktree starts from the local version.'
         ),
       };
-    case 'localWorktreeBaseDiverged':
+    case LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged:
       return {
         label: t(
           'sessions.systemNotices.agentWarning.localWorktreeBaseDiverged',
@@ -5202,7 +5263,7 @@ function localWorktreeBaseNoticeCopy(
           'Your local branch and its remote each have commits the other does not. This worktree starts from the local version; pull or rebase if you need the remote changes.'
         ),
       };
-    case 'localWorktreeBaseLocalUnused':
+    case LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused:
       return {
         label: t(
           'sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused',
@@ -5213,7 +5274,7 @@ function localWorktreeBaseNoticeCopy(
           'Your local branch of the same name has commits that are not on this remote branch, so they are not in this worktree.'
         ),
       };
-    case 'localWorktreeBaseFetchFailed':
+    case LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed:
       return {
         label: t(
           'sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed',
@@ -5225,7 +5286,7 @@ function localWorktreeBaseNoticeCopy(
         ),
       };
     default:
-      return null;
+      return { label: t('sessions.systemNotices.agentWarning.title', 'Agent warning') };
   }
 }
 
@@ -5249,63 +5310,7 @@ const AgentWarningNoticeBody = ({
   inTurn?: boolean;
 }) => {
   const { t } = useTranslation();
-  const localWorktreeBase = localWorktreeBaseNoticeCopy(source, t);
-  const label =
-    localWorktreeBase?.label ??
-    (source === 'sessionCancelFailed'
-      ? t('sessions.systemNotices.agentWarning.stopRequestFailed', 'Stop request failed')
-      : source === 'sessionStopTimedOut'
-        ? t('sessions.systemNotices.agentWarning.stopTimedOut', 'Stopping took too long')
-        : source === 'sessionTerminationFailed'
-          ? t(
-              'sessions.systemNotices.agentWarning.stopTerminationFailed',
-              'Could not stop the task'
-            )
-          : source === 'nativeWorkInterrupted'
-            ? t(
-                'sessions.systemNotices.agentWarning.nativeWorkInterrupted',
-                'Background work was interrupted'
-              )
-            : source === 'delegationChainResultsHeld' ||
-                source === 'delegationChainDispatchRejected'
-              ? t(
-                  'sessions.systemNotices.agentWarning.delegationChainLimit',
-                  'Delegation chain limit reached'
-                )
-              : t('sessions.systemNotices.agentWarning.title', 'Agent warning'));
-  const guidance =
-    localWorktreeBase?.guidance ??
-    (source === 'sessionCancelFailed'
-      ? t(
-          'sessions.systemNotices.agentWarning.stopRequestFailedGuidance',
-          'The agent could not process the Stop request. Lody will keep trying to end the task.'
-        )
-      : source === 'sessionStopTimedOut'
-        ? t(
-            'sessions.systemNotices.agentWarning.stopTimedOutGuidance',
-            'The task has not stopped yet. Lody is trying to force it to end.'
-          )
-        : source === 'sessionTerminationFailed'
-          ? t(
-              'sessions.systemNotices.agentWarning.stopTerminationFailedGuidance',
-              'The task may still be running. Try restarting Lody’s background service on this machine.'
-            )
-          : source === 'nativeWorkInterrupted'
-            ? t(
-                'sessions.systemNotices.agentWarning.nativeWorkInterruptedGuidance',
-                'The agent stopped before its background tasks finished, so their results may be missing.'
-              )
-            : source === 'delegationChainResultsHeld'
-              ? t(
-                  'sessions.systemNotices.agentWarning.delegationChainResultsHeldGuidance',
-                  'Some delegated results were not handed to the agent automatically. They will be included with your next message.'
-                )
-              : source === 'delegationChainDispatchRejected'
-                ? t(
-                    'sessions.systemNotices.agentWarning.delegationChainDispatchRejectedGuidance',
-                    'The agent could not delegate further from this turn. Send a new message to start a fresh chain.'
-                  )
-                : undefined);
+  const { label, guidance } = agentWarningCopy(source, t);
   return (
     <div
       {...stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented)}

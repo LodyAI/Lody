@@ -1,7 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { CSSProperties } from 'react';
-import type { SessionHistoryParsed, SessionId } from '@lody/shared';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  type SessionHistoryParsed,
+  type SessionId,
+} from '@lody/shared';
 
 import { MessageRowView } from '@/components/ai-gui/view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -191,7 +195,7 @@ export const LocalWorktreeBaseFromRemote: Story = {
   args: {
     message: warningMessage(
       'Local release is 3 commits behind origin/release. The worktree starts from origin/release.',
-      'localWorktreeBaseFromRemote'
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead
     ),
     sessionId,
   },
@@ -202,7 +206,7 @@ export const LocalWorktreeBaseLocalAhead: Story = {
   args: {
     message: warningMessage(
       'Local release is 2 commits ahead of origin/release. The worktree starts from local release.',
-      'localWorktreeBaseLocalAhead'
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead
     ),
     sessionId,
   },
@@ -213,7 +217,7 @@ export const LocalWorktreeBaseDiverged: Story = {
   args: {
     message: warningMessage(
       'Local release has 1 commit not on origin/release, which has 4 commits not on local. The worktree starts from local release.',
-      'localWorktreeBaseDiverged'
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged
     ),
     sessionId,
   },
@@ -224,7 +228,7 @@ export const LocalWorktreeBaseFetchFailed: Story = {
   args: {
     message: warningMessage(
       'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
-      'localWorktreeBaseFetchFailed'
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed
     ),
     sessionId,
   },
@@ -235,7 +239,7 @@ export const LocalWorktreeBaseLocalUnused: Story = {
   args: {
     message: warningMessage(
       'Local release has 2 commits not on origin/release. The worktree starts from origin/release as selected, without them.',
-      'localWorktreeBaseLocalUnused'
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused
     ),
     sessionId,
   },

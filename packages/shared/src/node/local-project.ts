@@ -643,7 +643,7 @@ export type LocalProjectWorktreeBaseRefresh =
   | { kind: 'diverged'; localRef: string; remoteRef: string; ahead: number; behind: number }
   | { kind: 'local-unused'; localRef: string; remoteRef: string; ahead: number };
 
-export type RefreshedLocalProjectWorktreeBase = {
+type RefreshedLocalProjectWorktreeBase = {
   base: ResolvedLocalProjectBranch;
   refresh: LocalProjectWorktreeBaseRefresh;
 };
@@ -673,23 +673,17 @@ function readLocalBranchUpstreamImpl(
       .trim()
       .split('\0');
     if (trackingRef) {
-      if (
-        !trackingRef.startsWith('refs/remotes/') ||
-        !remoteName ||
-        remoteName.startsWith('-') ||
-        !remoteBranchRef.startsWith('refs/heads/')
-      ) {
-        return null;
-      }
-      return { remoteName, remoteBranchRef, trackingRef };
+      return trackingRef.startsWith('refs/remotes/') &&
+        remoteName &&
+        remoteBranchRef.startsWith('refs/heads/')
+        ? { remoteName, remoteBranchRef, trackingRef }
+        : null;
     }
     // Pushed without `-u`: a same-named branch on exactly one remote is its remote.
     const candidates: WorktreeBaseRemote[] = [];
     for (const remote of yield* listGitRemotesImpl(rootPath)) {
       const candidateRef = `refs/remotes/${remote}/${branchName}`;
-      if (remote.startsWith('-') || !(yield* resolveCommitAtRefImpl(rootPath, candidateRef))) {
-        continue;
-      }
+      if (!(yield* resolveCommitAtRefImpl(rootPath, candidateRef))) continue;
       candidates.push({
         remoteName: remote,
         remoteBranchRef: `refs/heads/${branchName}`,
@@ -700,22 +694,41 @@ function readLocalBranchUpstreamImpl(
   });
 }
 
+function worktreeBaseRemoteImpl(
+  rootPath: string,
+  resolved: ResolvedLocalProjectBranch
+): Effect.Effect<WorktreeBaseRemote | null, LocalProjectError, NativeServices> {
+  const remote =
+    resolved.kind === 'remote'
+      ? Effect.succeed({
+          remoteName: resolved.remoteName,
+          remoteBranchRef: `refs/heads/${resolved.branchName}`,
+          trackingRef: resolved.refName,
+        })
+      : readLocalBranchUpstreamImpl(rootPath, resolved.branchName);
+  return Effect.map(remote, (found) => (found && !found.remoteName.startsWith('-') ? found : null));
+}
+
 function fetchWorktreeBaseRemoteImpl(
   rootPath: string,
-  remote: WorktreeBaseRemote,
-  timeoutMs: number
+  remote: WorktreeBaseRemote
 ): Effect.Effect<'fetched' | 'timeout' | 'git-error', LocalProjectError, NativeServices> {
   return runGitCommandImpl(
     rootPath,
     [
+      // No auto gc or submodule fetch; empty refmap so refspecs cannot move user branches.
+      '-c',
+      'gc.auto=0',
+      '-c',
+      'maintenance.auto=false',
       'fetch',
       '--no-tags',
-      // Empty refmap: configured fetch refspecs must not also force-move user branches.
+      '--no-recurse-submodules',
       '--refmap=',
       remote.remoteName,
       `+${remote.remoteBranchRef}:${remote.trackingRef}`,
     ],
-    { timeoutMs }
+    { timeoutMs: WORKTREE_BASE_FETCH_TIMEOUT_MS }
   ).pipe(
     Effect.map((result) => (result.status === 0 ? ('fetched' as const) : ('git-error' as const))),
     Effect.catchTag('CommandTimedOut', () => Effect.succeed('timeout' as const))
@@ -755,27 +768,15 @@ function countAheadBehindImpl(
  */
 function refreshLocalProjectWorktreeBaseAtRootPathImpl(
   rootPath: string,
-  resolved: ResolvedLocalProjectBranch,
-  options: { fetchTimeoutMs?: number } = {}
+  resolved: ResolvedLocalProjectBranch
 ): Effect.Effect<RefreshedLocalProjectWorktreeBase, LocalProjectError, NativeServices> {
   return Effect.gen(function* () {
     const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
     yield* assertGitRepositoryImpl(normalizedRootPath);
-    const timeoutMs = options.fetchTimeoutMs ?? WORKTREE_BASE_FETCH_TIMEOUT_MS;
-
-    const remote: WorktreeBaseRemote | null =
-      resolved.kind === 'remote'
-        ? resolved.remoteName.startsWith('-')
-          ? null
-          : {
-              remoteName: resolved.remoteName,
-              remoteBranchRef: `refs/heads/${resolved.branchName}`,
-              trackingRef: resolved.refName,
-            }
-        : yield* readLocalBranchUpstreamImpl(normalizedRootPath, resolved.branchName);
+    const remote = yield* worktreeBaseRemoteImpl(normalizedRootPath, resolved);
     if (!remote) return { base: resolved, refresh: { kind: 'no-upstream' } };
 
-    const fetched = yield* fetchWorktreeBaseRemoteImpl(normalizedRootPath, remote, timeoutMs);
+    const fetched = yield* fetchWorktreeBaseRemoteImpl(normalizedRootPath, remote);
     if (fetched !== 'fetched') {
       return {
         base: resolved,
@@ -817,15 +818,11 @@ function refreshLocalProjectWorktreeBaseAtRootPathImpl(
     if (ahead === 0 && behind === 0) return { base: resolved, refresh: { kind: 'current' } };
     const comparison = { localRef: resolved.refName, remoteRef: remote.trackingRef };
     if (ahead === 0) {
-      const remoteName = remote.remoteName;
       return {
-        base: {
-          kind: 'remote',
-          remoteName,
-          branchName: remote.trackingRef.slice(`refs/remotes/${remoteName}/`.length),
-          refName: remote.trackingRef,
-          commitHash: remoteCommit,
-        },
+        base: yield* resolveLocalProjectBranchRefAtRootPathImpl(
+          normalizedRootPath,
+          remote.trackingRef
+        ),
         refresh: { kind: 'remote-ahead', ...comparison, behind },
       };
     }

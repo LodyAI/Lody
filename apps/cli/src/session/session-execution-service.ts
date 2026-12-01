@@ -4580,7 +4580,7 @@ export class SessionExecutionService {
     // A fresh worktree starts from the newest of the selected branch and its
     // remote; a direct checkout and a restored worktree keep the local state.
     let resolvedBranch = selectedBranch;
-    if (project.useWorktree === true && options.refreshFromRemote) {
+    if (options.refreshFromRemote) {
       const refreshed = await localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(
         workdir,
         selectedBranch
