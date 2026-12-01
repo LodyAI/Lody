@@ -125,6 +125,12 @@ const commands = [
     load: async () => (await import('./github')).githubCommand,
   },
   {
+    name: 'git-identity',
+    description: 'Configure your Git commit identity for sessions in a workspace',
+    usage: '[options] [command]',
+    load: async () => (await import('./git-identity')).gitIdentityCommand,
+  },
+  {
     name: 'upgrade',
     description: 'Upgrade the lody CLI and restart a running daemon on the new version',
     usage: '[options]',

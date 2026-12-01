@@ -606,21 +606,31 @@ describe('Lody workspace cloud-port composition', () => {
           expect(readdirSync(directory)).toEqual([]);
         }
 
-        // Invoke Lody's production factory and the real SessionManager policy
-        // method: encrypted personal identity represents only this account.
+        // Invoke Lody's production factory and the real SessionManager resolution:
+        // Git commit identity follows WorkspaceFlock preferences (decoupled from GitHub
+        // Act as you), while encrypted GitHub credential policy stays owner-only.
         const sessions = runtime.sessionManagerFactory();
-        expect(await sessions.resolveGitIdentityOptions('user-1')).toEqual({
+        expect(await sessions.resolveGitIdentityOptions('user-1')).toMatchObject({
           preferMachineIdentity: true,
-          personalIdentityEnabled: true,
-          personalIdentity: undefined,
+          preference: { mode: 'account', overrideMyMachine: false },
         });
         expect(runtime.handlerConfig.cloudPort?.githubTokens).toBe(
           lody.options.cloudPort.githubTokens
         );
         if (contentMode === 'e2ee') {
           expect(lody.options.cloudPort.prAssociation).toBeNull();
+          const tokenManager = lody.options.cloudPort.githubTokens?.createTokenManager(
+            'synthetic-workspace' as WorkspaceId
+          );
+          expect(
+            await tokenManager?.getCredentialPolicy({
+              requesterUserId: 'another-user',
+              machineId: 'machine-1',
+            })
+          ).toEqual({ personalEnabled: false });
           expect(await sessions.resolveGitIdentityOptions('another-user')).toMatchObject({
-            personalIdentityEnabled: false,
+            preferMachineIdentity: false,
+            preference: { mode: 'account', overrideMyMachine: false },
           });
         } else {
           expect(lody.options.cloudPort.githubTokens).toBe(cloudPort.githubTokens);

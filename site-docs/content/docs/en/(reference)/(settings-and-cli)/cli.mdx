@@ -268,6 +268,26 @@ lody project list --help
 lody project delete --help
 ```
 
+## Configure Git commit identity
+
+Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Git commit identity**):
+
+```bash
+# Inspect your saved preference and effective identity in the current directory
+lody git-identity show --workspace my-team
+
+# Use your GitHub anonymous noreply email and always override local Git config on your own machines
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# Use a custom Git name and email (as fallback on your own machines, or always on shared machines)
+lody git-identity set --workspace my-team --mode custom --name "Alice Work" --email "alice@company.com" --no-override
+
+# Reset back to default (Lody account fallback; prefer machine/repo Git config on your own machines)
+lody git-identity reset --workspace my-team
+```
+
+On another member's or shared machine, Lody never inherits that machine's Git config and always applies your configured identity. Changes take effect for new sessions or restarted agents.
+
 ## Create and update Agent Roles
 
 CLI and MCP can propose a new Role or changes to a Role you own. The proposal appears

@@ -4,10 +4,14 @@ import { AGENT_ROLE_VERSION, type AgentRole } from '../src/agent-role';
 import type { AgentConfigId, AgentRoleId, MachineId, McpServerId } from '../src/ids';
 import {
   applyWorkspaceFlockRowEvents,
+  deleteWorkspaceMemberGitIdentityFromFlock,
   getProjectMcpDefaults,
+  getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
   listWorkspacePinSections,
+  readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
   readWorkspaceFlockRowsFromFlock,
   workspaceFlockKeys,
@@ -15,6 +19,11 @@ import {
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
+import {
+  buildGitHubNoreplyEmail,
+  resolveConfiguredLodyGitIdentity,
+  type MemberGitIdentityPreference,
+} from '../src/git-commit-identity';
 import { getProjectMcpKey, type WorkspaceMcpServerMeta } from '../src/workspace-mcp';
 import { splitMcpAuthentication, assertPublicMcpServer } from '../src/mcp-authentication';
 
@@ -238,5 +247,121 @@ describe('project MCP preferences', () => {
       { key: workspaceFlockKeys.projectMcpDefault(key) },
     ]);
     expect(getProjectMcpDefaults(deleted)[key]).toBeUndefined();
+  });
+});
+
+describe('member git commit identity preferences', () => {
+  it('stores per-member compact wire rows, isolates users, and rejects malformed custom rows', () => {
+    const flock = new FakeWorkspaceFlock();
+    const alicePref: MemberGitIdentityPreference = {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice Corp',
+      customEmail: 'alice@corp.example',
+      updatedAt: 100,
+    };
+    const bobPref: MemberGitIdentityPreference = {
+      mode: 'github_noreply',
+      overrideMyMachine: false,
+      updatedAt: 200,
+    };
+
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-alice', alicePref)).toBe(true);
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-alice', alicePref)).toBe(false);
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-bob', bobPref)).toBe(true);
+
+    // Compact wire format uses short keys and omits default false / unused fields.
+    expect(flock.rows.get(JSON.stringify(['gitId', 'user-alice']))?.value).toEqual({
+      m: 'c',
+      o: true,
+      n: 'Alice Corp',
+      e: 'alice@corp.example',
+      u: 100,
+    });
+    expect(flock.rows.get(JSON.stringify(['gitId', 'user-bob']))?.value).toEqual({
+      m: 'gh',
+      u: 200,
+    });
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-alice')).toEqual(alicePref);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-bob')).toEqual(bobPref);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-carol')).toBeUndefined();
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toEqual(alicePref);
+
+    // Invalid custom identity (control chars or missing email) is rejected without writing.
+    expect(
+      writeWorkspaceMemberGitIdentityToFlock(flock, 'user-carol', {
+        mode: 'custom',
+        overrideMyMachine: false,
+        customName: 'Carol\nInjected',
+        customEmail: 'carol@example.com',
+        updatedAt: 300,
+      })
+    ).toBe(false);
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-carol')).toBeUndefined();
+
+    // Deleting Alice's row leaves Bob's row intact.
+    expect(deleteWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBe(true);
+    expect(deleteWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBe(false);
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBeUndefined();
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-bob')).toEqual(bobPref);
+
+    // Incremental event updates apply cleanly.
+    const updatedRows = applyWorkspaceFlockRowEvents(rows, [
+      { key: workspaceFlockKeys.gitId('user-alice') },
+      {
+        key: workspaceFlockKeys.gitId('user-carol'),
+        value: { m: 'a', o: true, u: 400 },
+      },
+    ]);
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-alice')).toBeUndefined();
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-carol')).toEqual({
+      mode: 'account',
+      overrideMyMachine: true,
+      updatedAt: 400,
+    });
+  });
+
+  it('resolves account, github_noreply, custom, and missing-email fallback identities', () => {
+    expect(buildGitHubNoreplyEmail('4324', 'ada')).toBe('4324+ada@users.noreply.github.com');
+    expect(buildGitHubNoreplyEmail('not-a-num', 'ada')).toBeUndefined();
+
+    const profile = {
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      githubAccountId: '4324',
+      githubLogin: 'ada',
+    };
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'account' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      kind: 'account',
+    });
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'github_noreply' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'account' },
+        { ...profile, email: 'local@lody.local' }
+      )
+    ).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'custom', customName: 'Ada Work', customEmail: 'ada@work.example' },
+        profile
+      )
+    ).toEqual({
+      name: 'Ada Work',
+      email: 'ada@work.example',
+      kind: 'custom',
+    });
   });
 });

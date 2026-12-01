@@ -15,9 +15,11 @@ import {
 } from '@lody/shared';
 import {
   ProjectMcpDefaultWriteError,
+  deleteWorkspaceMemberGitIdentity,
   deleteWorkspacePinSection,
   putProjectMcpDefault,
   writeWorkspaceAgentRole,
+  writeWorkspaceMemberGitIdentity,
   writeWorkspacePinSection,
   type WorkspaceCatalogWriteDeps,
 } from '../src/lib/workspace-catalog-write';
@@ -260,5 +262,43 @@ describe('project default MCP writes', () => {
       putProjectMcpDefault(deps, localTarget, owner, [' '] as McpServerId[])
     ).rejects.toMatchObject({ code: 'invalid_selection' });
     expect(deps.writer.flockRowPut).not.toHaveBeenCalled();
+  });
+
+  it('writes and deletes per-member git identity rows in compact Flock wire format', async () => {
+    const flock = new Flock('catalog-write-git-id');
+    const repo = { openFlockDoc: async () => ({ flock, syncOnce: async () => {} }) };
+    const deps = {
+      workspaceId,
+      repo,
+      writer: createDirectWorkspaceWriter({ repo } as never),
+    } as unknown as WorkspaceCatalogWriteDeps;
+
+    await writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice Work',
+      customEmail: 'alice@corp.example',
+      updatedAt: 100,
+    });
+    expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toEqual({
+      m: 'c',
+      o: true,
+      n: 'Alice Work',
+      e: 'alice@corp.example',
+      u: 100,
+    });
+
+    await expect(
+      writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
+        mode: 'custom',
+        overrideMyMachine: false,
+        customName: 'Alice',
+        customEmail: 'not-an-email',
+        updatedAt: 200,
+      })
+    ).rejects.toThrow('Invalid Git commit identity preference');
+
+    await deleteWorkspaceMemberGitIdentity(deps, 'user-alice');
+    expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toBeUndefined();
   });
 });

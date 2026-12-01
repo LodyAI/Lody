@@ -246,6 +246,26 @@ lody project list --help
 lody project delete --help
 ```
 
+## 配置 Git 提交身份
+
+工作区内的每位成员都可以单独配置自己在该工作区会话中使用的 Git 提交身份（也可在 **设置 → 偏好设置 → Git 提交身份** 中配置）：
+
+```bash
+# 查看当前工作区的个人配置，以及当前目录下实际生效的提交身份与命中来源
+lody git-identity show --workspace my-team
+
+# 使用 GitHub 匿名邮箱，并在自己的机器上始终覆盖本机与仓库 Git 配置
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# 使用自定义姓名和邮箱（自己的机器默认优先本机配置、未配置时兜底；共享机器始终生效）
+lody git-identity set --workspace my-team --mode custom --name "Alice Work" --email "alice@company.com" --no-override
+
+# 重置为默认（默认优先本机 Git 配置，未配置时回退到 Lody 账户）
+lody git-identity reset --workspace my-team
+```
+
+在他人或团队共享机器上，Lody 绝不会继承目标机器的 Git 配置，始终使用你配置好的身份。修改后对新会话或重启后的 Agent 生效。
+
 ## 创建和更新 Agent 角色
 
 CLI 和 MCP 可以提出新建角色，或修改你拥有的角色。提案会显示在活跃会话的确认卡片中，

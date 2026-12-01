@@ -41,17 +41,27 @@ describe('SessionUserResolver', () => {
         preferMachineIdentity: true,
         machine: machineSource({ name: 'Local Owner', email: 'local@example.com' }),
       })
-    ).toEqual({ name: 'Local Owner', email: 'local@example.com', inject: false });
+    ).toEqual({
+      name: 'Local Owner',
+      email: 'local@example.com',
+      inject: false,
+      source: 'host_config',
+    });
     expect(
       resolveSessionGitIdentity(owner, {
         preferMachineIdentity: true,
         machine: machineSource({}),
       })
-    ).toEqual({ name: 'LodyAI', email: 'agent@lody.ai', inject: true });
+    ).toEqual({
+      name: 'LodyAI',
+      email: 'agent@lody.ai',
+      inject: true,
+      source: 'neutral_fallback',
+    });
     expect(query).not.toHaveBeenCalled();
   });
 
-  it('resolves an approved non-owner profile and never attributes it to the machine owner', async () => {
+  it('resolves a non-owner profile and never attributes it to the machine owner', async () => {
     const resolver = new SessionUserResolver(
       testLogger(),
       WORKSPACE_ID,
@@ -62,10 +72,14 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(guest, {
         preferMachineIdentity: false,
-        personalIdentityEnabled: true,
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
-    ).toEqual({ name: 'Guest', email: 'guest@example.com', inject: true });
+    ).toEqual({
+      name: 'Guest',
+      email: 'guest@example.com',
+      inject: true,
+      source: 'lody_account',
+    });
   });
 
   it('bounds a hung query to one minute, retries, and ignores late results', async () => {
@@ -89,10 +103,14 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(fallback, {
         preferMachineIdentity: false,
-        personalIdentityEnabled: true,
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
-    ).toEqual({ name: 'LodyAI', email: 'agent@lody.ai', inject: true });
+    ).toEqual({
+      name: 'LodyAI',
+      email: 'agent@lody.ai',
+      inject: true,
+      source: 'neutral_fallback',
+    });
     expect(vi.getTimerCount()).toBe(0);
     await expect(resolver.resolve('guest')).resolves.toEqual(fresh);
     finishOld({ id: 'guest', name: 'Old', email: 'old@example.com' });
