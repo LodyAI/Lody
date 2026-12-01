@@ -671,15 +671,31 @@ function readLocalBranchUpstreamImpl(
     const [trackingRef = '', remoteName = '', remoteBranchRef = ''] = result.stdout
       .trim()
       .split('\0');
-    if (
-      !trackingRef.startsWith('refs/remotes/') ||
-      !remoteName ||
-      remoteName.startsWith('-') ||
-      !remoteBranchRef.startsWith('refs/heads/')
-    ) {
-      return null;
+    if (trackingRef) {
+      if (
+        !trackingRef.startsWith('refs/remotes/') ||
+        !remoteName ||
+        remoteName.startsWith('-') ||
+        !remoteBranchRef.startsWith('refs/heads/')
+      ) {
+        return null;
+      }
+      return { remoteName, remoteBranchRef, trackingRef };
     }
-    return { remoteName, remoteBranchRef, trackingRef };
+    // Pushed without `-u`: a same-named branch on exactly one remote is its remote.
+    const candidates: WorktreeBaseRemote[] = [];
+    for (const remote of yield* listGitRemotesImpl(rootPath)) {
+      const candidateRef = `refs/remotes/${remote}/${branchName}`;
+      if (remote.startsWith('-') || !(yield* resolveCommitAtRefImpl(rootPath, candidateRef))) {
+        continue;
+      }
+      candidates.push({
+        remoteName: remote,
+        remoteBranchRef: `refs/heads/${branchName}`,
+        trackingRef: candidateRef,
+      });
+    }
+    return candidates.length === 1 ? candidates[0]! : null;
   });
 }
 
@@ -688,10 +704,16 @@ function fetchWorktreeBaseRemoteImpl(
   remote: WorktreeBaseRemote,
   timeoutMs: number
 ): Effect.Effect<'fetched' | 'timeout' | 'git-error', LocalProjectError, NativeServices> {
-  // Only this branch's remote-tracking ref is written; branches, checkout and tags stay put.
   return runGitCommandImpl(
     rootPath,
-    ['fetch', '--no-tags', remote.remoteName, `+${remote.remoteBranchRef}:${remote.trackingRef}`],
+    [
+      'fetch',
+      '--no-tags',
+      // Empty refmap: configured fetch refspecs must not also force-move user branches.
+      '--refmap=',
+      remote.remoteName,
+      `+${remote.remoteBranchRef}:${remote.trackingRef}`,
+    ],
     { timeoutMs }
   ).pipe(
     Effect.map((result) => (result.status === 0 ? ('fetched' as const) : ('git-error' as const))),

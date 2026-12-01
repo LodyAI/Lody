@@ -1243,12 +1243,59 @@ describe('local-project helpers', () => {
         refresh: { kind: 'current' },
       });
 
-      // A branch without an upstream has nothing to compare against.
+      // A local-only branch without an upstream has nothing to compare against.
       runGit(projectDir, ['branch', 'topic']);
       await expect(refreshWorktreeBase(projectDir, 'topic')).resolves.toMatchObject({
         base: { kind: 'local', refName: 'refs/heads/topic' },
         refresh: { kind: 'no-upstream' },
       });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'compares a branch pushed without an upstream against its same-named remote branch',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['checkout', '-b', 'release']);
+      runGit(projectDir, ['push', 'origin', 'release']);
+      runGit(projectDir, ['checkout', 'main']);
+      runGit(teammateDir, ['fetch', 'origin']);
+      runGit(teammateDir, ['checkout', 'release']);
+      const pushed = commitFile(teammateDir, 'teammate-release.txt');
+      runGit(teammateDir, ['push', 'origin', 'release']);
+
+      await expect(refreshWorktreeBase(projectDir, 'release')).resolves.toMatchObject({
+        base: { kind: 'remote', refName: 'refs/remotes/origin/release', commitHash: pushed },
+        refresh: { kind: 'remote-ahead', localRef: 'refs/heads/release', behind: 1 },
+      });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'never moves a user branch even when the configured refspec maps onto local branches',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['checkout', '-b', 'release', '--track', 'origin/main']);
+      const unpushed = commitFile(projectDir, 'unpushed.txt');
+      runGit(projectDir, ['checkout', 'main']);
+      runGit(projectDir, [
+        'config',
+        '--add',
+        'remote.origin.fetch',
+        '+refs/heads/main:refs/heads/release',
+      ]);
+      commitFile(teammateDir, 'teammate-main.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+
+      await expect(refreshWorktreeBase(projectDir, 'release')).resolves.toMatchObject({
+        base: { kind: 'local', refName: 'refs/heads/release', commitHash: unpushed },
+        refresh: { kind: 'diverged', ahead: 1, behind: 1 },
+      });
+      expect(runGit(projectDir, ['rev-parse', 'refs/heads/release'])).toBe(unpushed);
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
