@@ -121,6 +121,29 @@ lody daemon stop
 
 Daemon 的日志会写入 `~/.lody/logs`。如果你正在排查启动问题，可以先用 `lody daemon logs` 查看日志；如果希望直接在当前终端看到实时输出，可以临时使用 `lody start`。
 
+## 升级 CLI
+
+`lody upgrade` 会原地升级 CLI，并让正在运行的 daemon 切换到新版本：
+
+- 通过 npm、pnpm、Yarn、Bun 或 Volta 安装：用对应工具安装所在渠道（`latest`、`next` 或 `nightly`）的最新确切版本，
+  然后用升级后的 CLI、按 daemon 原来的启动参数重启它。Windows 上会先停止 daemon 再替换文件。
+  由旧版 Lody 启动的 daemon 没有记录启动参数，升级后请自己重启一次。
+- 在 macOS 或 Linux 上通过独立安装脚本安装：正在运行的 daemon 会在继续服务的同时下载并校验新版本，
+  等进行中的任务结束后再切换；新版本未能正常就绪时自动回滚。没有运行 daemon 时直接安装新版本。
+  Windows 上请重新运行 PowerShell 安装脚本。
+
+```bash
+lody upgrade                      # 当前渠道的最新版本
+lody upgrade --immediate          # 不等待进行中的任务结束
+lody upgrade --no-daemon          # 只升级 CLI
+lody upgrade --target-version 1.2.3 --allow-downgrade
+```
+
+npm 等安装切换渠道需要 `--channel <stable|next|nightly> --allow-channel-change`；独立安装则带 `--channel`
+重新运行安装脚本。桌面端内置的 CLI、`npx` 运行和项目本地安装不会被这条命令升级：请分别更新桌面端、运行
+`npx lody@latest`，或使用项目自己的包管理器。桌面端或前台 `lody start` 会保持原版本，直到你重启它。
+不带参数的 `lody daemon restart` 会沿用正在运行的 daemon 原来的启动参数。
+
 ## Workspace 命令
 
 当你需要精确的 workspace ID 或 slug 时，先用 workspace 命令查询。
