@@ -330,6 +330,7 @@ function TodayMobileDemoInner() {
   useEffect(() => {
     const created = new TodayEditorController(cache);
     created.mobile = true;
+    created.today = TODAY;
     created.workspaceId = 'demo-workspace';
     created.onOpenSession = () => {};
     created.onOpenMember = (next) => setMemberId(next);
