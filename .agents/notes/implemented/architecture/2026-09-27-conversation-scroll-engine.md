@@ -1165,7 +1165,9 @@ controller in both engines. On an iOS 26.5 iPhone 17 Pro simulator, a WKWebView
 shell running the previous production controller and compensation helper, driven by
 an XCUITest native fling, compensated a 300px to 200px shrink above the reader with
 one −100px write, after which native momentum moved 0px before `scrollend`. The same
-fling without the shrink continued 189px. The simulator rerun on this controller and
-physical-device momentum acceptance remain open.
+fling without the shrink continued 189px. With this controller the same shrink makes
+no momentum write; native momentum continues 182px (control 189px) on the upward
+fling and 219px (control 222px) toward older history, and the shift is absorbed with
+one write at `scrollend`. Physical-device momentum acceptance remains open.
 
 PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).
