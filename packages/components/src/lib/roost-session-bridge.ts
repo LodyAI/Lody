@@ -784,7 +784,7 @@ const createRoostSessionDataFactoryFromTransport =
           ) {
             throw new Error('Roost page bodies and directory disagree');
           }
-          turns.forEach((turn, index) => rememberBody(turn, page.startPosition + index));
+          turns.forEach((turn, index) => rememberBody(turn, (page.startPosition ?? 0) + index));
           if (!replacingSnapshot)
             await cached(() => cache.acceptPage(page, turns, revision, response.historyChange));
         } else if (query.kind === 'readTurn' || query.kind === 'readAt') {
@@ -1000,7 +1000,8 @@ const createRoostSessionDataFactoryFromTransport =
         else if (change?.kind === 'changed') for (const id of change.ids) bodies.delete(id);
         else if (change?.kind === 'structure') {
           for (const [id, entry] of bodies) {
-            if (entry.position === undefined || entry.position >= change.from) bodies.delete(id);
+            if (entry.position === undefined || entry.position >= (change.from ?? 0))
+              bodies.delete(id);
           }
         }
         if (requestRefresh) scheduleRefresh();
@@ -1073,7 +1074,7 @@ const createRoostSessionDataFactoryFromTransport =
             stored.head.revision >= Math.max(ownerRevision, observedHistoryRevision))
         ) {
           stored.turns.forEach((turn, index) =>
-            rememberBody(turn, stored.page.startPosition + index)
+            rememberBody(turn, (stored.page.startPosition ?? 0) + index)
           );
           if (ownerRevision === undefined) displayedCacheRevision = stored.head.revision;
           return { page: stored.page, directoryEpoch };
@@ -1118,19 +1119,24 @@ const createRoostSessionDataFactoryFromTransport =
           throw new Error('Roost cached page cursor needs rebasing');
         }
         const from = Math.max(0, before.end - query.limit);
-        const rows = page.rows.filter((row) => row.position >= from && row.position < before.end);
-        while (page.startPosition > from && page.cursor) {
+        const rows = page.rows.filter(
+          (row) => row.position !== undefined && row.position >= from && row.position < before.end
+        );
+        while ((page.startPosition ?? 0) > from && page.cursor) {
           response = await readOwner({
             kind: 'readOlderPage',
             cursor: page.cursor,
-            limit: Math.min(500, page.startPosition - from),
+            limit: Math.min(500, (page.startPosition ?? 0) - from),
           });
           page = validateDirectoryPage(response.result, 'Roost history page');
           if (response.historyRevision !== before.revision) {
             throw new Error('Roost cached page cursor needs rebasing');
           }
           rows.unshift(
-            ...page.rows.filter((row) => row.position >= from && row.position < before.end)
+            ...page.rows.filter(
+              (row) =>
+                row.position !== undefined && row.position >= from && row.position < before.end
+            )
           );
         }
         if (

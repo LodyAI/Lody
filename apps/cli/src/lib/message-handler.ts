@@ -9534,8 +9534,9 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
+              const startPosition = page.startPosition ?? 0;
               pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
+                await history.readRange(startPosition, startPosition + page.rows.length)
               ).map((read) => {
                 if (read.state !== 'ready') throw new Error('History page body is unavailable');
                 return read.turn as SessionHistoryInput;
@@ -9554,8 +9555,9 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
+              const startPosition = page.startPosition ?? 0;
               pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
+                await history.readRange(startPosition, startPosition + page.rows.length)
               ).map((read) => {
                 if (read.state !== 'ready') throw new Error('History page body is unavailable');
                 return read.turn as SessionHistoryInput;
@@ -9568,6 +9570,10 @@ export class MessageHandler {
           case 'readTurnOutput':
             result = await history.readTurnOutput(query.userTurnId);
             break;
+          default:
+            throw new Error(
+              `Unsupported session history read query: ${String((query as { kind?: unknown }).kind)}`
+            );
         }
         await backend.flushLocalWrites();
         const after = await history.getPublication();

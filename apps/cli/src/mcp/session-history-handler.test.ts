@@ -221,6 +221,136 @@ describe('MCP session_history production composition', () => {
       expect.objectContaining({ text: 'secon', truncated: true, originalChars: 18 }),
     ]);
   });
+
+  it('pages a real Roost backend backward and forward with cursor v2, byte-cap trim, and failure notices', async () => {
+    const [
+      { mkdtemp, rm },
+      { tmpdir },
+      { join },
+      { installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('node:fs/promises'),
+      import('node:os'),
+      import('node:path'),
+      import('../session/roost-node-session'),
+      import('../session/session-backend'),
+      import('../lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-mcp-roost-cursor-v2-'));
+    const roostSessionId = 'synthetic-roost-mcp' as SessionId;
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'history.db') });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(roostSessionId), {
+        id: roostSessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const doc = new SessionDocument(repo, roostSessionId, async () => {});
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(roostSessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+      const backend = await createSessionBackend(doc, { historyBackend: 'roost' });
+
+      await backend.appendHistoryTurn({
+        id: 'ru-0',
+        role: 'user',
+        status: 'failed',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'rn-0',
+        role: 'system',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'chat_failed',
+            meta: {
+              reason: 'acp_upstream_api_error',
+              message: "You've hit your 5-hour limit · resets 6am (UTC)",
+            },
+          },
+        ],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-1',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-2',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:03.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.flushLocalWrites();
+
+      const back1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        maxBytes: 128 * 1024,
+      });
+      expect(back1.items.map((item) => item.id)).toEqual(['ra-1', 'ra-2']);
+      expect(typeof back1.nextCursor).toBe('string');
+
+      const back2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        cursor: back1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(back2.items).toEqual([
+        expect.objectContaining({
+          id: 'ru-0',
+          isError: true,
+          errorReason: 'usage_limit',
+        }),
+      ]);
+      expect(back2.nextCursor).toBeUndefined();
+
+      const fwd1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd1.items.map((item) => item.id)).toEqual(['ru-0', 'ra-1']);
+      expect(fwd1.items[0]).toMatchObject({ isError: true, errorReason: 'usage_limit' });
+      expect(typeof fwd1.nextCursor).toBe('string');
+
+      const fwd2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        cursor: fwd1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd2.items.map((item) => item.id)).toEqual(['ra-2']);
+
+      await doc.destroy({ preserveStatus: true });
+    } finally {
+      await repo.destroy();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MCP session_history by turnId', () => {

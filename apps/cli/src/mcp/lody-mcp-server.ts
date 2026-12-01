@@ -2170,7 +2170,12 @@ const readLastTurnFailure = async (
     let assistantTurnId: string | undefined;
     const end = Math.min(directory.length, index + FAILURE_NOTICE_SCAN_ROWS);
     for (let next = index; next < end; next += 1) {
-      const read = await backend.history.readAt(directory[next]!.position);
+      const targetRow = directory[next]!;
+      const read = targetRow.turnId
+        ? await backend.history.readTurn(targetRow.turnId)
+        : targetRow.position !== undefined
+          ? await backend.history.readAt(targetRow.position)
+          : { state: 'missing' as const };
       if (read.state !== 'ready') continue;
       if (next > index && read.turn.role === 'user') break;
       if (read.turn.role === 'assistant' && read.turn.userTurnId === scalars.id)
@@ -2211,7 +2216,9 @@ const readSessionExecutionSnapshot = async (
     async (sessionDoc) => {
       const backend = await createSessionBackend(sessionDoc, session);
       const [directory, queue] = await Promise.all([
-        backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
+        backend.history.readLatestDirectoryPage
+          ? backend.history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS).then((page) => page.rows)
+          : backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
         backend.getMessageQueue(),
       ]);
       const activeTurnId = resolveActiveAssistantTurnId(directory.map((row) => row.scalars));
@@ -4620,8 +4627,12 @@ const listQueuedSessionInputs = async (
     machineId as MachineId,
     async (sessionDoc) => {
       const history = (await createSessionBackend(sessionDoc, session)).history;
-      const total = await history.count();
-      const rows = await history.readDirectory(Math.max(0, total - MAX_QUEUE_LIST_ROWS), total);
+      const rows = history.readLatestDirectoryPage
+        ? (await history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS)).rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - MAX_QUEUE_LIST_ROWS), total);
+          })();
       const queued = rows
         .map((row) => row.scalars)
         .filter(
