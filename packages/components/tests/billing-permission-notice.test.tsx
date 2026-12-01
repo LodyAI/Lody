@@ -107,6 +107,26 @@ describe('BillingSettingsView', () => {
       .find((text) => text === 'Free' || text === 'Plus' || text === 'Enterprise');
   }
 
+  it('offers a yearly switch during the first paid month after a gift ends', async () => {
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_1',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'month',
+        scheduleManaged: true,
+        autoRenewAfterGift: true,
+        giftEndsAt: Date.UTC(2020, 0, 1),
+      },
+    });
+    const button = Array.from(container!.querySelectorAll('button')).find(
+      (item) => item.textContent === 'Switch to yearly'
+    );
+    expect(button?.disabled).toBe(false);
+  });
+
   it('shows the activating Plus plan instead of falling back to Free after checkout', async () => {
     await renderView({ overview: freeOverview, paymentProcessing: true });
 
