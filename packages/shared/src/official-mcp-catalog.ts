@@ -39,7 +39,7 @@ export type OfficialMcpAuthentication = 'none' | 'oauth' | 'token';
 export type OfficialMcpLogoSource = 'simple-icons' | 'lobe-icons' | 'context7' | 'playwright-dev';
 
 export type OfficialMcpLogoShape =
-  | { kind: 'path'; d: string; fill: string }
+  | { kind: 'path'; d: string; fill: string; fillRule?: 'evenodd' }
   | { kind: 'rect'; width: string; height: string; rx: string; fill: string };
 
 export type OfficialMcpTemplate = {
@@ -47,7 +47,7 @@ export type OfficialMcpTemplate = {
   name: string;
   publisher: string;
   description: { en: string } & Partial<Record<OfficialMcpLocale, string>>;
-  category: 'documentation' | 'productivity' | 'development' | 'browser';
+  category: 'documentation' | 'search' | 'productivity' | 'development' | 'browser';
   transport: McpTransport;
   authentication: OfficialMcpAuthentication;
   /**
@@ -445,6 +445,140 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
           kind: 'path',
           fill: '#C04B41',
           d: 'M141.946 245.451L131.072 248.537C133.641 263.019 138.169 276.917 145.276 289.195C146.513 288.922 147.74 288.687 149 288.342C152.302 287.451 155.364 286.348 158.312 285.145C150.371 273.361 145.118 259.789 141.946 245.451ZM137.7 143.451C132.112 164.307 127.113 194.326 128.489 224.436C130.952 223.367 133.554 222.371 136.444 221.551L138.457 221.101C136.003 188.939 141.308 156.165 147.284 133.866C148.799 128.225 150.318 122.978 151.832 118.085C149.393 119.637 146.767 121.228 143.776 122.867C141.759 129.093 139.722 135.898 137.7 143.451Z',
+        },
+      ],
+    },
+  },
+  {
+    id: 'chrome-devtools',
+    name: 'Chrome DevTools',
+    publisher: 'Google',
+    description: {
+      en: 'Inspect, debug and profile pages in a local Chrome.',
+      zh_CN: '在本地 Chrome 中检查、调试和分析页面性能。',
+      zh_Hant: '在本機 Chrome 中檢查、除錯和分析頁面效能。',
+      ja: 'ローカルの Chrome でページを検査・デバッグ・プロファイル。',
+      ko: '로컬 Chrome에서 페이지를 검사·디버깅·프로파일링합니다.',
+      es: 'Inspecciona, depura y perfila páginas en un Chrome local.',
+      fr: 'Inspectez, déboguez et profilez des pages dans un Chrome local.',
+      ru: 'Проверка, отладка и профилирование страниц в локальном Chrome.',
+    },
+    category: 'browser',
+    transport: 'stdio',
+    authentication: 'none',
+    connection: {
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', 'chrome-devtools-mcp@latest'],
+    },
+    documentationUrl: 'https://github.com/ChromeDevTools/chrome-devtools-mcp',
+    packageName: 'chrome-devtools-mcp',
+    logo: {
+      source: 'simple-icons',
+      viewBox: '0 0 24 24',
+      shapes: [
+        {
+          kind: 'path',
+          fill: '#4285F4',
+          d: 'M12 0C8.21 0 4.831 1.757 2.632 4.501l3.953 6.848A5.454 5.454 0 0 1 12 6.545h10.691A12 12 0 0 0 12 0zM1.931 5.47A11.943 11.943 0 0 0 0 12c0 6.012 4.42 10.991 10.189 11.864l3.953-6.847a5.45 5.45 0 0 1-6.865-2.29zm13.342 2.166a5.446 5.446 0 0 1 1.45 7.09l.002.001h-.002l-5.344 9.257c.206.01.413.016.621.016 6.627 0 12-5.373 12-12 0-1.54-.29-3.011-.818-4.364zM12 16.364a4.364 4.364 0 1 1 0-8.728 4.364 4.364 0 0 1 0 8.728Z',
+        },
+      ],
+    },
+  },
+  {
+    id: 'exa',
+    name: 'Exa',
+    publisher: 'Exa',
+    description: {
+      en: 'Search the web and fetch page content for research.',
+      zh_CN: '搜索网页并抓取页面内容用于调研。',
+      zh_Hant: '搜尋網頁並擷取頁面內容用於研究。',
+      ja: 'Web を検索し、調査用にページ内容を取得。',
+      ko: '웹을 검색하고 조사용 페이지 내용을 가져옵니다.',
+      es: 'Busca en la web y obtiene el contenido de páginas para investigar.',
+      fr: 'Recherchez sur le web et récupérez le contenu des pages pour vos recherches.',
+      ru: 'Поиск в интернете и получение содержимого страниц для исследований.',
+    },
+    category: 'search',
+    transport: 'http',
+    authentication: 'none',
+    connection: { transport: 'http', url: 'https://mcp.exa.ai/mcp' },
+    documentationUrl: 'https://docs.exa.ai/reference/exa-mcp',
+    logo: {
+      source: 'lobe-icons',
+      viewBox: '0 0 24 24',
+      shapes: [
+        {
+          kind: 'path',
+          fill: '#1F40ED',
+          fillRule: 'evenodd',
+          d: 'M3 0h19v1.791L13.892 12 22 22.209V24H3V0zm9.62 10.348l6.589-8.557H6.03l6.59 8.557zM5.138 3.935v7.17h5.52l-5.52-7.17zm5.52 8.96h-5.52v7.17l5.52-7.17zM6.03 22.21l6.59-8.557 6.589 8.557H6.03z',
+        },
+      ],
+    },
+  },
+  {
+    id: 'stripe',
+    name: 'Stripe',
+    publisher: 'Stripe',
+    description: {
+      en: 'Work with Stripe customers, payments, products and docs.',
+      zh_CN: '处理 Stripe 的客户、支付、产品与文档。',
+      zh_Hant: '處理 Stripe 的客戶、付款、產品與文件。',
+      ja: 'Stripe の顧客・決済・商品・ドキュメントを扱います。',
+      ko: 'Stripe 고객, 결제, 상품, 문서를 다룹니다.',
+      es: 'Trabaja con clientes, pagos, productos y documentación de Stripe.',
+      fr: 'Gérez clients, paiements, produits et documentation Stripe.',
+      ru: 'Работа с клиентами, платежами, продуктами и документацией Stripe.',
+    },
+    category: 'development',
+    transport: 'http',
+    authentication: 'oauth',
+    connection: { transport: 'http', url: 'https://mcp.stripe.com', authentication: 'local' },
+    documentationUrl: 'https://docs.stripe.com/mcp',
+    logo: {
+      source: 'simple-icons',
+      viewBox: '0 0 24 24',
+      shapes: [
+        {
+          kind: 'path',
+          fill: '#635BFF',
+          d: 'M13.976 9.15c-2.172-.806-3.356-1.426-3.356-2.409 0-.831.683-1.305 1.901-1.305 2.227 0 4.515.858 6.09 1.631l.89-5.494C18.252.975 15.697 0 12.165 0 9.667 0 7.589.654 6.104 1.872 4.56 3.147 3.757 4.992 3.757 7.218c0 4.039 2.467 5.76 6.476 7.219 2.585.92 3.445 1.574 3.445 2.583 0 .98-.84 1.545-2.354 1.545-1.875 0-4.965-.921-6.99-2.109l-.9 5.555C5.175 22.99 8.385 24 11.714 24c2.641 0 4.843-.624 6.328-1.813 1.664-1.305 2.525-3.236 2.525-5.732 0-4.128-2.524-5.851-6.594-7.305h.003z',
+        },
+      ],
+    },
+  },
+  {
+    id: 'posthog',
+    name: 'PostHog',
+    publisher: 'PostHog',
+    description: {
+      en: 'Query PostHog analytics, feature flags, experiments and errors.',
+      zh_CN: '查询 PostHog 的分析数据、功能开关、实验与错误。',
+      zh_Hant: '查詢 PostHog 的分析資料、功能開關、實驗與錯誤。',
+      ja: 'PostHog の分析・フィーチャーフラグ・実験・エラーを照会。',
+      ko: 'PostHog 분석, 기능 플래그, 실험, 오류를 조회합니다.',
+      es: 'Consulta analíticas, feature flags, experimentos y errores de PostHog.',
+      fr: 'Interrogez analyses, feature flags, expériences et erreurs PostHog.',
+      ru: 'Запросы к аналитике, фича-флагам, экспериментам и ошибкам PostHog.',
+    },
+    category: 'development',
+    transport: 'http',
+    authentication: 'oauth',
+    connection: {
+      transport: 'http',
+      url: 'https://mcp.posthog.com/mcp',
+      authentication: 'local',
+    },
+    documentationUrl: 'https://posthog.com/docs/model-context-protocol',
+    logo: {
+      source: 'simple-icons',
+      viewBox: '0 0 24 24',
+      shapes: [
+        {
+          kind: 'path',
+          fill: 'currentColor',
+          d: 'M9.854 14.5 5 9.647.854 5.5A.5.5 0 0 0 0 5.854V8.44a.5.5 0 0 0 .146.353L5 13.647l.147.146L9.854 18.5l.146.147v-.049c.065.03.134.049.207.049h2.586a.5.5 0 0 0 .353-.854L9.854 14.5zm0-5-4-4a.487.487 0 0 0-.409-.144.515.515 0 0 0-.356.21.493.493 0 0 0-.089.288V8.44a.5.5 0 0 0 .147.353l9 9a.5.5 0 0 0 .853-.354v-2.585a.5.5 0 0 0-.146-.354l-5-5zm1-4a.5.5 0 0 0-.854.354V8.44a.5.5 0 0 0 .147.353l4 4a.5.5 0 0 0 .853-.354V9.854a.5.5 0 0 0-.146-.354l-4-4zm12.647 11.515a3.863 3.863 0 0 1-2.232-1.1l-4.708-4.707a.5.5 0 0 0-.854.354v6.585a.5.5 0 0 0 .5.5H23.5a.5.5 0 0 0 .5-.5v-.6c0-.276-.225-.497-.499-.532zm-5.394.032a.8.8 0 1 1 0-1.6.8.8 0 0 1 0 1.6zM.854 15.5a.5.5 0 0 0-.854.354v2.293a.5.5 0 0 0 .5.5h2.293c.222 0 .39-.135.462-.309a.493.493 0 0 0-.109-.545L.854 15.501zM5 14.647.854 10.5a.5.5 0 0 0-.854.353v2.586a.5.5 0 0 0 .146.353L4.854 18.5l.146.147h2.793a.5.5 0 0 0 .353-.854L5 14.647z',
         },
       ],
     },

@@ -129,6 +129,6 @@ sharing remain outside this implementation. Template, paste and readiness behavi
 by [service](../../../../apps/cli/src/mcp/authentication/service.test.ts),
 [CLI](../../../../apps/cli/src/commands/mcp-auth.test.ts),
 [Flock](../../../../packages/shared/tests/machine-flock.test.ts) and Settings tests; live
-provider consent for the ten templates is unverified.
+provider consent for the official templates is unverified.
 
 PR: [#1938](https://github.com/LodyAI/Lody/pull/1938).

@@ -95,6 +95,6 @@ Slim 真实账户同意、认证调用、生产 token 持久化和各系统凭�
 管理其他机器的回调或凭证、服务方撤销和凭证分享仍不在本次实现范围内。模板、粘贴回调与就绪状态由
 [服务](../../../../apps/cli/src/mcp/authentication/service.test.ts)、
 [CLI](../../../../apps/cli/src/commands/mcp-auth.test.ts)、
-[Flock](../../../../packages/shared/tests/machine-flock.test.ts) 和设置页测试覆盖；十个模板的真实服务方授权未经验证。
+[Flock](../../../../packages/shared/tests/machine-flock.test.ts) 和设置页测试覆盖；官方模板的真实服务方授权未经验证。
 
 PR：[#1938](https://github.com/LodyAI/Lody/pull/1938)。

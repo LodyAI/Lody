@@ -73,7 +73,7 @@ export function OfficialMcpIcon({
               fill={shape.fill}
             />
           ) : (
-            <path key={index} d={shape.d} fill={shape.fill} />
+            <path key={index} d={shape.d} fill={shape.fill} fillRule={shape.fillRule} />
           )
         )}
       </svg>
