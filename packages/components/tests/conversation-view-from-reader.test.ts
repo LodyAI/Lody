@@ -155,11 +155,20 @@ it.each(['complete', 'prompt-only', 'absent'] as const)(
         resolveSessionAcpRuntimeConfig(complete, [], runtime)
       );
 
+      const modelUpdated = new Promise<void>((resolve) => {
+        const unsubscribe = view.subscribe(() => {
+          const current = collectConversationConfigSources(view, 4);
+          if (resolveSessionConversationConfig(current).modelId === 'updated-model') {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
       data.writer.updateEntry('u-2', (entry) => ({
         ...entry,
         inputConfig: { ...entry.inputConfig, modelId: 'updated-model', mcpServerIds: [] },
       }));
-      await flushReaderChanges();
+      await modelUpdated;
       const updated = collectConversationConfigSources(view, 4);
       expect(updated).not.toBe(sources);
       expect(resolveSessionConversationConfig(updated)).toEqual(
