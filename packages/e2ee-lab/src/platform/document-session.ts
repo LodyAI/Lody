@@ -58,7 +58,8 @@ const error = (code: LabContentError['code'], cause?: unknown) =>
  * failures retain an active, retryable document. Recovery reloads its durable native
  * state and replays encrypted history from -1. Snapshot publication is explicit. */
 export function makeLabDocumentSession<TVersion extends JsonObject>(
-  input: Parameters<typeof makeStreamsUpdateBinding>[0] & {
+  input: Omit<Parameters<typeof makeStreamsUpdateBinding>[0], 'model'> & {
+    readonly model: 'loro' | 'flock';
     readonly binding?: import('effect').Effect.Success<ReturnType<typeof makeStreamsUpdateBinding>>;
     readonly path: string;
     readonly mode: 'create' | 'open';

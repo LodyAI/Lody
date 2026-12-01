@@ -33,6 +33,12 @@ export {
   SessionRunConfigValidationError,
 } from './session-catalog-read';
 import {
+  formatDidYouMeanSuffix,
+  resolveMcpAgentConfigSelection,
+  resolveMcpLocalProjectSelection,
+  resolveMcpMachineSelection,
+} from '@/mcp/entity-selector';
+import {
   MachineOfflineError,
   readMachinePresence,
   type MachinePresence,
@@ -123,6 +129,7 @@ import {
   type AgentRoleId,
   type LocalProjectGitState,
   type LocalProjectId,
+  type LocalProjectMeta,
   type MachineId,
   type MachineMeta,
   type ProjectRef,
@@ -534,25 +541,23 @@ function selectUniqueAgentConfigByIdOrName(
     throw new Error('Missing agent config selector.');
   }
 
-  const idMatch = configs.find((config) => config.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-
-  const nameMatches = configs.filter(
-    (config) => normalizeCliValue(config.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpAgentConfigSelection(normalizedSelector, configs);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
       `Agent config selector is ambiguous: ${normalizedSelector}. Use an id instead. Candidates: ${formatAgentConfigCandidates(configs)}`
     );
   }
 
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    configs.map((config) => ({ id: config.id, name: config.name }))
+  );
   throw new Error(
-    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}`
+    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}${hints}`
   );
 }
 
@@ -3123,23 +3128,22 @@ function selectUniqueMachineByIdOrName(machines: MachineMeta[], selector: string
   if (!normalizedSelector) {
     throw new Error('Missing machine selector.');
   }
-  const idMatch = machines.find((machine) => machine.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-  const nameMatches = machines.filter(
-    (machine) => normalizeCliValue(machine.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpMachineSelection(normalizedSelector, machines);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
-      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(nameMatches)}`
+      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(machines)}`
     );
   }
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    machines.map((machine) => ({ id: machine.id, name: machine.name }))
+  );
   throw new Error(
-    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}`
+    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}${hints}`
   );
 }
 
@@ -3278,6 +3282,26 @@ async function resolveTargetMachineForCreate(args: {
   if (machines.length === 0) {
     throw new Error('No machines are registered in this workspace.');
   }
+  const parent = args.parentSessionId
+    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
+    : undefined;
+  const effectiveSelector =
+    normalizeCliValue(args.machineSelector) ??
+    parent?.machineId ??
+    normalizeCliValue(args.defaultMachineId) ??
+    args.auth.machineId;
+  const exactMachine = machines.find((machine) => machine.id === effectiveSelector);
+  if (exactMachine && (!parent || exactMachine.id === parent.machineId)) {
+    const exactAccess = await readResolvedSessionMachineAccess({
+      auth: args.auth,
+      workspaceId: args.workspaceId,
+      machineId: exactMachine.id,
+      requester: args.requester,
+    });
+    if (exactAccess.allowed) {
+      return exactMachine;
+    }
+  }
   const authorizedMachines = await listAuthorizedMachineMetasForCreate({
     auth: args.auth,
     workspaceId: args.workspaceId,
@@ -3287,9 +3311,6 @@ async function resolveTargetMachineForCreate(args: {
   if (authorizedMachines.length === 0) {
     throw new Error('No authorized machines are available in this workspace.');
   }
-  const parent = args.parentSessionId
-    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
-    : undefined;
   return selectTargetMachineForCreate({
     authorizedMachines,
     authMachineId: args.auth.machineId,
@@ -3310,7 +3331,9 @@ async function listAgentConfigsForMachine(
     [machineId],
     'session.agent-configs'
   );
-  const configs = await listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+  const configs = (await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+    (config) => config.machineId === machineId
+  );
   configs.sort((left, right) => {
     const nameCompare = left.name.localeCompare(right.name);
     if (nameCompare !== 0) {
@@ -3369,11 +3392,14 @@ async function resolveAgentConfigForCreate(args: {
   );
   const selector =
     normalizeCliValue(args.selector) ?? normalizeCliValue(process.env.LODY_AGENT_CONFIG_ID);
-  const isSelectorMissing =
-    Boolean(selector) &&
-    !configs.some(
-      (config) => config.id === selector || normalizeCliValue(config.name) === selector
-    );
+  const matchesConfigSelector = (candidates: readonly AgentConfigMeta[], raw: string): boolean => {
+    try {
+      return resolveMcpAgentConfigSelection(raw, candidates) !== undefined;
+    } catch {
+      return true;
+    }
+  };
+  const isSelectorMissing = Boolean(selector) && !matchesConfigSelector(configs, selector!);
   if (configs.length === 0 || isSelectorMissing) {
     const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
       args.manager,
@@ -3385,7 +3411,9 @@ async function resolveAgentConfigForCreate(args: {
     freshness = confirmedMiss.freshness;
     if (confirmedMiss.retried) {
       configs = sortAgentConfigsForCreate(
-        await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        (
+          await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        ).filter((config) => config.machineId === args.machineId)
       );
     }
   }
@@ -3397,11 +3425,7 @@ async function resolveAgentConfigForCreate(args: {
     throw new Error(`No agent config exists on machine ${args.machineId}.`);
   }
   if (selector) {
-    if (
-      !configs.some(
-        (config) => config.id === selector || normalizeCliValue(config.name) === selector
-      )
-    ) {
+    if (!matchesConfigSelector(configs, selector)) {
       assertMachineFlockCacheSufficient(
         freshness,
         `Agent config is absent from the local replica: ${selector}.`,
@@ -3598,10 +3622,17 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   let localProjects = Object.values(
     await readMachineLocalProjects(manager.repo, workspaceId, machineId)
   );
-  if (
-    localProjects.length === 0 ||
-    selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0
-  ) {
+  const matchesProject = (cands: LocalProjectMeta[], raw: string): boolean => {
+    try {
+      return (
+        resolveMcpLocalProjectSelection(raw, cands, selectLocalProjectsBySelector(cands, raw)) !==
+        undefined
+      );
+    } catch {
+      return true;
+    }
+  };
+  if (!localProjects.length || !matchesProject(localProjects, normalizedSelector)) {
     const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
       manager,
       workspaceId,
@@ -3616,7 +3647,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       );
     }
   }
-  if (localProjects.length === 0) {
+  if (!localProjects.length) {
     assertMachineFlockCacheSufficient(freshness, 'Local project catalog is unavailable.', {
       kind: 'project',
       id: normalizedSelector,
@@ -3630,30 +3661,35 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     localProjects,
     requester,
   });
-  if (authorizedLocalProjects.length === 0) {
+  if (!authorizedLocalProjects.length)
     throw new Error('No authorized local projects are available on the target machine.');
+  let project: LocalProjectMeta | undefined;
+  try {
+    project = resolveMcpLocalProjectSelection(
+      normalizedSelector,
+      authorizedLocalProjects,
+      selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector)
+    );
+  } catch {
+    throw new Error(
+      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
+    );
   }
-  const matches = selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector);
-  if (matches.length === 0) {
-    if (selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0) {
+  if (!project) {
+    if (!matchesProject(localProjects, normalizedSelector))
       assertMachineFlockCacheSufficient(
         freshness,
         `Local project is absent from the local replica: ${normalizedSelector}.`,
         { kind: 'project', id: normalizedSelector }
       );
-    }
+    const hints = formatDidYouMeanSuffix(
+      normalizedSelector,
+      authorizedLocalProjects.map((e) => ({ id: e.id, name: e.name, rootPath: e.rootPath }))
+    );
     throw new Error(
-      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects
-        .map((project) => `${project.name} (${project.id})`)
-        .join(', ')}`
+      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  if (matches.length > 1) {
-    throw new Error(
-      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
-    );
-  }
-  const project = matches[0]!;
   const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
     auth,
     workspaceId,
@@ -3882,6 +3918,11 @@ export async function validateSessionCreateOptions(args: {
    * Operation is accepted, instead of failing after the target ids are fixed.
    */
   dispatchConfig?: ResolvedTurnDispatchConfig;
+  onResolvedTargets?: (targets: {
+    machineId: MachineId;
+    agentConfigId: AgentConfigMeta['id'];
+    localProjectId?: LocalProjectId;
+  }) => void;
 }): Promise<ResolvedTurnDispatchConfig> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -3889,6 +3930,13 @@ export async function validateSessionCreateOptions(args: {
     args.options.delegatedRequester
   );
   const resolved = await resolveCreateContext({ ...args, requester });
+  args.onResolvedTargets?.({
+    machineId: resolved.targetMachine.id,
+    agentConfigId: resolved.agentConfig.id,
+    ...(resolved.project?.kind === 'local'
+      ? { localProjectId: resolved.project.localProjectId }
+      : {}),
+  });
   return await resolveEffectiveSessionCreateDispatchConfig({
     manager: args.manager,
     workspaceId: args.workspace.id as WorkspaceId,

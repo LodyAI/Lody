@@ -92,7 +92,7 @@ Parent instructions apply. Background: [README.md](README.md).
   contain no canonical prompt or assistant output. See
   [discovery Spec](../../../../specs/resource-discovery.md).
 
-- Use stable machine/session/agent-config ids and strict, narrow input schemas.
+- Canonicalize entity selectors to stable IDs before accepting an Operation, failing closed with `Did you mean` candidates restricted to `canReadAgentRole` and authorized Sessions/Machines ([selector resolution](README.md#entity-selector-resolution)); keep strict, narrow input schemas.
   Create/chat require caller-chosen Operation ids. Create persists before availability checks;
   transient post-accept failure returns the active fixed target for daemon replay.
   `session_create({ operationId, resume: true })` recovers without a prompt. Deliver completion

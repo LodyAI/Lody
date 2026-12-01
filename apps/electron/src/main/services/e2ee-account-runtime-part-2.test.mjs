@@ -1228,6 +1228,49 @@ void test('remote commands use workspace custody and never create an account con
   assert.ok(!(await readdir(join(directory, 'e2ee-bootstrap', roots[0]))).includes('control'))
 })
 
+void test('beginRemoteMachinePairing fails with e2ee_unavailable when deployment or ingress endpoints are missing or invalid', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'first')
+  const sender = Object.assign(new EventEmitter(), {
+    id: 23,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  for (const env of [
+    {},
+    { VITE_CONVEX_DEPLOY_URL: 'not-a-url', VITE_SERVER_URL: 'https://edge.synthetic.test' },
+    {
+      VITE_CONVEX_DEPLOY_URL: 'https://cloud.synthetic.test',
+      VITE_SERVER_URL: 'http://edge.synthetic.test'
+    }
+  ]) {
+    const { E2eeIpc } = await load(
+      '../ipc/services/e2ee-ipc.ts',
+      {
+        '../ipc-service-deps': { getIpcServiceDeps: () => ({}) },
+        '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+        'electron-ipc-decorator': {
+          IpcMethod: () => (_target, _name, descriptor) => descriptor,
+          getIpcContext: () => ({ event: { sender } })
+        },
+        '../../platform': { isLocalPlatform: () => false },
+        '../../services/e2ee-bootstrap.mjs': {},
+        '../../services/e2ee-account-runtime': {
+          ...api,
+          desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+        },
+        '../assert-sender': { assertProductWindowSender: () => {} }
+      },
+      globalThis.console,
+      env
+    )
+    const ipc = new E2eeIpc()
+    await ipc.open('first')
+    await assert.rejects(ipc.beginRemoteMachinePairing('first'), /^Error: e2ee_unavailable$/)
+    await ipc.close('first')
+  }
+})
+
 void test('member invitation retains its original native namespace across a delayed cloud call', async () => {
   const f = await memberIpcFixture()
   f.holdCloud()

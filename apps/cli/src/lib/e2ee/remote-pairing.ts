@@ -6,6 +6,7 @@ import {
   RemoteMachineStatusSchema,
   remoteMachineOfferBytes,
   remoteMachineSummary,
+  type RemoteMachineOffer,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseSchema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
@@ -134,9 +135,14 @@ const retryBounded = <A>(
 export function decodeRemoteMachineOffer(encoded: string) {
   if (encoded.length > 32768 || !/^[A-Za-z0-9_-]+$/.test(encoded))
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
-  const offer = RemoteMachineOfferSchema.parse(
-    JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
-  );
+  let offer: RemoteMachineOffer;
+  try {
+    offer = RemoteMachineOfferSchema.parse(
+      JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+    );
+  } catch (cause) {
+    throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command', cause });
+  }
   if (
     Result.isFailure(
       verifySignature(
@@ -293,6 +299,7 @@ export async function pairRemoteMachineLegacy(options: {
                   signingPublicKey: material.signingPublicKey,
                   machineId: options.machineId,
                   deploymentUrl: offer.deploymentUrl,
+                  ingressUrl: offer.ingressUrl,
                 },
                 options.keyring
               ),

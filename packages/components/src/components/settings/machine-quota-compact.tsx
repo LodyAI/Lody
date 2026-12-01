@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next';
 import type { MachineViewMeta } from '@lody/shared';
 import {
   CODEX_SPARK_LIMIT_ID,
-  isAntigravityQuotaDisabledEntryType,
   normalizePersistedRateLimit,
   parseRateLimitEntryKey,
 } from '@lody/shared';
@@ -42,7 +41,6 @@ export function MachineQuotaCompact({ raceLimits, filterCliType }: MachineQuotaC
       Object.entries(raceLimits ?? {})
         .flatMap(([rawKey, value]) => {
           const parsed = parseRateLimitEntryKey(rawKey);
-          if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) return [];
           const limits = normalizePersistedRateLimit(parsed.cliType, parsed.limitId, value);
           return limits
             ? [

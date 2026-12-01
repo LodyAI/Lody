@@ -2661,4 +2661,364 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       )
     ).rejects.toThrow('Session tool requires an active Turn');
   });
+
+  it('resolves driving and earlier Turn mention spans, Role/Machine names, short prefixes, and safe Did-you-mean hints', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'member',
+    });
+    for (const m of ['syncMetaOrThrow', 'syncFlockDocOrThrow', 'syncDocOrThrow'] as const)
+      vi.spyOn(manager, m).mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+
+    const rem = '9a8b7c6d-2222-4333-8444-555566667777' as MachineId;
+    const den = 'deadbeef-9999-4999-8999-999999999999' as MachineId;
+    await manager.repo.upsertDocMeta(getMachineRoomId(rem), {
+      id: rem,
+      name: 'Linux Studio',
+      ownerUserId,
+    });
+    await manager.repo.upsertDocMeta(getMachineRoomId(den), {
+      id: den,
+      name: 'Secret Server',
+      ownerUserId: 'other',
+    });
+    await persistRemoteCatalogReceipt();
+    const allow = async (a?: { machineId?: string }) =>
+      a?.machineId !== den
+        ? ({ allowed: true } as const)
+        : ({ allowed: false, reason: 'not_visible' } as const);
+    vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockImplementation(allow);
+    vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockImplementation(
+      async (r) => r.machineId !== den && r.localProjectId !== 'unshared-local-proj'
+    );
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (ref, args) => {
+      if (getFunctionName(ref) !== 'machines:canDelegateMachineUseFromCliToken')
+        throw new Error(`Unexpected: ${getFunctionName(ref)}`);
+      return allow(args);
+    });
+
+    const cfgD = await manager.createAgentConfig('builtin', 'codex', machineId, 'Daemon');
+    const cfgL = await manager.createAgentConfig('builtin', 'codex', rem, 'Linux');
+    const cap = {
+      cliType: 'builtin' as const,
+      agentType: 'codex' as const,
+      fetchedAt: 1,
+      modes: [{ id: 'code', name: 'Code' }],
+      models: [{ modelId: 'gpt-5', name: 'GPT-5' }],
+    };
+    for (const [m, c] of [
+      [machineId, cfgD],
+      [rem, cfgL],
+    ] as const)
+      writeMachineFlockRowToFlock(
+        (await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, m))).flock,
+        { key: machineFlockKeys.acpCapability(c), value: cap }
+      );
+
+    const multiRoleId = '88442211-aaaa-4bbb-8ccc-112233445566' as AgentRoleId;
+    const privateOtherRoleId = '88442211-aaaa-4bbb-8ccc-112233445567' as AgentRoleId;
+    const wsFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const rc = { modeId: 'code', modelId: 'gpt-5' };
+    const rb = {
+      v: 1 as const,
+      machineId,
+      agentConfigId: cfgD,
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      ...rb,
+      id: multiRoleId,
+      ownerUserId: 'synthetic-collaborator',
+      visibility: 'workspace',
+      name: 'Code Reviewer',
+      runConfig: rc,
+      additionalTargets: [
+        { machineId: rem, agentConfigId: cfgL, runConfig: rc, alias: 'Reviewer-Linux' },
+      ],
+    });
+    writeWorkspaceAgentRoleToFlock(wsFlock.flock, {
+      ...rb,
+      id: privateOtherRoleId,
+      ownerUserId: 'other',
+      visibility: 'private',
+      name: 'Hidden Private Role',
+      runConfig: {},
+    });
+
+    const chosenId = '480dd67d-1111-4111-8111-111111111111' as SessionId;
+    const earlierId = '66554433-3333-4333-8333-333333333333' as SessionId;
+    const seed = async (
+      id: string,
+      title: string,
+      userId: string,
+      host: MachineId,
+      proj?: string
+    ) => {
+      const sid = id as SessionId;
+      const project = proj
+        ? { kind: 'local' as const, localProjectId: proj as LocalProjectId }
+        : undefined;
+      await manager.repo.upsertDocMeta(getSessionRoomId(sid), {
+        id: sid,
+        userId,
+        machineId: host,
+        cliType: 'builtin',
+        agentType: 'codex',
+        title,
+        ...(project ? { project } : {}),
+        status: SessionStatusFactory.idle(),
+        createdAt: 10,
+      });
+      await (
+        await createSessionBackend(await manager.getOrCreateSessionDoc(sid))
+      ).appendHistoryTurn({
+        id: `s-${sid}`,
+        role: 'assistant',
+        timestamp: '2026-11-28T00:00:00.000Z',
+        items: [{ type: 'text', text: sid }],
+        fileDiff: [],
+        finished: true,
+      });
+    };
+    await seed(chosenId, 'Design Sync', 'synthetic-collaborator', machineId);
+    await seed(
+      '77777777-2222-4222-8222-222222222222',
+      'Design Sync',
+      'synthetic-collaborator',
+      machineId
+    );
+    await seed(earlierId, 'Earlier Spec', 'synthetic-collaborator', machineId);
+    await seed('480dd67d-1111-4111-8111-111111111119', 'Confidential Chat', 'other', den);
+    await seed(
+      'shpriv77-aaaa-4111-8111-111111111111',
+      'Unshared Proj Alpha',
+      ownerUserId,
+      machineId,
+      'unshared-local-proj'
+    );
+
+    const caller = await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId));
+    const earlierLink = `[@Earlier Spec](lody://session/${earlierId}?workspace=${workspaceId})`;
+    const chosenLink = `[@Design Sync](lody://session/${chosenId}?workspace=${workspaceId})`;
+    const rolePrompt = `[Agent Role: Code Reviewer (agentRoleId: ${multiRoleId}, agentRoleMachineId: ${machineId})]`;
+    const drivingText = `Read ${chosenLink} and run ${rolePrompt}`;
+    const sp = (
+      s: number,
+      n: number,
+      kind: 'session' | 'agent_role',
+      label: string,
+      target: string
+    ) => ({ start: s, end: s + n, kind, label, target });
+    const turn = (id: string, ts: string, text: string, spans: any[]) =>
+      caller.appendHistoryTurn({
+        id,
+        role: 'user',
+        timestamp: ts,
+        items: [{ type: 'text', text, spans }],
+        fileDiff: [],
+        finished: true,
+      });
+    await turn('earlier-turn', '2026-11-28T01:00:00.000Z', `Check ${earlierLink}`, [
+      sp(6, earlierLink.length, 'session', 'Earlier-Spec', earlierId),
+    ]);
+    await turn('synthetic-turn', '2026-11-28T02:00:00.000Z', drivingText, [
+      sp(5, chosenLink.length, 'session', 'Design-Sync', chosenId),
+      sp(
+        5 + chosenLink.length + 9,
+        rolePrompt.length,
+        'agent_role',
+        'Code-Reviewer-Daemon',
+        `${multiRoleId}@${machineId}`
+      ),
+    ]);
+    await manager.repo.flush();
+
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await runWithDaemonWorkspace(daemon, () =>
+        executeDaemonSessionTool(context(), name, args)
+      );
+      const text = res.content[0]?.text ?? '';
+      let body: Record<string, any> = {};
+      try {
+        body = JSON.parse(text);
+      } catch {}
+      return { isError: Boolean(res.isError), text, body };
+    };
+    const ok = async (name: string, args: Record<string, unknown>) =>
+      expect((await call(name, args)).isError).toBe(false);
+
+    for (const [sel, id] of [
+      ['@Design-Sync', chosenId],
+      ['@Earlier-Spec', earlierId],
+      [chosenLink, chosenId],
+    ] as const)
+      expect((await call('lody_session_history', { sessionId: sel })).body.sessionId).toBe(id);
+
+    for (const sel of ['480dd67d-1111-4111-8111-11111111111b', 'shpriv77']) {
+      const miss = await call('lody_session_history', { sessionId: sel });
+      expect(miss.body.error.code).toBe('SESSION_NOT_FOUND');
+      expect(miss.body.error.message).not.toMatch(/Confidential Chat|Unshared Proj Alpha/);
+    }
+
+    const created: Array<{ machine?: string; agentConfig?: string; roleId?: string }> = [];
+    const done = Promise.resolve({ assistantTurnId: 'a-1', text: 'ok' });
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, _p, o) => {
+        created.push({ machine: o.machine, agentConfig: o.agentConfig, roleId: o.agentRoleId });
+        return {
+          sessionId: (o.sessionId ?? 'c-1') as SessionId,
+          workspaceId,
+          machineId: (o.machine ?? machineId) as MachineId,
+          agentConfigId: o.agentConfig ?? cfgD,
+          userTurnId: o.userTurnId ?? 'u-1',
+          completionPromise: done,
+        } as never;
+      }
+    );
+
+    const mk = (operationId: string, agentRoleId: string, agentRoleMachineId?: string) =>
+      ok('lody_session_create', {
+        operationId,
+        prompt: operationId,
+        agentRoleId,
+        ...(agentRoleMachineId ? { agentRoleMachineId } : {}),
+      });
+    await mk('op-1', '@Code-Reviewer-Daemon');
+    await mk('op-2', '@Reviewer-Linux');
+    await mk('op-2', multiRoleId, rem);
+    await mk('op-3', '88442211', 'Linux Studio');
+    expect(created).toEqual([
+      { machine: machineId, agentConfig: cfgD, roleId: multiRoleId },
+      { machine: rem, agentConfig: cfgL, roleId: multiRoleId },
+      { machine: rem, agentConfig: cfgL, roleId: multiRoleId },
+    ]);
+
+    const typo = await call('lody_session_create', {
+      operationId: 'op-4',
+      prompt: 'F',
+      agentRoleId: '88442211-aaaa-4bbb-8ccc-11223344556f',
+    });
+    expect(typo.body.error.code).toBe('AGENT_ROLE_NOT_FOUND');
+    expect(typo.body.error.message).toContain('"shortId":"88442211"');
+    expect(typo.body.error.message).not.toContain('Hidden Private Role');
+
+    const cat = (action: string, a: Record<string, unknown>) =>
+      call('lody_catalog', { action, arguments: a });
+    expect(
+      (await call('lody_session_create_options', { machineId: '9a8b7c6d' })).body.machines
+    ).toEqual([expect.objectContaining({ id: rem, name: 'Linux Studio' })]);
+    expect((await cat('agent_roles', { id: '@Reviewer-Linux' })).body.item).toMatchObject({
+      id: multiRoleId,
+    });
+    expect((await cat('agent_configs', { machineId: 'Linux Studio' })).body.items[0]?.id).toBe(
+      cfgL
+    );
+    expect((await cat('agent_roles', { id: '@Hidden-Private-Role' })).text).not.toContain(
+      privateOtherRoleId
+    );
+
+    const cancelled: string[] = [];
+    vi.spyOn(sessionCommands, 'cancelSessionTurn').mockImplementation(
+      async (a) => (
+        cancelled.push(a.sessionId),
+        { ok: true, sessionId: a.sessionId, alreadyStopped: true } as never
+      )
+    );
+    let reads = 0;
+    const stopDaemon: DaemonWorkspace = {
+      ...daemon,
+      readInvocation: (id) =>
+        ++reads === 1
+          ? daemon.readInvocation(id)
+          : { type: 'session/active-invocation-context', sessionId: id, active: false },
+    };
+    await runWithDaemonWorkspace(stopDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_session_cancel', { sessionId: '@Design-Sync' })
+    );
+    expect(cancelled).toEqual([chosenId]);
+
+    const keepMcpId = 'keep-mcp-aaaa-bbbb-cccc-ddddeeeeffff' as McpServerId;
+    writeWorkspaceMcpServerToFlock(wsFlock.flock, {
+      id: keepMcpId,
+      name: 'Keep MCP',
+      transport: 'stdio',
+      connection: { transport: 'stdio', command: 'echo' },
+      enabledByDefault: false,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    vi.spyOn(sessionCommands, 'validateSessionChatTarget').mockResolvedValue(
+      (await manager.repo.getDocMeta(getSessionRoomId(chosenId)))!.meta as SessionMeta
+    );
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, sid, _p, _d, _o, _x, so) =>
+        ({
+          sessionId: sid,
+          workspaceId,
+          machineId,
+          userTurnId: so?.userTurnId ?? 'cu-1',
+          completionPromise: done,
+        }) as never
+    );
+    await ok('lody_session_chat', {
+      operationId: 'op-mcp',
+      sessionId: '@Design-Sync',
+      prompt: 'Hi',
+      mcpServerIds: ['Keep MCP'],
+    });
+    await ok('lody_session_chat', {
+      operationId: 'op-mcp',
+      sessionId: chosenId,
+      prompt: 'Hi',
+      mcpServerIds: [keepMcpId],
+    });
+
+    const roleProjId = 'roleproj-1111-4222-8333-444455556666' as LocalProjectId;
+    writeMachineFlockRowToFlock(
+      (await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId))).flock,
+      {
+        key: machineFlockKeys.localProject(roleProjId),
+        value: { id: roleProjId, name: 'Role Proj', rootPath: tempDir, createdAtMs: 1 },
+      }
+    );
+    const projBase = {
+      operationId: 'op-proj',
+      prompt: 'P',
+      agentRoleId: multiRoleId,
+      agentRoleMachineId: machineId,
+      mcpServerIds: [],
+    };
+    await ok('lody_session_create', {
+      ...projBase,
+      workContext: { kind: 'local', projectId: 'Role Proj' },
+    });
+    await ok('lody_session_create', {
+      ...projBase,
+      workContext: { kind: 'local', projectId: roleProjId },
+    });
+
+    vi.spyOn(manager, 'catalogBaselineReady').mockResolvedValue(false);
+    expect(
+      (
+        await call('lody_session_chat', {
+          operationId: 'cold-mcp-name',
+          sessionId: chosenId,
+          prompt: 'Run',
+          mcpServerIds: ['Cold Named MCP'],
+        })
+      ).body
+    ).toMatchObject({ ok: false, error: { code: 'SYNC_UNAVAILABLE', retryable: true } });
+    const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
+    try {
+      expect(() => store.get(sessionId, 'cold-mcp-name')).toThrow('Operation not found');
+    } finally {
+      store.close();
+    }
+  });
 });

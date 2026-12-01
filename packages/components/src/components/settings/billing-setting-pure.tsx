@@ -714,7 +714,11 @@ export function BillingSettingsView({
   const showIntervalSwitch =
     isPaid &&
     overview.entitlementSource === 'stripe' &&
-    !overview.scheduleManaged &&
+    (!overview.scheduleManaged ||
+      (overview.billingInterval === 'month' &&
+        overview.autoRenewAfterGift &&
+        giftEnd !== null &&
+        !hasGiftTimeline)) &&
     overview.offerKey !== 'founder_monthly_500_forever' &&
     canManage &&
     !overview.cancelAtPeriodEnd &&

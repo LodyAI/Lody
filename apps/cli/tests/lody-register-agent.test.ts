@@ -562,7 +562,10 @@ describe('Lody workspace cloud-port composition', () => {
         });
       const documents = vi
         .spyOn(LoroDocumentManager, 'create')
-        .mockResolvedValue({ sessions: new Map() } as LoroDocumentManager);
+        .mockResolvedValue({
+          sessions: new Map(),
+          enableRoostCloudHistory: vi.fn(),
+        } as unknown as LoroDocumentManager);
       try {
         const { Lody } = await import('../src/lib/lody');
         const lody = await Lody.create({

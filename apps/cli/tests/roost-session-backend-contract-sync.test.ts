@@ -1,17 +1,17 @@
 import {
-  ROOST_HISTORY_BUCKET_ID,
-  roostCloudHistoryStreamId,
+  getLoroSessionHistoryStreamId,
   SessionHistoryChangesSchema,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { Effect } from 'effect';
 import { applySessionHistoryPatches } from '@lody/shared/session-data';
 import { decodeBatch, Identity } from '@loro-dev/roost';
 import { RoostHostError, RoostNativeClient } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { RoostCloudHistoryPublisher } from '../src/session/roost-cloud-history-publisher';
+import { RoostStreamsSyncLegacy } from '../src/session/roost-streams-sync';
 import { readGoalProjection } from '../src/session/roost-goal-projection';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { RoostHistoryHead } from '../src/session/roost-history-head';
@@ -30,80 +30,91 @@ import {
 
 registerRoostNativeBackendSuite();
 describe('Production Roost history semantics (projections, patches and goals)', () => {
-  it('stops after the in-flight cloud append and resumes the remaining history', async () => {
+  it('stops after the in-flight cloud append and resumes the remaining history over {workspaceId}:sh:{sessionId}', async () => {
     const fixture = await nativeFixture();
     const sessionId = fixture.doc.sessionId;
-    await fixture.backend.appendHistoryTurn(nativeUser('publish-on-resume'));
+    await fixture.backend.appendHistoryTurn(nativeUser('publish-on-resume-1'));
     const workspaceId = 'synthetic-workspace' as WorkspaceId;
-    const machineId = 'synthetic-machine';
-    const frames = [0n, 1n, 2n].map((seq) => ({ turnId: new Uint8Array(16), seq }));
-    const received: bigint[] = [];
-    const started = Promise.withResolvers<void>();
-    const acknowledge = Promise.withResolvers<void>();
-    const published = Promise.withResolvers<SessionId>();
-    const publishedSessions: SessionId[] = [];
-    const nativeSync = RoostNativeClient.prototype.sync;
-    vi.spyOn(RoostNativeClient.prototype, 'sync').mockImplementation(function (
-      this: RoostNativeClient,
-      ...args
-    ) {
-      const sync = nativeSync.apply(this, args);
-      vi.spyOn(sync, 'ensureRemote').mockResolvedValue(undefined);
-      vi.spyOn(sync, 'upload').mockImplementation(async ({ maxSend }) => {
-        started.resolve();
-        const sent = frames.slice(received.length, received.length + Number(maxSend));
-        for (const frame of sent) {
-          await acknowledge.promise;
-          received.push(frame.seq);
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const streamPath = `/ds/lody/${encodeURIComponent(physicalStreamId)}`;
+    const posted: Uint8Array[] = [];
+    let totalBytes = 0;
+    let streamCreated = false;
+    const firstAppendStarted = Promise.withResolvers<void>();
+    const allowFirstAppend = Promise.withResolvers<void>();
+    let gatedFirstPost = true;
+    const formatOffset = (n: number) => String(n).padStart(20, '0');
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+      expect(url.pathname).toBe(streamPath);
+      if (method === 'PUT') {
+        streamCreated = true;
+        return new Response(null, {
+          status: 201,
+          headers: { 'Stream-Next-Offset': formatOffset(totalBytes) },
+        });
+      }
+      if (method === 'POST') {
+        if (gatedFirstPost) {
+          gatedFirstPost = false;
+          firstAppendStarted.resolve();
+          await allowFirstAppend.promise;
         }
-        return {
-          sent,
-          confirmed: sent,
-          turnsScanned: null,
-          tasksCreated: null,
-          waitingParents: [],
-          waitingLocal: [],
-          transportError: null,
-        };
-      });
-      return sync;
-    });
-    const createPublisher = () =>
-      new RoostCloudHistoryPublisher({
-        workspaceId,
-        machineId,
-        grant: async (id, binding) => ({
-          binding,
-          streamUrl: `https://streams.invalid/ds/${ROOST_HISTORY_BUCKET_ID}/${encodeURIComponent(
-            roostCloudHistoryStreamId(workspaceId, machineId, id, binding)
-          )}`,
-          token: 'synthetic-upload-grant',
-          expiresIn: 60,
-        }),
-        isOwned: async (id) => id === sessionId,
-        publish: async (id) => {
-          publishedSessions.push(id);
-          published.resolve(id);
+        const body =
+          init?.body instanceof Uint8Array
+            ? new Uint8Array(init.body)
+            : new Uint8Array(await new Response(init?.body).arrayBuffer());
+        const prev = totalBytes;
+        posted.push(body);
+        totalBytes += body.byteLength;
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Stream-Next-Offset': formatOffset(totalBytes),
+            'Stream-Prev-Offset': formatOffset(prev),
+          },
+        });
+      }
+      if (!streamCreated) return new Response(null, { status: 404 });
+      return new Response(new Uint8Array(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Stream-Next-Offset': formatOffset(totalBytes),
+          'Stream-Up-To-Date': 'true',
         },
-        unpublish: async () => {},
-        logger: getDefaultLogger(),
       });
-    const first = createPublisher();
-    const resumed = createPublisher();
+    };
+    const createSync = () =>
+      new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: 'https://streams.invalid',
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('synthetic-workspace-token'),
+        isOwned: async (id) => id === sessionId,
+        fetch: mockFetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+    const first = createSync();
+    const resumed = createSync();
     try {
       first.enqueue(sessionId);
-      await started.promise;
+      await firstAppendStarted.promise;
       const closing = first.close();
-      acknowledge.resolve();
+      allowFirstAppend.resolve();
       await closing;
-      expect(received).toEqual([0n]);
-      expect(publishedSessions).toEqual([]);
+      expect(posted.length).toBeGreaterThanOrEqual(1);
+      const countAfterFirst = posted.length;
 
-      resumed.enqueue(sessionId);
-      await expect(published.promise).resolves.toBe(sessionId);
-      expect(received).toEqual([0n, 1n, 2n]);
+      await fixture.backend.appendHistoryTurn(nativeUser('publish-on-resume-2'));
+      await expect(resumed.syncSession(sessionId)).resolves.toBe(true);
+      expect(posted.length).toBeGreaterThan(countAfterFirst);
     } finally {
-      acknowledge.resolve();
+      allowFirstAppend.resolve();
       await Promise.all([first.close(), resumed.close()]);
     }
   });

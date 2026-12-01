@@ -7179,6 +7179,13 @@ export class MessageHandler {
         );
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
+      ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
+        ? {
+            triggerCatchUp: async (signal: AbortSignal) => {
+              await sessionDoc.syncRoostHistory?.({ timeoutMs: 2_000, signal });
+            },
+          }
+        : {}),
       onBeforeOpen: async (_reason, signal) => {
         await this.writeAssistantEntryForTurn(
           sessionId,

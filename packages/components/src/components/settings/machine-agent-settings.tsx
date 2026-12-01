@@ -5,7 +5,10 @@ import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
 } from '@/hooks/use-legacy-workspace-query';
-import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
+import {
+  useLegacyWorkspaceQueriesEnabled,
+  useMachineRpcFeatureReason,
+} from '@/hooks/use-workspace-feature';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -954,11 +957,13 @@ export function MachineAgentSettings({
       localMachineId,
       canManageAllMachines: canManageOthers,
     });
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const selectedOwnerUserId =
     resolvedSelectedMachine && accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
       ? accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId
       : resolvedSelectedMachine?.ownerUserId;
   const selectedCanManageLifecycle =
+    legacyQueriesEnabled &&
     remoteMachinesAvailable &&
     !!resolvedSelectedMachine &&
     !!currentUserId &&
@@ -1809,6 +1814,7 @@ export function MachineAgentSettings({
 
   const batchUpdateButton =
     mode === 'machines' &&
+    legacyQueriesEnabled &&
     remoteMachinesAvailable &&
     latestCliVersion &&
     batchUpdateMachines.length > 0 ? (

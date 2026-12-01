@@ -33,10 +33,10 @@ Unverified at ship time: the desktop app, iOS devices and long-conversation
 profiling.
 
 The original iOS cost was that layout compensation during a fling ends it.
-Positive-only origin shifts now avoid growth compensation writes during touch
-scrolling on iOS hosts with native `scrollend`; shrinkage and older hosts retain
-immediate compensation (see the current behavior below). The open-source desktop app
-runs on Chromium and is unaffected. Reviews were five rounds with Codex (GPT-6 Astra)
+Signed origin shifts now avoid compensation writes for growth and shrinkage during
+touch scrolling and overscroll on iOS hosts; only a shrink near the top retains
+immediate compensation (see the current behavior below). The
+open-source desktop app runs on Chromium and is unaffected. Reviews were five rounds with Codex (GPT-6 Astra)
 and three rounds with Claude session `dfd4a856`, all on 2026-09-27.
 
 ## Problem
@@ -1084,12 +1084,11 @@ lookups. It must not cache the shifted DOM rectangle on viewport resize. Logical
 offsets change on growth, triggering a range report without native movement,
 and stay stable on absorption. Native input qualification keeps physical offsets.
 
-At `scrollend`, touch cancellation, navigation or physical offset zero, the engine
-restores the origin and compensates from its reading anchor. Reaching zero must
-absorb the shift immediately so earlier history stays reachable. Shrinkage still
-writes immediately: a negative shift would open the rejected leading hole. Taps
-cannot opt in before actual conversation movement. Older hosts without `scrollend`
-retain immediate compensation; no idle timer guesses when a fling ended.
+When the gesture ends in bounds, on touch cancellation or on navigation, the engine
+restores the origin and compensates from its reading anchor. Shrinkage is deferred
+too, and the gesture end and top handling follow
+[touch shifts in both directions](#touch-shifts-in-both-directions-2026-12-01). Taps
+cannot opt in before actual conversation movement.
 A new single touch preserves an existing shift while catching a fling; confirming
 movement is required only to start a shift, not to keep one. A no-movement lift
 or cancellation absorbs it after the finger is released. Desktop hosts retain
@@ -1117,3 +1116,86 @@ controller and the capability enabled, it makes zero compensation writes during
 momentum and continues 632px after growth. The XCTest assertion is RED with the
 capability disabled and GREEN enabled. This isolates native momentum in the
 scroll engine; it is not a full mobile product or physical-device acceptance.
+
+## Touch shifts in both directions (2026-12-01)
+
+Upward flings through long conversations on iOS stopped abruptly instead of
+decelerating. Unhydrated turns render as placeholders whose estimate
+(`estimatePlaceholderHeight`) exceeds many hydrated turns; a long user prompt, for
+example, is estimated at up to twelve lines but renders collapsed to seven behind
+"Show more". Turns above the reader therefore shrink as the fling hydrates them.
+Shrinkage still wrote through `scrollBy`, and the WebKit adapter's
+`overflow-y: hidden` commit ended the fling at each such write.
+
+**Decision.** The origin shift is signed. Shrinkage above a confirmed touch reader
+moves the rows container down by the shrink (a positive top margin) instead of
+writing the offset, and nets with growth in the same shift. `scrollend`,
+cancellation, navigation and hiding absorb it exactly as before. A negative shift
+leaves a gap between the content origin and the shifted first row; the engine keeps
+that gap at least one overscan (`ENGINE_OVERSCAN_PX`) above the viewport. A shrink
+whose gap would come closer is written immediately, absorbing any pending shift with
+it, and a scroll event that brings the reader within that distance absorbs the shift
+(`origin-boundary`). The only remaining fling interruption is therefore within one
+overscan of the loaded top. The viewport never shows the gap, and the coverage lemma
+holds in shifted coordinates.
+
+**Alternatives.** Three libraries surveyed defer corrections of both signs while an
+iOS scroll is active and flush them when it ends: Virtua 0.56 (`store.ts`,
+`pendingJump`), react-virtuoso 4.18 (`deviation` as the list's `marginTop`) and
+TanStack Virtual 3.19 (`_holdOffset`). Virtua and react-virtuoso accept the leading
+gap; TanStack writes the hold when the element reaches its top. The original
+rejection of unconditional deferral rested on a counterexample with no mounted rows
+in the viewport; the overscan guard excludes it because the gap never comes within
+reach of the mounted window. Correcting placeholder estimates alone was rejected as
+the fix: any estimate error, from fonts, images or viewport width included, would
+still end the fling. A better estimate only reduces how often the shift is needed.
+
+**Verification.** The model suite (`tests/conversation-scroll-engine.test.ts`)
+covers shrink deferral and scroll-end absorption, netting growth with shrinkage, an
+upward fling through over-estimated history that writes nothing until it nears the
+top and never shows the gap, absorption before the gap enters the overscan, and an
+immediate write for a shrink near the top. The React adapter regression
+(`tests/engine-conversation-scroller.test.tsx`) pins the positive margin, unshifted
+handle and `onScroll` coordinates, and scroll-end restoration. The browser
+regression (`tests/e2e/conversation-scroll-engine.spec.ts`) runs both directions
+against real CSS layout in Chromium and WebKit; its shrink case fails on the previous
+controller in both engines. On an iOS 26.5 iPhone 17 Pro simulator, a WKWebView
+shell running the previous production controller and compensation helper, driven by
+an XCUITest native fling, compensated a 300px to 200px shrink above the reader with
+one −100px write, after which native momentum moved 0px before `scrollend`. The same
+fling without the shrink continued 189px. With this controller the same shrink makes
+no momentum write; native momentum continues 182px (control 189px) on the upward
+fling and 219px (control 222px) toward older history, and the shift is absorbed with
+one write at `scrollend`. Physical-device momentum acceptance remains open.
+
+**Ported TanStack Virtual cases.** TanStack Virtual's virtual-core suites
+(`ios-deferral`, `ios-gesture`, `prepend-hold`, at `d4a079b`) pin cases the first
+version missed. Their scenarios now run against this engine, and the engine follows
+them:
+
+- Nothing is written while the element is overscrolled. WebKit discards such a write
+  and the bounce can stall, so a change during a bounce shifts the origin too, and a
+  gesture that ends overscrolled is absorbed by the first in-bounds scroll event.
+- Reaching physical zero during the gesture no longer absorbs the shift; a prepend
+  while bouncing at the top is held and written once when the gesture ends. Earlier
+  history above a growth shift is reachable after that write.
+- A follow intent keeps a pending shift instead of absorbing it mid-gesture.
+- Absorbing a shrink shift writes before removing the gap, because removing it
+  first shrinks the scroll range and clamps the offset under the write.
+- `touchcancel` after conversation movement ends the drag like `touchend`, since iOS
+  can end a drag with `touchcancel` alone. Touch listeners run in the capture phase,
+  so a row that stops propagation cannot hide the gesture.
+- Hosts without native `scrollend` now opt in. This replaces the earlier rule that
+  no idle timer may guess a fling's end, because those hosts otherwise ended every
+  fling at the first compensation. The adapter's touch tail ends the gesture 150ms
+  after the last scroll event if the element has also stopped moving. A drag whose
+  first fling frame arrives within 1s after the tail closed reopens it; a tap opens
+  no such window. The tail only ends input; it never retries layout.
+
+TanStack's command-during-fling handling (iOS 27, Android), its WebKit wheel hold and
+its desktop bounce hold are not ported. They depend on frame-delayed writes or on
+desktop hosts that do not shift the origin. The model cases are in
+`tests/conversation-scroll-engine.test.ts`, the adapter cases in
+`tests/engine-conversation-scroller.test.tsx`.
+
+PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).

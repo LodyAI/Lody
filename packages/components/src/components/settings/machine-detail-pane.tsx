@@ -1709,14 +1709,46 @@ export function MachineProvidersSection(props: MachineProvidersSectionProps) {
   );
 }
 
+function UnsupportedRemoteMachineDetailPane(props: MachineDetailPaneProps) {
+  const { t } = useTranslation();
+  const isMobile = useIsMobile();
+  const inSettingsPane = useInSettingsPane();
+  const isNestedDesktopView = !isMobile && props.mode === 'devices' && !!props.onBack;
+  const detailContent = props.mode === 'devices' ? (props.accessContent ?? props.footer) : null;
+  return (
+    <div {...stylex.props(styles.pane, props.accordion && styles.paneInAccordion)}>
+      {isNestedDesktopView ? (
+        inSettingsPane && props.onBack ? (
+          <SettingsPageBreadcrumb
+            label={props.machine.name || props.machine.id}
+            onBack={props.onBack}
+          />
+        ) : (
+          <div {...stylex.props(styles.nestedBackRow)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              xstyle={styles.nestedBackBtn}
+              onClick={props.onBack}
+            >
+              <ArrowLeft {...stylex.props(styles.icon14)} />
+              {t('settings.tabs.machines', 'Machines')}
+            </Button>
+          </div>
+        )
+      ) : null}
+      {detailContent}
+      <WorkspaceFeatureNotice feature="rpc" />
+    </div>
+  );
+}
+
 export function MachineDetailPane(props: MachineDetailPaneProps) {
   const allowed = useWorkspaceFeature('rpc');
   return allowed || props.isLocal ? (
     <SupportedMachineDetailPane {...props} />
   ) : (
-    <>
-      {props.mode === 'devices' ? props.footer : null}
-      <WorkspaceFeatureNotice feature="rpc" />
-    </>
+    <UnsupportedRemoteMachineDetailPane {...props} />
   );
 }

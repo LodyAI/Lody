@@ -28,6 +28,7 @@ import {
   PermissionOutcomeSchema,
   isSessionHistoryStatusAwaitingStart,
   createReplayPromptBuilder,
+  SESSION_HISTORY_READ_MAX_PAGE,
   type SessionHistoryChanges,
   type SessionHistoryInspectionQuery,
   type SessionHistoryReadResponse,
@@ -149,6 +150,7 @@ import {
 type RoostNativeOptions = {
   readonly dbPath?: string;
   readonly seed?: Uint8Array;
+  readonly allowedOwners?: 'any' | 'owner-only';
   readonly maxQueuedRequests?: number;
   readonly maxQueuedBytes?: number;
 };
@@ -157,11 +159,8 @@ type OwnerLease = {
   readonly client: RoostNativeClient;
   readonly owner: Uint8Array;
   readonly projectionLanes: Semaphore.Semaphore;
-  readonly remoteAuth: Map<string, RoostRemoteAuth>;
   release(): Promise<void>;
 };
-
-type RoostRemoteAuth = NonNullable<ConstructorParameters<typeof RoostNativeClient>[0]['auth']>;
 
 const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 
@@ -173,7 +172,6 @@ type OwnerPool = {
   client: RoostNativeClient;
   owner: Uint8Array;
   projectionLanes: Semaphore.Semaphore;
-  remoteAuth: Map<string, RoostRemoteAuth>;
   refs: number;
 };
 const ownerPools = new Map<string, OwnerPool>();
@@ -192,23 +190,16 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
       client: ownerPool.client,
       owner: ownerPool.owner.slice(),
       projectionLanes: ownerPool.projectionLanes,
-      remoteAuth: ownerPool.remoteAuth,
       release: async () => releaseOwner(key),
     };
   }
   await mkdir(dirname(dbPath), { recursive: true });
-  const remoteAuth = new Map<string, RoostRemoteAuth>();
   const client = new RoostNativeClient({
     dbPath,
     seed,
-    allowedOwners: [owner],
+    allowedOwners: options.allowedOwners === 'owner-only' ? [owner] : 'any',
     maxQueuedRequests: options.maxQueuedRequests ?? 32,
-    maxQueuedBytes: options.maxQueuedBytes ?? 8 * 1024 * 1024,
-    auth: async (input) => {
-      const auth = remoteAuth.get(bytesHex(input.remoteId));
-      if (!auth) throw new Error('Roost Streams authorization is unavailable');
-      return await auth(input);
-    },
+    maxQueuedBytes: options.maxQueuedBytes ?? 40 * 1024 * 1024,
   });
   void client.exited.then(({ code }) => {
     if (client.failure) {
@@ -221,10 +212,13 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
       !client.capabilities.includes('commit-metadata-v1') ||
       !client.capabilities.includes('derived-indexes-v1') ||
       !client.capabilities.includes('receipt-checks-v1') ||
-      !client.capabilities.includes('commit-observation-v1')
+      !client.capabilities.includes('commit-observation-v1') ||
+      !client.capabilities.includes('any-owner-v1') ||
+      !client.capabilities.includes('explicit-sync-v1') ||
+      !client.capabilities.includes('purge-stream-v1')
     )
       throw new Error(
-        'Roost Native atomic publication support is required; update the CLI package'
+        'Roost Native atomic publication and explicit sync support are required; update the CLI package'
       );
   } catch (error) {
     reportRoostHistoryFailure(error, { stage: 'initialize' });
@@ -234,12 +228,11 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   const projectionLanes = Effect.runSync(
     Semaphore.make(Math.max(1, Math.min(8, Math.floor((options.maxQueuedRequests ?? 32) / 2))))
   );
-  ownerPools.set(key, { client, owner, projectionLanes, remoteAuth, refs: 1 });
+  ownerPools.set(key, { client, owner, projectionLanes, refs: 1 });
   return {
     client,
     owner: owner.slice(),
     projectionLanes,
-    remoteAuth,
     release: async () => releaseOwner(key),
   };
 };
@@ -260,19 +253,11 @@ const acquireOwner = (options: RoostNativeOptions): Promise<OwnerLease> => {
 
 let installedNativeOptions: RoostNativeOptions = {};
 
-export async function acquireRoostCloudUploadOwner() {
+export async function acquireRoostStreamsSyncOwner() {
   const lease = await acquireOwner(installedNativeOptions);
   return {
     client: lease.client,
     owner: lease.owner,
-    bindAuth(remoteId: Uint8Array, auth: RoostRemoteAuth) {
-      const key = bytesHex(remoteId);
-      if (lease.remoteAuth.has(key)) throw new Error('Roost remote already has an upload owner');
-      lease.remoteAuth.set(key, auth);
-      return () => {
-        if (lease.remoteAuth.get(key) === auth) lease.remoteAuth.delete(key);
-      };
-    },
     release: lease.release,
   };
 }
@@ -1080,7 +1065,7 @@ const createNodeServicesForLease = async (
       stream,
       (cursor, indexChange) => {
         if (disposed || closing || watchedStream !== stream) return;
-        sessionDoc.onRoostHistoryCommit?.();
+        sessionDoc.onRoostHistoryCommit?.(stream);
         if (!pendingCommitHint) pendingCommitHint = { stream, cursor, indexChange };
         else {
           pendingCommitHint.indexChange ||= indexChange;
@@ -1245,7 +1230,11 @@ const createNodeServicesForLease = async (
       host = historyHost,
       generation = readGeneration;
     const cursor = await source.observedEventCursor();
-    const page = await source.readActiveBranchMembers(viewId, input);
+    const boundedInput =
+      input && input.limit !== undefined && input.limit > SESSION_HISTORY_READ_MAX_PAGE
+        ? { ...input, limit: SESSION_HISTORY_READ_MAX_PAGE }
+        : input;
+    const page = await source.readActiveBranchMembers(viewId, boundedInput);
     if (!page.complete) throw new Error('Roost active branch directory is incomplete');
     const selected = await readRoostSelectedEntries(host, source, page.members);
     await historyGeneration.resolve();
@@ -3981,12 +3970,9 @@ const createNodeServicesForLease = async (
     },
     initialize: async () => undefined,
     flushLocalWrites: flushHistoryWrites,
-    // This owner is local SQLite today. The backend-level barrier combines
-    // this local durability with the Loro control-plane sync barrier; it does
-    // not claim that Roost history has reached a remote service.
-    waitUntilSynced: async () => {
+    waitUntilSynced: async (options) => {
       await flushHistoryWrites();
-      return true;
+      return (await sessionDoc.syncRoostHistory?.(options)) ?? true;
     },
     dispose: async () => {
       closing = true;
@@ -4017,7 +4003,10 @@ const createNodeServices = async (
       throw new Error('Unsupported Roost control publication format; create a new test session');
     lease = await acquireOwner(
       sessionDoc.encryptedRepositoryDirectory
-        ? { dbPath: join(sessionDoc.encryptedRepositoryDirectory, 'roost', 'history.sqlite3') }
+        ? {
+            dbPath: join(sessionDoc.encryptedRepositoryDirectory, 'roost', 'history.sqlite3'),
+            allowedOwners: 'owner-only',
+          }
         : ownerOptions
     );
     return await createNodeServicesForLease(sessionDoc, lease);
