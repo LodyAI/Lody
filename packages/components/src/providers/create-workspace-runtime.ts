@@ -2148,9 +2148,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let encryptedDispatch:
     | ReturnType<typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy>
     | undefined;
-  let encryptedRpcToken:
-    | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
-    | undefined;
   const ensureEncryptedRpc = async () => {
     if (disposePromise) throw new Error('Runtime disposed');
     if (!encryptedDispatch) {
@@ -2159,42 +2156,47 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const native = deps.e2ee;
       if (!native?.prepareDispatch || !native.acceptDispatchResponse)
         throw new Error('e2ee_rpc_unavailable');
-      encryptedDispatch ??= createEncryptedDispatchLegacy({
-        workspaceId,
-        prepare: native.prepareDispatch,
-        accept: native.acceptDispatchResponse,
-        prepareFeature: native.prepareFeatureRpc,
-        acceptFeature: native.acceptFeatureRpcResponse,
-        ...(native.irohReady && native.irohCall
-          ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
-          : {}),
-        closeClient: async () => {
-          await encryptedRpcToken?.close();
-          encryptedRpcToken = undefined;
-        },
-        client: async (signal) => {
-          if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
-          const provider = (encryptedRpcToken ??= native.createRpcTokenProvider(signal));
-          const authCallback = provider.createAuthCallback();
-          await authCallback({ reason: 'request' });
-          const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
-          const bucketId = native.bucketId();
-          if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
-            throw new Error('e2ee_content_configuration');
-          return createLoroStreamsJsonStreamClient({
-            bucketId,
-            baseUrl: streamsBaseUrl,
-            getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
-            getToken: () => provider.getToken(),
-            auth: authCallback,
-            fetchImpl: (url, init) =>
-              fetch(url, {
-                ...init,
-                signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-              }),
-          });
-        },
-      });
+      if (!encryptedDispatch) {
+        let dispatchRpcToken:
+          | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
+          | undefined;
+        encryptedDispatch = createEncryptedDispatchLegacy({
+          workspaceId,
+          prepare: native.prepareDispatch,
+          accept: native.acceptDispatchResponse,
+          prepareFeature: native.prepareFeatureRpc,
+          acceptFeature: native.acceptFeatureRpcResponse,
+          ...(native.irohReady && native.irohCall
+            ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
+            : {}),
+          closeClient: async () => {
+            await dispatchRpcToken?.close();
+            dispatchRpcToken = undefined;
+          },
+          client: async (signal) => {
+            if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
+            const provider = (dispatchRpcToken ??= native.createRpcTokenProvider(signal));
+            const authCallback = provider.createAuthCallback();
+            await authCallback({ reason: 'request' });
+            const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
+            const bucketId = native.bucketId();
+            if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+              throw new Error('e2ee_content_configuration');
+            return createLoroStreamsJsonStreamClient({
+              bucketId,
+              baseUrl: streamsBaseUrl,
+              getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
+              getToken: () => provider.getToken(),
+              auth: authCallback,
+              fetchImpl: (url, init) =>
+                fetch(url, {
+                  ...init,
+                  signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+                }),
+            });
+          },
+        });
+      }
     }
     return encryptedDispatch;
   };
@@ -3834,7 +3836,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const providerAbortToClose = invalidateTokenProvider ? streamsTokenAbort : null;
     const closeEncryptedRpc = stopRpcClients || invalidateTokenProvider;
     const encryptedDispatchToClose = closeEncryptedRpc ? encryptedDispatch : undefined;
-    const encryptedRpcTokenToClose = closeEncryptedRpc ? encryptedRpcToken : undefined;
     if (invalidateTokenProvider) {
       streamsTokenProvider = null;
       streamsTokenAbort = null;
@@ -3844,7 +3845,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     if (closeEncryptedRpc) {
       encryptedDispatch = undefined;
-      encryptedRpcToken = undefined;
     }
 
     try {
@@ -3867,9 +3867,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         machineRpcClients.clear();
         machineRpcResponseDispatcher?.stop();
         machineRpcResponseDispatcher = null;
-      }
-      if (encryptedDispatchToClose) {
-        await encryptedDispatchToClose.close();
       }
       if (resetStreamsClient) {
         jsonStreamClient = null;
@@ -3930,15 +3927,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
       emitControlConnectionState();
     } finally {
-      if (encryptedRpcTokenToClose) {
-        await encryptedRpcTokenToClose.close();
-      }
-      if (providerToClose) {
-        providerAbortToClose?.abort();
-        providerToClose.invalidate();
-        await providerToClose.close();
-      } else if (providerAbortToClose) {
-        providerAbortToClose.abort();
+      try {
+        if (encryptedDispatchToClose) {
+          await encryptedDispatchToClose.close();
+        }
+      } finally {
+        if (providerToClose) {
+          providerAbortToClose?.abort();
+          providerToClose.invalidate();
+          await providerToClose.close();
+        } else if (providerAbortToClose) {
+          providerAbortToClose.abort();
+        }
       }
     }
   };

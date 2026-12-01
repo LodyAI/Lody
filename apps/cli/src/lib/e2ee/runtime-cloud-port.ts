@@ -58,18 +58,21 @@ export function encryptedGithubTokenPort(
  *   The ordinary cloud proof verifier and simulator relay stay closed.
  */
 export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): CloudPort {
+  const access = port.access;
   const notifications = port.notifications;
   const notificationAccountId = notifications ? port.identity.userId : undefined;
   return {
     ...port,
-    access: port.e2eeMachineScope
-      ? port.access
-      : {
-          watchWorkspaceAccess: port.access.watchWorkspaceAccess,
-          verifyMachineAccess: async () => ({ allowed: false, reason: 'not_visible' }),
-          registerMachineAccess: async () => {},
-          resolveWorkspaceUser: async () => null,
-        },
+    access:
+      port.e2eeMachineScope || !access
+        ? access
+        : {
+            watchWorkspaceAccess: (listener, onError) =>
+              access.watchWorkspaceAccess(listener, onError),
+            verifyMachineAccess: async () => ({ allowed: false, reason: 'not_visible' }),
+            registerMachineAccess: async () => {},
+            resolveWorkspaceUser: async () => null,
+          },
     bugReports: null,
     streamsTokens: null,
     notifications: notifications

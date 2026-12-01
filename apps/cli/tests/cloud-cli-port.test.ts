@@ -1594,7 +1594,9 @@ it('encrypted runtime notifications deliver only to their own account and keep H
   await expect(port.remotePreview!.verifyControl({} as never)).rejects.toThrow('unavailable');
 });
 
-it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports while preserving paired machine access', async () => {
+it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports while preserving paired machine access and partial ports', async () => {
+  const unsubscribe = vi.fn();
+  const watchWorkspaceAccess = vi.fn(() => unsubscribe);
   const legacyRegister = vi.fn(async () => {
     throw new Error('Unauthorized');
   });
@@ -1604,7 +1606,7 @@ it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports whil
     ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
     bugReports: { submit: vi.fn(async () => ({ ok: true as const })) },
     access: {
-      watchWorkspaceAccess: () => () => {},
+      watchWorkspaceAccess,
       registerMachineAccess: legacyRegister,
       verifyMachineAccess: legacyVerify,
       resolveWorkspaceUser: legacyResolve,
@@ -1612,6 +1614,13 @@ it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports whil
   } as unknown as CloudPort;
   const wrapped = encryptedRuntimeCloudPort(legacyPort, 'account');
   expect(wrapped.bugReports).toBeNull();
+  const stopWatching = wrapped.access.watchWorkspaceAccess(
+    () => {},
+    () => {}
+  );
+  expect(watchWorkspaceAccess).toHaveBeenCalledTimes(1);
+  stopWatching();
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
   await wrapped.access.registerMachineAccess({
     workspaceId: 'ws-1' as WorkspaceId,
     machineId: 'machine-1' as MachineId,
@@ -1638,11 +1647,25 @@ it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports whil
     e2eeMachineScope: { workspaceId: 'ws-1', genesisHash: 'ab'.repeat(32) },
     access: { ...legacyPort.access, registerMachineAccess: pairedRegister },
   });
+  expect(pairedWrapped.bugReports).toBeNull();
   await pairedWrapped.access.registerMachineAccess({
     workspaceId: 'ws-1' as WorkspaceId,
     machineId: 'machine-1' as MachineId,
   });
   expect(pairedRegister).toHaveBeenCalledTimes(1);
+  expect(
+    await pairedWrapped.access.resolveWorkspaceUser({
+      workspaceId: 'ws-1' as WorkspaceId,
+      userId: 'u1',
+    })
+  ).toEqual({ id: 'u1', name: 'Alice' });
+
+  const partialWrapped = encryptedRuntimeCloudPort({
+    bugReports: { submit: vi.fn(async () => ({ ok: true as const })) },
+    githubTokens: null,
+  } as unknown as CloudPort);
+  expect(partialWrapped.access).toBeUndefined();
+  expect(partialWrapped.bugReports).toBeNull();
 });
 
 it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and never hydrates rpcOnly tokens from localStorage', async () => {
