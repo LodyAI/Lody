@@ -3,18 +3,18 @@ import type { SessionDirectoryRow, SessionHistoryDirectoryPage } from '@lody/sha
 import { createRoostDirectoryRow, type SessionEntry } from '@lody/shared/session-data';
 
 /** A durable, read-only projection of owner-accepted history; never an outbox. */
-// A Native publication revision has a different authority from a retired Loro
-// cursor. Old tabs/rows must never overwrite or outrank its scoped checkpoint.
-export const ROOST_HISTORY_CACHE_DB = 'lody:roost-history-v3';
+// v4 keys rows by message id (`[scope, slot, turnId]`) instead of dense array
+// positions, matching Roost 0.4.0's ID-addressed partial history model.
+export const ROOST_HISTORY_CACHE_DB = 'lody:roost-history-v4';
 const HEADS = 'heads';
 const ROWS = 'rows';
 const MAX_RECENT_CHANGES = 16;
 
-type RoostCachedChange = {
+export type RoostCachedChange = {
   checkpoint: string;
   baseCheckpoint: string;
-  previousCount: number;
-  from: number | undefined;
+  structure: boolean;
+  removedIds: readonly string[];
   ids: readonly string[];
 };
 
@@ -26,10 +26,15 @@ export type RoostCachedHead = {
   changes?: readonly RoostCachedChange[];
   directoryRevision?: number;
   revision: number;
-  count: number;
-  start: number;
+  /** Retained business turn ids in chronological order (oldest to newest). */
+  turnIds: readonly string[];
+  /** Whether older turns exist before `turnIds[0]` on the owner. */
+  hasMoreOlder: boolean;
+  /** Owner cursor for paging turns older than `turnIds[0]`, or null at start. */
+  olderCursor: string | null;
   slot: number;
 };
+
 export function roostCachedChangesSince(head: RoostCachedHead, checkpoint: string) {
   const changes = head.changes;
   if (!changes || changes.at(-1)?.checkpoint !== head.checkpoint) return undefined;
@@ -37,49 +42,72 @@ export function roostCachedChangesSince(head: RoostCachedHead, checkpoint: strin
   return start < 0 ? undefined : changes.slice(start);
 }
 
+const sameTurnIds = (left: readonly string[], right: readonly string[]) =>
+  left.length === right.length && left.every((id, index) => id === right[index]);
+
 const sameHead = (left: RoostCachedHead, right: RoostCachedHead) =>
   left.slot === right.slot &&
-  left.count === right.count &&
   left.revision === right.revision &&
-  left.start === right.start &&
+  left.hasMoreOlder === right.hasMoreOlder &&
+  left.olderCursor === right.olderCursor &&
   left.checkpoint === right.checkpoint &&
-  left.recoveryCheckpoint === right.recoveryCheckpoint;
-type CachedRow = {
+  left.recoveryCheckpoint === right.recoveryCheckpoint &&
+  sameTurnIds(left.turnIds, right.turnIds);
+
+export type CachedRow = {
   scope: string;
   slot: number;
-  position: number;
   turnId: string;
   row: SessionDirectoryRow;
   turn: SessionHistoryInput;
 };
+
 export type RoostCachedPage = {
   head: RoostCachedHead;
   page: SessionHistoryDirectoryPage;
   turns: readonly SessionHistoryInput[];
 };
 
-export function roostCacheCursor(revision: number, end: number): string {
-  return `roost-cache:${revision}:${end}`;
+export function roostCacheCursor(revision: number, beforeTurnId: string): string {
+  return `roost-cache:${revision}:${beforeTurnId}`;
 }
 
 export function parseRoostCacheCursor(
   cursor: string
-): { revision: number; end: number } | undefined {
-  const match = /^roost-cache:(\d+):(\d+)$/.exec(cursor);
+): { revision: number; beforeTurnId: string } | undefined {
+  const match = /^roost-cache:(\d+):(.+)$/.exec(cursor);
   if (!match) return undefined;
   const revision = Number(match[1]);
-  const end = Number(match[2]);
-  return Number.isSafeInteger(revision) && Number.isSafeInteger(end)
-    ? { revision, end }
+  const beforeTurnId = match[2];
+  return Number.isSafeInteger(revision) && beforeTurnId && beforeTurnId.length > 0
+    ? { revision, beforeTurnId }
     : undefined;
 }
 
 export const roostHistoryDatabase = (namespace?: string) =>
   namespace ? `${ROOST_HISTORY_CACHE_DB}:${namespace}` : ROOST_HISTORY_CACHE_DB;
 
+function dedupeOrderedIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id);
+  }
+  return ordered;
+}
+
+function stripRowPosition(row: SessionDirectoryRow): SessionDirectoryRow {
+  if (row.position === undefined) return row;
+  const { position: _position, ...rest } = row;
+  return rest;
+}
+
 export function createRoostHistoryCache(scope: string, namespace?: string) {
   let opening: Promise<IDBDatabase> | undefined;
   let disposed = false;
+
   const open = () => {
     if (disposed) return Promise.reject(new Error('History cache is disposed'));
     if (!opening) {
@@ -89,8 +117,7 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         request.onupgradeneeded = () => {
           const db = request.result;
           db.createObjectStore(HEADS);
-          const rows = db.createObjectStore(ROWS, { keyPath: ['scope', 'slot', 'position'] });
-          rows.createIndex('turn', ['scope', 'slot', 'turnId'], { unique: true });
+          db.createObjectStore(ROWS, { keyPath: ['scope', 'slot', 'turnId'] });
         };
         request.onerror = () => reject(request.error);
         request.onblocked = () => {
@@ -121,9 +148,11 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
     }
     return opening;
   };
+
   const key = (kind: 'head' | 'staging') => [scope, kind];
-  const positions = (slot: number, from = 0, to = Number.MAX_SAFE_INTEGER) =>
-    IDBKeyRange.bound([scope, slot, from], [scope, slot, to]);
+  const slotRange = (slot: number) =>
+    IDBKeyRange.bound([scope, slot], [scope, slot + 1], false, true);
+
   const transact = async <T>(
     mode: IDBTransactionMode,
     run: (tx: IDBTransaction, result: (value: T) => void) => void
@@ -158,23 +187,79 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
     }
     throw new Error('History cache is disposed');
   };
+
+  const getRowsByIds = (
+    store: IDBObjectStore,
+    slot: number,
+    ids: readonly string[],
+    onDone: (rows: CachedRow[] | undefined) => void
+  ) => {
+    if (ids.length === 0) {
+      onDone([]);
+      return;
+    }
+    const found: (CachedRow | undefined)[] = new Array(ids.length);
+    let remaining = ids.length;
+    let missing = false;
+    ids.forEach((turnId, index) => {
+      const request = store.get([scope, slot, turnId]);
+      request.onsuccess = () => {
+        const record = request.result as CachedRow | undefined;
+        if (!record) missing = true;
+        else found[index] = record;
+        if (--remaining === 0) {
+          onDone(missing ? undefined : (found as CachedRow[]));
+        }
+      };
+    });
+  };
+
+  const parseRoostCheckpointScopeAndCursor = (
+    checkpoint: string | undefined
+  ): { readonly scope: string; readonly cursor: bigint } | undefined => {
+    if (!checkpoint) return undefined;
+    try {
+      const parsed = JSON.parse(checkpoint) as unknown;
+      if (
+        !Array.isArray(parsed) ||
+        parsed.length !== 3 ||
+        typeof parsed[0] !== 'string' ||
+        typeof parsed[1] !== 'string' ||
+        !/^(0|[1-9][0-9]*)$/.test(parsed[1])
+      ) {
+        return undefined;
+      }
+      return { scope: parsed[0], cursor: BigInt(parsed[1]) };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const putPageRows = (
+    rowsStore: IDBObjectStore,
+    slot: number,
+    page: SessionHistoryDirectoryPage,
+    turns: readonly SessionHistoryInput[]
+  ) => {
+    page.rows.forEach((row, index) => {
+      const turn = turns[index]!;
+      rowsStore.put({
+        scope,
+        slot,
+        turnId: turn.id,
+        row: stripRowPosition(row),
+        turn,
+      } satisfies CachedRow);
+    });
+  };
+
   const getHead = () =>
     transact<RoostCachedHead | undefined>('readonly', (tx, done) => {
       const request = tx.objectStore(HEADS).get(key('head'));
-      request.onsuccess = () => done(request.result);
+      request.onsuccess = () => done(request.result as RoostCachedHead | undefined);
     });
-  const readRows = (from: number, to: number) =>
-    transact<CachedRow[] | undefined>('readonly', (tx, done) => {
-      const request = tx.objectStore(HEADS).get(key('head'));
-      request.onsuccess = () => {
-        const head = request.result as RoostCachedHead | undefined;
-        if (!head || from < head.start || to > head.count || from > to) return done(undefined);
-        if (from === to) return done([]);
-        const rows = tx.objectStore(ROWS).getAll(positions(head.slot, from, to - 1));
-        rows.onsuccess = () => done(rows.result.length === to - from ? rows.result : undefined);
-      };
-    });
-  const readPage = (limit: number, before?: { revision: number; end: number }) =>
+
+  const readPage = (limit: number, before?: { revision: number; beforeTurnId: string }) =>
     transact<RoostCachedPage | undefined>('readonly', (tx, done) => {
       const request = tx.objectStore(HEADS).get(key('head'));
       request.onsuccess = () => {
@@ -184,210 +269,285 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
           (before &&
             (before.revision > head.revision ||
               before.revision < (head.directoryRevision ?? head.revision)))
-        )
+        ) {
           return done(undefined);
-        const end = before?.end ?? head.count;
-        const start = Math.max(before ? 0 : head.start, end - limit);
-        if (end > head.count || start < head.start) return done(undefined);
-        const finish = (rows: CachedRow[]) => {
-          if (rows.length !== end - start) return done(undefined);
+        }
+        const boundedLimit = Math.max(1, Math.floor(limit));
+        let sliceIds: readonly string[];
+        let startIndex: number;
+        if (!before) {
+          startIndex = Math.max(0, head.turnIds.length - boundedLimit);
+          sliceIds = head.turnIds.slice(startIndex);
+        } else {
+          const anchorIndex = head.turnIds.indexOf(before.beforeTurnId);
+          if (anchorIndex <= 0) return done(undefined);
+          startIndex = Math.max(0, anchorIndex - boundedLimit);
+          sliceIds = head.turnIds.slice(startIndex, anchorIndex);
+        }
+
+        const hasMoreOlder = startIndex > 0 || head.hasMoreOlder;
+        const firstId = sliceIds[0];
+        const cursor = hasMoreOlder
+          ? firstId
+            ? roostCacheCursor(head.revision, firstId)
+            : head.olderCursor
+          : null;
+
+        getRowsByIds(tx.objectStore(ROWS), head.slot, sliceIds, (stored) => {
+          if (!stored) return done(undefined);
           done({
             head,
-            turns: rows.map((row) => row.turn),
+            turns: stored.map((entry) => entry.turn),
             page: {
               ...(head.checkpoint ? { checkpoint: head.checkpoint } : {}),
-              startPosition: start,
-              totalCount: head.count,
-              rows: rows.map((row) => row.row),
-              hasMoreOlder: start > 0,
-              cursor: start > 0 ? roostCacheCursor(head.revision, start) : null,
+              rows: stored.map((entry) => entry.row),
+              hasMoreOlder,
+              cursor,
             },
           });
-        };
-        if (end === start) return finish([]);
-        const rows = tx.objectStore(ROWS).getAll(positions(head.slot, start, end - 1));
-        rows.onsuccess = () => finish(rows.result);
+        });
       };
     });
-
-  const putPage = (
-    rows: IDBObjectStore,
-    slot: number,
-    page: SessionHistoryDirectoryPage,
-    turns: readonly SessionHistoryInput[]
-  ) => {
-    page.rows.forEach((row, i) =>
-      rows.put({
-        scope,
-        slot,
-        position: row.position,
-        turnId: turns[i]!.id,
-        row,
-        turn: turns[i]!,
-      } satisfies CachedRow)
-    );
-  };
 
   const retainOlderPage = (
     base: RoostCachedHead,
-    from: number,
-    turns: readonly SessionHistoryInput[]
+    olderPage: SessionHistoryDirectoryPage,
+    turns: readonly SessionHistoryInput[],
+    options?: { readonly allowMonotonicNonStructuralBridge?: boolean }
   ) =>
-    transact<SessionHistoryDirectoryPage | undefined>('readwrite', (tx, done) => {
+    transact<SessionHistoryDirectoryPage | null>('readwrite', (tx, done) => {
+      if (
+        turns.length !== olderPage.rows.length ||
+        turns.some((turn, index) => turn.id !== olderPage.rows[index]?.turnId)
+      ) {
+        tx.abort();
+        return;
+      }
       const heads = tx.objectStore(HEADS);
+      const rowsStore = tx.objectStore(ROWS);
       const request = heads.get(key('head'));
       request.onsuccess = () => {
         const head = request.result as RoostCachedHead | undefined;
-        const end = from + turns.length;
-        if (
-          !head?.checkpoint ||
-          !base.checkpoint ||
-          head.slot !== base.slot ||
-          end < head.start ||
-          end > head.count
-        )
-          return done(undefined);
-        if (head.checkpoint !== base.checkpoint) {
-          const changes = roostCachedChangesSince(head, base.checkpoint);
-          if (!changes) return done(undefined);
-          const ids = new Set(turns.map((turn) => turn.id));
-          // A changed suffix before this page can shift its positions. Body
-          // changes also apply to turns that neither reader has loaded yet.
-          if (
-            changes.some(
-              (change) =>
-                (change.from !== undefined && change.from < end) ||
-                change.ids.some((id) => ids.has(id))
-            )
-          )
-            return done(undefined);
+        if (!head || head.slot !== base.slot) return done(null);
+        if (head.turnIds[0] !== base.turnIds[0]) return done(null);
+        const incomingIds = new Set(turns.map((turn) => turn.id));
+        const changesPreserveOlder = (
+          changes: readonly RoostCachedChange[] | undefined
+        ): boolean =>
+          changes !== undefined &&
+          !changes.some(
+            (change) =>
+              change.structure ||
+              change.ids.some((id) => incomingIds.has(id)) ||
+              change.removedIds.some((id) => incomingIds.has(id))
+          );
+        if (head.checkpoint === base.checkpoint) {
+          if (head.checkpoint) {
+            if (olderPage.checkpoint && olderPage.checkpoint !== head.checkpoint) {
+              const directChain = roostCachedChangesSince(head, olderPage.checkpoint);
+              if (!changesPreserveOlder(directChain)) return done(null);
+            }
+          } else if (head.revision !== base.revision || head.olderCursor !== base.olderCursor) {
+            return done(null);
+          }
+        } else {
+          const alreadyAtCurrentCheckpoint =
+            Boolean(head.checkpoint) && olderPage.checkpoint === head.checkpoint;
+          if (!alreadyAtCurrentCheckpoint) {
+            if (!head.checkpoint || !base.checkpoint) return done(null);
+            const directChain = olderPage.checkpoint
+              ? roostCachedChangesSince(head, olderPage.checkpoint)
+              : undefined;
+            if (directChain) {
+              if (!changesPreserveOlder(directChain)) return done(null);
+            } else if (olderPage.checkpoint === base.checkpoint) {
+              const baseChain = roostCachedChangesSince(head, base.checkpoint);
+              if (!changesPreserveOlder(baseChain)) return done(null);
+            } else if (options?.allowMonotonicNonStructuralBridge === true) {
+              const basePos = parseRoostCheckpointScopeAndCursor(base.checkpoint);
+              const olderPos = parseRoostCheckpointScopeAndCursor(olderPage.checkpoint);
+              const headPos = parseRoostCheckpointScopeAndCursor(head.checkpoint);
+              if (
+                !basePos ||
+                !olderPos ||
+                !headPos ||
+                basePos.scope !== olderPos.scope ||
+                olderPos.scope !== headPos.scope ||
+                olderPos.cursor < basePos.cursor ||
+                olderPos.cursor > headPos.cursor
+              ) {
+                return done(null);
+              }
+              const baseChain = roostCachedChangesSince(head, base.checkpoint);
+              if (!changesPreserveOlder(baseChain)) return done(null);
+            } else {
+              return done(null);
+            }
+          }
         }
-        const page: SessionHistoryDirectoryPage = {
-          checkpoint: head.checkpoint,
-          startPosition: from,
-          totalCount: head.count,
-          rows: turns.map((turn, offset) =>
-            createRoostDirectoryRow(from + offset, turn as SessionEntry)
-          ),
-          hasMoreOlder: from > 0,
-          cursor: from > 0 ? roostCacheCursor(head.revision, from) : null,
-        };
-        putPage(tx.objectStore(ROWS), head.slot, page, turns);
-        if (from < head.start) heads.put({ ...head, start: from }, key('head'));
-        done(page);
+        const existingSet = new Set(head.turnIds);
+        const prependedRows: SessionDirectoryRow[] = [];
+        const prependedTurns: SessionHistoryInput[] = [];
+        olderPage.rows.forEach((row, index) => {
+          const turn = turns[index]!;
+          if (existingSet.has(turn.id)) return;
+          existingSet.add(turn.id);
+          const cleanRow = stripRowPosition(row);
+          prependedRows.push(cleanRow);
+          prependedTurns.push(turn);
+          rowsStore.put({
+            scope,
+            slot: head.slot,
+            turnId: turn.id,
+            row: cleanRow,
+            turn,
+          } satisfies CachedRow);
+        });
+        const nextTurnIds = [...prependedTurns.map((turn) => turn.id), ...head.turnIds];
+        const nextHasMoreOlder = olderPage.hasMoreOlder;
+        const nextOlderCursor = nextHasMoreOlder ? olderPage.cursor : null;
+        heads.put(
+          {
+            ...head,
+            turnIds: nextTurnIds,
+            hasMoreOlder: nextHasMoreOlder,
+            olderCursor: nextOlderCursor,
+          } satisfies RoostCachedHead,
+          key('head')
+        );
+        const oldestReturned = prependedTurns[0]?.id ?? head.turnIds[0];
+        done({
+          ...(head.checkpoint ? { checkpoint: head.checkpoint } : {}),
+          rows: prependedRows,
+          hasMoreOlder: nextHasMoreOlder,
+          cursor: nextHasMoreOlder
+            ? oldestReturned
+              ? roostCacheCursor(head.revision, oldestReturned)
+              : nextOlderCursor
+            : null,
+        });
       };
     });
 
-  /** Commit a coherent window atomically. A reset replaces only the latest
-   * window; invalidated older pages are fetched when a reader needs them. */
+  /**
+   * Commit a coherent latest window atomically. A reset replaces the active
+   * slot with the latest window; invalidated older pages are fetched on demand.
+   */
   const acceptPage = (
     page: SessionHistoryDirectoryPage,
     turns: readonly SessionHistoryInput[],
     revision: number,
     change?: SessionHistoryChange | null,
     replaceHead?: RoostCachedHead,
-    ownerReset = false
+    ownerReset = false,
+    isLatest = true
   ) =>
     transact<boolean>('readwrite', (tx, done) => {
       if (
         turns.length !== page.rows.length ||
-        turns.some((turn, i) => turn.id !== page.rows[i]?.turnId)
+        turns.some((turn, index) => turn.id !== page.rows[index]?.turnId)
       ) {
         tx.abort();
         return;
       }
       const heads = tx.objectStore(HEADS);
-      const store = tx.objectStore(ROWS);
+      const rowsStore = tx.objectStore(ROWS);
       const request = heads.get(key('head'));
-      const put = (slot: number) => putPage(store, slot, page, turns);
       request.onsuccess = () => {
         const head = request.result as RoostCachedHead | undefined;
         if (replaceHead && (!head || !sameHead(head, replaceHead))) return done(false);
-        if (head && head.revision > revision && !(ownerReset && replaceHead && page.checkpoint))
+        if (head && head.revision > revision && !(ownerReset && replaceHead && page.checkpoint)) {
           return done(false);
-        if (!replaceHead && head?.revision === revision && head.count !== page.totalCount) {
-          tx.abort();
-          return;
         }
-        const end = page.startPosition + page.rows.length;
-        const isLatest = end === page.totalCount;
-        const coversWindow = head && page.startPosition <= head.start && isLatest;
+        const incomingIds = dedupeOrderedIds(turns.map((turn) => turn.id));
+
         if (!head) {
           if (!isLatest) return done(false);
-          put(0);
+          putPageRows(rowsStore, 0, page, turns);
           heads.put(
             {
               revision,
               directoryRevision: revision,
               ...(page.checkpoint ? { checkpoint: page.checkpoint } : {}),
-              count: page.totalCount,
-              start: page.startPosition,
+              turnIds: incomingIds,
+              hasMoreOlder: page.hasMoreOlder,
+              olderCursor: page.hasMoreOlder ? page.cursor : null,
               slot: 0,
             } satisfies RoostCachedHead,
             key('head')
           );
           return done(true);
         }
-        if (!replaceHead && head.revision === revision && head.count === page.totalCount) {
-          // A late legacy reply cannot improve this already observed revision.
-          // Keep its verified patch base instead of overwriting it without proof.
+
+        const incomingSet = new Set(incomingIds);
+        const coversWindow =
+          isLatest &&
+          (!page.hasMoreOlder || head.turnIds.every((id) => incomingSet.has(id)));
+
+        if (!replaceHead && head.revision === revision) {
           if (!page.checkpoint && (head.checkpoint || head.recoveryCheckpoint)) return done(false);
           if (
-            end < head.start ||
-            (!coversWindow &&
-              (head.checkpoint || head.recoveryCheckpoint) &&
-              page.checkpoint !== head.checkpoint)
-          )
+            !coversWindow &&
+            (head.checkpoint || head.recoveryCheckpoint) &&
+            page.checkpoint !== head.checkpoint
+          ) {
             return done(false);
-          put(head.slot);
-          if (end >= head.start) {
-            const checkpoint =
-              head.checkpoint === page.checkpoint || coversWindow ? page.checkpoint : undefined;
-            heads.put(
-              {
-                ...head,
-                checkpoint,
-                changes: checkpoint === head.checkpoint ? head.changes : undefined,
-                recoveryCheckpoint: checkpoint
-                  ? undefined
-                  : (head.checkpoint ?? head.recoveryCheckpoint),
-                start: Math.min(head.start, page.startPosition),
-              },
-              key('head')
-            );
           }
+          putPageRows(rowsStore, head.slot, page, turns);
+          const merged = mergeWindowIds(head, incomingIds, page);
+          const checkpoint =
+            head.checkpoint === page.checkpoint || coversWindow ? page.checkpoint : undefined;
+          heads.put(
+            {
+              ...head,
+              checkpoint,
+              changes: checkpoint === head.checkpoint ? head.changes : undefined,
+              recoveryCheckpoint: checkpoint
+                ? undefined
+                : (head.checkpoint ?? head.recoveryCheckpoint),
+              turnIds: merged.turnIds,
+              hasMoreOlder: merged.hasMoreOlder,
+              olderCursor: merged.olderCursor,
+            } satisfies RoostCachedHead,
+            key('head')
+          );
           return done(false);
         }
-        // A page checkpoint proves only its own bodies. Advance a retained
-        // prefix through readChanges, which can also detect a foreign generation.
+
         if (
           !replaceHead &&
           !coversWindow &&
           page.checkpoint &&
           (head.checkpoint || head.recoveryCheckpoint)
-        )
+        ) {
           return done(false);
-        // A complete consecutive delta can advance the existing projection in
-        // place. Streaming normally updates just this latest page.
+        }
+
+        const tailOnlyStructure =
+          change?.kind === 'structure' &&
+          (coversWindow ||
+            (change.from !== undefined &&
+              !head.hasMoreOlder &&
+              change.from >= head.turnIds.length));
         const coversDelta =
           !replaceHead &&
+          isLatest &&
           revision === head.revision + 1 &&
-          ((change === null && head.count === page.totalCount) ||
+          (change === null ||
             (change?.kind === 'changed' &&
-              head.count === page.totalCount &&
               change.ids.every((id) => turns.some((turn) => turn.id === id))) ||
-            (change?.kind === 'structure' &&
-              isLatest &&
-              page.startPosition <= change.from &&
-              change.from >= head.start));
+            tailOnlyStructure);
         if (coversDelta) {
-          if (change?.kind === 'structure') store.delete(positions(head.slot, change.from));
-          put(head.slot);
+          const merged = mergeWindowIds(head, incomingIds, page);
+          const nextSlot = merged.replacedSlot ? 1 - head.slot : head.slot;
+          if (merged.replacedSlot) rowsStore.delete(slotRange(nextSlot));
+          putPageRows(rowsStore, nextSlot, page, turns);
           const checkpoint =
             head.checkpoint !== undefined || coversWindow ? page.checkpoint : undefined;
           heads.put(
             {
               ...head,
+              slot: nextSlot,
               revision,
               changes: undefined,
               directoryRevision:
@@ -396,33 +556,39 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
               recoveryCheckpoint: checkpoint
                 ? undefined
                 : (head.checkpoint ?? head.recoveryCheckpoint),
-              count: page.totalCount,
-              start: Math.min(head.start, page.startPosition),
-            },
+              turnIds: merged.turnIds,
+              hasMoreOlder: merged.hasMoreOlder,
+              olderCursor: merged.olderCursor,
+            } satisfies RoostCachedHead,
             key('head')
           );
           heads.delete(key('staging'));
+          if (merged.replacedSlot) rowsStore.delete(slotRange(head.slot));
           return done(true);
         }
+
         if (!isLatest) return done(false);
-        if (!replaceHead && !coversWindow && (head.checkpoint || head.recoveryCheckpoint))
+        if (!replaceHead && !coversWindow && (head.checkpoint || head.recoveryCheckpoint)) {
           return done(false);
+        }
+
         const slot = 1 - head.slot;
-        store.delete(positions(slot));
-        put(slot);
+        rowsStore.delete(slotRange(slot));
+        putPageRows(rowsStore, slot, page, turns);
         heads.put(
           {
             revision,
             directoryRevision: revision,
-            checkpoint: page.checkpoint,
-            count: page.totalCount,
-            start: page.startPosition,
+            ...(page.checkpoint ? { checkpoint: page.checkpoint } : {}),
+            turnIds: incomingIds,
+            hasMoreOlder: page.hasMoreOlder,
+            olderCursor: page.hasMoreOlder ? page.cursor : null,
             slot,
           } satisfies RoostCachedHead,
           key('head')
         );
         heads.delete(key('staging'));
-        store.delete(positions(head.slot));
+        rowsStore.delete(slotRange(head.slot));
         done(true);
       };
     });
@@ -430,27 +596,30 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
   return {
     getHead,
     readPage,
-    readRows,
     retainOlderPage,
     readCompleteDirectory: (expected: RoostCachedHead) =>
       transact<SessionDirectoryRow[] | undefined>('readonly', (tx, done) => {
         const request = tx.objectStore(HEADS).get(key('head'));
         request.onsuccess = () => {
           const head = request.result as RoostCachedHead | undefined;
-          if (!head || head.start !== 0 || !sameHead(head, expected)) return done(undefined);
-          if (head.count === 0) return done([]);
-          const rows: SessionDirectoryRow[] = [];
-          const cursor = tx.objectStore(ROWS).openCursor(positions(head.slot, 0, head.count - 1));
-          cursor.onsuccess = () => {
-            const current = cursor.result;
-            if (!current) return done(rows.length === head.count ? rows : undefined);
-            const stored = current.value as CachedRow;
-            if (stored.position !== rows.length) return done(undefined);
-            // Older directory rows omit metadata that their cached bodies retain.
-            // Project one body at a time within this single cache observation.
-            rows.push(createRoostDirectoryRow(stored.position, stored.turn as SessionEntry));
-            current.continue();
-          };
+          if (!head || head.hasMoreOlder || !sameHead(head, expected)) return done(undefined);
+          getRowsByIds(tx.objectStore(ROWS), head.slot, head.turnIds, (stored) => {
+            if (!stored) return done(undefined);
+            done(
+              stored.map((entry) => createRoostDirectoryRow(undefined, entry.turn as SessionEntry))
+            );
+          });
+        };
+      }),
+    readAllTurns: () =>
+      transact<SessionHistoryInput[] | undefined>('readonly', (tx, done) => {
+        const request = tx.objectStore(HEADS).get(key('head'));
+        request.onsuccess = () => {
+          const head = request.result as RoostCachedHead | undefined;
+          if (!head || head.hasMoreOlder) return done(undefined);
+          getRowsByIds(tx.objectStore(ROWS), head.slot, head.turnIds, (stored) => {
+            done(stored?.map((entry) => entry.turn));
+          });
         };
       }),
     acceptPage,
@@ -460,12 +629,15 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         request.onsuccess = () => {
           const head = request.result as RoostCachedHead | undefined;
           if (!head || ids.length === 0) return done([]);
+          const activeIds = new Set(head.turnIds);
+          const targetIds = ids.filter((id) => activeIds.has(id));
+          if (targetIds.length === 0) return done([]);
           const found: CachedRow[] = [];
-          let remaining = ids.length;
-          for (const id of ids) {
-            const row = tx.objectStore(ROWS).index('turn').get([scope, head.slot, id]);
+          let remaining = targetIds.length;
+          for (const id of targetIds) {
+            const row = tx.objectStore(ROWS).get([scope, head.slot, id]);
             row.onsuccess = () => {
-              if (row.result) found.push(row.result);
+              if (row.result) found.push(row.result as CachedRow);
               if (--remaining === 0) done(found);
             };
           }
@@ -474,107 +646,137 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
     applyChanges: (
       expected: RoostCachedHead,
       revision: number,
-      count: number,
       checkpoint: string,
-      from: number | undefined,
-      replacements: readonly { position: number; turn: SessionHistoryInput }[],
-      options: { completeBodies?: boolean; changedIds?: readonly string[] } = {}
+      delta: {
+        readonly structure?: boolean;
+        readonly replacePrefix?: boolean;
+        readonly removedIds?: readonly string[];
+        readonly changedTurns: readonly SessionHistoryInput[];
+        readonly latestPage?: SessionHistoryDirectoryPage;
+        readonly latestTurns?: readonly SessionHistoryInput[];
+        readonly completeBodies?: boolean;
+        readonly changedIds?: readonly string[];
+      }
     ) =>
       transact<boolean>('readwrite', (tx, done) => {
         const heads = tx.objectStore(HEADS);
-        const rows = tx.objectStore(ROWS);
+        const rowsStore = tx.objectStore(ROWS);
         const request = heads.get(key('head'));
         request.onsuccess = () => {
           const head = request.result as RoostCachedHead | undefined;
           if (
             !head ||
-            !(head.checkpoint || (options.completeBodies && head.recoveryCheckpoint)) ||
+            !(head.checkpoint || (delta.completeBodies && head.recoveryCheckpoint)) ||
             !sameHead(head, expected) ||
             revision < head.revision
-          )
+          ) {
             return done(false);
-          if (from === undefined && count !== head.count) {
-            tx.abort();
-            return;
           }
-          const start =
-            head.start >= count && count > 0
-              ? Math.max(0, count - 40)
-              : Math.min(head.start, count);
-          if (from !== undefined) {
-            const first = Math.max(start, Math.min(from, count));
-            const replacedPositions = new Set(replacements.map((row) => row.position));
-            for (let position = first; position < count; position++) {
-              if (!replacedPositions.has(position)) {
-                tx.abort();
-                return;
-              }
-            }
-            rows.delete(positions(head.slot, Math.min(from, count)));
-          }
-          for (const replacement of replacements) {
-            if (replacement.position < start || replacement.position >= count) {
+
+          const removed = new Set(delta.removedIds ?? []);
+          const structure = Boolean(delta.structure);
+          let nextSlot = head.slot;
+          let nextTurnIds = head.turnIds.filter((id) => !removed.has(id));
+          let nextHasMoreOlder = head.hasMoreOlder;
+          let nextOlderCursor = head.olderCursor;
+
+          if (structure && delta.latestPage && delta.latestTurns) {
+            if (
+              delta.latestTurns.length !== delta.latestPage.rows.length ||
+              delta.latestTurns.some(
+                (turn, index) => turn.id !== delta.latestPage!.rows[index]?.turnId
+              )
+            ) {
               tx.abort();
               return;
             }
-            rows.put({
+            const latestIds = dedupeOrderedIds(delta.latestTurns.map((turn) => turn.id));
+            const merged = delta.replacePrefix
+              ? {
+                  turnIds: [...latestIds],
+                  hasMoreOlder: delta.latestPage.hasMoreOlder,
+                  olderCursor: delta.latestPage.hasMoreOlder ? delta.latestPage.cursor : null,
+                  replacedSlot: true,
+                }
+              : mergeWindowIds({ ...head, turnIds: nextTurnIds }, latestIds, delta.latestPage);
+            nextTurnIds = merged.turnIds;
+            nextHasMoreOlder = merged.hasMoreOlder;
+            nextOlderCursor = merged.olderCursor;
+
+            if (merged.replacedSlot) {
+              nextSlot = 1 - head.slot;
+              rowsStore.delete(slotRange(nextSlot));
+              putPageRows(rowsStore, nextSlot, delta.latestPage, delta.latestTurns);
+              rowsStore.delete(slotRange(head.slot));
+            } else {
+              for (const id of removed) rowsStore.delete([scope, nextSlot, id]);
+              putPageRows(rowsStore, nextSlot, delta.latestPage, delta.latestTurns);
+            }
+          } else {
+            for (const id of removed) rowsStore.delete([scope, nextSlot, id]);
+          }
+
+          const retainedSet = new Set(nextTurnIds);
+          for (const turn of delta.changedTurns) {
+            if (!retainedSet.has(turn.id)) continue;
+            rowsStore.put({
               scope,
-              slot: head.slot,
-              position: replacement.position,
-              turnId: replacement.turn.id,
-              turn: replacement.turn,
-              row: createRoostDirectoryRow(replacement.position, replacement.turn as SessionEntry),
+              slot: nextSlot,
+              turnId: turn.id,
+              row: createRoostDirectoryRow(undefined, turn as SessionEntry),
+              turn,
             } satisfies CachedRow);
           }
+
           heads.put(
             {
               ...head,
+              slot: nextSlot,
               revision,
-              count,
-              start,
+              turnIds: nextTurnIds,
+              hasMoreOlder: nextHasMoreOlder,
+              olderCursor: nextOlderCursor,
               checkpoint,
               recoveryCheckpoint: undefined,
               changes:
-                head.checkpoint && options.changedIds && options.changedIds.length <= 500
+                head.checkpoint && delta.changedIds && delta.changedIds.length <= 500
                   ? [
                       ...(head.changes ?? []).slice(1 - MAX_RECENT_CHANGES),
                       {
                         checkpoint,
                         baseCheckpoint: head.checkpoint,
-                        previousCount: head.count,
-                        from,
-                        ids: options.changedIds,
+                        structure,
+                        removedIds: [...removed],
+                        ids: delta.changedIds,
                       },
                     ]
                   : undefined,
-              directoryRevision:
-                from === undefined ? (head.directoryRevision ?? head.revision) : revision,
-            },
+              directoryRevision: structure ? revision : (head.directoryRevision ?? head.revision),
+            } satisfies RoostCachedHead,
             key('head')
           );
           heads.delete(key('staging'));
           done(true);
         };
       }),
-    updateTurns: (revision: number, count: number, turns: readonly SessionHistoryInput[]) =>
+    updateTurns: (revision: number, turns: readonly SessionHistoryInput[]) =>
       transact<boolean>('readwrite', (tx, done) => {
         const heads = tx.objectStore(HEADS);
-        const rows = tx.objectStore(ROWS);
+        const rowsStore = tx.objectStore(ROWS);
         const request = heads.get(key('head'));
         request.onsuccess = () => {
           const head = request.result as RoostCachedHead | undefined;
-          if (!head || head.revision + 1 !== revision || head.count !== count) return done(false);
+          if (!head || head.revision + 1 !== revision) return done(false);
+          const retainedSet = new Set(head.turnIds);
           for (const turn of turns) {
-            const existing = rows.index('turn').get([scope, head.slot, turn.id]);
-            existing.onsuccess = () => {
-              const row = existing.result as CachedRow | undefined;
-              if (row)
-                rows.put({
-                  ...row,
-                  turn,
-                  row: createRoostDirectoryRow(row.position, turn as SessionEntry),
-                });
-            };
+            if (!retainedSet.has(turn.id)) continue;
+            rowsStore.put({
+              scope,
+              slot: head.slot,
+              turnId: turn.id,
+              turn,
+              row: createRoostDirectoryRow(undefined, turn as SessionEntry),
+            } satisfies CachedRow);
           }
           heads.put(
             {
@@ -584,7 +786,7 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
               changes: undefined,
               recoveryCheckpoint: head.checkpoint ?? head.recoveryCheckpoint,
               directoryRevision: head.directoryRevision ?? head.revision,
-            },
+            } satisfies RoostCachedHead,
             key('head')
           );
           heads.delete(key('staging'));
@@ -596,14 +798,30 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         const request = tx.objectStore(HEADS).get(key('head'));
         request.onsuccess = () => {
           const head = request.result as RoostCachedHead | undefined;
-          if (!head) return done(undefined);
-          const turn = tx.objectStore(ROWS).index('turn').get([scope, head.slot, turnId]);
-          turn.onsuccess = () => {
-            const row = turn.result as CachedRow | undefined;
-            done(
-              row && row.position >= head.start && row.position < head.count ? row.turn : undefined
-            );
-          };
+          if (!head || !head.turnIds.includes(turnId)) return done(undefined);
+          const row = tx.objectStore(ROWS).get([scope, head.slot, turnId]);
+          row.onsuccess = () => done((row.result as CachedRow | undefined)?.turn);
+        };
+      }),
+    readTurns: (turnIds: readonly string[]) =>
+      transact<Map<string, SessionHistoryInput>>('readonly', (tx, done) => {
+        const request = tx.objectStore(HEADS).get(key('head'));
+        request.onsuccess = () => {
+          const head = request.result as RoostCachedHead | undefined;
+          const result = new Map<string, SessionHistoryInput>();
+          if (!head || turnIds.length === 0) return done(result);
+          const retained = new Set(head.turnIds);
+          const wanted = turnIds.filter((id) => retained.has(id));
+          if (wanted.length === 0) return done(result);
+          let remaining = wanted.length;
+          for (const turnId of wanted) {
+            const row = tx.objectStore(ROWS).get([scope, head.slot, turnId]);
+            row.onsuccess = () => {
+              const stored = row.result as CachedRow | undefined;
+              if (stored) result.set(turnId, stored.turn);
+              if (--remaining === 0) done(result);
+            };
+          }
         };
       }),
     dispose() {
@@ -614,5 +832,59 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
       );
       opening = undefined;
     },
+  };
+}
+
+function mergeWindowIds(
+  head: Pick<RoostCachedHead, 'turnIds' | 'hasMoreOlder' | 'olderCursor'>,
+  latestIds: readonly string[],
+  latestPage: SessionHistoryDirectoryPage
+): {
+  turnIds: string[];
+  hasMoreOlder: boolean;
+  olderCursor: string | null;
+  replacedSlot: boolean;
+} {
+  if (!latestPage.hasMoreOlder) {
+    return {
+      turnIds: [...latestIds],
+      hasMoreOlder: false,
+      olderCursor: null,
+      replacedSlot: true,
+    };
+  }
+  const anchorId = latestIds[0];
+  const overlapIndex = anchorId !== undefined ? head.turnIds.indexOf(anchorId) : -1;
+  if (overlapIndex < 0) {
+    return {
+      turnIds: [...latestIds],
+      hasMoreOlder: latestPage.hasMoreOlder,
+      olderCursor: latestPage.cursor,
+      replacedSlot: true,
+    };
+  }
+  const latestSet = new Set(latestIds);
+  const olderPrefix = head.turnIds.slice(0, overlapIndex);
+  if (olderPrefix.some((id) => latestSet.has(id))) {
+    return {
+      turnIds: [...latestIds],
+      hasMoreOlder: latestPage.hasMoreOlder,
+      olderCursor: latestPage.cursor,
+      replacedSlot: true,
+    };
+  }
+  if (olderPrefix.length === 0) {
+    return {
+      turnIds: [...latestIds],
+      hasMoreOlder: latestPage.hasMoreOlder,
+      olderCursor: latestPage.cursor,
+      replacedSlot: false,
+    };
+  }
+  return {
+    turnIds: [...olderPrefix, ...latestIds],
+    hasMoreOlder: head.hasMoreOlder,
+    olderCursor: head.olderCursor,
+    replacedSlot: false,
   };
 }

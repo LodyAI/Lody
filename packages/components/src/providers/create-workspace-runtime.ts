@@ -97,7 +97,6 @@ import {
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsBaseUrl,
-  roostCloudHistoryBinding,
   type RoostHistorySyncState,
   getLoroStreamsPresenceBaseUrl,
   getLoroStreamsShardUrls,
@@ -225,7 +224,6 @@ import {
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica } from '@/lib/roost-history-replica';
-import { getRoostCloudHistoryReadGrant } from '@/lib/preview-control-api';
 import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
 import {
   createRemoteRoostSessionDataFactory,
@@ -2001,10 +1999,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       };
     }
     requirePlaintextWorkspaceStreamsContent(deps.content);
-    if (electronLocalDataPlane) {
-      await attachCloudPlaneTransport();
+    if (!authToken) {
+      throw new Error('Streams access not ready: missing auth token');
     }
-    await transportReady.promise;
     const provider = ensureStreamsTokenProvider();
     if (options?.forceRefresh) {
       provider.invalidate('unauthorized');
@@ -5418,6 +5415,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             },
           }
         );
+        const sessionObservation = repo.observeDocs(
+          () => {
+            wakeReader();
+          },
+          {
+            query: { prefix: roomId },
+            filter: {
+              docIds: [roomId],
+              kinds: ['doc-metadata', 'doc-existence-changed'],
+            },
+          }
+        );
         ownerMachineMeta = machineObservation.snapshot.find(
           (entry) => entry.docId === machineRoomId
         )?.meta as MachineMeta | undefined;
@@ -5427,6 +5436,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         window.addEventListener('offline', wakeReader);
         disposeReaderObservation = () => {
           machineObservation.unsubscribe();
+          sessionObservation.unsubscribe();
           sessionReaderWakeListeners.delete(wakeReader);
           document.removeEventListener('visibilitychange', wakeReader);
           window.removeEventListener('online', wakeReader);
@@ -5440,50 +5450,21 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                   historySync = next;
                   for (const listener of historySyncListeners) listener();
                 },
-                cloudHistory: (targetSessionId: SessionId) => {
-                  let meta: Record<string, unknown> | undefined;
-                  return createRoostHistoryReplica({
+                cloudHistory: (targetSessionId: SessionId) =>
+                  createRoostHistoryReplica({
                     accountId: deps.accountId,
                     workspaceId,
-                    machineId,
                     sessionId: targetSessionId,
-                    replicaNamespace: eagerSyncScope,
-                    getBinding: () => roostCloudHistoryBinding(meta),
-                    observeBinding: (wake) => {
-                      const observation = repo.observeDocs(
-                        (event) => {
-                          if (event.kind === 'doc-metadata') meta = { ...meta, ...event.patch };
-                          if (
-                            event.kind === 'doc-existence-changed' &&
-                            (event.to === 'missing' || event.to === 'deleted')
-                          )
-                            meta = undefined;
-                          wake();
-                        },
-                        {
-                          query: { prefix: roomId },
-                          filter: {
-                            docIds: [roomId],
-                            kinds: ['doc-metadata', 'doc-existence-changed'],
-                            metadataFields: ['roostCloudGeneration', 'roostCloudAuthor'],
-                          },
-                        }
-                      );
-                      meta = observation.snapshot.find(
-                        (row) => row.docId === roomId && !row.deleted
-                      )?.meta;
-                      return observation.unsubscribe;
-                    },
-                    requestGrant: async (signal) => {
-                      await waitForContentAdmission(signal);
-                      return await getRoostCloudHistoryReadGrant(
-                        { workspaceId, machineId, sessionId: targetSessionId },
-                        authToken,
-                        AbortSignal.any([signal, sessionReaderAbort.signal])
-                      );
-                    },
-                  });
-                },
+                    webSocketEnabled: streamsWebSocketEnabled,
+                    wsAuthPoolKey,
+                    resolveStreamsTransport: (accessOptions) =>
+                      getWorkspaceStreamsGrant({
+                        forceRefresh: accessOptions?.forceRefresh,
+                        signal: accessOptions?.signal
+                          ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
+                          : sessionReaderAbort.signal,
+                      }),
+                  }),
               }
             : {}),
           coherentInspection: () => machineSupportsSessionHistoryInspection(ownerMachineMeta),

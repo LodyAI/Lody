@@ -92,17 +92,26 @@ export async function persistHumanInputReceipt(
 
 const LATER_TURN_SCAN_PAGE = 64;
 
+/** Maximum wait for Roost Streams upload ACK before skipping the fast-path dispatch RPC. */
+export const ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS = 5_000;
+
 /**
  * Whether `laterId` sits after `turnId`, scanning back from the tail: the turn
  * met first is the later one. Activation compares a just-written turn with the
  * current watermark, both normally at the tail, so this reads one page instead
- * of the whole directory.
+ * of the whole directory. When `compareTurnOrder` is available (Roost partial
+ * replica), compare physical turn order directly; an absent `laterId` (`null`)
+ * lets the new turn advance the watermark.
  */
 async function isLaterTurn(
-  history: Pick<SessionHistoryReader, 'count' | 'readDirectory'>,
+  history: Pick<SessionHistoryReader, 'count' | 'readDirectory' | 'compareTurnOrder'>,
   laterId: string,
   turnId: string
 ): Promise<boolean> {
+  if (history.compareTurnOrder) {
+    const order = await history.compareTurnOrder(laterId, turnId);
+    return order !== null && order > 0;
+  }
   for (let end = await history.count(); end > 0; end -= LATER_TURN_SCAN_PAGE) {
     const rows = await history.readDirectory(Math.max(0, end - LATER_TURN_SCAN_PAGE), end);
     for (let index = rows.length - 1; index >= 0; index -= 1) {
@@ -385,6 +394,13 @@ export async function dispatchUserTurn(
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
     onAccepted?: () => void;
+    /**
+     * Present for direct browser Roost writes: wait for Streams upload ACK
+     * before firing fast-path `session/dispatch-turn` RPC; if upload ACK times
+     * out or browser is offline, skip RPC and rely on `latestUserMsgId`.
+     */
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
   const entry = await readUserTurn(runtime, sessionId, userTurnId);
@@ -392,6 +408,69 @@ export async function dispatchUserTurn(
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
   if (userId) await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  if (options?.waitForUploadAck) {
+    let uploadAcked = false;
+    try {
+      uploadAcked = await options.waitForUploadAck(
+        ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS,
+        options.signal
+      );
+    } catch (error: unknown) {
+      log('roost upload ack wait failed for %s/%s: %o', sessionId, userTurnId, error);
+    }
+    const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
+    let rpc: Promise<boolean> = Promise.resolve(false);
+    if (uploadAcked && runtime.contentMode !== 'e2ee' && machineId && inputConfig && userId && timestamp) {
+      const rpcArgs = { sessionId, userTurnId, userId, timestamp, inputConfig };
+      let oversized = true;
+      try {
+        oversized = JSON.stringify(rpcArgs).length > 256 * 1024;
+      } catch {
+        /* unserializable input stays on the synced path */
+      }
+      if (!oversized) {
+        rpc = runtime.requestSessionDispatchTurn(machineId, rpcArgs).then(
+          (response) => {
+            if (response?.accepted) {
+              options?.onAccepted?.();
+              return true;
+            }
+            log(
+              'dispatch-turn rpc not accepted for %s/%s: %s',
+              sessionId,
+              userTurnId,
+              response
+                ? `${response.disposition}${response.error ? `: ${response.error}` : ''}`
+                : 'timeout'
+            );
+            return false;
+          },
+          (error: unknown) => {
+            log('dispatch-turn rpc threw for %s/%s: %o', sessionId, userTurnId, error);
+            return false;
+          }
+        );
+      }
+    } else if (!uploadAcked) {
+      log(
+        'skipping fast-path dispatch RPC for %s/%s; Streams upload not yet ACKed',
+        sessionId,
+        userTurnId
+      );
+    }
+    try {
+      await activateUserTurn(runtime, sessionId, userTurnId);
+    } catch (error) {
+      if (!(await rpc)) throw error;
+      console.warn('Activation write failed after dispatch fast-path delivery', {
+        sessionId,
+        userTurnId,
+        error,
+      });
+    }
+    await rpc;
+    return;
+  }
   // Local history writes are the accept boundary; nudge the room upload
   // without holding the caller on it.
   void runtime.sendResources
@@ -548,9 +627,15 @@ export async function steerUserTurn(
   const entry = await readUserTurn(runtime, sessionId, userTurnId);
   const inputConfig = normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
-  const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
+  const existing = await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
+  const meta = isLoroRepoDocDeleted(existing) ? undefined : (existing?.meta as SessionMeta | undefined);
+  const machineId = options?.machineId ?? (meta?.machineId as MachineId | undefined) ?? null;
+  const isRoost = meta?.historyBackend === 'roost';
   if (!entry || !inputConfig || !userId || !machineId) return false;
   if (runtime.isMachineRpcUnreachable?.(machineId)) {
+    // Roost steer turns stay `pending_apply` when undelivered; only the
+    // execution machine owns steer state transitions (never auto-promote).
+    if (isRoost) return false;
     // The request is never sent, so it provably cannot have been applied.
     await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
     return false;
@@ -564,18 +649,21 @@ export async function steerUserTurn(
     inputConfig,
   });
   if (response?.applied) {
-    await runtime.sendResources.withSessionStore(sessionId, (store) =>
-      store.sessionData.commands.applyHistoryAction({
-        kind: 'user-status',
-        turnId: userTurnId,
-        status: 'processing',
-        deliveredSteer: true,
-        onlyPendingApply: true,
-      })
-    );
+    if (!isRoost) {
+      await runtime.sendResources.withSessionStore(sessionId, (store) =>
+        store.sessionData.commands.applyHistoryAction({
+          kind: 'user-status',
+          turnId: userTurnId,
+          status: 'processing',
+          deliveredSteer: true,
+          onlyPendingApply: true,
+        })
+      );
+    }
     options?.onApplied?.();
     return true;
   }
+  if (isRoost) return false;
   if (
     !response?.recoveryOwned &&
     (response?.disposition === 'no-active-turn' ||
@@ -607,11 +695,19 @@ export async function deliverUserTurn(
     userTurnId: string,
     expectedTurnId: string,
     applied: boolean | undefined
-  ) => void
+  ) => void,
+  deliveryOptions?: {
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
+  }
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
       machineId: send.targetMachineId ?? null,
+      ...(deliveryOptions?.waitForUploadAck
+        ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
+        : {}),
+      ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
   } else if (send.delivery.kind === 'guide') {
     const { expectedTurnId } = send.delivery;

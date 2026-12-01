@@ -1847,3 +1847,152 @@ it('holds acquireDirectory behind recovery tail hydration so loadOlder and lease
     vi.useRealTimers();
   }
 });
+
+it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sentinels, or count()/readDirectory() calls', async () => {
+  const allTurns = buildFixtureHistory(5).map((turn) => ({ ...turn }));
+  // Initial view shows the newest 6 turns (indices 4..9), older page holds 0..3.
+  let olderTurns = allTurns.slice(0, 4);
+  let tailTurns = allTurns.slice(4);
+  let notify: SessionDataChangeListener | undefined;
+  let countCalls = 0;
+  let readDirectoryCalls = 0;
+  const readTurnsBatches: string[][] = [];
+
+  const toRow = (turn: SessionHistory, ordinalHex: string) =>
+    createRoostDirectoryRow(undefined, turn as never, ordinalHex);
+
+  const hexCursor = (n: number) => n.toString(16).padStart(32, '0');
+
+  const reader: SessionHistoryReader = {
+    count: () => {
+      countCalls += 1;
+      throw new Error('ID-addressed Roost view must not call count()');
+    },
+    readAt: () => {
+      throw new Error('ID-addressed Roost view must not call readAt()');
+    },
+    readDirectory: () => {
+      readDirectoryCalls += 1;
+      throw new Error('ID-addressed Roost view must not call readDirectory()');
+    },
+    readRange: () => {
+      throw new Error('ID-addressed Roost view must not call readRange()');
+    },
+    readTurn: (turnId) => {
+      const found = [...olderTurns, ...tailTurns].find((t) => t.id === turnId);
+      return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
+    },
+    readTurns: (turnIds) => {
+      readTurnsBatches.push([...turnIds]);
+      const combined = [...olderTurns, ...tailTurns];
+      return turnIds.map((id) => {
+        const found = combined.find((t) => t.id === id);
+        return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
+      });
+    },
+    readAll: () => [...olderTurns, ...tailTurns] as SessionTurn[],
+    readTurnOutput: () => [],
+    readLatestDirectoryPage: async (limit) => {
+      const slice = tailTurns.slice(Math.max(0, tailTurns.length - limit));
+      const hasMoreOlder = olderTurns.length > 0 || slice.length < tailTurns.length;
+      return {
+        rows: slice.map((turn, idx) => toRow(turn, hexCursor(100 + idx))),
+        hasMoreOlder,
+        cursor: hasMoreOlder ? hexCursor(100) : null,
+      };
+    },
+    readOlderDirectoryPage: async (cursor, _limit) => {
+      expect(cursor).toBe(hexCursor(100));
+      return {
+        rows: olderTurns.map((turn, idx) => toRow(turn, hexCursor(10 + idx))),
+        hasMoreOlder: false,
+        cursor: null,
+      };
+    },
+    observe: (listener) => {
+      notify = listener;
+      const initialPage = Promise.resolve({
+        rows: tailTurns.map((turn, idx) => toRow(turn, hexCursor(100 + idx))),
+        hasMoreOlder: true,
+        cursor: hexCursor(100),
+      });
+      return {
+        initial: initialPage.then((page) => page.rows),
+        initialPage,
+        unsubscribe: () => {
+          notify = undefined;
+        },
+      };
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+
+    // Only the 6 loaded turns exist — no unloaded-turn sentinels, loadedFrom === 0.
+    expect(view.turnCount).toBe(6);
+    expect(view.loadedFrom).toBe(0);
+    expect(view.hasMoreOlder).toBe(true);
+    expect(view.index(0)?.id).toBe(tailTurns[0]!.id);
+    expect(view.index(5)?.id).toBe(tailTurns[5]!.id);
+    for (let i = 0; i < view.turnCount; i += 1) {
+      expect(view.index(i)?.id.startsWith('unloaded-turn:')).toBe(false);
+    }
+
+    // Streaming content edit refreshes via readTurns without calling count() or readDirectory().
+    const tailId = tailTurns[5]!.id;
+    tailTurns[5] = {
+      ...tailTurns[5]!,
+      items: [{ type: 'text', text: 'streamed delta over roost' }],
+    };
+    notify?.({ kind: 'changed', ids: [tailId] });
+    await flushReaderChanges();
+    expect(view.turn(5)?.items).toEqual([{ type: 'text', text: 'streamed delta over roost' }]);
+    expect(readTurnsBatches.some((batch) => batch.includes(tailId))).toBe(true);
+
+    // loadOlder prepends the 4 older rows and shifts existing tail indices cleanly.
+    const prevTailBody = view.turn(5);
+    expect(await view.loadOlder?.()).toBe(true);
+    expect(view.turnCount).toBe(10);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(view.index(0)?.id).toBe(olderTurns[0]!.id);
+    expect(view.indexOf(tailId)).toBe(9);
+    expect(view.turn(9)).toBe(prevTailBody);
+
+    // Structural refresh with late-arriving offline message inserted and one turn superseded.
+    const lateOffline: SessionHistory = {
+      id: 'late-offline-u',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:15.000Z',
+      items: [{ type: 'text', text: 'late offline arrival' }],
+      fileDiff: [],
+    };
+    const removedId = tailTurns[2]!.id;
+    tailTurns = [
+      tailTurns[0]!,
+      lateOffline,
+      tailTurns[1]!,
+      // tailTurns[2] superseded/removed
+      ...tailTurns.slice(3),
+    ];
+    notify?.({ kind: 'structure' });
+    await flushReaderChanges();
+    expect(view.indexOf('late-offline-u')).toBeGreaterThanOrEqual(0);
+    expect(view.indexOf(removedId)).toBe(-1);
+
+    expect(countCalls).toBe(0);
+    expect(readDirectoryCalls).toBe(0);
+  } finally {
+    view.dispose();
+  }
+});

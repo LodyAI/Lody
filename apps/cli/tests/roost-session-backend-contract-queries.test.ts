@@ -738,11 +738,11 @@ describe('Production Roost dispatch projection', () => {
         read: true,
       });
     const peer = await nativeFixture(fixture.doc.sessionId);
-    const read = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const read = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
     let injected = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
       async function (...args) {
-        if (!injected && args[1].length > 0) {
+        if (!injected && args[0].length > 0) {
           injected = true;
           await peer.backend.applyHistoryAction({
             kind: 'upsert-turn',
@@ -803,15 +803,17 @@ describe('Production Roost dispatch projection', () => {
     await fixture.close();
     const reopened = await nativeFixture(id);
     await reopened.backend.flushLocalWrites();
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranch').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
       new Error('Full branch read forbidden')
     );
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockRejectedValue(
       new Error('Intervening page hydration forbidden')
     );
-    expect(await reopened.backend.history.readDirectory(0, 3)).toEqual(
+    const directoryRows = await reopened.backend.history.readDirectory(0, 3);
+    expect(directoryRows).toMatchObject(
       expected.slice(0, 3).map((turn, position) => createRoostDirectoryRow(position, turn))
     );
+    expect(directoryRows.every((row) => typeof row.cursor === 'string' && /^[0-9a-f]{32}$/.test(row.cursor))).toBe(true);
     const selected = await reopened.backend.history.readRange(0, 3);
     expect(selected.map((read) => (read.state === 'ready' ? read.turn : undefined))).toEqual(
       expected.slice(0, 3)
@@ -881,10 +883,10 @@ describe('Production Roost dispatch projection', () => {
         ).toMatchObject({ success: true });
       };
       let writeDuringPage: Promise<unknown> | undefined;
-      const hydrate = NodeLodyHistory.prototype.readActiveBranchMessages;
-      vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
-        async function (view, ids) {
-          if (!writeDuringPage && ids.length === 500 && ids[0] === 'missing-0') {
+      const hydrate = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
+      vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
+        async function (turnIds) {
+          if (!writeDuringPage && turnIds.length === 500) {
             writeDuringPage = Promise.all([
               backend.applyHistoryAction({
                 kind: 'user-status',
@@ -908,7 +910,7 @@ describe('Production Roost dispatch projection', () => {
             ]);
             void writeDuringPage.catch(() => {});
           }
-          return hydrate.call(this, view, ids);
+          return hydrate.call(this, turnIds);
         }
       );
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1047,12 +1049,12 @@ describe('Production Roost dispatch projection', () => {
           },
         });
       });
-      const hydrate = NodeLodyHistory.prototype.readActiveBranchMessages;
+      const hydrate = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
       let firstPageReads = 0;
-      vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
-        async function (view, ids) {
-          if (ids.length === 500 && ids[0] === 'shared-missed-0') firstPageReads++;
-          return hydrate.call(this, view, ids);
+      vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
+        async function (turnIds) {
+          if (turnIds.length === 500) firstPageReads++;
+          return hydrate.call(this, turnIds);
         }
       );
       const query = {
@@ -1317,10 +1319,8 @@ describe('Production Roost dispatch projection', () => {
       await vi.advanceTimersByTimeAsync(0);
       await committed.promise;
       online = false;
-      expect(await cache.getHead()).toMatchObject({ checkpoint: target, start: 0, count: 502 });
-      expect(await reader.history.readTurn('cached-before-disconnect')).toMatchObject({
-        state: 'ready',
-      });
+      expect(await cache.getHead()).toMatchObject({ checkpoint: target, hasMoreOlder: true });
+      expect((await cache.getHead())?.turnIds).toHaveLength(40);
       expect(await reader.history.readTurn('missed-500')).toMatchObject({ state: 'ready' });
     } finally {
       disposeReader();
@@ -1339,9 +1339,9 @@ describe('Production Roost dispatch projection', () => {
     await fixture.close();
     const reopened = await nativeFixture(id);
     const peer = await nativeFixture(id);
-    const read = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const read = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
     let injected = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
       async function (...args) {
         const result = await read.apply(this, args);
         if (!injected) {
@@ -1375,11 +1375,11 @@ describe('Production Roost dispatch projection', () => {
       expect(latest.rows).toHaveLength(40);
       expect(latest.hasMoreOlder).toBe(true);
       const older = await fixture.backend.history.readOlderDirectoryPage!(latest.cursor!, 8000);
-      expect(older.startPosition).toBe(0);
+      expect(older.startPosition).toBeUndefined();
       expect(older.rows).toHaveLength(5);
       expect(older.hasMoreOlder).toBe(false);
       const fullLatest = await fixture.backend.history.readLatestDirectoryPage!(8000);
-      expect(fullLatest.startPosition).toBe(0);
+      expect(fullLatest.startPosition).toBeUndefined();
       expect(fullLatest.rows).toHaveLength(45);
     } finally {
       await fixture.close();

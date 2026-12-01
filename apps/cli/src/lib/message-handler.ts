@@ -5738,11 +5738,15 @@ export class MessageHandler {
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const history = (await this.getSessionBackend(sessionDoc)).history;
-      const total = await history.count();
       let turnStartedAt: number | undefined;
       let queuedInputs = 0;
       // Shallow rows only: queued inputs follow the running turn, within a bounded tail.
-      const rows = await history.readDirectory(Math.max(0, total - 50), total);
+      const rows = history.readLatestDirectoryPage
+        ? (await history.readLatestDirectoryPage(50)).rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - 50), total);
+          })();
       for (let index = rows.length - 1; index >= 0; index -= 1) {
         const row = rows[index]?.scalars;
         if (!row) continue;
@@ -7174,9 +7178,8 @@ export class MessageHandler {
       userTurnId,
       hasUserTurn: async (id) => {
         const backend = await this.getSessionBackend(sessionDoc);
-        return (await backend.readHistoryQuery()).some(
-          (row) => row.id === id && row.role === 'user'
-        );
+        const read = await backend.readTurn(id);
+        return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
       ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
@@ -9472,7 +9475,10 @@ export class MessageHandler {
         if (!response) throw new Error('History incremental recovery is unavailable');
         return response;
       }
-      if ((query.kind === 'readRange' || query.kind === 'readTurn') && query.atCheckpoint) {
+      if (
+        (query.kind === 'readRange' || query.kind === 'readTurn' || query.kind === 'readTurns') &&
+        query.atCheckpoint
+      ) {
         const retained = await backend.readHistoryCatchup?.(query, catchupSignal);
         if (retained) return retained;
       }
@@ -9498,6 +9504,21 @@ export class MessageHandler {
         const before = await history.getPublication();
         let result: unknown;
         let pageTurns: SessionHistoryReadResponse['pageTurns'];
+        const readPageTurnsByRowId = async (
+          rows: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
+        ): Promise<SessionHistoryInput[]> => {
+          const ids = rows.map((row) => {
+            if (!row.turnId) throw new Error('History page row is missing turn id');
+            return row.turnId;
+          });
+          const reads = history.readTurns
+            ? await history.readTurns(ids)
+            : await Promise.all(ids.map((id) => history.readTurn(id)));
+          return reads.map((read) => {
+            if (read.state !== 'ready') throw new Error('History page body is unavailable');
+            return read.turn as SessionHistoryInput;
+          });
+        };
         switch (query.kind) {
           case 'count':
             result = query.withCheckpoint
@@ -9509,6 +9530,11 @@ export class MessageHandler {
             break;
           case 'readTurn':
             result = await history.readTurn(query.turnId);
+            break;
+          case 'readTurns':
+            result = history.readTurns
+              ? await history.readTurns(query.turnIds)
+              : await Promise.all(query.turnIds.map((id) => history.readTurn(id)));
             break;
           case 'inputAcceptance':
             if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
@@ -9537,12 +9563,7 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readOlderPage':
@@ -9557,12 +9578,37 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readOldestPage':
+            if (!history.readOldestDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readOldestDirectoryPage(query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readNewerPage':
+            if (!history.readNewerDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readNewerDirectoryPage(query.cursor, query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readAll':
@@ -9580,9 +9626,13 @@ export class MessageHandler {
         )
           continue;
         const protectedRead =
-          ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+          ((query.kind === 'readLatestPage' ||
+            query.kind === 'readOlderPage' ||
+            query.kind === 'readOldestPage' ||
+            query.kind === 'readNewerPage') &&
             query.withCheckpoint) ||
           ((query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory') &&
@@ -9592,6 +9642,7 @@ export class MessageHandler {
           const current = await history.getCheckpoint();
           const expected =
             query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory'
@@ -9606,7 +9657,7 @@ export class MessageHandler {
           success: true,
           result,
           historyRevision: after.historyRevision,
-          historyCount: after.historyCount,
+          ...(after.historyCount !== undefined ? { historyCount: after.historyCount } : {}),
           historyChange: after.historyChange,
           ...(pageTurns ? { pageTurns } : {}),
         };
@@ -9617,9 +9668,13 @@ export class MessageHandler {
     } catch (error) {
       const protectedRead =
         query.kind === 'readChanges' ||
-        ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+        ((query.kind === 'readLatestPage' ||
+          query.kind === 'readOlderPage' ||
+          query.kind === 'readOldestPage' ||
+          query.kind === 'readNewerPage') &&
           query.withCheckpoint) ||
         ((query.kind === 'readTurn' ||
+          query.kind === 'readTurns' ||
           query.kind === 'readRange' ||
           query.kind === 'readQuery' ||
           query.kind === 'readDirectory') &&
@@ -11765,6 +11820,21 @@ export class MessageHandler {
               `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
             );
             effectiveOutcome = { outcome: 'cancelled' };
+          }
+        }
+
+        // Multi-writer Roost: the execution machine writes the adopted outcome
+        // directly onto the assistant turn body (if unsealed) or its state record
+        // (if sealed) so all devices converge even when concurrent responses race.
+        if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
+          try {
+            await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
+              ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+            });
+          } catch (error) {
+            this.logger.debug(
+              `[${sessionId}] Failed to persist adopted Roost permission outcome ${requestId}: ${formatErrorMessage(error)}`
+            );
           }
         }
 

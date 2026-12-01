@@ -9023,10 +9023,13 @@ export class SessionExecutionService {
     try {
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc);
-      const count = await backend.readHistoryCount();
-      const rows = (
-        await backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count)
-      ).flatMap((row) => (row.scalars ? [row.scalars] : []));
+      const rawRows = backend.history.readLatestDirectoryPage
+        ? (await backend.history.readLatestDirectoryPage(DEAD_TURN_SCAN_ROWS)).rows
+        : await (async () => {
+            const count = await backend.readHistoryCount();
+            return backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count);
+          })();
+      const rows = rawRows.flatMap((row) => (row.scalars ? [row.scalars] : []));
       const turnId = resolveActiveAssistantTurnId(rows);
       if (
         turnId === undefined ||

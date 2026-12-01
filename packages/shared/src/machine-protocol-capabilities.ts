@@ -159,9 +159,9 @@ export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
-/** v4 adds purpose-bound member read/edit proofs; older strict payloads are incompatible. */
-export const SESSION_HISTORY_PROTOCOL_VERSION = 4;
-export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 1;
+/** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
+export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
+export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_SUBSCRIPTION_PROTOCOL_VERSION = 1;
 export const SESSION_HISTORY_INSPECTION_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_PATCHES_PROTOCOL_VERSION = 1;

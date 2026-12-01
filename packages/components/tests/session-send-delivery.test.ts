@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
-import { getSessionRoomId, type MachineId, type SessionId } from '@lody/shared';
-import { prepareSignedIntent, type SessionSendRuntime } from '../src/lib/session-send-delivery';
+import { getSessionRoomId, type MachineId, type SessionHistory, type SessionId } from '@lody/shared';
+import {
+  activateUserTurn,
+  dispatchUserTurn,
+  prepareSignedIntent,
+  steerUserTurn,
+  type SessionSendRuntime,
+} from '../src/lib/session-send-delivery';
 import { SessionInputNotSentError } from '../src/lib/session-accepted-inputs';
 
 afterEach(() => {
@@ -73,5 +79,223 @@ describe('prepareSignedIntent error classification', () => {
         },
       })
     ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeRevoked'));
+  });
+});
+
+describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', () => {
+  const userTurn = (id: string): SessionHistory => ({
+    id,
+    role: 'user',
+    userId: 'user-1',
+    timestamp: '2026-11-26T00:00:00.000Z',
+    status: 'pending',
+    items: [{ type: 'text', text: id }],
+    inputConfig: {
+      cliType: 'builtin',
+      agentType: 'codex',
+      inputBlocks: [{ type: 'text', text: id }],
+    },
+  });
+
+  function makeRoostRuntime(options: {
+    latestUserMsgId?: string;
+    historyBackend?: 'roost' | 'loro';
+    turn?: SessionHistory;
+    compareTurnOrder?: (left: string, right: string) => Promise<number | null>;
+    dispatchResponse?: { accepted: boolean; disposition?: string } | null;
+    steerResponse?: { applied: boolean; disposition?: string } | null;
+    unreachable?: boolean;
+  }) {
+    const upserts: Array<{ roomId: string; patch: Record<string, unknown> }> = [];
+    const dispatchCalls: Array<{ machineId: MachineId; args: Record<string, unknown> }> = [];
+    const steerCalls: Array<{ machineId: MachineId; args: Record<string, unknown> }> = [];
+    const historyActions: Array<Record<string, unknown>> = [];
+    let countCalls = 0;
+    const state: { humanInputReceipts?: Record<string, { userId: string }> } = {};
+
+    const store = {
+      getState: () => state,
+      setState: (fn: (draft: typeof state) => void) => fn(state),
+      waitUntilSynced: async () => {},
+      sessionData: {
+        history: {
+          count: async () => {
+            countCalls += 1;
+            return 0;
+          },
+          readDirectory: async () => [],
+          readTurn: async (turnId: string) =>
+            options.turn && options.turn.id === turnId
+              ? { state: 'ready' as const, turn: options.turn }
+              : { state: 'missing' as const },
+          ...(options.compareTurnOrder ? { compareTurnOrder: options.compareTurnOrder } : {}),
+        },
+        commands: {
+          applyHistoryAction: async (action: Record<string, unknown>) => {
+            historyActions.push(action);
+            return { matched: true };
+          },
+        },
+      },
+    };
+
+    const runtime: SessionSendRuntime = {
+      repo: {
+        getDocMeta: async () => ({
+          meta: {
+            id: 'sess-roost',
+            machineId: 'machine-1',
+            historyBackend: options.historyBackend ?? 'roost',
+            ...(options.latestUserMsgId ? { latestUserMsgId: options.latestUserMsgId } : {}),
+          },
+        }),
+      },
+      writer: {
+        upsertDocMeta: async (roomId: string, patch: Record<string, unknown>) => {
+          upserts.push({ roomId, patch });
+        },
+      } as unknown as SessionSendRuntime['writer'],
+      sendResources: {
+        withSessionStore: async (_sessionId: SessionId, fn: (s: typeof store) => unknown) =>
+          fn(store),
+      } as unknown as SessionSendRuntime['sendResources'],
+      requestSessionDispatchTurn: async (
+        machineId: MachineId,
+        args: Record<string, unknown>
+      ) => {
+        dispatchCalls.push({ machineId, args });
+        return options.dispatchResponse ?? { accepted: true };
+      },
+      requestSessionSteer: async (machineId: MachineId, args: Record<string, unknown>) => {
+        steerCalls.push({ machineId, args });
+        return options.steerResponse ?? { applied: true };
+      },
+      ...(options.unreachable ? { isMachineRpcUnreachable: () => true } : {}),
+    } as unknown as SessionSendRuntime;
+
+    return {
+      runtime,
+      upserts,
+      dispatchCalls,
+      steerCalls,
+      historyActions,
+      get countCalls() {
+        return countCalls;
+      },
+    };
+  }
+
+  it('activateUserTurn uses compareTurnOrder without calling count() and never regresses watermark', async () => {
+    const later = makeRoostRuntime({
+      latestUserMsgId: 'u-2',
+      compareTurnOrder: async () => 1,
+    });
+    await activateUserTurn(later.runtime, 'sess-roost' as SessionId, 'u-1');
+    expect(later.upserts).toEqual([]);
+    expect(later.countCalls).toBe(0);
+
+    const earlier = makeRoostRuntime({
+      latestUserMsgId: 'u-1',
+      compareTurnOrder: async () => -1,
+    });
+    await activateUserTurn(earlier.runtime, 'sess-roost' as SessionId, 'u-2');
+    expect(earlier.upserts).toEqual([
+      { roomId: getSessionRoomId('sess-roost' as SessionId), patch: { latestUserMsgId: 'u-2' } },
+    ]);
+    expect(earlier.countCalls).toBe(0);
+
+    // Absent watermark in partial replica (`null`) allows the new turn to advance the watermark.
+    const absent = makeRoostRuntime({
+      latestUserMsgId: 'u-old-evicted',
+      compareTurnOrder: async () => null,
+    });
+    await activateUserTurn(absent.runtime, 'sess-roost' as SessionId, 'u-new');
+    expect(absent.upserts).toEqual([
+      { roomId: getSessionRoomId('sess-roost' as SessionId), patch: { latestUserMsgId: 'u-new' } },
+    ]);
+  });
+
+  it('dispatchUserTurn gates Roost fast-path RPC on waitForUploadAck while always advancing latestUserMsgId', async () => {
+    const turn = userTurn('u-roost-1');
+
+    const acked = makeRoostRuntime({
+      turn,
+      compareTurnOrder: async () => -1,
+      dispatchResponse: { accepted: true },
+    });
+    let onAcceptedCalled = false;
+    await dispatchUserTurn(acked.runtime, 'sess-roost' as SessionId, turn.id, {
+      waitForUploadAck: async () => true,
+      onAccepted: () => {
+        onAcceptedCalled = true;
+      },
+    });
+    expect(acked.dispatchCalls).toHaveLength(1);
+    expect(onAcceptedCalled).toBe(true);
+    expect(acked.upserts).toEqual([
+      {
+        roomId: getSessionRoomId('sess-roost' as SessionId),
+        patch: { latestUserMsgId: turn.id },
+      },
+    ]);
+
+    const timedOut = makeRoostRuntime({
+      turn,
+      compareTurnOrder: async () => -1,
+    });
+    await dispatchUserTurn(timedOut.runtime, 'sess-roost' as SessionId, turn.id, {
+      waitForUploadAck: async () => false,
+    });
+    expect(timedOut.dispatchCalls).toHaveLength(0);
+    expect(timedOut.upserts).toEqual([
+      {
+        roomId: getSessionRoomId('sess-roost' as SessionId),
+        patch: { latestUserMsgId: turn.id },
+      },
+    ]);
+  });
+
+  it('steerUserTurn on Roost never rewrites status from browser and never auto-promotes to follow-up', async () => {
+    const turn = { ...userTurn('u-guide-1'), status: 'pending_apply' as const };
+
+    const applied = makeRoostRuntime({
+      turn,
+      historyBackend: 'roost',
+      steerResponse: { applied: true },
+    });
+    let onAppliedCalled = false;
+    expect(
+      await steerUserTurn(applied.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
+        onApplied: () => {
+          onAppliedCalled = true;
+        },
+      })
+    ).toBe(true);
+    expect(onAppliedCalled).toBe(true);
+    expect(applied.steerCalls).toHaveLength(1);
+    expect(applied.historyActions).toEqual([]);
+
+    const rejected = makeRoostRuntime({
+      turn,
+      historyBackend: 'roost',
+      steerResponse: { applied: false, disposition: 'no-active-turn' },
+    });
+    expect(
+      await steerUserTurn(rejected.runtime, 'sess-roost' as SessionId, 'a-running', turn.id)
+    ).toBe(false);
+    expect(rejected.historyActions).toEqual([]);
+    expect(rejected.dispatchCalls).toEqual([]);
+
+    const unreachable = makeRoostRuntime({
+      turn,
+      historyBackend: 'roost',
+      unreachable: true,
+    });
+    expect(
+      await steerUserTurn(unreachable.runtime, 'sess-roost' as SessionId, 'a-running', turn.id)
+    ).toBe(false);
+    expect(unreachable.steerCalls).toEqual([]);
+    expect(unreachable.historyActions).toEqual([]);
+    expect(unreachable.dispatchCalls).toEqual([]);
   });
 });

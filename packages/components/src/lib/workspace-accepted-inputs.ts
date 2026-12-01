@@ -135,10 +135,13 @@ export function createWorkspaceAcceptedInputs(args: {
           if (send.delivery.kind === 'dispatch') {
             const accept = store.sessionData.inputAcceptance.acceptAndDispatch;
             if (!accept) throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            return {
-              ...(await accept.call(store.sessionData.inputAcceptance, send.entry)),
-              dispatchHandled: true,
-            };
+            const accepted = await accept.call(store.sessionData.inputAcceptance, send.entry);
+            return accepted.status === 'accepted' && accepted.localReplica
+              ? accepted
+              : {
+                  ...accepted,
+                  dispatchHandled: true,
+                };
           }
           return store.sessionData.inputAcceptance.accept(send.entry);
         },
@@ -169,6 +172,18 @@ export function createWorkspaceAcceptedInputs(args: {
       await validateTarget(send);
       throwIfSendAborted(signal);
       if (send.delivery.kind === 'dispatch') {
+        if (receipt.status === 'accepted' && receipt.localReplica) {
+          await deliverUserTurn(
+            args.runtimeForDelivery?.(signal) ?? runtime,
+            send,
+            args.onGuideOutcome,
+            {
+              waitForUploadAck: receipt.waitForUploadAck,
+              signal,
+            }
+          );
+          return undefined;
+        }
         return runtime.sendResources.withSessionStore(
           send.sessionId,
           (store) => {
