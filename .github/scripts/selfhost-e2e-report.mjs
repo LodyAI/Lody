@@ -64,6 +64,73 @@ export function readMobileIosFailureReason(logPath) {
   return match ? match[1] : 'unknown';
 }
 
+const KNOWN_ERROR_NAMES = [
+  'TimeoutError',
+  'AbortError',
+  'TypeError',
+  'SyntaxError',
+  'ReferenceError',
+  'RangeError',
+  'DOMException',
+  'Error',
+];
+
+function classifySafeErrorName(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/timed out|timeout/iu.test(raw)) return 'TimeoutError';
+  if (/load failed|failed to fetch|networkerror|ssl|tls|certificate/iu.test(raw)) {
+    return 'NetworkError';
+  }
+  for (const name of KNOWN_ERROR_NAMES) {
+    if (raw.includes(name)) return name;
+  }
+  return 'OtherError';
+}
+
+/**
+ * Extracts strictly numeric / enum diagnostics from the private iOS auth smoke
+ * log so public CI logs can distinguish network timeouts, missing Bearer
+ * headers, and HTTP status codes without exposing any URL, user ID, or token.
+ */
+export function readMobileIosAuthSummary(logPath) {
+  let log;
+  try {
+    log = readFileSync(logPath, 'utf8');
+  } catch {
+    return 'unavailable';
+  }
+  const marker = '[mobile-ios-auth-smoke] Diagnostics saved to ';
+  const idx = log.lastIndexOf(marker);
+  if (idx === -1) return 'unavailable';
+  const braceStart = log.indexOf('{', idx);
+  if (braceStart === -1) return 'unavailable';
+  const nextMarker = log.indexOf('\n[mobile-ios-auth-smoke] ', braceStart);
+  const candidate = (
+    nextMarker === -1 ? log.slice(braceStart) : log.slice(braceStart, nextMarker)
+  ).trim();
+  const lastBrace = candidate.lastIndexOf('}');
+  if (lastBrace === -1) return 'unavailable';
+  let diag;
+  try {
+    diag = JSON.parse(candidate.slice(0, lastBrace + 1));
+  } catch {
+    return 'unavailable';
+  }
+  const authReqs = Array.isArray(diag.authRequests) ? diag.authRequests : [];
+  const statuses = authReqs
+    .map((req) => (Number.isInteger(req?.status) ? String(req.status) : '0'))
+    .slice(0, 8);
+  const bearerCount = authReqs.filter((req) => req?.hasBearer === true).length;
+  const errNames = [
+    ...new Set(authReqs.map((req) => classifySafeErrorName(req?.networkError)).filter(Boolean)),
+  ];
+  const wsOpen = Number.isInteger(diag?.convexWs?.openCount) ? diag.convexWs.openCount : 0;
+  const wsQueries = Number.isInteger(diag?.convexWs?.queryUpdatedCount)
+    ? diag.convexWs.queryUpdatedCount
+    : 0;
+  return `reqs=${authReqs.length} statuses=${statuses.length ? statuses.join('/') : 'none'} bearer=${bearerCount} err=${errNames.length ? errNames.join('/') : 'none'} ws=${wsOpen}/${wsQueries}`;
+}
+
 export function findLatestVerifySummary(selfhostDir) {
   const baseDir = join(selfhostDir, 'local-stack', '.state', 'verify-release');
   if (!existsSync(baseDir)) return null;
@@ -167,6 +234,7 @@ async function main() {
   if (process.env.SELFHOST_SUITE_LABEL === 'selfhost-mobile-ios-smoke') {
     console.log(`[selfhost-e2e] mobile-ios-phase=${readMobileIosPhase(logPath)}`);
     console.log(`[selfhost-e2e] mobile-ios-reason=${readMobileIosFailureReason(logPath)}`);
+    console.log(`[selfhost-e2e] mobile-ios-auth=${readMobileIosAuthSummary(logPath)}`);
   }
 
   const webhookUrl = process.env.FEISHU_ALERT_WEBHOOK_URL;

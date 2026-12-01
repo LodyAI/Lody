@@ -25,7 +25,7 @@ type CreateLodyAuthClientOptions<Plugins extends BetterAuthClientPlugin[]> = {
   getSessionTimeoutMs?: number;
 };
 
-export const DEFAULT_GET_SESSION_TIMEOUT_MS = 8_000;
+export const DEFAULT_GET_SESSION_TIMEOUT_MS = 15_000;
 
 const isGetSessionRequest = (input: RequestInfo | URL): boolean => {
   const candidate =
