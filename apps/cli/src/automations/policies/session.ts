@@ -62,8 +62,6 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
       ];
     case 'auto-deliver':
       if (event.type !== DELIVERY_EVENT_TYPE || typeof event.data.step !== 'string') return [];
-      // Each request waits until the Session group is idle, and is dropped once the
-      // pull request has moved past the state that prompted it.
       return [
         {
           key: event.id,

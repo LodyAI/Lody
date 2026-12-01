@@ -88,8 +88,8 @@
   wake scans resolve candidates by the observed binding/model through normalized
   columns and deduplicate on the snapshot's `observedAt`.
   [Decision](../../../../.agents/notes/implemented/architecture/2026-11-21-automation-ledger-query-columns.md).
-- Auto delivery requests only the existing quick-action text and facts the agent
-  cannot discover, admitted under Session group settlement and a current-head guard.
+- Auto delivery sends only quick-action text and undiscoverable facts after the
+  Session and its Tabs settle and the PR head is rechecked.
   The daemon never mutates GitHub. Keep its per-kind repair limit and one merge
   request per head; exhausted limits stop with a reason, never retry. Non-busy
   receipt blocks surface as `stalled` (`request_blocked` + `blockReason`) without
