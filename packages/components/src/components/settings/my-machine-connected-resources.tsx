@@ -117,6 +117,8 @@ function ManageableMachineConnectedResources({
   flush = false,
   onManageAgents,
 }: MachineConnectedResourcesProps) {
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const { sections, isLoading, onSharedWithTeamChange } = useLocalProjectsAdmin();
   const { removeLocalProject } = useRemoveLocalProject();
   const [addFolderOpen, setAddFolderOpen] = useState(false);
@@ -147,7 +149,7 @@ function ManageableMachineConnectedResources({
         hideAgents={section === 'folders'}
         flush={flush}
         onManageAgents={onManageAgents}
-        onSharedWithTeamChange={onSharedWithTeamChange}
+        onSharedWithTeamChange={legacyQueriesEnabled ? onSharedWithTeamChange : undefined}
         onAddFolder={() => setAddFolderOpen(true)}
         onRemoveFolder={(row) => {
           void removeLocalProject({
@@ -197,8 +199,12 @@ function MachineConnectedResourcesContent({
   onRemoveFolder?: (row: ProjectSettingsRow) => void;
 }) {
   const { t } = useTranslation();
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const ordinarySharing = !(
+    mode?.descriptor &&
+    'contentMode' in mode.descriptor &&
+    mode.descriptor.contentMode === 'e2ee'
+  );
 
   const foldersAction =
     !readOnly && onAddFolder ? (
@@ -231,7 +237,7 @@ function MachineConnectedResourcesContent({
           <div {...stylex.props(styles.truncate, styles.name)}>{project.name}</div>
           <div {...stylex.props(styles.truncate, styles.path)}>{project.rootPath}</div>
         </div>
-        {!readOnly && adminRow && legacyQueriesEnabled && onSharedWithTeamChange ? (
+        {!readOnly && adminRow && ordinarySharing && onSharedWithTeamChange ? (
           <>
             <span {...stylex.props(styles.access)}>
               {t('workspace.projects.shareToggle', 'Share project with team')}
@@ -259,7 +265,7 @@ function MachineConnectedResourcesContent({
           </>
         ) : (
           <>
-            {legacyQueriesEnabled ? (
+            {ordinarySharing ? (
               <span {...stylex.props(styles.access)}>
                 {project.sharedWithTeam
                   ? t('workspace.machines.shared', 'Shared')
