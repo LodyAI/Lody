@@ -36,7 +36,7 @@ Les projets locaux utilisent désormais le même workflow de worktree que les pr
 
 - Chaque session dispose de son propre worktree isolé, créé automatiquement à la demande.
 - Lorsque la session est archivée, le worktree est libéré automatiquement.
-- Avant de créer un nouveau worktree, Lody récupère la branche choisie depuis son dépôt distant et part de la plus récente entre la branche locale et la branche distante. Si elles ont divergé, il part de la branche locale ; si la récupération échoue, il part de la branche déjà présente sur la machine. La conversation affiche un avis dès que les deux diffèrent ou que la récupération échoue. Vos propres branches et votre checkout ne sont pas modifiés.
+- Avant de créer un nouveau worktree, Lody récupère la branche choisie depuis son dépôt distant et part de la plus récente entre la branche locale et la branche distante. Si elles ont divergé, il part de la branche locale ; si la récupération échoue, il part de la branche déjà présente sur la machine. La conversation affiche un avis dès que les deux diffèrent ou que la récupération échoue. Si vous choisissez une branche distante, le worktree part de celle-ci et l’avis signale les commits locaux laissés de côté. Vos propres branches et votre checkout ne sont pas modifiés.
 
 Consultez [Worktrees](/fr/docs/worktrees) pour découvrir l'organisation complète et les principes de conception.
 

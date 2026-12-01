@@ -229,3 +229,14 @@ export const LocalWorktreeBaseFetchFailed: Story = {
     sessionId,
   },
 };
+
+/** The selected remote branch was used; the same-named local branch has commits it lacks. */
+export const LocalWorktreeBaseLocalUnused: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 2 commits not on origin/release. The worktree starts from origin/release as selected, without them.',
+      'localWorktreeBaseLocalUnused'
+    ),
+    sessionId,
+  },
+};

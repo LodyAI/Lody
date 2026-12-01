@@ -6,6 +6,7 @@ export const LOCAL_WORKTREE_BASE_NOTICE_SOURCES = {
   localAhead: 'localWorktreeBaseLocalAhead',
   diverged: 'localWorktreeBaseDiverged',
   fetchFailed: 'localWorktreeBaseFetchFailed',
+  localUnused: 'localWorktreeBaseLocalUnused',
 } as const;
 
 const shortRef = (ref: string): string => ref.replace(/^refs\/(heads|remotes)\//, '');
@@ -37,6 +38,11 @@ export function describeLocalWorktreeBaseRefresh(
       return {
         source: LOCAL_WORKTREE_BASE_NOTICE_SOURCES.diverged,
         message: `Local ${shortRef(refresh.localRef)} has ${commits(refresh.ahead)} not on ${shortRef(refresh.remoteRef)}, which has ${commits(refresh.behind)} not on local. The worktree starts from local ${shortRef(refresh.localRef)}.`,
+      };
+    case 'local-unused':
+      return {
+        source: LOCAL_WORKTREE_BASE_NOTICE_SOURCES.localUnused,
+        message: `Local ${shortRef(refresh.localRef)} has ${commits(refresh.ahead)} not on ${shortRef(refresh.remoteRef)}. The worktree starts from ${shortRef(refresh.remoteRef)} as selected, without them.`,
       };
     case 'fetch-failed':
       return {

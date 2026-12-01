@@ -1227,7 +1227,7 @@ describe('local-project helpers', () => {
         refresh: { kind: 'diverged', ahead: 1, behind: 1 },
       });
 
-      // An explicitly selected remote branch is fetched and used as-is.
+      // A selected remote branch is used as chosen; left-out local commits are reported.
       const pushedAgain = commitFile(teammateDir, 'teammate-3.txt');
       runGit(teammateDir, ['push', 'origin', 'main']);
       await expect(
@@ -1240,7 +1240,12 @@ describe('local-project helpers', () => {
           refName: 'refs/remotes/origin/main',
           commitHash: pushedAgain,
         },
-        refresh: { kind: 'current' },
+        refresh: {
+          kind: 'local-unused',
+          localRef: 'refs/heads/main',
+          remoteRef: 'refs/remotes/origin/main',
+          ahead: 1,
+        },
       });
 
       // A local-only branch without an upstream has nothing to compare against.
@@ -1267,6 +1272,12 @@ describe('local-project helpers', () => {
       runGit(teammateDir, ['push', 'origin', 'release']);
 
       await expect(refreshWorktreeBase(projectDir, 'release')).resolves.toMatchObject({
+        base: { kind: 'remote', refName: 'refs/remotes/origin/release', commitHash: pushed },
+        refresh: { kind: 'remote-ahead', localRef: 'refs/heads/release', behind: 1 },
+      });
+      await expect(
+        refreshWorktreeBase(projectDir, 'lody:branch:remote:origin:release')
+      ).resolves.toMatchObject({
         base: { kind: 'remote', refName: 'refs/remotes/origin/release', commitHash: pushed },
         refresh: { kind: 'remote-ahead', localRef: 'refs/heads/release', behind: 1 },
       });

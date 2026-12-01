@@ -3572,6 +3572,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "Tu rama local y la remota tienen commits que la otra no tiene. Este worktree parte de la versión local; haz pull o rebase si necesitas los cambios remotos.",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "No se pudo obtener la versión remota más reciente",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody no pudo obtener la rama remota, así que este worktree parte de la versión que ya hay en esta máquina y puede estar desactualizado.",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "Creado desde la rama remota que elegiste",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Tu rama local con el mismo nombre tiene commits que no están en esta rama remota, así que no están en este worktree.",
   "sessions.tabs.archivedTabs": "Pestañas archivadas",
   "sessions.tabs.archivedCount": "Archivadas ({{count}})",
   "sessions.tabs.closeConfirm": "¿Cerrar esta pestaña?",

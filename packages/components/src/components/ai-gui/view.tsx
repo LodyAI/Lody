@@ -5202,6 +5202,17 @@ function localWorktreeBaseNoticeCopy(
           'Your local branch and its remote each have commits the other does not. This worktree starts from the local version; pull or rebase if you need the remote changes.'
         ),
       };
+    case 'localWorktreeBaseLocalUnused':
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused',
+          'Started from the remote branch you selected'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance',
+          'Your local branch of the same name has commits that are not on this remote branch, so they are not in this worktree.'
+        ),
+      };
     case 'localWorktreeBaseFetchFailed':
       return {
         label: t(

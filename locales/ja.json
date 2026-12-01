@@ -3572,6 +3572,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseDivergedGuidance": "ローカルブランチとリモートブランチの双方に、相手にないコミットがあります。この worktree はローカルの版から作成されました。リモートの変更が必要な場合は pull または rebase してください。",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailed": "リモートの最新版を取得できませんでした",
   "sessions.systemNotices.agentWarning.localWorktreeBaseFetchFailedGuidance": "Lody はリモートブランチを取得できなかったため、この worktree はこのマシンにある版から作成されました。最新ではない可能性があります。",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnused": "選択したリモートブランチから作成しました",
+  "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "同じ名前のローカルブランチに、このリモートブランチにないコミットがあります。それらはこの worktree には含まれていません。",
   "sessions.tabs.archivedTabs": "アーカイブ済みタブ",
   "sessions.tabs.archivedCount": "アーカイブ済み ({{count}})",
   "sessions.tabs.closeConfirm": "このタブを閉じますか？",

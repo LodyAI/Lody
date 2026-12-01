@@ -640,7 +640,8 @@ export type LocalProjectWorktreeBaseRefresh =
     }
   | { kind: 'remote-ahead'; localRef: string; remoteRef: string; behind: number }
   | { kind: 'local-ahead'; localRef: string; remoteRef: string; ahead: number }
-  | { kind: 'diverged'; localRef: string; remoteRef: string; ahead: number; behind: number };
+  | { kind: 'diverged'; localRef: string; remoteRef: string; ahead: number; behind: number }
+  | { kind: 'local-unused'; localRef: string; remoteRef: string; ahead: number };
 
 export type RefreshedLocalProjectWorktreeBase = {
   base: ResolvedLocalProjectBranch;
@@ -746,8 +747,9 @@ function countAheadBehindImpl(
 
 /**
  * Refreshes a resolved worktree base from its remote before a fresh worktree is
- * cut. A remote selector is fetched and used as-is. A local branch with an
- * upstream is fetched and compared: whichever side contains the other is used,
+ * cut. A remote selector is fetched and used as chosen, reporting commits only its
+ * same-named local branch has. A local branch with an upstream is fetched and
+ * compared: whichever side contains the other is used,
  * and a divergence keeps the local branch. A failed or timed-out fetch keeps
  * the previously known refs. Only the remote-tracking ref is written.
  */
@@ -790,7 +792,20 @@ function refreshLocalProjectWorktreeBaseAtRootPathImpl(
           })
         );
       }
-      return { base: { ...resolved, commitHash: remoteCommit }, refresh: { kind: 'current' } };
+      const base = { ...resolved, commitHash: remoteCommit };
+      const localRef = `refs/heads/${resolved.branchName}`;
+      if (!(yield* resolveCommitAtRefImpl(normalizedRootPath, localRef))) {
+        return { base, refresh: { kind: 'current' } };
+      }
+      const { ahead, behind } = yield* countAheadBehindImpl(
+        normalizedRootPath,
+        localRef,
+        resolved.refName
+      );
+      const comparison = { localRef, remoteRef: resolved.refName };
+      if (ahead > 0) return { base, refresh: { kind: 'local-unused', ...comparison, ahead } };
+      if (behind > 0) return { base, refresh: { kind: 'remote-ahead', ...comparison, behind } };
+      return { base, refresh: { kind: 'current' } };
     }
     if (!remoteCommit) return { base: resolved, refresh: { kind: 'no-upstream' } };
 
