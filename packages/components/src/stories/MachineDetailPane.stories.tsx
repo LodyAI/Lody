@@ -87,6 +87,7 @@ type StoryProps = {
   presenceOnline?: boolean;
   showUpdate?: boolean;
   showIdentityRestore?: boolean;
+  nestedDevices?: boolean;
 };
 
 function StoryWrapper({
@@ -102,6 +103,7 @@ function StoryWrapper({
   presenceOnline = false,
   showUpdate = false,
   showIdentityRestore = false,
+  nestedDevices = false,
 }: StoryProps) {
   const [store] = useState(() => {
     const nextStore = createStore();
@@ -122,7 +124,8 @@ function StoryWrapper({
     <Provider store={store}>
       <div {...stylex.props(storyStyles.panel)}>
         <MachineDetailPane
-          mode={showIdentityRestore ? 'devices' : 'agents'}
+          mode={showIdentityRestore || nestedDevices ? 'devices' : 'agents'}
+          onBack={nestedDevices ? () => {} : undefined}
           onRestoreIdentity={
             showIdentityRestore
               ? async () => {
@@ -270,6 +273,16 @@ export const DesktopDaemonUpdateBanner: Story = {
     canDelete: true,
     presenceOnline: true,
     showUpdate: true,
+  },
+};
+
+export const NestedDaemonUpdate: Story = {
+  args: {
+    showPing: true,
+    showRestart: true,
+    presenceOnline: true,
+    showUpdate: true,
+    nestedDevices: true,
   },
 };
 
