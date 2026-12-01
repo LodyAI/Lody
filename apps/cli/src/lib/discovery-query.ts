@@ -15,13 +15,20 @@ export const DiscoveryQuerySchema = z
     onlineStatus: z.enum(['online', 'offline', 'unknown']).optional(),
     /** Machines only: ask each listed online Machine for memory and disk. */
     includeResources: z.boolean().optional(),
+    /** Machines only: include protocol capabilities. */
+    verbose: z.boolean().optional(),
   })
   .strict();
 export type DiscoveryQuery = z.input<typeof DiscoveryQuerySchema>;
 const pageKeys = { query: true, limit: true, cursor: true } as const;
 const machineScopedListSchema = DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true });
 export const ResourceListSchemas = {
-  machine: DiscoveryQuerySchema.pick({ ...pageKeys, onlineStatus: true, includeResources: true }),
+  machine: DiscoveryQuerySchema.pick({
+    ...pageKeys,
+    onlineStatus: true,
+    includeResources: true,
+    verbose: true,
+  }),
   project: DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true, kind: true }),
   agent_config: machineScopedListSchema,
   agent_role: machineScopedListSchema,

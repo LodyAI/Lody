@@ -552,6 +552,19 @@ Unsupported fields are rejected.
 - Sanitized `MessageTextSpan` records in the driving Turn (`sourceTurnId`) and up to 25 recent user turns in the calling Session resolve `@slug` and chip labels next, disambiguating same-titled Sessions and binding both `roleId` and `machineId` from multi-machine Role mention chips.
 - Unique `@slug`, target `alias`, or case-insensitive `name` values and unique short ID prefixes (4–35 characters) resolve against the authorized catalog; cold-replica misses in `lody_session_create` fall through to `validateSessionCreateOptions` so unconfirmed caches still return retryable `SYNC_UNAVAILABLE`.
 - Ambiguous or unknown selectors fail closed inside the strict `LodyErrorSchema` message with `Did you mean` JSON candidates (`shortId`, `name`/`title`, `slug`) ranked by prefix/substring match and bounded Damerau-Levenshtein distance over `canReadAgentRole` and authorized Sessions/Machines only.
+- An omitted agent config with several fitting configs on the target machine fails with `AGENT_CONFIG_AMBIGUOUS` (`INVALID_ITEM` in batch items), never a guess. The message names `agentConfigId` and the five candidates most recently run on that machine (a Session there whose agent replied), each with id, name, description, brand, model and last run time, and points the rest to `lody_catalog` `agent_configs`. Same-named configs such as several `Claude Code` accounts are told apart this way. The CLI keeps its `--agent-config` wording ([decision](../../../../.agents/notes/implemented/feature/2026-12-01-mcp-create-and-catalog-readability.md)).
+
+## Create titles and machine listings
+
+`lody_session_create` accepts `title` in single mode and in batch items. It is part of
+the frozen canonical command, so retries and daemon recovery create the same name, and it
+is written as `titleSource: 'user'`, like a rename, so generated titles never replace it.
+`label` stays a batch result label; a single create that passes it gets a validation issue
+naming `title`. `lody_catalog` `machines` omits `protocolCapabilities` unless `verbose`
+(the CLI `lody discovery machines` passes it) and leaves out quota windows whose reset has
+passed. Each rate-limit key keeps only its latest snapshot, but rows from versions before
+per-config keys and configs unused since are never overwritten; deleting those rows is
+deferred until desktop and mobile quota readers are checked.
 
 ## Session management authority
 

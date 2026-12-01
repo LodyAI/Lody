@@ -24,6 +24,7 @@ import {
   getSessionRoomId,
   workspaceFlockKeys,
   type AgentConfigId,
+  type AgentConfigMeta,
   type AcpCapabilityCacheEntry,
   type AgentRole,
   type AgentRoleId,
@@ -44,7 +45,9 @@ import {
   LodyOperationStoreError,
 } from '@/orchestration/operation-store';
 import {
+  AgentConfigAmbiguousError,
   applyAgentRunConfigSelection,
+  rankAgentConfigCandidates,
   resolveEffectiveSessionCreateDispatchConfig,
   validateTurnConfigOptionValues,
   validateTurnModeAndModel,
@@ -620,6 +623,96 @@ describe('resolveUploadPath', () => {
 });
 
 describe('session MCP input schemas', () => {
+  it('names ambiguous agent configs by the MCP field, most recently run first', () => {
+    const config = (id: string, extra: Partial<AgentConfigMeta> = {}) =>
+      ({ id, machineId: 'machine-1', name: 'Claude Code', ...extra }) as AgentConfigMeta;
+    const configs = [
+      config('config-a', { description: 'Personal account' }),
+      config('config-b', { brandId: 'deepseek' as never }),
+      ...['c', 'd', 'e', 'f'].map((id) => config(`config-${id}`)),
+    ];
+    const session = (agentConfigId: string, lastMessageAt: number, replied = true) =>
+      ({
+        machineId: 'machine-1',
+        agentConfigId,
+        lastMessageAt,
+        lastModel: replied ? { name: 'Synthetic Model' } : null,
+      }) as SessionMeta;
+    const candidates = rankAgentConfigCandidates(configs, 'machine-1' as MachineId, [
+      session('config-b', 2_000),
+      session('config-a', 1_000),
+      session('config-f', 3_000, false),
+      { ...session('config-c', 9_000), machineId: 'other-machine' } as SessionMeta,
+    ]);
+    expect(candidates.map(({ id }) => id)).toEqual([
+      'config-b',
+      'config-a',
+      'config-c',
+      'config-d',
+      'config-e',
+      'config-f',
+    ]);
+    const error = new AgentConfigAmbiguousError('machine-1' as MachineId, configs, candidates);
+    expect(error.message).toContain('pass --agent-config');
+    const result = mcpErrorResult(error);
+    const content = result.content[0];
+    if (!content || content.type !== 'text') throw new Error('expected text result');
+    const { error: reply } = JSON.parse(content.text);
+    expect(reply).toMatchObject({ code: 'AGENT_CONFIG_AMBIGUOUS', retryable: false });
+    expect(reply.message).toContain('pass agentConfigId');
+    expect(reply.message).not.toContain('--agent-config');
+    expect(reply.message).toContain(
+      'config-b "Claude Code" (brand deepseek; model Synthetic Model; last ran here 1970-01-01T00:00:02.000Z)'
+    );
+    expect(reply.message).toContain('config-a "Claude Code" (Personal account;');
+    expect(reply.message).not.toContain('config-f');
+    expect(reply.message).toContain(
+      '1 more: lody_catalog({action:"agent_configs", arguments:{machineId:"machine-1"}})'
+    );
+  });
+
+  it('names a created Session with title and points a single-mode label to it', () => {
+    const create = SessionCreateCombinedToolInputSchema;
+    expect(
+      create.safeParse({ operationId: 'single-1', prompt: 'review', title: 'Review PR 590' })
+        .success
+    ).toBe(true);
+    expect(
+      create.safeParse({
+        operationId: 'batch-1',
+        items: [{ prompt: 'review', title: 'Review PR 590', label: 'pr-590' }],
+      }).success
+    ).toBe(true);
+    expect(
+      create.safeParse({ operationId: 'single-1', prompt: 'review', title: 'x'.repeat(201) })
+        .success
+    ).toBe(false);
+    const labelled = create.safeParse({ operationId: 'single-1', prompt: 'review', label: 'x' });
+    expect(labelled.success).toBe(false);
+    expect(labelled.error?.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          message: 'label is a batch-mode result label; name a single Session with title.',
+        }),
+      ])
+    );
+    expect(
+      buildResolvedMcpCreateCanonicalCommand({
+        prompt: 'review',
+        input: { prompt: 'review', title: 'Review PR 590' },
+      } as never)
+    ).toMatchObject({ prompt: 'review', title: 'Review PR 590' });
+    expect(
+      buildResolvedMcpCreateCanonicalCommand({
+        prompt: 'review',
+        input: { prompt: 'review' },
+      } as never)
+    ).not.toHaveProperty('title');
+    expect(
+      buildMcpCreateOptions({ prompt: 'review', title: 'Review PR 590' }, createMcpContext())
+    ).toMatchObject({ title: 'Review PR 590' });
+  });
+
   it('preserves retryable daemon overload errors at the MCP boundary', () => {
     const result = mcpErrorResult(
       new LocalDaemonAvailabilityError({

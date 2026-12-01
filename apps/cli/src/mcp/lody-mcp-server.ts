@@ -165,6 +165,7 @@ import {
   type DelegatedSessionRequester,
   assertSessionManagementAccess,
   SessionManagementAccessDeniedError,
+  AgentConfigAmbiguousError,
 } from '@/commands/session';
 import { classifyMachinePresence, type MachinePresence } from '@/commands/session-machine-presence';
 import type {
@@ -567,6 +568,13 @@ const SessionCreateCommandInputShape = {
     .trim()
     .default('')
     .describe('Self-contained task/context; optional with attachments.'),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_MCP_SESSION_TITLE_CHARS)
+    .optional()
+    .describe('Session title; like a rename, generated titles never replace it.'),
   agentRoleId: z
     .string()
     .trim()
@@ -837,6 +845,7 @@ const SessionCreateBatchItemShape = {
     .min(1)
     .optional()
     .describe('Self-contained task/context; required after defaults merge.'),
+  title: SessionCreateCommandInputShape.title,
   agentRoleId: SessionCreateCommandInputShape.agentRoleId,
   agentRoleMachineId: SessionCreateCommandInputShape.agentRoleMachineId,
   machineId: SessionCreateCommandInputShape.machineId,
@@ -1051,19 +1060,28 @@ const BATCH_MODE_PROMPT_HINT =
  * (attachments, resume, legacy wait); with them it is exactly the former batch tool,
  * whose schema rejects every single-only field.
  */
+/** `label` names batch results only; a single create names its Session with `title`. */
+const singleCreateLabelHint = (issue: { code?: string; keys?: readonly string[] }) =>
+  issue.code === 'unrecognized_keys' && issue.keys?.includes('label')
+    ? 'label is a batch-mode result label; name a single Session with title.'
+    : undefined;
+
 const SessionCreateCombinedToolInputSchema = z
-  .object({
-    ...SessionCreateToolInputSchema.shape,
-    defaults: SessionCreateManyToolInputSchema.shape.defaults
-      .describe('Batch mode: item defaults; items override fields shallowly.')
-      .meta(CREATE_BATCH_FIELD),
-    items: SessionCreateManyToolInputSchema.shape.items
-      .optional()
-      .describe(
-        `Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
-      )
-      .meta(CREATE_BATCH_FIELD),
-  })
+  .object(
+    {
+      ...SessionCreateToolInputSchema.shape,
+      defaults: SessionCreateManyToolInputSchema.shape.defaults
+        .describe('Batch mode: item defaults; items override fields shallowly.')
+        .meta(CREATE_BATCH_FIELD),
+      items: SessionCreateManyToolInputSchema.shape.items
+        .optional()
+        .describe(
+          `Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
+        )
+        .meta(CREATE_BATCH_FIELD),
+    },
+    { error: singleCreateLabelHint }
+  )
   .strict()
   .superRefine(
     delegateModeValidation((value) =>
@@ -1504,6 +1522,9 @@ const normalizeMcpError = (error: unknown) => {
   ) {
     return error.toLodyError();
   }
+  if (error instanceof AgentConfigAmbiguousError) {
+    return makeLodyError('AGENT_CONFIG_AMBIGUOUS', formatAgentConfigAmbiguity(error), false);
+  }
   const machineAccessError = toMachineAccessMcpError(error);
   if (machineAccessError) {
     return makeLodyError(
@@ -1862,6 +1883,7 @@ const buildResolvedMcpCreateCanonicalCommand = (
   deadlineSeconds?: number
 ): Record<string, unknown> => ({
   prompt: resolved.prompt,
+  ...(resolved.input.title ? { title: resolved.input.title } : {}),
   ...(resolved.input.mcpServerIds !== undefined
     ? { mcpServerIds: resolved.input.mcpServerIds }
     : {}),
@@ -1899,6 +1921,9 @@ const buildMcpCreateOptions = (
   }
   if (input.agentConfigId !== undefined) {
     options.agentConfig = input.agentConfigId;
+  }
+  if (input.title !== undefined) {
+    options.title = input.title;
   }
   if (input.useCurrentSessionAsParent !== undefined) {
     options.useCurrentSessionAsParent = input.useCurrentSessionAsParent;
@@ -1967,8 +1992,37 @@ const addCompletedTurnToResponse = async (
   };
 };
 
+const AMBIGUOUS_AGENT_CONFIG_CANDIDATES = 5;
+
+/** MCP wording: the field to pass, and the candidates most recently run on that machine. */
+const formatAgentConfigAmbiguity = (error: AgentConfigAmbiguousError): string => {
+  const shown = error.candidates.slice(0, AMBIGUOUS_AGENT_CONFIG_CANDIDATES).map((candidate) => {
+    const details = [
+      candidate.description,
+      candidate.brand && `brand ${candidate.brand}`,
+      candidate.model && `model ${candidate.model}`,
+      candidate.lastRanAt ? `last ran here ${candidate.lastRanAt}` : 'not run here yet',
+    ].filter(Boolean);
+    return `${candidate.id} "${candidate.name}" (${details.join('; ')})`;
+  });
+  const rest = error.candidates.length - shown.length;
+  return [
+    `Multiple agent configs are available on machine ${error.machineId}; pass agentConfigId (an ID, unique name or ID prefix).`,
+    `Candidates, most recently run first: ${shown.join(', ')}.`,
+    ...(rest > 0
+      ? [
+          `${rest} more: lody_catalog({action:"agent_configs", arguments:{machineId:"${error.machineId}"}}).`,
+        ]
+      : []),
+  ].join(' ');
+};
+
 const formatMcpErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+  error instanceof AgentConfigAmbiguousError
+    ? formatAgentConfigAmbiguity(error)
+    : error instanceof Error
+      ? error.message
+      : String(error);
 
 const buildWaitErrorResponse = (
   base: Record<string, unknown>,
