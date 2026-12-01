@@ -83,7 +83,7 @@ const GREEN = '\x1b[32m';
 const BLUE = '\x1b[34m';
 const DIM = '\x1b[2m';
 
-class StoryTerminalChannel implements TerminalChannel {
+export class StoryTerminalChannel implements TerminalChannel {
   private seq = 0;
   private readonly terminals = new Map<string, { terminalId: string; cwd: string; line: string }>();
   private readonly dataHandlers = new Set<(event: TerminalDataEvent) => void>();

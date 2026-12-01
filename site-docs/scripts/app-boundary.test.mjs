@@ -28,10 +28,13 @@ await test('app imports, scans and dependencies are reported', () => {
       "import { ChatComposer } from '@/components/chat/chat-composer';",
       "import type { SessionMeta } from '@lody/shared';",
       "const lazyView = () => import('@/components/ai-gui/view');",
-      "import { Menu } from '@lody/components/ui/menu';",
+      "import { Button } from '@lody/ui/button';",
     ].join('\n'),
     'app/global.css': "@source '../../packages/components/src/**/*.{ts,tsx}';",
-    'vite.config.ts': "const src = path.resolve(dirname, '../packages/components/src');",
+    'vite.config.ts': [
+      "const src = path.resolve(dirname, '../packages/components/src');",
+      "import { stylexOptions } from '../packages/ui/stylex-options';",
+    ].join('\n'),
   });
   try {
     assert.deepEqual(findAppBoundaryViolations(root), [
@@ -39,8 +42,9 @@ await test('app imports, scans and dependencies are reported', () => {
       'components/preview.tsx:2 imports an app workspace package',
       'components/preview.tsx:3 imports the app through the `@/*` alias',
       'components/preview.tsx:4 imports an app workspace package',
-      'app/global.css:1 points at `packages/components/src` (alias, Tailwind @source, or path)',
-      'vite.config.ts:1 points at `packages/components/src` (alias, Tailwind @source, or path)',
+      'app/global.css:1 points at `packages/components/src` or `packages/ui` (alias, Tailwind @source, or path)',
+      'vite.config.ts:1 points at `packages/components/src` or `packages/ui` (alias, Tailwind @source, or path)',
+      'vite.config.ts:2 points at `packages/components/src` or `packages/ui` (alias, Tailwind @source, or path)',
       'package.json dependencies depends on @lody/shared',
     ]);
   } finally {
@@ -48,17 +52,13 @@ await test('app imports, scans and dependencies are reported', () => {
   }
 });
 
-await test('site-owned aliases, @lody/ui primitives and prose mentions are allowed', () => {
+await test('site-owned aliases and prose mentions are allowed', () => {
   const root = fixture({
-    'package.json': JSON.stringify({
-      dependencies: { react: '19.0.0', '@lody/ui': 'workspace:*' },
-    }),
+    'package.json': JSON.stringify({ dependencies: { react: '19.0.0' } }),
     'components/section.tsx': [
       "import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';",
-      "import { Menu } from '@lody/ui/menu';",
       '// Mirrors the app composer in @lody/components; copy, never import.',
     ].join('\n'),
-    'vite.config.ts': "import { stylexOptions } from '../packages/ui/stylex-options';",
   });
   try {
     assert.deepEqual(findAppBoundaryViolations(root), []);

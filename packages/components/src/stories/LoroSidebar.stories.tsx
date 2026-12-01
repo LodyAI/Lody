@@ -434,14 +434,22 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-type StoryLayoutProps = Parameters<typeof LoroSidebar>[0] & {
+export type StoryLayoutProps = Parameters<typeof LoroSidebar>[0] & {
   storyContent?: ReactNode;
   /** Between the sidebar and the page card, as the shell places pinned Today. */
   besideSidebar?: ReactNode;
+  /** Status placement by session id (Later / Settled), as the app reads it from metadata. */
+  statusPlacement?: Record<string, { snoozedUntil?: number; settledAt?: number }>;
   fullApp?: boolean;
 };
 
-function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: StoryLayoutProps) {
+export function StoryLayout({
+  storyContent,
+  besideSidebar,
+  fullApp = false,
+  statusPlacement,
+  ...args
+}: StoryLayoutProps) {
   const [activeNav, setActiveNav] = useState<LoroSidebarNavKey>(args.activeNav ?? 'home');
   const [workspaceId, setWorkspaceId] = useState(args.currentWorkspaceId);
   const baseSessionListProps = args.sessionListProps ?? demoTaskListProps;
@@ -530,8 +538,11 @@ function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: 
   };
 
   const allSidebarItems = useMemo<SidebarUpdatedItem[]>(
-    () => buildDemoUpdatedItems(sessions, chatScope),
-    [sessions, chatScope]
+    () =>
+      buildDemoUpdatedItems(sessions, chatScope).map((item) =>
+        statusPlacement?.[item.id] ? { ...item, ...statusPlacement[item.id] } : item
+      ),
+    [sessions, chatScope, statusPlacement]
   );
   const pinnedItems = useMemo(
     () => allSidebarItems.filter((item) => item.isPinned),
@@ -942,7 +953,7 @@ export const NavigationShortcuts: Story = {
 };
 
 /** Compact builder for the opened-by demo rows below. */
-function buildOpenedDemoRow(
+export function buildOpenedDemoRow(
   sessionId: string,
   title: string,
   openedBySessionId: string | undefined,

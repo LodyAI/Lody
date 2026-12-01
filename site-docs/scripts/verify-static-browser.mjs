@@ -390,11 +390,44 @@ async function faults() {
         );
       });
       if (urlPath === '/' || urlPath === '/zh') {
-        // The product stage renders inside an OptionalEnhancement boundary, so a
-        // crash there blanks the stage without failing anything else on the page.
-        await run(`landing app preview mounts ${urlPath}`, async () => {
+        // The product screenshot is lazy: once scrolled to, the current theme's
+        // image for this locale loads and the other theme's stays unfetched. A
+        // fresh page, because the hydration check above toggled the theme.
+        await run(`landing product screenshot loads ${urlPath}`, async () => {
+          const page = await context.newPage();
+          await page.goto(origin + urlPath);
           await page.locator('section.home-stage').scrollIntoViewIfNeeded();
-          await page.locator('.home-stage__frame h2').first().waitFor({ state: 'visible' });
+          const shot = page.locator('.home-stage__shot img:visible');
+          await shot.waitFor({ state: 'visible' });
+          await page.waitForFunction(
+            () => {
+              const image = [...document.querySelectorAll('.home-stage__shot img')].find(
+                (candidate) => candidate.checkVisibility()
+              );
+              return image?.complete && image.naturalWidth > 0;
+            },
+            undefined,
+            { timeout: 15_000 }
+          );
+          const locale = urlPath === '/' ? 'en' : 'zh';
+          const loaded = await page.evaluate(() =>
+            performance
+              .getEntriesByType('resource')
+              .map((entry) => new URL(entry.name).pathname)
+              .filter((pathname) => pathname.startsWith('/landing/showcase/'))
+          );
+          assert.ok(loaded.length > 0, 'No showcase image was fetched');
+          for (const pathname of loaded) {
+            assert.ok(
+              pathname.startsWith(`/landing/showcase/${locale}-`),
+              `Fetched another locale's screenshot: ${pathname}`
+            );
+          }
+          assert.equal(
+            new Set(loaded.map((pathname) => pathname.split('-').at(-2))).size,
+            1,
+            `Fetched both themes: ${loaded.join(', ')}`
+          );
         });
       }
     } finally {

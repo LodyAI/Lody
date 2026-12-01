@@ -1,4 +1,4 @@
-# 黑白灰 ASCII 落地页与可交互产品演示区
+# 黑白灰 ASCII 落地页与 Storybook 截图产品演示区
 
 Status: implemented
 Translation: current
@@ -12,10 +12,10 @@ Supersedes: [官网 shader 占满核显](../../archived/bug-fix/2026-10-15-site-
 毛玻璃面板下运行全屏 domain-warp WebGL 场。访客只是在阅读时，两者也一直占用 GPU，
 而且每呈现一帧，合成器都要重新模糊所有毛玻璃面板。现在站点改为分层的黑白灰体系：
 发丝线、静态 CSS 点阵和预烘焙的径向 hover 光晕，只在首屏用一个小的 Canvas2D 绘制
-Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演示，而是用站点自有组件在
-`@lody/ui` 基础控件上重建 App 当前的桌面外壳；`@lody/ui` 是站点唯一允许引用的 workspace
-包。代价是页面更安静，且 App 外观变化后演示区仍需重新对照复制；在真实核显上的 GPU
-与帧时间收益尚未测量。
+Lody logo 的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演示，而是展示 App 自身组件
+的截图：用一个专用 Storybook story 为 8 种语言、明暗两种主题分别截取，每次访问只懒加载
+一张。代价是页面更安静，演示区是图片而不是可操作的演示；在真实核显上的 GPU 与帧时间
+收益尚未测量。
 
 ## 问题
 
@@ -27,7 +27,10 @@ Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演
   面板让每一帧都重新执行 backdrop blur。
 - 脚本演示会自动轮播四个标签、移动假光标，并在运行时全局替换
   `Element.prototype.scrollIntoView` 和 `HTMLElement.prototype.focus`，以免点击把落地页
-  滚走。访客只能看，不能自己试。
+  滚走。
+- 本分支先尝试过手写复刻当前 App，结果一接触就走样：编造了 App 没有的侧边栏分组
+  （Merged、顶层的 Later）、新建分组按钮、分享弹层、PR 标签页和终端内容。靠肉眼对照
+  复制外观无法保持一致。
 
 ## 决策
 
@@ -39,21 +42,27 @@ Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演
   CSS 径向渐变。hover 光晕由一个委托的、经 rAF 节流的 `pointermove` 监听器把
   `--glow-x/--glow-y` 写到指针下的 `[data-glow]` 元素上，淡入一个静态径向渐变，
   hover 从不触发模糊。
-- **ASCII 标志。** `ascii-jellyfish.tsx` 只把 favicon 路径栅格化一次成覆盖率网格，再从字形
-  图集贴图；发光版本只烘焙一次。约 14fps，只在可见且标签页处于前台时运行，并在
-  load + idle 之后启动；减少动态效果时只画一帧静态图。静态 HTML 显示同一标志的 CSS
-  点阵剪影（以 `/favicon-dark.svg` 作遮罩）。
+- **ASCII 标志。** `ascii-jellyfish.tsx` 把 `site-docs/public/landing/lody-mark-mask.png`
+  （透明的彩色 App logo：alpha 表示形状，归一化亮度决定字符疏密）一次性绘制成网格，再从
+  预渲染的字形图集贴图，发光行只烘焙一次。静止时标志整体调暗，鼠标附近被提亮的发光字符
+  才显得像光；全程保持黑白灰。约 14fps，只在可见且标签页处于前台时
+  运行，并在 load + idle 之后启动；减少动态效果时只画一帧静态图。静态 HTML 显示用同一文件
+  做遮罩的 CSS 点阵剪影。
 - **克制的动效。** CSS 动效（会话树上的移动点、终端光标）只在元素带
   `data-inview="true"` 且允许动效时运行。没有自动轮播、跑马灯或随滚动擦洗的内容。
-- **基于 `@lody/ui` 的演示区。** `components/landing-stage/` 用站点自有组件重建 App 当前的桌面外壳
-  （状态 + 团队视图侧边栏与父子会话、Check Landing 面板、把工作交给工程师与审查员
-  Agent Role 的会话、“更多”菜单、团队共享、关联多个 PR 及其 diff、终端 Dock），底层使用
-  `@lody/ui` 的 `Menu`、`Popover`、`Avatar`、`Spinner` 和 `ThemeRoot`。只有导航和展开类交互是
-  活的，输入框为静态，演示区只有桌面端。App 界面文案从 `locales/*.json` 复制。
-- **边界。** `site-docs/scripts/app-boundary.mjs` 现在允许 `@lody/ui`（其自身约定只依赖 React、Base UI
-  和 StyleX），仍然拒绝 `@lody/components`、`@lody/shared` 和 `packages/components/src`。
-  StyleX 插件在所有环境做转换，但只在客户端构建输出 CSS：SSR 产物里没有
-  `index-*.css` 时它会把规则追加到 `legal-*.css`，导致预渲染页面引用客户端没有生成的样式表。
+- **演示区为截图。** story `Product/Landing Showcase › Workspace`
+  （`packages/components/src/stories/LandingShowcase.stories.tsx`）用生产组件拼出：状态 +
+  团队视图侧边栏（父对话与子对话，稍后 / 已完成收起），固定在旁边的每日笔记（提及成员
+  和对话），以及一个对话：用户消息提及工程师和审查员两个 Agent Role，子会话卡片从只读的
+  目录 fixture 解析这两个 Role，信息栏带团队共享和关联 PR。只有场景文案和头像是合成的，
+  8 种语言都写了。`site-docs/scripts/capture-landing-showcase.mjs` 以 1440×900 截取 2400 px
+  宽的图，输出 1200 和 2400 px 的 AVIF 与 WebP 到 `site-docs/public/landing/showcase/`。
+- **加载。** 落地页只引用当前语言的文件。每个主题是一个 `loading="lazy"` 的
+  `<picture>`，CSS 隐藏非当前主题，所以访客只下载一张图（约 40–140 KB）。隐藏规则也通过
+  `landing-first-paint.css` 内联：只靠延迟加载的共享样式表时，规则生效前两种主题都会被下载。
+- **边界。** `site-docs/scripts/app-boundary.mjs` 拒绝 `@lody/components`、`@lody/shared`、
+  `@lody/ui` 和 `packages/components/src`；站点不渲染任何 App 代码，因此 StyleX 和
+  `@lody/ui` 不再是站点依赖。
 - **能力演示**保留原生滚动和复刻组件自带的控件，移除了自动切换时间范围和随页面滚动
   擦洗。
 
@@ -63,16 +72,25 @@ Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演
   内容后面都可见，任何版本都会持续占用 GPU。按负责人对安静、专业页面的方向否决。
 - **用 DOM 文本做 ASCII。** 每帧更新几千个文本节点会触发样式与布局计算；单个 canvas
   上的字形图集只需绘制、不需布局。
-- **演示区用截图或视频。** 无法跟随站点主题和语言，文字也不清晰，这与
+- **直接放彩色 logo 图片，或用 favicon 路径做 ASCII 来源。** 负责人要的是 logo 轮廓的点阵
+  效果，而不是一张彩色图片；favicon 路径是简化剪影，丢失了 logo 内部的明暗条带。
+- **页面或标志上加颜色。** 做过三种小样，都被负责人否决：用 logo 青绿做全站强调色（区块
+  编号、卡片悬停光晕、鼠标光效）；把悬停处的字符染成该位置的 logo 颜色；悬停时用聚光圈
+  露出细点网处理的 logo 原图。黑白灰的发光更契合整个页面。
+- **演示区用视频。** 录屏文字不清晰，且同样需要按语言和主题各出一份，这也是
   [独立复刻笔记](../architecture/2026-09-24-landing-standalone-product-replica.zh.md)
-  否决录屏的理由相同。
+  否决录屏的理由；按语言和主题各一张静态图，在 2 倍屏上文字仍然清晰。
 - **保留脚本演示再加交互。** 脚本计时器和访客输入会争夺同一份状态，全局原型补丁也会
   留下来。
-- **直接渲染 App 自己的组件。** HomeDashboard、会话列表、终端 Dock 和对话依赖 react-i18next
-  资源、jotai atom、App hook 和运行时状态；嵌入它们会把独立复刻已删除的别名、shim 和
-  Tailwind 扫描重新带回来。
-- **继续用 Tailwind 复刻。** App 迁到 StyleX 和 `@lody/ui` 之后，手工复制无法对齐它的菜单、
-  弹层和控件。
+- **站点自有的可交互复刻（Tailwind 或 `@lody/ui`）。** 本分支做过又放弃：引入 `@lody/ui`
+  后菜单和控件才对齐，但周围的产品界面仍是手工复制，依然走样（见问题）；还需要 StyleX
+  构建插件和只在客户端输出 CSS 的变通。
+- **嵌入 App 组件（直接引用或 iframe）。** HomeDashboard、会话列表、对话和终端 Dock 依赖
+  react-i18next 资源、jotai atom、App hook 和运行时状态。直接引用会带回独立复刻删掉的
+  别名和 shim；单独构建的 iframe 按之前的测量估计有数 MB（裁剪前约 5.3 MB JS 加 2.3 MB
+  CRDT Wasm），而负责人并不需要可交互的演示。
+- **截取真实 App。** 真实工作区内容无法本地化成 8 种语言；story 用同样的组件渲染本地化的
+  fixture。
 
 ## 影响
 
@@ -82,15 +100,18 @@ Lody 标志的 ASCII 版本。产品演示区不再使用 ghost cursor 脚本演
   `home-hero__title` 识别落地页。
 - CTA 区域埋点值保持不变（`landing_hero`、`landing_cta`、`landing_cli`），但改由
   `.home-*` 区块类名解析。
-- 站点文案未改；新增字符串只有演示区提示语和场景文案。
-- 删除了脚本演示区、它的手机视图和 `landing-preview-data.ts`；`landing-replica/` 保留为
-  文档预览使用的基础组件。
+- 站点文案未改，只新增了演示区的本地化 alt 文本；场景文案在 story 里。
+- 删除了脚本演示区、它的手机视图、`landing-preview-data.ts` 和复刻的移动端外壳；
+  `landing-replica/` 保留为文档预览使用的基础组件。
+- App 界面变化后，截图会过时，直到有人在运行中的 Storybook 上执行
+  `pnpm --filter @lody/site-docs capture:showcase` 并提交输出；没有检查会发现过时。
 
 ## 验证
 
-- `test:static` 在 `/` 和 `/zh` 等待 `.home-stage__frame h2`，并在预渲染页面引用了客户端
-  构建中不存在的样式表时失败；`app-boundary.test.mjs` 固定允许与拒绝的导入；
-  `finalize-prerender-html.test.mjs` 固定落地页识别和内联首屏样式表。
-- 手动 Playwright 运行（Chromium，1440×900 与 390×844，明暗两种主题，开发与生产构建）
-  打开了演示区的会话、菜单、弹层、PR 切换和终端标签页，并检查了定价、下载、更新日志和法律页。
+- `test:static` 在 `/` 和 `/zh` 滚动到演示区，等待可见图片解码，若加载了其他语言的截图或
+  两种主题都被加载则失败；预渲染页面引用了客户端构建中不存在的样式表时也会失败。
+  `app-boundary.test.mjs` 固定拒绝的导入；`finalize-prerender-html.test.mjs` 固定落地页识别
+  和内联首屏样式表。
+- story `product-landing-showcase--workspace` 在 Storybook 工具栏的每种语言下都能渲染；
+  截图审阅了 `zh`，其他语言做了抽查。
 - 未测量：真实核显上的 GPU 占用或帧时间，以及 ASCII canvas 在低端手机上的开销。

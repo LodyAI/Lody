@@ -1,5 +1,4 @@
 import { tanstackStart } from '@tanstack/react-start/plugin/vite';
-import stylex from '@stylexjs/unplugin';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import mdx from 'fumadocs-mdx/vite';
@@ -9,7 +8,6 @@ import { NodeRequest, sendNodeResponse } from 'srvx/node';
 import type { DevEnvironment, Plugin, RunnableDevEnvironment } from 'vite';
 import { defineConfig } from 'vite';
 import { resolveModulePreloadDependencies } from './lib/module-preload';
-import { stylexOptions } from '../packages/ui/stylex-options';
 import { collectSitePaths } from './scripts/site-paths.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,29 +49,6 @@ function installStartDevServerMiddleware(): Plugin {
       };
     },
   };
-}
-
-/**
- * StyleX must transform `@lody/ui` in every environment so SSR and client class
- * names agree, but only the client may emit CSS. With no `index-*.css` in the
- * SSR bundle the plugin appends its rules to the first sheet it finds there
- * (`legal-*.css`), changing that sheet's hash, and prerendered pages would then
- * link a file the client build never wrote.
- */
-function stylexForClientCss(): Plugin {
-  const plugin = stylex.vite(stylexOptions) as Plugin;
-  const clientOnly = <T extends (...args: never[]) => unknown>(hook: T | undefined) =>
-    hook
-      ? (function (this: { environment?: { name: string } }, ...args: Parameters<T>) {
-          if (this.environment && this.environment.name !== 'client') return;
-          return hook.apply(this, args);
-        } as unknown as T)
-      : undefined;
-  return {
-    ...plugin,
-    generateBundle: clientOnly(plugin.generateBundle as (...args: never[]) => unknown),
-    writeBundle: clientOnly(plugin.writeBundle as (...args: never[]) => unknown),
-  } as Plugin;
 }
 
 const alias = [
@@ -121,9 +96,6 @@ export default defineConfig({
     }),
     installStartDevServerMiddleware(),
     mdx(),
-    // `@lody/ui` primitives (the landing stage's controls) are StyleX; their
-    // rules land in the initial `index-*.css`, never a lazy chunk.
-    stylexForClientCss(),
     tailwindcss(),
     react(),
   ],
@@ -137,21 +109,10 @@ export default defineConfig({
       /^@number-flow\//,
       /^@radix-ui\//,
       /^@floating-ui\//,
-      '@lody/ui',
-      /^@lody\/ui\//,
-      /^@base-ui\//,
     ],
   },
   optimizeDeps: {
-    include: [
-      'next-themes',
-      '@number-flow/react',
-      '@pierre/diffs',
-      '@pierre/diffs/react',
-      'clsx',
-      'lucide-react',
-      'tailwind-merge',
-    ],
+    include: ['next-themes', '@number-flow/react'],
   },
   build: {
     outDir: 'out',

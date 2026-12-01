@@ -33,15 +33,16 @@ and the product replica's recorded shape are in
   spring, scroll-snap, or scroll-driven scrubbing.
 - The hero art is `ascii-jellyfish.tsx` inside `OptionalEnhancement`. It starts
   after load + idle, so the hero H1 stays the LCP element, and its static fallback
-  is the CSS dot silhouette `.ascii-jellyfish__dots`. Keep the canvas within the
-  visual-system budget in `site-docs/AGENTS.md`: glow is baked into the glyph
-  atlas once, never drawn with per-frame shadows or filters.
+  is the CSS dot silhouette `.ascii-jellyfish__dots`. Both draw the logo's shape
+  from `public/landing/lody-mark-mask.png`, the transparent colour logo (alpha =
+  shape, luminance = glyph density). The mark rests dimmed and the pointer
+  brightens nearby glyphs into the baked glow row; it stays monochrome, never the
+  logo's colours. Keep the canvas
+  within the visual-system budget in `site-docs/AGENTS.md`: glow is baked into the
+  glyph atlas once, never drawn with per-frame shadows or filters.
 - Hover glow is opt-in with `data-glow`; `home-experience.tsx` owns the single
   delegated pointer listener. Elements whose CSS motion should run only on screen
   carry `data-inview` and must be present when the experience mounts.
-- `home-experience.tsx` mounts `landing-stage/stage.tsx` through `lazy()` behind a
-  one-shot `armed` latch (stage approaching the viewport, or a long post-load idle),
-  so first paint never downloads the replica chunk.
 - The power section's usage and PR frames load lazily on approach, follow the page
   theme, and keep native scrolling with default scroll chaining. They do not
   auto-rotate ranges or follow document scroll. The usage preview defines the
@@ -54,30 +55,22 @@ and the product replica's recorded shape are in
 
 ## Product stage
 
-- The stage is `landing-stage/stage.tsx`: the app's current desktop shell rebuilt
-  from site-owned display parts on `@lody/ui` primitives (`Menu`, `Popover`,
-  `Avatar`, `Spinner`, `ThemeRoot`) and its StyleX tokens. Parts: `sidebar.tsx`
-  (Status + team view: a custom section, Focus / open PRs / merged / settled /
-  later groups, parent conversations with child sessions, owner avatars, the
-  new-section and filter menus), `home.tsx` (the Check Landing HomeDashboard),
-  `session.tsx` (parent/child tabs, the full "more" menu, the share popover, an
-  Agent Role conversation, linked PRs) and `panel.tsx` (All Changes / PR tabs with
-  a PR switcher and diffs, and the terminal dock whose "+" adds tabs).
-- Scenario data lives in `landing-stage/scenario.ts` (English and Simplified
-  Chinese; other locales use the English scenario). App chrome strings are copied
-  from `locales/*.json` into `landing-stage/chrome-copy.ts` for all eight locales;
-  re-copy them rather than writing new wording for app UI.
-- Interaction is limited to navigation and disclosure: opening sessions, expanding
-  parents, menus, the share and linked-PR popovers, panel tabs, PR switching and
-  terminal tabs. Composers and everything else render statically. The stage is
-  desktop-only; the phone view returns as a static screenshot.
-- `ThemeRoot` follows the site's `.dark` class. StyleX props replace `className`,
-  so never pass both on one element; append a site class to
-  `stylex.props(...).className` when a part needs one (the diffs keep
-  `lody-app-preview` for `landing-replica/changes.tsx`).
-- The stage canvas is `.landing-desktop-demo-shell` (no less than 1120×760, scaled
-  into `.home-stage__viewport`). `test:static` waits for `.home-stage__frame h2`
-  on `/` and `/zh`.
+- The stage is a screenshot, not a replica: `home-experience.tsx` renders one
+  `<picture>` per theme from `lib/landing-showcase.ts` (AVIF with WebP fallback,
+  1200 and 2400 px wide) for the page locale only. Both images are
+  `loading="lazy"`, and CSS hides the other theme's picture, so a visitor fetches
+  one image for their locale and theme. The hiding rule is repeated in
+  `app/landing-first-paint.css`: the shared sheet is deferred on the landing, and
+  without the inlined rule the browser fetches both themes. Never add a
+  hand-written product UI here again; it drifted from the app.
+- The images in `public/landing/showcase/` are generated, not drawn: they come
+  from the app Storybook story `Product/Landing Showcase › Workspace`
+  (`packages/components/src/stories/LandingShowcase.stories.tsx`, production
+  components with localized synthetic content). After an app UI change, start
+  Storybook and run `pnpm --filter @lody/site-docs capture:showcase`; the story
+  owns the scenario text for all eight locales.
+- `test:static` checks on `/` and `/zh` that the stage image loads and that only
+  that locale's screenshot, in one theme, was fetched.
 - `landing-replica/` remains the docs previews' primitive set; replica tokens are
   the `.lody-app-preview` scope in `app/global.css`, neutralised under `.home` and
   `.marketing-shell`.

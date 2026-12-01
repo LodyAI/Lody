@@ -44,8 +44,10 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `generate:landing-agents` produces `components/landing-agents.generated.ts`; provider
   marks and the ACP wall must come from it rather than hand-written lists.
 - `app-boundary.mjs` (run by `test`) fails when site source imports the app (`@/*`,
-  `@lody/components`, `@lody/shared`) or a build input points at `packages/components/src`.
-  `@lody/ui` is the only allowed workspace package. The landing's product stage is
-  site-owned; never relax this check to reuse `@lody/components` or `@lody/shared` code.
+  `@lody/components`, `@lody/shared`, `@lody/ui`) or a build input points at
+  `packages/components/src` or `packages/ui`. Never relax this check to reuse app code.
+- `capture-landing-showcase.mjs` (`capture:showcase`) screenshots the Storybook story
+  `product-landing-showcase--workspace` for every locale and theme against a running
+  Storybook and writes AVIF/WebP into `public/landing/showcase/`. Commit its output.
 - `verify-static-browser.mjs` also fails when a prerendered page links a stylesheet
   the client build did not write (SSR and client CSS hashes must agree).

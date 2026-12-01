@@ -27,25 +27,42 @@ is why the previous atmosphere had to cap its presentation rate.
 
 ## The hero ASCII mark
 
-`ascii-jellyfish.tsx` draws the Lody mark as glyphs on a 9×14 CSS-pixel grid. On
-layout it rasterises the favicon path once at 2× into a coverage grid and builds a
-glyph atlas with a plain row and a glow row; the glow uses `shadowBlur` only while
-the atlas is built. Each frame (about 14 per second) blits atlas cells for the
-mark's bounding box plus sparse drifting particles. Tentacle rows below 36% of the
-mark sway sideways by sampling the coverage grid with an offset. Near a fine
-pointer, cells brighten, switch to the glow row and occasionally scramble. The
-loop stops off screen, in hidden tabs and under reduced motion (one still frame),
-and the atlas is rebuilt when the theme class changes.
+`ascii-jellyfish.tsx` draws the Lody logo as glyphs on a 7×11 CSS-pixel grid. The
+shape comes from `public/landing/lody-mark-mask.png`, the transparent colour app
+logo (`apps/electron/build/icon-win-transparent.png`) trimmed, slightly blurred
+and scaled to 140 px high: on layout it is drawn once at 2× into a coverage grid
+(alpha × luminance normalised to 60–100%, so the logo's bright bands become
+denser glyphs). A glyph atlas is built with a plain row and a glow row; the glow
+uses `shadowBlur` only while the atlas is built. The mark rests dimmed so that,
+near a fine pointer, brightened cells in the glow row read as light; they also
+occasionally scramble. Each frame (about 14 per second) blits atlas cells for the
+mark's bounding box plus sparse drifting particles; tentacle rows below 36% of the
+mark sway by sampling the grid with an offset. The loop stops off screen, in
+hidden tabs and under reduced motion (one still frame), and the atlas is rebuilt
+when the theme class changes. The CSS dot fallback and the CTA mark use the same
+file as a mask.
 
-## Why the product stage starts late
+The whole page, the mark included, stays monochrome. Three colour treatments
+were tried and rejected by the owner: a site-wide teal accent (section numbers,
+card hover glow), hover glyphs tinted with the logo's colour at each spot, and a
+hover spotlight revealing the original logo in a dot screen.
 
-`landing-stage/stage.tsx` is a plain `lazy()` behind a one-shot latch that fires
-when the stage approaches the viewport or after a long post-load idle. The hero
-copy keeps first-paint bandwidth, and docs routes that share the route graph never
-download the replica. Since the stage became a site-owned replica it no longer
-pulls in the app's CRDT runtime, markdown renderer, or analytics module
-(measurements in the
-[standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md)).
+## Why the product stage is a screenshot
+
+The stage shows one image per locale and theme, captured from the app's
+Storybook story `Product/Landing Showcase › Workspace`
+(`packages/components/src/stories/LandingShowcase.stories.tsx`). The story
+composes production components — the Status + team sidebar with Later and
+Settled folded, Today pinned beside it with teammate and conversation mentions,
+and a parent conversation that hands work to Engineer and Reviewer Agent Roles —
+over localized synthetic data, so the picture is the app itself in every
+locale. `pnpm --filter @lody/site-docs capture:showcase` writes AVIF and WebP at
+1200 and 2400 px; each is roughly 40–140 KB. The page references only its own
+locale's files, both themes are `loading="lazy"` and CSS (inlined in the
+first-paint sheet) hides the inactive one, so a visitor downloads one image.
+Because the stage sits right under the hero, Chromium's lazy-load distance
+usually fetches it soon after load rather than on scroll. See the
+[monochrome landing note](../notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 
 ## Why pricing carries no clock
 
@@ -56,30 +73,6 @@ the client from the read-only `/api/billing/public-promo` endpoint after mount
 (and after first-paint idle on the landing banner), keeping SSR/hydration
 deterministic and expiring immediately at the server-authoritative `endsAt`; see
 [promotional campaign display](../notes/implemented/feature/2026-11-26-promo-campaign-display.md).
-
-## Recorded shape of the product stage
-
-`components/landing-stage/` reproduces the app's desktop shell as it looked on
-2026-11-30. It does not follow the app: when the app's look changes enough that
-the landing misrepresents it, re-copy layout and chrome strings and compare
-against Storybook (`Product/Workspace`, `Chat/HomeDashboard`, `Components/LodySidebar`
-status mode, `Sessions/SessionTabBar`, `Sessions/SessionPullRequestLinks`,
-`Terminal/TerminalDock`). The record below is the shape the stage reproduces.
-
-- Sidebar in the Status view with team owners: Pinned header with new-section and
-  filter menus, one custom section, then Focus, open pull requests, merged, and
-  collapsed Settled / Later counts. A parent conversation expands to its child
-  sessions, each prefixed by its Agent Role emoji.
-- New chat opens the Check Landing: heading, the Now / Last 7 days strip, Needs
-  you and Running lists, plan usage, agent share, Worth continuing PRs, and the
-  machine / project / branch pills above the composer.
-- A session shows parent and child tabs, the share avatars (popover with members
-  and public link) and the full "more" menu with Change status, Share and Copy
-  submenus. The conversation hands work to Engineer and Reviewer roles through a
-  related-sessions card; the info bar's PR chip opens the linked pull requests.
-- The right panel has Files / All Changes / PR tabs; PR switches between the
-  linked PRs and renders their diffs with `@pierre/diffs`. The terminal dock sits
-  at its bottom, and "+" adds a terminal tab.
 
 ## Why the landing stopped rendering app components
 
@@ -93,23 +86,12 @@ removed the alias, shims, declarations, and dependencies; `scripts/app-boundary.
 keeps them out. See the
 [standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
 
-## Why the static check mounts the app preview
+## Why the static check loads the stage image
 
-The app preview renders inside an `OptionalEnhancement` boundary, so a crash
-blanks the product stage while the hero, copy, and every other check stay green.
-`test:static` therefore waits for the stage's rendered heading
-(`.home-stage__frame h2`) on `/` and `/zh`. It was
-added when an app composer hook crashed the stage (see the
-[bug-fix note](../notes/implemented/bug-fix/2026-09-24-landing-app-preview-mention-expansion.md));
-it still guards replica regressions.
-
-## Why the stage is built on `@lody/ui`
-
-The stage used to play scripted demos with a fake cursor, then briefly let
-visitors drive a hand-copied Tailwind replica. Once the app moved to StyleX and
-`@lody/ui`, a Tailwind copy could no longer match its controls, menus and
-popovers. `@lody/ui` depends only on React, Base UI and StyleX, so the site now
-renders those primitives directly while keeping every product surface
-site-owned: reusing `@lody/components` would again need the aliases, i18n, jotai
-store and shims that made the old embedded app fragile. See the
-[monochrome landing note](../notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
+The stage used to render inside an `OptionalEnhancement` boundary, so a crash
+blanked it while every other check stayed green (see the
+[bug-fix note](../notes/implemented/bug-fix/2026-09-24-landing-app-preview-mention-expansion.md)).
+The screenshot cannot crash, but it can go missing or regress into eager
+loading. `test:static` therefore scrolls to the stage on `/` and `/zh`, waits for
+the visible image to decode, and fails if any other locale's screenshot or both
+themes were fetched.

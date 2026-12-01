@@ -370,12 +370,12 @@ html.dark .home {
     transparent 1.6px
   );
   background-size: 7px 7px;
-  mask: url('/favicon-dark.svg') center / 92% no-repeat;
+  mask: url('/landing/lody-mark-mask.png') center / contain no-repeat;
 }
 
 .ascii-jellyfish__dots {
   position: absolute;
-  inset: 0;
+  inset: 4%;
   opacity: 0.55;
   transition: opacity 0.8s ease;
 }
@@ -634,4 +634,11 @@ html.dark .home {
   .site-nav__toggle {
     display: inline-flex;
   }
+}
+
+/* The product screenshot's inactive theme must be hidden before the deferred
+   bundle arrives, or the browser fetches both lazy images. Mirrors home.css. */
+.dark .home-stage__shot--light,
+html:not(.dark) .home-stage__shot--dark {
+  display: none;
 }

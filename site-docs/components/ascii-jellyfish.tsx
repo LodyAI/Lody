@@ -1,10 +1,12 @@
 'use client';
 
 /**
- * The landing's signature visual: the Lody jellyfish drawn as ASCII glyphs on a
- * Canvas2D grid. The static HTML (and reduced motion, no-JS, failed canvas) shows
- * a CSS dot-matrix silhouette of the same mark; the canvas fades in over it after
- * load + idle.
+ * The landing's signature visual: the Lody logo drawn as ASCII glyphs on a
+ * Canvas2D grid. Glyph density follows `/landing/lody-mark-mask.png`, a gray
+ * tone map of the transparent app logo (alpha = shape, gray = the logo's light
+ * and dark bands), so the bell and tentacles keep their inner structure. The
+ * static HTML (and reduced motion, no-JS, failed canvas) shows a CSS dot-matrix
+ * silhouette of the same mask; the canvas fades in over it after load + idle.
  *
  * Cost model: one 2D canvas, glyphs blitted from a pre-rendered atlas (the glow
  * variant is baked once, never blurred per frame), ~14fps, only while the canvas
@@ -14,10 +16,9 @@
 import { useEffect, useRef } from 'react';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { cn } from './landing-replica/utils';
-import { LODY_MARK_PATH, LODY_MARK_VIEWBOX } from './lody-mark-path';
 
-const CELL_W = 9;
-const CELL_H = 14;
+const CELL_W = 7;
+const CELL_H = 11;
 const FRAME_MS = 1000 / 14;
 const RAMP = ' .·:-=+*#%@';
 const SCRAMBLE = '01<>/{}[]+*#';
@@ -26,11 +27,12 @@ const GLYPH_INDEX = new Map(GLYPHS.map((glyph, index) => [glyph, index]));
 const POINTER_RADIUS_PX = 96;
 /** Rows below this fraction of the mark sway like tentacles; the bell stays put. */
 const TENTACLE_START = 0.36;
+const MARK_MASK_URL = '/landing/lody-mark-mask.png';
 
 type Grid = {
   cols: number;
   rows: number;
-  /** Mark coverage per cell, 0..1. */
+  /** Mark coverage per cell, 0..1 (alpha × the logo's normalised luminance). */
   mask: Float32Array;
   /** Per-cell random phase for shimmer and scatter. */
   phase: Float32Array;
@@ -41,7 +43,13 @@ type Grid = {
 
 type Particle = { x: number; y: number; speed: number; phase: number };
 
-function buildGrid(cols: number, rows: number, cssW: number, cssH: number): Grid {
+function buildGrid(
+  mark: HTMLImageElement,
+  cols: number,
+  rows: number,
+  cssW: number,
+  cssH: number
+): Grid {
   const supersample = 2;
   const canvas = document.createElement('canvas');
   canvas.width = cols * supersample;
@@ -51,9 +59,10 @@ function buildGrid(cols: number, rows: number, cssW: number, cssH: number): Grid
   const phase = new Float32Array(cols * rows);
   for (let i = 0; i < phase.length; i++) phase[i] = Math.random() * Math.PI * 2;
 
-  const sizePx = Math.min(cssW * 0.92, cssH * 0.92);
-  const markCols = sizePx / CELL_W;
-  const markRows = sizePx / CELL_H;
+  const aspect = mark.naturalWidth / mark.naturalHeight;
+  const heightPx = Math.min(cssH * 0.92, (cssW * 0.92) / aspect);
+  const markCols = (heightPx * aspect) / CELL_W;
+  const markRows = heightPx / CELL_H;
   const left = (cols - markCols) / 2;
   const top = (rows - markRows) / 2;
   if (!ctx) {
@@ -68,35 +77,61 @@ function buildGrid(cols: number, rows: number, cssW: number, cssH: number): Grid
     };
   }
 
-  const sx = (markCols * supersample) / LODY_MARK_VIEWBOX.width;
-  const sy = (markRows * supersample) / LODY_MARK_VIEWBOX.height;
-  ctx.setTransform(
-    sx,
-    0,
-    0,
-    sy,
-    left * supersample - LODY_MARK_VIEWBOX.x * sx,
-    top * supersample - LODY_MARK_VIEWBOX.y * sy
+  ctx.drawImage(
+    mark,
+    left * supersample,
+    top * supersample,
+    markCols * supersample,
+    markRows * supersample
   );
-  ctx.fillStyle = '#000';
-  ctx.fill(new Path2D(LODY_MARK_PATH));
   const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+  const alpha = new Float32Array(cols * rows);
+  const luma = new Float32Array(cols * rows);
+  let lumaLo = 1;
+  let lumaHi = 0;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      let a = 0;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let sy = 0; sy < supersample; sy++) {
+        for (let sx = 0; sx < supersample; sx++) {
+          const px = ((y * supersample + sy) * canvas.width + (x * supersample + sx)) * 4;
+          const pa = data[px + 3] ?? 0;
+          a += pa;
+          r += (data[px] ?? 0) * pa;
+          g += (data[px + 1] ?? 0) * pa;
+          b += (data[px + 2] ?? 0) * pa;
+        }
+      }
+      const cell = y * cols + x;
+      alpha[cell] = a / (255 * supersample * supersample);
+      if (a === 0) continue;
+      r /= a;
+      g /= a;
+      b /= a;
+      luma[cell] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      if (alpha[cell]! > 0.6) {
+        lumaLo = Math.min(lumaLo, luma[cell]!);
+        lumaHi = Math.max(lumaHi, luma[cell]!);
+      }
+    }
+  }
 
   let x0 = cols;
   let x1 = 0;
   let y0 = rows;
   let y1 = 0;
+  const lumaRange = Math.max(0.01, lumaHi - lumaLo);
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
-      let sum = 0;
-      for (let sy = 0; sy < supersample; sy++) {
-        for (let sx = 0; sx < supersample; sx++) {
-          const px = (y * supersample + sy) * canvas.width + (x * supersample + sx);
-          sum += data[px * 4 + 3] ?? 0;
-        }
-      }
-      const coverage = sum / (255 * supersample * supersample);
-      mask[y * cols + x] = coverage;
+      const cell = y * cols + x;
+      // Bright logo bands read as denser glyphs; the page itself stays gray.
+      const tone = 0.6 + 0.4 * Math.min(1, Math.max(0, (luma[cell]! - lumaLo) / lumaRange));
+      const coverage = alpha[cell]! * tone;
+      mask[cell] = coverage;
       if (coverage > 0.02) {
         x0 = Math.min(x0, x);
         x1 = Math.max(x1, x);
@@ -143,7 +178,7 @@ function buildAtlas(color: string, dpr: number, glowAlpha: number) {
   atlas.height = ch * 2;
   const ctx = atlas.getContext('2d');
   if (!ctx) return null;
-  ctx.font = `${Math.round(11.5 * dpr)}px ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace`;
+  ctx.font = `${Math.round(9.5 * dpr)}px ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = color;
@@ -164,6 +199,7 @@ function buildAtlas(color: string, dpr: number, glowAlpha: number) {
   return { canvas: atlas, cw, ch };
 }
 
+
 export function AsciiJellyfish({ className }: { className?: string }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -175,7 +211,7 @@ export function AsciiJellyfish({ className }: { className?: string }) {
     let disposed = false;
     let teardown: (() => void) | undefined;
 
-    const start = () => {
+    const start = (mark: HTMLImageElement) => {
       if (disposed) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
@@ -206,8 +242,8 @@ export function AsciiJellyfish({ className }: { className?: string }) {
         canvas.height = Math.round(rect.height * dpr);
         const cols = Math.floor(rect.width / CELL_W);
         const rows = Math.floor(rect.height / CELL_H);
-        grid = buildGrid(cols, rows, rect.width, rect.height);
-        const count = Math.round((cols * rows) / 110);
+        grid = buildGrid(mark, cols, rows, rect.width, rect.height);
+        const count = Math.round((cols * rows) / 180);
         particles = Array.from({ length: count }, () => ({
           x: Math.random() * cols,
           y: Math.random() * rows,
@@ -257,8 +293,8 @@ export function AsciiJellyfish({ className }: { className?: string }) {
         for (let y = bounds.y0; y <= bounds.y1; y++) {
           const v = (y - grid.markTop) / grid.markRows;
           const tentacle = v > TENTACLE_START ? (v - TENTACLE_START) / (1 - TENTACLE_START) : 0;
-          const sway = Math.sin(t * 0.9 - v * 5.2) * tentacle * tentacle * 2.4;
-          const shade = 0.62 + 0.38 * Math.max(0, 1 - v * 1.15);
+          const sway = Math.sin(t * 0.9 - v * 5.2) * tentacle * tentacle * 1.4;
+          const shade = 1 - 0.18 * Math.min(1, Math.max(0, v));
           for (let x = bounds.x0; x <= bounds.x1; x++) {
             const coverage = sampleMask(grid, x - sway, y - bob);
             const boost = pointerBoost(x, y);
@@ -271,13 +307,14 @@ export function AsciiJellyfish({ className }: { className?: string }) {
             }
             const cell = y * cols + x;
             const shimmer = 0.86 + 0.14 * Math.sin(t * 1.4 + grid.phase[cell]!);
-            let intensity = Math.min(1, coverage * shade * shimmer + boost * 0.55);
+            let intensity = Math.min(1, Math.sqrt(coverage) * shade * shimmer + boost * 0.55);
             let glyph = RAMP[Math.min(RAMP.length - 1, Math.max(1, Math.round(intensity * 10)))]!;
             if (boost > 0.08 && Math.random() < boost * 0.55) {
               glyph = SCRAMBLE[Math.floor(Math.random() * SCRAMBLE.length)]!;
               intensity = Math.min(1, intensity + 0.15);
             }
-            blit(glyph, boost > 0.22 || intensity > 0.92, x, y, 0.28 + intensity * 0.72);
+            // The mark rests dimmed so the pointer's glow row reads as light.
+            blit(glyph, boost > 0.22, x, y, 0.18 + intensity * 0.6 + boost * 0.4);
           }
         }
 
@@ -374,7 +411,15 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       };
     };
 
-    const cancelStart = scheduleAfterLoadIdle(start);
+    const cancelStart = scheduleAfterLoadIdle(() => {
+      const mark = new Image();
+      mark.src = MARK_MASK_URL;
+      // A failed mask keeps the CSS dot silhouette.
+      mark.decode().then(
+        () => start(mark),
+        () => {}
+      );
+    });
     return () => {
       disposed = true;
       cancelStart();

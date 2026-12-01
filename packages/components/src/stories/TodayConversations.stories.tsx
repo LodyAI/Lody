@@ -97,19 +97,29 @@ const SESSIONS: DemoSession[] = [
   },
 ];
 
-/** One node: strings are text, `{ m: id }` a mention of that conversation. */
-const line = (...parts: Array<string | { m: string }>): TodayFragment => {
+/**
+ * One node: strings are text, `{ m: id }` a mention of that conversation and
+ * `{ u: id }` a mention of that member.
+ */
+export const todayLine = (
+  ...parts: Array<string | { m: string } | { u: string }>
+): TodayFragment => {
   let text = '';
   const mentions: TodayMention[] = [];
   for (const part of parts) {
     if (typeof part === 'string') text += part;
     else {
-      mentions.push({ start: text.length, kind: 'session', id: part.m });
+      mentions.push(
+        'm' in part
+          ? { start: text.length, kind: 'session', id: part.m }
+          : { start: text.length, kind: 'member', id: part.u }
+      );
       text += TODAY_MENTION_CHAR;
     }
   }
   return { text, mentions, children: [] };
 };
+const line = todayLine;
 const face = (fill: string, skin: string) =>
   `data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="${fill}"/><circle cx="20" cy="16" r="7" fill="${skin}"/><path d="M6 40c2-9 8-13 14-13s12 4 14 13z" fill="${skin}"/></svg>`
@@ -120,7 +130,6 @@ const MEMBERS: WorkspaceMember[] = [
   { userId: 'member-noah', name: 'Noah Park', image: face('#bbf7d0', '#d9a37c') },
   { userId: 'member-mia', name: 'Mia Rossi' },
 ];
-const MEMBERS_BY_ID = new Map(MEMBERS.map((member) => [member.userId, member] as const));
 
 const PAGE: TodayFragment[] = [
   line('Morning: ', { m: 'demo-running' }, ' should land before standup'),
@@ -232,12 +241,40 @@ function TodayWithConversations() {
   const store = useMemo(seedStore, []);
   return (
     <Provider store={store}>
-      <Surface />
+      <div style={{ maxWidth: 720, height: 640, display: 'flex', flexDirection: 'column' }}>
+        <TodayConversationsPane
+          userId={USER}
+          date={TODAY}
+          page={PAGE}
+          sessions={SESSIONS}
+          members={MEMBERS}
+          onOpenSession={(sessionId) => window.alert(`Open conversation ${sessionId}`)}
+          onOpenMember={(userId) => window.alert(`Open ${userId}'s Today`)}
+        />
+      </div>
     </Provider>
   );
 }
 
-function Surface() {
+/**
+ * The Today outline over the ambient jotai store's session metadata, so other
+ * stories can place the same page beside the sidebar.
+ */
+export function TodayConversationsPane(props: {
+  userId: string;
+  date: TodayDate;
+  page: TodayFragment[];
+  sessions: ReadonlyArray<{ id: string; title: string; meta?: Record<string, unknown> }>;
+  members: WorkspaceMember[];
+  placement?: 'page' | 'pinned' | 'pinnedAtWindowEdge';
+  onOpenSession?: (sessionId: string) => void;
+  onOpenMember?: (userId: string) => void;
+}) {
+  const { userId, date, page, sessions, members, placement, onOpenSession, onOpenMember } = props;
+  const membersById = useMemo(
+    () => new Map(members.map((member) => [member.userId, member] as const)),
+    [members]
+  );
   const cache = useMemo(
     () =>
       createTodayPageStoreCache({
@@ -251,7 +288,7 @@ function Surface() {
         repo: {
           openDoc: async () => {
             const doc = new LoroDoc();
-            openTodayOutline(doc).paste({ kind: 'page-start' }, PAGE);
+            openTodayOutline(doc).paste({ kind: 'page-start' }, page);
             return {
               doc,
               joinRoom: async () => ({
@@ -263,10 +300,10 @@ function Surface() {
           isRegistered: async () => true,
           upsertDocMeta: async () => {},
           unloadDoc: async () => {},
-          observeDocs: () => ({ docIds: [getTodayDocId(USER, TODAY)], unsubscribe: () => {} }),
+          observeDocs: () => ({ docIds: [getTodayDocId(userId, date)], unsubscribe: () => {} }),
         },
       }),
-    []
+    [page, userId, date]
   );
   const jotai = useStore();
   // The product writes session metadata through useSessionActions; here the
@@ -289,21 +326,21 @@ function Surface() {
   const [controller, setController] = useState<TodayEditorController | null>(null);
   useEffect(() => {
     const created = new TodayEditorController(cache);
-    created.onOpenSession = (sessionId) => window.alert(`Open conversation ${sessionId}`);
-    created.onOpenMember = (userId) => window.alert(`Open ${userId}'s Today`);
+    created.onOpenSession = (sessionId) => onOpenSession?.(sessionId);
+    created.onOpenMember = (memberId) => onOpenMember?.(memberId);
     created.workspaceId = 'demo-workspace';
     created.mentionText = (mention) =>
       todayMentionMarkdown(mention, {
         workspaceId: 'demo-workspace',
         title:
           mention.kind === 'member'
-            ? MEMBERS_BY_ID.get(mention.id)?.name
-            : SESSIONS.find((demo) => demo.id === mention.id)?.title,
+            ? membersById.get(mention.id)?.name
+            : sessions.find((demo) => demo.id === mention.id)?.title,
       });
     setController(created);
     return () => created.dispose();
-  }, [cache]);
-  const items: SessionMentionItem[] = SESSIONS.filter((demo) => !demo.meta.isArchived).map(
+  }, [cache, membersById, sessions, onOpenSession, onOpenMember]);
+  const items: SessionMentionItem[] = sessions.filter((demo) => !demo.meta?.isArchived).map(
     (demo, index) => ({
       slug: demo.id,
       sessionId: demo.id as SessionId,
@@ -314,22 +351,20 @@ function Surface() {
   );
   return (
     <TodayEditorContext.Provider value={controller}>
-      <TodayMembersContext.Provider value={MEMBERS_BY_ID}>
-        <div style={{ maxWidth: 720, height: 640, display: 'flex', flexDirection: 'column' }}>
-          <TodayOutlineSurface controller={controller}>
-            <TodayDaySection
-              cache={cache}
-              userId={USER}
-              date={TODAY}
-              today={TODAY}
-              isTop
-              onEmptyChange={() => {}}
-            />
-          </TodayOutlineSurface>
-          <TodaySessionPicker items={items} />
-          <TodayNodeActions pinned={false} ConvertDialog={DemoConvertDialog} />
-          <TodayMentionStatusMenu actions={actions} />
-        </div>
+      <TodayMembersContext.Provider value={membersById}>
+        <TodayOutlineSurface controller={controller} placement={placement}>
+          <TodayDaySection
+            cache={cache}
+            userId={userId}
+            date={date}
+            today={date}
+            isTop
+            onEmptyChange={() => {}}
+          />
+        </TodayOutlineSurface>
+        <TodaySessionPicker items={items} />
+        <TodayNodeActions pinned={placement !== undefined && placement !== 'page'} ConvertDialog={DemoConvertDialog} />
+        <TodayMentionStatusMenu actions={actions} />
       </TodayMembersContext.Provider>
     </TodayEditorContext.Provider>
   );
@@ -338,6 +373,7 @@ function Surface() {
 const meta: Meta<typeof TodayWithConversations> = {
   title: 'Today/With conversations',
   component: TodayWithConversations,
+  excludeStories: ['todayLine', 'TodayConversationsPane'],
 };
 export default meta;
 

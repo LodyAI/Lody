@@ -226,6 +226,12 @@ const preview: Preview = {
         items: [
           { value: 'en', right: '🇺🇸', title: 'English' },
           { value: 'zh_CN', right: '🇨🇳', title: 'Chinese' },
+          { value: 'zh_Hant', right: '🇹🇼', title: 'Traditional Chinese' },
+          { value: 'ja', right: '🇯🇵', title: 'Japanese' },
+          { value: 'ko', right: '🇰🇷', title: 'Korean' },
+          { value: 'es', right: '🇪🇸', title: 'Spanish' },
+          { value: 'fr', right: '🇫🇷', title: 'French' },
+          { value: 'ru', right: '🇷🇺', title: 'Russian' },
         ],
         showName: true,
       },

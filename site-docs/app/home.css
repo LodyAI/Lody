@@ -353,12 +353,12 @@
     transparent 1.6px
   );
   background-size: 7px 7px;
-  mask: url('/favicon-dark.svg') center / 92% no-repeat;
+  mask: url('/landing/lody-mark-mask.png') center / contain no-repeat;
 }
 
 .ascii-jellyfish__dots {
   position: absolute;
-  inset: 0;
+  inset: 4%;
   opacity: 0.55;
   transition: opacity 0.8s ease;
 }
@@ -414,13 +414,6 @@
   margin-bottom: 1.25rem;
 }
 
-.home-stage__hint {
-  flex: 1;
-  margin: 0;
-  color: hsl(var(--landing-ink-faint));
-  font-size: 0.8125rem;
-}
-
 .home-stage__frame {
   position: relative;
   padding: 0;
@@ -450,21 +443,22 @@
 
 .home-stage__viewport {
   position: relative;
-  aspect-ratio: 1120 / 760;
+  aspect-ratio: 1440 / 900;
   overflow: hidden;
   border-radius: 13px;
-  container-type: size;
 }
 
-/* The stage's `@lody/ui` theme wrapper fills the scaled design canvas. */
-.landing-desktop-demo-shell > div {
+/* A hidden lazy image is never fetched: only the current theme's shot loads.
+   landing-first-paint.css repeats the hiding rule so it applies before this sheet. */
+.home-stage__shot img {
+  display: block;
+  width: 100%;
   height: 100%;
 }
 
-@media (max-width: 720px) {
-  .home-stage__hint {
-    display: none;
-  }
+.dark .home-stage__shot--light,
+html:not(.dark) .home-stage__shot--dark {
+  display: none;
 }
 
 /* ---- Sections ------------------------------------------------------------------- */

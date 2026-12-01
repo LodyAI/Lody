@@ -300,7 +300,7 @@ const failingChecks = {
   ],
 };
 
-const baseData: PrTabViewData = {
+export const baseData: PrTabViewData = {
   pullRequest: basePr,
   reviewThreads: [threadOne, threadTwo],
   reviews: [reviewApproved, reviewChangesRequested],
@@ -393,7 +393,7 @@ const storyChanges: UseGitHubPrDiffResult & {
 
 const changesData: PrTabViewData = { ...baseData, changes: storyChanges };
 
-const storyCallbacks = {
+export const storyCallbacks = {
   onRefresh: () => {
     /* no-op in stories */
   },

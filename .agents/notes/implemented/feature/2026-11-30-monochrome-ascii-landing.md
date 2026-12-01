@@ -1,4 +1,4 @@
-# Monochrome ASCII landing and an interactive product stage
+# Monochrome ASCII landing and a Storybook-captured product stage
 
 Status: implemented
 Translation: current
@@ -14,12 +14,12 @@ WebGL field under frosted panels. Both kept the GPU busy while a visitor was onl
 reading, and the compositor re-blurred every frosted panel on each presented
 frame. The site is now a layered black/white/gray system built from hairlines,
 static CSS dot grids and pre-baked radial hover glow, with one small Canvas2D
-ASCII rendering of the Lody mark in the hero. The product stage replaces the
-ghost-cursor demos with a site-owned rebuild of the app's current desktop shell
-on `@lody/ui` primitives, the one workspace package the site may import. The
-trade-offs are a quieter page and a stage that still has to be re-copied when
-the app's look moves. GPU and frame-time gains have not been measured on real
-integrated GPUs.
+ASCII rendering of the Lody logo in the hero. The product stage replaces the
+ghost-cursor demos with a screenshot of the app's own components, captured from
+a dedicated Storybook story for each of the eight locales in light and dark and
+lazy-loaded one image per visit. The trade-offs are a quieter page and a stage
+that is a picture rather than a playable demo. GPU and frame-time gains have not
+been measured on real integrated GPUs.
 
 ## Problem
 
@@ -34,7 +34,10 @@ integrated GPUs.
 - The scripted demos auto-advanced through four tabs, moved a fake cursor, and
   replaced `Element.prototype.scrollIntoView` and `HTMLElement.prototype.focus`
   page-wide while they ran, so their clicks could not scroll the landing.
-  Visitors could watch but not try the product.
+- A hand-written replica of the current app, tried first on this branch, drifted
+  on contact: it invented sidebar groups (Merged, a top-level Later), a
+  new-section button, a share popover, PR tabs and terminal content that the app
+  does not have. A copy of the app's look cannot stay faithful by inspection.
 
 ## Decision
 
@@ -48,28 +51,37 @@ integrated GPUs.
   is one delegated, rAF-throttled `pointermove` listener writing
   `--glow-x/--glow-y` to the `[data-glow]` element under the pointer. A static
   radial gradient fades in, so hover never runs a blur.
-- **ASCII mark.** `ascii-jellyfish.tsx` rasterises the favicon path once into a
-  coverage grid and blits glyphs from an atlas whose glow variant is baked once.
-  It runs at about 14fps only while on screen in a visible tab, and starts after
-  load and idle. Reduced motion gets one still frame. The static HTML shows a CSS
-  dot silhouette of the same mark, masked by `/favicon-dark.svg`.
+- **ASCII mark.** `ascii-jellyfish.tsx` draws the logo's outline from
+  `site-docs/public/landing/lody-mark-mask.png`, the transparent colour app logo
+  (alpha for shape, normalised luminance for glyph density), into a grid once,
+  and blits glyphs from an atlas whose glow row is baked once. The mark rests
+  dimmed so the pointer's brightened glow glyphs read as light, and it stays
+  monochrome. It runs at about 14fps only
+  while on screen in a visible tab, and starts after load and idle. Reduced motion
+  gets one still frame. The static HTML shows a CSS dot silhouette masked by the
+  same file.
 - **Restrained motion.** CSS motion (session-tree traveller, terminal cursor)
   runs only while its element carries `data-inview="true"` and motion is allowed.
   There is no auto-advancing carousel, marquee, or scroll-driven scrubbing.
-- **Stage on `@lody/ui`.** `components/landing-stage/` rebuilds the app's
-  current desktop shell (Status + team sidebar with parent and child sessions,
-  the Check Landing board, a session that hands work to Engineer and Reviewer
-  Agent Roles, the "more" menu, team sharing, linked PRs with diffs, and the
-  terminal dock) from site-owned parts over `@lody/ui`'s `Menu`, `Popover`,
-  `Avatar`, `Spinner` and `ThemeRoot`. Only navigation and disclosure are live;
-  composers are static and the stage is desktop-only. App chrome strings are
-  copied from `locales/*.json`.
-- **Boundary.** `site-docs/scripts/app-boundary.mjs` now permits `@lody/ui`, whose own
-  contract keeps it to React, Base UI and StyleX, and still rejects
-  `@lody/components`, `@lody/shared` and `packages/components/src`. The StyleX
-  plugin transforms every environment but emits CSS only in the client build:
-  with no `index-*.css` in the SSR bundle it appended rules to `legal-*.css`
-  there, so prerendered pages linked a sheet the client never wrote.
+- **Stage as a captured screenshot.** The story `Product/Landing Showcase ›
+  Workspace` (`packages/components/src/stories/LandingShowcase.stories.tsx`)
+  composes production components: the Status + team sidebar with a parent
+  conversation and its child sessions and Later / Settled folded, Today pinned
+  beside it with teammate and conversation mentions, and a conversation whose
+  user turn mentions Engineer and Reviewer Agent Roles, whose child-session card
+  resolves those roles from a read-only catalog fixture, with team sharing and
+  linked PRs in the info bar. Only the scenario text and avatars are synthetic,
+  written for all eight locales. `site-docs/scripts/capture-landing-showcase.mjs`
+  captures 1440×900 at 2400 px wide and writes AVIF and WebP at 1200 and 2400 px
+  into `site-docs/public/landing/showcase/`.
+- **Loading.** The landing references only its own locale's files. Each theme is
+  a `<picture>` with `loading="lazy"`, and CSS hides the inactive theme, so a
+  visitor fetches one image (roughly 40–140 KB). The hiding rule is also inlined
+  through `landing-first-paint.css`; with only the deferred shared sheet, both
+  themes were fetched before it applied.
+- **Boundary.** `site-docs/scripts/app-boundary.mjs` rejects `@lody/components`,
+  `@lody/shared`, `@lody/ui` and `packages/components/src`; the site renders no
+  app code, so StyleX and `@lody/ui` are not site dependencies.
 - **Power demos** keep native scrolling and the replica's own controls. Range
   rotation and document-scroll scrubbing were removed.
 
@@ -81,18 +93,35 @@ integrated GPUs.
   owner's direction for a calm, professional page.
 - **ASCII as DOM text.** Updating thousands of text nodes per frame forces style
   and layout work. A glyph atlas on one canvas paints without layout.
-- **Static screenshots or video for the stage.** They cannot follow the site's
-  theme and locale and lose crisp text, which is the same reason the
+- **The colour logo as a plain image, or the favicon path as the ASCII source.**
+  The owner wanted the logo's outline in dot-matrix form, not a colour picture;
+  the favicon path was a simplified silhouette that lost the logo's inner bands.
+- **Colour on the page or the mark.** Three were prototyped and rejected by the
+  owner: a site-wide teal accent from the logo (section numbers, card hover glow,
+  pointer glow), hover glyphs tinted with the logo's colour at each spot, and a
+  hover spotlight revealing the original logo in a dot screen. The monochrome
+  glow fits the page better.
+- **Video for the stage.** Recordings lose crisp text and need one file per
+  locale and theme anyway, which is why the
   [standalone replica note](../architecture/2026-09-24-landing-standalone-product-replica.md)
-  rejected recordings.
+  rejected them; a still per locale and theme keeps text sharp at 2x.
 - **Keep scripted demos and add interaction.** Script timers and visitor input
   would fight over the same state, and the global prototype patches would stay.
-- **Render the app's own components.** HomeDashboard, the session list, the
-  terminal dock and the conversation depend on react-i18next resources, jotai
-  atoms, app hooks and runtime state; embedding them would bring back the aliases,
-  shims and Tailwind scan the standalone replica removed.
-- **Keep a Tailwind replica.** After the app's move to StyleX and `@lody/ui`, a
-  hand copy could not match its menus, popovers and controls.
+- **An interactive site-owned replica, on Tailwind or on `@lody/ui`.** Built and
+  discarded on this branch: menus and controls matched only once `@lody/ui` was
+  imported, and every product surface around them was still a hand copy that
+  drifted from the app (see Problem). It also needed the StyleX build plugin and a
+  client-only CSS workaround.
+- **Embed the app's components (directly or in an iframe).** HomeDashboard, the
+  session list, the conversation and the terminal dock need react-i18next
+  resources, jotai atoms, app hooks and runtime state. Directly importing them
+  brings back the aliases and shims the standalone replica removed; an isolated
+  iframe build was estimated from earlier measurements at several MB (about
+  5.3 MB of JS plus 2.3 MB of CRDT Wasm before trimming) for an interactive demo
+  the owner did not need.
+- **Screenshots of the real app.** Real workspace content cannot be localized
+  into eight languages; the story renders the same components over localized
+  fixtures.
 
 ## Consequences
 
@@ -103,19 +132,25 @@ integrated GPUs.
   `finalize-prerender-html.mjs` keys on `home-hero__title`.
 - CTA-surface analytics keep their values (`landing_hero`, `landing_cta`,
   `landing_cli`) but resolve from the `.home-*` section classes.
-- Site copy is unchanged. New strings are the stage hint and the scenario prose.
-- The scripted-demo stage, its phone view and `landing-preview-data.ts` were
-  removed; `landing-replica/` stays as the docs previews' primitive set.
+- Site copy is unchanged apart from the stage's localized alt text; scenario
+  prose lives in the story.
+- The scripted-demo stage, its phone view, `landing-preview-data.ts` and the
+  replica's mobile shell were removed; `landing-replica/` stays as the docs
+  previews' primitive set.
+- After an app UI change the screenshots are stale until someone runs
+  `pnpm --filter @lody/site-docs capture:showcase` against a running Storybook and
+  commits the output; nothing checks freshness.
 
 ## Verification
 
-- `test:static` waits for `.home-stage__frame h2` on `/` and `/zh`, and fails
-  when a prerendered page links a stylesheet missing from the client build.
-  `app-boundary.test.mjs` pins the allowed and rejected imports.
+- `test:static` scrolls to the stage on `/` and `/zh`, waits for the visible
+  image to decode, and fails when another locale's screenshot or both themes were
+  fetched. It also fails when a prerendered page links a stylesheet missing from
+  the client build. `app-boundary.test.mjs` pins the rejected imports.
   `finalize-prerender-html.test.mjs` pins landing detection and the inlined
   first-paint sheet.
-- Manual Playwright runs (Chromium, 1440×900 and 390×844, light and dark, dev and
-  production build) opened the stage's sessions, menus, popovers, PR switch and
-  terminal tabs, and checked the pricing, download, changelog and legal pages.
+- The story `product-landing-showcase--workspace` renders in Storybook for every
+  locale in the toolbar; the captured images were reviewed for `zh` and spot
+  checked for other locales.
 - Not measured: GPU utilisation or frame time on real integrated GPUs, and the
   ASCII canvas cost on low-end phones.

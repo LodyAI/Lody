@@ -1,16 +1,21 @@
 'use client';
 
 /**
- * The landing body: hero → interactive product stage → feature sections → CTA.
+ * The landing body: hero → product screenshot → feature sections → CTA.
  *
  * Ordinary document flow with free scroll. Visual effects are CSS (dot grids,
  * pre-baked radial glows) plus one small Canvas2D ASCII mark in the hero; there
- * is no WebGL, no backdrop blur and no scripted demo. The product stage is the
- * display-only replica made directly interactive.
+ * is no WebGL, no backdrop blur and no scripted demo. The product stage is a
+ * localized screenshot of the app's own components (Storybook capture).
  */
 
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
+import { useEffect, useRef } from 'react';
+import {
+  SHOWCASE_ASPECT,
+  SHOWCASE_THEMES,
+  SHOWCASE_WIDTHS,
+  showcaseSrcSet,
+} from '@site/lib/landing-showcase';
 import { AsciiJellyfish } from './ascii-jellyfish';
 import type { LandingLocale } from './landing';
 import { LandingCliSection, type CliSectionCopy } from './landing-cli-section';
@@ -32,13 +37,8 @@ import {
 } from './landing-subscriptions-section';
 import { OptionalEnhancement } from './optional-enhancement';
 
-// The product replica and its diff highlighter are below the hero. Arm the lazy
-// chunk when the stage approaches (or after a long post-load idle) so it never
-// competes with the hero H1 for first paint.
-const LandingStage = lazy(() =>
-  import('./landing-stage/stage').then((m) => ({ default: m.LandingStage }))
-);
-const PREVIEW_ARM_IDLE_TIMEOUT_MS = 8_000;
+/** The stage spans the content column, at most 1200 CSS px. */
+const SHOWCASE_SIZES = '(min-width: 1305px) 1200px, 92vw';
 
 export type HeroCopy = {
   eyebrow: string;
@@ -54,38 +54,38 @@ export type HeroCopy = {
   otherDownloadsHref: string;
 };
 
-const STAGE_COPY: Record<LandingLocale, { productDemo: string; hint: string }> = {
+const STAGE_COPY: Record<LandingLocale, { productDemo: string; alt: string }> = {
   en: {
     productDemo: 'Product demo',
-    hint: 'Interactive preview: open sessions, menus, PRs and terminal tabs.',
+    alt: 'Lody desktop: the Status sidebar with a parent conversation and its child sessions, Today notes with teammate and conversation mentions, and a conversation that hands work to Engineer and Reviewer Agent Roles.',
   },
   zh: {
     productDemo: '产品演示',
-    hint: '可交互预览：打开会话、菜单、PR 和终端标签页试试。',
+    alt: 'Lody 桌面端：状态视图侧边栏里的父对话和子对话，带成员和对话提及的每日笔记，以及把任务交给工程师和审查员两个 Agent Role 的对话。',
   },
   'zh-hant': {
     productDemo: '產品示範',
-    hint: '可互動預覽：打開工作階段、選單、PR 和終端機分頁試試。',
+    alt: 'Lody 桌面端：狀態檢視側邊欄裡的父對話和子對話，帶成員和對話提及的每日筆記，以及把任務交給工程師和審查員兩個 Agent Role 的對話。',
   },
   ja: {
     productDemo: '製品デモ',
-    hint: '操作できるプレビューです。セッション、メニュー、PR、ターミナルタブを開いてみてください。',
+    alt: 'Lody デスクトップ：親会話と子会話が並ぶステータス表示のサイドバー、メンバーと会話をメンションした今日のノート、エンジニアとレビュアーの Agent Role に作業を任せる会話。',
   },
   ko: {
     productDemo: '제품 데모',
-    hint: '직접 조작할 수 있는 미리보기입니다. 세션, 메뉴, PR, 터미널 탭을 열어 보세요.',
+    alt: 'Lody 데스크톱: 상위 대화와 하위 대화가 보이는 상태 보기 사이드바, 팀원과 대화를 멘션한 오늘 노트, 엔지니어와 리뷰어 Agent Role에게 작업을 맡기는 대화.',
   },
   es: {
     productDemo: 'Demostración del producto',
-    hint: 'Vista previa interactiva: abre sesiones, menús, PR y pestañas de terminal.',
+    alt: 'Lody para escritorio: la barra lateral de estado con una conversación principal y sus conversaciones hijas, las notas de Hoy con menciones a compañeros y conversaciones, y una conversación que reparte el trabajo entre los Agent Roles Ingeniero y Revisor.',
   },
   fr: {
     productDemo: 'Démonstration produit',
-    hint: 'Aperçu interactif : ouvrez sessions, menus, PR et onglets de terminal.',
+    alt: "Lody sur ordinateur : la barre latérale par statut avec une conversation parente et ses conversations enfants, les notes du jour avec des mentions de coéquipiers et de conversations, et une conversation qui confie le travail aux Agent Roles Ingénieur et Relecteur.",
   },
   ru: {
     productDemo: 'Демонстрация продукта',
-    hint: 'Интерактивное превью: открывайте сессии, меню, PR и вкладки терминала.',
+    alt: 'Lody для компьютера: боковая панель по статусам с родительским разговором и дочерними, заметки на сегодня с упоминаниями коллег и разговоров, и разговор, который передаёт работу Agent Role «Инженер» и «Ревьюер».',
   },
 };
 
@@ -137,50 +137,39 @@ function useInViewMarks(rootRef: React.RefObject<HTMLElement | null>) {
   }, [rootRef]);
 }
 
+/** The current locale's screenshot only; the other theme's copy stays hidden and unfetched. */
 function ProductStage({ locale }: { locale: LandingLocale }) {
   const copy = STAGE_COPY[locale];
-  const stageRef = useRef<HTMLElement | null>(null);
-  const [armed, setArmed] = useState(false);
-
-  useEffect(() => {
-    const el = stageRef.current;
-    const arm = () => setArmed(true);
-    const cancelIdle = scheduleAfterLoadIdle(arm, { timeoutMs: PREVIEW_ARM_IDLE_TIMEOUT_MS });
-    if (!el || typeof IntersectionObserver === 'undefined') return cancelIdle;
-    const io = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) arm();
-      },
-      { rootMargin: '0px 0px 25% 0px' }
-    );
-    io.observe(el);
-    return () => {
-      io.disconnect();
-      cancelIdle();
-    };
-  }, []);
-
   return (
-    <section ref={stageRef} className="home-stage" aria-labelledby="home-stage-title">
+    <section className="home-stage" aria-labelledby="home-stage-title">
       <div className="home-shell">
         <div className="home-stage__bar">
           <p className="home-label">
             <span className="home-label__index">01</span>
             <span id="home-stage-title">{copy.productDemo}</span>
           </p>
-          <p className="home-stage__hint">{copy.hint}</p>
         </div>
         <div className="home-stage__frame">
           <div className="home-stage__viewport">
-            <div className="landing-desktop-demo-shell">
-              {armed ? (
-                <OptionalEnhancement>
-                  <Suspense fallback={null}>
-                    <LandingStage locale={locale} />
-                  </Suspense>
-                </OptionalEnhancement>
-              ) : null}
-            </div>
+            {SHOWCASE_THEMES.map((theme) => (
+              <picture key={theme} className={`home-stage__shot home-stage__shot--${theme}`}>
+                <source
+                  type="image/avif"
+                  srcSet={showcaseSrcSet(locale, theme, 'avif')}
+                  sizes={SHOWCASE_SIZES}
+                />
+                <img
+                  src={`/landing/showcase/${locale}-${theme}-${SHOWCASE_WIDTHS[0]}.webp`}
+                  srcSet={showcaseSrcSet(locale, theme, 'webp')}
+                  sizes={SHOWCASE_SIZES}
+                  width={SHOWCASE_ASPECT.width}
+                  height={SHOWCASE_ASPECT.height}
+                  alt={copy.alt}
+                  loading="lazy"
+                  decoding="async"
+                />
+              </picture>
+            ))}
           </div>
         </div>
       </div>
