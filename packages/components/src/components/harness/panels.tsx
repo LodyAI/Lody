@@ -7,6 +7,7 @@
  * scope a value that differs from the profile is marked and can be reset.
  */
 import { useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
@@ -27,6 +28,7 @@ import { Input, Select } from '@lody/ui';
 import { getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { SearchableSelect } from '@/components/shared/searchable-select';
 import {
   useWorkspaceMcpCatalog,
   useWorkspaceMcpCatalogActions,
@@ -774,6 +776,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
           badge={<DefaultsOverride defaults={defaults} keys={['mainModel']} />}
         >
           <ModelSelect
+            label="Main model"
             value={defaults.values.mainModel ?? ''}
             disabled={!defaults.available}
             onChange={(id) => void defaults.set('mainModel', id)}
@@ -786,6 +789,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             badge={!host.supported ? <Unsupported /> : undefined}
           >
             <ModelSelect
+              label="Subagent model"
               value={childModelId}
               placeholder="Same as the main model"
               disabled={!host.supported || !host.settings}
@@ -845,58 +849,64 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
  * and ungrouped ids are read back to the catalogue's providers by prefix.
  */
 function ModelSelect({
+  label,
   value,
   onChange,
   disabled,
   placeholder = 'Connect a provider first',
 }: {
+  label: string;
   value: string;
   onChange: (id: string) => void;
   disabled?: boolean;
   placeholder?: string;
 }) {
+  const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
-  const current = models.find((model) => model.id === value);
   const groups = modelGroups(models);
-  const currentGroup = current
-    ? groups.find((group) => group.key === modelGroupKey(current))
-    : null;
-  const items = models.map((model) => ({ value: model.id, label: model.name }));
+  const groupOf = new Map(
+    groups.flatMap((group) => group.models.map((model) => [model.id, group] as const))
+  );
+  const mark = (model: HarnessModel, size: number) => {
+    const provider = groupOf.get(model.id)?.provider;
+    return provider ? <ProviderMark provider={provider} size={size} /> : null;
+  };
+  const meta = (model: HarnessModel) =>
+    model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined;
+  const toOption = (model: HarnessModel) => ({ value: model.id, label: model.name, model });
 
   return (
-    <Select.Root
-      items={items}
-      value={value}
+    <SearchableSelect
+      ariaLabel={label}
+      size="small"
+      align="end"
+      value={value || null}
       disabled={disabled}
-      onValueChange={(next) => onChange(String(next))}
-    >
-      <Select.Trigger size="small">
-        {currentGroup?.provider ? (
-          <ProviderMark provider={currentGroup.provider} size={16} />
-        ) : null}
-        <Select.Value placeholder={placeholder} />
-        {current?.meta ? <span {...stylex.props(ps.modelMeta)}>{current.meta}</span> : null}
-      </Select.Trigger>
-      <Select.Content align="end">
-        {groups.map((group) => (
-          <Select.Group key={group.key}>
-            <Select.GroupLabel>{group.label}</Select.GroupLabel>
-            {group.models.map((model) => (
-              <Select.Item
-                key={model.id}
-                value={model.id}
-                endContent={
-                  model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined
-                }
-              >
-                {group.provider ? <ProviderMark provider={group.provider} size={14} /> : null}
-                {model.name}
-              </Select.Item>
-            ))}
-          </Select.Group>
-        ))}
-      </Select.Content>
-    </Select.Root>
+      placeholder={placeholder}
+      onChange={onChange}
+      groups={groups.map((group) => ({
+        key: group.key,
+        label: group.label,
+        options: group.models.map(toOption),
+      }))}
+      searchText={({ model }) => [groupOf.get(model.id)?.label]}
+      searchPlaceholder={t('chat.runConfig.modelSearchPlaceholder', 'Search models')}
+      emptyText={t('chat.runConfig.modelSearchEmpty', 'No models match')}
+      renderValue={({ model }) => (
+        <span {...stylex.props(ps.modelValue)}>
+          {mark(model, 16)}
+          <span {...stylex.props(ps.modelName)}>{model.name}</span>
+          {meta(model)}
+        </span>
+      )}
+      renderOption={({ model }) => (
+        <>
+          {mark(model, 14)}
+          {model.name}
+        </>
+      )}
+      optionEndContent={({ model }) => meta(model)}
+    />
   );
 }
 

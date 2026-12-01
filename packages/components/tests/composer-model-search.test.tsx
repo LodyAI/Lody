@@ -24,6 +24,12 @@ vi.mock('../src/components/mentions/mention-agent-role-source', async (importOri
 import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
 
 import { DesktopRunConfigMenu } from '../src/components/sessions/desktop-run-config-menu';
+import { AgentRoleForm } from '../src/components/settings/agent-role-form';
+import {
+  createAgentRoleTargetFormValue,
+  EMPTY_AGENT_ROLE_FORM_VALUE,
+  type AgentRoleFormValue,
+} from '../src/lib/agent-role-form';
 import { MobileRunConfigSheet } from '../src/components/mobile/mobile-run-config-sheet';
 import { initI18n } from '../src/i18n';
 (
@@ -72,7 +78,10 @@ const typeInto = async (input: HTMLInputElement, value: string) => {
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   await act(async () => {
     setValue?.call(input, value);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    // A typed `inputType` is what Base UI's combobox treats as a query.
+    input.dispatchEvent(
+      new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value })
+    );
   });
 };
 
@@ -246,5 +255,89 @@ describe('composer model picker search', () => {
     expect(document.activeElement).toBe(search);
     // The button is only there while there is something to clear.
     expect(list?.querySelector('button[aria-label="Clear"]')).toBeNull();
+  });
+
+  /* ── Settings: the Agent Role editor's Model field ── */
+
+  const roleValue: AgentRoleFormValue = {
+    ...EMPTY_AGENT_ROLE_FORM_VALUE,
+    name: 'Reviewer',
+    targets: [
+      {
+        ...createAgentRoleTargetFormValue(machineId),
+        agentConfigId: agentConfig.id,
+        modelId: 'claude-sonnet-5',
+      },
+    ],
+    activeMachineId: machineId,
+  };
+
+  const openRoleModelField = async (modelOptions: typeof manyModels) => {
+    const changes: AgentRoleFormValue[] = [];
+    await act(async () => {
+      root?.render(
+        createElement(AgentRoleForm, {
+          value: roleValue,
+          onChange: (next) => changes.push(next),
+          machines: [{ machineId, label: 'Studio', online: true }],
+          agentConfigs: [{ agentConfigId: agentConfig.id, label: 'Codex' }],
+          selectorOptions: {
+            capabilityAuthority: 'authoritative',
+            defaultModeId: null,
+            defaultModelId: 'claude-sonnet-5',
+            modelReasoningEfforts: undefined,
+            modeOptions: [],
+            modelOptions,
+            configOptionSelectors: [],
+          },
+          issues: [],
+          errors: [],
+          onSubmit: () => undefined,
+          onCancel: () => undefined,
+        })
+      );
+    });
+    const trigger = container?.querySelector<HTMLElement>('[aria-label="Model"]');
+    expect(trigger?.textContent).toContain('Sonnet 5');
+    await act(async () => {
+      trigger?.click();
+    });
+    return {
+      changes,
+      search: document.querySelector<HTMLInputElement>('input[aria-label="Search models"]'),
+      rows: () =>
+        [...document.querySelectorAll('[role="option"]')].map((node) => node.textContent?.trim()),
+    };
+  };
+
+  it("narrows a role's long model list as the user types, matching words in any order", async () => {
+    const { search, rows, changes } = await openRoleModelField(manyModels);
+    expect(search).not.toBeNull();
+    await typeInto(search as HTMLInputElement, 'codex 5');
+    expect(rows()).toEqual(['GPT-5.5 Codex']);
+
+    const option = document.querySelector<HTMLElement>('[role="option"]');
+    await act(async () => {
+      option?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option?.click();
+    });
+    expect(changes.at(-1)?.targets[0]?.modelId).toBe('gpt-5.5-codex');
+  });
+
+  it('picks the top role model match on Enter', async () => {
+    const { search, changes } = await openRoleModelField(manyModels);
+    await typeInto(search as HTMLInputElement, 'grok');
+    await act(async () => {
+      (search as HTMLInputElement).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
+      );
+    });
+    expect(changes.at(-1)?.targets[0]?.modelId).toBe('grok-4');
+  });
+
+  it('keeps a short role model list free of a search field', async () => {
+    const { search, rows } = await openRoleModelField(fewModels);
+    expect(search).toBeNull();
+    expect(rows()).toEqual(['Opus 5', 'Sonnet 5']);
   });
 });

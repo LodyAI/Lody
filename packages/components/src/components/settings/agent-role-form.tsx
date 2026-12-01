@@ -31,6 +31,7 @@ import { Input } from '@lody/ui/input';
 import { Menu } from '@lody/ui/menu';
 import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
+import { SearchableSelect } from '@/components/shared/searchable-select';
 import { Switch } from '@lody/ui/switch';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -368,6 +369,7 @@ export function AgentRoleForm({
                     value={open.modelId}
                     options={selectorOptions.modelOptions}
                     onChange={(modelId) => updateTarget({ modelId })}
+                    kind="model"
                   />
                 )
               : null}
@@ -698,31 +700,32 @@ function ValueSelect({
   value,
   options,
   onChange,
+  kind = 'option',
 }: {
   label: string;
   value: string | null;
   options: readonly { value: string; label: string }[];
   onChange: (value: string) => void;
+  kind?: 'model' | 'option';
 }) {
+  const { t } = useTranslation();
   return (
-    <Select.Root
-      items={options}
+    <SearchableSelect
+      ariaLabel={label}
       value={value}
-      onValueChange={(next) => {
-        if (next != null) onChange(next);
-      }}
-    >
-      <Select.Trigger aria-label={label}>
-        <Select.Value />
-      </Select.Trigger>
-      <Select.Content>
-        {options.map((option) => (
-          <Select.Item key={option.value} value={option.value}>
-            {option.label}
-          </Select.Item>
-        ))}
-      </Select.Content>
-    </Select.Root>
+      options={options}
+      onChange={onChange}
+      searchPlaceholder={
+        kind === 'model'
+          ? t('chat.runConfig.modelSearchPlaceholder', 'Search models')
+          : t('settings.agent.dialog.optionSearchPlaceholder', 'Search options')
+      }
+      emptyText={
+        kind === 'model'
+          ? t('chat.runConfig.modelSearchEmpty', 'No models match')
+          : t('settings.agent.dialog.optionSearchEmpty', 'No options match')
+      }
+    />
   );
 }
 
