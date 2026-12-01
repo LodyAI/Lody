@@ -26,7 +26,10 @@ import {
   deriveRepoIdFromGitHubRepo,
   deriveRepoIdFromLocalProjectPath,
 } from '@lody/shared/node/worktree-paths';
-import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import {
+  localProjectsLegacy,
+  type LocalProjectWorktreeBaseRefresh,
+} from '@lody/shared/node/local-project';
 import type { Logger } from '@/utils/logger';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { buildGitHubCloneUrl } from '@/utils/github';
@@ -198,6 +201,10 @@ export async function materializeProjectGroup(
     brokerAuth: (source: WorktreeManagerSource) => Promise<GitCredentialBrokerAuth | undefined>;
     supportsAdditionalDirectories?: boolean;
     onProgress?: (detail: string) => void;
+    onLocalWorktreeBaseRefresh?: (
+      refresh: LocalProjectWorktreeBaseRefresh,
+      memberPath: string
+    ) => void;
     setup: (member: SessionProjectMember, workdir: string) => Promise<void>;
     /** Rejects the snapshot actually read before any member is resolved. */
     authorizeRun?: (run: SessionProjectRun) => Promise<void>;
@@ -330,6 +337,10 @@ export async function materializeProjectGroup(
                       cwd: info.hostPath,
                       args: ['rev-parse', 'HEAD'],
                     });
+            }
+            if (info.baseRefresh) {
+              member.base = info.baseRefresh.baseRef;
+              options.onLocalWorktreeBaseRefresh?.(info.baseRefresh.refresh, member.path);
             }
             member.branch = info.branch;
           } else {

@@ -242,4 +242,64 @@ describe('WorkspaceGitService', () => {
     },
     180_000
   );
+
+  it('starts a local Project member from its fetched remote and reports the newer base', async () => {
+    await withRepo(async (web, git) => {
+      const commit = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit'];
+      await git([...commit, '--allow-empty', '-m', 'base']);
+      await git(['checkout', '-B', 'main']);
+      const data = await mkdtemp(join(tmpdir(), 'local-fetch-group-'));
+      const docs = await mkdtemp(join(tmpdir(), 'local-fetch-docs-'));
+      const remote = join(data, 'remote.git');
+      const teammate = join(data, 'teammate');
+      vi.stubEnv('LODY_DATA_DIR', data);
+      try {
+        await git(['init', '--bare', '-b', 'main', remote]);
+        await git(['remote', 'add', 'origin', remote]);
+        await git(['push', '-u', 'origin', 'main']);
+        const local = (await git(['rev-parse', 'refs/heads/main'])).trim();
+        await git(['clone', remote, teammate]);
+        await git(['-C', teammate, ...commit, '--allow-empty', '-m', 'teammate']);
+        await git(['-C', teammate, 'push', 'origin', 'main']);
+        const pushed = (await git(['-C', teammate, 'rev-parse', 'HEAD'])).trim();
+
+        const { meta, workspaceDocument } = fixture();
+        const run = projectRun();
+        for (const [id, member] of Object.entries(run.members)) {
+          member.src = {
+            kind: 'local',
+            machineId: 'machine' as never,
+            localProjectId: id as never,
+          };
+        }
+        meta.set(owner, { projectRun: run, machineId: 'machine' as never });
+        const refreshes: unknown[] = [];
+        const prepared = await materializeProjectGroup({
+          sessionId: owner,
+          machineId: 'machine',
+          workspaceDocument,
+          supportsAdditionalDirectories: true,
+          logger: { debug() {}, info() {}, warn() {}, trace() {} } as unknown as Logger,
+          resolveLocalRoot: async (id: string) => (id === 'web' ? web : docs),
+          brokerAuth: async () => undefined,
+          setup: async () => {},
+          onLocalWorktreeBaseRefresh: (refresh, memberPath) =>
+            refreshes.push({ memberPath, kind: refresh.kind }),
+        });
+
+        const member = prepared.run.members['web' as keyof typeof prepared.run.members]!;
+        expect(member.base).toBe('refs/remotes/origin/main');
+        const head = await worktreeGitLegacy.run({
+          cwd: join(prepared.workdir, 'web'),
+          args: ['rev-parse', 'HEAD'],
+        });
+        expect(head).toBe(pushed);
+        expect(refreshes).toEqual([{ memberPath: 'web', kind: 'remote-ahead' }]);
+        expect((await git(['rev-parse', 'refs/heads/main'])).trim()).toBe(local);
+      } finally {
+        await rm(data, { recursive: true, force: true });
+        await rm(docs, { recursive: true, force: true });
+      }
+    });
+  }, 180_000);
 });

@@ -1628,6 +1628,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           sharedBaseRef,
           parentMeta?.branchName?.trim() || undefined
         );
+        if (sharedWorktree.baseRefresh) {
+          await parentSessionDoc.setBaseBranch(sharedWorktree.baseRefresh.baseRef);
+          config.onLocalWorktreeBaseRefresh?.(sharedWorktree.baseRefresh.refresh);
+        }
         await parentSessionDoc.setBranchName(sharedWorktree.branch);
         await parentSessionDoc.setIsWorktree(true);
         return sharedWorktree.hostPath;
@@ -1812,6 +1816,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (config.projectRun) {
       const prepared = await materializeProjectGroup({
         onProgress: (detail) => config.onPresencePhase?.('git-clone', detail),
+        onLocalWorktreeBaseRefresh: config.onLocalWorktreeBaseRefresh,
         sessionId: config.parentSessionId ?? config.sessionId!,
         machineId: this.machineId,
         workspaceDocument: this.workspaceDocument,
@@ -1897,7 +1902,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);
         await sessionDoc.setIsWorktree(true);
+        if (worktreeInfo.baseRefresh)
+          await sessionDoc.setBaseBranch(worktreeInfo.baseRefresh.baseRef);
       }
+      if (worktreeInfo.baseRefresh)
+        config.onLocalWorktreeBaseRefresh?.(worktreeInfo.baseRefresh.refresh);
       workdir = worktreeInfo.hostPath;
       this.logger.debug(`[${config.sessionId}] Using worktree as workdir: ${workdir}`);
       this.logger.debug(

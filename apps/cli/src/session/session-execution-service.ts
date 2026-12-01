@@ -4558,9 +4558,6 @@ export class SessionExecutionService {
     project: Extract<ProjectRef, { kind: 'local' }>;
     workdir: string;
     branch: string;
-    /** Fetch the selected branch's remote first; only fresh worktrees ask for this. */
-    refreshFromRemote?: boolean;
-    onBaseRefreshed?: (refresh: LocalProjectWorktreeBaseRefresh) => void;
     onBaseRefResolved?: (baseRef: string) => Promise<void>;
   }): Promise<{ executionBranch: string; baseRef: string }> {
     const { project, workdir, branch } = options;
@@ -4570,24 +4567,13 @@ export class SessionExecutionService {
       throw new Error(`Local project is not a git repository: ${project.localProjectId}`);
     }
 
-    const selectedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+    const resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
       workdir,
       branch,
       {
         preferLocalOnCollision: true,
       }
     );
-    // A fresh worktree starts from the newest of the selected branch and its
-    // remote; a direct checkout and a restored worktree keep the local state.
-    let resolvedBranch = selectedBranch;
-    if (options.refreshFromRemote) {
-      const refreshed = await localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(
-        workdir,
-        selectedBranch
-      );
-      resolvedBranch = refreshed.base;
-      options.onBaseRefreshed?.(refreshed.refresh);
-    }
 
     // Persist the namespace decision before checkout can create a same-named
     // local tracking branch. A process exit after checkout must not make the
@@ -6296,14 +6282,15 @@ export class SessionExecutionService {
    */
   private recordLocalWorktreeBaseNotice(
     sessionId: SessionId,
-    userTurnId: string | undefined,
-    refresh: LocalProjectWorktreeBaseRefresh
+    refresh: LocalProjectWorktreeBaseRefresh,
+    memberPath?: string
   ): void {
-    const notice = describeLocalWorktreeBaseRefresh(refresh);
+    const notice = describeLocalWorktreeBaseRefresh(refresh, memberPath);
     if (!notice || !this.deps.recordSessionWarning) return;
+    // One fresh cut per worktree, so the session and member identify its notice.
     void this.deps
       .recordSessionWarning(sessionId, notice, {
-        noticeId: `local-worktree-base-${userTurnId ?? sessionId}`,
+        noticeId: `local-worktree-base-${sessionId}${memberPath ? `-${memberPath}` : ''}`,
       })
       .catch((cause: unknown) =>
         this.deps.logger.warn(
@@ -7537,6 +7524,8 @@ export class SessionExecutionService {
           if (self.turnRuntimeBySession.get(sessionId) === ctx.runtime)
             ctx.runtime.startStage = stage;
         },
+        onLocalWorktreeBaseRefresh: (refresh, memberPath) =>
+          self.recordLocalWorktreeBaseNotice(sessionId, refresh, memberPath),
       };
 
       if (authorized) {
@@ -8623,10 +8612,10 @@ export class SessionExecutionService {
                   project,
                   workdir,
                   branch: requestedBranch,
-                  refreshFromRemote: newWorktree,
-                  onBaseRefreshed: (refresh) =>
-                    self.recordLocalWorktreeBaseNotice(sessionId, userTurnId, refresh),
                   onBaseRefResolved: async (baseRef) => {
+                    // Worktree creation records the start ref it actually used; a retried
+                    // start must not reset it to the selection.
+                    if (project.useWorktree === true && existingMeta?.baseBranch?.trim()) return;
                     await self.upsertSessionMeta(sessionId, { baseBranch: baseRef });
                     await self.deps.workspaceDocument.persistPendingChanges(
                       'session-local-base-ref'
@@ -8738,6 +8727,8 @@ export class SessionExecutionService {
           sessionConfig.onStartStage = (stage) => {
             if (self.turnRuntimeBySession.get(sessionId) === runtime) runtime.startStage = stage;
           };
+          sessionConfig.onLocalWorktreeBaseRefresh = (refresh, memberPath) =>
+            self.recordLocalWorktreeBaseNotice(sessionId, refresh, memberPath);
           sessionConfig.worktreeScriptHistoryInsertBeforeEntryId = turnId;
           // Parent metadata may change after authorization; recheck before any process starts.
           if (authorizedIds) {

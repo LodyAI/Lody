@@ -2,7 +2,10 @@ import { Context, Effect, Exit } from 'effect';
 import { squashFileLockFailure } from '@lody/shared/node/file-lock';
 import { GITHUB_CREDENTIAL_ENV_KEYS } from '@/lib/gh-token-env';
 import { RepoId, SessionId, isSafeProjectPath } from '@lody/shared';
-import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import {
+  localProjectsLegacy,
+  type LocalProjectWorktreeBaseRefresh,
+} from '@lody/shared/node/local-project';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from '@/utils/logger';
@@ -124,6 +127,12 @@ export interface WorktreeManagerConfig {
 }
 
 type RepoFetchMode = 'skip' | 'best-effort' | 'required';
+
+/** The start ref a fresh local-project worktree actually used, and how it was chosen. */
+export type LocalWorktreeBaseRefresh = {
+  baseRef: string;
+  refresh: LocalProjectWorktreeBaseRefresh;
+};
 
 /**
  * Broker coordinates for authenticated host-side git, supplied by the caller.
@@ -1301,10 +1310,11 @@ export class WorktreeManager {
     restoreBranchName?: string,
     exactStartPoint?: string,
     brokerAuth?: GitCredentialBrokerAuth
-  ): Promise<WorktreeInfo & { baseRef?: string }> {
+  ): Promise<WorktreeInfo & { baseRef?: string; baseRefresh?: LocalWorktreeBaseRefresh }> {
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
       let baseRef: string | undefined;
+      let baseRefresh: LocalWorktreeBaseRefresh | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
 
@@ -1387,8 +1397,10 @@ export class WorktreeManager {
             gitEnv
           );
         } else {
-          const resolvedBase = await this.resolveBaseRef(baseBranch, gitEnv);
+          let resolvedBase = await this.resolveBaseRef(baseBranch, gitEnv);
           if (baseBranch === 'HEAD') baseRef = resolvedBase;
+          baseRefresh = await this.refreshLocalSharedBase(resolvedBase);
+          if (baseRefresh) resolvedBase = baseRefresh.baseRef;
           this.logger.debug(
             `[${this.repoId}] Creating new worktree (sessionId=${sessionId} base=${resolvedBase}): ${worktreePath}`
           );
@@ -1407,8 +1419,26 @@ export class WorktreeManager {
       this.logger.debug(
         `[${this.repoId}] Worktree ready (sessionId=${sessionId} branch=${info.branch} head=${info.headSha ?? 'unknown'}): host=${info.hostPath}`
       );
-      return { ...info, ...(baseRef ? { baseRef } : {}) };
+      return { ...info, ...(baseRef ? { baseRef } : {}), ...(baseRefresh ? { baseRefresh } : {}) };
     });
+  }
+
+  /**
+   * A fresh cut from a selected local-project branch first fetches that branch, like a
+   * GitHub source's fetch above, and starts from the newer of the local and remote sides.
+   */
+  private async refreshLocalSharedBase(
+    resolvedBase: string
+  ): Promise<LocalWorktreeBaseRefresh | undefined> {
+    if (this.source.kind !== 'local-shared' || !/^refs\/(heads|remotes)\//.test(resolvedBase)) {
+      return undefined;
+    }
+    const rootPath = this.source.originalRootPath;
+    const refreshed = await localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(
+      rootPath,
+      await localProjectsLegacy.resolveLocalProjectBranchRefAtRootPath(rootPath, resolvedBase)
+    );
+    return { baseRef: refreshed.base.refName, refresh: refreshed.refresh };
   }
 
   /** @deprecated Execute only while this manager's mutation owner remains Promise-based. */

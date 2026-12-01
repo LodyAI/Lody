@@ -102,13 +102,15 @@ and file responsibilities: [../README.md](../README.md).
 - A fresh local/GitHub worktree always owns a newly allocated branch from its selected base
   ref; suffix collisions instead of attaching to an existing ref. Reattaching an existing
   branch is reserved for an explicit `restoreBranchName` from the same Session.
-- A fresh local-project worktree refreshes its selected base before cutting: fetch only that
-  branch into its remote-tracking ref within a bounded wait and an empty refmap. For a local
-  branch, start from whichever of it and its upstream (else the sole same-named remote branch)
-  contains the other, and keep the local branch when they diverge. A selected remote branch is
-  used as chosen. A failed fetch keeps known refs. Record a conversation notice whenever the
-  local and remote sides differ or the fetch fails; never move the user's branches or checkout.
-  Restores, resumes and child Tabs never fetch.
+- `createWorktree` refreshes a selected local-project base only when it cuts a fresh worktree,
+  for single Sessions and Project group members alike: fetch only that branch into its
+  remote-tracking ref within a bounded wait and an empty refmap. For a local branch, start from
+  whichever of it and its upstream (else the sole same-named remote branch) contains the other,
+  and keep the local branch when they diverge. A selected remote branch is used as chosen. A
+  failed fetch keeps known refs. Callers persist the returned base and record a conversation
+  notice whenever the local and remote sides differ or the fetch fails. Never move the user's
+  branches or checkout; an existing worktree or restored branch never fetches, and a retried
+  start keeps the recorded base.
 - Script history callbacks wait at most 1s and warn on failure; only script execution determines success.
 - Worktree setup scripts are per worktree-directory lifetime: session runtime restore after
   idle GC must skip setup when the session's worktree directory already exists unless settled

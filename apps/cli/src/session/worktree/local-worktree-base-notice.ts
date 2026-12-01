@@ -10,6 +10,14 @@ const commits = (count: number): string => `${count} ${count === 1 ? 'commit' : 
  * the remote or the remote could not be read. Matching states need no notice.
  */
 export function describeLocalWorktreeBaseRefresh(
+  refresh: LocalProjectWorktreeBaseRefresh,
+  memberPath?: string
+): { message: string; source: string } | null {
+  const notice = describe(refresh);
+  return notice && memberPath ? { ...notice, message: `${memberPath}: ${notice.message}` } : notice;
+}
+
+function describe(
   refresh: LocalProjectWorktreeBaseRefresh
 ): { message: string; source: string } | null {
   switch (refresh.kind) {

@@ -1,3 +1,4 @@
+import type { LocalProjectWorktreeBaseRefresh } from '@lody/shared/node/local-project';
 import {
   type AgentConfigId,
   type AgentRoleId,
@@ -96,6 +97,15 @@ export interface SessionConfig {
 
   /** Reports each start step as it begins, so a failure can name where it stopped. */
   onStartStage?: (stage: SessionStartStage) => void;
+
+  /**
+   * Reports how a freshly cut local-project worktree chose its start ref; `memberPath`
+   * names the Project group member. Never blocks or fails the start.
+   */
+  onLocalWorktreeBaseRefresh?: (
+    refresh: LocalProjectWorktreeBaseRefresh,
+    memberPath?: string
+  ) => void;
 
   /** Parent session ID for child tab sessions. When set, reuse the parent's workspace directory. */
   parentSessionId?: SessionId;
