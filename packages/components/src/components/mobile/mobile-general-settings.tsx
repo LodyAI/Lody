@@ -116,6 +116,9 @@ export function MobileGeneralSettings() {
   const isNative = !isElectron && isNativeAppShell();
   const isNativeIOS = !isElectron && isNativeIOSAppShell();
   const showMobileInputSettings = isMobile || isNative;
+  const selectedMobileKeyboardAction = isMobileKeyboardAction(mobileKeyboardAction)
+    ? mobileKeyboardAction
+    : 'send';
   const electronPlatform = useMemo(() => {
     if (!isElectron || typeof window === 'undefined') {
       return 'unknown';
@@ -592,7 +595,7 @@ export function MobileGeneralSettings() {
     },
   ];
   const selectedKeyboardActionLabel =
-    mobileKeyboardAction === 'send'
+    selectedMobileKeyboardAction === 'send'
       ? t('settings.input.mobileKeyboardAction.send')
       : t('settings.input.mobileKeyboardAction.newline');
 
@@ -671,7 +674,7 @@ export function MobileGeneralSettings() {
                       <MobileSettingsPickerTrigger
                         id="settings-keyboard-action"
                         ariaLabel={String(t('settings.input.mobileKeyboardAction.label'))}
-                        value={mobileKeyboardAction}
+                        value={selectedMobileKeyboardAction}
                         options={keyboardActionOptions}
                         onChange={(value) => {
                           if (isMobileKeyboardAction(value)) {

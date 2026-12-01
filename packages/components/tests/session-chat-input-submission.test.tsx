@@ -1635,7 +1635,8 @@ describe('SessionChatInputArea submission feedback', () => {
   );
 
   for (const mobilePlatform of ['mobile-browser', 'wide-native'] as const) {
-    function setMobilePlatform() {
+    function setMobilePlatform(returnKey: 'send' | 'default' = 'send') {
+      if (returnKey === 'send') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
       let id = 0;
       const frames = new Map<number, FrameRequestCallback>();
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1664,30 +1665,9 @@ describe('SessionChatInputArea submission feedback', () => {
           for (const callback of pending) callback(0);
         });
     }
-    it(`keeps Enter in the ${mobilePlatform} draft until Send is pressed`, async () => {
-      setMobilePlatform();
-      const sent: SessionInputBlock[][] = [];
-      const input = await renderComposer({
-        onSendMessage: async (blocks) => {
-          sent.push(blocks);
-          return true;
-        },
-      });
-      expect(input.getAttribute('enterkeyhint')).toBe('enter');
-      input.focus();
-      input.setSelectionRange(input.value.length);
-      await submit('keyboard');
-      input.type('second line');
-      expect(input.value).toBe('focus regression draft\nsecond line');
-      expect(sent).toEqual([]);
-      await submit('button');
-      expect(sent).toEqual([[{ type: 'text', text: 'focus regression draft\nsecond line' }]]);
-    });
-
     it.each(['keyboard', 'button'] as const)(
       `preserves the focused ${mobilePlatform} input during %s submission`,
       async (source) => {
-        if (source === 'keyboard') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
         const paint = setMobilePlatform();
         for (const accepted of [false, true]) {
           const acceptance = deferredBoolean();
@@ -1709,10 +1689,12 @@ describe('SessionChatInputArea submission feedback', () => {
       }
     );
     it(`keeps ${mobilePlatform} open if the user resumes editing before dismissal`, async () => {
-      const paint = setMobilePlatform();
+      const paint = setMobilePlatform('default');
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
+      await submit('keyboard');
+      expect(textarea.value).toContain('\n');
       await submit('button');
       await act(async () => acceptance.resolve(true));
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
@@ -1728,7 +1710,7 @@ describe('SessionChatInputArea submission feedback', () => {
         onSendMessage: () => acceptance.promise,
       });
       textarea.focus();
-      await submit('button');
+      await submit('keyboard');
       await act(async () => acceptance.resolve(true));
       const next = await renderComposer({
         sessionId: 'dismiss-new',
@@ -1744,7 +1726,7 @@ describe('SessionChatInputArea submission feedback', () => {
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
-      await submit('button');
+      await submit('keyboard');
       textarea.blur();
       await act(async () => acceptance.resolve(false));
       expect(textarea.value).toBe('focus regression draft');

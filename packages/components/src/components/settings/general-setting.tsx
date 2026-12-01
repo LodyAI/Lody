@@ -158,6 +158,9 @@ export function GeneralSettingsComponent() {
   const autoLaunch = useElectronAutoLaunch(isElectron && !isMobile);
   const isNative = !isElectron && isNativeAppShell();
   const showMobileInputSettings = isMobile || isNative;
+  const selectedMobileKeyboardAction = isMobileKeyboardAction(mobileKeyboardAction)
+    ? mobileKeyboardAction
+    : 'send';
   // `Select.Value` reads the label of the current value from `items`, not from
   // the rows, so the list is stated once and drives both.
   const mobileKeyboardActionOptions = useMemo(
@@ -671,7 +674,7 @@ export function GeneralSettingsComponent() {
             <CompactRow label={t('settings.input.mobileKeyboardAction.label')}>
               <Select.Root
                 items={mobileKeyboardActionOptions}
-                value={mobileKeyboardAction}
+                value={selectedMobileKeyboardAction}
                 onValueChange={(value) => {
                   if (isMobileKeyboardAction(value)) {
                     setMobileKeyboardAction(value);
