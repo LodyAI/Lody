@@ -166,9 +166,7 @@ import {
 import {
   createLocalProjectBranchSelector,
   localProjectsLegacy,
-  type LocalProjectWorktreeBaseRefresh,
 } from '@lody/shared/node/local-project';
-import { describeLocalWorktreeBaseRefresh } from './worktree/local-worktree-base-notice';
 import { findProgressMessageId } from '@lody/shared/session-data';
 import { Cause, Clock, Data, Effect, Exit, Fiber, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
@@ -765,15 +763,6 @@ export type SessionExecutionServiceDeps = {
   ) => Promise<void>;
   /** Persists the notice that agent work outliving this Turn ended unfinished. */
   recordNativeWorkInterrupted?: (sessionId: SessionId, turnId: string) => Promise<void>;
-  /**
-   * Persists a conversation warning. `noticeId` makes the write an idempotent upsert,
-   * so a retried start replaces its own notice instead of adding another.
-   */
-  recordSessionWarning?: (
-    sessionId: SessionId,
-    warning: { message: string; source: string },
-    options: { noticeId: string }
-  ) => Promise<void>;
   maybeGenerateAndStoreSessionTitle: (
     sessionId: SessionId,
     cliType: AgentConfigCliType,
@@ -6276,29 +6265,6 @@ export class SessionExecutionService {
     );
   }
 
-  /**
-   * Tells the reader when a fresh local worktree did not simply start from an
-   * up-to-date selected branch. Never blocks or fails the start.
-   */
-  private recordLocalWorktreeBaseNotice(
-    sessionId: SessionId,
-    refresh: LocalProjectWorktreeBaseRefresh,
-    memberPath?: string
-  ): void {
-    const notice = describeLocalWorktreeBaseRefresh(refresh, memberPath);
-    if (!notice || !this.deps.recordSessionWarning) return;
-    // One fresh cut per worktree, so the session and member identify its notice.
-    void this.deps
-      .recordSessionWarning(sessionId, notice, {
-        noticeId: `local-worktree-base-${sessionId}${memberPath ? `-${memberPath}` : ''}`,
-      })
-      .catch((cause: unknown) =>
-        this.deps.logger.warn(
-          `[${sessionId}] Failed to record local worktree base notice: ${formatErrorMessage(cause)}`
-        )
-      );
-  }
-
   /** Freeze provenance once the exact input is available; never changes authorization. */
   setTurnNotificationAudience(
     sessionId: SessionId,
@@ -7524,8 +7490,6 @@ export class SessionExecutionService {
           if (self.turnRuntimeBySession.get(sessionId) === ctx.runtime)
             ctx.runtime.startStage = stage;
         },
-        onLocalWorktreeBaseRefresh: (refresh, memberPath) =>
-          self.recordLocalWorktreeBaseNotice(sessionId, refresh, memberPath),
       };
 
       if (authorized) {
@@ -8727,8 +8691,6 @@ export class SessionExecutionService {
           sessionConfig.onStartStage = (stage) => {
             if (self.turnRuntimeBySession.get(sessionId) === runtime) runtime.startStage = stage;
           };
-          sessionConfig.onLocalWorktreeBaseRefresh = (refresh, memberPath) =>
-            self.recordLocalWorktreeBaseNotice(sessionId, refresh, memberPath);
           sessionConfig.worktreeScriptHistoryInsertBeforeEntryId = turnId;
           // Parent metadata may change after authorization; recheck before any process starts.
           if (authorizedIds) {

@@ -1550,6 +1550,9 @@ export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
   fetchFailed: 'localWorktreeBaseFetchFailed',
 } as const;
 
+export type LocalWorktreeBaseWarningSource =
+  (typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES)[keyof typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES];
+
 export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;
   sourceTurnId: string;

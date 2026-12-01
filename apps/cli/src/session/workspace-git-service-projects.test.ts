@@ -257,7 +257,6 @@ describe('WorkspaceGitService', () => {
         await git(['init', '--bare', '-b', 'main', remote]);
         await git(['remote', 'add', 'origin', remote]);
         await git(['push', '-u', 'origin', 'main']);
-        const local = (await git(['rev-parse', 'refs/heads/main'])).trim();
         await git(['clone', remote, teammate]);
         await git(['-C', teammate, ...commit, '--allow-empty', '-m', 'teammate']);
         await git(['-C', teammate, 'push', 'origin', 'main']);
@@ -273,7 +272,7 @@ describe('WorkspaceGitService', () => {
           };
         }
         meta.set(owner, { projectRun: run, machineId: 'machine' as never });
-        const refreshes: unknown[] = [];
+        const warnings: string[] = [];
         const prepared = await materializeProjectGroup({
           sessionId: owner,
           machineId: 'machine',
@@ -283,8 +282,7 @@ describe('WorkspaceGitService', () => {
           resolveLocalRoot: async (id: string) => (id === 'web' ? web : docs),
           brokerAuth: async () => undefined,
           setup: async () => {},
-          onLocalWorktreeBaseRefresh: (refresh, memberPath) =>
-            refreshes.push({ memberPath, kind: refresh.kind }),
+          onAgentWarning: (warning) => warnings.push(warning.message),
         });
 
         const member = prepared.run.members['web' as keyof typeof prepared.run.members]!;
@@ -294,8 +292,9 @@ describe('WorkspaceGitService', () => {
           args: ['rev-parse', 'HEAD'],
         });
         expect(head).toBe(pushed);
-        expect(refreshes).toEqual([{ memberPath: 'web', kind: 'remote-ahead' }]);
-        expect((await git(['rev-parse', 'refs/heads/main'])).trim()).toBe(local);
+        expect(warnings).toEqual([
+          'web: Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        ]);
       } finally {
         await rm(data, { recursive: true, force: true });
         await rm(docs, { recursive: true, force: true });

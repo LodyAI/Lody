@@ -3870,8 +3870,6 @@ export class MessageHandler {
           },
           { noticeId: `session-stop-failure-${turnId}-${failure.phase}` }
         ),
-      recordSessionWarning: (sessionId, warning, options) =>
-        this.recordAgentWarning(sessionId, warning, options),
       recordNativeWorkInterrupted: async (sessionId, turnId) => {
         if (
           this.deletedSessionIds.has(sessionId) ||

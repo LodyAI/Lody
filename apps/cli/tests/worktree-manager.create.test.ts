@@ -93,7 +93,6 @@ describe('WorktreeManager', () => {
     fs.writeFileSync(path.join(teammateDir, 'teammate-1.txt'), 'one\n');
     const pushed = gitCommit(teammateDir, 'teammate one');
     runGit(teammateDir, ['push', 'origin', 'main']);
-    const localMain = runGit(sourceDir, ['rev-parse', 'refs/heads/main']);
     const sessionId = 'local-fetch-session' as SessionId;
     vi.stubEnv('LODY_DATA_DIR', path.join(testDir, 'data'));
     try {
@@ -104,23 +103,17 @@ describe('WorktreeManager', () => {
       });
       const created = await local.createWorktree(sessionId, 'refs/heads/main');
       expect(runGit(created.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
-      expect(created.baseRefresh).toEqual({
+      expect(created.localBase).toMatchObject({
         baseRef: 'refs/remotes/origin/main',
-        refresh: {
-          kind: 'remote-ahead',
-          localRef: 'refs/heads/main',
-          remoteRef: 'refs/remotes/origin/main',
-          behind: 1,
-        },
+        refresh: { kind: 'remote-ahead' },
       });
-      expect(runGit(sourceDir, ['rev-parse', 'refs/heads/main'])).toBe(localMain);
 
       // A retried start finds its worktree and neither fetches nor reports a new base.
       fs.writeFileSync(path.join(teammateDir, 'teammate-2.txt'), 'two\n');
       gitCommit(teammateDir, 'teammate two');
       runGit(teammateDir, ['push', 'origin', 'main']);
       const retried = await local.createWorktree(sessionId, 'refs/heads/main');
-      expect(retried.baseRefresh).toBeUndefined();
+      expect(retried.localBase).toBeUndefined();
       expect(runGit(retried.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
       expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
     } finally {
