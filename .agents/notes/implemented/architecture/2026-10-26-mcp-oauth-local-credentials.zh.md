@@ -55,8 +55,8 @@ HTTP 中继绑定选中的条目、确切运行实例及请求者，Agent 拿到
 ## 官方目录、无头登录与就绪状态
 
 官方目录（[模板](../../../../packages/shared/src/official-mcp-catalog.ts)）只用于生成普通的目录条目，
-因此会话、默认选择和授权都无需感知模板。条目不记录模板 id；设置页和 `lody_catalog` 通过 HTTPS 主机与路径
-或 stdio 包名识别条目。Logo 是来自有授权来源的内联 SVG 路径（见 THIRD_PARTY_NOTICES.md），本地构建下目录
+因此会话、默认选择和授权都无需感知模板。条目不记录模板 id；设置页和 `lody_catalog` 通过 HTTPS 主机与路径、
+本机回环 HTTP 地址（Figma 等桌面 App）或 stdio 包名识别条目。Figma 远程服务器拒绝动态客户端注册（403），因此只收录其桌面版。Logo 是来自有授权来源的内联 SVG 路径（见 THIRD_PARTY_NOTICES.md），本地构建下目录
 不发起任何网络请求；DeepWiki 暂无授权来源的标志，保留字母图标。卡片以并排的显示器图标展示查看者自己的机器，
 悬停或聚焦显示机器名称与状态。
 

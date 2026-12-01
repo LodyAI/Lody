@@ -47,7 +47,7 @@ export type OfficialMcpTemplate = {
   name: string;
   publisher: string;
   description: { en: string } & Partial<Record<OfficialMcpLocale, string>>;
-  category: 'documentation' | 'search' | 'productivity' | 'development' | 'browser';
+  category: 'documentation' | 'search' | 'productivity' | 'development' | 'design' | 'browser';
   transport: McpTransport;
   authentication: OfficialMcpAuthentication;
   /**
@@ -583,6 +583,38 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ],
     },
   },
+  {
+    id: 'figma-desktop',
+    name: 'Figma',
+    publisher: 'Figma',
+    description: {
+      en: 'Use the open Figma desktop app: frames, components and variables.',
+      zh_CN: '连接已打开的 Figma 桌面 App：读取画框、组件与变量。',
+      zh_Hant: '連接已開啟的 Figma 桌面 App：讀取畫框、元件與變數。',
+      ja: '起動中の Figma デスクトップアプリに接続し、フレーム・コンポーネント・変数を参照。',
+      ko: '실행 중인 Figma 데스크톱 앱에 연결해 프레임, 컴포넌트, 변수를 읽습니다.',
+      es: 'Usa la app de escritorio de Figma abierta: frames, componentes y variables.',
+      fr: 'Utilisez l’app de bureau Figma ouverte : frames, composants et variables.',
+      ru: 'Работа с открытым приложением Figma: фреймы, компоненты и переменные.',
+    },
+    category: 'design',
+    transport: 'http',
+    authentication: 'none',
+    connection: { transport: 'http', url: 'http://127.0.0.1:3845/mcp' },
+    documentationUrl:
+      'https://developers.figma.com/docs/figma-mcp-server/local-server-installation/',
+    logo: {
+      source: 'lobe-icons',
+      viewBox: '0 0 24 24',
+      shapes: [
+        { kind: 'path', fill: '#24CB71', d: 'M4 20a4 4 0 014-4h4v4a4 4 0 01-8 0z' },
+        { kind: 'path', fill: '#FF7237', d: 'M12 0v8h4a4 4 0 000-8h-4z' },
+        { kind: 'path', fill: '#00B6FF', d: 'M15.967 16a4 4 0 100-8 4 4 0 000 8z' },
+        { kind: 'path', fill: '#FF3737', d: 'M4 4a4 4 0 004 4h4V0H8a4 4 0 00-4 4z' },
+        { kind: 'path', fill: '#874FFF', d: 'M4 12a4 4 0 004 4h4V8H8a4 4 0 00-4 4z' },
+      ],
+    },
+  },
 ];
 
 export const isOfficialMcpTemplateId = (value: unknown): value is OfficialMcpTemplateId =>
@@ -595,7 +627,9 @@ export const getOfficialMcpTemplate = (
 const endpointKey = (value: string): string | undefined => {
   try {
     const url = new URL(value.trim());
-    if (url.protocol !== 'https:') return undefined;
+    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname.toLowerCase());
+    // A desktop app's server is plain HTTP on each machine's own loopback.
+    if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) return undefined;
     return `${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, '')}`;
   } catch {
     return undefined;
@@ -610,7 +644,8 @@ const packageOf = (spec: string): string => {
 
 /**
  * The template an entry was made from, recognised by its endpoint: the HTTPS
- * host and path (ignoring a trailing slash), or the stdio package it runs.
+ * host and path (or a loopback HTTP address, for desktop apps; ignoring a
+ * trailing slash), or the stdio package it runs.
  */
 export function findOfficialMcpTemplate(
   connection: McpConnectionSpec | undefined

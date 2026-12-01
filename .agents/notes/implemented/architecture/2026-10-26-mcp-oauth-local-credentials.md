@@ -76,7 +76,8 @@ Browser codes/verifiers remain attempt-local; UI status contains no tokens.
 The official catalog ([templates](../../../../packages/shared/src/official-mcp-catalog.ts))
 seeds ordinary catalog rows, so sessions, defaults and authorization need no template
 awareness. Rows carry no template id; Settings and `lody_catalog` recognise an entry by its
-HTTPS host and path or stdio package. Logos are inlined SVG paths from licensed sources
+HTTPS host and path, a loopback HTTP address (desktop apps such as Figma), or stdio package.
+Figma's remote server refuses dynamic client registration (403), so only its desktop server is listed. Logos are inlined SVG paths from licensed sources
 (listed in THIRD_PARTY_NOTICES.md), so the catalog makes no network request in local-only
 builds; DeepWiki has no licensed mark yet and keeps a monogram. Cards show the viewer's
 machines as side-by-side monitor icons whose hover or focus names each machine and its state.

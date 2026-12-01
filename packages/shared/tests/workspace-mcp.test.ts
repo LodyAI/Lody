@@ -273,6 +273,13 @@ describe('official MCP catalog', () => {
     expect(findOfficialMcpTemplate({ transport: 'http', url: 'http://mcp.linear.app/mcp' })).toBe(
       undefined
     );
+    // Desktop apps serve plain HTTP on each machine's loopback; nothing else may be plain HTTP.
+    expect(
+      findOfficialMcpTemplate({ transport: 'http', url: 'http://127.0.0.1:3845/mcp/' })?.id
+    ).toBe('figma-desktop');
+    expect(findOfficialMcpTemplate({ transport: 'http', url: 'http://192.168.1.5:3845/mcp' })).toBe(
+      undefined
+    );
     expect(
       findOfficialMcpTemplate({ transport: 'http', url: 'https://mcp.linear.app/other' })
     ).toBe(undefined);
