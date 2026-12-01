@@ -8652,6 +8652,7 @@ export class SessionExecutionService {
                   gitRepository,
                   // The same fact that puts the shim on PATH: managed broker credentials.
                   managedGhShim: session.getGitHubCredentials().mode === 'managed',
+                  firstAcpTurn: !hasPriorAcpSession,
                 }
               ),
             });

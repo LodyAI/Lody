@@ -172,7 +172,7 @@ export function registerScheduleTool(server: LodyToolServer, deps: Dependencies)
       title: 'Change Lody Schedules',
       description:
         'Actions: propose (writes a confirmation card; nothing is scheduled until the user clicks Create), propose_edit (writes a card with a change to an existing Schedule; nothing changes until the user clicks Apply) and pause. Read Schedules with lody_catalog action schedules.',
-      inputSchema: actionToolInputSchema(actions, 'propose, propose_edit or pause.'),
+      inputSchema: actionToolInputSchema(actions),
       actions,
     },
     (input) => runToolAction(actions, input)

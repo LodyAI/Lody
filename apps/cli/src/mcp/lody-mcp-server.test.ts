@@ -51,6 +51,12 @@ import {
 } from '@/commands/session';
 
 import {
+  LODY_HELP_FIRST_COMMANDS,
+  LODY_HELP_INSTRUCTIONS,
+  registeredCommandSchemas,
+} from './tool-help';
+import { allDescriptions } from './tool-signature';
+import {
   __lodyMcpServerInternals,
   buildLodyMcpServer,
   buildSessionToolServer,
@@ -293,11 +299,10 @@ describe('Lody MCP tool catalog', () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
-      // Deferring clients search instructions: coverage comes first, then the help-first rule.
       expect(client.getInstructions()).toMatch(
         /^Lody tools coordinate work across Lody conversations/
       );
-      expect(client.getInstructions()).toContain('you MUST call lody_help({command: TOOL_NAME})');
+      expect(client.getInstructions()).toContain(LODY_HELP_INSTRUCTIONS);
       for (const name of [
         'lody_session_create',
         'lody_session_create',
@@ -349,6 +354,41 @@ describe('Lody MCP tool catalog', () => {
       'lody_upload',
     ]);
     expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
+    expect(names).toEqual(expect.arrayContaining([...LODY_HELP_FIRST_COMMANDS]));
+  });
+
+  it('serves every field description from the catalog, default help or a help section', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'help-coverage-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const read = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((item) => item.type === 'text');
+      if (!block || block.type !== 'text' || result.isError) throw new Error('Missing help');
+      return JSON.parse(block.text) as { sections?: string[]; actions?: unknown[] };
+    };
+    try {
+      const { tools } = await client.listTools();
+      const missing: string[] = [];
+      for (const { command, schema, actions } of registeredCommandSchemas(server)) {
+        const tool = tools.find(({ name }) => name === command);
+        const help = await read({ command });
+        const sections = await Promise.all(
+          (help.sections ?? []).map((section) => read({ command, section }))
+        );
+        const reachable = JSON.stringify([tool, help, sections]);
+        const texts = [schema, ...Object.values(actions)].flatMap(allDescriptions);
+        for (const text of new Set(texts))
+          if (!reachable.includes(JSON.stringify(text).slice(1, -1)))
+            missing.push(`${command}: ${text}`);
+      }
+      expect(missing).toEqual([]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
   });
 
   // Clients may auto-approve read-only tools, so reads never share a tool with writes.
@@ -417,28 +457,22 @@ describe('Lody MCP tool catalog', () => {
       expect(violations).toEqual([]);
 
       const createTool = tools.find((tool) => tool.name === 'lody_session_create');
-      expect(createTool?.inputSchema).toMatchObject({
-        properties: {
-          configOptionValues: { type: 'object', additionalProperties: {} },
-          wait: { type: 'boolean' },
-          defaults: {
-            properties: {
-              configOptionValues: { type: 'object', additionalProperties: {} },
-            },
-          },
-          items: {
-            items: {
-              properties: {
-                configOptionValues: { type: 'object', additionalProperties: {} },
-              },
-            },
-          },
-        },
-      });
-      const waitProp = (
+      const createProperties = (
         createTool?.inputSchema as { properties?: Record<string, Record<string, unknown>> }
-      )?.properties?.wait;
-      expect(waitProp).not.toHaveProperty('const');
+      )?.properties;
+      expect(createProperties).not.toHaveProperty('wait');
+      expect(createProperties).not.toHaveProperty('timeoutSeconds');
+      expect(createProperties).toMatchObject({
+        configOptionValues: { type: 'object', additionalProperties: {} },
+        defaults: { type: 'object' },
+        items: { type: 'array', maxItems: 20, items: { type: 'object' } },
+      });
+      expect(createProperties?.defaults).not.toHaveProperty('properties');
+      const chatTool = tools.find((tool) => tool.name === 'lody_session_chat');
+      expect(chatTool?.inputSchema).toMatchObject({
+        properties: { items: { maxItems: 20, items: { properties: { sessionId: {} } } } },
+      });
+      expect(chatTool?.inputSchema).not.toHaveProperty('properties.wait');
 
       expect(
         SessionCreateCombinedToolInputSchema.safeParse({
@@ -1940,6 +1974,16 @@ describe('session MCP input schemas', () => {
         items: [{ sessionId: 's', prompt: 'p' }],
       }).success
     ).toBe(true);
+    const items = Array.from({ length: 21 }, (_, index) => ({ prompt: `item ${index}` }));
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({ operationId: 'batch-21', items }).success
+    ).toBe(false);
+    expect(
+      SessionChatManyToolInputSchema.safeParse({
+        operationId: 'batch-chat-21',
+        items: items.map((item) => ({ ...item, sessionId: 's' })),
+      }).success
+    ).toBe(false);
     expect(() => assertBatchSize(21, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
     expect(() => assertBatchSize(0, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
     expect(SessionStatusManyToolInputSchema.safeParse({ sessionIds: ['a', 'b'] }).success).toBe(

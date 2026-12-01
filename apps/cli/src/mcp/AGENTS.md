@@ -133,6 +133,9 @@ Parent instructions apply. Background: [README.md](README.md).
   is a mode of its single tool and a low-frequency family is an action tool, each validated
   by its own unchanged schema. Never put a read in a mutating tool's family when that drops
   its `readOnlyHint`; a name or read-only change updates the guards in `lody-mcp-server.test.ts`.
+  Zod is the only schema for validation, catalog and help: mark legacy, batch and collapsed
+  fields with the `tool-signature.ts` keys, and keep every field description reachable
+  ([help](README.md#command-help)).
 
 - Single create/chat attachments require durable Operations and the calling daemon's
   `sessionInputAttachments` capability. Resolve paths inside the calling Session's

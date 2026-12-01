@@ -12,6 +12,7 @@ import {
   LODY_HELP_INSTRUCTIONS,
   runToolAction,
 } from './tool-help';
+import { CATALOG_COLLAPSE_KEY, HELP_SECTION_KEY } from './tool-signature';
 import { resolveSessionPullRequests } from '@lody/shared';
 import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
 import { registerAgentRoleTools } from './agent-role-tools';
@@ -408,47 +409,52 @@ const SESSION_CREATE_EFFECTS_GUIDANCE = [
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
 ].join('\n\n');
 
-const SessionWorkContextInputSchema = z.discriminatedUnion('kind', [
-  z
-    .object({
-      kind: z.literal('chat').describe('Separate chat directory.'),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('github'),
-      repo: z.string().trim().min(1).describe('GitHub repo full name, such as owner/repo.'),
-      branch: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe('Preferred GitHub base; fallback rules above.'),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('local'),
-      projectId: z
-        .string()
-        .trim()
-        .min(1)
-        .describe('Registered target-machine project id from lody_session_create_options.'),
-      branch: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe('Local worktree base/original-directory checkout; omission rules above.'),
-      worktree: z
-        .boolean()
-        .optional()
-        .describe(
-          'true: new worktree. false/omitted: original directory. See sharing/base rules above.'
-        ),
-    })
-    .strict(),
-]);
+const SessionWorkContextInputSchema = z
+  .discriminatedUnion('kind', [
+    z
+      .object({
+        kind: z.literal('chat').describe('Separate chat directory.'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('github'),
+        repo: z.string().trim().min(1).describe('GitHub repo full name, such as owner/repo.'),
+        branch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Preferred GitHub base; fallback rules above.'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('local'),
+        projectId: z
+          .string()
+          .trim()
+          .min(1)
+          .describe('Registered target-machine project id from lody_session_create_options.'),
+        branch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Local worktree base/original-directory checkout; omission rules above.'),
+        worktree: z
+          .boolean()
+          .optional()
+          .describe(
+            'true: new worktree. false/omitted: original directory. See sharing/base rules above.'
+          ),
+      })
+      .strict(),
+  ])
+  .meta({ title: 'WorkContext' });
+
+/** Help serves these fields only through `lody_help({command, section: "legacy"})`. */
+const LEGACY_FIELD = { [HELP_SECTION_KEY]: 'legacy' } as const;
 
 const CONFIG_OPTION_VALUES_DESCRIPTION =
   'runConfig.configOptions ids/choices (string or boolean values), including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.';
@@ -701,14 +707,16 @@ const SessionCreateToolInputSchema = z
     wait: z
       .boolean()
       .optional()
-      .describe('Wait for the assistant reply using the temporary legacy adapter.'),
+      .describe('Wait for the assistant reply using the temporary legacy adapter.')
+      .meta(LEGACY_FIELD),
     timeoutSeconds: z
       .number()
       .int()
       .positive()
       .max(MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS)
       .optional()
-      .describe('Legacy wait timeout in seconds, up to one hour.'),
+      .describe('Legacy wait timeout in seconds, up to one hour.')
+      .meta(LEGACY_FIELD),
     useCurrentSessionAsParent: z
       .boolean()
       .optional()
@@ -774,14 +782,19 @@ const SessionChatToolInputSchema = z
         'Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.'
       ),
     attachments: InputAttachmentPathsSchema,
-    wait: z.boolean().optional().describe('Wait for the assistant reply and return it.'),
+    wait: z
+      .boolean()
+      .optional()
+      .describe('Wait for the assistant reply and return it.')
+      .meta(LEGACY_FIELD),
     timeoutSeconds: z
       .number()
       .int()
       .positive()
       .max(MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS)
       .optional()
-      .describe('Wait timeout in seconds, up to one hour.'),
+      .describe('Wait timeout in seconds, up to one hour.')
+      .meta(LEGACY_FIELD),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -901,7 +914,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
     .object({
       ...BatchCommandEnvelopeSchema,
       defaults: z.never().optional(),
-      items: z.array(SessionCreateBatchItemSchema).max(1_000),
+      items: z.array(SessionCreateBatchItemSchema).max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -914,7 +927,9 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: z.never().optional(),
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemWithInheritedParentSchema).max(1_000),
+      items: z
+        .array(SessionCreateBatchItemWithInheritedParentSchema)
+        .max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -927,7 +942,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: z.never().optional(),
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemSchema).max(1_000),
+      items: z.array(SessionCreateBatchItemSchema).max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -940,7 +955,9 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: SessionWorkContextInputSchema,
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemWithInheritedWorkContextSchema).max(1_000),
+      items: z
+        .array(SessionCreateBatchItemWithInheritedWorkContextSchema)
+        .max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
 ]);
@@ -957,7 +974,8 @@ const SessionCreateBatchPublishedItemSchema = z
       SESSION_CREATE_WORK_CONTEXT_DESCRIPTION
     ),
   })
-  .strict();
+  .strict()
+  .meta({ title: 'CreateItem' });
 
 // As with the single-create tool, the MCP SDK requires an outer Zod object to
 // publish the schema. Runtime validation below preserves the defaults/items
@@ -971,7 +989,7 @@ const SessionCreateManyToolInputSchema = z
     ),
     items: z
       .array(SessionCreateBatchPublishedItemSchema)
-      .max(1_000)
+      .max(MAX_MCP_COMMAND_BATCH_SIZE)
       .describe(
         '1-20 creates merged over defaults. Keep per-item prompts concise; for long custom prompts, call lody_session_create individually or in small batches.'
       ),
@@ -991,7 +1009,7 @@ const SessionChatManyToolInputSchema = z
     defaults: SessionChatBatchItemSchema.optional(),
     items: z
       .array(SessionChatBatchItemSchema)
-      .max(1_000)
+      .max(MAX_MCP_COMMAND_BATCH_SIZE)
       .describe(
         '1-20 chats merged over defaults. Keep per-item prompts concise; for long custom prompts, call lody_session_chat individually or in small batches.'
       ),
@@ -1011,6 +1029,17 @@ const delegateModeValidation =
 
 const isBatchModeInput = (value: object) => 'items' in value || 'defaults' in value;
 
+const BATCH_FIELD = { [HELP_SECTION_KEY]: 'batch' } as const;
+/**
+ * Batch creates are about 5% of creates, yet their item fields repeat the single-mode
+ * fields twice in every eager catalog; the catalog names them and help serves them.
+ */
+const CREATE_BATCH_FIELD = {
+  ...BATCH_FIELD,
+  [CATALOG_COLLAPSE_KEY]:
+    'Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.',
+} as const;
+
 const BATCH_MODE_PROMPT_HINT =
   'Keep per-item prompts concise; send long custom prompts one call each or in small batches.';
 
@@ -1022,14 +1051,15 @@ const BATCH_MODE_PROMPT_HINT =
 const SessionCreateCombinedToolInputSchema = z
   .object({
     ...SessionCreateToolInputSchema.shape,
-    defaults: SessionCreateManyToolInputSchema.shape.defaults.describe(
-      'Batch mode: item defaults; items override fields shallowly.'
-    ),
+    defaults: SessionCreateManyToolInputSchema.shape.defaults
+      .describe('Batch mode: item defaults; items override fields shallowly.')
+      .meta(CREATE_BATCH_FIELD),
     items: SessionCreateManyToolInputSchema.shape.items
       .optional()
       .describe(
         `Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
-      ),
+      )
+      .meta(CREATE_BATCH_FIELD),
   })
   .strict()
   .superRefine(
@@ -1049,14 +1079,15 @@ const SessionChatCombinedToolInputSchema = z
       .min(1)
       .optional()
       .describe('Target session ID, @mention, lody:// link, or ID prefix (single mode).'),
-    defaults: SessionChatManyToolInputSchema.shape.defaults.describe(
-      'Batch mode: item defaults; items override fields shallowly.'
-    ),
+    defaults: SessionChatManyToolInputSchema.shape.defaults
+      .describe('Batch mode: item defaults; items override fields shallowly.')
+      .meta(BATCH_FIELD),
     items: SessionChatManyToolInputSchema.shape.items
       .optional()
       .describe(
         `Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
-      ),
+      )
+      .meta(BATCH_FIELD),
   })
   .strict()
   .superRefine(
@@ -5411,6 +5442,8 @@ const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
+const SESSION_LEGACY_WAIT_GUIDANCE =
+  'wait is legacy-only: wait=true without operationId blocks until the assistant reply through a temporary adapter, bounded by timeoutSeconds (up to one hour).';
 const SESSION_CREATE_BATCH_MODE_GUIDANCE =
   'Batch mode: pass items (and optional defaults) instead of single-create fields to create 1-20 sessions in one durable asynchronous Operation; operationId is required and only deadlineSeconds may accompany it. Best for short prompts or shared defaults.prompt; when items carry long custom prompts, create individually or in small batches (2-3) to avoid oversized tool-call streaming timeouts. Reuse operationId on retry. Items override defaults shallowly; nested workContext/configOptionValues replace wholesale. Set defaults.useCurrentSessionAsParent=false or choose per item. Each merged item follows the rules below; ordered failures are isolated. Attachments, resume and wait require single mode.';
 
@@ -5603,10 +5636,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       title: 'Read the Lody workspace catalog',
       description:
         'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles and schedules. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
-      inputSchema: actionToolInputSchema(
-        catalogActions,
-        'machines, projects, mcp_servers, agent_configs, agent_roles or schedules.'
-      ),
+      inputSchema: actionToolInputSchema(catalogActions, ['machines']),
       actions: catalogActions,
       annotations: { readOnlyHint: true },
       executeLocally: (input) => input.action === 'schedules',
@@ -5925,15 +5955,14 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         'Delegate work to a new conversation with a chosen machine and shared or isolated code directory.',
       title: 'Create a Lody session',
       description:
-        'Create a durable asynchronous Lody session. Supply operationId; reuse it on retry to avoid duplicates. Recover an accepted create with only operationId + resume:true. Results arrive after turn release or with next user input; do not poll lody_operation. wait is legacy-only.\n\n' +
-        SESSION_CREATE_BATCH_MODE_GUIDANCE +
-        '\n\n' +
+        'Create a durable asynchronous Lody session. Supply operationId; reuse it on retry to avoid duplicates. Recover an accepted create with only operationId + resume:true. Results arrive after turn release or with next user input; do not poll lody_operation.\n\n' +
         SESSION_CREATE_EFFECTS_GUIDANCE +
         '\n\n' +
         SESSION_COLLABORATION_GUIDANCE +
         ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
         MACHINE_CATALOG_RETRY_GUIDANCE,
       inputSchema: SessionCreateCombinedToolInputSchema,
+      sections: { batch: SESSION_CREATE_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
     async (input) => {
       try {
@@ -6042,15 +6071,14 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         'Send work to an existing conversation; may steer its active task or queue a new turn.',
       title: 'Send a prompt to a Lody session',
       description:
-        'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately. wait is legacy-only.\n\n' +
-        SESSION_CHAT_BATCH_MODE_GUIDANCE +
-        '\n\n' +
+        'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +
         SESSION_CHAT_EFFECTS_GUIDANCE +
         '\n\n' +
         SESSION_COLLABORATION_GUIDANCE +
         ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
         MACHINE_CATALOG_RETRY_GUIDANCE,
       inputSchema: SessionChatCombinedToolInputSchema,
+      sections: { batch: SESSION_CHAT_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
     async (input) => {
       try {
@@ -6304,7 +6332,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       description:
         'Read-only actions: get (one Operation snapshot by operationId), batch (a page of an announced completion batch by batchId) and list (Operation summaries). None of them waits, resumes or resends work. Cancel with lody_operation_cancel.',
       annotations: { readOnlyHint: true },
-      inputSchema: actionToolInputSchema(operationActions, 'get, batch or list.'),
+      inputSchema: actionToolInputSchema(operationActions, ['get']),
       actions: operationActions,
     },
     (input) => runToolAction(operationActions, input)
@@ -6514,10 +6542,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       title: 'Manage Lody sessions',
       description:
         'Actions: rename (one Session or a batch), archive (one or a batch), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
-      inputSchema: actionToolInputSchema(
-        sessionManageActions,
-        'rename, archive, share, pr_link, pr_unlink or pr_list.'
-      ),
+      inputSchema: actionToolInputSchema(sessionManageActions, ['archive']),
       actions: sessionManageActions,
       // Sharing needs this request's abort signal and the CLI account, as before.
       executeLocally: (input) => input.action === 'share',
