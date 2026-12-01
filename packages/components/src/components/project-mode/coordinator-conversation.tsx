@@ -20,11 +20,7 @@ import {
   useCoordinatorTasksData,
 } from './project-board';
 import { ProjectBoardPrStack } from './project-board-pr-stack';
-import type {
-  CoordinatorProjectKey,
-  ProjectBoardBucket,
-  ProjectBoardRow,
-} from './project-board-model';
+import type { ProjectBoardBucket, ProjectBoardRow } from './project-board-model';
 import {
   useCoordinatorActionExecutor,
   type CoordinatorBubbleActionExecutionRequest,
@@ -71,7 +67,6 @@ const noopVoid = () => {};
 
 export function CoordinatorConversationProvider({
   coordinatorSessionId,
-  project,
   onOpenTask,
   onOpenPr,
   onOpenExternalLink,
@@ -85,7 +80,6 @@ export function CoordinatorConversationProvider({
   children,
 }: {
   coordinatorSessionId: string;
-  project: CoordinatorProjectKey | null;
   onOpenTask: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   onOpenExternalLink?: (href: string, label?: string) => boolean;
@@ -102,7 +96,7 @@ export function CoordinatorConversationProvider({
   onPrefillChildSession?: (sessionId: SessionId, prompt: string) => void;
   children: ReactNode;
 }) {
-  const tasks = useCoordinatorTasksData(coordinatorSessionId, project);
+  const tasks = useCoordinatorTasksData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
   const {
     executeBubbleAction,

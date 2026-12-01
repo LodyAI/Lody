@@ -11,18 +11,16 @@ import type {
 import { buildCoordinatorObservabilitySnapshot } from '../src/components/project-mode/coordinator-observability-model';
 import {
   buildProjectBoard,
-  coordinatorProjectKeyId,
-  findProjectCoordinatorSession,
+  countBotNeedsYouTasks,
+  findWorkspaceBotSession,
   hasMultiplePullRequestRepos,
-  isSessionInCoordinatorProject,
+  resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
   summarizeProjectBoardPullRequests,
-  type CoordinatorProjectKey,
 } from '../src/components/project-mode/project-board-model';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 
 const machineId = 'machine-1' as MachineId;
-const project: CoordinatorProjectKey = { kind: 'local', machineId, localProjectId: 'proj-a' };
 
 const session = (id: string, overrides: Partial<SessionMeta> = {}): SessionMeta =>
   ({
@@ -46,7 +44,6 @@ function board(
   return buildProjectBoard({
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
-    project,
     coordinatorSessionId: coordinator.id,
     currentUserId,
     liveSessionStatuses: new Map(Object.entries(live)),
@@ -157,7 +154,6 @@ describe('project board', () => {
     const withArchived = buildProjectBoard({
       sessions: allSessions,
       childSessionsByParent: buildChildSessionsByParent(allSessions),
-      project,
       coordinatorSessionId: coordinator.id,
       currentUserId: 'user-1',
       liveSessionStatuses: new Map(),
@@ -199,78 +195,118 @@ describe('project board', () => {
     expect(Object.values(result).flat()).toEqual([]);
   });
 
-  it('binds the project to the newest coordinator the user created, regardless of activity', () => {
+  it('resolves one primary workspace Bot preferring unbound Bot sessions over legacy project-bound coordinators', () => {
     const created = (minute: number) => `2026-11-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
-    const original = session('original', {
+    const legacyBound = session('legacy-bound', {
+      coordinator: { version: 1 },
+      createdAt: created(10),
+      lastMessageAt: 999,
+      project: { kind: 'local', localProjectId: 'proj-a' },
+    });
+    const unboundOriginal = session('unbound-original', {
       coordinator: { version: 1 },
       createdAt: created(1),
       lastMessageAt: 999,
+      project: undefined,
     });
-    const replacement = session('replacement', {
+    const unboundReplacement = session('unbound-replacement', {
       coordinator: { version: 1 },
       createdAt: created(5),
       lastMessageAt: 1,
+      project: undefined,
     });
     const theirs = session('theirs', {
       coordinator: { version: 1 },
       createdAt: created(9),
       userId: 'user-2',
+      project: undefined,
     });
     const archived = session('archived', {
       coordinator: { version: 1 },
       createdAt: created(8),
       isArchived: true,
+      project: undefined,
     });
-    const plain = session('plain', { createdAt: created(7) });
+    const plain = session('plain', { createdAt: created(7), project: undefined });
 
     expect(
-      findProjectCoordinatorSession(
-        [original, replacement, theirs, archived, plain],
-        project,
+      findWorkspaceBotSession(
+        [legacyBound, unboundOriginal, unboundReplacement, theirs, archived, plain],
         'user-1'
       )?.id
-    ).toBe('replacement');
-    expect(findProjectCoordinatorSession([original, theirs], project, 'user-1')?.id).toBe(
-      'original'
-    );
-    expect(
-      findProjectCoordinatorSession(
-        [original],
-        { kind: 'github', repoFullName: 'acme/x' },
-        'user-1'
-      )
-    ).toBeNull();
-    expect(findProjectCoordinatorSession([original], project, null)).toBeNull();
+    ).toBe('unbound-replacement');
+    expect(findWorkspaceBotSession([legacyBound, theirs], 'user-1')?.id).toBe('legacy-bound');
+    expect(findWorkspaceBotSession([unboundOriginal], null)).toBeNull();
   });
 
-  it('treats GitHub repository casing variants as one coordinator project', () => {
-    const upperKey: CoordinatorProjectKey = { kind: 'github', repoFullName: 'LodyAI/Lody' };
-    const lowerKey: CoordinatorProjectKey = { kind: 'github', repoFullName: 'LodyAI/lody' };
-    expect(coordinatorProjectKeyId(upperKey)).toBe('github:lodyai/lody');
-    expect(coordinatorProjectKeyId(lowerKey)).toBe('github:lodyai/lody');
-
-    const olderLowerCoordinator = session('coord-lower', {
+  it('derives cross-project and cross-machine origin badges and counts Bot needs-you child tasks', () => {
+    const bot = session('bot-main', {
       coordinator: { version: 1 },
-      createdAt: '2026-11-10T00:00:00.000Z',
-      project: { kind: 'github', repoFullName: 'LodyAI/lody', branch: 'main' },
-      repoFullName: 'LodyAI/lody',
+      project: undefined,
     });
-    const newerUpperCoordinator = session('coord-upper', {
-      coordinator: { version: 1 },
-      createdAt: '2026-11-22T00:00:00.000Z',
+    const localChild = session('child-local', {
+      openedBySessionId: bot.id as never,
+      project: { kind: 'local', localProjectId: 'proj-ios' },
+      awaitingUserSince: 100,
+    });
+    const githubChild = session('child-gh', {
+      machineId: 'machine-2' as MachineId,
+      openedBySessionId: bot.id as never,
       project: { kind: 'github', repoFullName: 'LodyAI/Lody', branch: 'main' },
-      repoFullName: 'LodyAI/Lody',
+    });
+    const chatChild = session('child-chat', {
+      machineId: 'machine-2' as MachineId,
+      openedBySessionId: bot.id as never,
+      project: undefined,
+    });
+    const machineNamesById = new Map<string, string>([
+      [machineId, 'Mac Studio'],
+      ['machine-2', 'Linux Box'],
+    ]);
+    const localProjectNamesByKey = new Map<string, string>([[`${machineId}:proj-ios`, 'lody-ios']]);
+
+    expect(resolveBotTaskOrigin(localChild, { machineNamesById, localProjectNamesByKey })).toEqual({
+      kind: 'local',
+      label: 'lody-ios',
+      detail: 'Mac Studio',
+    });
+    expect(resolveBotTaskOrigin(githubChild, { machineNamesById, localProjectNamesByKey })).toEqual(
+      {
+        kind: 'github',
+        label: 'LodyAI/Lody',
+        detail: 'Linux Box',
+      }
+    );
+    expect(resolveBotTaskOrigin(chatChild, { machineNamesById, localProjectNamesByKey })).toEqual({
+      kind: 'machine',
+      label: 'Linux Box',
     });
 
-    expect(isSessionInCoordinatorProject(olderLowerCoordinator, upperKey)).toBe(true);
-    expect(isSessionInCoordinatorProject(newerUpperCoordinator, lowerKey)).toBe(true);
+    const all = [bot, localChild, githubChild, chatChild];
+    const built = buildProjectBoard({
+      sessions: all,
+      childSessionsByParent: buildChildSessionsByParent(all),
+      coordinatorSessionId: bot.id,
+      currentUserId: 'user-1',
+      liveSessionStatuses: new Map([['child-gh', { type: 'requestPermission' }]]),
+      sendStates: {},
+      machineNamesById,
+      localProjectNamesByKey,
+    });
+    expect(built.needsYou.map((row) => row.origin?.label).sort()).toEqual([
+      'LodyAI/Lody',
+      'lody-ios',
+    ]);
     expect(
-      findProjectCoordinatorSession(
-        [olderLowerCoordinator, newerUpperCoordinator],
-        lowerKey,
-        'user-1'
-      )?.id
-    ).toBe('coord-upper');
+      countBotNeedsYouTasks({
+        sessions: all,
+        childSessionsByParent: buildChildSessionsByParent(all),
+        botSessionId: bot.id,
+        currentUserId: 'user-1',
+        liveSessionStatuses: new Map([['child-gh', { type: 'requestPermission' }]]),
+        sendStates: {},
+      })
+    ).toBe(2);
   });
 
   it('groups collaborating child sessions under one WorkItem while preserving T<n> numbering and multi-repo PRs', () => {
@@ -321,7 +357,6 @@ describe('project board', () => {
     const result = buildProjectBoard({
       sessions: allSessions,
       childSessionsByParent: buildChildSessionsByParent(allSessions),
-      project,
       coordinatorSessionId: coordinator.id,
       currentUserId: 'user-1',
       liveSessionStatuses: new Map([['review-partner', { type: 'running' }]]),
@@ -426,7 +461,6 @@ describe('project board', () => {
     const boardResult = buildProjectBoard({
       sessions: allSessions,
       childSessionsByParent: buildChildSessionsByParent(allSessions),
-      project,
       coordinatorSessionId: coordinator.id,
       currentUserId: 'user-1',
       liveSessionStatuses: new Map([['delegated-worker', { type: 'running' }]]),
@@ -626,7 +660,6 @@ describe('project board', () => {
     const result = buildProjectBoard({
       sessions: [coordinator, childSession],
       childSessionsByParent: buildChildSessionsByParent([coordinator, childSession]),
-      project,
       coordinatorSessionId: coordinator.id,
       currentUserId: 'user-1',
       liveSessionStatuses: new Map(),
@@ -744,7 +777,6 @@ describe('project board', () => {
     const result = buildProjectBoard({
       sessions: allSessions,
       childSessionsByParent: buildChildSessionsByParent(allSessions),
-      project,
       coordinatorSessionId: coordinator.id,
       currentUserId: 'user-1',
       liveSessionStatuses: new Map([['impl-1', { type: 'running' }]]),

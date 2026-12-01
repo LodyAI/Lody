@@ -2013,7 +2013,7 @@ type ResolvedMcpSessionCreate = {
 const resolveMcpSessionCreate = (
   input: SessionCreateCommandInput,
   invoking: InvokingTurnContext | undefined,
-  requester: Pick<SessionMeta, 'machineId' | 'project'>,
+  requester: Pick<SessionMeta, 'machineId' | 'project' | 'coordinator'>,
   catalogRole: AgentRole | undefined,
   /**
    * The requester Local Project's linked GitHub repository, present only when
@@ -2021,11 +2021,16 @@ const resolveMcpSessionCreate = (
    */
   cloneableRepo?: string
 ): ResolvedMcpSessionCreate => {
+  const isBotRequester = isCoordinatorSession(requester);
   if (!input.agentRoleId) {
+    const normalizedInput =
+      isBotRequester && input.useCurrentSessionAsParent === undefined
+        ? ({ ...input, useCurrentSessionAsParent: false } as SessionCreateCommandInput)
+        : input;
     return {
-      input,
+      input: normalizedInput,
       prompt: input.prompt,
-      dispatchConfig: buildMcpTurnDispatchConfig(input),
+      dispatchConfig: buildMcpTurnDispatchConfig(normalizedInput),
     };
   }
 
@@ -2064,7 +2069,10 @@ const resolveMcpSessionCreate = (
   // the Local Project's linked GitHub repository when the workspace enables
   // it, since that Machine can clone it; otherwise as a plain chat.
   const project = requester.project;
-  let useCurrentSessionAsParent = input.useCurrentSessionAsParent;
+  let useCurrentSessionAsParent =
+    isBotRequester && input.useCurrentSessionAsParent === undefined
+      ? false
+      : input.useCurrentSessionAsParent;
   let workContext = input.workContext;
   if (
     project?.kind === 'github' &&

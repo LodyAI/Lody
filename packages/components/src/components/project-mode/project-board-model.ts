@@ -11,7 +11,6 @@ import {
   type CoordinatorExternalRef,
   type CoordinatorWorkItemDoc,
   type CoordinatorWorkItemStage,
-  type MachineId,
   type SessionMeta,
   type SessionPullRequestView,
   type SessionStatus,
@@ -21,64 +20,112 @@ import { getEffectiveSessionActivitySummary } from '@/components/sessions/sessio
 import { isSessionInMyScope } from '@/lib/session-visibility';
 
 /**
- * A project as the project-mode prototype knows it: the sidebar's existing
- * project groups, one local project on one machine or one GitHub repository.
+ * Where a Bot-dispatched task runs: a local project folder on a machine, a
+ * GitHub repository worktree, or a plain chat session on a machine.
  */
-export type CoordinatorProjectKey =
-  | { kind: 'local'; machineId: MachineId; localProjectId: string }
-  | { kind: 'github'; repoFullName: string };
+export type BotTaskOrigin = {
+  readonly kind: 'local' | 'github' | 'machine';
+  readonly label: string;
+  readonly detail?: string | null;
+};
 
-export const coordinatorProjectKeyId = (key: CoordinatorProjectKey): string =>
-  key.kind === 'local'
-    ? `local:${key.machineId}:${key.localProjectId}`
-    : `github:${key.repoFullName.trim().toLowerCase()}`;
-
-/** The project a conversation belongs to, or `null` for a plain chat. */
-export function getSessionCoordinatorProjectKey(
-  session: Pick<SessionMeta, 'project' | 'machineId' | 'repoFullName'>
-): CoordinatorProjectKey | null {
+export function resolveBotTaskOrigin(
+  session: Pick<SessionMeta, 'project' | 'machineId' | 'repoFullName'>,
+  options?: {
+    machineNamesById?: ReadonlyMap<string, string>;
+    localProjectNamesByKey?: ReadonlyMap<string, string>;
+  }
+): BotTaskOrigin | null {
+  const machineName = options?.machineNamesById?.get(session.machineId)?.trim() || null;
   const project = session.project;
   if (project?.kind === 'local') {
+    const key = `${session.machineId}:${project.localProjectId}`;
+    const projectName = options?.localProjectNamesByKey?.get(key)?.trim() || project.localProjectId;
     return {
       kind: 'local',
-      machineId: session.machineId,
-      localProjectId: project.localProjectId,
+      label: projectName,
+      detail: machineName,
     };
   }
   const rawRepo =
     project?.kind === 'github' ? project.repoFullName : (session.repoFullName ?? undefined);
   const repoFullName = rawRepo?.trim();
-  return repoFullName ? { kind: 'github', repoFullName } : null;
-}
-
-export function isSessionInCoordinatorProject(
-  session: Pick<SessionMeta, 'project' | 'machineId' | 'repoFullName'>,
-  key: CoordinatorProjectKey
-): boolean {
-  const own = getSessionCoordinatorProjectKey(session);
-  return own !== null && coordinatorProjectKeyId(own) === coordinatorProjectKeyId(key);
+  if (repoFullName) {
+    return {
+      kind: 'github',
+      label: repoFullName,
+      detail: machineName,
+    };
+  }
+  if (machineName) {
+    return {
+      kind: 'machine',
+      label: machineName,
+    };
+  }
+  return null;
 }
 
 /**
- * The conversation a project is bound to: one per person per project. The
- * binding is the newest unarchived coordinator this user created there, so it
- * does not move with activity; it changes only when the user starts another
- * coordinator for the project ("Change coordinator").
+ * The user's standalone Bot conversation for this workspace: one primary Bot
+ * per person per workspace, unbound from any project. Prefers an unbound Bot
+ * session over any legacy project-bound coordinator session and picks the
+ * newest created one so the active Bot does not jump around with activity.
  */
-export function findProjectCoordinatorSession(
+export function findWorkspaceBotSession(
   sessions: readonly SessionMeta[],
-  key: CoordinatorProjectKey,
   userId: string | null | undefined
 ): SessionMeta | null {
-  let best: SessionMeta | null = null;
+  if (!userId) return null;
+  let bestUnbound: SessionMeta | null = null;
+  let bestLegacy: SessionMeta | null = null;
   for (const session of sessions) {
     if (session.isArchived || session.parentSessionId) continue;
     if (!isCoordinatorSession(session)) continue;
-    if (!userId || session.userId !== userId) continue;
-    if (!isSessionInCoordinatorProject(session, key)) continue;
-    if (!best || createdTime(session) > createdTime(best)) best = session;
+    if (session.userId !== userId) continue;
+    const isUnbound = !session.project && !session.repoFullName?.trim();
+    if (isUnbound) {
+      if (!bestUnbound || createdTime(session) > createdTime(bestUnbound)) {
+        bestUnbound = session;
+      }
+    } else if (!bestLegacy || createdTime(session) > createdTime(bestLegacy)) {
+      bestLegacy = session;
+    }
   }
-  return best;
+  return bestUnbound ?? bestLegacy;
+}
+
+/** Count of active Bot child tasks currently waiting on the user's attention. */
+export function countBotNeedsYouTasks(options: {
+  sessions: readonly SessionMeta[];
+  childSessionsByParent: Map<string, SessionMeta[]>;
+  botSessionId: string | null;
+  currentUserId: string | null | undefined;
+  liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
+  sendStates: Readonly<Record<string, SessionSendState>>;
+}): number {
+  const { botSessionId } = options;
+  if (!botSessionId) return 0;
+  let count = 0;
+  for (const session of options.sessions) {
+    if (session.isArchived) continue;
+    if (!isSessionInMyScope(session, options.currentUserId)) continue;
+    if (!isSessionOwnedByCoordinatorWorkItems(session, botSessionId)) continue;
+    const activity = getEffectiveSessionActivitySummary(
+      session,
+      options.childSessionsByParent,
+      options.liveSessionStatuses
+    );
+    const sendState = options.sendStates[session.id] ?? null;
+    if (
+      sendState === 'failed' ||
+      activity.isWaitingPermission ||
+      typeof session.awaitingUserSince === 'number'
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 const createdTime = (session: SessionMeta): number => Date.parse(session.createdAt) || 0;
@@ -176,6 +223,8 @@ export type ProjectBoardRow = {
   latestMessageAt: number;
   pullRequest: SessionPullRequestView | null;
   pullRequests: readonly SessionPullRequestView[];
+  /** Cross-project / cross-machine origin of the lead task session, if any. */
+  origin?: BotTaskOrigin | null;
 };
 
 export type ProjectBoardPullRequestSummary = {
@@ -270,7 +319,6 @@ export function resolveOwnerSessionForPullRequest(
 export function buildProjectBoard(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
-  project: CoordinatorProjectKey | null;
   coordinatorSessionId: string | null;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -280,6 +328,9 @@ export function buildProjectBoard(options: {
   numberingSessions?: readonly SessionMeta[];
   /** Include non-accepted archived tasks too (used by coordinator conversation history strips so archived tasks keep their title, number and state). */
   includeArchived?: boolean;
+  /** Optional display names for machines and local projects so cross-project task cards identify where each task runs. */
+  machineNamesById?: ReadonlyMap<string, string>;
+  localProjectNamesByKey?: ReadonlyMap<string, string>;
 }): ProjectBoard {
   const board: ProjectBoard = { needsYou: [], working: [], review: [], accepted: [] };
   const { coordinatorSessionId } = options;
@@ -403,6 +454,10 @@ export function buildProjectBoard(options: {
       latestMessageAt: Math.max(latestMessageAt, workItemDoc?.updatedAt ?? 0),
       pullRequest: pullRequests[0] ?? null,
       pullRequests,
+      origin: resolveBotTaskOrigin(lead.session, {
+        machineNamesById: options.machineNamesById,
+        localProjectNamesByKey: options.localProjectNamesByKey,
+      }),
     });
   }
 

@@ -20,7 +20,9 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  FolderOpen,
   GitBranch,
+  Laptop,
   Play,
   Sparkles,
   Users,
@@ -34,6 +36,8 @@ import { activeWorkspaceRuntimeAtom, type SessionDocDraft } from '@/atoms/runtim
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { buildChildSessionsByParent } from '@/components/sessions/session-list-rows';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { useStableNow } from '@/hooks/use-stable-now';
@@ -41,9 +45,8 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import {
   buildProjectBoard,
-  findProjectCoordinatorSession,
+  findWorkspaceBotSession,
   PROJECT_BOARD_BUCKETS,
-  type CoordinatorProjectKey,
   type ProjectBoard as ProjectBoardData,
   type ProjectBoardBucket,
   type ProjectBoardRow,
@@ -368,6 +371,11 @@ const styles = stylex.create({
     cursor: 'pointer',
     backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
   },
+  originLabel: {
+    maxWidth: '12rem',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
   branchName: {
     maxWidth: '12rem',
     overflow: 'hidden',
@@ -502,23 +510,40 @@ export function useCompleteStandaloneWorkItem(
 
 function useProjectBoardDataInternal(
   coordinatorSessionId: string | null,
-  project: CoordinatorProjectKey | null,
   includeArchived: boolean
 ): ProjectBoardData {
   const { allActiveSessions } = useVisibleSessionMetas();
   const { currentUserId } = useMySessionScope();
+  const visibleMachineIndex = useVisibleMachineMetas({ includeMachineFlock: false });
+  const { projects: visibleLocalProjects } =
+    useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
   const presenceStates = useAtomValue(lodyPresenceStatesAtom);
   const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
   const sendStates = useAtomValue(sessionSendStatesAtom);
   const allSessionsIncludingArchived = useAtomValue(allSessionsIncludingArchivedAtom);
 
+  const machineNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [machineId, meta] of visibleMachineIndex.machines) {
+      const name = meta.name?.trim();
+      if (name) map.set(machineId, name);
+    }
+    return map;
+  }, [visibleMachineIndex.machines]);
+
+  const localProjectNamesByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [key, entry] of visibleLocalProjects) {
+      const name = entry.project.name?.trim();
+      if (name) map.set(key, name);
+    }
+    return map;
+  }, [visibleLocalProjects]);
+
   const resolvedCoordinatorSessionId = useMemo(
     () =>
-      coordinatorSessionId ??
-      (project
-        ? (findProjectCoordinatorSession(allActiveSessions, project, currentUserId)?.id ?? null)
-        : null),
-    [allActiveSessions, coordinatorSessionId, currentUserId, project]
+      coordinatorSessionId ?? findWorkspaceBotSession(allActiveSessions, currentUserId)?.id ?? null,
+    [allActiveSessions, coordinatorSessionId, currentUserId]
   );
 
   const { doc: coordinatorDoc } = useSessionDoc(
@@ -573,7 +598,6 @@ function useProjectBoardDataInternal(
       buildProjectBoard({
         sessions: boardSessions,
         childSessionsByParent,
-        project,
         coordinatorSessionId: resolvedCoordinatorSessionId,
         currentUserId,
         liveSessionStatuses: liveStatuses,
@@ -581,6 +605,8 @@ function useProjectBoardDataInternal(
         workItems: resolvedCoordinatorSessionId ? coordinatorDoc.workItems : undefined,
         numberingSessions: allSessionsIncludingArchived,
         includeArchived,
+        machineNamesById,
+        localProjectNamesByKey,
       }),
     [
       allSessionsIncludingArchived,
@@ -590,31 +616,28 @@ function useProjectBoardDataInternal(
       currentUserId,
       includeArchived,
       liveStatuses,
-      project,
+      localProjectNamesByKey,
+      machineNamesById,
       resolvedCoordinatorSessionId,
       sendStates,
     ]
   );
 }
 
-/** Board rows for a project, including accepted tasks so the Accepted section can list them. */
-export function useProjectBoardData(
-  coordinatorSessionId: string | null,
-  project: CoordinatorProjectKey | null
-): ProjectBoardData {
-  return useProjectBoardDataInternal(coordinatorSessionId, project, false);
+/** Board rows for the workspace Bot, including accepted tasks so the Accepted section can list them. */
+export function useProjectBoardData(coordinatorSessionId: string | null): ProjectBoardData {
+  return useProjectBoardDataInternal(coordinatorSessionId, false);
 }
 
 /**
- * Every task this coordinator opened, keyed by both `workItemId` and each member
+ * Every task this Bot opened, keyed by both `workItemId` and each member
  * `sessionId` (including accepted/archived ones), so conversation chips and
  * action cards share the board's exact numbers, titles, and states.
  */
 export function useCoordinatorTasksData(
-  coordinatorSessionId: string | null,
-  project: CoordinatorProjectKey | null
+  coordinatorSessionId: string | null
 ): ReadonlyMap<string, ProjectBoardRow> {
-  const board = useProjectBoardDataInternal(coordinatorSessionId, project, true);
+  const board = useProjectBoardDataInternal(coordinatorSessionId, true);
   return useMemo(() => {
     const tasks = new Map<string, ProjectBoardRow>();
     for (const bucket of PROJECT_BOARD_BUCKETS) {
@@ -629,10 +652,9 @@ export function useCoordinatorTasksData(
   }, [board]);
 }
 
-/** Right-side Task Card board for a project coordinator. */
+/** Right-side Task Card board for the workspace Bot. */
 export function ProjectBoard({
   coordinatorSessionId,
-  project,
   onOpenSession,
   onOpenPr,
   onSendCoordinatorPrompt,
@@ -640,7 +662,6 @@ export function ProjectBoard({
   hideTitle = false,
 }: {
   coordinatorSessionId: string | null;
-  project: CoordinatorProjectKey | null;
   onOpenSession?: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
@@ -649,7 +670,7 @@ export function ProjectBoard({
 }) {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const board = useProjectBoardData(coordinatorSessionId, project);
+  const board = useProjectBoardData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
   const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);
 
@@ -935,14 +956,21 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     );
   };
 
-
   const statusGlyph =
     row.bucket === 'needsYou' ? (
-      <AlertCircle size={12} aria-hidden="true" {...stylex.props(styles.statusIcon, styles.iconWarning)} />
+      <AlertCircle
+        size={12}
+        aria-hidden="true"
+        {...stylex.props(styles.statusIcon, styles.iconWarning)}
+      />
     ) : row.bucket === 'working' ? (
       <span {...stylex.props(styles.liveDot)} aria-hidden="true" />
     ) : row.bucket === 'review' ? (
-      <CheckCircle2 size={12} aria-hidden="true" {...stylex.props(styles.statusIcon, styles.iconSuccess)} />
+      <CheckCircle2
+        size={12}
+        aria-hidden="true"
+        {...stylex.props(styles.statusIcon, styles.iconSuccess)}
+      />
     ) : null;
 
   const actions = (
@@ -984,7 +1012,11 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     </>
   );
 
+  const origin = row.origin ?? null;
+  const originTooltip = origin?.detail ? `${origin.label} · ${origin.detail}` : origin?.label;
+
   const hasSignals =
+    Boolean(origin) ||
     row.pullRequests.length > 0 ||
     row.members.length > 1 ||
     row.externalRefs.length > 0 ||
@@ -1067,6 +1099,22 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
       <div {...stylex.props(styles.footCell, !hasSignals && !hasActions && styles.footEmpty)}>
         {hasSignals ? (
           <div {...stylex.props(styles.signals)}>
+            {origin ? (
+              <span
+                {...stylex.props(styles.signal)}
+                title={originTooltip ?? undefined}
+                data-bot-task-origin={origin.kind}
+              >
+                {origin.kind === 'local' ? (
+                  <FolderOpen size={11} aria-hidden="true" />
+                ) : origin.kind === 'machine' ? (
+                  <Laptop size={11} aria-hidden="true" />
+                ) : (
+                  <GitBranch size={11} aria-hidden="true" />
+                )}
+                <span {...stylex.props(styles.originLabel)}>{origin.label}</span>
+              </span>
+            ) : null}
             {row.pullRequests.length > 0 ? (
               <span {...stylex.props(styles.raise)}>
                 <ProjectBoardPrStack row={row} onOpenPr={onOpenPr} />

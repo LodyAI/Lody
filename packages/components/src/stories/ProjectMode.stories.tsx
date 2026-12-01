@@ -31,11 +31,7 @@ import {
 import { buildChildSessionsByParent } from '@/components/sessions/session-list-rows';
 import { ProjectBoardView } from '@/components/project-mode/project-board';
 import { CoordinatorBubbleAvatar } from '@/components/project-mode/coordinator-bubble-avatar';
-import {
-  buildProjectBoard,
-  coordinatorProjectKeyId,
-  type CoordinatorProjectKey,
-} from '@/components/project-mode/project-board-model';
+import { buildProjectBoard } from '@/components/project-mode/project-board-model';
 import { ProjectWorkspace } from '@/components/project-mode/project-workspace';
 import { CoordinatorConversationPreviewProvider } from '@/components/project-mode/coordinator-conversation';
 import { CoordinatorComposerReplyBanner } from '@/components/project-mode/coordinator-reply-ui';
@@ -50,17 +46,10 @@ import {
   SessionSidePanelTabBar,
   type SessionSidePanelTabItem,
 } from '@/components/sessions/session-side-panel-tab-bar';
-import {
-  SidebarProjectList,
-  SidebarProjectViewSwitch,
-  type SidebarProjectListItem,
-} from '@/components/project-mode/sidebar-project-list';
-import type { SidebarProjectView } from '@/atoms/sidebar-state';
 import { Default as SidebarDefault, WorkspaceSidebarHarness } from './LoroSidebar.stories';
 import { SettingsStoryProviders } from './settings-story-shell';
 
 const machineId = 'machine-story' as MachineId;
-const project: CoordinatorProjectKey = { kind: 'local', machineId, localProjectId: 'lody' };
 const coordinatorId = 'coordinator-story' as SessionId;
 const NOW = Date.UTC(2026, 10, 12, 9, 0, 0);
 const minutesAgo = (minutes: number) => NOW - minutes * 60_000;
@@ -129,36 +118,11 @@ const liveStatuses = new Map<string, SessionStatus>([
 const board = buildProjectBoard({
   sessions,
   childSessionsByParent: buildChildSessionsByParent(sessions),
-  project,
   coordinatorSessionId: coordinatorId,
   currentUserId: 'user-story',
   liveSessionStatuses: liveStatuses,
   sendStates: {},
 });
-
-const sidebarProjects: SidebarProjectListItem[] = [
-  {
-    id: coordinatorProjectKeyId(project),
-    kind: 'local',
-    name: 'lody',
-    detail: 'MacBook Pro',
-    activity: { failed: 0, waiting: 2, working: 1, sending: 0, unread: 1 },
-  },
-  {
-    id: 'github:loro-dev/loro',
-    kind: 'github',
-    name: 'loro-dev/loro',
-    detail: null,
-    activity: { failed: 0, waiting: 0, working: 1, sending: 0, unread: 0 },
-  },
-  {
-    id: 'local:machine-story:website',
-    kind: 'local',
-    name: 'website',
-    detail: 'Ubuntu',
-    activity: null,
-  },
-];
 
 const turns: { role: 'user' | 'assistant'; text: string }[] = [
   {
@@ -594,7 +558,6 @@ const coordinatorTasks = new Map(
     buildProjectBoard({
       sessions,
       childSessionsByParent: buildChildSessionsByParent(sessions),
-      project,
       coordinatorSessionId: coordinatorId,
       currentUserId: 'user-story',
       liveSessionStatuses: liveStatuses,
@@ -639,10 +602,10 @@ function CoordinatorPage({
     mode === 'arriving' && decisionArrived
       ? arrivingDecisionStreamItems
       : mode === 'working'
-      ? workingStreamItems
-      : mode === 'starting'
-        ? startingStreamItems
-        : streamItems;
+        ? workingStreamItems
+        : mode === 'starting'
+          ? startingStreamItems
+          : streamItems;
   const openThread = (threadRootId: string) => {
     setOpenedThreadRootId(threadRootId);
     setActiveTab(getCoordinatorThreadPanelTabId(threadRootId));
@@ -820,8 +783,6 @@ function ProjectModePage({
 }: {
   page?: 'coordinator' | 'thread' | 'starting' | 'working' | 'arriving' | 'start';
 }) {
-  const [view, setView] = useState<SidebarProjectView>('projects');
-  const [selectedId, setSelectedId] = useState<string | null>(coordinatorProjectKeyId(project));
   const content = useMemo(
     () =>
       page === 'coordinator' ||
@@ -830,9 +791,7 @@ function ProjectModePage({
       page === 'working' ||
       page === 'arriving' ? (
         <CoordinatorPage
-          mode={
-            page === 'working' || page === 'starting' || page === 'arriving' ? page : 'idle'
-          }
+          mode={page === 'working' || page === 'starting' || page === 'arriving' ? page : 'idle'}
           initialThreadOpen={page === 'thread'}
         />
       ) : (
@@ -847,7 +806,7 @@ function ProjectModePage({
                 fontSize: 18,
               }}
             >
-              开始一个协调者对话
+              启动你的 Lody Bot
             </div>
           }
           board={
@@ -865,16 +824,9 @@ function ProjectModePage({
     <WorkspaceSidebarHarness
       {...SidebarDefault.args!}
       fullApp
-      navAccessory={<SidebarProjectViewSwitch value={view} onChange={setView} />}
-      listOverride={
-        view === 'projects' ? (
-          <SidebarProjectList
-            items={sidebarProjects}
-            selectedId={selectedId}
-            onSelect={setSelectedId}
-          />
-        ) : undefined
-      }
+      activeNav="bot"
+      botBadge={board.needsYou.length}
+      onBotClicked={() => {}}
       storyContent={content}
     />
   );

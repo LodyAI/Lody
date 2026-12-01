@@ -1364,11 +1364,12 @@ function WorkspaceChatLanding({
   const hasLocalProjects = visibleLocalProjectMap.size > 0;
   const localProjectCount = visibleLocalProjectMap.size;
 
-  const [contextType, setContextType] = useState<SessionContextType>(
-    () =>
-      preSelectedContext ??
-      readChatLandingDefaults(workspaceId)?.contextType ??
-      (isMobile ? 'github' : 'chat')
+  const [contextType, setContextType] = useState<SessionContextType>(() =>
+    coordinatorRequested
+      ? 'chat'
+      : (preSelectedContext ??
+        readChatLandingDefaults(workspaceId)?.contextType ??
+        (isMobile ? 'github' : 'chat'))
   );
   const analyticsProjectKind = contextType === 'chat' ? null : contextType;
 
@@ -4690,6 +4691,12 @@ function WorkspaceChatLanding({
     ]
   );
 
+  useEffect(() => {
+    if (!coordinatorMode) return;
+    if (contextType !== 'chat') setContextType('chat');
+    if (selectedProjectGroupId !== null) selectProjectGroup(null);
+  }, [contextType, coordinatorMode, selectProjectGroup, selectedProjectGroupId]);
+
   const topSelectorNode = (
     <ErrorBoundary
       name="ChatLandingTopSelector"
@@ -4725,33 +4732,39 @@ function WorkspaceChatLanding({
           disabled={isInitialDataLoading}
           onAddMachine={handleAddMachine}
         />
-        {/* Embedded, the project label is the one that gives way first, but
-            never below its icon and a few characters. */}
-        <div
-          {...stylex.props(isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot)}
-        >
-          <UnifiedProjectSelectorView
-            value={desktopProjectSelection}
-            onChange={handleDesktopProjectChange}
-            localProjects={desktopLocalProjectOptions}
-            projectGroups={desktopProjectGroupOptions}
-            repositories={repositories}
-            latestMessageAtByRepo={mobileSheetRecency.byRepo}
-            onConnectGitRepo={handleConnectGitRepo}
-            onAddLocalProject={handleAddLocalProject}
-            onCreateProject={handleCreateProject}
-            onEditProjectGroup={handleEditProjectGroup}
-            onShareLocalProjectWithTeam={
-              showProjectSharing ? handleShareLocalProjectWithTeam : undefined
-            }
-            getShareErrorMessage={getProjectShareErrorMessage}
-            renderLimit={UNIFIED_PROJECT_OPTION_RENDER_LIMIT}
-          />
-        </div>
-        {localGitStateRetryNode}
-        {branchWorktreePill}
-        {pinSectionId ? (
-          <PinSectionTarget sectionId={pinSectionId} onClear={onClearPinSection} />
+        {!coordinatorMode ? (
+          <>
+            {/* Embedded, the project label is the one that gives way first, but
+                never below its icon and a few characters. */}
+            <div
+              {...stylex.props(
+                isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot
+              )}
+            >
+              <UnifiedProjectSelectorView
+                value={desktopProjectSelection}
+                onChange={handleDesktopProjectChange}
+                localProjects={desktopLocalProjectOptions}
+                projectGroups={desktopProjectGroupOptions}
+                repositories={repositories}
+                latestMessageAtByRepo={mobileSheetRecency.byRepo}
+                onConnectGitRepo={handleConnectGitRepo}
+                onAddLocalProject={handleAddLocalProject}
+                onCreateProject={handleCreateProject}
+                onEditProjectGroup={handleEditProjectGroup}
+                onShareLocalProjectWithTeam={
+                  showProjectSharing ? handleShareLocalProjectWithTeam : undefined
+                }
+                getShareErrorMessage={getProjectShareErrorMessage}
+                renderLimit={UNIFIED_PROJECT_OPTION_RENDER_LIMIT}
+              />
+            </div>
+            {localGitStateRetryNode}
+            {branchWorktreePill}
+            {pinSectionId ? (
+              <PinSectionTarget sectionId={pinSectionId} onClear={onClearPinSection} />
+            ) : null}
+          </>
         ) : null}
       </div>
     </ErrorBoundary>
@@ -5247,7 +5260,7 @@ function WorkspaceChatLanding({
   // flicker across re-renders, no Math.random().
   const headings = [t('chat.heading'), t('chat.heading2')];
   const title = coordinatorMode
-    ? t('chat.coordinator.heading', 'Start a coordinator conversation')
+    ? t('bot.startHeading', 'Start your Lody Bot')
     : headings[Math.floor(getServerNow() / 86_400_000) % headings.length];
   const mobileHomeMachines = useMemo<MobileHomeMachine[]>(() => {
     return Array.from(machines.entries())

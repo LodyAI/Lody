@@ -412,7 +412,6 @@ import {
   getCoordinatorThreadPanelTabId,
   parseCoordinatorThreadPanelTabId,
 } from '@/components/project-mode/coordinator-thread-model';
-import { getSessionCoordinatorProjectKey } from '@/components/project-mode/project-board-model';
 import {
   formatExternalUrlTabLabel,
   OwnedSessionFileViewer,
@@ -1782,11 +1781,6 @@ const SessionDetail = ({
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const isProjectCoordinator = Boolean(
     developerModeEnabled && activeSession && isCoordinatorSession(activeSession)
-  );
-  const coordinatorProject = useMemo(
-    () =>
-      isProjectCoordinator && activeSession ? getSessionCoordinatorProjectKey(activeSession) : null,
-    [activeSession, isProjectCoordinator]
   );
   const panelSessions = usePanelSessionMetas(isProjectCoordinator ? panelSessionIds : []);
   const panelSessionIdSet = useMemo(
@@ -8153,7 +8147,6 @@ const SessionDetail = ({
               {isProjectCoordinator && tabSession.id === sessionId ? (
                 <CoordinatorConversationProvider
                   coordinatorSessionId={tabSession.id}
-                  project={coordinatorProject}
                   onOpenTask={handleOpenPanelSession}
                   onOpenPr={(ownerId, pr) => {
                     handleOpenOwnedPrTab(ownerId as SessionId, pr);
@@ -8450,7 +8443,6 @@ const SessionDetail = ({
             >
               <ProjectBoard
                 coordinatorSessionId={activeSession.id}
-                project={coordinatorProject}
                 onOpenSession={handleOpenPanelSession}
                 onOpenPr={(ownerId, pr) => {
                   handleOpenOwnedPrTab(ownerId as SessionId, pr);
@@ -8477,7 +8469,6 @@ const SessionDetail = ({
                 >
                   <ConnectedCoordinatorThreadPanel
                     coordinatorSessionId={activeSession.id}
-                    project={coordinatorProject}
                     threadRootId={threadTab.threadRootId}
                     previewHint={threadTab.previewHint}
                     conversationView={coordinatorThreadHostState?.conversationView ?? null}

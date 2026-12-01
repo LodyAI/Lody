@@ -85,6 +85,7 @@ import {
   ArrowUpCircle,
   Archive,
   ArchiveRestore,
+  Bot,
   CheckCircle2,
   ChevronDown,
   Copy,
@@ -1399,13 +1400,20 @@ export function SessionProjectInfo({
   const hasProjectInfo = !!(projectLabel || localProjectName || branch);
 
   if (!hasProjectInfo) {
+    const isBot = isCoordinatorSession(session);
     return (
       <div {...stylex.props(styles.projectRoot)}>
         <div {...stylex.props(styles.projectLine)}>
           <span {...stylex.props(styles.projectIcon)}>
-            <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
+            {isBot ? (
+              <Bot {...stylex.props(styles.projectIconGlyph)} />
+            ) : (
+              <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
+            )}
           </span>
-          <span {...stylex.props(styles.projectTitle)}>{t('sessions.chat', 'Chat')}</span>
+          <span {...stylex.props(styles.projectTitle)}>
+            {isBot ? t('bot.title', 'Lody Bot') : t('sessions.chat', 'Chat')}
+          </span>
           {isLoading && (
             <span {...stylex.props(styles.projectStatus)}>{t('common.loading', 'Loading')}</span>
           )}

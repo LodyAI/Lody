@@ -1090,6 +1090,23 @@ describe('session MCP input schemas', () => {
     ).input;
     expect(sameMachine.useCurrentSessionAsParent).toBe(true);
     expect(sameMachine).not.toHaveProperty('workContext');
+
+    const botSameMachine = resolveMcpSessionCreate(
+      input,
+      { chainDepth: 0, frozenInputConfig },
+      { ...requester, machineId: 'remote-machine', coordinator: { version: 1 } },
+      agentRole(),
+      'loro-dev/lody-oss'
+    ).input;
+    expect(botSameMachine.useCurrentSessionAsParent).toBe(false);
+
+    const botPlainDispatch = resolveMcpSessionCreate(
+      { operationId: 'bot-plain', prompt: 'Inspect repo.' },
+      { chainDepth: 0, frozenInputConfig },
+      { machineId: 'remote-machine', project: undefined, coordinator: { version: 1 } },
+      undefined
+    ).input;
+    expect(botPlainDispatch.useCurrentSessionAsParent).toBe(false);
   });
 
   it('requires only that the Role id exists in the workspace catalog', () => {

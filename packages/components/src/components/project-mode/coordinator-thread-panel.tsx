@@ -66,7 +66,6 @@ import {
   hasMultiplePullRequestRepos,
   resolveOrderedSessionPullRequests,
   resolveOwnerSessionForPullRequest,
-  type CoordinatorProjectKey,
   type ProjectBoardBucket,
   type ProjectBoardRow,
 } from './project-board-model';
@@ -785,7 +784,6 @@ const noopThreadVoid = () => {};
  */
 export function ConnectedCoordinatorThreadPanel({
   coordinatorSessionId,
-  project,
   conversationFontSize,
   onOpenTask,
   onOpenPr,
@@ -801,10 +799,9 @@ export function ConnectedCoordinatorThreadPanel({
   | 'onExecuteBubbleAction'
   | 'onDismissBubbleCard'
 > & {
-  project: CoordinatorProjectKey | null;
   onPrefillChildSession?: (sessionId: SessionId, prompt: string) => void;
 }) {
-  const tasks = useCoordinatorTasksData(coordinatorSessionId, project);
+  const tasks = useCoordinatorTasksData(coordinatorSessionId);
   const atomFontSize = useAtomValue(conversationFontSizeAtom);
   const prefillBridgeRef = useRef<((prompt: string, replyTo: CoordinatorReplyRef) => void) | null>(
     null
