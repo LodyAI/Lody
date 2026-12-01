@@ -1,4 +1,3 @@
-import { openReaderView, waitForView } from './conversation-view-fixtures';
 import { describe, expect, it } from 'vitest';
 import { HistoryEntryWriteSchema, parseHistoryWrite, type SessionHistory } from '@lody/shared';
 import { LoroText, type LoroList, type LoroMap } from 'loro-crdt';
@@ -10,6 +9,7 @@ import {
   createManualIdle,
   FIXTURE_SESSION_ID,
   mirrorHistoryOf,
+  openReaderView,
   reimport,
 } from './conversation-view-fixtures';
 
@@ -64,19 +64,23 @@ describe('createHistoryWriter', () => {
     const text = item.get('text') as LoroText;
     expect(text).toBeInstanceOf(LoroText);
     const cid = text.id;
-    const continuedText = 'Round 0: please inspect module-0. continued';
-    const continuedVisible = waitForView(
-      restoredView,
-      () =>
-        (restoredView.turn(0)?.items?.[0] as { text?: string } | undefined)?.text === continuedText
-    );
+    const editedText = 'Round 0: please inspect module-0. continued';
+    const editVisible = new Promise<void>((resolve) => {
+      const unsubscribe = restoredView.subscribe(() => {
+        const first = restoredView.turn(0)?.items?.[0];
+        if (first?.type === 'text' && first.text === editedText) {
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
     text.insert(text.length, ' continued');
     restored.commit();
-    await continuedVisible;
+    await editVisible;
     expect((item.get('text') as LoroText).id).toBe(cid);
     expect(restoredView.turn(0)?.items?.[0]).toEqual({
       type: 'text',
-      text: continuedText,
+      text: editedText,
     });
     expect(mirrorHistoryOf(reimport(restored))[0]?.items?.[0]).toEqual(
       restoredView.turn(0)?.items?.[0]

@@ -203,22 +203,8 @@ export async function openReaderView(
 }
 
 export async function flushReaderChanges() {
-  // Spins microtasks only; a peer edit can take longer under load, so use waitForView.
+  // All reader operations in these fixtures resolve as microtasks.
   for (let i = 0; i < 100; i++) await Promise.resolve();
-}
-
-/** Resolves once the view, after one of its change notices, satisfies `predicate`. */
-export function waitForView(
-  view: Pick<import('../src/lib/conversation-view').ConversationView, 'subscribe'>,
-  predicate: () => boolean
-): Promise<void> {
-  return new Promise((resolve) => {
-    const unsubscribe = view.subscribe(() => {
-      if (!predicate()) return;
-      unsubscribe();
-      resolve();
-    });
-  });
 }
 
 /** A peer-side field edit, deliberately outside the display reader. */

@@ -255,6 +255,8 @@ export const panelStyles = stylex.create({
   },
   /** The window a model offers, beside its name in the picker. */
   modelMeta: { fontSize: '11.5px', color: hx.faint },
+  modelValue: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
+  modelName: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
 
   /* ── adding an endpoint inside the group it joins ────────────────────── */
 
