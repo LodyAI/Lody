@@ -34,8 +34,8 @@ export interface MemoryProvider {
    * reports it, with the inventory it left once it is done.
    */
   agents?(): Promise<MemoryAgent[]>;
-  connect?(targets: readonly string[]): Promise<MemoryAgentsSnapshot>;
-  disconnect?(targets: readonly string[]): Promise<MemoryAgentsSnapshot>;
+  connect?(targets: readonly string[], host?: MemoryProviderHost): Promise<MemoryAgentsSnapshot>;
+  disconnect?(targets: readonly string[], host?: MemoryProviderHost): Promise<MemoryAgentsSnapshot>;
   connectPoll?(): Promise<MemoryAgentsSnapshot>;
   /** Providers Lody can sign in to; the rest send the user to their own app. */
   signIn?(): Promise<MemorySignIn>;
@@ -51,6 +51,17 @@ export interface MemoryProvider {
 }
 
 export type MemoryAgentsSnapshot = { job: MemoryAgentsJob; agents?: MemoryAgent[] };
+
+/**
+ * The Lody settings an agent-connect job may need to keep in step with what it
+ * changed on the machine, for the workspace that asked.
+ */
+export type MemoryProviderHost = {
+  /** Extension paths the machine's Pi providers select. */
+  piExtensionSelections(): Promise<string[]>;
+  /** Unselects these paths in every Pi provider on the machine; other selections stay. */
+  unselectPiExtensions(paths: readonly string[]): Promise<void>;
+};
 
 const agentsJobReply = (
   provider: MemoryProvider,
@@ -165,7 +176,8 @@ export function memoryEnvironment(binding: MemoryBinding | undefined): Record<st
  */
 export async function handleRelayedMemoryProviderRequest(
   input: MemoryProviderRequest,
-  registry: readonly MemoryProvider[] = providers
+  registry: readonly MemoryProvider[] = providers,
+  host?: MemoryProviderHost
 ): Promise<MemoryProviderResponse> {
   if (isLocalOnlyMemoryProvider(input.providerId))
     return {
@@ -174,7 +186,7 @@ export async function handleRelayedMemoryProviderRequest(
       memories: [],
       error: 'This memory provider can only be set up on the machine it runs on.',
     };
-  return handleMemoryProviderRequest(input, registry);
+  return handleMemoryProviderRequest(input, registry, host);
 }
 
 /**
@@ -201,7 +213,8 @@ async function settledReply(
 
 export async function handleMemoryProviderRequest(
   input: MemoryProviderRequest,
-  registry: readonly MemoryProvider[] = providers
+  registry: readonly MemoryProvider[] = providers,
+  host?: MemoryProviderHost
 ): Promise<MemoryProviderResponse> {
   try {
     const request = MemoryProviderRequestSchema.parse(input);
@@ -251,7 +264,7 @@ export async function handleMemoryProviderRequest(
     if (request.action === 'connect' || request.action === 'disconnect') {
       const apply = request.action === 'connect' ? provider.connect : provider.disconnect;
       if (!apply) throw new Error('This memory provider does not connect agents');
-      return agentsJobReply(provider, await apply.call(provider, request.targets));
+      return agentsJobReply(provider, await apply.call(provider, request.targets, host));
     }
     if (request.action === 'create') await provider.create(request.input);
     if (request.action === 'update') await provider.update(request.input);

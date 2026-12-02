@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { MemoryProviderRequest } from '@lody/shared';
@@ -8,6 +11,7 @@ import {
   memoryEnvironment,
   type MemoryCommandRunner,
   type MemoryProvider,
+  type MemoryProviderHost,
 } from './memory-providers';
 import { createEverMeMemoryProvider } from './everme-provider';
 import { createPowerContextMemoryProvider } from './powercontext-provider';
@@ -824,6 +828,37 @@ describe('PowerContext agent connections', () => {
     await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
     await finished(provider);
     expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
+  });
+
+  it('unselects in Lody the Pi extension its removal deleted, keeping the others', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'powercontext-pi-'));
+    const ours = join(directory, 'powercontext.ts');
+    const theirs = join(directory, 'other.ts');
+    writeFileSync(ours, '');
+    writeFileSync(theirs, '');
+    const { provider, registered } = harness({
+      setup: (args) => {
+        if (args.join(' ') === 'setup pi --remove --json') rmSync(ours);
+        return undefined;
+      },
+    });
+    registered.add('pi');
+    const unselected: string[][] = [];
+    const host: MemoryProviderHost = {
+      piExtensionSelections: async () => [ours, theirs, join(directory, 'already-missing.ts')],
+      unselectPiExtensions: async (paths) => {
+        unselected.push([...paths]);
+      },
+    };
+    await handleMemoryProviderRequest(
+      { action: 'disconnect', providerId: 'powercontext', targets: ['pi'] },
+      [provider],
+      host
+    );
+    const done = await finished(provider);
+    expect(done.agents?.find((agent) => agent.id === 'pi')?.connected).toBe(false);
+    expect(unselected).toEqual([[ours]]);
+    rmSync(directory, { recursive: true });
   });
 
   it('flags a connected agent whose checks failed, after setup and on every read', async () => {

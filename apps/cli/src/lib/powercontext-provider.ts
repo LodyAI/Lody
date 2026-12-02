@@ -1,6 +1,9 @@
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { MemoryAgent, MemoryAgentIntegration, MemoryAgentNotice } from '@lody/shared';
-import type { MemoryAgentsSnapshot, MemoryProvider } from './memory-providers';
+import type { MemoryAgentsSnapshot, MemoryProvider, MemoryProviderHost } from './memory-providers';
 import {
   runPowercontext,
   runPowercontextSetup,
@@ -34,6 +37,12 @@ const POWERCONTEXT_AGENTS: readonly {
   unsaved?: { check: string; args: readonly string[] };
   /** Shown on a connected row while nothing more pressing is. */
   reminder?: MemoryAgentNotice;
+  /**
+   * Lody hands the agent each extension its settings select by path, and Pi
+   * refuses to start with one that no longer exists, so removing the host
+   * unselects the extensions the removal deleted.
+   */
+  selectedExtensions?: true;
 }[] = [
   {
     id: 'claude',
@@ -79,6 +88,7 @@ const POWERCONTEXT_AGENTS: readonly {
     registration: 'package',
     /** Lody's Pi loads only the extensions selected in that agent's settings. */
     reminder: 'select_extension',
+    selectedExtensions: true,
   },
 ];
 const HOSTS = POWERCONTEXT_AGENTS.map((entry) => entry.host);
@@ -109,6 +119,14 @@ const UNREADY_TTL_MS = 60_000;
 
 const passed = (checks: DoctorChecks | undefined, name: string) =>
   checks?.[name]?.status === 'ok' || checks?.[name]?.status === 'degraded';
+
+/** Resolved as Lody's Pi adapter resolves a selection, with `~` for the home directory. */
+const extensionExists = (selection: string) => {
+  const path = selection.trim();
+  return existsSync(
+    path === '~' ? homedir() : /^~[/\\]/.test(path) ? join(homedir(), path.slice(2)) : path
+  );
+};
 
 export function createPowerContextMemoryProvider(
   run: MemoryCommandRunner = runPowercontext,
@@ -187,7 +205,11 @@ export function createPowerContextMemoryProvider(
    * only the hosts it touched are read again. A PowerContext from before
    * `setup --remove` rejects that option as a usage error (exit 2).
    */
-  const apply = async (targets: readonly string[], mode: 'connect' | 'disconnect') => {
+  const apply = async (
+    targets: readonly string[],
+    mode: 'connect' | 'disconnect',
+    host: MemoryProviderHost | undefined
+  ) => {
     const notes = new Map<string, MemoryAgentNotice>();
     const attempted = new Set<string>();
     for (const target of targets) {
@@ -218,12 +240,28 @@ export function createPowerContextMemoryProvider(
         continue;
       attempted.add(entry.host);
       const unsaved = unsavedIn(checks);
+      const selected =
+        mode === 'disconnect' && entry.selectedExtensions && host
+          ? (await host.piExtensionSelections()).filter(extensionExists)
+          : [];
       const result = await runSetup(
         mode === 'connect'
           ? ['setup', entry.host, '--json', ...(unsaved ? (entry.unsaved?.args ?? []) : [])]
           : ['setup', entry.host, '--remove', '--json']
       );
-      if (result.code === undefined) continue;
+      if (result.code === undefined) {
+        const removed = selected.filter((path) => !extensionExists(path));
+        if (removed.length && host) {
+          try {
+            await host.unselectPiExtensions(removed);
+          } catch (error) {
+            /** The host changed; the cached rows must not outlive the failed job. */
+            cached = undefined;
+            throw error;
+          }
+        }
+        continue;
+      }
       const outdated =
         mode === 'disconnect' &&
         result.code === 2 &&
@@ -254,11 +292,15 @@ export function createPowerContextMemoryProvider(
   };
 
   /** A second click while a batch runs rejoins it. */
-  const startAgentJob = (targets: readonly string[], mode: 'connect' | 'disconnect') => {
+  const startAgentJob = (
+    targets: readonly string[],
+    mode: 'connect' | 'disconnect',
+    host: MemoryProviderHost | undefined
+  ) => {
     if (agentJob?.running) return agentsSnapshot();
     const started: NonNullable<typeof agentJob> = { running: true, failed: false };
     agentJob = started;
-    void apply(targets, mode)
+    void apply(targets, mode, host)
       .then(
         (agents) => {
           started.agents = agents;
@@ -309,8 +351,8 @@ export function createPowerContextMemoryProvider(
       lastAgents = toAgents(new Map());
       return lastAgents;
     },
-    connect: async (targets) => startAgentJob(targets, 'connect'),
-    disconnect: async (targets) => startAgentJob(targets, 'disconnect'),
+    connect: async (targets, host) => startAgentJob(targets, 'connect', host),
+    disconnect: async (targets, host) => startAgentJob(targets, 'disconnect', host),
     connectPoll: async () => agentsSnapshot(),
     /** Connections live in each agent's own configuration; nothing is injected. */
     environment: () => ({}),

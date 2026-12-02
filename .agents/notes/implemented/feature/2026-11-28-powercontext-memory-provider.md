@@ -33,7 +33,14 @@ PowerContext does not yet report a stable per-agent "set up" field.
   | `codex`              | `codex`       | mcp   | Hooks run only after the user trusts them in Codex's TUI; Lody has no trust step.                                              |
 
   A connected Pi row carries a `select_extension` reminder: Lody's Pi loads only the extensions
-  selected in that agent's settings, and the daemon has no accessor for that selection.
+  selected in that agent's settings. Connect leaves that selection to the user: Lody's Pi
+  settings ask for each extension under a notice that selected extensions run with the user's
+  permissions, and a machine may have several Pi providers, each with its own selection.
+  Disconnect does change it. Lody passes each selected path to Pi with `-e`, and Pi refuses to
+  start with a path that no longer exists. So once `setup pi --remove` succeeds, the daemon
+  unselects, in every Pi provider on the machine in the workspace that asked, the selected paths
+  that existed before the removal and are gone after it; other selections stay. A removal run in
+  a terminal, or a Pi provider in another workspace, keeps its selection.
   DeepSeek Harness has no row: `setup dsh` targets DSH's `web` and `desktop` profiles, while
   Lody runs DSH with its own `DSH_HOME` and the `lody-acp` profile.
 
@@ -118,7 +125,10 @@ in a terminal, removes the entry.
 an unreachable Server, connecting one host per call, Kimi's flag only without a saved choice,
 `check_failed` after a job and on a plain read, the Pi reminder, the shared and expiring
 doctor read, a fresh read on request, an uncached missing CLI, a job whose re-read failed or
-found no CLI, the outdated-removal notice against another usage error, and the relay refusal.
+found no CLI, the outdated-removal notice against another usage error, unselecting only the Pi
+extension a removal deleted, and the relay refusal.
+`apps/cli/tests/agent-config-machine-flock.test.ts` covers dropping a path from every Pi provider
+while each keeps its other selections.
 `packages/components/tests/memory-setting.test.tsx` covers the PowerContext copy, the connect
 and disconnect confirmations that PowerContext shows on every click and EverMe does not, and the
 reminder's plain style; `use-memory-provider.test.tsx` covers a fresh read only after a Refresh
