@@ -5,7 +5,13 @@ import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { tooltip, tooltip as searchTooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { field as searchFieldTokens } from '@lody/ui/field/field.tokens.stylex';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
-import { isCoordinatorSession, type CoordinatorReplyRef } from '@lody/shared';
+import {
+  DEFAULT_BOT_NAME,
+  isCoordinatorSession,
+  readSessionBotProfile,
+  type CoordinatorReplyRef,
+} from '@lody/shared';
+import { LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
 import {
   buildCoordinatorThreadDirectoryIndex,
   type CoordinatorThreadDirectoryIndex,
@@ -85,7 +91,6 @@ import {
   ArrowUpCircle,
   Archive,
   ArchiveRestore,
-  Bot,
   CheckCircle2,
   ChevronDown,
   Copy,
@@ -1401,18 +1406,19 @@ export function SessionProjectInfo({
 
   if (!hasProjectInfo) {
     const isBot = isCoordinatorSession(session);
+    const botName = isBot ? (readSessionBotProfile(session)?.name ?? DEFAULT_BOT_NAME) : null;
     return (
       <div {...stylex.props(styles.projectRoot)}>
         <div {...stylex.props(styles.projectLine)}>
           <span {...stylex.props(styles.projectIcon)}>
             {isBot ? (
-              <Bot {...stylex.props(styles.projectIconGlyph)} />
+              <LodyBotIcon {...stylex.props(styles.projectIconGlyph)} strokeWidth={1.5} />
             ) : (
               <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
             )}
           </span>
           <span {...stylex.props(styles.projectTitle)}>
-            {isBot ? t('bot.title', 'Lody Bot') : t('sessions.chat', 'Chat')}
+            {botName ?? t('sessions.chat', 'Chat')}
           </span>
           {isLoading && (
             <span {...stylex.props(styles.projectStatus)}>{t('common.loading', 'Loading')}</span>
@@ -8076,10 +8082,14 @@ export const SessionChatInterface = memo(
         <div {...stylex.props(styles.toolbarHeader)}>
           {coordinatorTriggersNode}
           {coordinatorObservabilityNode}
-          {headerLauncherActions}
-          {headerArchivedNode}
-          {headerAccessNode}
-          {headerMenuNode}
+          {!isCoordinatorHeader ? (
+            <>
+              {headerLauncherActions}
+              {headerArchivedNode}
+              {headerAccessNode}
+              {headerMenuNode}
+            </>
+          ) : null}
           {toolbar ? toolbar.endSlot : headerEndSlot}
         </div>
       </ErrorBoundary>
@@ -8174,13 +8184,17 @@ export const SessionChatInterface = memo(
                       >
                         {coordinatorTriggersNode}
                         {coordinatorObservabilityNode}
-                        {headerLauncherActions}
-                        {headerGitHubActions}
-                        {headerArchivedNode}
-                        {headerAccessNode}
+                        {!isCoordinatorHeader ? (
+                          <>
+                            {headerLauncherActions}
+                            {headerGitHubActions}
+                            {headerArchivedNode}
+                            {headerAccessNode}
+                          </>
+                        ) : null}
                       </div>
                     }
-                    menuSlot={headerMenuNode}
+                    menuSlot={isCoordinatorHeader ? null : headerMenuNode}
                     endSlot={headerEndSlot}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
@@ -8464,17 +8478,20 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         compactMachineInfo={isMobile}
-                        goal={latestGoal}
-                        goalCommands={goalCommands}
+                        goal={isCoordinatorHeader ? null : latestGoal}
+                        goalCommands={isCoordinatorHeader ? undefined : goalCommands}
                         goalPendingCommand={
-                          pendingGoalCommand && pendingGoalCommand.threadId === latestGoal?.threadId
-                            ? pendingGoalCommand.command
-                            : null
+                          isCoordinatorHeader
+                            ? null
+                            : pendingGoalCommand &&
+                                pendingGoalCommand.threadId === latestGoal?.threadId
+                              ? pendingGoalCommand.command
+                              : null
                         }
-                        onGoalCommand={handleGoalCardCommand}
-                        onGoalDismiss={handleDismissGoalBanner}
+                        onGoalCommand={isCoordinatorHeader ? undefined : handleGoalCardCommand}
+                        onGoalDismiss={isCoordinatorHeader ? undefined : handleDismissGoalBanner}
                         scheduleSource={
-                          session.scheduleId
+                          !isCoordinatorHeader && session.scheduleId
                             ? {
                                 title:
                                   scheduleRegistry.rows.find(
@@ -8494,23 +8511,31 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         scheduledTasks={pendingScheduledTasks}
-                        prCiRuns={infoBarPrCiRuns}
-                        onOpenPrCiRun={handleOpenPrCiRun}
-                        prCiState={latestPrState?.s}
-                        projectName={infoBarProjectName}
-                        branch={isMobile ? null : infoBarBranch}
-                        workspaceLocation={infoBarWorkspaceLocation}
-                        pr={latestPr}
-                        onOpenPr={prLinkHandler}
-                        prHistory={pullRequestHistory.length > 0 ? pullRequestHistory : undefined}
-                        onOpenHistoryPr={openHistoryPr}
-                        prLinks={prLinkItems.length > 0 ? prLinks : undefined}
-                        contextActions={infoBarContextActions}
-                        onOpenAllChanges={onOpenAllChanges}
+                        prCiRuns={isCoordinatorHeader ? undefined : infoBarPrCiRuns}
+                        onOpenPrCiRun={isCoordinatorHeader ? undefined : handleOpenPrCiRun}
+                        prCiState={isCoordinatorHeader ? undefined : latestPrState?.s}
+                        projectName={isCoordinatorHeader ? null : infoBarProjectName}
+                        branch={isCoordinatorHeader || isMobile ? null : infoBarBranch}
+                        workspaceLocation={isCoordinatorHeader ? null : infoBarWorkspaceLocation}
+                        pr={isCoordinatorHeader ? null : latestPr}
+                        onOpenPr={isCoordinatorHeader ? undefined : prLinkHandler}
+                        prHistory={
+                          !isCoordinatorHeader && pullRequestHistory.length > 0
+                            ? pullRequestHistory
+                            : undefined
+                        }
+                        onOpenHistoryPr={isCoordinatorHeader ? undefined : openHistoryPr}
+                        prLinks={
+                          !isCoordinatorHeader && prLinkItems.length > 0 ? prLinks : undefined
+                        }
+                        contextActions={isCoordinatorHeader ? undefined : infoBarContextActions}
+                        onOpenAllChanges={isCoordinatorHeader ? undefined : onOpenAllChanges}
                         // Opener + every Session/Tab created here: the in-stream
                         // creation cards scroll away with the conversation.
                         projectMembers={
-                          sessionProjectRun && projectMemberRows.length > 0 ? (
+                          !isCoordinatorHeader &&
+                          sessionProjectRun &&
+                          projectMemberRows.length > 0 ? (
                             <SessionProjectMembersChip
                               groupName={sessionProjectRun.name}
                               rows={projectMemberRows}
@@ -8528,24 +8553,30 @@ export const SessionChatInterface = memo(
                           ) : undefined
                         }
                         relations={
-                          hasSessionRelations ? (
+                          !isCoordinatorHeader && hasSessionRelations ? (
                             <CurrentSessionRelationsChip
                               sessionId={session.id}
                               onOpenSession={handleOpenRelatedSession}
                             />
                           ) : undefined
                         }
-                        onOpenBrowser={browserActionAvailable ? handleOpenBrowser : undefined}
+                        onOpenBrowser={
+                          !isCoordinatorHeader && browserActionAvailable
+                            ? handleOpenBrowser
+                            : undefined
+                        }
                         onOpenIosSimulator={
-                          session.iosSimulatorPreviewRequestId ? onOpenIosSimulator : undefined
+                          !isCoordinatorHeader && session.iosSimulatorPreviewRequestId
+                            ? onOpenIosSimulator
+                            : undefined
                         }
                         onOpenAndroidEmulator={
-                          session.androidEmulatorPreviewRequestId
+                          !isCoordinatorHeader && session.androidEmulatorPreviewRequestId
                             ? onOpenAndroidEmulator
                             : undefined
                         }
                         privateAccessStatus={
-                          isMobile && sharing?.visibility === 'private'
+                          !isCoordinatorHeader && isMobile && sharing?.visibility === 'private'
                             ? {
                                 label: t('sharing.privateOnlyYou', 'Private · Only you'),
                                 description: getSessionSharingDescription(t, sharing),
@@ -8558,7 +8589,7 @@ export const SessionChatInterface = memo(
                               }
                             : undefined
                         }
-                        diffStat={infoBarDiffStat}
+                        diffStat={isCoordinatorHeader ? null : infoBarDiffStat}
                         historySync={historySync}
                         // Desktop only: mobile already shows catch-up in its header.
                         syncStatus={

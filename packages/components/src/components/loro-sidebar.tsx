@@ -55,10 +55,10 @@ import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
 import {
   AppWindow,
   Archive,
-  Bot,
   CircleHelp,
   BookOpen,
   Bug,
@@ -2090,7 +2090,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               active={activeNav === 'bot'}
               isMobile={isMobile}
               label={t('bot.nav', 'Bot')}
-              icon={<Bot {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              icon={<LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
               badge={botBadge && botBadge > 0 ? botBadge : undefined}
               onClick={onBotClicked}
             />

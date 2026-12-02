@@ -2,6 +2,7 @@ import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-tur
 import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
+  readSessionBotProfile,
   readSessionCoordinatorKind,
 } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
@@ -7462,6 +7463,7 @@ export class SessionExecutionService {
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
         coordinator: readSessionCoordinatorKind(meta),
+        coordinatorProfile: readSessionBotProfile(meta) ?? undefined,
         sessionId,
         agentConfigId: meta?.agentConfigId,
         codexAuth: storedLaunchConfig.config?.codexAuth,
@@ -8392,6 +8394,7 @@ export class SessionExecutionService {
       sessionId,
       workspaceId,
       coordinator: readSessionCoordinatorKind(existingMeta),
+      coordinatorProfile: readSessionBotProfile(existingMeta) ?? undefined,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,

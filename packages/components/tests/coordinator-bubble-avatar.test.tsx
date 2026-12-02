@@ -15,7 +15,9 @@ import {
   CoordinatorBubbleAvatar,
   loadCoordinatorAvatarMoodData,
 } from '../src/components/project-mode/coordinator-bubble-avatar';
-import type { SessionHistory, SessionId } from '@lody/shared';
+import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
+import { BotOnboardingView } from '../src/components/project-mode/bot-onboarding';
+import { BotSessionTopBar } from '../src/components/project-mode/lody-bot-icon';
 import { CoordinatorProactiveCard } from '../src/components/project-mode/coordinator-action-bar';
 import { COORDINATOR_CARD_DISMISSED_ACTION_ID } from '../src/components/project-mode/coordinator-action-engine';
 import { CoordinatorConversationPreviewProvider } from '../src/components/project-mode/coordinator-conversation';
@@ -509,7 +511,9 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     });
     expect(openedSessions).toEqual(['sess-multi-pr']);
 
-    const standaloneCard = container!.querySelector('[data-project-task-card="wi-standalone-done"]');
+    const standaloneCard = container!.querySelector(
+      '[data-project-task-card="wi-standalone-done"]'
+    );
     const doneBtn = Array.from(standaloneCard!.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('完成')
     );
@@ -770,7 +774,11 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
                             id: 'act-push',
                             label: '现在推送',
                             tone: 'primary',
-                            intent: { kind: 'coordinator_prompt', prompt: '现在推送', mode: 'send' },
+                            intent: {
+                              kind: 'coordinator_prompt',
+                              prompt: '现在推送',
+                              mode: 'send',
+                            },
                           },
                         ],
                       },
@@ -903,5 +911,116 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(container!.querySelector('[data-coordinator-needs-you-peek]')).toBeNull();
     expect(capsule()!.textContent).toContain('2 件事等你');
     vi.useRealTimers();
+  });
+
+  it('walks through the 2-step Bot onboarding flow, restricts agent selection to Lody Agent, and renders the simplified BotSessionTopBar', async () => {
+    await initI18n('zh_CN');
+    const completions: Array<{
+      name: string;
+      customPrompt: string;
+      machineId: MachineId;
+      agentId: string;
+    }> = [];
+    const machineA = 'machine-a' as MachineId;
+    const configs: AgentConfigMeta[] = [
+      {
+        id: 'cfg-claude',
+        machineId: machineA,
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+      {
+        id: 'cfg-lody-agent',
+        machineId: machineA,
+        name: 'Lody Agent 主配置',
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        sessionDefaults: { modelId: 'sonnet-4.5' },
+      } as AgentConfigMeta,
+    ];
+
+    await act(async () => {
+      root!.render(
+        React.createElement(BotOnboardingView, {
+          machines: [{ id: machineA, name: 'Mac Studio', isOnline: true }],
+          lodyAgentConfigs: configs,
+          onComplete: ({ name, customPrompt, machineId, agentConfig }) => {
+            completions.push({ name, customPrompt, machineId, agentId: agentConfig.id });
+          },
+        })
+      );
+    });
+
+    const nameBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-name-btn]');
+    expect(nameBtn?.textContent).toContain('Lody');
+
+    await act(async () => {
+      nameBtn!.click();
+    });
+    const nameInput = container!.querySelector<HTMLInputElement>(
+      '[data-bot-onboarding-name-input]'
+    );
+    expect(nameInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      setter?.call(nameInput, '小水母');
+      nameInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      nameInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      nameInput!.blur();
+    });
+
+    const promptArea = container!.querySelector<HTMLTextAreaElement>(
+      '[data-bot-onboarding-prompt]'
+    );
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value'
+      )?.set;
+      setter?.call(promptArea, '简洁直接，优先标注需要我确认的风险');
+      promptArea!.dispatchEvent(new Event('input', { bubbles: true }));
+      promptArea!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const nextBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-next]');
+    await act(async () => {
+      nextBtn!.click();
+    });
+
+    const agentList = container!.querySelector('[data-bot-onboarding-agents]');
+    expect(agentList?.textContent).toContain('Lody Agent 主配置');
+    expect(agentList?.textContent).not.toContain('Claude Code');
+
+    const startBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-start]');
+    expect(startBtn?.disabled).toBe(false);
+    await act(async () => {
+      startBtn!.click();
+    });
+
+    expect(completions).toEqual([
+      {
+        name: '小水母',
+        customPrompt: '简洁直接，优先标注需要我确认的风险',
+        machineId: machineA,
+        agentId: 'cfg-lody-agent',
+      },
+    ]);
+
+    await act(async () => {
+      root!.render(
+        React.createElement(BotSessionTopBar, {
+          botName: '小水母',
+          machineName: 'Mac Studio',
+        })
+      );
+    });
+    const topBar = container!.querySelector('[data-testid="bot-session-top-bar"]');
+    expect(topBar?.textContent).toContain('小水母');
+    expect(topBar?.textContent).toContain('Mac Studio');
+    expect(topBar?.querySelector('svg')).not.toBeNull();
   });
 });

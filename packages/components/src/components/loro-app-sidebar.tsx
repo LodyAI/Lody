@@ -393,6 +393,7 @@ import {
   setMobileDrawerOpenAtom,
   userAtom,
   WORKSPACE_FOCUS_SCOPES,
+  botModeFeatureEnabledAtom,
   developerModeEnabledAtom,
 } from '@/atoms';
 import {
@@ -2646,6 +2647,7 @@ export function LoroAppSidebar({
   );
 
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const handleStartCoordinatorInProject = useCallback(
     (machineId: MachineId, localProjectId: string) => {
       if (!workspaceSlug) return;
@@ -3816,12 +3818,12 @@ export function LoroAppSidebar({
     [catalogLocalProjectSections, projectGroupSessions, projectGroupStates, workspaceProjects]
   );
   const workspaceBotSession = useMemo(
-    () => (developerModeEnabled ? findWorkspaceBotSession(allActiveSessions, myAccountId) : null),
-    [allActiveSessions, developerModeEnabled, myAccountId]
+    () => (botModeEnabled ? findWorkspaceBotSession(allActiveSessions, myAccountId) : null),
+    [allActiveSessions, botModeEnabled, myAccountId]
   );
   const botNeedsYouBadge = useMemo(
     () =>
-      developerModeEnabled
+      botModeEnabled
         ? countBotNeedsYouTasks({
             sessions: allActiveSessions,
             childSessionsByParent,
@@ -3833,8 +3835,8 @@ export function LoroAppSidebar({
         : 0,
     [
       allActiveSessions,
+      botModeEnabled,
       childSessionsByParent,
-      developerModeEnabled,
       liveSessionStatuses,
       myAccountId,
       sendStates,
@@ -5017,7 +5019,7 @@ export function LoroAppSidebar({
         onWorkspaceSelected={handleWorkspaceSelected}
         onCreateWorkspaceClicked={handleCreateWorkspaceClicked}
         onHomeClicked={handleHomeClicked}
-        onBotClicked={developerModeEnabled ? handleBotClicked : undefined}
+        onBotClicked={botModeEnabled ? handleBotClicked : undefined}
         onArchiveClicked={handleArchiveClicked}
         onSchedulesClicked={() => {
           if (workspaceSlug) {

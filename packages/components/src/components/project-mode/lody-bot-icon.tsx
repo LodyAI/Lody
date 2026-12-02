@@ -1,0 +1,242 @@
+import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { Laptop } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode, type SVGProps } from 'react';
+import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
+import { loadCoordinatorAvatarMoodData } from './coordinator-bubble-avatar';
+import { mountCoordinatorLottieOnce } from './coordinator-lottie-player';
+
+/**
+ * Monochrome line-art icon traced from the official tilted Lody jellyfish logo,
+ * styled to sit cleanly alongside Lucide `strokeWidth={1.5}` navigation icons.
+ */
+export function LodyBotIcon({
+  size = 16,
+  strokeWidth = 1.5,
+  ...props
+}: SVGProps<SVGSVGElement> & { size?: number; strokeWidth?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M8.5 8.8C7.1 7.2 8.2 4.3 11.1 3.3C14.7 2.1 19 4.2 20.5 7.9C21.5 10.4 20.8 12.7 18.8 13.1C17.4 13.4 16.5 12.1 15 10.9C13.1 9.5 10.1 10.2 8.5 8.8Z" />
+      <path d="M10.8 9.6C9.5 12.2 6.8 11.4 4.6 13.4C3.7 14.2 3.5 15.2 4.1 15.8" />
+      <path d="M12.6 10.2C11.5 13.2 8.8 14.3 6.8 16.9C6 18 5.9 19 6.6 19.6" />
+      <path d="M14.5 10.8C13.6 14.4 11.7 16.8 8.9 19.6C8.1 20.4 8.2 21.1 8.8 21.4" />
+      <path d="M16.5 11.8C15.9 15.1 15.4 17.6 13.6 20.2C12.9 21.1 13.7 21.8 14.6 21.3" />
+    </svg>
+  );
+}
+
+const HALO_BG = `radial-gradient(circle at 50% 42%, color-mix(in oklab, transparent, ${colors.accent} 18%) 0%, color-mix(in oklab, transparent, ${colors.accent} 4%) 58%, transparent 100%)`;
+
+const mascotStyles = stylex.create({
+  shell: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius.full,
+    backgroundImage: HALO_BG,
+    flexShrink: 0,
+    userSelect: 'none',
+  },
+  idleImage: {
+    display: 'block',
+    objectFit: 'contain',
+    userSelect: 'none',
+  },
+  hidden: {
+    opacity: 0,
+  },
+  lottieOverlay: {
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+  },
+});
+
+/**
+ * Cute full-color animated jellyfish mascot used on the Bot onboarding screen.
+ * Plays the happy Lottie greet once on mount (unless reduced motion is set) and
+ * settles cleanly onto the crisp `idle.png` frame.
+ */
+export function LodyBotMascot({ size = 84 }: { size?: number }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [svgVisible, setSvgVisible] = useState(false);
+
+  useEffect(() => {
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) return;
+
+    let cancelled = false;
+    let dispose: (() => void) | undefined;
+
+    void loadCoordinatorAvatarMoodData('happy')
+      .then((data) => {
+        if (cancelled || !hostRef.current) return;
+        dispose = mountCoordinatorLottieOnce({
+          container: hostRef.current,
+          data,
+          size,
+          onComplete: () => {
+            if (!cancelled) setSvgVisible(false);
+          },
+        });
+        setSvgVisible(true);
+      })
+      .catch(() => {
+        if (!cancelled) setSvgVisible(false);
+      });
+
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, [size]);
+
+  return (
+    <div
+      {...stylex.props(mascotStyles.shell)}
+      style={{ width: size + 20, height: size + 20 }}
+      data-lody-bot-mascot=""
+    >
+      <img
+        src={coordinatorIdleAvatarUrl}
+        alt=""
+        width={size}
+        height={size}
+        draggable={false}
+        {...stylex.props(mascotStyles.idleImage, svgVisible && mascotStyles.hidden)}
+      />
+      <div
+        ref={hostRef}
+        {...stylex.props(mascotStyles.lottieOverlay)}
+        style={{ width: size + 20, height: size + 20 }}
+      />
+    </div>
+  );
+}
+
+const topBarStyles = stylex.create({
+  bar: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+    width: '100%',
+    minWidth: 0,
+    paddingInline: space[3],
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
+    backgroundColor: colors.background,
+    flexShrink: 0,
+  },
+  left: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    flex: 1,
+  },
+  identity: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 7,
+    minWidth: 0,
+  },
+  icon: {
+    color: colors.secondaryLabel,
+    flexShrink: 0,
+  },
+  name: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 600,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  machinePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    height: 22,
+    maxWidth: 180,
+    paddingInline: 8,
+    borderRadius: radius.full,
+    backgroundColor: colors.wellBackground,
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    minWidth: 0,
+    flexShrink: 1,
+  },
+  machineLabel: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  right: {
+    display: 'flex',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
+});
+
+/**
+ * Minimalist desktop top bar for the standalone Bot interface: displays only
+ * the line-art Lody Bot logo, Bot name, host machine pill, and Bot-native
+ * controls (no tabs, no IDE launcher, no team sharing, no normal overflow menu).
+ */
+export function BotSessionTopBar({
+  botName,
+  machineName,
+  leftSlot,
+  rightSlot,
+  xstyle,
+}: {
+  botName: string;
+  machineName?: string | null;
+  leftSlot?: ReactNode;
+  rightSlot?: ReactNode;
+  xstyle?: stylex.StyleXStyles;
+}) {
+  return (
+    <div {...stylex.props(topBarStyles.bar, xstyle)} data-testid="bot-session-top-bar">
+      <div {...stylex.props(topBarStyles.left)}>
+        {leftSlot}
+        <div {...stylex.props(topBarStyles.identity)}>
+          <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
+          <span {...stylex.props(topBarStyles.name)}>{botName}</span>
+        </div>
+        {machineName ? (
+          <span {...stylex.props(topBarStyles.machinePill)} title={machineName}>
+            <Laptop size={11} aria-hidden="true" />
+            <span {...stylex.props(topBarStyles.machineLabel)}>{machineName}</span>
+          </span>
+        ) : null}
+      </div>
+      {rightSlot ? <div {...stylex.props(topBarStyles.right)}>{rightSlot}</div> : null}
+    </div>
+  );
+}

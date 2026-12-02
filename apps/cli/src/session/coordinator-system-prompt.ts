@@ -1,4 +1,8 @@
-import type { SessionCoordinatorKind } from '@lody/shared';
+import {
+  DEFAULT_BOT_NAME,
+  type SessionBotProfile,
+  type SessionCoordinatorKind,
+} from '@lody/shared';
 import coordinatorSystemPrompt from './coordinator-system-prompt.md?raw';
 
 /** System prompt of a coordinator conversation (`SessionMeta.coordinator` v1). */
@@ -10,14 +14,26 @@ export const COORDINATOR_SYSTEM_PROMPT = coordinatorSystemPrompt.trimEnd();
  * the start instead of running without the coordinator's instructions.
  */
 export function resolveSessionSystemPrompt(
-  coordinator: SessionCoordinatorKind | undefined
+  coordinator: SessionCoordinatorKind | undefined,
+  profile?: SessionBotProfile | null
 ): string | undefined {
   switch (coordinator) {
     case undefined:
     case 'none':
       return undefined;
-    case 'v1':
-      return COORDINATOR_SYSTEM_PROMPT;
+    case 'v1': {
+      if (!profile) return COORDINATOR_SYSTEM_PROMPT;
+      const name = profile.name.trim() || DEFAULT_BOT_NAME;
+      const customPrompt = profile.customPrompt?.trim() || '';
+      const sections = [
+        COORDINATOR_SYSTEM_PROMPT,
+        `Bot identity\n\n- Your name is "${name}". Always refer to yourself as "${name}" when introducing yourself or when asked who you are.`,
+      ];
+      if (customPrompt) {
+        sections.push(`User custom instructions\n\n${customPrompt}`);
+      }
+      return sections.join('\n\n');
+    }
     case 'unsupported':
       throw new Error(
         '[COORDINATOR_UNSUPPORTED] This conversation is a coordinator of a newer version than this machine supports. Update Lody on this machine.'

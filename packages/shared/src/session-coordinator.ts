@@ -1,8 +1,46 @@
 import type { AcpCapabilityCacheEntry } from './ai';
 import { machineSupportsCoordinatorSessions } from './machine-protocol-capabilities';
-import type { SessionCoordinatorMarker, SessionMeta } from './schema';
+import type { AgentConfigMeta, SessionCoordinatorMarker, SessionMeta } from './schema';
+
+export const DEFAULT_BOT_NAME = 'Lody';
 
 export const SESSION_COORDINATOR_MARKER: SessionCoordinatorMarker = { version: 1 };
+
+export type SessionBotProfile = {
+  readonly name: string;
+  readonly customPrompt?: string;
+};
+
+export const createSessionCoordinatorMarker = (profile?: {
+  name?: string | null;
+  customPrompt?: string | null;
+}): SessionCoordinatorMarker => {
+  const name = profile?.name?.trim();
+  const customPrompt = profile?.customPrompt?.trim();
+  return {
+    version: 1,
+    ...(name ? { name } : {}),
+    ...(customPrompt ? { customPrompt } : {}),
+  };
+};
+
+export const readSessionBotProfile = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+): SessionBotProfile | null => {
+  if (readSessionCoordinatorKind(meta) !== 'v1') return null;
+  const marker = meta?.coordinator as { name?: unknown; customPrompt?: unknown } | null | undefined;
+  const rawName = typeof marker?.name === 'string' ? marker.name.trim() : '';
+  const rawPrompt = typeof marker?.customPrompt === 'string' ? marker.customPrompt.trim() : '';
+  return {
+    name: rawName || DEFAULT_BOT_NAME,
+    ...(rawPrompt ? { customPrompt: rawPrompt } : {}),
+  };
+};
+
+/** Bot mode runs exclusively on Lody Agent (`builtin:sorbet`). */
+export const isLodyAgentConfig = (
+  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
+): boolean => config?.cliType === 'builtin' && config?.agentType === 'sorbet';
 
 /**
  * How a daemon must treat a conversation's coordinator marker.

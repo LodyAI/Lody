@@ -45,6 +45,8 @@ export interface SessionConfig {
    * every session establishment; absent or `none` leaves the conversation unchanged.
    */
   coordinator?: import('@lody/shared').SessionCoordinatorKind;
+  /** Optional Bot name and custom instructions from `SessionMeta.coordinator`. */
+  coordinatorProfile?: import('@lody/shared').SessionBotProfile;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,

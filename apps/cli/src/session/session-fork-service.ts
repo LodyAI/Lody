@@ -1,6 +1,10 @@
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import { toShared } from '@/platform/process-options';
-import { readSessionCoordinatorKind, resolveSessionConversationConfig } from '@lody/shared';
+import {
+  readSessionBotProfile,
+  readSessionCoordinatorKind,
+  resolveSessionConversationConfig,
+} from '@lody/shared';
 import {
   getServerNow,
   resolveSessionAcpTargetId,
@@ -895,6 +899,7 @@ export class SessionForkService {
             agentCliType: source.cliType,
             agentType: source.agentType,
             coordinator: readSessionCoordinatorKind(source),
+            coordinatorProfile: readSessionBotProfile(source) ?? undefined,
             memory: resolveSessionConversationConfig(historyResult.history).memory,
             mcpServerIds: resolveSessionMcpSelection(historyResult.history),
             customAcp: agentConfig.customAcp,
@@ -1038,6 +1043,7 @@ export class SessionForkService {
       agentCliType: source.cliType,
       agentType: source.agentType,
       coordinator: readSessionCoordinatorKind(source),
+      coordinatorProfile: readSessionBotProfile(source) ?? undefined,
       memory: resolveSessionConversationConfig(historyResult.history).memory,
       mcpServerIds: resolveSessionMcpSelection(historyResult.history),
       customAcp: agentConfig.customAcp,

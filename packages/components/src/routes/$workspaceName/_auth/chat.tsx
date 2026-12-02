@@ -8,7 +8,8 @@ import {
   type ChatLandingSearch,
 } from '@/components/chat/chat-landing-derived';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { developerModeEnabledAtom, mobileWorkspaceBaseContextAtom } from '@/atoms';
+import { botModeFeatureEnabledAtom, mobileWorkspaceBaseContextAtom } from '@/atoms';
+import { BotOnboarding } from '@/components/project-mode/bot-onboarding';
 
 const styles = stylex.create({
   root: { height: '100%' },
@@ -27,7 +28,7 @@ function ChatRoute() {
   const navigate = Route.useNavigate();
   const isMobile = useIsMobile();
   const setMobileBaseContext = useSetAtom(mobileWorkspaceBaseContextAtom);
-  const developerMode = useAtomValue(developerModeEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
 
   // Selection steering is an in-place correction of the current address, not
   // a visit to a new page, so the mirror always replaces.
@@ -65,22 +66,30 @@ function ChatRoute() {
     });
   }, [isMobile, search.context, search.machine, search.project, search.repo, setMobileBaseContext]);
 
+  const isBotStart = botModeEnabled && search.coordinator === true;
+  if (isBotStart) {
+    return (
+      <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
+        <BotOnboarding workspaceSlug={workspaceName} />
+      </div>
+    );
+  }
+
   // The stack renders the landing on mobile; this route is just the context
   // publisher there. Desktop renders the landing inline.
   if (isMobile) {
     return null;
   }
 
-  const isBotStart = developerMode && search.coordinator === true;
   const landing = (
     <ChatLanding
       workspaceSlug={workspaceName}
-      preSelectedContext={isBotStart ? 'chat' : search.context}
-      preSelectedMachine={isBotStart ? undefined : search.machine}
-      preSelectedProject={isBotStart ? undefined : search.project}
-      preSelectedRepo={isBotStart ? undefined : search.repo}
-      preSelectedGroup={isBotStart ? undefined : search.group}
-      coordinator={search.coordinator === true}
+      preSelectedContext={search.context}
+      preSelectedMachine={search.machine}
+      preSelectedProject={search.project}
+      preSelectedRepo={search.repo}
+      preSelectedGroup={search.group}
+      coordinator={false}
       pinSectionId={search.pinSection}
       onClearPinSection={handleClearPinSection}
       onSelectionUrlSync={handleSelectionUrlSync}

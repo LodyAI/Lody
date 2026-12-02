@@ -1,4 +1,5 @@
 import {
+  readSessionBotProfile,
   readSessionCoordinatorKind,
   resolveSessionConversationConfig,
   type MemoryBinding,
@@ -591,6 +592,7 @@ export class SessionEditAndResendService {
         agentCliType: meta.cliType,
         agentType: meta.agentType,
         coordinator: readSessionCoordinatorKind(meta),
+        coordinatorProfile: readSessionBotProfile(meta) ?? undefined,
         memory,
         mcpServerIds,
         customAcp: agentConfig.customAcp,

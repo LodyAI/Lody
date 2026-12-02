@@ -60,11 +60,13 @@ import { useRouter } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
 import {
+  DEFAULT_BOT_NAME,
   getProjectRefBranch,
   getServerNow,
   statusViewTier,
   getSessionRoomId,
   isCoordinatorSession,
+  readSessionBotProfile,
   isLoroRepoDocDeleted,
   resolveProjectGitHubRepo,
   resolveSessionPullRequestViews,
@@ -397,7 +399,8 @@ import {
 } from '@/lib/session-create-analytics';
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
 import { SessionChangesSidebar } from './session-changes-sidebar';
-import { developerModeEnabledAtom } from '@/atoms/settings';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
+import { BotSessionTopBar } from '@/components/project-mode/lody-bot-icon';
 import {
   parseBrowserAddress,
   resolveSessionPrimaryPullRequest,
@@ -1778,9 +1781,9 @@ const SessionDetail = ({
     () => sideSessions.filter((sideSession) => !requestingForkTargetIds.has(sideSession.id)),
     [requestingForkTargetIds, sideSessions]
   );
-  const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const isProjectCoordinator = Boolean(
-    developerModeEnabled && activeSession && isCoordinatorSession(activeSession)
+    botModeEnabled && activeSession && isCoordinatorSession(activeSession)
   );
   const panelSessions = usePanelSessionMetas(isProjectCoordinator ? panelSessionIds : []);
   const panelSessionIdSet = useMemo(
@@ -7994,7 +7997,23 @@ const SessionDetail = ({
     activeSession.isTabClosed === true && !closedConversationIds.has(activeSession.id)
       ? { ...activeSession, isTabClosed: false }
       : activeSession;
-  const tabBar = (
+  const botProfile = isProjectCoordinator ? readSessionBotProfile(activeSession) : null;
+  const tabBar = isProjectCoordinator ? (
+    <BotSessionTopBar
+      botName={botProfile?.name ?? DEFAULT_BOT_NAME}
+      machineName={sessionMachine?.name ?? null}
+      leftSlot={leftSidebarExpandButton}
+      rightSlot={desktopHeaderToolbar}
+      xstyle={[
+        detailStyles.topBarHeight,
+        detailStyles.parentActiveScope,
+        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
+        macTrafficLightRowPadStyle,
+        windowsCaptionRowPadStyle,
+        !isSidebarVisible && windowsCaptionPadStyle,
+      ]}
+    />
+  ) : (
     <SessionTabBar
       variant="session"
       parentSession={tabBarParentSession}

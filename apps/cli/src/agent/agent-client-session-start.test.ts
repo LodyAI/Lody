@@ -996,6 +996,13 @@ describe('AgentClient session startup', () => {
     connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const systemPrompt = resolveSessionSystemPrompt('v1');
     expect(systemPrompt).toBe(COORDINATOR_SYSTEM_PROMPT);
+    const customizedPrompt = resolveSessionSystemPrompt('v1', {
+      name: 'Momo',
+      customPrompt: 'Always respond with concise bullet points.',
+    });
+    expect(customizedPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
+    expect(customizedPrompt).toContain('Your name is "Momo"');
+    expect(customizedPrompt).toContain('Always respond with concise bullet points.');
     const expected = {
       mode: 'append',
       content: [{ type: 'text', text: COORDINATOR_SYSTEM_PROMPT }],
