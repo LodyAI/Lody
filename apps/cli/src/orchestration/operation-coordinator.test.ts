@@ -2411,9 +2411,9 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   h.coordinatorOptions.executionService.drainInboxExecutions = () =>
     SessionExecutionService.prototype.drainInboxExecutions.call({
       ownedWork: new Set(),
-      turnRuntimeBySession: new Map([
-        ['failed', { releaseFailure: new Error('terminate failed') }],
-      ]),
+      turnControl: {
+        values: () => [{ data: { releaseFailure: new Error('terminate failed') } }],
+      },
       deps: { logger: h.logger },
     } as never);
   h.coordinator.start();

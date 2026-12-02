@@ -1158,9 +1158,11 @@ describe('Operation Inbox execution boundary', () => {
       // the prompt fails, so the turn body exits early and the release waits.
       const runtime = (
         service as unknown as {
-          turnRuntimeBySession: Map<SessionId, { yieldedFinalization: Promise<void> }>;
+          turnControl: {
+            get(id: SessionId): { data: { yieldedFinalization: Promise<void> } } | undefined;
+          };
         }
-      ).turnRuntimeBySession.get('inbox-session' as SessionId);
+      ).turnControl.get('inbox-session' as SessionId)?.data;
       if (runtime) runtime.yieldedFinalization = finalization.promise;
       registered.resolve();
       throw new Error('agent crashed');
