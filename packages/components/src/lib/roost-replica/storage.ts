@@ -4,7 +4,9 @@ import { LodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { ExplicitSync, type WorkScope } from '@loro-dev/roost/sync';
 import type { WorkspaceId } from '@lody/shared';
 
-export const ROOST_HISTORY_REPLICA_DB_PREFIX = 'lody-roost-replica-v2:';
+import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './db-names';
+
+export { ROOST_HISTORY_REPLICA_DB_PREFIX };
 const ROOST_DEVICE_IDENTITY_STORAGE_KEY = 'lody:roost-device-identity-v1';
 
 export const EXPLICIT_CURSOR_TABLE = 'lody_streams_explicit_cursor_v1';
