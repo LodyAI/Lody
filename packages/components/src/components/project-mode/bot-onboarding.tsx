@@ -16,11 +16,12 @@ import { useAtomValue } from 'jotai';
 import { ArrowLeft, ArrowRight, Check, Laptop, Pencil, Settings, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { activeWorkspaceRuntimeAtom, getAllAgentConfigAtom, userAtom } from '@/atoms';
+import { getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
 import { LodyBotIcon, LodyBotMascot } from './lody-bot-icon';
@@ -38,7 +39,8 @@ const styles = stylex.create({
     justifyContent: 'center',
     minHeight: '100%',
     width: '100%',
-    paddingBlock: space[6],
+    paddingTop: 56,
+    paddingBottom: space[6],
     paddingInline: space[4],
     overflowY: 'auto',
     backgroundColor: colors.background,
@@ -750,8 +752,7 @@ export function BotOnboarding({
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const currentUser = useAtomValue(userAtom);
+  const userId = useWorkspaceLocalAccountId();
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
@@ -774,10 +775,6 @@ export function BotOnboarding({
     () => allExecutorConfigs.filter((config) => isLodyAgentConfig(config)),
     [allExecutorConfigs]
   );
-
-  const userId =
-    currentUser?.id ??
-    (runtime?.contentMode === 'e2ee' ? (runtime.accountId ?? undefined) : undefined);
 
   const handleComplete = async ({
     name,

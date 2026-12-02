@@ -562,6 +562,7 @@ export type SessionHistoryBackendKind = 'loro' | 'roost';
 /** Versioned Bot/coordinator contract marker, optionally carrying the user's Bot name and custom prompt. */
 export type SessionCoordinatorMarker = {
   version: 1;
+  mode?: 'bot';
   name?: string;
   customPrompt?: string;
 };

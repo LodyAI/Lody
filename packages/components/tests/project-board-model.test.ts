@@ -203,26 +203,31 @@ describe('project board', () => {
       lastMessageAt: 999,
       project: { kind: 'local', localProjectId: 'proj-a' },
     });
-    const unboundOriginal = session('unbound-original', {
+    const preOnboardingUnbound = session('pre-onboarding', {
       coordinator: { version: 1 },
+      createdAt: created(10),
+      project: undefined,
+    });
+    const unboundOriginal = session('unbound-original', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
       createdAt: created(1),
       lastMessageAt: 999,
       project: undefined,
     });
     const unboundReplacement = session('unbound-replacement', {
-      coordinator: { version: 1 },
+      coordinator: { version: 1, mode: 'bot', name: '小水母' },
       createdAt: created(5),
       lastMessageAt: 1,
       project: undefined,
     });
     const theirs = session('theirs', {
-      coordinator: { version: 1 },
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
       createdAt: created(9),
       userId: 'user-2',
       project: undefined,
     });
     const archived = session('archived', {
-      coordinator: { version: 1 },
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
       createdAt: created(8),
       isArchived: true,
       project: undefined,
@@ -231,11 +236,21 @@ describe('project board', () => {
 
     expect(
       findWorkspaceBotSession(
-        [legacyBound, unboundOriginal, unboundReplacement, theirs, archived, plain],
+        [
+          legacyBound,
+          preOnboardingUnbound,
+          unboundOriginal,
+          unboundReplacement,
+          theirs,
+          archived,
+          plain,
+        ],
         'user-1'
       )?.id
     ).toBe('unbound-replacement');
-    expect(findWorkspaceBotSession([legacyBound, theirs], 'user-1')?.id).toBe('legacy-bound');
+    expect(
+      findWorkspaceBotSession([legacyBound, preOnboardingUnbound, theirs], 'user-1')
+    ).toBeNull();
     expect(findWorkspaceBotSession([unboundOriginal], null)).toBeNull();
   });
 

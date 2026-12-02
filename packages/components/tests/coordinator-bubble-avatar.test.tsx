@@ -18,6 +18,7 @@ import {
 import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
 import { BotOnboardingView } from '../src/components/project-mode/bot-onboarding';
 import { BotSessionTopBar } from '../src/components/project-mode/lody-bot-icon';
+import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 import { CoordinatorProactiveCard } from '../src/components/project-mode/coordinator-action-bar';
 import { COORDINATOR_CARD_DISMISSED_ACTION_ID } from '../src/components/project-mode/coordinator-action-engine';
 import { CoordinatorConversationPreviewProvider } from '../src/components/project-mode/coordinator-conversation';
@@ -1010,11 +1011,23 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       },
     ]);
 
+    const onLeftClick = vi.fn();
+    const onRightClick = vi.fn();
     await act(async () => {
       root!.render(
         React.createElement(BotSessionTopBar, {
           botName: '小水母',
           machineName: 'Mac Studio',
+          leftSlot: React.createElement(
+            'button',
+            { type: 'button', 'data-testid': 'bot-left-btn', onClick: onLeftClick },
+            'Sidebar'
+          ),
+          rightSlot: React.createElement(
+            'button',
+            { type: 'button', 'data-testid': 'bot-right-btn', onClick: onRightClick },
+            'Triggers'
+          ),
         })
       );
     });
@@ -1022,5 +1035,16 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(topBar?.textContent).toContain('小水母');
     expect(topBar?.textContent).toContain('Mac Studio');
     expect(topBar?.querySelector('svg')).not.toBeNull();
+
+    const leftBtn = topBar?.querySelector<HTMLButtonElement>('[data-testid="bot-left-btn"]');
+    const rightBtn = topBar?.querySelector<HTMLButtonElement>('[data-testid="bot-right-btn"]');
+    expect(leftBtn?.parentElement?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    expect(rightBtn?.parentElement?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    await act(async () => {
+      leftBtn?.click();
+      rightBtn?.click();
+    });
+    expect(onLeftClick).toHaveBeenCalledTimes(1);
+    expect(onRightClick).toHaveBeenCalledTimes(1);
   });
 });

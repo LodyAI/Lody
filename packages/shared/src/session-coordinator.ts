@@ -15,13 +15,28 @@ export const createSessionCoordinatorMarker = (profile?: {
   name?: string | null;
   customPrompt?: string | null;
 }): SessionCoordinatorMarker => {
-  const name = profile?.name?.trim();
+  const name = profile?.name?.trim() || DEFAULT_BOT_NAME;
   const customPrompt = profile?.customPrompt?.trim();
   return {
     version: 1,
-    ...(name ? { name } : {}),
+    mode: 'bot',
+    name,
     ...(customPrompt ? { customPrompt } : {}),
   };
+};
+
+/**
+ * Standalone workspace Bot conversation created through Bot onboarding. Legacy
+ * project-bound or pre-onboarding coordinator sessions intentionally do not
+ * match so existing users enter Bot onboarding cleanly.
+ */
+export const isStandaloneBotSession = (
+  meta: Pick<SessionMeta, 'coordinator' | 'project' | 'repoFullName'> | null | undefined
+): boolean => {
+  if (readSessionCoordinatorKind(meta) !== 'v1') return false;
+  if (meta?.project || meta?.repoFullName?.trim()) return false;
+  const marker = meta?.coordinator as { mode?: unknown } | null | undefined;
+  return marker?.mode === 'bot';
 };
 
 export const readSessionBotProfile = (

@@ -43,7 +43,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   findFreshSessionPresenceState,
-  isCoordinatorSession,
+  isStandaloneBotSession,
   machineSupportsLocalProjectRemovalProtocol,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
@@ -2141,7 +2141,7 @@ export function LoroAppSidebar({
       : undefined;
     const search = location.search as Record<string, unknown>;
     const isBotRoute =
-      (selectedSession && isCoordinatorSession(selectedSession)) ||
+      (selectedSession && isStandaloneBotSession(selectedSession)) ||
       (isHomeRoute(location.pathname, workspaceSlug) &&
         (search.coordinator === true || search.coordinator === 'true'));
     if (isBotRoute) return 'bot';

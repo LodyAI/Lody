@@ -3,6 +3,8 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Laptop } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode, type SVGProps } from 'react';
+import { cn } from '@/lib/utils';
+import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
 import { loadCoordinatorAvatarMoodData } from './coordinator-bubble-avatar';
 import { mountCoordinatorLottieOnce } from './coordinator-lottie-player';
@@ -136,6 +138,8 @@ export function LodyBotMascot({ size = 84 }: { size?: number }) {
 
 const topBarStyles = stylex.create({
   bar: {
+    position: 'relative',
+    zIndex: 20,
     boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
@@ -156,6 +160,11 @@ const topBarStyles = stylex.create({
     gap: space[2],
     minWidth: 0,
     flex: 1,
+  },
+  leadingSlot: {
+    display: 'flex',
+    alignItems: 'center',
+    flexShrink: 0,
   },
   identity: {
     display: 'inline-flex',
@@ -221,10 +230,22 @@ export function BotSessionTopBar({
   rightSlot?: ReactNode;
   xstyle?: stylex.StyleXStyles;
 }) {
+  const windowDragStyle = useWindowDragRegionStyle();
+  const barProps = stylex.props(topBarStyles.bar, windowDragStyle, xstyle);
+
   return (
-    <div {...stylex.props(topBarStyles.bar, xstyle)} data-testid="bot-session-top-bar">
+    <div {...barProps} data-testid="bot-session-top-bar">
       <div {...stylex.props(topBarStyles.left)}>
-        {leftSlot}
+        {leftSlot ? (
+          <div
+            className={cn(
+              stylex.props(topBarStyles.leadingSlot).className,
+              WINDOW_DRAG_EXEMPT_CLASS
+            )}
+          >
+            {leftSlot}
+          </div>
+        ) : null}
         <div {...stylex.props(topBarStyles.identity)}>
           <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
           <span {...stylex.props(topBarStyles.name)}>{botName}</span>
@@ -236,7 +257,11 @@ export function BotSessionTopBar({
           </span>
         ) : null}
       </div>
-      {rightSlot ? <div {...stylex.props(topBarStyles.right)}>{rightSlot}</div> : null}
+      {rightSlot ? (
+        <div className={cn(stylex.props(topBarStyles.right).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+          {rightSlot}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import {
   deriveCoordinatorWorkItemState,
-  isCoordinatorSession,
   isSessionOwnedByCoordinatorWorkItems,
+  isStandaloneBotSession,
   normalizeCoordinatorWorkItemsMap,
   resolveCoordinatorWorkItemNumbers,
   resolveEffectiveWorkItemId,
@@ -68,31 +68,25 @@ export function resolveBotTaskOrigin(
 
 /**
  * The user's standalone Bot conversation for this workspace: one primary Bot
- * per person per workspace, unbound from any project. Prefers an unbound Bot
- * session over any legacy project-bound coordinator session and picks the
- * newest created one so the active Bot does not jump around with activity.
+ * per person per workspace, created through Bot onboarding and unbound from any
+ * project. Legacy project-bound or pre-onboarding coordinator sessions are
+ * ignored so users cleanly go through Bot onboarding.
  */
 export function findWorkspaceBotSession(
   sessions: readonly SessionMeta[],
   userId: string | null | undefined
 ): SessionMeta | null {
   if (!userId) return null;
-  let bestUnbound: SessionMeta | null = null;
-  let bestLegacy: SessionMeta | null = null;
+  let best: SessionMeta | null = null;
   for (const session of sessions) {
     if (session.isArchived || session.parentSessionId) continue;
-    if (!isCoordinatorSession(session)) continue;
+    if (!isStandaloneBotSession(session)) continue;
     if (session.userId !== userId) continue;
-    const isUnbound = !session.project && !session.repoFullName?.trim();
-    if (isUnbound) {
-      if (!bestUnbound || createdTime(session) > createdTime(bestUnbound)) {
-        bestUnbound = session;
-      }
-    } else if (!bestLegacy || createdTime(session) > createdTime(bestLegacy)) {
-      bestLegacy = session;
+    if (!best || createdTime(session) > createdTime(best)) {
+      best = session;
     }
   }
-  return bestUnbound ?? bestLegacy;
+  return best;
 }
 
 /** Count of active Bot child tasks currently waiting on the user's attention. */
