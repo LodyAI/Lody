@@ -4,7 +4,9 @@ import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
-import { Flock } from '@loro-dev/flock-wasm';
+import { Flock, type VersionVector as FlockVersionVector } from '@loro-dev/flock-wasm';
+import { VersionVector } from 'loro-crdt';
+import { getLoroMetaStreamId, getLoroStreamIdForDocId, type WorkspaceId } from '@lody/shared';
 import {
   ExternalMetadataNotCommittedError,
   type ExternalDocsAdapter,
@@ -222,12 +224,16 @@ async function openNativeWorkspaceMetaOnce(
   logger: Logger,
   /**
    * An encrypted workspace's verified runtime, attached before any room is read.
-   * Its rooms also sync from the content bucket; the legacy replica is imported
-   * as synced state, so what it never uploaded (written offline, refused) is
-   * still visible here, and is never re-signed as this device. The write-back
-   * on switch-off is what uploads it.
+   * Its rooms also sync from the content bucket. The legacy replica imports as
+   * synced up to what its remote confirmed (`serverVersion`, the legacy cursor's
+   * lower bound for a stream, absent when the stream was never synced); the rest
+   * is queued under this process's writer, as the legacy client would have
+   * uploaded it next. Nothing the remote already confirmed is re-signed.
    */
-  encrypted?: { attachNativeEngine(client: RepoClient, dataDir: string): Promise<void> }
+  encrypted?: {
+    attachNativeEngine(client: RepoClient, dataDir: string): Promise<void>;
+    serverVersion(streamId: string): Promise<Record<string, unknown> | undefined>;
+  }
 ): Promise<{
   meta: NativeWorkspaceMeta;
   flockDocs: ExternalFlockDocsAdapter;
@@ -240,24 +246,62 @@ async function openNativeWorkspaceMetaOnce(
   const loadLegacyDoc = async (docId: string) => {
     const legacy = await legacyStorage.loadDoc(docId);
     if (!legacy) return undefined;
+    const confirmed =
+      encrypted &&
+      (await encrypted.serverVersion(getLoroStreamIdForDocId(workspaceId as WorkspaceId, docId)));
     return {
       snapshot: legacy.export({ mode: 'snapshot' }),
       version: Object.fromEntries(legacy.oplogVersion().toJSON()),
+      ...(encrypted
+        ? {
+            unsynced: confirmed
+              ? legacy.export({
+                  mode: 'update',
+                  from: VersionVector.parseJSON(
+                    new Map(Object.entries(confirmed) as [`${number}`, number][])
+                  ),
+                })
+              : legacy.export({ mode: 'update' }),
+          }
+        : {}),
     };
   };
+  /** A legacy Flock's state beyond what its stream's remote confirmed (encrypted only). */
+  const unsyncedFlock =
+    (streamId: string, load: () => Promise<Flock | undefined>) =>
+    async (): Promise<LegacyFlockBundle | undefined> => {
+      if (!encrypted) return undefined;
+      const legacy = await load();
+      if (!legacy) return undefined;
+      const confirmed = await encrypted.serverVersion(streamId);
+      return (
+        confirmed ? legacy.exportJson(confirmed as FlockVersionVector) : legacy.exportJson()
+      ) as LegacyFlockBundle;
+    };
+  const loadMeta = async () => (await legacyStorage.loadMeta()) ?? undefined;
   const results = [
-    await importLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE, async () => {
-      const legacy = await legacyStorage.loadMeta();
-      return legacy?.exportJson() as LegacyFlockBundle | undefined;
-    }),
+    await importLegacyRoom(
+      client,
+      workspaceId,
+      META_ROOM,
+      CLI_SOURCE,
+      async () => (await loadMeta())?.exportJson() as LegacyFlockBundle | undefined,
+      unsyncedFlock(getLoroMetaStreamId(workspaceId as WorkspaceId), loadMeta)
+    ),
   ];
-  for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
+  for (const id of ownedLegacyFlockDocIds(workspaceId, stored)) {
+    const loadFlock = async () => (await legacyStorage.loadFlockDoc?.(id)) ?? undefined;
     results.push(
-      await importLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE, async () => {
-        const legacy = await legacyStorage.loadFlockDoc?.(id);
-        return legacy?.exportJson() as LegacyFlockBundle | undefined;
-      })
+      await importLegacyRoom(
+        client,
+        workspaceId,
+        flockRoom(id),
+        CLI_SOURCE,
+        async () => (await loadFlock())?.exportJson() as LegacyFlockBundle | undefined,
+        unsyncedFlock(id, loadFlock)
+      )
     );
+  }
   let rendererDocsImported = 0;
   for (const docId of inventory?.docIds ?? [])
     if (

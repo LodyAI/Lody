@@ -149,6 +149,7 @@ import {
   createCliSqliteRepoStore,
   hasPersistedFlockRemoteState,
   createDocumentRemoteCursorStore,
+  readStreamServerVersion,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
   ProcessDocumentRemoteCursorStore,
@@ -941,6 +942,7 @@ export class LoroDocumentManager {
     let nativeMeta: NativeWorkspaceMeta | null = null;
     try {
       const createRepoStartMs = Date.now();
+      const encryptedWorkspace = options.encryptedWorkspace;
       const native = (await usesNativeWorkspaceMetaFor(
         workspaceId,
         !!options.encryptedWorkspace,
@@ -951,7 +953,16 @@ export class LoroDocumentManager {
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
             logger,
-            options.encryptedWorkspace
+            encryptedWorkspace && {
+              attachNativeEngine: (client, dataDir) =>
+                encryptedWorkspace.attachNativeEngine(client, dataDir),
+              serverVersion: (streamId) =>
+                readStreamServerVersion(
+                  cliSqliteRepoStore,
+                  streamId,
+                  encryptedWorkspace.bucketId()
+                ),
+            }
           )
         : undefined;
       nativeMeta = native?.meta ?? null;
