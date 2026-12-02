@@ -336,7 +336,8 @@ describe('AgentClient Kimi authentication and resume', () => {
           terminal: true,
           auth: { terminal: true },
         }),
-      })
+      }),
+      expect.objectContaining({ stopWaitingOnCancel: true })
     );
   });
 
@@ -377,7 +378,8 @@ describe('AgentClient Kimi authentication and resume', () => {
             }),
           }),
         }),
-      })
+      }),
+      expect.objectContaining({ stopWaitingOnCancel: true })
     );
 
     connectionMocks.initialize.mockClear();
@@ -402,7 +404,8 @@ describe('AgentClient Kimi authentication and resume', () => {
           terminal: false,
           auth: { terminal: true },
         }),
-      })
+      }),
+      expect.objectContaining({ stopWaitingOnCancel: true })
     );
   });
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import type { RequestPermissionRequest, SessionConfigOption } from '@agentclientprotocol/sdk';
-import { getBuiltinToolPermissionOutcome, parseLodyExtensionMessage } from './lody-acp-extension';
+import { parseLodyExtensionMessage } from './lody-acp-extension';
+import { getBuiltinToolPermissionOutcome } from './drivers/v1/quirks/v1-provider-quirks';
 
 describe('Core usage accounting boundary', () => {
   it('scopes Core-marked snapshots for any provider and keeps the native routing session', () => {

@@ -21,11 +21,12 @@ import {
 } from '@/agent/drivers/negotiate-connection';
 import type { V1WireConnection } from '@/agent/drivers/v1/v1-driver';
 import type { V2WireConnection } from '@/agent/drivers/v2/v2-driver';
+import { asKnownV2 } from '@/agent/drivers/v2/v2-event-mapper';
 import {
-  asKnownV2,
   projectV2NotificationToLegacyNotifications,
   toLegacyConfigOptions,
-} from '@/agent/drivers/v2/v2-event-mapper';
+} from '@/agent/drivers/v2/v2-legacy-compat';
+import { parseLodyExtensionCapabilities } from '@/agent/lody-acp-extension';
 
 import {
   daemonProtocolVersionCache,
@@ -377,20 +378,8 @@ type HistoryReplayV2Connection = Pick<
 
 function extractLodyHistoryMethodFromMeta(meta: unknown): string | null {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
-  const record = meta as Record<string, unknown>;
-  const namespaced = record['ai.lody/session_history'];
-  if (namespaced && typeof namespaced === 'object' && !Array.isArray(namespaced)) {
-    if ((namespaced as Record<string, unknown>).version === 1) {
-      return LODY_EXTENSION_METHODS.sessionHistoryRead;
-    }
-  }
-  const lody = record.lody;
-  if (!lody || typeof lody !== 'object' || Array.isArray(lody)) return null;
-  const capability = (lody as Record<string, unknown>).sessionHistory;
-  if (!capability || typeof capability !== 'object' || Array.isArray(capability)) return null;
-  return (capability as Record<string, unknown>).version === 1
-    ? LODY_EXTENSION_METHODS.sessionHistoryRead
-    : null;
+  const caps = parseLodyExtensionCapabilities(meta as Record<string, unknown>);
+  return caps.sessionHistory?.version === 1 ? LODY_EXTENSION_METHODS.sessionHistoryRead : null;
 }
 
 function getLodyReadSessionHistoryMethod(initResponse: InitializeResponse): string | null {

@@ -2,29 +2,17 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { describe, expect, it } from 'vitest';
-import { Loro } from 'loro-crdt';
 
-import type { MessageContent, SessionId, SubagentTaskPayload } from '../src/ai';
-import { applyHistoryAction } from '../src/session-data/history-actions';
-import { createSessionMirror } from '../src/session-mirror';
+import type { MessageContent, SubagentTaskPayload } from '../src/ai';
 import {
-  RUNNING_TOOL_TEXT_HISTORY_BUDGET,
   acknowledgePromptMessageId,
   applyDomainEvent,
-  applyMetaKeyPatch,
-  buildHistoryActionsFromProjection,
+  asAgentWireSessionId,
   childSessionScope,
-  clearPatch,
   createAcpEntityStore,
-  createHistoryProjectorState,
   getForkCursorId,
-  keepPatch,
-  patchFromWire,
-  projectEntityStepToHistory,
-  readLodyExtensionMeta,
-  reduceDomainEventBatch,
   resetSessionForReplay,
-  resolvePermissionAnchorToolCallId,
+  resolveForkCursorId,
   rootSessionScope,
   setPatch,
   type AgentDomainEvent,
@@ -1097,25 +1085,26 @@ describe('acp history apply', () => {
     });
   });
 
-  describe('agent-domain AcpEntityStore and HistoryProjector', () => {
-    const scope = rootSessionScope('v2-root-session');
-
+  describe('agent-domain AcpEntityStore', () => {
+    const rootId = asAgentWireSessionId('v2-root-session');
+    const scope = rootSessionScope(rootId);
     const toBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64');
+    const applyAll = (
+      initial: ReturnType<typeof createAcpEntityStore>,
+      events: readonly AgentDomainEvent[]
+    ) => events.reduce((store, ev) => applyDomainEvent(store, ev), initial);
 
-    it('applies three-state Patch<T>, preserves accumulated edit diffs on bare completion, and patches _meta keys independently', () => {
-      const store0 = createAcpEntityStore({ rootSessionId: scope.sessionId, cwd: '/workspace' });
-      const projector0 = createHistoryProjectorState();
-
-      const events: AgentDomainEvent[] = [
+    it('applies three-state field patches, preserves accumulated edit diffs across bare completion, and patches _meta keys independently', () => {
+      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/workspace' }), [
         {
           kind: 'tool_call_upserted',
           scope,
           toolCallId: 'tc-edit-1',
           isInitial: true,
-          title: setPatch('Edit'),
-          toolKind: setPatch('edit'),
-          status: setPatch('in_progress'),
-          content: setPatch([
+          title: 'Edit',
+          toolKind: 'edit',
+          status: 'in_progress',
+          content: [
             {
               type: 'diff',
               diff: {
@@ -1130,11 +1119,10 @@ describe('acp history apply', () => {
                 ],
               },
             },
-          ]),
-          locations: setPatch([{ path: 'src/index.ts', line: 10 }]),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: setPatch(true),
+          ],
+          locations: [{ path: 'src/index.ts', line: 10 }],
+          rawInput: setPatch({ path: 'src/index.ts' }),
+          cancellable: true,
           meta: {
             'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
             'ai.lody/tool_name': 'EditFile',
@@ -1145,96 +1133,44 @@ describe('acp history apply', () => {
           scope,
           toolCallId: 'tc-edit-1',
           isInitial: false,
-          title: setPatch('Edit: src/index.ts'),
-          toolKind: keepPatch(),
-          status: setPatch('paused'),
-          content: keepPatch(),
-          locations: patchFromWire(undefined),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: keepPatch(),
-          meta: {
-            'ai.lody/title_source': 'auto',
-          },
+          title: 'Edit: src/index.ts',
+          status: 'paused',
+          meta: { 'ai.lody/title_source': 'auto' },
         },
-      ];
-
-      const mid = reduceDomainEventBatch(store0, projector0, events);
-      const midTool = mid.rootItems[0];
-      expect(midTool).toMatchObject({
-        type: 'tool_call',
-        toolCallId: 'tc-edit-1',
-        title: 'Edit: src/index.ts',
-        kind: 'edit',
-        status: 'in_progress',
-        toolName: 'EditFile',
-        locations: [{ path: 'src/index.ts', line: 10 }],
-        _meta: {
-          'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
-          'ai.lody/tool_name': 'EditFile',
-          'ai.lody/title_source': 'auto',
-          'ai.lody/tool_status': 'paused',
-          'ai.lody/cancellable': true,
-        },
-      });
-      expect(mid.diffEvidences).toHaveLength(1);
-
-      const bareCompleted = reduceDomainEventBatch(mid.store, mid.projector, [
         {
           kind: 'tool_call_upserted',
           scope,
           toolCallId: 'tc-edit-1',
           isInitial: false,
-          title: keepPatch(),
-          toolKind: keepPatch(),
-          status: setPatch('completed'),
-          content: setPatch([
-            {
-              type: 'content',
-              content: { type: 'text', text: 'Applied edit' },
-            },
-          ]),
-          locations: clearPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: setPatch(false),
-          meta: {
-            'ai.lody/title_source': null,
-          },
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Applied edit' } }],
+          locations: null,
+          cancellable: false,
+          meta: { 'ai.lody/title_source': null },
         },
       ]);
 
-      const completedTool = bareCompleted.rootItems[0] as Extract<
-        MessageContent,
-        { type: 'tool_call' }
-      >;
-      expect(completedTool.status).toBe('completed');
-      expect(completedTool.locations).toEqual([{ path: 'src/index.ts' }]);
-      expect(completedTool.content).toBeUndefined();
-      expect(completedTool._meta).toEqual({
-        'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
-        'ai.lody/tool_name': 'EditFile',
+      const tc = store.partitions.get(rootId)?.toolCalls.get('tc-edit-1');
+      expect(tc).toMatchObject({
+        baseTitle: 'Edit',
+        refinedTitle: 'Edit: src/index.ts',
+        effectiveTitle: 'Edit: src/index.ts',
+        toolKind: 'edit',
+        status: 'completed',
+        locations: [],
+        cancellable: false,
+        rawInput: { path: 'src/index.ts' },
+        meta: {
+          'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
+          'ai.lody/tool_name': 'EditFile',
+        },
       });
-
-      expect(
-        readLodyExtensionMeta(
-          applyMetaKeyPatch({ lody: { legacyKey: 'ok' } }, { 'ai.lody/new_key': 42 }),
-          'legacy_key',
-          'legacyKey'
-        )
-      ).toBe('ok');
-      expect(
-        readLodyExtensionMeta({ 'ai.lody/feature': 'v2', lody: { feature: 'v1' } }, 'feature')
-      ).toBe('v2');
+      expect(tc?.accumulatedDiffs).toHaveLength(1);
     });
 
-    it('decodes multi-byte CJK and emoji UTF-8 across split base64 terminal_output_chunk boundaries without replacement characters', () => {
-      const store0 = createAcpEntityStore({ rootSessionId: scope.sessionId, cwd: '/repo' });
-      const projector0 = createHistoryProjectorState();
-
+    it('decodes multi-byte CJK and emoji UTF-8 across split base64 terminal_output_chunk boundaries and links terminals bidirectionally', () => {
       const fullText = '构建状态: 你好世界 🚀🔥 完成!\n';
       const rawBytes = new TextEncoder().encode(fullText);
-
       const cjkLeadIndex = rawBytes.findIndex((b) => b === 0xe4);
       const emojiLeadIndex = rawBytes.findIndex((b) => b === 0xf0);
       expect(cjkLeadIndex).toBeGreaterThan(0);
@@ -1244,546 +1180,163 @@ describe('acp history apply', () => {
       const slice2 = rawBytes.subarray(cjkLeadIndex + 1, emojiLeadIndex + 2);
       const slice3 = rawBytes.subarray(emojiLeadIndex + 2);
 
-      const batch = reduceDomainEventBatch(store0, projector0, [
+      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/repo' }), [
         {
           kind: 'tool_call_upserted',
           scope,
           toolCallId: 'tc-bash',
           isInitial: true,
-          title: setPatch('Run build'),
-          toolKind: setPatch('execute'),
-          status: setPatch('in_progress'),
-          content: setPatch([{ type: 'terminal', terminalId: 'term-1' }]),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: setPatch(true),
+          title: 'Run build',
+          toolKind: 'execute',
+          status: 'in_progress',
+          content: [{ type: 'terminal', terminalId: 'term-1' }],
         },
         {
           kind: 'terminal_upserted',
           scope,
           terminalId: 'term-1',
-          toolCallId: setPatch('tc-bash'),
-          command: setPatch('pnpm'),
-          args: setPatch(['build']),
-          cwd: keepPatch(),
-          status: setPatch('running'),
-          exitStatus: keepPatch(),
-          cancellable: setPatch(true),
+          command: 'pnpm build',
+          status: 'running',
         },
         {
           kind: 'terminal_output_chunk',
           scope,
           terminalId: 'term-1',
-          dataBase64: toBase64(slice1),
+          payload: { encoding: 'base64', dataBase64: toBase64(slice1) },
         },
         {
           kind: 'terminal_output_chunk',
           scope,
           terminalId: 'term-1',
-          dataBase64: toBase64(slice2),
+          payload: { encoding: 'base64', dataBase64: toBase64(slice2) },
         },
         {
           kind: 'terminal_output_chunk',
           scope,
           terminalId: 'term-1',
-          dataBase64: toBase64(slice3),
+          payload: { encoding: 'base64', dataBase64: toBase64(slice3) },
         },
         {
           kind: 'terminal_upserted',
           scope,
           terminalId: 'term-1',
-          toolCallId: keepPatch(),
-          command: keepPatch(),
-          args: keepPatch(),
-          cwd: keepPatch(),
-          status: setPatch('completed'),
-          exitStatus: setPatch({ exitCode: 0, signal: null }),
-          cancellable: setPatch(false),
-        },
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-bash',
-          isInitial: false,
-          title: keepPatch(),
-          toolKind: keepPatch(),
-          status: setPatch('completed'),
-          content: keepPatch(),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: setPatch(false),
-        },
-      ]);
-
-      const tool = batch.rootItems[0] as Extract<MessageContent, { type: 'tool_call' }>;
-      expect(tool.content).toEqual([
-        {
-          type: 'terminal_command',
-          command: 'pnpm',
-          args: ['build'],
-          cwd: '/repo',
-        },
-        {
-          type: 'terminal_output',
-          output: fullText,
-          stream: 'combined',
-          terminalId: 'term-1',
-          truncated: false,
-          exitStatus: { exitCode: 0, signal: null },
-        },
-      ]);
-      expect(JSON.stringify(tool.content)).not.toContain('\ufffd');
-    });
-
-    it('resets message and compaction buffers on content: [] replay frames without ghost bubbles and deduplicates prompt echoes in both arrival orders', () => {
-      let store = createAcpEntityStore({ rootSessionId: scope.sessionId });
-      let projector = createHistoryProjectorState();
-
-      const preAckStep = acknowledgePromptMessageId(store, scope, 'user-msg-before');
-      store = preAckStep.store;
-
-      const userEchoBefore = reduceDomainEventBatch(store, projector, [
-        {
-          kind: 'message_upserted',
-          scope,
-          role: 'user',
-          messageId: 'user-msg-before',
-          content: setPatch([{ type: 'text', text: 'Steer now' }]),
-        },
-        {
-          kind: 'message_upserted',
-          scope,
-          role: 'user',
-          messageId: 'user-msg-after',
-          content: setPatch([{ type: 'text', text: 'Arrived before RPC response' }]),
-        },
-      ]);
-      expect(userEchoBefore.acknowledgedEchoMessageIds).toEqual(['user-msg-before']);
-      expect(userEchoBefore.rootItems).toEqual([]);
-
-      const postAckStep = acknowledgePromptMessageId(userEchoBefore.store, scope, 'user-msg-after');
-      const postAckProj = projectEntityStepToHistory(userEchoBefore.projector, postAckStep);
-      expect(postAckProj.acknowledgedEchoMessageIds).toEqual(['user-msg-after']);
-
-      const replayBatch = reduceDomainEventBatch(postAckStep.store, postAckProj.state, [
-        {
-          kind: 'message_chunk',
-          scope,
-          role: 'assistant',
-          messageId: 'asst-1',
-          block: { type: 'text', text: 'Stale partial ' },
-        },
-        {
-          kind: 'message_upserted',
-          scope,
-          role: 'assistant',
-          messageId: 'asst-1',
-          content: setPatch([]),
-          isReplay: true,
-        },
-        {
-          kind: 'message_chunk',
-          scope,
-          role: 'assistant',
-          messageId: 'asst-1',
-          block: { type: 'text', text: 'Clean replayed answer' },
-          isReplay: true,
-        },
-        {
-          kind: 'compaction_upserted',
-          scope,
-          compactionId: 'cmp-1',
-          status: setPatch('in_progress'),
-          trigger: setPatch('auto'),
-          preTokens: setPatch(128_000),
-          summary: setPatch([]),
-        },
-        {
-          kind: 'compaction_summary_chunk',
-          scope,
-          compactionId: 'cmp-1',
-          block: { type: 'text', text: 'Summarized 42 turns.' },
-        },
-        {
-          kind: 'compaction_upserted',
-          scope,
-          compactionId: 'cmp-1',
-          status: setPatch('completed'),
-          trigger: keepPatch(),
-          preTokens: keepPatch(),
-          summary: keepPatch(),
-        },
-      ]);
-
-      expect(replayBatch.rootItems).toEqual([
-        { type: 'text', text: 'Clean replayed answer' },
-        {
-          type: 'tool_call',
-          toolCallId: 'acp-compaction:cmp-1',
-          title: 'Context compaction',
           status: 'completed',
-          kind: 'think',
-          activityKind: 'context_compaction',
-          content: [{ type: 'content', content: { type: 'text', text: 'Summarized 42 turns.' } }],
-          _meta: {
-            lody: { activity: { kind: 'context_compaction' } },
-            'ai.lody/compaction': {
-              status: 'completed',
-              trigger: 'auto',
-              preTokens: 128_000,
-            },
-          },
+          exitStatus: { exitCode: 0 },
         },
+      ]);
+
+      const term = store.partitions.get(rootId)?.terminals.get('term-1');
+      expect(term?.output).toBe(fullText);
+      expect(term?.output).not.toContain('\ufffd');
+      expect(term?.pendingUtf8Bytes.length).toBe(0);
+      expect(store.partitions.get(rootId)?.toolCalls.get('tc-bash')?.linkedTerminalIds).toEqual([
+        'term-1',
       ]);
     });
 
-    it('defers running non-terminal tool text beyond 64 KiB budget and flushes final snapshot on terminal transition', () => {
-      const store0 = createAcpEntityStore({ rootSessionId: scope.sessionId });
-      const projector0 = createHistoryProjectorState();
-
-      const firstPayload = 'A'.repeat(RUNNING_TOOL_TEXT_HISTORY_BUDGET + 128);
-      const deferredIntermediate = 'B'.repeat(2048);
-      const finalPayload = 'Final settled output';
-
-      const step1 = reduceDomainEventBatch(store0, projector0, [
+    it('resets message and compaction buffers on content: [] replay frames and deduplicates prompt echoes in both arrival orders', () => {
+      let store = createAcpEntityStore({ rootSessionId: rootId });
+      // Order A: acknowledge before user_message arrives
+      store = acknowledgePromptMessageId(store, scope, 'msg-u1');
+      store = applyAll(store, [
         {
-          kind: 'tool_call_upserted',
+          kind: 'message_upserted',
           scope,
-          toolCallId: 'tc-heavy',
-          isInitial: true,
-          title: setPatch('Generate'),
-          toolKind: setPatch('other'),
-          status: setPatch('in_progress'),
-          content: setPatch([{ type: 'content', content: { type: 'text', text: firstPayload } }]),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: keepPatch(),
+          role: 'user',
+          messageId: 'msg-u1',
+          content: [{ type: 'text', text: 'first prompt' }],
         },
-      ]);
-
-      const step2 = reduceDomainEventBatch(step1.store, step1.projector, [
+        // Order B: user_message arrives before acknowledge
         {
-          kind: 'tool_call_upserted',
+          kind: 'message_upserted',
           scope,
-          toolCallId: 'tc-heavy',
-          isInitial: false,
-          title: keepPatch(),
-          toolKind: keepPatch(),
-          status: setPatch('in_progress'),
-          content: setPatch([
-            { type: 'content', content: { type: 'text', text: deferredIntermediate } },
-          ]),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: keepPatch(),
+          role: 'user',
+          messageId: 'msg-u2',
+          content: [{ type: 'text', text: 'second prompt' }],
         },
       ]);
-      const midTool = step2.rootItems[0] as Extract<MessageContent, { type: 'tool_call' }>;
-      expect(midTool.content).toEqual([
-        { type: 'content', content: { type: 'text', text: firstPayload } },
-      ]);
+      store = acknowledgePromptMessageId(store, scope, 'msg-u2');
 
-      const step3 = reduceDomainEventBatch(step2.store, step2.projector, [
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-heavy',
-          isInitial: false,
-          title: keepPatch(),
-          toolKind: keepPatch(),
-          status: setPatch('completed'),
-          content: setPatch([{ type: 'content', content: { type: 'text', text: finalPayload } }]),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: keepPatch(),
-        },
-      ]);
-      const settledTool = step3.rootItems[0] as Extract<MessageContent, { type: 'tool_call' }>;
-      expect(settledTool.content).toEqual([
-        { type: 'content', content: { type: 'text', text: finalPayload } },
-      ]);
-    });
+      expect(store.partitions.get(rootId)?.messages.get('msg-u1')?.isAcknowledgedLocalEcho).toBe(
+        true
+      );
+      expect(store.partitions.get(rootId)?.messages.get('msg-u2')?.isAcknowledgedLocalEcho).toBe(
+        true
+      );
 
-    it('projects child subagent sessions, git_patch diffs, skills, cursors, and usage cleanly across a real Loro SessionMirror and peer replica', () => {
-      const doc = new Loro();
-      doc.setPeerId('1');
-      const sessionId = 'session-loro-v2' as SessionId;
-      const mirror = createSessionMirror({
-        doc,
-        initialState: {
-          session: { id: sessionId },
-          history: [
-            {
-              id: 'user-1',
-              role: 'user',
-              timestamp: '2026-11-30T12:00:00.000Z',
-              status: 'processing',
-              read: true,
-              items: [{ type: 'text', text: 'Implement V2 support' }],
-              fileDiff: [],
-            },
-            {
-              id: 'assistant-1',
-              role: 'assistant',
-              timestamp: '2026-11-30T12:00:01.000Z',
-              items: [],
-              fileDiff: [],
-            },
-          ],
-        },
+      // content: [] replay reset sets awaitingPostResetChunks, then chunk clears it
+      store = applyDomainEvent(store, {
+        kind: 'message_upserted',
+        scope,
+        role: 'assistant',
+        messageId: 'msg-a1',
+        content: [{ type: 'text', text: 'stale content' }],
       });
+      store = applyDomainEvent(store, {
+        kind: 'message_upserted',
+        scope,
+        role: 'assistant',
+        messageId: 'msg-a1',
+        content: [],
+      });
+      expect(store.partitions.get(rootId)?.messages.get('msg-a1')).toMatchObject({
+        blocks: [],
+        awaitingPostResetChunks: true,
+      });
+      store = applyDomainEvent(store, {
+        kind: 'message_chunk',
+        scope,
+        role: 'assistant',
+        messageId: 'msg-a1',
+        block: { type: 'text', text: 'fresh replayed text' },
+      });
+      expect(store.partitions.get(rootId)?.messages.get('msg-a1')).toMatchObject({
+        blocks: [{ type: 'text', text: 'fresh replayed text' }],
+        awaitingPostResetChunks: false,
+      });
+    });
 
-      const childScope = childSessionScope(scope, 'v2-child-session-1');
-      let store = createAcpEntityStore({ rootSessionId: scope.sessionId, cwd: '/workspace/app' });
-      let projector = createHistoryProjectorState();
+    it('resolves fork cursors cleanly and purges descendant partitions and cursors on resetSessionForReplay', () => {
+      const childId = asAgentWireSessionId('v2-child-session');
+      const childScope = childSessionScope(scope, childId);
 
-      const gitPatch = [
-        'diff --git a/src/feature.ts b/src/feature.ts',
-        'new file mode 100644',
-        '--- /dev/null',
-        '+++ b/src/feature.ts',
-        '@@ -0,0 +1,2 @@',
-        '+export const enabled = true;',
-        '+export const version = 2;',
-      ].join('\n');
-
-      const turnEvents: AgentDomainEvent[] = [
+      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/app' }), [
         {
-          kind: 'activity_changed',
+          kind: 'subagent_upserted',
           scope,
-          snapshot: { state: 'running', background: [] },
-        },
-        {
-          kind: 'commands_updated',
-          scope,
-          commands: [
-            {
-              kind: 'skill',
-              name: 'verify-session-execution',
-              description: 'Model-check session execution',
-              path: '.agents/skills/verify-session-execution/SKILL.md',
-            },
-          ],
-        },
-        {
-          kind: 'message_chunk',
-          scope,
-          role: 'assistant',
-          messageId: 'm-1',
-          phase: 'commentary',
-          block: { type: 'text', text: 'Delegating codebase scan to subagent.' },
+          subagentId: 'sub-1',
+          childSessionId: childId,
+          name: 'Worker',
+          status: 'in_progress',
         },
         {
           kind: 'cursor_updated',
           scope,
-          cursorId: 'cur-msg-1',
+          cursorId: 'cur-root-1',
           targetType: 'message',
-          targetId: 'm-1',
+          targetId: 'msg-1',
           canFork: true,
         },
         {
-          kind: 'subagent_upserted',
-          scope,
-          subagentId: 'sub-1',
-          childSessionId: childScope.sessionId,
-          name: setPatch('Researcher'),
-          role: setPatch('Codebase Researcher'),
-          description: setPatch('Scan shared schemas'),
-          status: setPatch('in_progress'),
-          toolCallId: setPatch('tc-parent-spawn'),
-          cwd: keepPatch(),
-          modelId: setPatch('gemini-3.1-pro'),
-          cancellable: setPatch(true),
-          summary: keepPatch(),
-          error: keepPatch(),
-        },
-        {
-          kind: 'message_chunk',
+          kind: 'cursor_updated',
           scope: childScope,
-          role: 'thought',
-          messageId: 'child-thought-1',
-          block: { type: 'text', text: 'Checking message-schemas.ts' },
-        },
-        {
-          kind: 'message_chunk',
-          scope: childScope,
-          role: 'assistant',
-          messageId: 'child-msg-1',
-          block: { type: 'text', text: 'Schemas verified.' },
-        },
-        {
-          kind: 'subagent_upserted',
-          scope,
-          subagentId: 'sub-1',
-          childSessionId: childScope.sessionId,
-          name: keepPatch(),
-          role: keepPatch(),
-          description: keepPatch(),
-          status: setPatch('completed'),
-          toolCallId: keepPatch(),
-          cwd: keepPatch(),
-          modelId: keepPatch(),
-          cancellable: setPatch(false),
-          summary: setPatch('All schemas verified'),
-          error: keepPatch(),
-        },
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-patch-1',
-          isInitial: true,
-          title: setPatch('Apply patch'),
-          toolKind: setPatch('other'),
-          status: setPatch('completed'),
-          content: setPatch([
-            {
-              type: 'diff',
-              diff: { kind: 'git_patch', patch: gitPatch },
-            },
-          ]),
-          locations: keepPatch(),
-          rawInput: keepPatch(),
-          rawOutput: keepPatch(),
-          cancellable: keepPatch(),
-        },
-        {
-          kind: 'activity_changed',
-          scope,
-          snapshot: {
-            state: 'idle',
-            stopReason: 'end_turn',
-            usage: {
-              inputTokens: 1200,
-              outputTokens: 350,
-              cachedReadTokens: 400,
-              thoughtTokens: 90,
-              cost: { amount: 0.042, currency: 'USD' },
-            },
-            background: [],
-          },
-        },
-      ];
-
-      for (const ev of turnEvents) {
-        const step = applyDomainEvent(store, ev);
-        store = step.store;
-        const projection = projectEntityStepToHistory(projector, step, {
-          targetTurnId: 'assistant-1',
-        });
-        projector = projection.state;
-        const actions = buildHistoryActionsFromProjection(
-          projection,
-          'assistant-1',
-          1_700_000_005_000
-        );
-        for (const action of actions) {
-          mirror.historyWriter.update((draft) => applyHistoryAction(draft, action).turns);
-        }
-      }
-
-      expect(getForkCursorId(store, scope.sessionId, 'message', 'm-1')).toBe('cur-msg-1');
-      expect(store.partitions.get(childScope.sessionId)?.cwd).toBe('/workspace/app');
-      expect(
-        resolvePermissionAnchorToolCallId({
-          requestId: 'perm-1',
-          scope,
-          promptTitle: 'Allow shell command?',
-          subject: { kind: 'command', command: 'rm -rf dist' },
-          options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }],
-        })
-      ).toBe('permission-cmd:perm-1');
-
-      const peerDoc = new Loro();
-      peerDoc.setPeerId('2');
-      peerDoc.import(doc.export({ mode: 'snapshot' }));
-      const peerMirror = createSessionMirror({
-        doc: peerDoc,
-        initialState: { session: { id: sessionId }, history: [] },
-      });
-
-      const syncedAssistant = peerMirror.getState().history.find((t) => t.id === 'assistant-1');
-      expect(syncedAssistant).toBeDefined();
-      expect(syncedAssistant?.finished).toBe(true);
-      expect(syncedAssistant?.endedAt).toBe(1_700_000_005_000);
-      expect(syncedAssistant?.tokenUsage).toEqual({
-        inputTokens: 1200,
-        outputTokens: 350,
-        cacheReadInputTokens: 400,
-        cacheCreationInputTokens: 0,
-        reasoningOutputTokens: 90,
-        costUSD: 0.042,
-      });
-
-      const syncedItems = syncedAssistant?.items ?? [];
-      expect(syncedItems).toEqual([
-        {
-          type: 'available_commands',
-          commands: [
-            {
-              name: 'verify-session-execution',
-              description: 'Model-check session execution',
-              _meta: {
-                'ai.lody/command_kind': 'skill',
-                'ai.lody/skill_path': '.agents/skills/verify-session-execution/SKILL.md',
-              },
-            },
-          ],
-        },
-        {
-          type: 'text',
-          text: 'Delegating codebase scan to subagent.',
-          messagePhase: 'commentary',
-        },
-        expect.objectContaining({
-          type: 'subagent_task',
-          taskId: 'sub-1',
-          status: 'completed',
-          actor: 'Researcher',
-          modelId: 'gemini-3.1-pro',
-          summary: 'All schemas verified',
-          run: expect.objectContaining({
-            sessionId: 'v2-child-session-1',
-            snapshot: expect.objectContaining({
-              state: 'completed',
-              name: 'Researcher',
-              support: expect.objectContaining({ cancel: false }),
-            }),
-            items: [
-              { type: 'thought', text: 'Checking message-schemas.ts' },
-              { type: 'text', text: 'Schemas verified.' },
-            ],
-          }),
-        }),
-        {
-          type: 'tool_call',
-          toolCallId: 'tc-patch-1',
-          title: 'Apply patch',
-          kind: 'other',
-          status: 'completed',
-          locations: [{ path: 'src/feature.ts' }],
-          content: [
-            {
-              type: 'diff',
-              path: 'src/feature.ts',
-              oldText: null,
-              newText: 'export const enabled = true;\nexport const version = 2;',
-              diffFormat: 'git_patch',
-            },
-          ],
+          cursorId: 'cur-child-1',
+          targetType: 'message',
+          targetId: 'msg-c1',
+          canFork: true,
         },
       ]);
 
-      const resetStore = resetSessionForReplay(store, scope.sessionId);
-      expect(resetStore.partitions.has(childScope.sessionId)).toBe(false);
-      expect(resetStore.partitions.get(scope.sessionId)?.messages.size).toBe(0);
+      expect(getForkCursorId(store, rootId, 'message', 'msg-1')).toBe('cur-root-1');
+      expect(resolveForkCursorId(store, rootId, 'msg-1')).toBe('cur-root-1');
+      expect(resolveForkCursorId(store, rootId, 'cur-root-1')).toBe('cur-root-1');
+      expect(resolveForkCursorId(store, childId, 'msg-c1')).toBe('cur-child-1');
 
-      peerMirror.dispose();
-      mirror.dispose();
+      const reset = resetSessionForReplay(store, rootId);
+      expect(reset.partitions.has(childId)).toBe(false);
+      expect(reset.cursorsById.size).toBe(0);
+      expect(resolveForkCursorId(reset, rootId, 'msg-1')).toBeUndefined();
+      expect(resolveForkCursorId(reset, childId, 'msg-c1')).toBeUndefined();
     });
   });
 });

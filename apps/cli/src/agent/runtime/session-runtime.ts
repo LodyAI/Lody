@@ -2,9 +2,9 @@
  * L3 Native Effect v4 `AgentSessionRuntime` (`runtime/session-runtime.ts`).
  *
  * Owns session-scoped ACP connection state, reactive `SubscriptionRef<SessionActivitySnapshot>`,
- * pure `AcpEntityStore` transitions, raw in-flight execution tracking, `Clock`-driven
- * operation deadlines / periodic warnings / transport retries, and ordered unblock-before-join
- * shutdown.
+ * pure `AcpEntityStore` transitions, atomic `Open -> Closing -> Closed` raw execution tracking,
+ * single-active-turn foreground submission coordination, `Clock`-driven operation deadlines /
+ * periodic warnings / transport retries, and ordered unblock-before-join shutdown.
  *
  * Boundary invariants:
  * - Zero imports from `@agentclientprotocol/sdk*` or `acp-extension-core`.
@@ -22,8 +22,6 @@ import {
   type AgentDomainEvent,
   type AgentWireSessionId,
   type DomainAvailableCommand,
-  type DomainConfigOption,
-  type EntityStoreStep,
   type SessionActivitySnapshot,
   type SessionScope,
   type SubmissionOutcome,
@@ -57,6 +55,17 @@ export class AgentRuntimeClosedError extends Data.TaggedError('AgentRuntimeClose
   readonly operationName: string;
 }> {}
 
+/** Tagged error raised when a second foreground turn starts while another is active. */
+export class AgentTurnAlreadyActiveError extends Data.TaggedError('AgentTurnAlreadyActiveError')<{
+  readonly sessionId: string;
+}> {}
+
+/** Tagged error raised when an active foreground turn is aborted (peer close, reset, or shutdown). */
+export class AgentTurnAbortedError extends Data.TaggedError('AgentTurnAbortedError')<{
+  readonly sessionId: string;
+  readonly cause: unknown;
+}> {}
+
 /** Tagged error wrapping non-timeout wire failures. */
 export class AgentWireOperationError extends Data.TaggedError('AgentWireOperationError')<{
   readonly operationName: string;
@@ -81,6 +90,15 @@ export class AgentPromptTransportAmbiguousError extends Data.TaggedError(
   readonly message: string;
   readonly cause?: unknown;
 }> {}
+
+/** Closed typed failure union for `AgentSessionRuntime.submitForegroundTurn`. */
+export type ForegroundTurnError =
+  | AgentRuntimeClosedError
+  | AgentTurnAlreadyActiveError
+  | AgentPromptRejectedBeforeInsertError
+  | AgentPromptTransportAmbiguousError
+  | AgentTurnAbortedError
+  | AgentWireOperationError;
 
 /** Diagnostic sink injected into `AgentSessionRuntime` so workflow tests stay silent or observable. */
 export interface AgentRuntimeDiagnostics {
@@ -188,8 +206,7 @@ export const withAgentTransportRetry = <A, R>(
       }
       const failure = Exit.findErrorOption(exit);
       const err = failure._tag === 'Some' ? failure.value : exit.cause;
-      const isTransient = isTransientAgentTransportError(err);
-      if (!isTransient) {
+      if (!isTransientAgentTransportError(err)) {
         return yield* Effect.failCause(exit.cause);
       }
       if (attempt < maxRetries) {
@@ -221,6 +238,26 @@ export interface RuntimeShutdownHooks {
   readonly closeWireTransport?: () => Effect.Effect<void>;
 }
 
+/** Atomic lifecycle state sealing raw execution admission and memoizing shutdown in one `Ref`. */
+type RuntimeLifecycleState =
+  | { readonly _tag: 'Open'; readonly pending: ReadonlySet<Deferred.Deferred<void>> }
+  | {
+      readonly _tag: 'Closing';
+      readonly receipt: Deferred.Deferred<void>;
+      readonly pending: ReadonlySet<Deferred.Deferred<void>>;
+    }
+  | { readonly _tag: 'Closed'; readonly receipt: Deferred.Deferred<void> };
+
+/** Single-active-turn foreground submission state machine. */
+type ForegroundTurnState =
+  | { readonly _tag: 'Idle' }
+  | {
+      readonly _tag: 'Active';
+      readonly turnId: symbol;
+      readonly sessionId: AgentWireSessionId;
+      readonly deferred: Deferred.Deferred<SessionActivitySnapshot, ForegroundTurnError>;
+    };
+
 /** Public Effect v4 interface of `AgentSessionRuntime`. */
 export interface AgentSessionRuntimeApi {
   readonly lodySessionId: string;
@@ -236,28 +273,20 @@ export interface AgentSessionRuntimeApi {
     resetReplay?: boolean
   ) => Effect.Effect<void>;
 
-  ingestEvent: (event: AgentDomainEvent) => Effect.Effect<EntityStoreStep>;
-  acknowledgePromptEcho: (scope: SessionScope, messageId: string) => Effect.Effect<EntityStoreStep>;
+  ingestEvent: (event: AgentDomainEvent) => Effect.Effect<AcpEntityStore>;
+  acknowledgePromptEcho: (scope: SessionScope, messageId: string) => Effect.Effect<AcpEntityStore>;
 
   submitForegroundTurn: (args: {
     readonly scope: SessionScope;
-    readonly submitEffect: Effect.Effect<SubmissionOutcome, unknown>;
+    readonly submitEffect: Effect.Effect<SubmissionOutcome, AgentWireOperationError>;
     readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
-  }) => Effect.Effect<
-    SessionActivitySnapshot,
-    | AgentRuntimeClosedError
-    | AgentPromptRejectedBeforeInsertError
-    | AgentPromptTransportAmbiguousError
-    | unknown
-  >;
+  }) => Effect.Effect<SessionActivitySnapshot, ForegroundTurnError>;
   abortActiveTurns: (cause: unknown) => Effect.Effect<void>;
 
   getAvailableCommands: Effect.Effect<readonly DomainAvailableCommand[] | undefined>;
   waitForAvailableCommands: (
     timeoutMs: number
   ) => Effect.Effect<readonly DomainAvailableCommand[] | undefined>;
-
-  getConfigOptions: Effect.Effect<readonly DomainConfigOption[]>;
 
   trackRawExecution: <A, E, R>(
     effect: Effect.Effect<A, E, R>
@@ -268,6 +297,9 @@ export interface AgentSessionRuntimeApi {
   shutdown: (hooks?: RuntimeShutdownHooks) => Effect.Effect<void>;
   isClosed: Effect.Effect<boolean>;
 }
+
+const getPendingTokens = (state: RuntimeLifecycleState): ReadonlySet<Deferred.Deferred<void>> =>
+  state._tag === 'Closed' ? new Set() : state.pending;
 
 /** Effect Service tag for `AgentSessionRuntime`. */
 export class AgentSessionRuntime extends Context.Service<
@@ -289,20 +321,23 @@ export class AgentSessionRuntime extends Context.Service<
     const commandWaitersRef = yield* Ref.make<
       ReadonlySet<Deferred.Deferred<readonly DomainAvailableCommand[]>>
     >(new Set());
-    const turnWaitersRef = yield* Ref.make<
-      ReadonlySet<{
-        readonly sessionId: AgentWireSessionId;
-        readonly deferred: Deferred.Deferred<SessionActivitySnapshot, unknown>;
-      }>
-    >(new Set());
-    const pendingRawTokensRef = yield* Ref.make<ReadonlySet<Deferred.Deferred<void>>>(new Set());
-    const closedRef = yield* Ref.make<boolean>(false);
-    const shutdownReceiptRef = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+    const foregroundTurnRef = yield* Ref.make<ForegroundTurnState>({ _tag: 'Idle' });
+    const lifecycleRef = yield* Ref.make<RuntimeLifecycleState>({
+      _tag: 'Open',
+      pending: new Set(),
+    });
 
     const abortActiveTurns = Effect.fnUntraced(function* (cause: unknown) {
-      const waiters = yield* Ref.getAndSet(turnWaitersRef, new Set());
-      for (const waiter of waiters) {
-        yield* Deferred.fail(waiter.deferred, cause);
+      const previous = yield* Ref.getAndSet(foregroundTurnRef, { _tag: 'Idle' });
+      if (previous._tag === 'Active') {
+        const failure: ForegroundTurnError =
+          cause instanceof AgentRuntimeClosedError
+            ? cause
+            : new AgentTurnAbortedError({
+                sessionId: previous.sessionId,
+                cause,
+              });
+        yield* Deferred.fail(previous.deferred, failure);
       }
     });
 
@@ -370,13 +405,13 @@ export class AgentSessionRuntime extends Context.Service<
 
     const ingestEvent = Effect.fnUntraced(function* (event: AgentDomainEvent) {
       const currentStore = yield* Ref.get(storeRef);
-      const step = applyDomainEvent(currentStore, event);
-      yield* Ref.set(storeRef, step.store);
+      const nextStore = applyDomainEvent(currentStore, event);
+      yield* Ref.set(storeRef, nextStore);
 
       const activeWireId = yield* Ref.get(activeWireSessionRef);
       if (
         event.kind === 'activity_changed' &&
-        event.scope.parentSessionId === null &&
+        event.scope.kind === 'root' &&
         (activeWireId === null || event.scope.sessionId === activeWireId)
       ) {
         const prev = activityRef.value;
@@ -384,31 +419,20 @@ export class AgentSessionRuntime extends Context.Service<
           yield* SubscriptionRef.set(activityRef, event.snapshot);
         }
         if (event.snapshot.state === 'idle') {
-          const currentWaiters = yield* Ref.get(turnWaitersRef);
-          const matching: Array<{
-            readonly sessionId: AgentWireSessionId;
-            readonly deferred: Deferred.Deferred<SessionActivitySnapshot, unknown>;
-          }> = [];
-          const remaining = new Set<(typeof matching)[number]>();
-          for (const waiter of currentWaiters) {
-            if (waiter.sessionId === event.scope.sessionId) {
-              matching.push(waiter);
-            } else {
-              remaining.add(waiter);
-            }
-          }
-          if (matching.length > 0) {
-            yield* Ref.set(turnWaitersRef, remaining);
-            for (const waiter of matching) {
-              yield* Deferred.succeed(waiter.deferred, event.snapshot);
-            }
+          const settled = yield* Ref.modify(foregroundTurnRef, (state) =>
+            state._tag === 'Active' && state.sessionId === event.scope.sessionId
+              ? ([state.deferred, { _tag: 'Idle' as const }] as const)
+              : ([null, state] as const)
+          );
+          if (settled !== null) {
+            yield* Deferred.succeed(settled, event.snapshot);
           }
         }
       }
 
       if (
         event.kind === 'commands_updated' &&
-        event.scope.parentSessionId === null &&
+        event.scope.kind === 'root' &&
         (activeWireId === null || event.scope.sessionId === activeWireId)
       ) {
         yield* Ref.set(commandsObservedRef, event.commands);
@@ -418,7 +442,7 @@ export class AgentSessionRuntime extends Context.Service<
         }
       }
 
-      return step;
+      return nextStore;
     });
 
     const acknowledgePromptEcho = Effect.fnUntraced(function* (
@@ -426,56 +450,109 @@ export class AgentSessionRuntime extends Context.Service<
       messageId: string
     ) {
       const currentStore = yield* Ref.get(storeRef);
-      const step = acknowledgePromptMessageId(currentStore, scope, messageId);
-      yield* Ref.set(storeRef, step.store);
-      return step;
+      const nextStore = acknowledgePromptMessageId(currentStore, scope, messageId);
+      yield* Ref.set(storeRef, nextStore);
+      return nextStore;
     });
+
+    const awaitPendingExecutions = Effect.gen(function* () {
+      const state = yield* Ref.get(lifecycleRef);
+      for (const token of getPendingTokens(state)) {
+        yield* Deferred.await(token);
+      }
+    });
+
+    const trackRawExecution = <A, E, R>(
+      effect: Effect.Effect<A, E, R>
+    ): Effect.Effect<A, E | AgentRuntimeClosedError, R> =>
+      Effect.gen(function* () {
+        const token = yield* Deferred.make<void>();
+        const admitted = yield* Ref.modify(lifecycleRef, (state) => {
+          if (state._tag !== 'Open') {
+            return [false, state] as const;
+          }
+          const nextPending = new Set(state.pending);
+          nextPending.add(token);
+          return [true, { _tag: 'Open' as const, pending: nextPending }] as const;
+        });
+
+        if (!admitted) {
+          return yield* new AgentRuntimeClosedError({
+            sessionId: options.lodySessionId,
+            operationName: 'trackRawExecution',
+          });
+        }
+
+        return yield* effect.pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              yield* Ref.update(lifecycleRef, (state) => {
+                if (state._tag === 'Closed' || !state.pending.has(token)) return state;
+                const nextPending = new Set(state.pending);
+                nextPending.delete(token);
+                return { ...state, pending: nextPending };
+              });
+              yield* Deferred.succeed(token, undefined);
+            })
+          )
+        );
+      });
 
     const submitForegroundTurn = Effect.fnUntraced(function* (args: {
       readonly scope: SessionScope;
-      readonly submitEffect: Effect.Effect<SubmissionOutcome, unknown>;
+      readonly submitEffect: Effect.Effect<SubmissionOutcome, AgentWireOperationError>;
       readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
-    }) {
-      const deferred = yield* Deferred.make<SessionActivitySnapshot, unknown>();
-      const waiter = { sessionId: args.scope.sessionId, deferred };
-      yield* Ref.update(turnWaitersRef, (set) => {
-        const next = new Set(set);
-        next.add(waiter);
-        return next;
-      });
+    }): Effect.fn.Return<SessionActivitySnapshot, ForegroundTurnError> {
+      const turnId = Symbol('foreground-turn');
+      const deferred = yield* Deferred.make<SessionActivitySnapshot, ForegroundTurnError>();
+      const claimed = yield* Ref.modify(foregroundTurnRef, (state) =>
+        state._tag === 'Idle'
+          ? ([
+              true,
+              {
+                _tag: 'Active' as const,
+                turnId,
+                sessionId: args.scope.sessionId,
+                deferred,
+              },
+            ] as const)
+          : ([false, state] as const)
+      );
+      if (!claimed) {
+        return yield* new AgentTurnAlreadyActiveError({ sessionId: args.scope.sessionId });
+      }
 
-      return yield* Effect.gen(function* () {
-        const outcome = yield* trackRawExecution(args.submitEffect);
-        if (args.onOutcome) {
-          yield* args.onOutcome(outcome);
-        }
-        if (outcome.status === 'rejected_before_insert') {
-          return yield* new AgentPromptRejectedBeforeInsertError({
-            sessionId: args.scope.sessionId,
-            code: outcome.code,
-            reason: outcome.reason,
-            isAuthRequired: outcome.isAuthRequired ?? false,
-          });
-        }
-        if (outcome.status === 'transport_ambiguous') {
-          return yield* new AgentPromptTransportAmbiguousError({
-            sessionId: args.scope.sessionId,
-            message: outcome.message,
-            cause: outcome.cause,
-          });
-        }
-        if (outcome.messageId) {
-          yield* acknowledgePromptEcho(args.scope, outcome.messageId);
-        }
-        return yield* Deferred.await(deferred);
-      }).pipe(
+      return yield* trackRawExecution(
+        Effect.gen(function* () {
+          const outcome = yield* args.submitEffect;
+          if (args.onOutcome) {
+            yield* args.onOutcome(outcome);
+          }
+          if (outcome.status === 'rejected_before_insert') {
+            return yield* new AgentPromptRejectedBeforeInsertError({
+              sessionId: args.scope.sessionId,
+              code: outcome.code,
+              reason: outcome.reason,
+              isAuthRequired: outcome.isAuthRequired ?? false,
+            });
+          }
+          if (outcome.status === 'transport_ambiguous') {
+            return yield* new AgentPromptTransportAmbiguousError({
+              sessionId: args.scope.sessionId,
+              message: outcome.message,
+              cause: outcome.cause,
+            });
+          }
+          if (outcome.messageId) {
+            yield* acknowledgePromptEcho(args.scope, outcome.messageId);
+          }
+          return yield* Deferred.await(deferred);
+        })
+      ).pipe(
         Effect.ensuring(
-          Ref.update(turnWaitersRef, (set) => {
-            if (!set.has(waiter)) return set;
-            const next = new Set(set);
-            next.delete(waiter);
-            return next;
-          })
+          Ref.update(foregroundTurnRef, (state): ForegroundTurnState =>
+            state._tag === 'Active' && state.turnId === turnId ? { _tag: 'Idle' } : state
+          )
         )
       );
     });
@@ -502,7 +579,7 @@ export class AgentSessionRuntime extends Context.Service<
       }
 
       const raced = yield* Effect.raceFirst(
-        Deferred.await(waiter).pipe(Effect.map((cmds) => cmds)),
+        Deferred.await(waiter),
         Effect.sleep(Duration.millis(Math.max(0, timeoutMs))).pipe(Effect.as(undefined))
       ).pipe(
         Effect.ensuring(
@@ -518,77 +595,38 @@ export class AgentSessionRuntime extends Context.Service<
       return raced ?? (yield* Ref.get(commandsObservedRef));
     });
 
-    const getConfigOptions = Effect.gen(function* () {
-      const store = yield* Ref.get(storeRef);
-      const activeId = yield* Ref.get(activeWireSessionRef);
-      const rootId = activeId ?? store.rootSessionId;
-      if (!rootId) return [];
-      return store.partitions.get(rootId)?.configOptions ?? [];
-    });
-
-    const awaitPendingExecutions = Effect.gen(function* () {
-      const tokens = yield* Ref.get(pendingRawTokensRef);
-      for (const token of tokens) {
-        yield* Deferred.await(token);
-      }
-    });
-
-    const trackRawExecution = <A, E, R>(
-      effect: Effect.Effect<A, E, R>
-    ): Effect.Effect<A, E | AgentRuntimeClosedError, R> =>
-      Effect.gen(function* () {
-        const isClosed = yield* Ref.get(closedRef);
-        if (isClosed) {
-          return yield* new AgentRuntimeClosedError({
-            sessionId: options.lodySessionId,
-            operationName: 'trackRawExecution',
-          });
-        }
-        const token = yield* Deferred.make<void>();
-        yield* Ref.update(pendingRawTokensRef, (set) => {
-          const next = new Set(set);
-          next.add(token);
-          return next;
-        });
-        return yield* effect.pipe(
-          Effect.ensuring(
-            Effect.gen(function* () {
-              yield* Ref.update(pendingRawTokensRef, (set) => {
-                const next = new Set(set);
-                next.delete(token);
-                return next;
-              });
-              yield* Deferred.succeed(token, undefined);
-            })
-          )
-        );
-      });
-
     /**
      * Memoized, uninterruptible-safe shutdown following the v4 unblock-before-join order:
-     * 1. First caller claims `shutdownReceipt`; concurrent callers await the same receipt.
-     * 2. Seal admission (`closedRef = true`).
-     * 3. Wait up to `drainBudgetMs` (default 5s) for active raw executions via `Effect.raceFirst`
-     *    against `Effect.sleep` (safe inside uninterruptible finalizers).
-     * 4. Run optional bounded protocol `session/close` or `session/delete`.
-     * 5. Close wire transport to reject any hung SDK requests before final join.
-     * 6. Join remaining raw execution tokens within a bounded safety window.
+     * 1. Atomically transition `Open -> Closing` in `lifecycleRef`, sealing new admissions
+     *    and returning the shared receipt to any concurrent `shutdown` callers.
+     * 2. Wait up to `drainBudgetMs` (default 5s) for active raw executions via `Effect.raceFirst`.
+     * 3. Run optional bounded protocol `session/close` or `session/delete`.
+     * 4. Close wire transport to unblock wedged SDK requests before final join.
+     * 5. Abort any active foreground turn waiter, join remaining tokens (1s bound), seal `Closed`.
      */
     const shutdown = Effect.fnUntraced(function* (hooks?: RuntimeShutdownHooks) {
       const candidateReceipt = yield* Deferred.make<void>();
-      const claimed = yield* Ref.modify(shutdownReceiptRef, (existing) =>
-        existing !== null ? ([existing, existing] as const) : ([null, candidateReceipt] as const)
+      const existingReceipt = yield* Ref.modify(lifecycleRef, (state) =>
+        state._tag === 'Open'
+          ? ([
+              null,
+              {
+                _tag: 'Closing' as const,
+                receipt: candidateReceipt,
+                pending: state.pending,
+              },
+            ] as const)
+          : ([state.receipt, state] as const)
       );
-      if (claimed !== null) {
-        return yield* Deferred.await(claimed);
+      if (existingReceipt !== null) {
+        return yield* Deferred.await(existingReceipt);
       }
 
       yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          yield* Ref.set(closedRef, true);
           const drainBudgetMs = Math.max(0, hooks?.drainBudgetMs ?? 5_000);
 
-          const hasPending = (yield* Ref.get(pendingRawTokensRef)).size > 0;
+          const hasPending = getPendingTokens(yield* Ref.get(lifecycleRef)).size > 0;
           if (hasPending && drainBudgetMs > 0) {
             yield* Effect.raceFirst(
               awaitPendingExecutions,
@@ -611,11 +649,12 @@ export class AgentSessionRuntime extends Context.Service<
             })
           );
 
-          const stillPending = (yield* Ref.get(pendingRawTokensRef)).size > 0;
+          const stillPending = getPendingTokens(yield* Ref.get(lifecycleRef)).size > 0;
           if (stillPending) {
             yield* Effect.raceFirst(awaitPendingExecutions, Effect.sleep(Duration.millis(1_000)));
           }
 
+          yield* Ref.set(lifecycleRef, { _tag: 'Closed', receipt: candidateReceipt });
           yield* Deferred.succeed(candidateReceipt, undefined);
         })
       );
@@ -635,12 +674,13 @@ export class AgentSessionRuntime extends Context.Service<
       abortActiveTurns,
       getAvailableCommands: Ref.get(commandsObservedRef),
       waitForAvailableCommands,
-      getConfigOptions,
       trackRawExecution,
-      hasPendingExecutions: Ref.get(pendingRawTokensRef).pipe(Effect.map((s) => s.size > 0)),
+      hasPendingExecutions: Ref.get(lifecycleRef).pipe(
+        Effect.map((state) => getPendingTokens(state).size > 0)
+      ),
       awaitPendingExecutions,
       shutdown,
-      isClosed: Ref.get(closedRef),
+      isClosed: Ref.get(lifecycleRef).pipe(Effect.map((state) => state._tag !== 'Open')),
     });
   });
 

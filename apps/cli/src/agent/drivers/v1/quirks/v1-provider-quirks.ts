@@ -2,21 +2,32 @@
  * V1-exclusive provider compatibility quirks (`drivers/v1/quirks/v1-provider-quirks.ts`).
  *
  * Isolates legacy V1 workarounds (Devin `cognition.ai/subagent_context` filtering,
- * Grok `clientIdentifier`, Codex V1 `codex-retry` synthetic rows, Antigravity `update.name`
- * tool projection, and V1 legacy AskUserQuestion dual-write metadata) strictly inside
- * `drivers/v1/` so `runtime/` and `drivers/v2/` remain 100% provider-neutral.
+ * Grok `clientIdentifier` + Always Approve `allow_once` policy + default terminal off,
+ * Codex V1 `codex-retry` synthetic rows + `set_mode`, Kimi/Pi `resume` over `load`,
+ * Antigravity `update.name` tool projection, and V1 legacy AskUserQuestion dual-write
+ * metadata) strictly inside `drivers/v1/` so `runtime/` and `drivers/v2/` remain
+ * 100% provider-neutral.
  */
 
+import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   getDevinSubagentContextId,
   hasOtherDevinSubagentMeta,
+  isAskUserQuestionPermissionRequest,
   parseDevinSubagentTaskMeta,
   parseSessionNotification,
   type AcpSessionNotification,
+  type AgentConfigCliType,
   type AskUserQuestionElicitation,
 } from '@lody/shared';
 import { z } from 'zod';
-import type { ProviderIdentityRef } from '../../../profiles/provider-profiles';
+import { isPlainRecord } from '../../shared/wire-codecs';
+
+/** Minimal provider identity descriptor supplied by Agent Config / Session config. */
+export interface ProviderIdentityRef {
+  readonly cliType: AgentConfigCliType;
+  readonly agentType: string;
+}
 
 const CodexRetryErrorSchema = z.object({
   error: z.object({
@@ -26,8 +37,59 @@ const CodexRetryErrorSchema = z.object({
   }),
 });
 
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * Default client `terminal` capability advertisement.
+ * Builtin Grok defaults to `false` so its adapter executes commands via its native local runner.
+ */
+export const resolveDefaultTerminalCapabilityEnabled = (
+  agentConfig?: ProviderIdentityRef,
+  explicitOverride?: boolean
+): boolean => {
+  if (explicitOverride !== undefined) return explicitOverride;
+  return !(agentConfig?.cliType === 'builtin' && agentConfig.agentType === 'grok');
+};
+
+/**
+ * Whether a V1 builtin runtime advertises `loadSession` only for history import and must
+ * prefer `session/resume` during live session restoration so prior turns are not replayed.
+ */
+export const prefersV1ResumeOverLoad = (agentConfig?: ProviderIdentityRef): boolean =>
+  agentConfig?.cliType === 'builtin' &&
+  (agentConfig.agentType === 'kimi' || agentConfig.agentType === 'pi');
+
+/**
+ * Whether V1 permission/sandbox mode switches must invoke legacy `session/set_mode`
+ * directly instead of routing through generic `session/set_config_option`.
+ */
+export const usesLegacyV1ProtocolSetMode = (agentConfig?: ProviderIdentityRef): boolean =>
+  agentConfig?.agentType === 'codex';
+
+/**
+ * Grok's official TUI policy for `permission_mode === 'always-approve'`:
+ * automatically selects `allow_once` (never a lasting grant) for non-question tool permissions,
+ * and cancels already-queued pending requests that lack `allow_once`.
+ */
+export function getBuiltinToolPermissionOutcome(args: {
+  agentConfig?: ProviderIdentityRef;
+  configOptions: readonly acp.SessionConfigOption[];
+  request: acp.RequestPermissionRequest;
+  pending: boolean;
+}): acp.RequestPermissionResponse['outcome'] | undefined {
+  if (
+    args.agentConfig?.cliType !== 'builtin' ||
+    args.agentConfig.agentType !== 'grok' ||
+    isAskUserQuestionPermissionRequest(args.request)
+  ) {
+    return undefined;
+  }
+  const permission = args.configOptions.find((option) => option.id === 'permission_mode');
+  if (permission?.type !== 'select' || permission.currentValue !== 'always-approve') {
+    return undefined;
+  }
+  const allowOnce = args.request.options.find((option) => option.kind === 'allow_once');
+  if (allowOnce) return { outcome: 'selected', optionId: allowOnce.optionId };
+  return args.pending ? { outcome: 'cancelled' } : undefined;
+}
 
 /** Grok V1 `_meta.clientIdentifier` handshake/session tag. */
 export const getV1GrokClientIdentifier = (

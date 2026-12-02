@@ -1,26 +1,22 @@
 /**
- * Protocol-neutral wire driver contract (`drivers/protocol-driver.ts`).
+ * Wire driver connection contract (`drivers/protocol-driver.ts`).
  *
- * Bridges the Effect-native `AgentSessionRuntime` (`runtime/`) with concrete
- * protocol drivers (`drivers/v1/` and `drivers/v2/`) without exposing SDK types
- * above the `drivers/` boundary.
+ * Defines `WireConnectionHandle` shared by `drivers/v1/` and `drivers/v2/`.
+ * The temporary `@deprecated` SDK re-exports below bridge unmigrated legacy
+ * callers outside `drivers/`; remove them as those modules adopt `@lody/shared/agent-domain`.
  */
 
-import type {
-  AgentDomainEvent,
-  AgentProtocolVersion,
-  AgentSessionPorts,
-  ElicitationInteraction,
-  ElicitationResolution,
-  NegotiatedAgentCapabilities,
-  PermissionInteraction,
-  PermissionResolution,
-} from '@lody/shared/agent-domain';
+import type { AgentProtocolVersion } from '@lody/shared/agent-domain';
 
+/**
+ * @deprecated Transitional SDK re-exports for unmigrated CLI helpers.
+ * New code must consume `@lody/shared/agent-domain` contracts instead.
+ */
 export {
   ndJsonStream,
   PROTOCOL_VERSION as ACP_V1_PROTOCOL_VERSION,
 } from '@agentclientprotocol/sdk/unstable';
+/** @deprecated Transitional SDK type re-exports for unmigrated CLI helpers. */
 export type {
   AuthMethod,
   ContentBlock,
@@ -36,6 +32,7 @@ export type {
   SessionNotification,
   Stream,
 } from '@agentclientprotocol/sdk/unstable';
+/** @deprecated Transitional V2 SDK type re-exports for unmigrated CLI helpers. */
 export type {
   InitializeResponse as V2InitializeResponse,
   RequestPermissionResponse as V2RequestPermissionResponse,
@@ -54,24 +51,4 @@ export interface WireConnectionHandle {
     options?: { readonly signal?: AbortSignal }
   ): Promise<Response>;
   rawNotify<Params = unknown>(method: string, params?: Params): Promise<void>;
-}
-
-/** Inbound callbacks emitted from a wire protocol driver into `AgentSessionRuntime`. */
-export interface WireDriverInboundHandlers {
-  onDomainEvent(event: AgentDomainEvent): void | Promise<void>;
-  onPermissionInteraction?(
-    interaction: PermissionInteraction,
-    signal: AbortSignal
-  ): Promise<PermissionResolution>;
-  onElicitationInteraction?(
-    interaction: ElicitationInteraction,
-    signal: AbortSignal
-  ): Promise<ElicitationResolution>;
-}
-
-/** Connected driver session bundle combining transport handle, negotiated capabilities, and ports. */
-export interface NegotiatedWireDriverSession {
-  readonly connection: WireConnectionHandle;
-  readonly capabilities: NegotiatedAgentCapabilities;
-  readonly ports: AgentSessionPorts;
 }

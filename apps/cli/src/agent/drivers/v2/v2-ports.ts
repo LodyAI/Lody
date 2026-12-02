@@ -2,48 +2,46 @@
  * Pure ACP v2 capability port implementations (`drivers/v2/v2-ports.ts`).
  *
  * Implements P1 (V2 Stable) and P2 (V2 Unstable capability-gated) ports —
- * including side-effect-free `session/options`, unified `session/prompt` + mid-turn
- * steer with `idempotencyKey`, `session/resume` (`replayFrom: { type: 'start' }`),
- * `session/archive` & `session/unarchive`, `cursorId` `session/fork`,
- * `session/set_title`, `session/status`, `auth/status`, `providers/*`, and
- * `tool_call/cancel` / `terminal/cancel` — then composes P3 Lody extension fallbacks
- * via `assembleSessionPorts`.
+ * `session/options`, unified `session/prompt` + mid-turn steer with `idempotencyKey`,
+ * `session/resume` (`replayFrom: { type: 'start' }`), `session/archive` / `unarchive`,
+ * `cursorId` `session/fork`, `session/set_title`, and `tool_call/cancel` / `terminal/cancel` —
+ * composing P3 Lody extension fallbacks strictly behind P1/P2.
  */
 
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type {
-  AgentSessionPorts,
-  AuthStatusPort,
-  CancellationPort,
-  ConfigOptionsDiscoveryPort,
-  DomainMcpServerConfig,
-  DomainSystemPromptInput,
-  EstablishedAgentSession,
-  LlmProviderRoutingPort,
-  NegotiatedAgentCapabilities,
-  PromptSubmissionPort,
-  SessionArchivePort,
-  SessionConfigPort,
-  SessionForkPort,
-  SessionLifecyclePort,
-  SessionStatusQueryPort,
-  SessionTitleSyncPort,
+import {
+  asAgentWireSessionId,
+  type AgentSessionPorts,
+  type CancellationPort,
+  type ConfigOptionsDiscoveryPort,
+  type DomainMcpServerConfig,
+  type DomainSystemPromptInput,
+  type EstablishedAgentSession,
+  type NegotiatedAgentCapabilities,
+  type PromptSubmissionPort,
+  type SessionArchivePort,
+  type SessionConfigPort,
+  type SessionForkPort,
+  type SessionLifecyclePort,
+  type SessionTitleSyncPort,
 } from '@lody/shared/agent-domain';
-import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from 'acp-extension-core';
-import { assembleSessionPorts } from '../../runtime/port-assembler';
-import { makeLodyExtArchivePort } from '../extensions/archive-port';
-import { makeLodyGoalControlPort } from '../extensions/goal-port';
+import {
+  LODY_EXTENSION_METHODS,
+  type LodyExtensionCapabilities,
+  type LodyWorktreeProject,
+} from 'acp-extension-core';
+import { assembleLodyExtensionPorts } from '../extensions/lody-extension-ports';
 import { encodeSessionSetupExtensionMeta } from '../extensions/lody-meta-codec';
-import { makeLodyMcpAppsPort } from '../extensions/mcp-apps-port';
-import { makeLodyRateLimitsPort } from '../extensions/rate-limits-port';
+import { classifyPromptSubmissionError } from '../shared/wire-codecs';
 import type { V2WireConnection } from './v2-driver';
 import {
   encodeDomainContentBlockToV2,
-  mapV2AuthStatus,
   mapV2AvailableCommands,
   mapV2ConfigOptions,
-  mapV2StateUpdateToSnapshot,
 } from './v2-event-mapper';
+
+const toSendOptions = (signal?: AbortSignal): v2.SendRequestOptions | undefined =>
+  signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
 
 const isAbsoluteWirePath = (candidate: string): boolean =>
   /^(?:[\\/]|[A-Za-z]:[\\/])/.test(candidate);
@@ -66,11 +64,7 @@ export const encodeMcpServersForV2 = (
     if (server.type === 'acp') {
       if (!capabilities.mcpTransports.acpChannel) continue;
       seenNames.add(server.name);
-      out.push({
-        type: 'acp',
-        name: server.name,
-        serverId: server.serverId,
-      });
+      out.push({ type: 'acp', name: server.name, serverId: server.serverId });
       continue;
     }
 
@@ -136,7 +130,7 @@ const encodeSystemPromptForV2 = (
   return { mode, content: [{ type: 'text', text: systemPrompt.content }] };
 };
 
-/** Assemble `AgentSessionPorts` for an initialized `V2WireConnection`. */
+/** Assemble `AgentSessionPorts` for an initialized `V2WireConnection` (P1 > P2 > P3). */
 export const assembleV2SessionPorts = (args: {
   readonly connection: V2WireConnection;
   readonly capabilities: NegotiatedAgentCapabilities;
@@ -150,7 +144,7 @@ export const assembleV2SessionPorts = (args: {
     async createSession(params): Promise<EstablishedAgentSession> {
       const ext = encodeSessionSetupExtensionMeta({
         protocolVersion: 2,
-        worktreeProject: params.worktreeProject as never,
+        worktreeProject: params.worktreeProject as LodyWorktreeProject | undefined,
         configOptionValues: params.initialConfigValues,
         includeSessionConfigInMeta: !capabilities.session.optionsProbe,
       });
@@ -163,18 +157,21 @@ export const assembleV2SessionPorts = (args: {
         capabilities,
         supportsSystemPrompt
       );
-      const res = await connection.newSession({
-        cwd: params.cwd,
-        mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
-        ...(params.additionalDirectories?.length
-          ? { additionalDirectories: [...params.additionalDirectories] }
-          : {}),
-        ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
-        ...(systemPrompt ? { systemPrompt } : {}),
-        ...(ext._meta ? { _meta: ext._meta } : {}),
-      });
+      const res = await connection.newSession(
+        {
+          cwd: params.cwd,
+          mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
+          ...(params.additionalDirectories?.length
+            ? { additionalDirectories: [...params.additionalDirectories] }
+            : {}),
+          ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
+          ...(systemPrompt ? { systemPrompt } : {}),
+          ...(ext._meta ? { _meta: ext._meta } : {}),
+        },
+        toSendOptions(params.signal)
+      );
       return {
-        sessionId: res.sessionId,
+        sessionId: asAgentWireSessionId(res.sessionId),
         configOptions: mapV2ConfigOptions(res.configOptions),
         availableCommands: mapV2AvailableCommands(res.availableCommands),
       };
@@ -196,20 +193,23 @@ export const assembleV2SessionPorts = (args: {
               capabilities,
               supportsSystemPrompt
             );
-            const res = await connection.resumeSession({
-              sessionId: params.sessionId,
-              cwd: params.cwd,
-              mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
-              ...(params.additionalDirectories?.length
-                ? { additionalDirectories: [...params.additionalDirectories] }
-                : {}),
-              ...(params.mode === 'replay_from_start'
-                ? { replayFrom: { type: 'start' as const } }
-                : {}),
-              ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
-              ...(systemPrompt ? { systemPrompt } : {}),
-              ...(ext._meta ? { _meta: ext._meta } : {}),
-            });
+            const res = await connection.resumeSession(
+              {
+                sessionId: params.sessionId,
+                cwd: params.cwd,
+                mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
+                ...(params.additionalDirectories?.length
+                  ? { additionalDirectories: [...params.additionalDirectories] }
+                  : {}),
+                ...(params.mode === 'replay_from_start'
+                  ? { replayFrom: { type: 'start' as const } }
+                  : {}),
+                ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
+                ...(systemPrompt ? { systemPrompt } : {}),
+                ...(ext._meta ? { _meta: ext._meta } : {}),
+              },
+              toSendOptions(params.signal)
+            );
             return {
               sessionId: params.sessionId,
               configOptions: mapV2ConfigOptions(res.configOptions),
@@ -220,31 +220,34 @@ export const assembleV2SessionPorts = (args: {
       : {}),
     ...(capabilities.session.close
       ? {
-          async closeSession(sessionId): Promise<void> {
-            await connection.closeSession({ sessionId });
+          async closeSession(sessionId, signal): Promise<void> {
+            await connection.closeSession({ sessionId }, toSendOptions(signal));
           },
         }
       : {}),
     ...(capabilities.session.delete
       ? {
-          async deleteSession(sessionId): Promise<void> {
-            await connection.deleteSession({ sessionId });
+          async deleteSession(sessionId, signal): Promise<void> {
+            await connection.deleteSession({ sessionId }, toSendOptions(signal));
           },
         }
       : {}),
     ...(capabilities.session.list
       ? {
           async listSessions(params) {
-            const res = await connection.listSessions({
-              ...(params?.cwd ? { cwd: params.cwd } : {}),
-              ...(params?.cursor ? { cursor: params.cursor } : {}),
-              ...(params?.archived !== undefined && capabilities.session.archive
-                ? { archived: params.archived ? ('only' as const) : ('exclude' as const) }
-                : {}),
-            });
+            const res = await connection.listSessions(
+              {
+                ...(params?.cwd ? { cwd: params.cwd } : {}),
+                ...(params?.cursor ? { cursor: params.cursor } : {}),
+                ...(params?.archived !== undefined && capabilities.session.archive
+                  ? { archived: params.archived ? ('only' as const) : ('exclude' as const) }
+                  : {}),
+              },
+              toSendOptions(params?.signal)
+            );
             return {
               sessions: res.sessions.map((item) => ({
-                sessionId: item.sessionId,
+                sessionId: asAgentWireSessionId(item.sessionId),
                 cwd: item.cwd,
                 title: item.title,
                 updatedAt: item.updatedAt,
@@ -284,42 +287,29 @@ export const assembleV2SessionPorts = (args: {
         : submission.meta;
 
       try {
-        const res = await connection.prompt({
-          sessionId: submission.sessionId,
-          prompt: nonEmptyPrompt,
-          idempotencyKey: submission.idempotencyKey,
-          ...(meta ? { _meta: meta } : {}),
-        });
+        const res = await connection.prompt(
+          {
+            sessionId: submission.sessionId,
+            prompt: nonEmptyPrompt,
+            idempotencyKey: submission.idempotencyKey,
+            ...(meta ? { _meta: meta } : {}),
+          },
+          toSendOptions(submission.signal)
+        );
         return { status: 'inserted', messageId: res.messageId };
       } catch (error) {
-        const code =
-          typeof error === 'object' && error !== null && 'code' in error
-            ? Number((error as { code?: unknown }).code)
-            : Number.NaN;
-        if (code === -32600 || code === -32602 || code === -32000 || code === -32800) {
-          return {
-            status: 'rejected_before_insert',
-            code,
-            reason: error instanceof Error ? error.message : String(error),
-            isAuthRequired: code === -32000,
-          };
-        }
-        return {
-          status: 'transport_ambiguous',
-          message: error instanceof Error ? error.message : String(error),
-          cause: error,
-        };
+        return classifyPromptSubmissionError(error, { includeCancelledCode: true });
       }
     },
   };
 
   const config: SessionConfigPort = {
-    async setConfigOption(sessionId, configId, value) {
+    async setConfigOption(sessionId, configId, value, signal) {
       const req: v2.SetSessionConfigOptionRequest =
         typeof value === 'boolean'
           ? { sessionId, configId, type: 'boolean', value }
           : { sessionId, configId, type: 'id', value };
-      const res = await connection.setSessionConfigOption(req);
+      const res = await connection.setSessionConfigOption(req, toSendOptions(signal));
       return mapV2ConfigOptions(res.configOptions);
     },
   };
@@ -351,9 +341,10 @@ export const assembleV2SessionPorts = (args: {
   const discovery: ConfigOptionsDiscoveryPort | undefined = capabilities.session.optionsProbe
     ? {
         async queryOptions(params) {
-          const res = await connection.getSessionOptions({
-            cwd: params.cwd,
-          });
+          const res = await connection.getSessionOptions(
+            { cwd: params.cwd },
+            toSendOptions(params.signal)
+          );
           return {
             configOptions: mapV2ConfigOptions(res.configOptions),
             availableCommands: mapV2AvailableCommands(res.availableCommands),
@@ -362,7 +353,7 @@ export const assembleV2SessionPorts = (args: {
       }
     : undefined;
 
-  const archive: SessionArchivePort | undefined = capabilities.session.archive
+  const v2Archive: SessionArchivePort | undefined = capabilities.session.archive
     ? {
         strategy: 'v2-native',
         async setArchived(params) {
@@ -387,16 +378,22 @@ export const assembleV2SessionPorts = (args: {
             configOptionValues: params.initialConfigValues,
             includeSessionConfigInMeta: !capabilities.session.optionsProbe,
           });
-          const res = await connection.forkSession({
-            sessionId: params.sourceSessionId,
-            cwd: params.cwd,
-            mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
-            ...(params.cursorId ? { cursorId: params.cursorId } : {}),
-            ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
-            ...(ext._meta ? { _meta: ext._meta } : {}),
-          });
+          const res = await connection.forkSession(
+            {
+              sessionId: params.sourceSessionId,
+              cwd: params.cwd,
+              mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
+              ...(params.additionalDirectories?.length
+                ? { additionalDirectories: [...params.additionalDirectories] }
+                : {}),
+              ...(params.cursorId ? { cursorId: params.cursorId } : {}),
+              ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
+              ...(ext._meta ? { _meta: ext._meta } : {}),
+            },
+            toSendOptions(params.signal)
+          );
           return {
-            sessionId: res.sessionId,
+            sessionId: asAgentWireSessionId(res.sessionId),
             configOptions: mapV2ConfigOptions(res.configOptions),
             availableCommands: mapV2AvailableCommands(res.availableCommands),
           };
@@ -412,79 +409,21 @@ export const assembleV2SessionPorts = (args: {
       }
     : undefined;
 
-  const statusQuery: SessionStatusQueryPort | undefined = capabilities.session.statusQuery
-    ? {
-        async getStatus(sessionId) {
-          const res = await connection.getSessionStatus({ sessionId });
-          const rawState =
-            res.status === 'open' && 'state' in res && res.state && typeof res.state === 'object'
-              ? mapV2StateUpdateToSnapshot(res.state as v2.StateUpdate)
-              : undefined;
-          return {
-            status: res.status === 'open' ? 'open' : 'saved',
-            ...(rawState ? { activity: rawState } : {}),
-          };
-        },
-      }
-    : undefined;
+  const lodyExtPorts = assembleLodyExtensionPorts(connection, lodyCapabilities);
+  // Strict P2 > P3 priority: V2 native archive always overrides `_lody/session/archive`.
+  const archive = v2Archive ?? lodyExtPorts.archive;
 
-  const authStatus: AuthStatusPort | undefined = capabilities.authStatus
-    ? {
-        async getStatus() {
-          const res = await connection.getAuthStatus({});
-          return mapV2AuthStatus(res);
-        },
-      }
-    : undefined;
-
-  const providers: LlmProviderRoutingPort | undefined = capabilities.llmProviders
-    ? {
-        async listProviders() {
-          const res = await connection.listProviders({});
-          return (res.providers ?? []) as unknown as readonly Record<string, unknown>[];
-        },
-        async setProvider(providerId, providerConfig) {
-          await connection.setProvider({
-            providerId,
-            apiType: String(providerConfig.apiType ?? 'openai'),
-            baseUrl: String(providerConfig.baseUrl ?? ''),
-            ...(typeof providerConfig.headers === 'object' && providerConfig.headers !== null
-              ? { headers: providerConfig.headers as Record<string, string> }
-              : {}),
-          });
-        },
-        async disableProvider(providerId) {
-          await connection.disableProvider({ providerId });
-        },
-      }
-    : undefined;
-
-  return assembleSessionPorts({
+  return Object.freeze({
     capabilities,
     lifecycle,
     prompt,
     config,
     cancel,
-    v2Native: {
-      ...(discovery ? { discovery } : {}),
-      ...(archive ? { archive } : {}),
-      ...(fork ? { fork } : {}),
-      ...(titleSync ? { titleSync } : {}),
-      ...(statusQuery ? { statusQuery } : {}),
-      ...(authStatus ? { authStatus } : {}),
-      ...(providers ? { providers } : {}),
-    },
-    lodyExtensions: {
-      ...(lodyCapabilities.sessionArchive
-        ? { archive: makeLodyExtArchivePort(connection, lodyCapabilities.sessionArchive.mode) }
-        : {}),
-      ...(lodyCapabilities.goal
-        ? { goal: makeLodyGoalControlPort(connection, lodyCapabilities.goal) }
-        : {}),
-      ...(lodyCapabilities.rateLimits
-        ? { rateLimits: makeLodyRateLimitsPort(connection, lodyCapabilities.rateLimits) }
-        : {}),
-      mcpApps: makeLodyMcpAppsPort(connection),
-    },
+    ...(discovery ? { discovery } : {}),
+    ...(fork ? { fork } : {}),
+    ...(archive ? { archive } : {}),
+    ...(titleSync ? { titleSync } : {}),
+    ...(lodyExtPorts.goal ? { goal: lodyExtPorts.goal } : {}),
+    ...(lodyExtPorts.rateLimits ? { rateLimits: lodyExtPorts.rateLimits } : {}),
   });
 };
