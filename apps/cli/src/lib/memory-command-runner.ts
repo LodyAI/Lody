@@ -94,19 +94,33 @@ const powercontextDirectory = async () => {
   return directory;
 };
 /**
+ * The provider reads Typer's usage errors from stderr, and Rich colours the
+ * option names in them whenever FORCE_COLOR reaches it.
+ */
+const withPlainPowercontextOutput = (
+  env: Record<string, string | undefined>
+): Record<string, string | undefined> => {
+  const plain: Record<string, string | undefined> = {
+    ...withoutInheritedPackageManagerConfig(env),
+    NO_COLOR: '1',
+  };
+  delete plain.FORCE_COLOR;
+  return plain;
+};
+/**
  * Doctor runs each host's own command, and OpenCode's check alone may wait 15s
  * for the server it starts, so a five-host read gets more than EverCLI's budget.
  */
 export const runPowercontext = createCommandRunner(
   'powercontext',
   60_000,
-  withoutInheritedPackageManagerConfig,
+  withPlainPowercontextOutput,
   powercontextDirectory
 );
 /** Setup may fetch the plugin sources and build their runtimes before it answers. */
 export const runPowercontextSetup = createCommandRunner(
   'powercontext',
   10 * 60_000,
-  withoutInheritedPackageManagerConfig,
+  withPlainPowercontextOutput,
   powercontextDirectory
 );

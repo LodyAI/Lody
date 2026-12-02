@@ -816,6 +816,16 @@ describe('PowerContext agent connections', () => {
     expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
   });
 
+  it('keeps a Kimi Scope saved in a terminal after the panel last read', async () => {
+    const saved: string[] = [];
+    const { provider, setups } = harness({ saved });
+    await ask(provider, { action: 'list', providerId: 'powercontext' });
+    saved.push('kimi-code');
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
+    await finished(provider);
+    expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
+  });
+
   it('flags a connected agent whose checks failed, after setup and on every read', async () => {
     const { provider, registered } = harness({
       failing: ['claude-code', 'kimi-code'],

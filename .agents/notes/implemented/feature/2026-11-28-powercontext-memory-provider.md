@@ -82,8 +82,10 @@ contract. Codex stays `mcp` because its hooks do nothing under Lody until truste
 
 The connection is global, as EverMe's is, and Lody sessions land in PowerContext's default
 Scope because Lody's per-session worktrees carry no binding. Lody's title-generation agent runs
-the same agent type in a temporary directory, so a connected agent also captures Lody's title
-prompts.
+the same agent type in a temporary directory; in a dev-build run with Claude Code, title
+generation added no Source. Lody appends its MCP-tool instruction to every user prompt, so a
+connected agent's prompt hooks capture that instruction with each prompt and send it as part of
+the recall query.
 
 Doctor runs every host's own command. OpenCode's check starts `opencode serve` and waits up to
 15 s for the plugin, so it is slow whenever PowerContext is not active in OpenCode. In a

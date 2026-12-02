@@ -193,14 +193,31 @@ export function createPowerContextMemoryProvider(
     for (const target of targets) {
       const entry = resolve(target);
       if (!entry || attempted.has(entry.host)) continue;
-      const checks = rows.get(entry.host)?.checks;
+      let checks = rows.get(entry.host)?.checks;
+      const unsavedIn = (current: DoctorChecks | undefined) =>
+        mode === 'connect' &&
+        entry.unsaved !== undefined &&
+        current?.[entry.unsaved.check]?.status === 'failed';
+      if (unsavedIn(checks)) {
+        /** The cache may predate a choice saved in a terminal, which the flag would replace. */
+        let row;
+        try {
+          row = (await doctor([entry.host]))?.get(entry.host);
+        } catch {
+          notes.set(entry.host, 'connect_failed');
+          continue;
+        }
+        rows.set(entry.host, row);
+        rereadDuring.add(entry.host);
+        checks = row?.checks;
+      }
       if (
         !passed(checks, entry.command) ||
         (mode === 'connect') === passed(checks, entry.registration)
       )
         continue;
       attempted.add(entry.host);
-      const unsaved = entry.unsaved && checks?.[entry.unsaved.check]?.status === 'failed';
+      const unsaved = unsavedIn(checks);
       const result = await runSetup(
         mode === 'connect'
           ? ['setup', entry.host, '--json', ...(unsaved ? (entry.unsaved?.args ?? []) : [])]

@@ -139,11 +139,14 @@ export function MemoryAgentConnectList({
       setConfirming({ action, targets });
     else void run(action, targets);
   };
-  const confirmingNames = confirming
+  const lastConfirming = useRef(confirming);
+  if (confirming) lastConfirming.current = confirming;
+  const shown = confirming ?? lastConfirming.current;
+  const confirmingNames = shown
     ? new Intl.ListFormat(toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language), {
         type: 'conjunction',
       }).format(
-        confirming.targets.map(
+        shown.targets.map(
           (target) => rows.find((row) => row.agentType === target)?.displayName ?? target
         )
       )
@@ -316,7 +319,7 @@ export function MemoryAgentConnectList({
           <AlertDialog.Header>
             <AlertDialog.Title>
               {t(
-                confirming?.action === 'disconnect'
+                shown?.action === 'disconnect'
                   ? 'settings.memory.everme.disconnectTitle'
                   : 'settings.memory.everme.syncTitle',
                 { provider: name }
@@ -324,7 +327,7 @@ export function MemoryAgentConnectList({
             </AlertDialog.Title>
             <AlertDialog.Description>
               {t(
-                confirming?.action === 'disconnect'
+                shown?.action === 'disconnect'
                   ? [
                       `settings.memory.everme.disconnectNotice.${providerKey}`,
                       'settings.memory.everme.disconnectNotice',
@@ -349,7 +352,7 @@ export function MemoryAgentConnectList({
                 if (click) void run(click.action, click.targets);
               }}
             >
-              {confirming?.action === 'disconnect'
+              {shown?.action === 'disconnect'
                 ? t('settings.memory.everme.disconnect')
                 : t('settings.memory.everme.syncConfirm')}
             </Button>

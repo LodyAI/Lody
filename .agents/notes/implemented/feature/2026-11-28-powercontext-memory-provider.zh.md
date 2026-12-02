@@ -67,8 +67,10 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
 ## 影响
 
 连接和 EverMe 一样是全局的；Lody 每个会话的 worktree 没有绑定，所以 Lody 会话进入 PowerContext
-的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent，所以已连接的 Agent 也会采集
-Lody 自己的标题提示词。
+的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent；
+在一次使用 Claude Code 的开发构建运行中，标题生成没有产生 Source。
+Lody 会在每条用户提示词后附加它的 MCP 工具说明，
+所以已连接 Agent 的提示词 hook 会把这段说明随每条提示词一起采集，并作为召回查询的一部分发送。
 
 doctor 会运行每个宿主自己的命令。OpenCode 的检查先启动 `opencode serve`，最多等待 15 秒来查找插件，
 所以只要 PowerContext 在 OpenCode 中没有生效，这项检查就很慢。在联网的临时 home 中，
