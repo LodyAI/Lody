@@ -1,13 +1,5 @@
-import {
-  isAskUserQuestionPermissionRequest,
-  parseLodyMessagePhase,
-  type AgentConfigCliType,
-} from '@lody/shared';
-import type {
-  RequestPermissionRequest,
-  RequestPermissionResponse,
-  SessionConfigOption,
-} from './drivers/protocol-driver';
+import { parseLodyMessagePhase } from '@lody/shared';
+import { readLodyExtensionMeta } from '@lody/shared/agent-domain';
 import {
   LODY_EXTENSION_METHODS,
   LODY_SUBAGENT_EVENT_METHOD,
@@ -23,31 +15,6 @@ import {
   type SessionUsageUpdate,
 } from 'acp-extension-core';
 import { z } from 'zod';
-
-/** Grok's official TUI owns this behavior in addition to the runtime YOLO flag. */
-export function getBuiltinToolPermissionOutcome(args: {
-  agentConfig?: { cliType: AgentConfigCliType; agentType: string };
-  configOptions: readonly SessionConfigOption[];
-  request: RequestPermissionRequest;
-  pending: boolean;
-}): RequestPermissionResponse['outcome'] | undefined {
-  if (
-    args.agentConfig?.cliType !== 'builtin' ||
-    args.agentConfig.agentType !== 'grok' ||
-    isAskUserQuestionPermissionRequest(args.request)
-  ) {
-    return undefined;
-  }
-  const permission = args.configOptions.find((option) => option.id === 'permission_mode');
-  if (permission?.type !== 'select' || permission.currentValue !== 'always-approve') {
-    return undefined;
-  }
-  const allowOnce = args.request.options.find((option) => option.kind === 'allow_once');
-  if (allowOnce) return { outcome: 'selected', optionId: allowOnce.optionId };
-  // Match the TUI's queue drain: never turn a mode toggle into a lasting grant.
-  // A new request with no AllowOnce remains interactive; an already queued one is cancelled.
-  return args.pending ? { outcome: 'cancelled' } : undefined;
-}
 
 const VersionOneSchema = z.object({ version: z.literal(1) });
 const GoalActionSchema = z.enum(['set', 'pause', 'resume', 'clear']);
@@ -91,6 +58,25 @@ const LodyCapabilitiesSchema = z
     promptSuggestions: VersionOneSchema.optional().catch(undefined),
   })
   .partial();
+
+/** Exhaustive mapping from V2 reverse-DNS `ai.lody/*` capability keys to legacy `lody.*` keys. */
+const V2_TO_LEGACY_CAPABILITY_KEYS: readonly (readonly [string, string])[] = [
+  ['ai.lody/session_title', 'sessionTitle'],
+  ['ai.lody/subagent_events', 'subagentEvents'],
+  ['ai.lody/usage', 'usage'],
+  ['ai.lody/rate_limits', 'rateLimits'],
+  ['ai.lody/fork_at_turn', 'forkAtTurn'],
+  ['ai.lody/steering', 'steering'],
+  ['ai.lody/tasks', 'tasks'],
+  ['ai.lody/subagents', 'subagents'],
+  ['ai.lody/goal', 'goal'],
+  ['ai.lody/compaction', 'compaction'],
+  ['ai.lody/session_history', 'sessionHistory'],
+  ['ai.lody/session_archive', 'sessionArchive'],
+  ['ai.lody/worktree_project', 'worktreeProject'],
+  ['ai.lody/session_activity', 'sessionActivity'],
+  ['ai.lody/prompt_suggestions', 'promptSuggestions'],
+];
 
 const SessionActivityUpdateSchema = z.object({
   version: z.literal(1),
@@ -171,30 +157,12 @@ export function parseLodyExtensionCapabilities(
     typeof meta.lody === 'object' && meta.lody !== null && !Array.isArray(meta.lody)
       ? (meta.lody as Record<string, unknown>)
       : {};
-  const merged: Record<string, unknown> = {
-    ...legacyLody,
-    ...(meta['ai.lody/session_title'] !== undefined
-      ? { sessionTitle: meta['ai.lody/session_title'] }
-      : {}),
-    ...(meta['ai.lody/subagent_events'] !== undefined
-      ? { subagentEvents: meta['ai.lody/subagent_events'] }
-      : {}),
-    ...(meta['ai.lody/usage'] !== undefined ? { usage: meta['ai.lody/usage'] } : {}),
-    ...(meta['ai.lody/rate_limits'] !== undefined
-      ? { rateLimits: meta['ai.lody/rate_limits'] }
-      : {}),
-    ...(meta['ai.lody/fork_at_turn'] !== undefined
-      ? { forkAtTurn: meta['ai.lody/fork_at_turn'] }
-      : {}),
-    ...(meta['ai.lody/goal'] !== undefined ? { goal: meta['ai.lody/goal'] } : {}),
-    ...(meta['ai.lody/session_archive'] !== undefined
-      ? { sessionArchive: meta['ai.lody/session_archive'] }
-      : {}),
-    ...(meta['ai.lody/worktree_project'] !== undefined
-      ? { worktreeProject: meta['ai.lody/worktree_project'] }
-      : {}),
-    ...(meta['ai.lody/subagents'] !== undefined ? { subagents: meta['ai.lody/subagents'] } : {}),
-  };
+  const merged: Record<string, unknown> = { ...legacyLody };
+  for (const [v2Key, legacyKey] of V2_TO_LEGACY_CAPABILITY_KEYS) {
+    if (meta[v2Key] !== undefined) {
+      merged[legacyKey] = meta[v2Key];
+    }
+  }
   const parsed = LodyCapabilitiesSchema.safeParse(merged);
   return parsed.success ? parsed.data : {};
 }
@@ -210,10 +178,13 @@ const UsageScopeIdSchema = z.string().min(1).max(MAX_USAGE_SCOPE_ID_LENGTH);
 // A scoped update is cumulative only within its scope, so each scope gets its own
 // accounting identity. Unscoped adapters retain their session-lifetime identity.
 function parseUsageScopeId(params: Record<string, unknown>): string | null {
-  const scoped = z
-    .object({ _meta: z.object({ lody: z.object({ usageScopeId: UsageScopeIdSchema }) }) })
-    .safeParse(params);
-  return scoped.success ? scoped.data._meta.lody.usageScopeId : null;
+  const meta =
+    typeof params._meta === 'object' && params._meta !== null && !Array.isArray(params._meta)
+      ? (params._meta as Record<string, unknown>)
+      : undefined;
+  const raw = readLodyExtensionMeta(meta, 'usage_scope_id', 'usageScopeId');
+  const parsed = UsageScopeIdSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 export function parseLodyExtensionMessage(args: {

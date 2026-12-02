@@ -168,10 +168,15 @@ for (const file of await listTrackedSources()) {
   const isDomain = file.startsWith('packages/shared/src/agent-domain/');
   const isRuntime = file.startsWith('apps/cli/src/agent/runtime/');
   const isDrivers = file.startsWith('apps/cli/src/agent/drivers/');
+  const isV1Driver = file.startsWith('apps/cli/src/agent/drivers/v1/');
   const isV2Driver = file.startsWith('apps/cli/src/agent/drivers/v2/');
 
   const needsFullScan =
-    isDomain || isRuntime || isV2Driver || text.includes('@agentclientprotocol/sdk');
+    isDomain ||
+    isRuntime ||
+    isV1Driver ||
+    isV2Driver ||
+    text.includes('@agentclientprotocol/sdk');
   if (!needsFullScan) continue;
 
   const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
@@ -193,6 +198,12 @@ for (const file of await listTrackedSources()) {
     if (isRuntime && (isAcpSdk || isLodyExt)) {
       violations.push(
         `${file}:${line} L3 agent runtime must stay wire-SDK-free (forbidden import '${specifier}')`
+      );
+    }
+
+    if (isV1Driver && specifier === '@agentclientprotocol/sdk') {
+      violations.push(
+        `${file}:${line} V1 driver must import '@agentclientprotocol/sdk/unstable' instead of root '@agentclientprotocol/sdk'`
       );
     }
 

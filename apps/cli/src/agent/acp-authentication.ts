@@ -5,10 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-import * as acp from '@agentclientprotocol/sdk';
-import type * as acpUnstable from '@agentclientprotocol/sdk/unstable';
+import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { AuthMethod } from '@agentclientprotocol/sdk';
+import type { AuthMethod } from '@agentclientprotocol/sdk/unstable';
 import { negotiateWireDriverOnStream } from './drivers/negotiate-connection';
 import { mapV2AuthMethod } from './drivers/v2/v2-event-mapper';
 import { z } from 'zod';
@@ -1272,7 +1271,7 @@ export class AcpAuthenticationManager {
               const handleAuthElicitation = async (
                 params: unknown,
                 signal?: AbortSignal
-              ): Promise<v2.CreateElicitationResponse & acpUnstable.CreateElicitationResponse> => {
+              ): Promise<v2.CreateElicitationResponse & acp.CreateElicitationResponse> => {
                 if (signal?.aborted) {
                   return { action: 'cancel' };
                 }
@@ -1376,21 +1375,21 @@ export class AcpAuthenticationManager {
                 createStdoutReadableStream(child.stdout)
               );
 
+              let onAbort: (() => void) | undefined;
               const abortPromise = new Promise<never>((_resolve, reject) => {
                 if (running.abortController.signal.aborted) {
                   reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
                   return;
                 }
-                running.abortController.signal.addEventListener(
-                  'abort',
-                  () => reject(new DOMException('ACP authentication was cancelled', 'AbortError')),
-                  { once: true }
-                );
+                onAbort = () =>
+                  reject(new DOMException('ACP authentication was cancelled', 'AbortError'));
+                running.abortController.signal.addEventListener('abort', onAbort, { once: true });
               });
 
               const runProtocolAuth = async (): Promise<void> => {
                 const handshake = await negotiateWireDriverOnStream({
                   target: stream,
+                  signal: running.abortController.signal,
                   v2InitRequest: {
                     protocolVersion: 2,
                     info: { name: 'lody', title: 'Lody', version: '2.0.0' },
@@ -1423,7 +1422,7 @@ export class AcpAuthenticationManager {
                   v1Callbacks: {
                     sessionUpdate: async () => {},
                     requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-                    createElicitation: (params) => handleAuthElicitation(params),
+                    createElicitation: (params, signal) => handleAuthElicitation(params, signal),
                   },
                 }).catch(() => {
                   throw new Error(
@@ -1527,16 +1526,14 @@ export class AcpAuthenticationManager {
                       `${options.agentType} no longer advertises authentication method ${methodId}`
                     );
                   }
+                  const sendOpts = {
+                    cancellationSignal: running.abortController.signal,
+                    stopWaitingOnCancel: true,
+                  };
                   const executeLogin =
                     handshake.protocolVersion === 2
-                      ? handshake.connection.loginAuth(
-                          { methodId },
-                          {
-                            cancellationSignal: running.abortController.signal,
-                            stopWaitingOnCancel: true,
-                          }
-                        )
-                      : handshake.connection.authenticate({ methodId });
+                      ? handshake.connection.loginAuth({ methodId }, sendOpts)
+                      : handshake.connection.authenticate({ methodId }, sendOpts);
                   await executeLogin.catch(() => {
                     throw new Error(
                       interactionError ??
@@ -1551,7 +1548,13 @@ export class AcpAuthenticationManager {
                 }
               };
 
-              await Promise.race([runProtocolAuth(), abortPromise, startupMonitor.abortPromise]);
+              try {
+                await Promise.race([runProtocolAuth(), abortPromise, startupMonitor.abortPromise]);
+              } finally {
+                if (onAbort) {
+                  running.abortController.signal.removeEventListener('abort', onAbort);
+                }
+              }
             } catch (error) {
               operationFailed = true;
               operationError = error;

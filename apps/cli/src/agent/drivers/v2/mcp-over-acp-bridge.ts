@@ -9,6 +9,7 @@
 
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
+import { isPlainRecord } from '../shared/wire-codecs';
 import type { V2WireConnection } from './v2-driver';
 
 export type LodyMcpHttpSessionContext = Parameters<typeof buildLodyMcpHttpHeaders>[1];
@@ -24,35 +25,85 @@ export interface McpOverAcpHttpBridgeOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
 const isMcpClientInfo = (value: unknown): value is v2.McpClientInfo =>
-  isRecord(value) && typeof value.name === 'string' && typeof value.version === 'string';
+  isPlainRecord(value) && typeof value.name === 'string' && typeof value.version === 'string';
 
-const parseSseMessages = (body: string): Record<string, unknown>[] => {
-  const messages: Record<string, unknown>[] = [];
-  const blocks = body.split(/\r?\n\r?\n/u);
-  for (const block of blocks) {
-    const dataLines: string[] = [];
-    for (const line of block.split(/\r?\n/u)) {
-      if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length === 0) continue;
-    const rawJson = dataLines.join('\n').trim();
-    if (!rawJson) continue;
-    try {
-      const parsed: unknown = JSON.parse(rawJson);
-      if (isRecord(parsed)) {
-        messages.push(parsed);
-      }
-    } catch {
-      /** Ignore malformed non-JSON SSE keepalive frames. */
+const parseSseBlock = (block: string): Record<string, unknown> | null => {
+  const dataLines: string[] = [];
+  for (const line of block.split(/\r?\n/u)) {
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
     }
   }
-  return messages;
+  if (dataLines.length === 0) return null;
+  const rawJson = dataLines.join('\n').trim();
+  if (!rawJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Stream SSE frames incrementally so progress notifications dispatch before HTTP EOF. */
+const readSseResponseStream = async (
+  response: Response,
+  ctx: v2.McpOperationContext
+): Promise<Record<string, unknown> | undefined> => {
+  let finalMessage: Record<string, unknown> | undefined;
+
+  const handleFrame = async (frame: Record<string, unknown>) => {
+    if (typeof frame.method === 'string' && !('id' in frame)) {
+      await ctx.notify(frame.method, isPlainRecord(frame.params) ? frame.params : undefined);
+    } else if ('result' in frame || 'error' in frame) {
+      finalMessage = frame;
+    }
+  };
+
+  if (!response.body) {
+    const rawText = await response.text();
+    for (const block of rawText.split(/\r?\n\r?\n/u)) {
+      const frame = parseSseBlock(block);
+      if (frame) await handleFrame(frame);
+    }
+    return finalMessage;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      ctx.signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const parts = buffer.split(/\r?\n\r?\n/u);
+        buffer = parts.pop() ?? '';
+        for (const block of parts) {
+          const frame = parseSseBlock(block);
+          if (frame) await handleFrame(frame);
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          const frame = parseSseBlock(buffer);
+          if (frame) await handleFrame(frame);
+        }
+        break;
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      /** Stream may already be closed. */
+    }
+    reader.releaseLock();
+  }
+  return finalMessage;
 };
 
 /**
@@ -108,21 +159,12 @@ export const forwardMcpOperationToHttpHost = async (
   }
 
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-  const rawText = await response.text();
-
   let finalMessage: Record<string, unknown> | undefined;
   if (contentType.includes('text/event-stream')) {
-    const frames = parseSseMessages(rawText);
-    for (const frame of frames) {
-      if (typeof frame.method === 'string' && !('id' in frame)) {
-        await ctx.notify(frame.method, isRecord(frame.params) ? frame.params : undefined);
-      } else if ('result' in frame || 'error' in frame) {
-        finalMessage = frame;
-      }
-    }
+    finalMessage = await readSseResponseStream(response, ctx);
   } else {
-    const parsed: unknown = JSON.parse(rawText);
-    if (isRecord(parsed)) {
+    const parsed: unknown = JSON.parse(await response.text());
+    if (isPlainRecord(parsed)) {
       finalMessage = parsed;
     }
   }
@@ -131,7 +173,7 @@ export const forwardMcpOperationToHttpHost = async (
     throw new Error('Out-of-process MCP HTTP host returned no JSON-RPC outcome');
   }
 
-  if ('error' in finalMessage && isRecord(finalMessage.error)) {
+  if ('error' in finalMessage && isPlainRecord(finalMessage.error)) {
     const code = typeof finalMessage.error.code === 'number' ? finalMessage.error.code : -32603;
     const message =
       typeof finalMessage.error.message === 'string'

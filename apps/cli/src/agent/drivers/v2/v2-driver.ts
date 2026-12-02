@@ -12,6 +12,7 @@
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SendRequestOptions } from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { WireConnectionHandle } from '../protocol-driver';
+import { closeWireTarget, isPlainRecord } from '../shared/wire-codecs';
 
 export type V2ConnectTarget = v2.Stream | v2.AgentApp;
 
@@ -27,7 +28,6 @@ export interface V2ClientHostCallbacks {
     signal: AbortSignal
   ): Promise<v2.CreateElicitationResponse>;
   completeElicitation?(params: v2.CompleteElicitationNotification): Promise<void>;
-  authStatusUpdate?(params: v2.AuthStatusUpdateNotification): Promise<void>;
   mcpMessageRequest?(
     params: v2.MessageMcpRequest,
     signal: AbortSignal
@@ -84,10 +84,6 @@ export interface V2WireConnection extends WireConnectionHandle {
     params: v2.UnarchiveSessionRequest,
     options?: SendRequestOptions
   ): Promise<v2.UnarchiveSessionResponse>;
-  getSessionStatus(
-    params: v2.SessionStatusRequest,
-    options?: SendRequestOptions
-  ): Promise<v2.SessionStatusResponse>;
   getSessionOptions(
     params: v2.SessionOptionsRequest,
     options?: SendRequestOptions
@@ -110,10 +106,6 @@ export interface V2WireConnection extends WireConnectionHandle {
     params: v2.CancelTerminalRequest,
     options?: SendRequestOptions
   ): Promise<v2.CancelTerminalResponse>;
-  getAuthStatus(
-    params?: v2.AuthStatusRequest,
-    options?: SendRequestOptions
-  ): Promise<v2.AuthStatusResponse>;
   loginAuth(
     params: v2.LoginAuthRequest,
     options?: SendRequestOptions
@@ -122,18 +114,6 @@ export interface V2WireConnection extends WireConnectionHandle {
     params?: v2.LogoutAuthRequest,
     options?: SendRequestOptions
   ): Promise<v2.LogoutAuthResponse>;
-  listProviders(
-    params?: v2.ListProvidersRequest,
-    options?: SendRequestOptions
-  ): Promise<v2.ListProvidersResponse>;
-  setProvider(
-    params: v2.SetProviderRequest,
-    options?: SendRequestOptions
-  ): Promise<v2.SetProviderResponse>;
-  disableProvider(
-    params: v2.DisableProviderRequest,
-    options?: SendRequestOptions
-  ): Promise<v2.DisableProviderResponse>;
   registerMcpServer(options: v2.McpServerOptions): v2.McpServerRegistration;
 }
 
@@ -142,10 +122,7 @@ export type V2WireConnector = (
   callbacks: V2ClientHostCallbacks
 ) => V2WireConnection;
 
-const asRecord = (value: unknown): Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+const asRecord = (value: unknown): Record<string, unknown> => (isPlainRecord(value) ? value : {});
 
 /**
  * Connect an ACP v2 client over `target` (`Stream` or in-process `AgentApp`) using
@@ -155,11 +132,6 @@ export const connectV2WireDriver: V2WireConnector = (
   target: V2ConnectTarget,
   callbacks: V2ClientHostCallbacks
 ): V2WireConnection => {
-  /**
-   * Per ACP v2 `ClientApp.onNotification` contract, async `session/update` handlers
-   * are dispatched concurrently by the connection; chain onto `updateChain` so updates
-   * apply strictly in receive order.
-   */
   let updateChain: Promise<void> = Promise.resolve();
   const mcpOverAcpProvider = new v2.McpOverAcpProvider();
   const mcpRegistrations: v2.McpServerRegistration[] = [];
@@ -196,23 +168,14 @@ export const connectV2WireDriver: V2WireConnector = (
 
   if (callbacks.completeElicitation) {
     const handler = callbacks.completeElicitation;
-    app = app.onNotification(v2.methods.client.elicitation.complete, async ({ params }) => {
-      await handler(params);
-    });
-  }
-
-  if (callbacks.authStatusUpdate) {
-    const handler = callbacks.authStatusUpdate;
-    app = app.onNotification(v2.methods.client.auth.statusUpdate, async ({ params }) => {
-      await handler(params);
-    });
+    app = app.onNotification(v2.methods.client.elicitation.complete, ({ params }) =>
+      handler(params)
+    );
   }
 
   if (callbacks.onExtensionRequest) {
     const handler = callbacks.onExtensionRequest;
-    app = app.onRequest('*', async ({ method, params }) => {
-      return await handler(method, asRecord(params));
-    });
+    app = app.onRequest('*', ({ method, params }) => handler(method, asRecord(params)));
   }
 
   if (callbacks.onExtensionNotification || callbacks.mcpMessageNotification) {
@@ -229,8 +192,7 @@ export const connectV2WireDriver: V2WireConnector = (
     });
   }
 
-  const conn: v2.ClientConnection =
-    'readable' in target && 'writable' in target ? app.connect(target) : app.connect(target);
+  const conn: v2.ClientConnection = app.connect(target as v2.Stream);
 
   const sendCustomRequest = <Response = unknown, Params = unknown>(
     method: string,
@@ -254,10 +216,7 @@ export const connectV2WireDriver: V2WireConnector = (
       for (const reg of mcpRegistrations.splice(0)) {
         void reg.dispose().catch(() => {});
       }
-      conn.close(error);
-      if ('writable' in target && target.writable && !target.writable.locked) {
-        void target.writable.close().catch(() => {});
-      }
+      closeWireTarget(conn, target, error);
     },
     rawRequest: <Response = unknown, Params = unknown>(
       method: string,
@@ -296,8 +255,6 @@ export const connectV2WireDriver: V2WireConnector = (
       conn.agent.request(v2.methods.agent.session.archive, params, options),
     unarchiveSession: (params, options) =>
       conn.agent.request(v2.methods.agent.session.unarchive, params, options),
-    getSessionStatus: (params, options) =>
-      conn.agent.request(v2.methods.agent.session.status, params, options),
     getSessionOptions: (params, options) =>
       conn.agent.request(v2.methods.agent.session.options, params, options),
     setSessionTitle: (params, options) =>
@@ -311,18 +268,10 @@ export const connectV2WireDriver: V2WireConnector = (
       conn.agent.request(v2.methods.agent.toolCall.cancel, params, options),
     cancelTerminal: (params, options) =>
       conn.agent.request(v2.methods.agent.terminal.cancel, params, options),
-    getAuthStatus: (params = {}, options) =>
-      conn.agent.request(v2.methods.agent.auth.status, params, options),
     loginAuth: (params, options) =>
       conn.agent.request(v2.methods.agent.auth.login, params, options),
     logoutAuth: (params = {}, options) =>
       conn.agent.request(v2.methods.agent.auth.logout, params, options),
-    listProviders: (params = {}, options) =>
-      conn.agent.request(v2.methods.agent.providers.list, params, options),
-    setProvider: (params, options) =>
-      conn.agent.request(v2.methods.agent.providers.set, params, options),
-    disableProvider: (params, options) =>
-      conn.agent.request(v2.methods.agent.providers.disable, params, options),
     registerMcpServer: (options) => {
       const registration = mcpOverAcpProvider.registerServer(conn.agent, options);
       mcpRegistrations.push(registration);

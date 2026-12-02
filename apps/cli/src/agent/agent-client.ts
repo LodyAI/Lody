@@ -46,7 +46,9 @@ import {
   ACP_NEW_SESSION_TIMEOUT_MS as DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS,
 } from '@lody/shared';
 import {
+  asAgentWireSessionId,
   childSessionScope,
+  resolveForkCursorId,
   rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
@@ -92,11 +94,8 @@ import {
 } from './acknowledged-steer';
 import type { SessionMcpCatalogSelector, SessionMcpMount } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
-import {
-  getBuiltinToolPermissionOutcome,
-  parseLodyExtensionCapabilities,
-  parseLodyExtensionMessage,
-} from './lody-acp-extension';
+import { isAntigravityServer } from './antigravity-background';
+import { parseLodyExtensionCapabilities, parseLodyExtensionMessage } from './lody-acp-extension';
 import {
   buildGoalPromptMeta,
   buildGoalSlashCommandText,
@@ -110,9 +109,11 @@ import {
   encodeSessionSetupExtensionMeta,
   resolveAuthoritativeSessionTitle,
 } from './drivers/extensions/lody-meta-codec';
-import { queryRateLimitsViaWire } from './drivers/extensions/rate-limits-port';
-import { normalizeLodySessionUsageUpdate } from './drivers/extensions/usage-ledger-port';
-import { negotiateWireDriverOnStream } from './drivers/negotiate-connection';
+import { queryRateLimitsViaWire } from './drivers/extensions/lody-extension-ports';
+import {
+  negotiateWireDriverOnStream,
+  type ProtocolVersionCacheStore,
+} from './drivers/negotiate-connection';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {
   connectV1WireDriver,
@@ -123,10 +124,14 @@ import { assembleV1SessionPorts } from './drivers/v1/v1-ports';
 import {
   V1CodexRetryTracker,
   buildV1LegacyQuestionCompatMeta,
+  getBuiltinToolPermissionOutcome,
   getV1DevinClientCapabilitiesMeta,
   getV1GrokClientIdentifier,
   normalizeV1AntigravityToolNotification,
+  prefersV1ResumeOverLoad,
+  resolveDefaultTerminalCapabilityEnabled,
   shouldDropV1DevinSubagentInternalUpdate,
+  usesLegacyV1ProtocolSetMode,
 } from './drivers/v1/quirks/v1-provider-quirks';
 import {
   upliftV1ContentBlock,
@@ -148,9 +153,11 @@ import {
   mapV2PermissionRequest,
   mapV2SessionNotification,
   mapV2StateUpdateToSnapshot,
+} from './drivers/v2/v2-event-mapper';
+import {
   projectV2NotificationToLegacyNotifications,
   toLegacyConfigOptions,
-} from './drivers/v2/v2-event-mapper';
+} from './drivers/v2/v2-legacy-compat';
 import {
   assembleV2SessionPorts,
   encodeInitialConfigOptionsForV2,
@@ -158,18 +165,10 @@ import {
 } from './drivers/v2/v2-ports';
 import { registerOutOfProcessLodyMcpOverAcp } from './drivers/v2/mcp-over-acp-bridge';
 import {
-  prefersV1ResumeOverLoad,
-  resolveDefaultTerminalCapabilityEnabled,
-  shouldResolveRealpathSessionCwd,
-  usesLegacyV1ProtocolSetMode,
-} from './profiles/provider-profiles';
-import {
   AgentPromptRejectedBeforeInsertError,
   AgentPromptTransportAmbiguousError,
   AgentSessionRuntimeLegacy,
 } from './runtime/legacy-facade';
-import type { ProtocolVersionCacheStore } from './runtime/negotiator';
-import { z } from 'zod';
 
 export { AcpTimeoutError } from './runtime/legacy-facade';
 
@@ -272,16 +271,6 @@ export type AcpStartupTimeoutOptions = {
   loadSessionTimeoutMs?: number;
   resumeSessionTimeoutMs?: number;
 };
-
-const LodyGoalSnapshotSchema = z.object({
-  objective: z.string(),
-  status: z.enum(['active', 'paused', 'blocked', 'limited', 'complete']),
-  tokenBudget: z.number().nullable().optional(),
-  tokensUsed: z.number().optional(),
-  timeUsedSeconds: z.number().optional(),
-  createdAtEpochSeconds: z.number().nonnegative().optional(),
-  updatedAtEpochSeconds: z.number().nonnegative().optional(),
-});
 
 export type AgentSessionWarning = {
   message: string;
@@ -528,7 +517,6 @@ export class AgentClient {
   private ports: AgentSessionPorts | null = null;
   private negotiatedCapabilities: NegotiatedAgentCapabilities | null = null;
   private readonly codexRetryTracker: V1CodexRetryTracker;
-  private lastSessionUpdateAtMs = Date.now();
   logger: Logger;
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
@@ -558,7 +546,6 @@ export class AgentClient {
   private readonly steerApplicationWaiters = new Map<string, SteerApplicationWaiter>();
   private steerApplicationBarrier: Promise<void> | null = null;
   private activePromptCompletion: ActivePromptCompletion | null = null;
-  private lastSubmissionOutcomeValue: SubmissionOutcome | undefined = undefined;
   private readonly pendingPrompts = new Set<Promise<unknown>>();
   private sessionWorkdir: string | null = null;
   private agentMcpCapabilities: acp.McpCapabilities | undefined;
@@ -629,11 +616,6 @@ export class AgentClient {
   /** Uplifted `NegotiatedAgentCapabilities` from handshake negotiation. */
   getNegotiatedCapabilities(): NegotiatedAgentCapabilities | null {
     return this.negotiatedCapabilities;
-  }
-
-  /** Latest `SubmissionOutcome` receipt recorded for the most recent `prompt` invocation. */
-  getLastSubmissionOutcome(): SubmissionOutcome | undefined {
-    return this.lastSubmissionOutcomeValue;
   }
 
   /** Access the underlying L3 `AgentSessionRuntimeLegacy` facade. */
@@ -810,32 +792,29 @@ export class AgentClient {
    * forms (e.g. arbitrary MCP elicitations) are declined — we only advertise
    * form elicitation to re-enable AskUserQuestion.
    */
-  async unstable_createElicitation(
-    params: acp.CreateElicitationRequest
-  ): Promise<acp.CreateElicitationResponse> {
-    if (!this.isKnownSubagentInteraction(params._meta)) return { action: 'decline' };
+  private async bridgeAskUserQuestionElicitation(args: {
+    readonly params: unknown;
+    readonly sessionId: string;
+    readonly includeLegacyCompatMeta: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<acp.CreateElicitationResponse> {
+    if (args.signal?.aborted) return { action: 'cancel' };
     const elicitation = parseAskUserQuestionElicitationRequest(
-      params,
+      args.params as acp.CreateElicitationRequest,
       this.isAntigravityServer() ? 'antigravity' : undefined
     );
     if (!elicitation) {
       this.logger.debug(
-        `[${this.options.sessionId}] Declining unsupported elicitation (mode=${(params as { mode?: unknown }).mode})`
+        `[${this.options.sessionId}] Declining unsupported elicitation (mode=${(args.params as { mode?: unknown })?.mode})`
       );
       return { action: 'decline' };
     }
 
-    const sessionId = (params as { sessionId?: unknown }).sessionId;
-    if (typeof sessionId !== 'string') {
-      return { action: 'decline' };
-    }
-    this.ensureSessionMatch(sessionId as ACPSessionId);
-
-    const toolCallId =
-      typeof (params as { toolCallId?: unknown }).toolCallId === 'string'
-        ? ((params as { toolCallId?: string }).toolCallId as string)
-        : undefined;
     const requestId = randomUUID();
+    const toolCallId =
+      typeof (args.params as { toolCallId?: unknown })?.toolCallId === 'string'
+        ? ((args.params as { toolCallId?: string }).toolCallId as string)
+        : undefined;
     const firstQuestion = elicitation.meta.questions[0];
     const autoResolveAt =
       typeof elicitation.autoResolutionMs === 'number' &&
@@ -849,17 +828,15 @@ export class AgentClient {
       questions: elicitation.meta.questions,
       ...(autoResolveAtEpochSeconds !== undefined ? { autoResolveAtEpochSeconds } : {}),
     } satisfies LodyElicitationMeta;
-    const legacyQuestionMeta = buildV1LegacyQuestionCompatMeta(
-      this.options.agentConfig,
-      elicitation,
-      autoResolveAt
-    );
+    const legacyQuestionMeta = args.includeLegacyCompatMeta
+      ? buildV1LegacyQuestionCompatMeta(this.options.agentConfig, elicitation, autoResolveAt)
+      : {};
+
     const syntheticRequest: acp.RequestPermissionRequest = {
-      sessionId,
+      sessionId: (this.acpSessionId ?? args.sessionId) as acp.SessionId,
       toolCall: {
         toolCallId: toolCallId ?? requestId,
         title: firstQuestion?.question ?? 'Answer question',
-        // Mirrors how acp-extension-claude reports the AskUserQuestion tool call.
         kind: 'think',
         status: 'pending',
         rawInput: { questions: elicitation.meta.questions },
@@ -869,9 +846,8 @@ export class AgentClient {
         { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
       ],
       _meta: {
-        lody: {
-          elicitation: lodyElicitation,
-        },
+        ...(!args.includeLegacyCompatMeta ? { 'ai.lody/elicitation': lodyElicitation } : {}),
+        lody: { elicitation: lodyElicitation },
         ...legacyQuestionMeta,
       },
     };
@@ -879,8 +855,43 @@ export class AgentClient {
     this.logger.debug(
       `[${this.options.sessionId}] Bridging AskUserQuestion elicitation (toolCallId=${toolCallId ?? '<none>'}, questions=${elicitation.meta.questions.length})`
     );
-    const response = await this.options.onRequestPermission(requestId, syntheticRequest);
-    return buildAskUserQuestionElicitationResponse(elicitation, response);
+    const answerPromise = this.options
+      .onRequestPermission(requestId, syntheticRequest)
+      .then((res) => buildAskUserQuestionElicitationResponse(elicitation, res));
+
+    const signal = args.signal;
+    if (!signal) return await answerPromise;
+
+    let onAbort: (() => void) | undefined;
+    const abortRace = new Promise<acp.CreateElicitationResponse>((resolve) => {
+      if (signal.aborted) {
+        resolve({ action: 'cancel' });
+        return;
+      }
+      onAbort = () => resolve({ action: 'cancel' });
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([answerPromise, abortRace]);
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async unstable_createElicitation(
+    params: acp.CreateElicitationRequest,
+    signal?: AbortSignal
+  ): Promise<acp.CreateElicitationResponse> {
+    if (!this.isKnownSubagentInteraction(params._meta)) return { action: 'decline' };
+    const sessionId = (params as { sessionId?: unknown }).sessionId;
+    if (typeof sessionId !== 'string') return { action: 'decline' };
+    this.ensureSessionMatch(sessionId as ACPSessionId);
+    return await this.bridgeAskUserQuestionElicitation({
+      params,
+      sessionId,
+      includeLegacyCompatMeta: true,
+      signal,
+    });
   }
   async sessionUpdate(params: acp.SessionNotification) {
     const applicationBarrier = this.steerApplicationBarrier;
@@ -896,7 +907,6 @@ export class AgentClient {
       );
       return;
     }
-    this.lastSessionUpdateAtMs = Date.now();
 
     const rawUpdate = params.update as {
       readonly sessionUpdate: string;
@@ -1087,9 +1097,12 @@ export class AgentClient {
   private resolveV2SessionScope = (wireSessionId: string): SessionScope => {
     const parentId = this.childSessionParents.get(wireSessionId);
     if (parentId && parentId !== wireSessionId) {
-      return childSessionScope(this.resolveV2SessionScope(parentId), wireSessionId);
+      return childSessionScope(
+        this.resolveV2SessionScope(parentId),
+        asAgentWireSessionId(wireSessionId)
+      );
     }
-    return rootSessionScope(wireSessionId);
+    return rootSessionScope(asAgentWireSessionId(wireSessionId));
   };
 
   private isAcceptedV2SessionId(wireSessionId: string): boolean {
@@ -1197,7 +1210,6 @@ export class AgentClient {
       );
       return;
     }
-    this.lastSessionUpdateAtMs = Date.now();
 
     const isRootSession = this.acpSessionId === null || params.sessionId === this.acpSessionId;
     const update = asKnownV2(params.update);
@@ -1346,90 +1358,41 @@ export class AgentClient {
       ...(isRecord(params._meta) ? { _meta: params._meta } : {}),
     };
 
+    let onAbort: (() => void) | undefined;
     const abortRace = new Promise<v2.RequestPermissionResponse>((resolve) => {
       if (signal.aborted) {
         resolve({ outcome: { outcome: 'cancelled' } });
         return;
       }
-      signal.addEventListener('abort', () => resolve({ outcome: { outcome: 'cancelled' } }), {
-        once: true,
-      });
+      onAbort = () => resolve({ outcome: { outcome: 'cancelled' } });
+      signal.addEventListener('abort', onAbort, { once: true });
     });
 
-    const response = await Promise.race([
-      this.options.onRequestPermission(requestId, legacyRequest),
-      abortRace,
-    ]);
-    return response as v2.RequestPermissionResponse;
+    try {
+      const response = await Promise.race([
+        this.options.onRequestPermission(requestId, legacyRequest),
+        abortRace,
+      ]);
+      return response as v2.RequestPermissionResponse;
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async v2CreateElicitation(
     params: v2.CreateElicitationRequest,
     signal: AbortSignal
   ): Promise<v2.CreateElicitationResponse> {
-    if (signal.aborted) return { action: 'cancel' };
-    const elicitation = parseAskUserQuestionElicitationRequest(params as never);
-    if (!elicitation) {
-      return { action: 'decline' };
-    }
     const rawSessionId = (params as { sessionId?: unknown }).sessionId;
     if (typeof rawSessionId !== 'string' || !this.isAcceptedV2SessionId(rawSessionId)) {
       return { action: 'decline' };
     }
-    const requestId = randomUUID();
-    const toolCallId =
-      typeof (params as { toolCallId?: unknown }).toolCallId === 'string'
-        ? ((params as { toolCallId?: string }).toolCallId as string)
-        : undefined;
-    const firstQuestion = elicitation.meta.questions[0];
-    const autoResolveAt =
-      typeof elicitation.autoResolutionMs === 'number' &&
-      Number.isFinite(elicitation.autoResolutionMs)
-        ? getServerNow() + Math.max(0, elicitation.autoResolutionMs)
-        : undefined;
-    const autoResolveAtEpochSeconds =
-      autoResolveAt === undefined ? undefined : Math.floor(autoResolveAt / 1000);
-    const lodyElicitation = {
-      version: 1,
-      questions: elicitation.meta.questions,
-      ...(autoResolveAtEpochSeconds !== undefined ? { autoResolveAtEpochSeconds } : {}),
-    } satisfies LodyElicitationMeta;
-
-    const syntheticRequest: acp.RequestPermissionRequest = {
-      sessionId: (this.acpSessionId ?? rawSessionId) as acp.SessionId,
-      toolCall: {
-        toolCallId: toolCallId ?? requestId,
-        title: firstQuestion?.question ?? 'Answer question',
-        kind: 'think',
-        status: 'pending',
-        rawInput: { questions: elicitation.meta.questions },
-      },
-      options: [
-        { kind: 'allow_once', name: 'Submit answers', optionId: 'answer' },
-        { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
-      ],
-      _meta: {
-        'ai.lody/elicitation': lodyElicitation,
-        lody: { elicitation: lodyElicitation },
-      },
-    };
-
-    const abortRace = new Promise<v2.CreateElicitationResponse>((resolve) => {
-      if (signal.aborted) {
-        resolve({ action: 'cancel' });
-        return;
-      }
-      signal.addEventListener('abort', () => resolve({ action: 'cancel' }), { once: true });
-    });
-
-    const answerPromise = this.options
-      .onRequestPermission(requestId, syntheticRequest)
-      .then(
-        (res) =>
-          buildAskUserQuestionElicitationResponse(elicitation, res) as v2.CreateElicitationResponse
-      );
-
-    return await Promise.race([answerPromise, abortRace]);
+    return (await this.bridgeAskUserQuestionElicitation({
+      params,
+      sessionId: rawSessionId,
+      includeLegacyCompatMeta: false,
+      signal,
+    })) as v2.CreateElicitationResponse;
   }
 
   isCreated(): boolean {
@@ -1628,25 +1591,16 @@ export class AgentClient {
       );
     }
     const sessionId = this.acpSessionId;
-    const connection = this.connection;
-    if (!sessionId || !connection) {
+    const goalPort = this.ports?.goal;
+    if (!sessionId || !goalPort) {
       throw new Error('[ACP_GOAL_UNAVAILABLE] ACP session is not connected');
     }
-    const response = await connection.request<unknown, { sessionId: string; action: string }>(
-      LODY_EXTENSION_METHODS.sessionGoal,
-      { sessionId, action }
+    const result = await goalPort.sendStatusAction(
+      asAgentWireSessionId(sessionId),
+      action as Extract<SessionGoalAction, 'pause' | 'clear'>
     );
-    const parsed = z
-      .object({ goal: LodyGoalSnapshotSchema.nullable().optional() })
-      .safeParse(response);
-    if (!parsed.success) {
-      throw new Error(
-        `[ACP_GOAL_INVALID_RESPONSE] Agent returned an invalid goal control response: ${parsed.error.message}`
-      );
-    }
-    this.logger.debug(
-      `[${this.options.sessionId}] Goal ${action} applied (status=${parsed.data.goal?.status ?? 'none'})`
-    );
+    const goalStatus = (result as { goal?: { status?: string } | null }).goal?.status ?? 'none';
+    this.logger.debug(`[${this.options.sessionId}] Goal ${action} applied (status=${goalStatus})`);
   }
 
   /**
@@ -1774,7 +1728,6 @@ export class AgentClient {
           const snapshot = this.subagentSnapshots.get(childEvent.runId);
           if (!snapshot || ['completed', 'failed', 'cancelled'].includes(snapshot.state)) return;
         }
-        this.lastSessionUpdateAtMs = Date.now();
         this.options.onUpdateMessage({
           sessionId: childEvent.sessionId,
           update: { sessionUpdate: 'subagent_event', event: childEvent },
@@ -1782,10 +1735,7 @@ export class AgentClient {
         return;
       }
       case 'usage': {
-        this.options.onUsageUpdate?.(
-          normalizeLodySessionUsageUpdate(event.update),
-          event.accountingId
-        );
+        this.options.onUsageUpdate?.(event.update, event.accountingId);
         return;
       }
       case 'promptSuggestion':
@@ -1910,18 +1860,20 @@ export class AgentClient {
     const initialCommands = readSessionAvailableCommands(sessionResponse);
     this.availableCommands = initialCommands ?? this.availableCommands;
     if (initialCommands !== undefined) {
-      void this.sessionRuntime.ingestEvents([
-        {
-          kind: 'commands_updated',
-          scope: rootSessionScope(sessionResponse.sessionId),
-          commands: initialCommands.map(({ name, description, kind, inputHint }) => ({
-            kind: kind === 'skill' ? ('skill' as const) : ('command' as const),
-            name,
-            description: description ?? '',
-            ...(inputHint ? { inputHint } : {}),
-          })),
-        },
-      ]);
+      void this.sessionRuntime
+        .ingestEvents([
+          {
+            kind: 'commands_updated',
+            scope: rootSessionScope(asAgentWireSessionId(sessionResponse.sessionId)),
+            commands: initialCommands.map(({ name, description, kind, inputHint }) => ({
+              kind: kind === 'skill' ? ('skill' as const) : ('command' as const),
+              name,
+              description: description ?? '',
+              ...(inputHint ? { inputHint } : {}),
+            })),
+          },
+        ])
+        .catch(() => {});
     }
     this.currentModel = undefined;
     this.latestCapacityObservation = undefined;
@@ -2148,10 +2100,11 @@ export class AgentClient {
     let handshake: Awaited<ReturnType<typeof negotiateWireDriverOnStream>>;
     try {
       handshake = await this.sessionRuntime.runBounded(
-        () =>
+        (signal) =>
           withAbort(
             negotiateWireDriverOnStream({
               target: stream,
+              signal,
               reconnectStream: this.options.reconnectStream,
               v2InitRequest,
               v1InitRequest,
@@ -2165,7 +2118,7 @@ export class AgentClient {
               v1Callbacks: {
                 sessionUpdate: (params) => this.sessionUpdate(params),
                 requestPermission: (params) => this.requestPermission(params),
-                createElicitation: (params) => this.unstable_createElicitation(params),
+                createElicitation: (params, sig) => this.unstable_createElicitation(params, sig),
                 readTextFile: (params) => this.readTextFile!(params),
                 writeTextFile: (params) => this.writeTextFile!(params),
                 createTerminal: (params) => this.createTerminal!(params),
@@ -2203,9 +2156,9 @@ export class AgentClient {
       () => {
         if (this.connection === activeConnection) {
           this.markSubagentsDisconnected();
-          void this.sessionRuntime.abortActiveTurns(
-            new Error('ACP V2 connection closed during active turn')
-          );
+          void this.sessionRuntime
+            .abortActiveTurns(new Error('ACP V2 connection closed during active turn'))
+            .catch(() => {});
         }
       },
       { once: true }
@@ -2599,7 +2552,10 @@ export class AgentClient {
     );
     this.logger.debug(`ACP Session started: ${summarizeNewSessionResponse(sessionResponse)}`);
     this.logger.trace('ACP Session started (full response):', sessionResponse);
-    await this.sessionRuntime.setActiveWireSession(sessionResponse.sessionId, workdir);
+    await this.sessionRuntime.setActiveWireSession(
+      asAgentWireSessionId(sessionResponse.sessionId),
+      workdir
+    );
     this.applySessionResponseState(sessionResponse);
 
     const availableModesCount = sessionResponse.modes?.availableModes?.length ?? 0;
@@ -2633,20 +2589,7 @@ export class AgentClient {
   ): Promise<string | undefined> {
     if (!forkSessionTurnId) return undefined;
     const store = await this.sessionRuntime.getEntityStore();
-    const direct = store.cursorsById.get(forkSessionTurnId);
-    if (direct && direct.sessionId === sourceSessionId) return direct.cursorId;
-    for (const targetType of ['message', 'turn', 'tool_call'] as const) {
-      const matched = store.cursorIdByTargetKey.get(
-        `${sourceSessionId}:${targetType}:${forkSessionTurnId}`
-      );
-      if (matched) return matched;
-    }
-    for (const rec of store.cursorsById.values()) {
-      if (rec.sessionId === sourceSessionId && rec.targetId === forkSessionTurnId) {
-        return rec.cursorId;
-      }
-    }
-    return undefined;
+    return resolveForkCursorId(store, asAgentWireSessionId(sourceSessionId), forkSessionTurnId);
   }
 
   private async establishV2SessionAfterInit(args: {
@@ -2802,7 +2745,7 @@ export class AgentClient {
 
       const probeCommands = this.mapV2AvailableCommandsSummary(optionsRes.availableCommands ?? []);
       this.availableCommands = probeCommands;
-      const probeScope = rootSessionScope('__options_probe__');
+      const probeScope = rootSessionScope(asAgentWireSessionId('__options_probe__'));
       const probeEvents = [
         ...(optionsRes.configOptions !== undefined
           ? [
@@ -3095,13 +3038,14 @@ export class AgentClient {
       ...(rawResponseMeta ? { _meta: rawResponseMeta } : {}),
     };
 
-    await this.sessionRuntime.setActiveWireSession(establishedId, workdir);
+    const establishedWireId = asAgentWireSessionId(establishedId);
+    await this.sessionRuntime.setActiveWireSession(establishedWireId, workdir);
     const startupEvents = [
       ...(rawV2ConfigOptions !== undefined
         ? [
             {
               kind: 'config_options_updated' as const,
-              scope: rootSessionScope(establishedId),
+              scope: rootSessionScope(establishedWireId),
               configOptions: mapV2ConfigOptions(rawV2ConfigOptions),
             },
           ]
@@ -3110,7 +3054,7 @@ export class AgentClient {
         ? [
             {
               kind: 'commands_updated' as const,
-              scope: rootSessionScope(establishedId),
+              scope: rootSessionScope(establishedWireId),
               commands: mapV2AvailableCommands(rawV2Commands),
             },
           ]
@@ -3311,7 +3255,9 @@ export class AgentClient {
   adoptPreparedSession(sessionResponse: acp.NewSessionResponse): void {
     const previousWork = this.getNativeWork();
     this.availableCommands = undefined;
-    void this.sessionRuntime.setActiveWireSession(sessionResponse.sessionId, this.sessionWorkdir);
+    void this.sessionRuntime
+      .setActiveWireSession(asAgentWireSessionId(sessionResponse.sessionId), this.sessionWorkdir)
+      .catch(() => {});
     this.applySessionResponseState(sessionResponse);
     this.acpSessionId = sessionResponse.sessionId;
     const mount = this.preparedMcpMounts.get(sessionResponse);
@@ -3484,11 +3430,14 @@ export class AgentClient {
             )
           : error;
       });
-      const parsed = z.object({ outcome: z.enum(['injected', 'failed']) }).safeParse(response);
-      if (!parsed.success) {
+      const outcome =
+        response && typeof response === 'object'
+          ? (response as { outcome?: unknown }).outcome
+          : undefined;
+      if (outcome !== 'injected' && outcome !== 'failed') {
         throw new Error(`Agent returned an invalid acknowledged steer response for ${method}`);
       }
-      if (parsed.data.outcome === 'failed') {
+      if (outcome === 'failed') {
         throw new AgentSteerNotDeliveredError(
           `Agent reported that acknowledged steer ${steerId} was not applied`
         );
@@ -3546,11 +3495,13 @@ export class AgentClient {
       resolveRelease();
     };
 
+    const wireSessionId = asAgentWireSessionId(sessionId);
     const submitPromise = ports.prompt.submit({
-      sessionId,
+      sessionId: wireSessionId,
       content: domainBlocks,
       idempotencyKey: steerId,
       deliveryIntent: 'steer',
+      signal: options?.signal,
     });
     this.trackPendingExecution(submitPromise);
 
@@ -3559,7 +3510,7 @@ export class AgentClient {
         if (verdict.status === 'inserted') {
           if (verdict.messageId) {
             await this.sessionRuntime.acknowledgePromptEcho(
-              rootSessionScope(sessionId),
+              rootSessionScope(wireSessionId),
               verdict.messageId
             );
           }
@@ -3609,9 +3560,9 @@ export class AgentClient {
   }
 
   private isAntigravityServer(): boolean {
-    return shouldResolveRealpathSessionCwd({
+    return isAntigravityServer({
       agentConfig: this.options.agentConfig,
-      agentInfo: this.agentInfo,
+      agentInfo: this.agentInfo ? { name: this.agentInfo.name } : undefined,
     });
   }
 
@@ -3665,7 +3616,6 @@ export class AgentClient {
       onSubmissionOutcome?: (outcome: SubmissionOutcome) => void;
     }
   ) {
-    this.lastSubmissionOutcomeValue = undefined;
     if (this.v2Connection) {
       return await this.promptV2(sessionId, prompt, options);
     }
@@ -3825,27 +3775,29 @@ export class AgentClient {
       let abortListener: (() => void) | undefined;
       let trackedPromptCompletion: ActivePromptCompletion | undefined;
 
+      const wireSessionId = asAgentWireSessionId(sessionId);
       const runTurn = async (): Promise<acp.PromptResponse> => {
         try {
           const idleSnapshot = await this.sessionRuntime.runForegroundTurn({
-            scope: rootSessionScope(sessionId),
-            submit: () => {
+            scope: rootSessionScope(wireSessionId),
+            signal: abortSignal,
+            submit: (signal) => {
               const submitPromise = ports.prompt.submit({
-                sessionId,
+                sessionId: wireSessionId,
                 content: domainBlocks,
                 idempotencyKey,
                 deliveryIntent: 'prompt',
                 ...(promptMeta ? { meta: promptMeta } : {}),
+                signal,
               });
               this.trackPendingExecution(submitPromise);
               return submitPromise;
             },
             onOutcome: (outcome) => {
-              this.lastSubmissionOutcomeValue = outcome;
               options?.onSubmissionOutcome?.(outcome);
             },
           });
-          if (idleSnapshot.stopReason === 'error') {
+          if (idleSnapshot.state === 'idle' && idleSnapshot.stopReason === 'error') {
             const errMessage = idleSnapshot.error?.message ?? 'ACP V2 turn ended with error';
             const err = Object.assign(new Error(errMessage), {
               ...(idleSnapshot.error?.code !== undefined ? { code: idleSnapshot.error.code } : {}),
@@ -3853,7 +3805,9 @@ export class AgentClient {
             });
             throw err;
           }
-          const stopReason = (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason;
+          const stopReason = (
+            idleSnapshot.state === 'idle' ? (idleSnapshot.stopReason ?? 'end_turn') : 'end_turn'
+          ) as acp.StopReason;
           return { stopReason };
         } catch (error) {
           if (error instanceof AgentPromptRejectedBeforeInsertError) {
@@ -3861,10 +3815,10 @@ export class AgentClient {
               this.authenticationRequired = true;
               throw new AcpAuthenticationRequiredError(this.authMethods, { cause: error });
             }
-            throw Object.assign(new Error(error.reason), { code: error.code });
+            throw error;
           }
           if (error instanceof AgentPromptTransportAmbiguousError) {
-            throw error.cause ?? new Error(error.message);
+            throw error;
           }
           throw error;
         }
@@ -3907,6 +3861,9 @@ export class AgentClient {
 
   async cancel(sessionId: ACPSessionId) {
     this.ensureSessionMatch(sessionId);
+    if (this.ports) {
+      return await this.ports.cancel.cancelSession(asAgentWireSessionId(sessionId));
+    }
     return await this.connection?.cancel({ sessionId });
   }
 
@@ -3917,17 +3874,15 @@ export class AgentClient {
   }
 
   async closeDetachedSession(sessionId: ACPSessionId, timeoutMs: number = 5000): Promise<boolean> {
-    if (!this.supportsClose) {
+    const closeFn = this.ports
+      ? this.ports.lifecycle.closeSession
+      : this.connection
+        ? (wireSessionId: string) =>
+            this.connection!.closeSession({ sessionId: wireSessionId }).then(() => undefined)
+        : undefined;
+    if (!this.supportsClose || !closeFn) {
       this.logger.debug(
         `[${this.options.sessionId}] Skipping ACP session close: agent did not advertise session.close`
-      );
-      return false;
-    }
-
-    const closeSession = this.connection?.closeSession;
-    if (typeof closeSession !== 'function') {
-      this.logger.debug(
-        `[${this.options.sessionId}] Skipping ACP session close: SDK connection has no closeSession`
       );
       return false;
     }
@@ -3936,7 +3891,7 @@ export class AgentClient {
       `[${this.options.sessionId}] Closing ACP session (acpSessionId=${sessionId} timeoutMs=${timeoutMs})`
     );
     await this.sessionRuntime.runBounded(
-      () => closeSession.call(this.connection, { sessionId }),
+      (signal) => closeFn(asAgentWireSessionId(sessionId), signal),
       'connection.closeSession',
       timeoutMs,
       Math.min(timeoutMs, 1000)
@@ -3953,8 +3908,8 @@ export class AgentClient {
    */
   async deleteSession(sessionId: ACPSessionId, timeoutMs: number = 5000): Promise<boolean> {
     this.ensureSessionMatch(sessionId);
-    const connection = this.connection;
-    if (!this.supportsDelete || !connection) {
+    const deleteFn = this.ports?.lifecycle.deleteSession;
+    if (!this.supportsDelete || !deleteFn) {
       this.logger.debug(
         `[${this.options.sessionId}] Skipping ACP session delete: agent did not advertise session.delete`
       );
@@ -3964,7 +3919,7 @@ export class AgentClient {
       `[${this.options.sessionId}] Deleting ACP session (acpSessionId=${sessionId} timeoutMs=${timeoutMs})`
     );
     await this.sessionRuntime.runBounded(
-      () => connection.deleteSession({ sessionId }),
+      (signal) => deleteFn(asAgentWireSessionId(sessionId), signal),
       'connection.deleteSession',
       timeoutMs,
       Math.min(timeoutMs, 1000)
@@ -4005,7 +3960,7 @@ export class AgentClient {
         await this.sessionRuntime.ingestEvents([
           {
             kind: 'config_options_updated',
-            scope: rootSessionScope(sessionId),
+            scope: rootSessionScope(asAgentWireSessionId(sessionId)),
             configOptions: mapV2ConfigOptions(v2Result.configOptions),
           },
         ]);
@@ -4305,7 +4260,7 @@ export class AgentClient {
   async setSessionArchived(sessionId: ACPSessionId, archived: boolean): Promise<boolean> {
     if (!this.ports?.archive) return false;
     await this.ports.archive.setArchived({
-      sessionId,
+      sessionId: asAgentWireSessionId(sessionId),
       cwd: this.sessionWorkdir ?? process.cwd(),
       archived,
     });
@@ -4317,16 +4272,8 @@ export class AgentClient {
    */
   async setSessionTitle(sessionId: ACPSessionId, title: string): Promise<boolean> {
     if (!this.ports?.titleSync) return false;
-    await this.ports.titleSync.setTitle(sessionId, title);
+    await this.ports.titleSync.setTitle(asAgentWireSessionId(sessionId), title);
     return true;
-  }
-
-  /**
-   * Query session status via V2 `session/status` when advertised (`session.status`).
-   */
-  async getSessionStatus(sessionId: ACPSessionId) {
-    if (!this.ports?.statusQuery) return undefined;
-    return await this.ports.statusQuery.getStatus(sessionId);
   }
 
   private ensureSessionMatch(sessionId: ACPSessionId) {

@@ -1,15 +1,12 @@
 /**
  * Capability Ports and Negotiated Capabilities contracts.
  *
- * Assembled once after `initialize` by `assembleSessionPorts` using the 3-tier
- * routing priority:
+ * Drivers bind these ports once after `initialize` following strict priority:
  *   P1: ACP v2 Stable Baseline
  *   P2: ACP v2 Unstable / Draft (when advertised in `capabilities`)
  *   P3: `acp-extension-core` (`_lody/*` / `ai.lody/*`, when advertised in `_meta`)
  *
- * Upper business layers (`SessionExecutionService`, `acp-capabilities`, etc.)
- * invoke typed ports directly without checking protocol versions or raw capability
- * flags at call sites.
+ * Upper layers invoke typed ports directly without protocol-version branches.
  */
 
 import type { SessionGoalAction } from '../goal';
@@ -18,7 +15,6 @@ import type {
   AgentProtocolVersion,
   AgentWireSessionId,
   DomainAuthMethod,
-  DomainAuthStatusSnapshot,
   DomainAvailableCommand,
   DomainConfigOption,
   DomainContentBlock,
@@ -50,10 +46,7 @@ export type DomainSystemPromptInput =
   | { readonly mode: 'append'; readonly content: string }
   | { readonly mode: 'replace'; readonly content: string };
 
-/**
- * Protocol-neutral snapshot of capabilities negotiated during `initialize`.
- * Used exclusively by `assembleSessionPorts` and capability caching.
- */
+/** Protocol-neutral snapshot of capabilities negotiated during `initialize`. */
 export interface NegotiatedAgentCapabilities {
   readonly protocolVersion: AgentProtocolVersion;
   readonly agentInfo?: {
@@ -85,12 +78,9 @@ export interface NegotiatedAgentCapabilities {
     readonly optionsProbe: boolean;
     readonly archive: boolean;
     readonly setTitle: boolean;
-    readonly statusQuery: boolean;
     readonly skillCommands: boolean;
     readonly systemPromptReplace: boolean;
   };
-  readonly authStatus: boolean;
-  readonly llmProviders: boolean;
   readonly lodyExtensions: {
     readonly sessionConfigSeed: boolean;
     readonly sessionTitleAuto: boolean;
@@ -107,7 +97,6 @@ export interface NegotiatedAgentCapabilities {
       readonly version: 1;
       readonly query?: true;
     };
-    readonly mcpApps: boolean;
     readonly worktreeProject: boolean;
     readonly answerNotes: boolean;
     readonly usageLedger: boolean;
@@ -131,6 +120,7 @@ export interface CreateAgentSessionParams {
   readonly systemPrompt?: DomainSystemPromptInput;
   readonly worktreeProject?: Record<string, unknown>;
   readonly additionalDirectories?: readonly string[];
+  readonly signal?: AbortSignal;
 }
 
 /** Input parameters for resuming or replaying an existing upstream session. */
@@ -142,6 +132,7 @@ export interface ResumeAgentSessionParams {
   readonly initialConfigValues?: Readonly<Record<string, string | boolean>>;
   readonly systemPrompt?: DomainSystemPromptInput;
   readonly additionalDirectories?: readonly string[];
+  readonly signal?: AbortSignal;
 }
 
 /** Prompt or mid-turn steer payload submitted through `PromptSubmissionPort`. */
@@ -153,6 +144,7 @@ export interface AgentPromptSubmission {
   readonly expectedTurnId?: string;
   readonly goalControl?: Record<string, unknown>;
   readonly meta?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 /** Side-effect-free `session/options` probe port (P2). */
@@ -160,34 +152,24 @@ export interface ConfigOptionsDiscoveryPort {
   queryOptions(params: {
     readonly cwd: string;
     readonly configValues?: Readonly<Record<string, string | boolean>>;
+    readonly signal?: AbortSignal;
   }): Promise<{
     readonly configOptions: readonly DomainConfigOption[];
     readonly availableCommands?: readonly DomainAvailableCommand[];
   }>;
 }
 
-/** `auth/status` query & live subscription port (P2). */
-export interface AuthStatusPort {
-  getStatus(): Promise<DomainAuthStatusSnapshot>;
-}
-
-/** `providers/list`, `providers/set`, and `providers/disable` port (P2). */
-export interface LlmProviderRoutingPort {
-  listProviders(): Promise<readonly Record<string, unknown>[]>;
-  setProvider(providerId: string, config: Record<string, unknown>): Promise<void>;
-  disableProvider(providerId: string): Promise<void>;
-}
-
 /** Core session lifecycle port (`new`, `resume`, `close`, `delete`, `list`). */
 export interface SessionLifecyclePort {
   createSession(params: CreateAgentSessionParams): Promise<EstablishedAgentSession>;
   resumeSession?(params: ResumeAgentSessionParams): Promise<EstablishedAgentSession>;
-  closeSession?(sessionId: AgentWireSessionId): Promise<void>;
-  deleteSession?(sessionId: AgentWireSessionId): Promise<void>;
+  closeSession?(sessionId: AgentWireSessionId, signal?: AbortSignal): Promise<void>;
+  deleteSession?(sessionId: AgentWireSessionId, signal?: AbortSignal): Promise<void>;
   listSessions?(params?: {
     readonly cwd?: string;
     readonly cursor?: string;
     readonly archived?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<{
     readonly sessions: readonly {
       readonly sessionId: AgentWireSessionId;
@@ -212,13 +194,14 @@ export interface SessionConfigPort {
   setConfigOption(
     sessionId: AgentWireSessionId,
     configId: string,
-    value: string | boolean
+    value: string | boolean,
+    signal?: AbortSignal
   ): Promise<readonly DomainConfigOption[]>;
 }
 
 /** Fine-grained cancellation port covering foreground turns, child sessions, tool calls, and terminals. */
 export interface CancellationPort {
-  cancelSession(sessionId: AgentWireSessionId): Promise<void>;
+  cancelSession(sessionId: AgentWireSessionId, signal?: AbortSignal): Promise<void>;
   cancelToolCall?(sessionId: AgentWireSessionId, toolCallId: string): Promise<void>;
   cancelTerminal?(sessionId: AgentWireSessionId, terminalId: string): Promise<void>;
   cancelSubagent?(
@@ -236,6 +219,8 @@ export interface SessionForkPort {
     readonly cursorId?: string;
     readonly turnIndex?: number;
     readonly initialConfigValues?: Readonly<Record<string, string | boolean>>;
+    readonly additionalDirectories?: readonly string[];
+    readonly signal?: AbortSignal;
   }): Promise<EstablishedAgentSession>;
 }
 
@@ -255,11 +240,6 @@ export interface SessionTitleSyncPort {
   setTitle(sessionId: AgentWireSessionId, title: string): Promise<void>;
 }
 
-/** On-demand `session/status` inspection port (P2). */
-export interface SessionStatusQueryPort {
-  getStatus(sessionId: AgentWireSessionId): Promise<Record<string, unknown>>;
-}
-
 /** Lody Goal status-action port (`pause` / `clear` over `_lody/session/goal`, P3). */
 export interface GoalControlPort {
   readonly supportedActions: readonly SessionGoalAction[];
@@ -269,15 +249,9 @@ export interface GoalControlPort {
   ): Promise<Record<string, unknown>>;
 }
 
-/** Lody subscription quota / rate-limit query port (`_lody/rate_limits/get`, P3). */
+/** Lody subscription quota / rate-limit query port (`_lody/rate_limits/get`, P3). Present only when queryable. */
 export interface RateLimitsPort {
-  readonly canQuery: boolean;
-  queryRateLimits?(): Promise<unknown>;
-}
-
-/** Lody MCP Apps proxy port (`_lody/mcp_apps/*`, P3). */
-export interface McpAppsProxyPort {
-  callResource(method: string, params: Record<string, unknown>): Promise<unknown>;
+  queryRateLimits(): Promise<unknown>;
 }
 
 /**
@@ -291,13 +265,9 @@ export interface AgentSessionPorts {
   readonly config: SessionConfigPort;
   readonly cancel: CancellationPort;
   readonly discovery?: ConfigOptionsDiscoveryPort;
-  readonly authStatus?: AuthStatusPort;
-  readonly providers?: LlmProviderRoutingPort;
   readonly fork?: SessionForkPort;
   readonly archive?: SessionArchivePort;
   readonly titleSync?: SessionTitleSyncPort;
-  readonly statusQuery?: SessionStatusQueryPort;
   readonly goal?: GoalControlPort;
   readonly rateLimits?: RateLimitsPort;
-  readonly mcpApps?: McpAppsProxyPort;
 }

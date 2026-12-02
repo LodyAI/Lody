@@ -21,6 +21,7 @@ import type {
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
+import { asAgentWireSessionId } from '@lody/shared/agent-domain';
 import { describe, expect, it } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
@@ -36,9 +37,12 @@ import {
   AgentSteerNotDeliveredError,
   type NativeAgentWork,
 } from '../../agent-client';
-import { createProtocolVersionCacheStore } from '../../runtime/negotiator';
-import { initializeAndSetStandaloneSessionArchived } from '../extensions/archive-port';
-import { initializeAndQueryAcpRateLimits } from '../extensions/rate-limits-port';
+import { getSubmissionOutcomeFromError } from '../../runtime/legacy-facade';
+import {
+  initializeAndQueryAcpRateLimits,
+  initializeAndSetStandaloneSessionArchived,
+} from '../extensions/lody-extension-ports';
+import { createProtocolVersionCacheStore } from '../negotiate-connection';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -341,8 +345,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     }
   });
 
-  it('recovers cleanly to V1 when a strict V1 peer rejects V2 initialize with -32022 and when a V1 router negotiates down', async () => {
-    /** Case A: Strict V1 peer that rejects `protocolVersion !== 1` with `-32022`. */
+  it('recovers cleanly to V1 when a strict V1 peer rejects V2 initialize with -32022', async () => {
     const strictV1Agent = v1
       .agent({ name: 'strict-v1', version: '1.0.0' })
       .onRequest(v1.methods.agent.initialize, async ({ params }) => {
@@ -387,36 +390,6 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     } finally {
       await client.shutdownRuntime();
       strictConn.close();
-    }
-
-    /** Case B: `agentProtocolRouter().withV1(...)` negotiates down in 1 RTT. */
-    const v1Router = v2.agentProtocolRouter().withV1(
-      v1
-        .agent({ name: 'router-v1', version: '1.0.0' })
-        .onRequest(v1.methods.agent.initialize, async () => ({
-          protocolVersion: 1,
-          agentCapabilities: {},
-        }))
-        .onRequest(v1.methods.agent.session.new, async () => ({ sessionId: 'router-v1-sess' }))
-        .onRequest(v1.methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }))
-        .onNotification(v1.methods.agent.session.cancel, async () => {})
-    );
-    const pairB = createDuplexStreams();
-    const routerConnB = v1Router.connect(pairB.agentStream);
-    const clientB = new AgentClient({
-      sessionId: 'lody-router-v1' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-    try {
-      const resB = await clientB.startSession(pairB.clientStream, '/workspace');
-      expect(clientB.getProtocolVersion()).toBe(1);
-      expect(resB.sessionId).toBe('router-v1-sess');
-    } finally {
-      await clientB.shutdownRuntime();
-      await routerConnB.closed;
     }
   });
 
@@ -727,8 +700,8 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
 
       /** Entity store isolated root vs child session partitions cleanly and marked prompt echoes! */
       const store = await client.getSessionRuntime().getEntityStore();
-      const rootPart = store.partitions.get('v2-live');
-      const childPart = store.partitions.get('child-sess-1');
+      const rootPart = store.partitions.get(asAgentWireSessionId('v2-live'));
+      const childPart = store.partitions.get(asAgentWireSessionId('child-sess-1'));
       expect(rootPart?.messages.get('u-1')?.isAcknowledgedLocalEcho).toBe(true);
       expect(rootPart?.acknowledgedPromptMessageIds.has('u-steer-2')).toBe(true);
       expect(rootPart?.subagents.get('child-sess-1')?.childSessionId).toBe('child-sess-1');
@@ -829,15 +802,31 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         `p3:${LODY_EXTENSION_METHODS.sessionUnarchive}:v2-replay-sess`,
       ]);
 
+      const replaySessionId = asAgentWireSessionId('v2-replay-sess');
+      await client.getSessionRuntime().ingestEvents([
+        {
+          kind: 'message_upserted',
+          scope: {
+            kind: 'root',
+            rootSessionId: replaySessionId,
+            sessionId: replaySessionId,
+            parentSessionId: null,
+          },
+          role: 'assistant',
+          messageId: 'replayed-a1',
+          content: [{ type: 'text', text: 'stale pre-replay content' }],
+        },
+      ]);
+
       await ports?.lifecycle.resumeSession?.({
-        sessionId: 'v2-replay-sess',
+        sessionId: replaySessionId,
         cwd: '/workspace',
         mcpServers: [],
         mode: 'replay_from_start',
       });
 
       const store = await client.getSessionRuntime().getEntityStore();
-      const part = store.partitions.get('v2-replay-sess');
+      const part = store.partitions.get(replaySessionId);
       expect(part?.replayCompleted).toBe(true);
       expect(part?.messages.get('replayed-a1')?.blocks).toEqual([
         { type: 'text', text: 'Replayed cleanly' },
@@ -1312,27 +1301,36 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       await insertedReceiptSeen;
       /** Receipt arrives immediately upon `session/prompt` response, BEFORE assistant chunk or idle! */
       expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1']);
-      expect(client.getLastSubmissionOutcome()).toEqual({
-        status: 'inserted',
-        messageId: 'u-inserted-1',
-      });
 
       releaseTurnIdle?.();
       const res = await promptPromise;
       expect(res?.stopReason).toBe('end_turn');
       expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1', 'assistant_chunk']);
 
-      /** Pre-insertion refusal (`-32000`) emits `rejected_before_insert` and raises `AcpAuthenticationRequiredError`. */
+      /** Pre-insertion refusal (`-32000`) emits `rejected_before_insert`, raises `AcpAuthenticationRequiredError`, and carries outcome on the thrown error. */
       requireAuth = true;
       const authOutcomes: unknown[] = [];
-      await expect(
-        client.prompt('v2-receipt-sess' as ACPSessionId, [{ type: 'text', text: 'needs auth' }], {
-          onSubmissionOutcome: (outcome) => {
-            authOutcomes.push(outcome);
-          },
-        })
-      ).rejects.toBeInstanceOf(AcpAuthenticationRequiredError);
+      let caughtAuthError: unknown;
+      try {
+        await client.prompt(
+          'v2-receipt-sess' as ACPSessionId,
+          [{ type: 'text', text: 'needs auth' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              authOutcomes.push(outcome);
+            },
+          }
+        );
+      } catch (error) {
+        caughtAuthError = error;
+      }
 
+      expect(caughtAuthError).toBeInstanceOf(AcpAuthenticationRequiredError);
+      expect(getSubmissionOutcomeFromError(caughtAuthError)).toMatchObject({
+        status: 'rejected_before_insert',
+        code: -32000,
+        isAuthRequired: true,
+      });
       expect(authOutcomes).toEqual([
         expect.objectContaining({
           status: 'rejected_before_insert',

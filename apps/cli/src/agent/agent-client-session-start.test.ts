@@ -581,7 +581,8 @@ describe('AgentClient session startup', () => {
     expect(connectionMocks.initialize).toHaveBeenCalledWith(
       expect.objectContaining({
         _meta: { clientIdentifier: 'lody:session-grok' },
-      })
+      }),
+      expect.objectContaining({ stopWaitingOnCancel: true })
     );
     expect(connectionMocks.newSession).toHaveBeenCalledWith({
       cwd: '/workdir',
@@ -1168,7 +1169,10 @@ describe('AgentClient session startup', () => {
 
     client.adoptPreparedSession(prepared);
     await client.closeDetachedSession('acp-session-1' as never);
-    expect(connectionMocks.closeSession).toHaveBeenCalledWith({ sessionId: 'acp-session-1' });
+    expect(connectionMocks.closeSession).toHaveBeenCalledWith(
+      { sessionId: 'acp-session-1' },
+      expect.objectContaining({ stopWaitingOnCancel: true })
+    );
   });
 });
 

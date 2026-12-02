@@ -9,223 +9,50 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable';
 import { parseLodyMessagePhase, type AcpSessionNotification } from '@lody/shared';
 import {
+  asAgentWireSessionId,
   childSessionScope,
-  keepPatch,
-  patchFromOptional,
   patchFromWire,
   rootSessionScope,
-  setPatch,
   type AgentDomainEvent,
-  type DomainAuthMethod,
   type DomainAvailableCommand,
   type DomainConfigOption,
-  type DomainConfigSelectChoice,
   type DomainContentBlock,
   type DomainToolCallContentBlock,
   type DomainToolCallLocation,
   type NegotiatedAgentCapabilities,
 } from '@lody/shared/agent-domain';
 import type { LodyExtensionCapabilities, LodySessionActivityUpdate } from 'acp-extension-core';
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-
-/** Uplift a V1 `SessionConfigOption` into a canonical `DomainConfigOption`. */
-export const upliftV1ConfigOption = (option: acp.SessionConfigOption): DomainConfigOption => {
-  if (option.type === 'boolean') {
-    return {
-      configId: option.id,
-      name: option.name,
-      ...(option.description ? { description: option.description } : {}),
-      ...(option.category ? { category: option.category } : {}),
-      type: 'boolean',
-      currentValue: option.currentValue,
-      options: [],
-      ...(option._meta ? { meta: option._meta } : {}),
-    };
-  }
-
-  const flattened: DomainConfigSelectChoice[] = [];
-  for (const entry of option.options) {
-    if ('value' in entry) {
-      flattened.push({
-        value: entry.value,
-        name: entry.name,
-        ...(entry.description ? { description: entry.description } : {}),
-        ...(entry._meta ? { meta: entry._meta } : {}),
-      });
-    } else {
-      for (const child of entry.options) {
-        flattened.push({
-          value: child.value,
-          name: child.name,
-          ...(child.description ? { description: child.description } : {}),
-          groupId: entry.group,
-          groupName: entry.name,
-          ...(child._meta ? { meta: child._meta } : {}),
-        });
-      }
-    }
-  }
-
-  return {
-    configId: option.id,
-    name: option.name,
-    ...(option.description ? { description: option.description } : {}),
-    ...(option.category ? { category: option.category } : {}),
-    type: 'select',
-    currentValue: option.currentValue,
-    options: flattened,
-    ...(option._meta ? { meta: option._meta } : {}),
-  };
-};
+import {
+  encodeNonSkillContentBlockToWire,
+  isPlainRecord,
+  mapWireAuthMethod,
+  mapWireConfigOption,
+  mapWireContentBlock,
+  normalizeDomainToolKind,
+  normalizeDomainToolStatus,
+  projectLodyExtensionCapabilities,
+  type WireContentBlockLike,
+} from '../shared/wire-codecs';
 
 /** Uplift an array of V1 `SessionConfigOption`s. */
 export const upliftV1ConfigOptions = (
   options: readonly acp.SessionConfigOption[]
-): readonly DomainConfigOption[] => options.map(upliftV1ConfigOption);
-
-/** Uplift a V1 `AuthMethod` into a canonical `DomainAuthMethod`. */
-export const upliftV1AuthMethod = (method: acp.AuthMethod): DomainAuthMethod => {
-  const raw = method as Record<string, unknown>;
-  const type = typeof raw.type === 'string' ? raw.type : 'agent';
-  return {
-    id: method.id,
-    type,
-    name: method.name,
-    ...(method.description ? { description: method.description } : {}),
-    ...(Array.isArray(raw.args)
-      ? { args: raw.args.filter((a): a is string => typeof a === 'string') }
-      : {}),
-    ...(isRecord(method._meta) ? { meta: method._meta } : {}),
-  };
-};
+): readonly DomainConfigOption[] =>
+  options.map(mapWireConfigOption).filter((opt): opt is DomainConfigOption => opt !== null);
 
 /** Uplift a V1 `ContentBlock` into a canonical `DomainContentBlock`. */
-export const upliftV1ContentBlock = (block: acp.ContentBlock): DomainContentBlock => {
-  switch (block.type) {
-    case 'text':
-      return {
-        type: 'text',
-        text: block.text,
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
-      };
-    case 'image':
-      return {
-        type: 'image',
-        data: block.data,
-        mimeType: block.mimeType,
-        ...(block.uri !== undefined ? { uri: block.uri } : {}),
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
-      };
-    case 'audio':
-      return {
-        type: 'audio',
-        data: block.data,
-        mimeType: block.mimeType,
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
-      };
-    case 'resource_link':
-      return {
-        type: 'resource_link',
-        name: block.name,
-        uri: block.uri,
-        ...(block.title !== undefined ? { title: block.title } : {}),
-        ...(block.description !== undefined ? { description: block.description } : {}),
-        ...(block.mimeType !== undefined ? { mimeType: block.mimeType } : {}),
-        ...(block.size !== undefined ? { size: block.size } : {}),
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
-      };
-    case 'resource': {
-      const res = block.resource;
-      return {
-        type: 'resource',
-        resource:
-          'text' in res
-            ? {
-                kind: 'text',
-                uri: res.uri,
-                text: res.text,
-                ...(res.mimeType !== undefined ? { mimeType: res.mimeType } : {}),
-                ...(isRecord(res._meta) ? { meta: res._meta } : {}),
-              }
-            : {
-                kind: 'blob',
-                uri: res.uri,
-                blobBase64: res.blob,
-                ...(res.mimeType !== undefined ? { mimeType: res.mimeType } : {}),
-                ...(isRecord(res._meta) ? { meta: res._meta } : {}),
-              },
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
-      };
-    }
-  }
-};
+export const upliftV1ContentBlock = (block: acp.ContentBlock): DomainContentBlock =>
+  mapWireContentBlock(block as WireContentBlockLike);
 
 /** Convert a `DomainContentBlock` into a V1 `acp.ContentBlock` for V1 wire requests. */
 export const downcastDomainContentBlockToV1 = (block: DomainContentBlock): acp.ContentBlock => {
-  switch (block.type) {
-    case 'text':
-      return {
-        type: 'text',
-        text: block.text,
-        ...(block.meta ? { _meta: block.meta } : {}),
-      };
-    case 'image':
-      return {
-        type: 'image',
-        data: block.data,
-        mimeType: block.mimeType,
-        ...(block.uri !== undefined ? { uri: block.uri } : {}),
-        ...(block.meta ? { _meta: block.meta } : {}),
-      };
-    case 'audio':
-      return {
-        type: 'audio',
-        data: block.data,
-        mimeType: block.mimeType,
-        ...(block.meta ? { _meta: block.meta } : {}),
-      };
-    case 'resource_link':
-      return {
-        type: 'resource_link',
-        name: block.name,
-        uri: block.uri,
-        ...(block.title !== undefined ? { title: block.title } : {}),
-        ...(block.description !== undefined ? { description: block.description } : {}),
-        ...(block.mimeType !== undefined ? { mimeType: block.mimeType } : {}),
-        ...(block.size !== undefined ? { size: block.size } : {}),
-        ...(block.meta ? { _meta: block.meta } : {}),
-      };
-    case 'resource':
-      return {
-        type: 'resource',
-        resource:
-          block.resource.kind === 'text'
-            ? {
-                uri: block.resource.uri,
-                text: block.resource.text,
-                ...(block.resource.mimeType !== undefined
-                  ? { mimeType: block.resource.mimeType }
-                  : {}),
-                ...(block.resource.meta ? { _meta: block.resource.meta } : {}),
-              }
-            : {
-                uri: block.resource.uri,
-                blob: block.resource.blobBase64,
-                ...(block.resource.mimeType !== undefined
-                  ? { mimeType: block.resource.mimeType }
-                  : {}),
-                ...(block.resource.meta ? { _meta: block.resource.meta } : {}),
-              },
-        ...(block.meta ? { _meta: block.meta } : {}),
-      };
-    case 'skill':
-      return {
-        type: 'text',
-        text: block.argumentsText ? `/${block.name} ${block.argumentsText}` : `/${block.name}`,
-      };
+  if (block.type === 'skill') {
+    return {
+      type: 'text',
+      text: block.argumentsText ? `/${block.name} ${block.argumentsText}` : `/${block.name}`,
+    };
   }
+  return encodeNonSkillContentBlockToWire(block) as unknown as acp.ContentBlock;
 };
 
 const upliftV1ToolContentBlock = (
@@ -235,7 +62,7 @@ const upliftV1ToolContentBlock = (
     return {
       type: 'content',
       content: upliftV1ContentBlock(block.content),
-      ...(isRecord(block._meta) ? { meta: block._meta } : {}),
+      ...(isPlainRecord(block._meta) ? { meta: block._meta } : {}),
     };
   }
   if (block.type === 'diff') {
@@ -253,16 +80,16 @@ const upliftV1ToolContentBlock = (
                 newText: block.newText,
               },
         ],
-        ...(isRecord(block._meta) ? { meta: block._meta } : {}),
+        ...(isPlainRecord(block._meta) ? { meta: block._meta } : {}),
       },
-      ...(isRecord(block._meta) ? { meta: block._meta } : {}),
+      ...(isPlainRecord(block._meta) ? { meta: block._meta } : {}),
     };
   }
   if (block.type === 'terminal') {
     return {
       type: 'terminal',
       terminalId: block.terminalId,
-      ...(isRecord(block._meta) ? { meta: block._meta } : {}),
+      ...(isPlainRecord(block._meta) ? { meta: block._meta } : {}),
     };
   }
   return null;
@@ -274,14 +101,14 @@ const upliftV1ToolLocations = (
   locations.map((loc) => ({
     path: loc.path,
     ...(loc.line !== undefined ? { line: loc.line } : {}),
-    ...(isRecord(loc._meta) ? { meta: loc._meta } : {}),
+    ...(isPlainRecord(loc._meta) ? { meta: loc._meta } : {}),
   }));
 
 /** Uplift a V1 `AcpSessionNotification` into zero or more `AgentDomainEvent`s. */
 export const upliftV1SessionNotification = (
   notification: AcpSessionNotification
 ): readonly AgentDomainEvent[] => {
-  const scope = rootSessionScope(notification.sessionId);
+  const scope = rootSessionScope(asAgentWireSessionId(notification.sessionId));
   const update = notification.update;
 
   switch (update.sessionUpdate) {
@@ -296,7 +123,7 @@ export const upliftV1SessionNotification = (
             : 'assistant';
       const phase =
         role === 'assistant'
-          ? parseLodyMessagePhase(isRecord(update._meta) ? update._meta : undefined)
+          ? parseLodyMessagePhase(isPlainRecord(update._meta) ? update._meta : undefined)
           : undefined;
       return [
         {
@@ -306,7 +133,7 @@ export const upliftV1SessionNotification = (
           ...(typeof update.messageId === 'string' ? { messageId: update.messageId } : {}),
           block: upliftV1ContentBlock(update.content),
           ...(phase ? { phase } : {}),
-          ...(isRecord(update._meta) ? { meta: update._meta } : {}),
+          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
     }
@@ -315,45 +142,49 @@ export const upliftV1SessionNotification = (
       const contentBlocks = update.content
         ?.map(upliftV1ToolContentBlock)
         .filter((b): b is DomainToolCallContentBlock => b !== null);
+      const toolKind = normalizeDomainToolKind(update.kind);
+      const status = normalizeDomainToolStatus(update.status);
+      const rawInput = patchFromWire(update.rawInput);
+      const rawOutput = patchFromWire(update.rawOutput);
       return [
         {
           kind: 'tool_call_upserted',
           scope,
           toolCallId: update.toolCallId,
           isInitial: true,
-          title: setPatch(update.title),
-          toolKind: patchFromOptional(update.kind),
-          status: patchFromOptional(update.status),
-          content: contentBlocks !== undefined ? setPatch(contentBlocks) : keepPatch(),
-          locations:
-            update.locations !== undefined
-              ? setPatch(upliftV1ToolLocations(update.locations))
-              : keepPatch(),
-          rawInput: patchFromOptional(update.rawInput),
-          rawOutput: patchFromOptional(update.rawOutput),
-          cancellable: keepPatch(),
-          ...(isRecord(update._meta) ? { meta: update._meta } : {}),
+          title: update.title,
+          ...(toolKind !== undefined ? { toolKind } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(contentBlocks !== undefined ? { content: contentBlocks } : {}),
+          ...(update.locations !== undefined
+            ? { locations: upliftV1ToolLocations(update.locations) }
+            : {}),
+          ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(rawOutput !== undefined ? { rawOutput } : {}),
+          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
     }
 
     case 'tool_call_update': {
-      const contentPatch =
+      const content =
         update.content === undefined
-          ? keepPatch<readonly DomainToolCallContentBlock[]>()
+          ? undefined
           : update.content === null
-            ? setPatch<readonly DomainToolCallContentBlock[]>([])
-            : setPatch(
-                update.content
-                  .map(upliftV1ToolContentBlock)
-                  .filter((b): b is DomainToolCallContentBlock => b !== null)
-              );
-      const locPatch =
+            ? []
+            : update.content
+                .map(upliftV1ToolContentBlock)
+                .filter((b): b is DomainToolCallContentBlock => b !== null);
+      const locations =
         update.locations === undefined
-          ? keepPatch<readonly DomainToolCallLocation[]>()
+          ? undefined
           : update.locations === null
-            ? setPatch<readonly DomainToolCallLocation[]>([])
-            : setPatch(upliftV1ToolLocations(update.locations));
+            ? []
+            : upliftV1ToolLocations(update.locations);
+      const toolKind = normalizeDomainToolKind(update.kind);
+      const status = normalizeDomainToolStatus(update.status);
+      const rawInput = patchFromWire(update.rawInput);
+      const rawOutput = patchFromWire(update.rawOutput);
 
       return [
         {
@@ -361,15 +192,14 @@ export const upliftV1SessionNotification = (
           scope,
           toolCallId: update.toolCallId,
           isInitial: false,
-          title: patchFromWire(update.title),
-          toolKind: patchFromWire(update.kind),
-          status: patchFromWire(update.status),
-          content: contentPatch,
-          locations: locPatch,
-          rawInput: patchFromOptional(update.rawInput),
-          rawOutput: patchFromOptional(update.rawOutput),
-          cancellable: keepPatch(),
-          ...(isRecord(update._meta) ? { meta: update._meta } : {}),
+          ...(update.title !== undefined ? { title: update.title } : {}),
+          ...(toolKind !== undefined ? { toolKind } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(content !== undefined ? { content } : {}),
+          ...(locations !== undefined ? { locations } : {}),
+          ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(rawOutput !== undefined ? { rawOutput } : {}),
+          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
     }
@@ -386,10 +216,10 @@ export const upliftV1SessionNotification = (
               content: entry.content,
               priority: entry.priority,
               status: entry.status,
-              ...(isRecord(entry._meta) ? { meta: entry._meta } : {}),
+              ...(isPlainRecord(entry._meta) ? { meta: entry._meta } : {}),
             })),
           },
-          ...(isRecord(update._meta) ? { meta: update._meta } : {}),
+          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
 
@@ -406,7 +236,7 @@ export const upliftV1SessionNotification = (
                 content: entry.content,
                 priority: entry.priority,
                 status: entry.status,
-                ...(isRecord(entry._meta) ? { meta: entry._meta } : {}),
+                ...(isPlainRecord(entry._meta) ? { meta: entry._meta } : {}),
               })),
             },
           },
@@ -430,13 +260,7 @@ export const upliftV1SessionNotification = (
     }
 
     case 'plan_removed':
-      return [
-        {
-          kind: 'plan_removed',
-          scope,
-          planId: update.planId,
-        },
-      ];
+      return [{ kind: 'plan_removed', scope, planId: update.planId }];
 
     case 'available_commands_update': {
       const commands: DomainAvailableCommand[] = update.availableCommands.map((cmd) => ({
@@ -444,14 +268,14 @@ export const upliftV1SessionNotification = (
         name: cmd.name,
         description: cmd.description,
         ...(cmd.input?.hint ? { inputHint: cmd.input.hint } : {}),
-        ...(isRecord(cmd._meta) ? { meta: cmd._meta } : {}),
+        ...(isPlainRecord(cmd._meta) ? { meta: cmd._meta } : {}),
       }));
       return [{ kind: 'commands_updated', scope, commands }];
     }
 
     case 'config_option_update': {
       const parsedOptions = (update.configOptions as unknown as acp.SessionConfigOption[]).filter(
-        (opt) => isRecord(opt) && typeof opt.id === 'string' && typeof opt.type === 'string'
+        (opt) => isPlainRecord(opt) && typeof opt.id === 'string' && typeof opt.type === 'string'
       );
       return [
         {
@@ -467,10 +291,9 @@ export const upliftV1SessionNotification = (
         {
           kind: 'session_info_updated',
           scope,
-          title: patchFromWire(update.title),
-          updatedAt: patchFromWire(update.updatedAt),
-          archived: keepPatch(),
-          ...(isRecord(update._meta) ? { meta: update._meta } : {}),
+          ...(update.title !== undefined ? { title: update.title } : {}),
+          ...(update.updatedAt !== undefined ? { updatedAt: update.updatedAt } : {}),
+          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
 
@@ -491,7 +314,7 @@ export const upliftV1SessionNotification = (
 
     case 'subagent_event': {
       const ev = update.event;
-      const childSessionId = `v1-subagent:${ev.sessionId}:${ev.runId}`;
+      const childSessionId = asAgentWireSessionId(`v1-subagent:${ev.sessionId}:${ev.runId}`);
       const childScope = childSessionScope(scope, childSessionId);
       if (ev.type === 'snapshot') {
         const mappedStatus =
@@ -506,16 +329,20 @@ export const upliftV1SessionNotification = (
             scope,
             subagentId: ev.runId,
             childSessionId,
-            name: patchFromOptional(ev.snapshot.name),
-            role: keepPatch(),
-            description: patchFromOptional(ev.snapshot.description),
-            status: setPatch(mappedStatus),
-            toolCallId: patchFromOptional(ev.snapshot.parentToolCallId),
-            cwd: keepPatch(),
-            modelId: patchFromOptional(ev.snapshot.modelId),
-            cancellable: setPatch(ev.snapshot.support.cancel),
-            summary: patchFromOptional(ev.snapshot.summary),
-            error: patchFromOptional(ev.snapshot.reason?.message),
+            ...(ev.snapshot.name !== undefined ? { name: ev.snapshot.name } : {}),
+            ...(ev.snapshot.description !== undefined
+              ? { description: ev.snapshot.description }
+              : {}),
+            status: mappedStatus,
+            ...(ev.snapshot.parentToolCallId !== undefined
+              ? { toolCallId: ev.snapshot.parentToolCallId }
+              : {}),
+            ...(ev.snapshot.modelId !== undefined ? { modelId: ev.snapshot.modelId } : {}),
+            cancellable: ev.snapshot.support.cancel,
+            ...(ev.snapshot.summary !== undefined ? { summary: ev.snapshot.summary } : {}),
+            ...(ev.snapshot.reason?.message !== undefined
+              ? { error: ev.snapshot.reason.message }
+              : {}),
           },
         ];
       }
@@ -539,7 +366,7 @@ export const upliftV1SessionActivityUpdate = (
   update: LodySessionActivityUpdate
 ): AgentDomainEvent => ({
   kind: 'activity_changed',
-  scope: rootSessionScope(update.sessionId),
+  scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
   snapshot: {
     state: update.state,
     background: Array.from({ length: update.backgroundTaskCount }, (_, idx) => ({
@@ -559,7 +386,6 @@ export const upliftV1NegotiatedCapabilities = (args: {
   const sessionCaps = caps?.sessionCapabilities;
   const mcpCaps = caps?.mcpCapabilities;
   const promptCaps = caps?.promptCapabilities;
-  const lody = args.lodyCapabilities;
 
   return {
     protocolVersion: 1,
@@ -572,7 +398,7 @@ export const upliftV1NegotiatedCapabilities = (args: {
           },
         }
       : {}),
-    authMethods: (args.initResponse.authMethods ?? []).map(upliftV1AuthMethod),
+    authMethods: (args.initResponse.authMethods ?? []).map(mapWireAuthMethod),
     promptContent: {
       image: promptCaps?.image === true,
       audio: promptCaps?.audio === true,
@@ -596,30 +422,14 @@ export const upliftV1NegotiatedCapabilities = (args: {
       optionsProbe: false,
       archive: false,
       setTitle: false,
-      statusQuery: false,
       skillCommands: false,
       systemPromptReplace: false,
     },
-    authStatus: false,
-    llmProviders: false,
-    lodyExtensions: {
+    lodyExtensions: projectLodyExtensionCapabilities(args.lodyCapabilities, caps?._meta, {
       sessionConfigSeed: true,
-      sessionTitleAuto: lody.sessionTitle?.version === 1,
-      ...(lody.sessionArchive?.mode ? { sessionArchiveMode: lody.sessionArchive.mode } : {}),
-      forkAtTurn: lody.forkAtTurn?.version === 1,
       acknowledgedSteerLegacy: args.hasAcknowledgedSteer,
-      sessionActivityLegacy: lody.sessionActivity?.version === 1,
-      subagentsLegacy: {
-        events: lody.subagentEvents?.version === 1,
-        cancel: lody.subagents?.cancel === true,
-      },
-      goalActions: lody.goal?.actions ?? [],
-      ...(lody.rateLimits ? { rateLimits: lody.rateLimits } : {}),
-      mcpApps: false,
-      worktreeProject: lody.worktreeProject?.version === 1,
-      answerNotes: true,
-      usageLedger: lody.usage?.version === 1,
-      ...(isRecord(caps?._meta) ? { rawMeta: caps._meta } : {}),
-    },
+      sessionActivityLegacy: args.lodyCapabilities.sessionActivity?.version === 1,
+      subagentEventsLegacy: args.lodyCapabilities.subagentEvents?.version === 1,
+    }),
   };
 };

@@ -396,6 +396,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     }
 
     for (const outcome of await Promise.allSettled([
+      this.agentClient?.shutdownRuntime ? this.agentClient.shutdownRuntime() : Promise.resolve(),
       this.credentials.release(),
       this.cleanupExternalMcpServers(),
     ])) {
