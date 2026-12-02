@@ -5,18 +5,19 @@ import type { SessionHistoryInput, SessionHistoryReadResponse } from '@lody/shar
 import { describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import { Identity, IndexedDbStorage, Store } from '@loro-dev/roost';
-import { encodeUvarU64 } from '@loro-dev/streams-client';
+import { ExplicitSync, logicalWorkScope } from '@loro-dev/roost/sync';
 import { fromApplicationJson, LodyHistory } from '@loro-dev/roost/lody-history';
 import {
-  ROOST_HISTORY_BUCKET_ID,
-  roostCloudHistoryStreamId,
-  roostHistoryAuthorKey,
-  roostHistorySourceId,
+  LORO_STREAMS_BUCKET_ID,
+  createLoroStreamUrl,
+  encodeRoostStreamItems,
+  getLoroSessionHistoryStreamId,
   RoostCloudHistoryRequestError,
   SESSION_HISTORY_READ_MAX_PAGE,
   SessionHistoryReadQuerySchema,
 } from '@lody/shared';
 import { createRoostHistoryReplica } from '../src/lib/roost-history-replica';
+import { backwardHistoryPage, streamOffset } from './roost-streams-test-fixtures';
 
 import type { SessionId, MachineId, RoostHistorySyncState, WorkspaceId } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view/create-conversation-session';
@@ -39,28 +40,6 @@ import { createConversationViewFromReader } from '../src/lib/conversation-view/c
 import { resolveLocalSessionControlTimeoutMs } from '../../../apps/electron/src/main/services/local-session-control-budget';
 import type { SessionDataChange } from '@lody/shared/session-data';
 
-function streamOffset(bytes: number): string {
-  return String(bytes).padStart(20, '0');
-}
-
-function backwardHistoryPage(message: Uint8Array): Response {
-  const length = encodeUvarU64(BigInt(message.byteLength));
-  const completeFrameHeader = Uint8Array.of(1, 0);
-  const body = new Uint8Array(completeFrameHeader.length + length.length + message.byteLength);
-  body.set(completeFrameHeader);
-  body.set(length, completeFrameHeader.length);
-  body.set(message, completeFrameHeader.length + length.length);
-  return new Response(body, {
-    headers: {
-      'content-type': 'application/vnd.loro-streams.frames',
-      'stream-prev-offset': streamOffset(0),
-      'stream-end-offset': streamOffset(message.byteLength),
-      'stream-at-start': 'true',
-      'stream-at-retained-start': 'true',
-    },
-  });
-}
-
 function limitReplicaStorage(isFull: () => boolean) {
   const put = IDBObjectStore.prototype.put;
   return vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
@@ -74,17 +53,10 @@ function limitReplicaStorage(isFull: () => boolean) {
 }
 
 describe('createConversationSession backend seam', () => {
-  it.each([
-    { status: 401, hint: true },
-    { status: 403, hint: true },
-    { status: 403, hint: false },
-    { status: 404, hint: true },
-    { status: 410, hint: true },
-  ])(
-    'keeps a cloud refusal terminal (HTTP $status, publication hint: $hint)',
-    async ({ status, hint }) => {
-      vi.stubGlobal('indexedDB', new IDBFactory());
-      vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+  it.each([401, 403, 404, 410] as const)(
+    'keeps a cloud refusal terminal (HTTP %i)',
+    async (status) => {
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'workspace' as WorkspaceId;
       const machineId = 'machine' as MachineId;
       const sessionId = 'session' as SessionId;
@@ -105,13 +77,11 @@ describe('createConversationSession backend seam', () => {
         cloudHistory: () =>
           createRoostHistoryReplica({
             workspaceId,
-            machineId,
             sessionId,
-            replicaNamespace: `refusal-${status}`,
-            getBinding: () =>
-              hint ? { generation: 'root', ownerPublicKey: 'A'.repeat(43) } : undefined,
-            observeBinding: () => () => {},
-            requestGrant: async () => {
+            dbName: `lody-roost-replica-v2:refusal-${status}`,
+            disableWebLocks: true,
+            webSocketEnabled: false,
+            resolveStreamsTransport: async () => {
               requests++;
               throw new RoostCloudHistoryRequestError(status);
             },
@@ -128,25 +98,19 @@ describe('createConversationSession backend seam', () => {
         observation.unsubscribe();
         data.dispose();
         doc.free();
-        vi.unstubAllGlobals();
       }
     }
   );
 
-  it.each(['unavailable', 'requires owner authorization', 'exceeds local storage quota'] as const)(
+  it.each(['unavailable', 'exceeds local storage quota'] as const)(
     'keeps a cached history private when the cloud %s and the machine denies access',
     async (cloud) => {
-      vi.stubGlobal('indexedDB', new IDBFactory());
-      vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'workspace' as WorkspaceId;
       const machineId = 'machine' as MachineId;
       const sessionId = 'denied-owner-cache' as SessionId;
-      const binding = { generation: 'root', ownerPublicKey: 'A'.repeat(43) };
       const storage =
         cloud === 'exceeds local storage quota' ? limitReplicaStorage(() => true) : undefined;
-      vi.stubGlobal('fetch', async () => {
-        throw new Error('Unexpected history transport');
-      });
       const cache = createRoostHistoryCache(
         JSON.stringify(['local', workspaceId, machineId, sessionId])
       );
@@ -176,27 +140,18 @@ describe('createConversationSession backend seam', () => {
         cloudHistory: () =>
           createRoostHistoryReplica({
             workspaceId,
-            machineId,
             sessionId,
-            replicaNamespace: 'denied-owner-cache',
-            getBinding: () => binding,
-            observeBinding: () => () => {},
-            requestGrant: async () => {
-              if (cloud === 'requires owner authorization') return { state: 'owner-required' };
+            dbName: `lody-roost-replica-v2:denied-owner-cache-${cloud}`,
+            disableWebLocks: true,
+            webSocketEnabled: false,
+            fetch: async () => {
+              throw new Error('Unexpected history transport');
+            },
+            resolveStreamsTransport: async () => {
               if (cloud === 'unavailable') throw new RoostCloudHistoryRequestError(503);
-              const streamId = roostCloudHistoryStreamId(
-                workspaceId,
-                machineId,
-                sessionId,
-                binding
-              );
               return {
-                state: 'published',
-                binding,
-                streamUrl: `https://streams.example.test/ds/${ROOST_HISTORY_BUCKET_ID}/${encodeURIComponent(streamId)}`,
+                gatewayBaseUrl: 'https://streams.example.test',
                 token: 'synthetic-read-grant',
-                expiresIn: 60,
-                newerVersionPending: false,
               };
             },
           }),
@@ -222,80 +177,62 @@ describe('createConversationSession backend seam', () => {
         cache.dispose();
         doc.free();
         storage?.mockRestore();
-        vi.unstubAllGlobals();
       }
     }
   );
 
   it.each([
     'published',
-    'published without a hint',
-    'append during metadata',
-    'earlier metadata changes',
-    'publication notice',
-    'publication without notice',
-    'grant 503',
     'Streams reverse read 503',
-    'published grant 503',
+    'published transport 503',
     'published replica exceeds local storage quota',
-    'published grant 503 then refusal',
-    'published grant 503 then Streams recovers first',
-    'published grant 503 then Streams refuses first',
-    'published grant 503 without an observer',
-    'published grant 503 with both sources unavailable',
-    'published grant 503 with a pending machine page when Streams recovers',
-    'published grant 503 with a pending machine page when Streams refuses',
-    'published grant 503 with a pending machine page when the conversation closes',
-    'published grant 503 with an older page across two source switches',
-    'published grant 503 then conversation closes',
+    'published transport 503 then refusal',
+    'published transport 503 then Streams recovers first',
+    'published transport 503 then Streams refuses first',
+    'published transport 503 without an observer',
+    'published transport 503 with both sources unavailable',
+    'published transport 503 with a pending machine page when Streams recovers',
+    'published transport 503 with a pending machine page when Streams refuses',
+    'published transport 503 with a pending machine page when the conversation closes',
+    'published transport 503 with an older page across two source switches',
+    'published transport 503 then conversation closes',
     'published live 503',
-    'published stream replaced while a machine page is pending',
-    'published stream replaced while a machine page is pending and the old token expired',
-    'published grant refused before a cached read',
-    'owner authorization required until the conversation is shared',
+    'published live refusal before a cached read',
   ])(
     'opens Roost on the correct reader and resumes Streams with its owner offline (%s)',
     { timeout: 30_000 },
     async (startingState) => {
-      const appendDuringMetadata = startingState === 'append during metadata';
-      const editDuringMetadata = startingState === 'earlier metadata changes';
-      const updateDuringMetadata = appendDuringMetadata || editDuringMetadata;
-      const rotating = startingState.startsWith('published stream replaced');
-      const checkingCachedGrant = startingState === 'published grant refused before a cached read';
-      const needsOwner =
-        startingState === 'owner authorization required until the conversation is shared';
-      const liveOutage = startingState === 'published live 503' || rotating;
+      const checkingLiveRefusal = startingState === 'published live refusal before a cached read';
+      const liveOutage = startingState === 'published live 503';
       const paginating =
-        startingState === 'published grant 503 with an older page across two source switches';
+        startingState === 'published transport 503 with an older page across two source switches';
       const machinePagePending = startingState.startsWith(
-        'published grant 503 with a pending machine page'
+        'published transport 503 with a pending machine page'
       );
       const refuseDuringPage = machinePagePending && startingState.endsWith('Streams refuses');
       const closeDuringPage = machinePagePending && startingState.endsWith('conversation closes');
       const streamsRefusesFirst =
-        startingState === 'published grant 503 then Streams refuses first';
-      const withoutObserver = startingState === 'published grant 503 without an observer';
-      const bothUnavailable = startingState === 'published grant 503 with both sources unavailable';
-      const closing = startingState === 'published grant 503 then conversation closes';
+        startingState === 'published transport 503 then Streams refuses first';
+      const withoutObserver = startingState === 'published transport 503 without an observer';
+      const bothUnavailable =
+        startingState === 'published transport 503 with both sources unavailable';
+      const closing = startingState === 'published transport 503 then conversation closes';
       const slowOwner =
         streamsRefusesFirst ||
         withoutObserver ||
         bothUnavailable ||
         closing ||
-        startingState === 'published grant 503 then Streams recovers first';
+        startingState === 'published transport 503 then Streams recovers first';
       const quotaExhausted = startingState === 'published replica exceeds local storage quota';
-      const grantOutage = startingState.startsWith('published grant 503');
-      const cloudOutage = liveOutage || grantOutage || quotaExhausted;
-      const alreadyPublished = startingState.startsWith('published') || updateDuringMetadata;
-      const discovering = ['grant 503', 'Streams reverse read 503'].includes(startingState);
-      let cloudUnavailable = grantOutage || discovering;
-      const pendingWithoutNotice = startingState === 'publication without notice' || needsOwner;
-      let awaitingPublication = !alreadyPublished && !discovering;
-      vi.stubGlobal('indexedDB', new IDBFactory());
-      vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+      const transportOutage = startingState.startsWith('published transport 503');
+      const reverseReadOutage = startingState === 'Streams reverse read 503';
+      const cloudOutage = liveOutage || transportOutage || reverseReadOutage || quotaExhausted;
+      let cloudUnavailable = transportOutage || reverseReadOutage;
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'roost-cloud-workspace' as WorkspaceId;
       const sessionId = 'roost-cloud-session' as SessionId;
       const machineId = 'roost-cloud-machine' as MachineId;
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
       const author = Identity.fromSeed(new Uint8Array(32).fill(23));
       const storage = await IndexedDbStorage.open('roost-cloud-source');
       let entropy = 0;
@@ -303,110 +240,67 @@ describe('createConversationSession backend seam', () => {
         clock: () => 1_700_000_000_000n,
         randomBytes: () => new Uint8Array(16).fill(++entropy),
       });
-      const stream = store.stream(roostHistorySourceId(sessionId, 'root'));
+      const stream = store.stream(physicalStreamId);
       const writer = new LodyHistory(stream, author);
+      const sourceSync = new ExplicitSync(storage);
+      const sourceScope = logicalWorkScope(new Uint8Array(16).fill(7), physicalStreamId);
+      const pullWireBatch = async (): Promise<Uint8Array> => {
+        const items: Uint8Array[] = [];
+        for (;;) {
+          const pulled = await sourceSync.pullPendingBatch(stream, sourceScope);
+          if (!pulled) break;
+          items.push(...pulled.items);
+          await sourceSync.confirmPendingBatch(sourceScope, pulled.receipt);
+        }
+        return encodeRoostStreamItems(items);
+      };
       const turn = {
         id: 'cloud-message',
-        role: 'user',
+        role: 'user' as const,
         timestamp: '2026-11-01T00:00:00Z',
-        items: [{ type: 'text', text: 'Synthetic Roost history' }],
+        items: [{ type: 'text' as const, text: 'Synthetic Roost history' }],
       };
       const reply = {
         id: 'cloud-reply',
-        role: 'assistant',
+        role: 'assistant' as const,
         userTurnId: turn.id,
         timestamp: '2026-11-01T00:00:01Z',
-        items: [{ type: 'text', text: 'A later Roost update' }],
+        items: [{ type: 'text' as const, text: 'A later Roost update' }],
       };
-      const append = async (
-        entry: typeof turn,
-        preceding?: Awaited<ReturnType<typeof writer.acceptToView>>,
-        segmentId = 'primary'
-      ) => {
-        const parent = preceding ? await stream.readTurnHeader(preceding.turnId) : undefined;
-        const parents =
-          parent?.kind === 'found' && parent.turn.sealed
-            ? [{ id: parent.turn.turnId, hash: parent.turn.sealed }]
-            : [];
-        const accepted = await writer.acceptToView({
-          viewId: sessionId,
-          expectedRevision: preceding?.revision ?? 0n,
-          expectedHead: preceding?.newHead ?? null,
-          operationId: `${entry.id}:${segmentId}`,
-          input: {
-            kind: 'message',
-            businessId: entry.id,
-            segmentId,
-            parents,
-            content: fromApplicationJson(entry),
-          },
-        });
-        await writer.finish(accepted.turnId, 1n);
-        return accepted;
-      };
-      const exportHistory = async () =>
-        stream.exportTurns(
-          (await stream.readStream()).flatMap((record) =>
-            record.kind === 'found' ? [record.turn.turnId] : []
-          )
-        );
-      let accepted = await append(turn);
-      const precedingIds = [turn.id];
-      if (updateDuringMetadata) {
-        for (let index = 1; index < 42; index++) {
-          const id = `synthetic-turn-${index}`;
-          accepted = await append({ ...turn, id }, accepted);
-          precedingIds.push(id);
-        }
-      }
-      const bytes = await exportHistory();
-      if (editDuringMetadata) {
-        const edited = { ...turn, inputConfig: { modelId: 'revised-model' } };
-        await append(edited, accepted, 'late:edit-metadata');
-      } else await append(reply, accepted);
-      const incremental = await exportHistory();
-
-      const binding = {
-        generation: 'root' as const,
-        ownerPublicKey: roostHistoryAuthorKey(author.owner()),
-      };
-      const physical = roostCloudHistoryStreamId(workspaceId, machineId, sessionId, binding);
-      const urlFor = (streamId: string) =>
-        `https://streams.invalid/ds/${ROOST_HISTORY_BUCKET_ID}/${encodeURIComponent(streamId)}`;
-      const url = urlFor(physical);
-      const nextBinding = { ...binding, generation: '0197a600-0000-7000-8000-000000000001' };
-      const nextUrl = urlFor(
-        roostCloudHistoryStreamId(workspaceId, machineId, sessionId, nextBinding)
+      await writer.accept(
+        {
+          kind: 'message',
+          businessId: turn.id,
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(turn),
+        },
+        { seal: true }
       );
-      const replacementTurn = { ...turn, id: 'replacement-message' };
-      let replacement = new Uint8Array();
-      if (rotating) {
-        const nextStream = store.stream(roostHistorySourceId(sessionId, nextBinding.generation));
-        const nextWriter = new LodyHistory(nextStream, author);
-        const accepted = await nextWriter.acceptToView({
-          viewId: sessionId,
-          expectedRevision: 0n,
-          expectedHead: null,
-          operationId: replacementTurn.id,
-          input: {
-            kind: 'message',
-            businessId: replacementTurn.id,
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(replacementTurn),
-          },
-        });
-        await nextWriter.finish(accepted.turnId, 1n);
-        replacement = new Uint8Array(await nextStream.exportTurns([accepted.turnId]));
-      }
+      const initialBatch = await pullWireBatch();
+      const latestParent = await writer.latestSealedTurn();
+      await writer.accept(
+        {
+          kind: 'message',
+          businessId: reply.id,
+          segmentId: 'primary',
+          parents: latestParent ? [latestParent] : [],
+          content: fromApplicationJson(reply),
+        },
+        { seal: true }
+      );
+      const incrementalBatch = await pullWireBatch();
       await store.close();
       await storage.close();
-      let oldStreamUnavailable = false;
-      let publishedReplacement = false;
-      const startOffset = streamOffset(bytes.length);
-      const tail = streamOffset(bytes.length + incremental.length);
+      const gatewayBaseUrl = 'https://streams.example.test';
+      const streamUrl = createLoroStreamUrl({
+        bucketId: LORO_STREAMS_BUCKET_ID,
+        streamId: physicalStreamId,
+        baseUrl: gatewayBaseUrl,
+      });
+      const startOffset = streamOffset(initialBatch.byteLength);
+      const tailOffset = streamOffset(initialBatch.byteLength + incrementalBatch.byteLength);
       const applied = Promise.withResolvers<void>();
-      const switched = Promise.withResolvers<void>();
       const recovered = Promise.withResolvers<void>();
       const returnedToOwner = Promise.withResolvers<void>();
       const readingLive = Promise.withResolvers<void>();
@@ -415,99 +309,144 @@ describe('createConversationSession backend seam', () => {
       let liveReadFailed = false;
       let usedOwnerDuringOutage = false;
       let requestsToTail = 0;
-      let headOffset = startOffset;
-      let failHead = false;
-      vi.stubGlobal('fetch', (input: string | Request, init?: RequestInit) => {
-        const read = new URL(input instanceof Request ? input.url : input);
-        const { pathname, origin } = new URL(url);
-        if (read.href.startsWith(nextUrl) && publishedReplacement) {
-          if (read.searchParams.get('direction') === 'backward')
-            return Promise.resolve(backwardHistoryPage(replacement));
+      let failLiveWithRefusal = false;
+      let forceRefusal = false;
+
+      const streamsFetch: typeof fetch = (input, init) => {
+        const read = new URL(input instanceof Request ? input.url : String(input));
+        const expected = new URL(streamUrl);
+        if (read.origin !== expected.origin || read.pathname !== expected.pathname) {
+          throw new Error(`Unexpected cloud history transport: ${read.href}`);
+        }
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (method === 'PUT') {
           return Promise.resolve(
             new Response(null, {
-              status: init?.method === 'HEAD' ? 200 : 204,
-              headers: {
-                'content-type': 'application/octet-stream',
-                'stream-next-offset': streamOffset(replacement.byteLength),
-                'stream-up-to-date': 'true',
-              },
+              status: 200,
+              headers: { 'stream-next-offset': startOffset },
             })
           );
         }
-        if (read.origin !== origin || read.pathname !== pathname)
-          throw new Error('Unexpected cloud history transport');
-        if (publishedReplacement)
-          return Promise.resolve(
-            new Response(null, {
-              status: startingState.endsWith('old token expired') ? 401 : 404,
-            })
-          );
-        if (oldStreamUnavailable) return Promise.resolve(new Response(null, { status: 503 }));
-        if ((init?.method ?? (input instanceof Request ? input.method : 'GET')) === 'HEAD') {
-          if (failHead) {
-            failHead = false;
-            return Promise.resolve(new Response(null, { status: 503 }));
-          }
+        if (method === 'HEAD') {
           return Promise.resolve(
             new Response(null, {
               headers: {
                 'content-type': 'application/octet-stream',
-                'stream-next-offset': headOffset,
+                'stream-next-offset': startOffset,
               },
             })
           );
         }
         if (read.searchParams.get('direction') === 'backward') {
-          if (startingState === 'Streams reverse read 503' && cloudUnavailable)
+          if (reverseReadOutage && cloudUnavailable) {
             return Promise.resolve(new Response(null, { status: 503 }));
-          return Promise.resolve(backwardHistoryPage(bytes));
+          }
+          return Promise.resolve(
+            backwardHistoryPage([initialBatch], {
+              prevOffset: 0,
+              endOffset: initialBatch.byteLength,
+              atStart: true,
+              atRetainedStart: true,
+            })
+          );
         }
-        const next = (body: Uint8Array<ArrayBuffer> | null, offset: string) =>
-          new Response(body, {
-            status: body ? 200 : 204,
-            headers: {
-              'content-type': 'application/octet-stream',
-              'stream-next-offset': offset,
-              'stream-up-to-date': 'true',
-            },
-          });
         const offset = read.searchParams.get('offset');
-        if (liveOutage && !liveReadFailed && read.searchParams.has('live')) {
+        const live = read.searchParams.get('live');
+        if (checkingLiveRefusal && live) {
+          readingLive.resolve();
+          return breakLive.promise.then(() => new Response(null, { status: 403 }));
+        }
+        if (liveOutage && !liveReadFailed && live) {
           liveReadFailed = true;
           readingLive.resolve();
           return breakLive.promise.then(() => new Response(null, { status: 503 }));
         }
-        if (offset === startOffset && !read.searchParams.has('live'))
-          return Promise.resolve(
-            headOffset === tail ? next(new Uint8Array(incremental), tail) : next(null, startOffset)
-          );
-        if (offset === startOffset && !updateDuringMetadata && !discovering) {
-          requestsToTail++;
-          headOffset = tail;
-          return Promise.resolve(next(new Uint8Array(incremental), tail));
+        if (failLiveWithRefusal && live) {
+          return Promise.resolve(new Response(null, { status: 403 }));
         }
-        if (offset === tail || ((updateDuringMetadata || discovering) && offset === startOffset)) {
-          if (!read.searchParams.has('live')) return Promise.resolve(next(null, tail));
+        if (offset === startOffset && startingState === 'published' && requestsToTail === 0) {
+          if (live === 'sse') {
+            return Promise.resolve(new Response('sse unsupported', { status: 400 }));
+          }
+          requestsToTail++;
+          return Promise.resolve(
+            new Response(new Uint8Array(incrementalBatch), {
+              status: 200,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'stream-next-offset': tailOffset,
+                'stream-up-to-date': 'true',
+              },
+            })
+          );
+        }
+        if (live === 'sse') {
+          const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+          const nextOff = requestsToTail > 0 ? tailOffset : startOffset;
+          return Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      `event: control\ndata: {"streamNextOffset":"${nextOff}","upToDate":true}\n\n`
+                    )
+                  );
+                  signal?.addEventListener(
+                    'abort',
+                    () => {
+                      controller.error(new DOMException('Aborted', 'AbortError'));
+                    },
+                    { once: true }
+                  );
+                },
+              }),
+              { headers: { 'content-type': 'text/event-stream' } }
+            )
+          );
+        }
+        if (offset === startOffset && !live) {
+          return Promise.resolve(
+            new Response(null, {
+              status: 204,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'stream-next-offset': requestsToTail > 0 ? tailOffset : startOffset,
+                'stream-up-to-date': 'true',
+              },
+            })
+          );
+        }
+        if (live) {
           const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
           return new Promise<Response>((_resolve, reject) => {
             signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
           });
         }
-        throw new Error(`Unexpected resumed position ${offset}`);
-      });
+        return Promise.resolve(
+          new Response(null, {
+            status: 204,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'stream-next-offset': tailOffset,
+              'stream-up-to-date': 'true',
+            },
+          })
+        );
+      };
+
       const offline = async (): Promise<never> => {
         throw new Error('Synthetic owner is offline');
       };
       let replicaFull = quotaExhausted;
       const quota = quotaExhausted ? limitReplicaStorage(() => replicaFull) : undefined;
-      let cachedBinding: typeof binding | undefined =
-        alreadyPublished && startingState !== 'published without a hint' ? binding : undefined;
-      const publicationWakes = new Set<() => void>();
       let replica: ReturnType<typeof createRoostHistoryReplica>;
       let sync: RoostHistorySyncState | undefined;
-      const reportedPending = Promise.withResolvers<void>();
+      const dbName = `lody-roost-replica-v2:${startingState.replaceAll(' ', '_')}`;
       const open = (
-        requestGrant: Parameters<typeof createRoostHistoryReplica>[0]['requestGrant'],
+        resolveStreamsTransport: Parameters<
+          typeof createRoostHistoryReplica
+        >[0]['resolveStreamsTransport'],
         owner: Parameters<
           typeof createRemoteRoostSessionDataFactory
         >[0]['requestHistoryRead'] = offline
@@ -525,26 +464,19 @@ describe('createConversationSession backend seam', () => {
           },
           onHistorySync: (next) => {
             sync = next;
-            if (next.phase === 'pending' || next.phase === 'owner-required')
-              reportedPending.resolve();
-            if (next.source === 'streams' && next.phase === 'ready') switched.resolve();
             if (next.source === 'machine' && next.httpStatus === 503) machineReading.resolve();
           },
           cloudHistory: () =>
             (replica = createRoostHistoryReplica({
               workspaceId,
-              machineId,
               sessionId,
-              replicaNamespace: startingState,
-              getBinding: () => cachedBinding,
-              observeBinding: (wake) => {
-                publicationWakes.add(wake);
-                return () => publicationWakes.delete(wake);
-              },
-              requestGrant,
+              dbName,
+              disableWebLocks: true,
+              webSocketEnabled: false,
+              fetch: streamsFetch,
+              resolveStreamsTransport,
               onSyncState: (state) => {
-                if ('checkpoint' in state && JSON.parse(state.checkpoint)[2] === tail)
-                  applied.resolve();
+                if ('checkpoint' in state && state.checkpoint === tailOffset) applied.resolve();
               },
             })),
           requestHistoryRead: owner,
@@ -593,51 +525,43 @@ describe('createConversationSession backend seam', () => {
       const ownerReply = Promise.withResolvers<Awaited<ReturnType<typeof ownerRead>>>();
       const delayedRequest = slowOwner
         ? 'count'
-        : machinePagePending || rotating
+        : machinePagePending
           ? 'readLatestPage'
           : paginating
             ? 'readOlderPage'
             : undefined;
       const requestOwner: typeof ownerRead = (machine, session, query) => {
-        if (query.kind !== delayedRequest || (rotating && !oldStreamUnavailable))
-          return ownerRead(machine, session, query);
+        if (query.kind !== delayedRequest) return ownerRead(machine, session, query);
         ownerStarted.resolve();
         return ownerReply.promise;
       };
-      let readGrants = 0;
-      let accessWithdrawn = false;
-      const requestGrant = async () => {
-        readGrants++;
+      let transportCalls = 0;
+      const resolveStreamsTransport = async () => {
+        transportCalls++;
         if (
           cloudUnavailable &&
-          startingState !== 'Streams reverse read 503' &&
-          (!withoutObserver || readGrants === 1)
-        )
+          !reverseReadOutage &&
+          (!withoutObserver || transportCalls === 1)
+        ) {
           throw new RoostCloudHistoryRequestError(503);
+        }
         if (
-          accessWithdrawn ||
-          startingState === 'published grant 503 then refusal' ||
+          forceRefusal ||
+          startingState === 'published transport 503 then refusal' ||
           streamsRefusesFirst ||
           refuseDuringPage
-        )
+        ) {
           throw new RoostCloudHistoryRequestError(403);
-        if (awaitingPublication)
-          return { state: needsOwner ? 'owner-required' : 'pending' } as const;
+        }
         return {
-          state: 'published' as const,
-          newerVersionPending: startingState === 'publication notice',
-          binding: publishedReplacement ? nextBinding : binding,
-          streamUrl: publishedReplacement ? nextUrl : url,
+          gatewayBaseUrl,
           token: 'synthetic-read-grant',
-          expiresIn: 60,
         };
       };
-      const first = open(
-        requestGrant,
-        discovering ? timedOut : alreadyPublished && !cloudOutage ? offline : requestOwner
-      );
-      if (discovering || pendingWithoutNotice || cloudOutage || checkingCachedGrant)
+      const first = open(resolveStreamsTransport, !cloudOutage ? offline : requestOwner);
+      if (cloudOutage || checkingLiveRefusal) {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      }
       let closed = false;
       try {
         if (slowOwner) {
@@ -678,44 +602,19 @@ describe('createConversationSession backend seam', () => {
         }
         const observation = first.history.observe(() => {});
         void observation.initial.catch(() => {});
-        if (checkingCachedGrant) {
+        if (checkingLiveRefusal) {
           await observation.initialPage;
-          observation.unsubscribe();
           await expect(first.history.readTurn(turn.id)).resolves.toMatchObject({
             state: 'ready',
             turn,
           });
-          accessWithdrawn = true;
-          vi.setSystemTime(Date.now() + 56_000);
-          await expect(first.history.readTurn(turn.id)).rejects.toMatchObject({ status: 403 });
-          expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
-          return;
-        }
-        if (rotating) {
-          await expect(observation.initialPage).resolves.toMatchObject({
-            rows: [{ turnId: turn.id }],
-          });
-          await vi.advanceTimersByTimeAsync(0);
           await readingLive.promise;
-          oldStreamUnavailable = true;
+          failLiveWithRefusal = true;
           breakLive.resolve();
-          await ownerStarted.promise;
-          await machineReading.promise;
-          await vi.advanceTimersByTimeAsync(0);
-          const page = first.history.readLatestDirectoryPage!(40);
-          void page.catch(() => {});
-          publishedReplacement = true;
-          await vi.advanceTimersByTimeAsync(1_000);
-          await expect(page).resolves.toMatchObject({ rows: [{ turnId: replacementTurn.id }] });
-          expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-          ownerReply.resolve(
-            await ownerRead(machineId, sessionId, { kind: 'readLatestPage', limit: 40 })
-          );
-          await vi.advanceTimersByTimeAsync(0);
-          await expect(first.history.readTurn(replacementTurn.id)).resolves.toMatchObject({
-            state: 'ready',
-            turn: replacementTurn,
+          await vi.waitFor(() => {
+            expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
           });
+          await expect(first.history.readTurn(turn.id)).rejects.toMatchObject({ status: 403 });
           observation.unsubscribe();
           return;
         }
@@ -740,12 +639,9 @@ describe('createConversationSession backend seam', () => {
               await expect(request).rejects.toMatchObject({ status: 403 });
             } else if (oldCursor) {
               await expect(request).rejects.toThrow('Roost history source changed');
-              failHead = true;
-              await expect(replica.prepareLatestWindow()).rejects.toMatchObject({ status: 503 });
-              await returnedToOwner.promise;
-              const latest = await first.history.readLatestDirectoryPage!(40);
-              expect(latest.cursor).toBeTruthy();
-              expect(latest.cursor).not.toBe(oldCursor);
+              await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
+                rows: [{ turnId: turn.id }],
+              });
               await expect(first.history.readOlderDirectoryPage!(oldCursor, 40)).rejects.toThrow(
                 'Roost history source changed'
               );
@@ -793,7 +689,7 @@ describe('createConversationSession backend seam', () => {
           cloudUnavailable = false;
           await vi.advanceTimersByTimeAsync(1_000);
           await recovered.promise;
-          if (startingState === 'published grant 503 then refusal') {
+          if (startingState === 'published transport 503 then refusal') {
             await expect(first.history.readLatestDirectoryPage!(40)).rejects.toMatchObject({
               status: 403,
             });
@@ -807,90 +703,12 @@ describe('createConversationSession backend seam', () => {
           observation.unsubscribe();
           return;
         }
-        if (discovering) {
-          await expect(observation.initialPage).rejects.toMatchObject({
-            failure: { source: 'transport', code: 'response_timeout' },
-          });
-          expect(sync).toMatchObject({ source: 'streams', phase: 'retrying' });
-          cloudUnavailable = false;
-          await vi.advanceTimersByTimeAsync(1_000);
-          await switched.promise;
-          await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-            rows: [{ turnId: turn.id }],
-          });
-          return;
-        }
         const page = await observation.initialPage;
-        if (updateDuringMetadata) {
-          expect(page.startPosition).toBe(2);
-          const readPage = LodyHistory.prototype.readActiveBranchPage;
-          let intake: Promise<void> | undefined;
-          let olderPageTotal: number | undefined;
-          const spy = vi
-            .spyOn(LodyHistory.prototype, 'readActiveBranchPage')
-            .mockImplementation(async function (this: LodyHistory, ...args) {
-              const page = await readPage.apply(this, args);
-              if (args[1]?.latest && headOffset === startOffset) {
-                headOffset = tail;
-                intake = replica.prepareLatestWindow();
-                void intake.catch(() => {});
-              }
-              if (args[1]?.before && intake) olderPageTotal ??= page.totalCount;
-              return page;
-            });
-          try {
-            const result = first.history.readMetadata!();
-            if (editDuringMetadata) {
-              await expect(result).rejects.toThrow('Roost history observation was superseded');
-            } else {
-              expect((await result).map((row) => row.id)).toEqual(precedingIds);
-              expect(olderPageTotal).toBe(precedingIds.length + 1);
-            }
-            expect(intake).toBeDefined();
-            await intake;
-            const refreshed = await first.history.readMetadata!();
-            if (editDuringMetadata) {
-              expect(refreshed.map((row) => row.id)).toEqual(precedingIds);
-              expect(refreshed[0]?.inputConfig?.modelId).toBe('revised-model');
-            } else {
-              expect(refreshed.map((row) => row.id)).toEqual([...precedingIds, reply.id]);
-            }
-          } finally {
-            spy.mockRestore();
-            observation.unsubscribe();
-          }
-          return;
-        }
-        expect(page.rows).toMatchObject([{ turnId: turn.id }]);
-        expect(await first.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
-        if (!alreadyPublished) {
-          await reportedPending.promise;
-          expect(sync).toMatchObject({
-            source: 'machine',
-            phase: needsOwner ? 'owner-required' : 'pending',
-          });
-          awaitingPublication = false;
-          if (pendingWithoutNotice) {
-            await vi.advanceTimersByTimeAsync(1_000);
-            await switched.promise;
-            await expect(first.history.readTurn(turn.id)).resolves.toMatchObject({
-              state: 'ready',
-              turn,
-            });
-            expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-            observation.unsubscribe();
-            return;
-          }
-          cachedBinding = binding;
-          for (const wake of publicationWakes) wake();
-        }
+        expect(page.rows[0]).toMatchObject({ turnId: turn.id });
         await applied.promise;
-        expect(sync).toMatchObject({
-          source: 'streams',
-          phase: 'ready',
-          newerVersionPending: startingState === 'publication notice',
-        });
+        expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
         expect(requestsToTail).toBe(1);
+        expect(await first.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
         expect(await first.history.readTurn(reply.id)).toMatchObject({
           state: 'ready',
           turn: reply,
@@ -899,32 +717,30 @@ describe('createConversationSession backend seam', () => {
         expect(latest.rows).toMatchObject([{ turnId: reply.id }]);
         expect(latest.cursor).toBeTruthy();
         const older = await first.history.readOlderDirectoryPage!(latest.cursor!, 1);
-        expect(older.checkpoint).toBe(latest.checkpoint);
         expect(older.rows).toMatchObject([{ turnId: turn.id }]);
         expect((await first.snapshots.capture()).history).toMatchObject([
           { id: turn.id },
           { id: reply.id },
         ]);
         observation.unsubscribe();
+        expect(replica).toBeDefined();
       } finally {
         if (!closed) first.dispose();
         quota?.mockRestore();
-        if (delayedRequest)
+        if (delayedRequest) {
           ownerReply.resolve(await timedOut(machineId, sessionId, { kind: 'count' }));
-        if (discovering || pendingWithoutNotice || cloudOutage || checkingCachedGrant)
+        }
+        if (cloudOutage || checkingLiveRefusal) {
           vi.useRealTimers();
-        if (discovering || pendingWithoutNotice || updateDuringMetadata || cloudOutage)
-          vi.unstubAllGlobals();
+        }
       }
-      cachedBinding = binding;
-      const reopened = open(requestGrant);
+      const reopened = open(resolveStreamsTransport);
       try {
         const page = await reopened.history.readLatestDirectoryPage?.(40);
         expect(page?.rows).toMatchObject([{ turnId: turn.id }, { turnId: reply.id }]);
         expect(await reopened.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
       } finally {
         reopened.dispose();
-        vi.unstubAllGlobals();
       }
     }
   );

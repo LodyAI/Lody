@@ -64,8 +64,8 @@ catalogs:
       specifier: 0.6.0
       version: 0.6.0
     '@loro-dev/roost':
-      specifier: 0.3.2
-      version: 0.3.2
+      specifier: 0.4.0
+      version: 0.4.0
     '@loro-dev/streams-client':
       specifier: 0.17.1
       version: 0.17.1
@@ -363,7 +363,7 @@ importers:
         specifier: 'catalog:'
         version: 0.5.0
       '@loro-dev/roost':
-        specifier: 0.4.0
+        specifier: 'catalog:'
         version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
@@ -1458,7 +1458,7 @@ importers:
         version: 0.5.0
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.3.2(effect@4.0.2)
+        version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
         version: 0.17.1(effect@4.0.2)
@@ -4677,9 +4677,6 @@ packages:
   '@loro-dev/roost-node@0.4.0':
     resolution: {integrity: sha512-UWe66WQDSdX0ZkNhBEDVYVFS/ZfTHbPwczgNnp8m32bKSDHTMOGWHRm8uHcfh2OVZgtpi+NHJOp6r6x9KfBPdA==}
     engines: {node: '>=22.14.0'}
-
-  '@loro-dev/roost@0.3.2':
-    resolution: {integrity: sha512-uRFPkyiu0b/eyj/3gehTSqjY1RY5jivB0QUBa02Zu9VE2xivVBlNJ0QvilzuSwygtgHwW68G/lw3wQNklBNcog==}
 
   '@loro-dev/roost@0.4.0':
     resolution: {integrity: sha512-ZbUuUKMw1CKKN80fTX+10aiAqnWBYz48LC2qd2WvMt+6sNi+DJn0VNQZrIucJWKWhcL5lWw+u4xjrPU1rqQMyA==}
@@ -17283,14 +17280,6 @@ snapshots:
       '@loro-dev/roost-node-linux-x64-gnu': 0.4.0
       '@loro-dev/roost-node-win32-arm64-msvc': 0.4.0
       '@loro-dev/roost-node-win32-x64-msvc': 0.4.0
-
-  '@loro-dev/roost@0.3.2(effect@4.0.2)':
-    dependencies:
-      '@loro-dev/streams-client': 0.17.1(effect@4.0.2)
-      '@noble/curves': 2.4.0
-      '@noble/hashes': 2.4.0
-    transitivePeerDependencies:
-      - effect
 
   '@loro-dev/roost@0.4.0(effect@4.0.2)':
     dependencies:

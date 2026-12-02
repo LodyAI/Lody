@@ -1,0 +1,1467 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { StoreError } from '@loro-dev/roost';
+import { fromApplicationJson, type LodyHistory } from '@loro-dev/roost/lody-history';
+import {
+  LoroStreamsTokenAuthError,
+  RoostCloudHistoryRequestError,
+  RoostCloudHistoryTransportError,
+  decodeRoostStreamItems,
+  encodeRoostStreamItems,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import type { SessionTurn } from '@lody/shared/session-data';
+import {
+  createRoostHistoryReplica,
+  resetRoostDeviceIdentityCacheForTests,
+  type RoostHistoryReplicaOptions,
+} from '../src/lib/roost-history-replica';
+import {
+  backwardHistoryPage,
+  createFakeLockManager,
+  createRoostFrameProducer,
+  sseControlStream,
+  streamOffset,
+} from './roost-streams-test-fixtures';
+
+const BASE_URL = 'https://streams.example.test';
+
+type MockChunk = {
+  readonly index: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly body: Uint8Array;
+};
+
+function createMockRoostStreamsServer() {
+  const chunks: MockChunk[] = [];
+  let totalBytes = 0;
+  let streamExists = false;
+  let refuseStatus: number | null = null;
+  let readOnlyPosts = false;
+  let postGate: Promise<void> | null = null;
+  const backwardRequests: number[] = [];
+  const postedBatches: Uint8Array[][] = [];
+  const sseHandles = new Set<{
+    close: () => void;
+    push: (body: Uint8Array, updatedOffset: string) => void;
+  }>();
+  let forwardReadCount = 0;
+
+  const appendItems = (items: readonly Uint8Array[]) => {
+    streamExists = true;
+    const body = encodeRoostStreamItems(items);
+    const startOffset = totalBytes;
+    totalBytes += body.byteLength;
+    chunks.push({ index: chunks.length, startOffset, endOffset: totalBytes, body });
+    const nextOffset = streamOffset(totalBytes);
+    for (const handle of sseHandles) handle.push(body, nextOffset);
+  };
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    );
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (refuseStatus !== null) {
+      return new Response(JSON.stringify({ error: 'refused' }), { status: refuseStatus });
+    }
+    if (method === 'HEAD') {
+      if (!streamExists) return new Response(null, { status: 404 });
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'stream-next-offset': streamOffset(totalBytes),
+        },
+      });
+    }
+    if (method === 'PUT') {
+      const existed = streamExists;
+      streamExists = true;
+      return new Response(null, {
+        status: existed ? 200 : 201,
+        headers: { 'stream-next-offset': streamOffset(totalBytes) },
+      });
+    }
+    if (method === 'POST') {
+      if (readOnlyPosts) {
+        return new Response(JSON.stringify({ code: 'space_read_only' }), {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'stream-error-code': 'space_read_only',
+          },
+        });
+      }
+      if (postGate) {
+        await new Promise<void>((resolve, reject) => {
+          if (init?.signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'));
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          void postGate!.then(() => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      }
+      if (!streamExists) return new Response(null, { status: 404 });
+      const raw =
+        init?.body instanceof Uint8Array
+          ? new Uint8Array(init.body)
+          : new Uint8Array(await new Response(init?.body).arrayBuffer());
+      const startOffset = totalBytes;
+      totalBytes += raw.byteLength;
+      chunks.push({ index: chunks.length, startOffset, endOffset: totalBytes, body: raw });
+      postedBatches.push(decodeRoostStreamItems(raw));
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'stream-prev-offset': streamOffset(startOffset),
+          'stream-next-offset': streamOffset(totalBytes),
+        },
+      });
+    }
+
+    if (!streamExists) return new Response(null, { status: 404 });
+
+    if (url.searchParams.get('direction') === 'backward') {
+      const beforeParam = url.searchParams.get('before');
+      const before = beforeParam !== null ? Number(beforeParam) : totalBytes;
+      let target: MockChunk | undefined;
+      for (let i = chunks.length - 1; i >= 0; i -= 1) {
+        if (chunks[i]!.endOffset <= before) {
+          target = chunks[i]!;
+          break;
+        }
+      }
+      if (!target) {
+        return backwardHistoryPage([], { prevOffset: 0, endOffset: 0, atStart: true });
+      }
+      backwardRequests.push(target.index);
+      return backwardHistoryPage([target.body], {
+        prevOffset: target.startOffset,
+        endOffset: target.endOffset,
+        atStart: target.index === 0,
+      });
+    }
+
+    forwardReadCount += 1;
+    if (url.searchParams.get('live') === 'sse') {
+      const sseOffset = url.searchParams.get('offset');
+      const requestedSse =
+        sseOffset && sseOffset !== 'now' && sseOffset !== '-1' ? Number(sseOffset) : totalBytes;
+      const initialBodies =
+        sseOffset && sseOffset !== 'now'
+          ? chunks.filter((chunk) => chunk.startOffset >= requestedSse).map((chunk) => chunk.body)
+          : [];
+      return sseControlStream(
+        streamOffset(totalBytes),
+        init?.signal,
+        (handle) => {
+          sseHandles.add(handle);
+        },
+        initialBodies
+      );
+    }
+
+    const offsetParam = url.searchParams.get('offset');
+    const requestedFrom = offsetParam && offsetParam !== '-1' ? Number(offsetParam) : 0;
+    const pending = chunks.filter((chunk) => chunk.startOffset >= requestedFrom);
+    const body = new Uint8Array(pending.reduce((sum, chunk) => sum + chunk.body.byteLength, 0));
+    let pos = 0;
+    for (const chunk of pending) {
+      body.set(chunk.body, pos);
+      pos += chunk.body.byteLength;
+    }
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'stream-next-offset': streamOffset(totalBytes),
+        'stream-up-to-date': 'true',
+      },
+    });
+  };
+
+  return {
+    fetch: fetchImpl,
+    appendItems,
+    backwardRequests,
+    postedBatches,
+    get forwardReadCount() {
+      return forwardReadCount;
+    },
+    setRefuseStatus(status: number | null) {
+      refuseStatus = status;
+    },
+    setReadOnlyPosts(enabled: boolean) {
+      readOnlyPosts = enabled;
+    },
+    setPostGate(gate: Promise<void> | null) {
+      postGate = gate;
+    },
+    closeSseStreams() {
+      for (const handle of sseHandles) handle.close();
+      sseHandles.clear();
+    },
+  };
+}
+
+type MockServer = ReturnType<typeof createMockRoostStreamsServer>;
+
+async function buildRoostFrameChunks(
+  workspaceId: WorkspaceId,
+  sessionId: SessionId,
+  writerSeedByte: number,
+  build: (ctx: {
+    history: LodyHistory;
+    pullChunk: () => Promise<Uint8Array[]>;
+  }) => Promise<void>
+): Promise<void> {
+  const producer = await createRoostFrameProducer(workspaceId, sessionId, writerSeedByte);
+  try {
+    await producer.runWithIdb(() =>
+      build({ history: producer.history, pullChunk: producer.pullChunk })
+    );
+  } finally {
+    await producer.close();
+  }
+}
+
+function makeUserTurn(id: string, text: string, index: number): SessionTurn {
+  return {
+    id,
+    role: 'user',
+    userId: 'user-1',
+    timestamp: `2026-11-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+    status: 'handled',
+    items: [{ type: 'text', text }],
+    fileDiff: [],
+  };
+}
+
+function makeAssistantPermissionTurn(id: string, requestId: string): SessionTurn {
+  return {
+    id,
+    role: 'assistant',
+    userTurnId: 'u-0',
+    timestamp: '2026-11-01T00:01:00.000Z',
+    finished: true,
+    items: [
+      {
+        type: 'tool_call',
+        toolCallId: `tc-${requestId}`,
+        title: 'Run tool',
+        status: 'in_progress',
+        permissionRequest: { requestId, options: [] },
+      },
+    ],
+    fileDiff: [],
+  };
+}
+
+async function seedUserTurnChunks(
+  server: MockServer,
+  workspaceId: WorkspaceId,
+  sessionId: SessionId,
+  seedByte: number,
+  chunkSizes: readonly number[],
+  idPrefix: string,
+  textPrefix: string
+): Promise<void> {
+  await buildRoostFrameChunks(workspaceId, sessionId, seedByte, async ({ history, pullChunk }) => {
+    let n = 0;
+    for (const size of chunkSizes) {
+      for (let i = 0; i < size; i += 1) {
+        const id = `${idPrefix}${String(n).padStart(2, '0')}`;
+        const parent = await history.latestSealedTurn();
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: id,
+            segmentId: 'primary',
+            parents: parent ? [parent] : [],
+            content: fromApplicationJson(makeUserTurn(id, `${textPrefix}${n}`, n % 60)),
+          },
+          { seal: true }
+        );
+        n += 1;
+      }
+      server.appendItems(await pullChunk());
+    }
+  });
+}
+
+function makeReplica(
+  overrides: Partial<RoostHistoryReplicaOptions> & {
+    readonly workspaceId: WorkspaceId;
+    readonly sessionId: SessionId;
+    readonly dbSuffix: string;
+    readonly seedByte: number;
+    readonly token?: string;
+  }
+) {
+  const { dbSuffix, seedByte, token = 'tok', ...rest } = overrides;
+  return createRoostHistoryReplica({
+    dbName: `lody-roost-replica-v2:${dbSuffix}`,
+    deviceSeed: new Uint8Array(32).fill(seedByte),
+    webSocketEnabled: false,
+    resolveStreamsTransport: async () => ({ gatewayBaseUrl: BASE_URL, token }),
+    ...rest,
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  resetRoostDeviceIdentityCacheForTests();
+});
+
+describe('createRoostHistoryReplica (M4)', () => {
+  it('stops tail-join once 40 visible primaries arrive, pages older chunks on demand, and backfills all on readPublishedSnapshot', { timeout: 15_000 }, async () => {
+    const workspaceId = 'ws-paging' as WorkspaceId;
+    const sessionId = 'sess-paging' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 11, [5, 20, 20], 'turn-', 'msg-');
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const replica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'paging',
+      seedByte: 21,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-paging',
+    });
+
+    try {
+      const latest = await replica.history.readLatestDirectoryPage!(40);
+      expect(latest.rows).toHaveLength(40);
+      expect(latest.rows[0]!.turnId).toBe('turn-05');
+      expect(latest.rows[39]!.turnId).toBe('turn-44');
+      expect(latest.hasMoreOlder).toBe(true);
+      expect(latest.cursor).toMatch(/^[0-9a-f]{32}$/);
+      expect(server.backwardRequests).toEqual([2, 1]);
+
+      const older = await replica.history.readOlderDirectoryPage!(latest.cursor!, 20);
+      expect(older.rows).toHaveLength(5);
+      expect(older.rows[0]!.turnId).toBe('turn-00');
+      expect(older.rows[4]!.turnId).toBe('turn-04');
+      expect(older.hasMoreOlder).toBe(false);
+      expect(older.cursor).toBeNull();
+      expect(server.backwardRequests).toEqual([2, 1, 0]);
+    } finally {
+      replica.dispose();
+    }
+
+    server.backwardRequests.length = 0;
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const replica2 = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'snapshot',
+      seedByte: 22,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-snap',
+    });
+    try {
+      await replica2.prepareLatestWindow();
+      expect(server.backwardRequests).toEqual([2, 1]);
+      const all = await replica2.readPublishedSnapshot();
+      expect(all).toHaveLength(45);
+      expect(all[0]!.id).toBe('turn-00');
+      expect(all[44]!.id).toBe('turn-44');
+      expect(server.backwardRequests).toEqual([2, 1, 0]);
+    } finally {
+      replica2.dispose();
+    }
+  });
+
+  it('automatically backfills missing same-turn sequence prefixes across backward page boundaries', { timeout: 15_000 }, async () => {
+    const workspaceId = 'ws-gap' as WorkspaceId;
+    const sessionId = 'sess-gap' as SessionId;
+    const server = createMockRoostStreamsServer();
+
+    await buildRoostFrameChunks(workspaceId, sessionId, 13, async ({ history, pullChunk }) => {
+      const created = await history.accept({
+        kind: 'message',
+        businessId: 'assistant-split',
+        segmentId: 'primary',
+        parents: [],
+        content: fromApplicationJson({
+          id: 'assistant-split',
+          role: 'assistant',
+          timestamp: '2026-11-01T00:00:00.000Z',
+          finished: false,
+          items: [{ type: 'text', text: 'prefix-' }],
+          fileDiff: [],
+        }),
+      });
+      server.appendItems(await pullChunk());
+
+      await history.append(created.turnId, 1n, [
+        {
+          kind: 'appendText',
+          path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
+          text: 'suffix',
+        },
+      ]);
+      await history.finish(created.turnId, 2n);
+      for (let i = 0; i < 40; i += 1) {
+        const parent = await history.latestSealedTurn();
+        const id = `tail-${String(i).padStart(2, '0')}`;
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: id,
+            segmentId: 'primary',
+            parents: parent ? [parent] : [],
+            content: fromApplicationJson(makeUserTurn(id, `t-${i}`, i)),
+          },
+          { seal: true }
+        );
+      }
+      server.appendItems(await pullChunk());
+    });
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const replica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'gap',
+      seedByte: 23,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-gap',
+    });
+
+    try {
+      await replica.prepareLatestWindow();
+      expect(server.backwardRequests).toEqual([1, 0]);
+      expect(await replica.history.readTurn('assistant-split')).toMatchObject({
+        state: 'ready',
+        turn: {
+          id: 'assistant-split',
+          items: [{ type: 'text', text: 'prefix-suffix' }],
+        },
+      });
+    } finally {
+      replica.dispose();
+    }
+  });
+
+  it('supports direct acceptUserTurn, upload ACK & timeout, idempotent retries, conflicts, respondPermission, and compareTurnOrder', async () => {
+    const workspaceId = 'ws-writes' as WorkspaceId;
+    const sessionId = 'sess-writes' as SessionId;
+    const server = createMockRoostStreamsServer();
+
+    await buildRoostFrameChunks(workspaceId, sessionId, 14, async ({ history, pullChunk }) => {
+      await history.accept(
+        {
+          kind: 'message',
+          businessId: 'u-0',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeUserTurn('u-0', 'first', 0)),
+        },
+        { seal: true }
+      );
+      const u0Parent = await history.latestSealedTurn();
+      await history.accept(
+        {
+          kind: 'message',
+          businessId: 'a-0',
+          segmentId: 'primary',
+          parents: u0Parent ? [u0Parent] : [],
+          content: fromApplicationJson(makeAssistantPermissionTurn('a-0', 'req-1')),
+        },
+        { seal: true }
+      );
+      server.appendItems(await pullChunk());
+    });
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const replica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'writes',
+      seedByte: 24,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-writes',
+    });
+
+    try {
+      await replica.prepareLatestWindow();
+
+      const u1: SessionTurn = {
+        ...makeUserTurn('u-1', 'from browser', 2),
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          modeId: undefined,
+          modelId: undefined,
+          inputBlocks: [{ type: 'text', text: 'from browser' }],
+        },
+      };
+      const accepted = await replica.acceptUserTurn(u1);
+      expect(accepted.turnId).toBe('u-1');
+      expect(accepted.active).toBe(true);
+      expect(await accepted.waitForUploadAck(5_000)).toBe(true);
+      expect(server.postedBatches.length).toBeGreaterThan(0);
+
+      const u2 = makeUserTurn('u-2', 'second browser turn', 3);
+      const accepted2 = await replica.acceptUserTurn(u2);
+      expect(await accepted2.waitForUploadAck(5_000)).toBe(true);
+
+      const retried = await replica.acceptUserTurn(u1);
+      expect(retried.turnId).toBe('u-1');
+      expect(retried.active).toBe(true);
+      expect(await replica.lookupUserTurn(u1)).toMatchObject({
+        status: 'accepted',
+        turnId: 'u-1',
+        active: true,
+        localReplica: true,
+      });
+      expect(await replica.lookupUserTurn(makeUserTurn('u-unknown', 'missing', 4))).toEqual({
+        status: 'unobserved',
+      });
+
+      await expect(
+        replica.acceptUserTurn(makeUserTurn('u-1', 'different content', 2))
+      ).rejects.toSatisfy(
+        (error: unknown) => error instanceof StoreError && error.code === 'conflict'
+      );
+      await expect(
+        replica.lookupUserTurn(makeUserTurn('u-1', 'different content', 2))
+      ).rejects.toSatisfy(
+        (error: unknown) => error instanceof StoreError && error.code === 'conflict'
+      );
+
+      expect(await replica.history.compareTurnOrder!('u-0', 'u-1')).toBeLessThan(0);
+      expect(await replica.history.compareTurnOrder!('u-2', 'u-1')).toBeGreaterThan(0);
+      expect(await replica.history.compareTurnOrder!('u-1', 'u-1')).toBe(0);
+      expect(await replica.history.compareTurnOrder!('u-1', 'u-absent')).toBeNull();
+
+      expect(
+        await replica.respondPermission(
+          'req-1',
+          { outcome: 'selected', optionId: 'allow-once' },
+          { turnId: 'a-0' }
+        )
+      ).toBe(true);
+      expect(await replica.history.readTurn('a-0')).toMatchObject({
+        state: 'ready',
+        turn: {
+          items: [
+            {
+              permissionRequest: {
+                requestId: 'req-1',
+                outcome: { outcome: 'selected', optionId: 'allow-once' },
+              },
+            },
+          ],
+        },
+      });
+      expect(
+        await replica.respondPermission('req-1', { outcome: 'cancelled' }, { turnId: 'a-0' })
+      ).toBe(false);
+
+      const stalled = Promise.withResolvers<void>();
+      server.setPostGate(stalled.promise);
+      const u3 = makeUserTurn('u-3', 'offline turn', 5);
+      const accepted3 = await replica.acceptUserTurn(u3);
+      expect(await replica.history.readTurn('u-3')).toMatchObject({
+        state: 'ready',
+        turn: { id: 'u-3' },
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const ackPromise = accepted3.waitForUploadAck(200);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await ackPromise).toBe(false);
+      vi.useRealTimers();
+      server.setPostGate(null);
+      stalled.resolve();
+      expect(await accepted3.waitForUploadAck(5_000)).toBe(true);
+    } finally {
+      replica.dispose();
+    }
+  });
+
+  it('elects one Web Locks leader across tabs, delegates older reads and uploads from follower, and fails over cleanly', { timeout: 15_000 }, async () => {
+    const workspaceId = 'ws-tabs' as WorkspaceId;
+    const sessionId = 'sess-tabs' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 15, [5, 20, 20], 'tab-turn-', 'tab-');
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+    const makeTab = () =>
+      makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'multi-tab',
+        seedByte: 25,
+        fetch: server.fetch,
+        token: 'tok-tabs',
+      });
+
+    const tabA = makeTab();
+    const tabB = makeTab();
+    try {
+      await tabA.prepareLatestWindow();
+      expect(server.backwardRequests).toEqual([2, 1]);
+      const forwardAfterA = server.forwardReadCount;
+
+      await tabB.prepareLatestWindow();
+      expect(server.forwardReadCount).toBe(forwardAfterA);
+      const latestFromB = await tabB.history.readLatestDirectoryPage!(40);
+      expect(latestFromB.rows).toHaveLength(40);
+      expect(latestFromB.hasMoreOlder).toBe(true);
+
+      const olderFromB = await tabB.history.readOlderDirectoryPage!(latestFromB.cursor!, 20);
+      expect(olderFromB.rows).toHaveLength(5);
+      expect(olderFromB.rows[0]!.turnId).toBe('tab-turn-00');
+      expect(olderFromB.hasMoreOlder).toBe(false);
+      expect(server.backwardRequests).toEqual([2, 1, 0]);
+
+      const acceptedB = await tabB.acceptUserTurn(
+        makeUserTurn('follower-u-1', 'written on tab B', 10)
+      );
+      expect(await acceptedB.waitForUploadAck(5_000)).toBe(true);
+      expect(await tabA.history.readTurn('follower-u-1')).toMatchObject({
+        state: 'ready',
+        turn: { id: 'follower-u-1' },
+      });
+      const postsBeforeFailover = server.postedBatches.length;
+      expect(postsBeforeFailover).toBeGreaterThan(0);
+
+      tabA.dispose();
+      const acceptedPromoted = await tabB.acceptUserTurn(
+        makeUserTurn('promoted-u-2', 'after failover', 11)
+      );
+      expect(await acceptedPromoted.waitForUploadAck(5_000)).toBe(true);
+      expect(server.postedBatches.length).toBeGreaterThan(postsBeforeFailover);
+    } finally {
+      tabA.dispose();
+      tabB.dispose();
+    }
+  });
+
+  it('purges local replica data and fails closed across leader and follower on terminal HTTP 403 refusal', async () => {
+    const workspaceId = 'ws-refuse' as WorkspaceId;
+    const refusedServer = createMockRoostStreamsServer();
+    refusedServer.setRefuseStatus(403);
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+    const makeRefused = () =>
+      makeReplica({
+        workspaceId,
+        sessionId: 'sess-403' as SessionId,
+        dbSuffix: 'refuse-403',
+        seedByte: 27,
+        fetch: refusedServer.fetch,
+        token: 'tok-403',
+      });
+    const leader = makeRefused();
+    const follower = makeRefused();
+
+    try {
+      await expect(leader.prepareLatestWindow()).rejects.toSatisfy(
+        (error: unknown) => error instanceof RoostCloudHistoryRequestError && error.status === 403
+      );
+      expect(leader.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 403 });
+      await expect(leader.history.readTurn('keep-me')).rejects.toMatchObject({ status: 403 });
+      await expect(leader.history.count()).rejects.toMatchObject({ status: 403 });
+      await expect(leader.acceptUserTurn(makeUserTurn('u-x', 'blocked', 1))).rejects.toMatchObject({
+        status: 403,
+      });
+
+      await expect(follower.prepareLatestWindow()).rejects.toMatchObject({ status: 403 });
+      await expect(
+        follower.acceptUserTurn(makeUserTurn('u-y', 'blocked follower', 2))
+      ).rejects.toMatchObject({ status: 403 });
+    } finally {
+      leader.dispose();
+      follower.dispose();
+    }
+  });
+
+  it('latches refusal on LoroStreamsTokenAuthError 403, keeps space_read_only readable, and rejects new followers after post-ready refusal', async () => {
+    const workspaceId = 'ws-auth-ro' as WorkspaceId;
+    const sessionId = 'sess-auth-ro' as SessionId;
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    let tokenCalls = 0;
+    const tokenRefused = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'token-403',
+      seedByte: 28,
+      disableWebLocks: true,
+      resolveStreamsTransport: async () => {
+        tokenCalls += 1;
+        throw new LoroStreamsTokenAuthError('Access revoked', 403);
+      },
+    });
+    try {
+      await expect(tokenRefused.prepareLatestWindow()).rejects.toMatchObject({ status: 403 });
+      expect(tokenRefused.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 403 });
+      expect(tokenRefused.ownerReadAllowed()).toBe(false);
+      await expect(
+        tokenRefused.acceptUserTurn(makeUserTurn('u-revoked', 'no', 1))
+      ).rejects.toMatchObject({ status: 403 });
+      expect(tokenCalls).toBe(1);
+    } finally {
+      tokenRefused.dispose();
+    }
+
+    const roServer = createMockRoostStreamsServer();
+    await seedUserTurnChunks(roServer, workspaceId, sessionId, 17, [1], 'ro-turn-', 'readable-');
+    roServer.setReadOnlyPosts(true);
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+    const roReplica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'read-only',
+      seedByte: 29,
+      fetch: roServer.fetch,
+      token: 'tok-ro',
+    });
+    try {
+      await roReplica.prepareLatestWindow();
+      const accepted = await roReplica.acceptUserTurn(makeUserTurn('u-ro-write', 'blocked write', 1));
+      await expect(accepted.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
+      expect(roReplica.syncStatus()).toMatchObject({
+        phase: 'ready',
+        httpStatus: 403,
+        writeBlocked: true,
+      });
+      await expect(
+        roReplica.acceptUserTurn(makeUserTurn('u-ro-write-2', 'blocked write 2', 2))
+      ).rejects.toMatchObject({ status: 403 });
+      expect(await roReplica.history.readTurn('ro-turn-00')).toMatchObject({ state: 'ready' });
+    } finally {
+      roReplica.dispose();
+    }
+
+    const postRefuseServer = createMockRoostStreamsServer();
+    await seedUserTurnChunks(
+      postRefuseServer,
+      workspaceId,
+      sessionId,
+      18,
+      [1],
+      'pre-existing-',
+      'cached-'
+    );
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+    const makePostTab = () =>
+      makeReplica({
+        workspaceId,
+        sessionId: 'sess-post-403' as SessionId,
+        dbSuffix: 'post-403',
+        seedByte: 30,
+        fetch: postRefuseServer.fetch,
+        token: 'tok-post',
+      });
+    const postLeader = makePostTab();
+    let lateFollower: ReturnType<typeof createRoostHistoryReplica> | undefined;
+    try {
+      await postLeader.prepareLatestWindow();
+      expect(await postLeader.history.readTurn('pre-existing-00')).toMatchObject({
+        state: 'ready',
+      });
+      postRefuseServer.setRefuseStatus(403);
+      await expect(postLeader.history.readLatestDirectoryPage!(40)).resolves.toBeDefined();
+      await expect(postLeader.readPublishedSnapshot()).resolves.toBeDefined();
+
+      lateFollower = makePostTab();
+      postLeader.dispose();
+      await expect(lateFollower.prepareLatestWindow()).rejects.toMatchObject({ status: 403 });
+      await expect(lateFollower.history.readTurn('pre-existing-00')).rejects.toMatchObject({
+        status: 403,
+      });
+    } finally {
+      postLeader.dispose();
+      lateFollower?.dispose();
+    }
+  });
+
+  it('keeps terminal refusal monotonic across teardown, latches 401 after space_read_only, awaits booting leader, and matches re-appended primaries', async () => {
+    const workspaceId = 'ws-r2' as WorkspaceId;
+    const sessionId = 'sess-r2' as SessionId;
+
+    const roThenRevoke = createMockRoostStreamsServer();
+    await buildRoostFrameChunks(workspaceId, sessionId, 31, async ({ history, pullChunk }) => {
+      const first = await history.accept(
+        {
+          kind: 'message',
+          businessId: 'reappend-u1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeUserTurn('reappend-u1', 'v1', 0)),
+        },
+        { seal: true }
+      );
+      await history.supersedeAndAppend({
+        operationId: 'reappend-op',
+        supersedes: [first.turnId],
+        replacements: [
+          {
+            businessId: 'reappend-u1',
+            segmentId: 'primary:v2',
+            parents: [],
+            content: fromApplicationJson(makeUserTurn('reappend-u1', 'v2', 1)),
+            seal: true,
+          },
+        ],
+      });
+      roThenRevoke.appendItems(await pullChunk());
+    });
+    roThenRevoke.setReadOnlyPosts(true);
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+    let releaseFirstFetch: (() => void) | undefined;
+    const firstFetchReached = Promise.withResolvers<void>();
+    let heldFirstFetch = false;
+    const gatedFetch: typeof fetch = async (input, init) => {
+      if (!heldFirstFetch) {
+        heldFirstFetch = true;
+        await new Promise<void>((resolve) => {
+          releaseFirstFetch = resolve;
+          firstFetchReached.resolve();
+        });
+      }
+      return roThenRevoke.fetch(input, init);
+    };
+
+    const leader = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'r2',
+      seedByte: 31,
+      fetch: gatedFetch,
+      token: 'tok-r2',
+    });
+    const follower = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'r2',
+      seedByte: 31,
+      fetch: roThenRevoke.fetch,
+      token: 'tok-r2',
+    });
+    const observedStatuses: string[] = [];
+    const unwatch = leader.watchSyncStatus(() => {
+      observedStatuses.push(leader.syncStatus().phase);
+    });
+    try {
+      const leaderReady = leader.prepareLatestWindow();
+      const followerReady = follower.prepareLatestWindow();
+      await firstFetchReached.promise;
+      releaseFirstFetch!();
+      await Promise.all([leaderReady, followerReady]);
+
+      expect(await leader.lookupUserTurn(makeUserTurn('reappend-u1', 'v1', 0))).toMatchObject({
+        status: 'accepted',
+        turnId: 'reappend-u1',
+        active: false,
+      });
+      expect(await leader.lookupUserTurn(makeUserTurn('reappend-u1', 'v2', 1))).toMatchObject({
+        status: 'accepted',
+        turnId: 'reappend-u1',
+        active: true,
+      });
+      await expect(
+        leader.lookupUserTurn(makeUserTurn('reappend-u1', 'v3-conflict', 2))
+      ).rejects.toBeInstanceOf(StoreError);
+
+      const writeRes = await leader.acceptUserTurn(makeUserTurn('u-ro-r2', 'blocked', 3));
+      await expect(writeRes.waitForUploadAck(150)).rejects.toMatchObject({ status: 403 });
+      await vi.waitFor(() => {
+        expect(leader.syncStatus()).toMatchObject({
+          phase: 'ready',
+          httpStatus: 403,
+          writeBlocked: true,
+        });
+      });
+
+      roThenRevoke.setRefuseStatus(401);
+      roThenRevoke.closeSseStreams();
+      leader.refresh();
+      await vi.waitFor(() => {
+        expect(leader.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 401 });
+      });
+      expect(leader.ownerReadAllowed()).toBe(false);
+      await vi.waitFor(() => {
+        expect(follower.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 401 });
+      });
+      expect(follower.ownerReadAllowed()).toBe(false);
+
+      const refusedIdx = observedStatuses.indexOf('refused');
+      expect(refusedIdx).toBeGreaterThanOrEqual(0);
+      expect(observedStatuses.slice(refusedIdx).every((p) => p === 'refused')).toBe(true);
+    } finally {
+      unwatch();
+      leader.dispose();
+      follower.dispose();
+    }
+  });
+
+  it('does not self-invalidate observe during readOlderDirectoryPage, chunks >256 readTurns, and syncs Streams in lookupUserTurn before concluding unobserved', { timeout: 15_000 }, async () => {
+    const workspaceId = 'ws-r3' as WorkspaceId;
+    const sessionId = 'sess-r3' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 37, [5, 20, 20], 'r3-turn-', 'body-');
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const replica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'r3-paging',
+      seedByte: 37,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-r3',
+    });
+
+    try {
+      let structureEventsDuringOlder = 0;
+      let watchingOlder = false;
+      const obs = replica.history.observe((change) => {
+        if (watchingOlder && change.kind === 'structure') structureEventsDuringOlder += 1;
+      });
+      const initialPage = await obs.initialPage!;
+      expect(initialPage.rows).toHaveLength(40);
+      expect(initialPage.hasMoreOlder).toBe(true);
+
+      watchingOlder = true;
+      const older = await replica.history.readOlderDirectoryPage!(initialPage.cursor!, 20);
+      watchingOlder = false;
+      expect(older.rows).toHaveLength(5);
+      expect(structureEventsDuringOlder).toBe(0);
+      obs.unsubscribe();
+
+      const manyIds = Array.from({ length: 270 }, (_, idx) =>
+        idx < 45 ? `r3-turn-${String(idx).padStart(2, '0')}` : `missing-${idx}`
+      );
+      const reads = await replica.history.readTurns!(manyIds);
+      expect(reads).toHaveLength(270);
+      expect(reads[0]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-00' } });
+      expect(reads[44]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-44' } });
+      expect(reads[269]).toEqual({ state: 'missing' });
+    } finally {
+      replica.dispose();
+    }
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const coldReplica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'r3-cold-lookup',
+      seedByte: 38,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-r3-cold',
+    });
+    try {
+      expect(
+        await coldReplica.lookupUserTurn(makeUserTurn('r3-turn-00', 'body-0', 0))
+      ).toMatchObject({
+        status: 'accepted',
+        turnId: 'r3-turn-00',
+        active: true,
+      });
+    } finally {
+      coldReplica.dispose();
+    }
+  });
+
+  it('suspends sync on sign-out, enforces cold-read refusal and backfill, and emits changed for live streaming edits', { timeout: 15_000 }, async () => {
+    const workspaceId = 'ws-r4' as WorkspaceId;
+    const sessionId = 'sess-r4' as SessionId;
+    const server = createMockRoostStreamsServer();
+    const producer = await createRoostFrameProducer(workspaceId, sessionId, 41, {
+      dbName: 'producer-r4-stream',
+    });
+    try {
+      const streamTurnId = await producer.runWithIdb(async () => {
+        for (let i = 0; i < 45; i += 1) {
+          const id = `r4-turn-${String(i).padStart(2, '0')}`;
+          await producer.history.accept(
+            {
+              kind: 'message',
+              businessId: id,
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(makeUserTurn(id, `msg-${i}`, i)),
+            },
+            { seal: true }
+          );
+          if (i === 19 || i === 44) server.appendItems(await producer.pullChunk());
+        }
+        const createdAssistant = await producer.history.accept(
+          {
+            kind: 'message',
+            businessId: 'r4-stream-assistant',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({
+              id: 'r4-stream-assistant',
+              role: 'assistant',
+              timestamp: '2026-11-01T00:10:00.000Z',
+              finished: false,
+              items: [{ type: 'text', text: 'hello' }],
+              fileDiff: [],
+            }),
+          },
+          { seal: false }
+        );
+        server.appendItems(await producer.pullChunk());
+        return createdAssistant.turnId;
+      });
+
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+      let allowed = true;
+      let grantCalls = 0;
+      const replica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'r4-main',
+        seedByte: 42,
+        isSyncAllowed: () => allowed,
+        fetch: server.fetch,
+        resolveStreamsTransport: async () => {
+          grantCalls += 1;
+          return { gatewayBaseUrl: BASE_URL, token: 'tok-r4' };
+        },
+      });
+      const events: { kind: string; ids?: readonly string[] }[] = [];
+      let obs: ReturnType<typeof replica.history.observe> | undefined;
+      try {
+        obs = replica.history.observe((change) => {
+          events.push({
+            kind: change.kind,
+            ...(change.kind === 'changed' ? { ids: change.ids } : {}),
+          });
+        });
+        await obs.initialPage!;
+        events.length = 0;
+
+        const editFrames = await producer.runWithIdb(async () => {
+          await producer.history.append(streamTurnId, 1n, [
+            {
+              kind: 'appendText',
+              path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
+              text: ' world',
+            },
+          ]);
+          return producer.pullChunk();
+        });
+        server.appendItems(editFrames);
+        server.closeSseStreams();
+        replica.refresh();
+        await vi.waitFor(() => {
+          expect(
+            events.some((e) => e.kind === 'changed' && e.ids?.includes('r4-stream-assistant'))
+          ).toBe(true);
+        });
+        expect(events.some((e) => e.kind === 'structure')).toBe(false);
+
+        allowed = false;
+        await replica.suspendSync();
+        expect(replica.syncStatus().phase).toBe('idle');
+        const callsAfterSuspend = grantCalls;
+        replica.refresh();
+        await expect(replica.prepareLatestWindow()).rejects.toBeInstanceOf(
+          RoostCloudHistoryTransportError
+        );
+        await expect(
+          replica.acceptUserTurn(makeUserTurn('signed-out-u1', 'blocked', 1))
+        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        expect(grantCalls).toBe(callsAfterSuspend);
+
+        allowed = true;
+        await replica.prepareLatestWindow();
+        expect(replica.syncStatus().phase).toBe('ready');
+
+        let transient503 = false;
+        const serverRo = createMockRoostStreamsServer();
+        serverRo.setReadOnlyPosts(true);
+        const roFetch: typeof fetch = async (input, init) => {
+          if (transient503 && (!init?.method || init.method === 'GET')) {
+            return new Response('unavailable', { status: 503 });
+          }
+          return serverRo.fetch(input, init);
+        };
+        let followerAllowed = true;
+        const leaderRo = makeReplica({
+          workspaceId: 'ws-r4-wb' as WorkspaceId,
+          sessionId: 'sess-r4-wb' as SessionId,
+          dbSuffix: 'r4-wb',
+          seedByte: 44,
+          fetch: roFetch,
+          token: 'tok-wb',
+        });
+        const followerRo = makeReplica({
+          workspaceId: 'ws-r4-wb' as WorkspaceId,
+          sessionId: 'sess-r4-wb' as SessionId,
+          dbSuffix: 'r4-wb',
+          seedByte: 45,
+          isSyncAllowed: () => followerAllowed,
+          fetch: roFetch,
+          token: 'tok-wb',
+        });
+        try {
+          await Promise.all([leaderRo.prepareLatestWindow(), followerRo.prepareLatestWindow()]);
+          const wbTurn = makeUserTurn('wb-u1', 'blocked', 1);
+          const wbWrite = await leaderRo.acceptUserTurn(wbTurn);
+          await expect(wbWrite.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
+          expect(leaderRo.syncStatus()).toMatchObject({ writeBlocked: true, httpStatus: 403 });
+          await expect(leaderRo.lookupUserTurn(wbTurn)).rejects.toMatchObject({ status: 403 });
+
+          transient503 = true;
+          serverRo.closeSseStreams();
+          leaderRo.refresh();
+          await vi.waitFor(() => {
+            expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+          });
+          transient503 = false;
+
+          followerAllowed = false;
+          await followerRo.suspendSync();
+          expect(followerRo.syncStatus().phase).toBe('idle');
+          serverRo.closeSseStreams();
+          leaderRo.refresh();
+          await vi.waitFor(() => {
+            expect(leaderRo.syncStatus().phase).toBe('ready');
+          });
+          expect(followerRo.syncStatus().phase).toBe('idle');
+          expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+
+          serverRo.setReadOnlyPosts(false);
+          expect(await leaderRo.lookupUserTurn(wbTurn)).toMatchObject({
+            status: 'accepted',
+            turnId: wbTurn.id,
+            active: true,
+          });
+          expect(leaderRo.syncStatus().writeBlocked).toBeUndefined();
+          const recoveredWrite = await leaderRo.acceptUserTurn(
+            makeUserTurn('wb-u2', 'recovered', 2)
+          );
+          expect(await recoveredWrite.waitForUploadAck(2_000)).toBe(true);
+        } finally {
+          leaderRo.dispose();
+          followerRo.dispose();
+        }
+      } finally {
+        obs?.unsubscribe();
+        replica.dispose();
+      }
+
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const coldReader = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'r4-cold-read',
+        seedByte: 43,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        token: 'tok-r4-cold',
+      });
+      try {
+        expect(await coldReader.history.readTurn('r4-turn-00')).toMatchObject({
+          state: 'ready',
+          turn: { id: 'r4-turn-00' },
+        });
+        expect(await coldReader.history.count()).toBe(46);
+      } finally {
+        coldReader.dispose();
+      }
+
+      server.setRefuseStatus(403);
+      const revokedCold = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'r4-cold-read',
+        seedByte: 43,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        token: 'tok-revoked',
+      });
+      try {
+        await expect(revokedCold.history.readTurn('r4-turn-00')).rejects.toMatchObject({
+          status: 403,
+        });
+        await expect(revokedCold.history.count()).rejects.toMatchObject({ status: 403 });
+        await expect(
+          revokedCold.respondPermission('req-cold', { outcome: 'cancelled' })
+        ).rejects.toMatchObject({ status: 403 });
+      } finally {
+        revokedCold.dispose();
+      }
+    } finally {
+      await producer.close();
+    }
+  });
+
+  it('forwards previousToken on 401 refresh, recovers closed IDB inside leader startup, heals stale pending upload markers, and works without BroadcastChannel', async () => {
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-audit-fixes' as WorkspaceId;
+    const sessionId = 'sess-audit-fixes' as SessionId;
+    await buildRoostFrameChunks(workspaceId, sessionId, 71, async ({ history, pullChunk }) => {
+      await history.accept(
+        {
+          kind: 'message',
+          businessId: 'audit-t0',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeUserTurn('audit-t0', 'hello', 0)),
+        },
+        { seal: true }
+      );
+      server.appendItems(await pullChunk());
+    });
+    const seenTransportCalls: Array<{ forceRefresh?: boolean; previousToken?: string }> = [];
+    let currentToken = 'tok-expired-1';
+    let rejectedExpired = false;
+    const authFetch: typeof fetch = async (input, init) => {
+      const authHeader = new Headers(init?.headers).get('authorization');
+      if (!rejectedExpired && authHeader === 'Bearer tok-expired-1') {
+        rejectedExpired = true;
+        return new Response('unauthorized', { status: 401 });
+      }
+      return server.fetch(input, init);
+    };
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+    vi.stubGlobal('BroadcastChannel', undefined);
+
+    const dbName = 'lody-roost-replica-v2:audit-p1-fixes';
+    const replica = createRoostHistoryReplica({
+      accountId: 'acct-audit',
+      workspaceId,
+      sessionId,
+      dbName,
+      webSocketEnabled: false,
+      deviceSeed: new Uint8Array(32).fill(72),
+      fetch: authFetch,
+      resolveStreamsTransport: async (opts) => {
+        seenTransportCalls.push({
+          forceRefresh: opts?.forceRefresh,
+          previousToken: opts?.previousToken,
+        });
+        if (opts?.forceRefresh && opts.previousToken === 'tok-expired-1') {
+          currentToken = 'tok-fresh-2';
+        }
+        return { token: currentToken, gatewayBaseUrl: BASE_URL };
+      },
+    });
+    try {
+      await replica.prepareLatestWindow();
+      expect(replica.syncStatus().phase).toBe('ready');
+      expect(
+        seenTransportCalls.some(
+          (call) => call.forceRefresh === true && call.previousToken === 'tok-expired-1'
+        )
+      ).toBe(true);
+
+      const writtenTurn = makeUserTurn('audit-t1', 'direct-without-bc', 1);
+      const accepted = await replica.acceptUserTurn(writtenTurn);
+      expect(await accepted.waitForUploadAck(5_000)).toBe(true);
+      expect((await replica.history.readAll()).map((entry) => entry.id)).toEqual([
+        'audit-t0',
+        'audit-t1',
+      ]);
+
+      const { IndexedDbStorage, Store } = await import('@loro-dev/roost');
+      const { getLoroSessionHistoryStreamId } = await import('@lody/shared');
+      const { LOCAL_UPLOAD_PENDING_TABLE } = await import('../src/lib/roost-replica/storage');
+      const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const directStorage = await IndexedDbStorage.open(dbName);
+      try {
+        const directStore = new Store(directStorage, () => true, {
+          clock: () => BigInt(Date.now()),
+          randomBytes: () => globalThis.crypto.getRandomValues(new Uint8Array(16)),
+        });
+        const directStream = directStore.stream(streamId);
+        await directStream.compareAndWriteIndex(
+          [
+            {
+              table: LOCAL_UPLOAD_PENDING_TABLE,
+              key: new TextEncoder().encode(writtenTurn.id),
+              value: null,
+            },
+          ],
+          [
+            {
+              table: LOCAL_UPLOAD_PENDING_TABLE,
+              key: new TextEncoder().encode(writtenTurn.id),
+              value: new TextEncoder().encode(JSON.stringify({ v: 1 })),
+            },
+          ]
+        );
+      } finally {
+        await directStorage.close();
+      }
+
+      expect(await replica.lookupUserTurn(writtenTurn)).toMatchObject({
+        status: 'accepted',
+        turnId: writtenTurn.id,
+        active: true,
+      });
+
+      for (const [id, text, idx] of [
+        ['audit-t2', 'after-idb-close-1', 2],
+        ['audit-t3', 'after-idb-close-2', 3],
+      ] as const) {
+        await replica.suspendSync();
+        const closeOpen = indexedDB.open(dbName, 999);
+        closeOpen.onupgradeneeded = () => {
+          closeOpen.transaction?.abort();
+        };
+        await new Promise<void>((resolve) => {
+          closeOpen.onerror = () => resolve();
+          closeOpen.onsuccess = () => {
+            closeOpen.result.close();
+            resolve();
+          };
+        });
+        const afterRecover = await replica.acceptUserTurn(makeUserTurn(id, text, idx));
+        expect(await afterRecover.waitForUploadAck(5_000)).toBe(true);
+      }
+
+      const dupProducer = await createRoostFrameProducer(workspaceId, sessionId, 75, {
+        initialClockMs: 1_700_000_005_000n,
+      });
+      try {
+        await dupProducer.runWithIdb(async () => {
+          await dupProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'audit-t0',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(makeUserTurn('audit-t0', 'hello-newer-writer', 4)),
+            },
+            { seal: true }
+          );
+          server.appendItems(await dupProducer.pullChunk());
+        });
+      } finally {
+        await dupProducer.close();
+      }
+      replica.refresh();
+      await vi.waitFor(async () => {
+        const snap = await replica.readPublishedSnapshot();
+        expect(snap.filter((entry) => entry.id === 'audit-t0')).toHaveLength(1);
+        expect(snap.find((entry) => entry.id === 'audit-t0')?.items).toEqual([
+          { type: 'text', text: 'hello-newer-writer' },
+        ]);
+      });
+      const dedupedLatest = await replica.history.readLatestDirectoryPage!(10);
+      expect(dedupedLatest.rows.filter((row) => row.turnId === 'audit-t0')).toHaveLength(1);
+      expect(await replica.history.count()).toBe(4);
+    } finally {
+      replica.dispose();
+    }
+  });
+
+  it('does not latch refusal on sign-out synthetic 401 and rejects prepareLatestWindow when suspended after promotion', async () => {
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-signout-race' as WorkspaceId;
+    const sessionId = 'sess-signout-race' as SessionId;
+    await buildRoostFrameChunks(workspaceId, sessionId, 81, async ({ history, pullChunk }) => {
+      await history.accept(
+        {
+          kind: 'message',
+          businessId: 'signout-t0',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeUserTurn('signout-t0', 'seed', 0)),
+        },
+        { seal: true }
+      );
+      server.appendItems(await pullChunk());
+    });
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+    let syncAllowed = true;
+    let transportEntered: PromiseWithResolvers<void> | undefined;
+    let transportGate: PromiseWithResolvers<void> | undefined;
+    let triggerSuspendOnResolve = false;
+    let suspendOnResolvePromise: Promise<void> | undefined;
+    const dbName = 'lody-roost-replica-v2:signout-401-race';
+    const replica = createRoostHistoryReplica({
+      accountId: 'acct-signout',
+      workspaceId,
+      sessionId,
+      dbName,
+      webSocketEnabled: false,
+      deviceSeed: new Uint8Array(32).fill(82),
+      fetch: server.fetch,
+      isSyncAllowed: () => syncAllowed,
+      resolveStreamsTransport: async () => {
+        if (triggerSuspendOnResolve) {
+          triggerSuspendOnResolve = false;
+          suspendOnResolvePromise = replica.suspendSync();
+        }
+        if (transportGate) {
+          transportEntered?.resolve();
+          await transportGate.promise;
+          throw new LoroStreamsTokenAuthError('Missing Loro Streams token provider auth token', 401);
+        }
+        return { token: 'tok-ok', gatewayBaseUrl: BASE_URL };
+      },
+    });
+    try {
+      triggerSuspendOnResolve = true;
+      await expect(replica.prepareLatestWindow()).rejects.toBeInstanceOf(
+        RoostCloudHistoryTransportError
+      );
+      await suspendOnResolvePromise;
+      expect(replica.syncStatus().phase).toBe('idle');
+
+      await replica.prepareLatestWindow();
+      expect(replica.syncStatus().phase).toBe('ready');
+
+      await replica.suspendSync();
+      transportEntered = Promise.withResolvers<void>();
+      transportGate = Promise.withResolvers<void>();
+      const pendingOpen = replica.prepareLatestWindow();
+      await transportEntered.promise;
+      syncAllowed = false;
+      transportGate.resolve();
+      await expect(pendingOpen).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+      expect(replica.syncStatus().phase).not.toBe('refused');
+
+      transportEntered = undefined;
+      transportGate = undefined;
+      await replica.suspendSync();
+      syncAllowed = true;
+      await replica.prepareLatestWindow();
+      expect(replica.syncStatus().phase).toBe('ready');
+      expect((await replica.history.readAll()).map((entry) => entry.id)).toEqual(['signout-t0']);
+    } finally {
+      replica.dispose();
+    }
+  });
+});

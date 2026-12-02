@@ -499,12 +499,6 @@ function routeRoostHistory(
       })
       .catch(() => {});
   };
-  const unsubscribePublication = cloud.watchPublication(() => {
-    if (selection?.reader === owner || ownerAdmission) {
-      clearRetry();
-      refresh();
-    }
-  });
   const unsubscribeStatus = cloud.watchSyncStatus(() => {
     if (disposed || !cloudAllowed) return;
     const { phase } = cloud.syncStatus();
@@ -709,7 +703,6 @@ function routeRoostHistory(
       selection?.invalidated.abort();
       ownerAdmission?.cancel();
       ownerAdmission = undefined;
-      unsubscribePublication();
       unsubscribeStatus();
       clearRetry();
       for (const observer of observers) observer.observation?.unsubscribe();
@@ -1927,14 +1920,26 @@ const createRoostSessionDataFactoryFromTransport =
         requestId: string,
         outcome: PermissionOutcome,
         commandOptions?: { readonly turnId?: string }
-      ): Promise<boolean> =>
-        Boolean(
+      ): Promise<boolean> => {
+        if (routed) {
+          const cloud = await routed.resolveCloudWrite();
+          if (cloud) {
+            const handled = await cloud.respondPermission(requestId, outcome, commandOptions);
+            if (handled) return true;
+            if (commandOptions?.turnId) {
+              const present = await cloud.history.readTurn(commandOptions.turnId);
+              if (present.state === 'ready') return false;
+            }
+          }
+        }
+        return Boolean(
           await write('respond_permission', {
             requestId,
             outcome,
             ...(commandOptions ? { options: commandOptions } : {}),
           })
-        ),
+        );
+      },
       replaceEditableTail: async (
         _input: ReplaceEditableTailInput
       ): Promise<SessionEditableTailResult> =>
@@ -1969,6 +1974,24 @@ const createRoostSessionDataFactoryFromTransport =
       },
     };
 
+    const acceptOnCloudOrOwner = async (
+      entry: SessionTurn,
+      ownerOp: 'accept_input' | 'accept_input_and_dispatch'
+    ): Promise<SessionInputAcceptanceResult> => {
+      const cloud = await routed?.resolveCloudWrite();
+      if (cloud) {
+        const accepted = await cloud.acceptUserTurn(entry);
+        return {
+          status: 'accepted',
+          turnId: accepted.turnId,
+          active: accepted.active,
+          localReplica: true,
+          waitForUploadAck: accepted.waitForUploadAck,
+        };
+      }
+      return validateInputAcceptance(await write(ownerOp, { entry }), entry.id);
+    };
+
     const sessionData = createRoostSessionData({
       sessionId,
       history: routed?.history ?? history,
@@ -1976,15 +1999,16 @@ const createRoostSessionDataFactoryFromTransport =
       snapshots,
       inputAcceptance: {
         targetMachineId,
-        accept: async (entry) =>
-          validateInputAcceptance(await write('accept_input', { entry }), entry.id),
-        acceptAndDispatch: async (entry) =>
-          validateInputAcceptance(await write('accept_input_and_dispatch', { entry }), entry.id),
-        lookup: async (entry) =>
-          validateInputAcceptance(
+        accept: (entry) => acceptOnCloudOrOwner(entry, 'accept_input'),
+        acceptAndDispatch: (entry) => acceptOnCloudOrOwner(entry, 'accept_input_and_dispatch'),
+        lookup: async (entry) => {
+          const cloud = await routed?.resolveCloudWrite({ allowWriteBlocked: true });
+          if (cloud) return cloud.lookupUserTurn(entry);
+          return validateInputAcceptance(
             await readHistory({ kind: 'inputAcceptance', entry }),
             entry.id
-          ),
+          );
+        },
       },
       dispose: () => {
         disposed = true;
