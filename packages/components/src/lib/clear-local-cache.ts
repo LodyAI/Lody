@@ -39,7 +39,7 @@ import { getRegisteredAuthClient } from './auth-client-singleton';
 import { getIpcServices } from './electron-ipc-client';
 import { isWarmWindow } from './desktop-window';
 import { ROOST_HISTORY_CACHE_DB } from './roost-history-cache';
-import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './roost-history-replica';
+import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './roost-replica/db-names';
 import { SESSION_INPUT_DATABASE } from './session-input-storage';
 import {
   CLIENT_LOG_DATABASE,
