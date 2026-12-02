@@ -237,7 +237,7 @@ describe('MessageHandler machine registration', () => {
         localAttachmentDownload: 1,
         sessionInputDispatch: 1,
         mcpToolDiscovery: 1,
-        mcpLocalAuthentication: 1,
+        mcpLocalAuthentication: 2,
         codexAuthProfiles: 1,
         sessionInputWithdraw: 1,
         ...(hostCapabilities.builtinPi ? { builtinPi: 1 } : {}),

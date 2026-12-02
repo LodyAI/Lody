@@ -71,6 +71,34 @@ Changing the requester retires MCP-bearing Sessions before another human reuses 
 Refresh rotation is serialized, and replacement records become durable before reuse.
 Browser codes/verifiers remain attempt-local; UI status contains no tokens.
 
+## Official catalog, headless sign-in and readiness
+
+The official catalog ([templates](../../../../packages/shared/src/official-mcp-catalog.ts))
+seeds ordinary catalog rows, so sessions, defaults and authorization need no template
+awareness. Rows carry no template id; Settings and `lody_catalog` recognise an entry by its
+HTTPS host and path, a loopback HTTP address (desktop apps such as Figma), or stdio package.
+Figma's remote server refuses dynamic client registration (403), so only its desktop server is listed. Logos are inlined SVG paths from licensed sources
+(listed in THIRD_PARTY_NOTICES.md), so the catalog makes no network request in local-only
+builds; DeepWiki has no licensed mark yet and keeps a monogram. Cards show the viewer's
+machines as side-by-side monitor icons whose hover or focus names each machine and its state.
+
+Machines without a reachable browser keep the same attempt, PKCE verifier and state. The
+loopback listener still runs; a `complete` action takes the browser's final
+`127.0.0.1/callback` address and resolves the same single-use exchange after the attempt's
+own `state` matches. Whichever arrives first wins and the attempt ends. `lody mcp auth`
+drives this through local Machine RPC to the machine's own daemon, so an SSH or container
+host signs in on itself and no machine manages another's credentials. The action is gated by
+`mcpLocalAuthentication` v2.
+
+Cards need "ready on N of your machines" without cross-machine RPC. After the owner's own
+status, sign-in or tool listing, the daemon publishes a Machine Flock `mcpReadiness` row:
+state, tool count, observation time and a fingerprint of the shared connection. It holds no
+token, header, URL, authorization link or account, and a fingerprint mismatch hides it after
+an edit. Settings counts only the viewer's own machines, because another member's sign-in
+never serves the viewer's sessions. A row reveals that the machine owner checked or signed
+in to a service; members who can read that Machine Flock already see its Providers and
+quotas. Status reads never demote a listed "ready" row to "authorized".
+
 ## Evidence and limits
 
 [Service fixtures](../../../../apps/cli/src/mcp/authentication/service.test.ts) exercise
@@ -97,7 +125,11 @@ this does not establish a full Electron smoke test.
 reference for local custody/relaying, not proof of universal compatibility. Standards:
 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html),
 [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
-Remote callback management, provider revocation and credential sharing remain outside
-this implementation.
+Managing another machine's callbacks or credentials, provider revocation and credential
+sharing remain outside this implementation. Template, paste and readiness behaviour is covered
+by [service](../../../../apps/cli/src/mcp/authentication/service.test.ts),
+[CLI](../../../../apps/cli/src/commands/mcp-auth.test.ts),
+[Flock](../../../../packages/shared/tests/machine-flock.test.ts) and Settings tests; live
+provider consent for the official templates is unverified.
 
 PR: [#1938](https://github.com/LodyAI/Lody/pull/1938).

@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
+import { describeMcpServer, getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -1032,7 +1032,7 @@ export function PluginsPanel() {
                       </span>
                     </b>
                     <span {...stylex.props(ps.plugBody)}>
-                      {server.description || 'No description.'}
+                      {describeMcpServer(server) || 'No description.'}
                     </span>
                   </div>
                   <div {...stylex.props(ps.plugSide)}>

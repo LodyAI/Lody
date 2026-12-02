@@ -246,6 +246,29 @@ lody project list --help
 lody project delete --help
 ```
 
+### MCP 服务器与登录授权
+
+在 **设置 → MCP** 点 **添加服务器**，会看到两个标签页：**集成** 列出 Lody 官方精选的 MCP 服务器，
+**自定义** 用来添加任意 stdio 或 Streamable HTTP 服务器。添加官方服务器后会成为普通的工作区服务器，并由你
+决定新会话是否默认选中它。所有已添加的服务器都在同一个列表里；官方服务器那一行会显示本机状态（工具数量，
+或仍需的登录授权、令牌）以及在你的哪些机器上已就绪。登录授权和令牌只保存在各台机器的系统凭据库中；机器之间
+只共享不含凭据的就绪摘要，绝不共享令牌。
+
+CLI 提供同样的目录，并支持在没有桌面的机器（SSH、容器、远程主机）上登录授权：
+
+```bash
+lody mcp catalog                         # 官方服务器及是否已添加
+lody mcp add --official linear --default # 添加；--default 让新会话默认选中
+lody mcp auth login linear               # 在本机登录授权
+lody mcp auth token github               # 从 stdin 读取并保存令牌（输入时不回显）
+lody mcp auth status                     # 本机所有服务器的状态
+lody mcp auth logout linear              # 删除本机保存的凭据
+```
+
+`lody mcp auth login` 会打印一个可在任意浏览器打开的链接。如果浏览器在另一台电脑上，它最终会停在无法打开的
+`http://127.0.0.1/...` 页面；把这个地址粘贴回终端即可完成授权。每台运行该服务器的机器都需要各自执行一次。
+Agent 可通过 `lody_catalog` 的 `mcp_servers` 动作并传入 `source: "official"` 只读获取同一目录，不含连接值。
+
 ## 配置 Git 提交身份
 
 工作区内的每位成员都可以单独配置自己在该工作区会话中使用的 Git 提交身份（也可在 **设置 → 偏好设置 → Git 提交身份** 中配置）：
