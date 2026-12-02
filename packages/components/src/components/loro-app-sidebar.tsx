@@ -971,7 +971,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>
-                  <SessionRowWorktreeIndicator isWorktree={showWorktreeIcon} />
+                  <SessionRowWorktreeIndicator isWorktree={showWorktreeIcon} atEnd={!showPr} />
                   {showPr ? (
                     <SessionPrIcon compact prStatus={prStatus} prCiState={prInfo.ciState} />
                   ) : null}

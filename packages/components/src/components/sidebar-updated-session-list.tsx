@@ -1550,6 +1550,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   <SessionRowWorktreeIndicator
                     isWorktree={item.kind === 'local' && item.isWorktree}
+                    atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
                     <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
