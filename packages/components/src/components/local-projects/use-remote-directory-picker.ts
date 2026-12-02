@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CloudOff, Lock, type LucideIcon } from 'lucide-react';
 import type {
   LocalProjectBrowseDirectoryEntry,
@@ -8,6 +8,7 @@ import type {
   MachineId,
 } from '@lody/shared';
 import type { AddLocalProjectResult } from '@/lib/local-project-import';
+import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
 
 /**
  * Result wrapper for the injected directory-browsing operations. Keeps the
@@ -233,6 +234,18 @@ export function describeCreateDirectoryError(
   return fallback || t('localProjects.add.createFailed', "Couldn't create the folder. Try again.");
 }
 
+/**
+ * The current folder's subfolders that match `query`, best match first. Only
+ * names are matched: the list shows nothing else, and the path prefix every
+ * entry shares would match any query. An empty query keeps the listing order.
+ */
+export function filterDirectoryEntries(
+  entries: readonly LocalProjectBrowseDirectoryEntry[],
+  query: string
+): readonly LocalProjectBrowseDirectoryEntry[] {
+  return filterFuzzyOptions(entries, query, (entry) => ({ primary: entry.name }));
+}
+
 export function mergeRemoteDirectoryPage(
   current: LocalProjectBrowseDirectoryResult | null,
   page: LocalProjectBrowseDirectoryResult
@@ -277,6 +290,9 @@ export function useRemoteDirectoryPicker({
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<{ code?: string; message: string } | null>(null);
   const [homeFolderConfirmPending, setHomeFolderConfirmPending] = useState(false);
+  // A query belongs to the folder it was typed in: once the listing shows
+  // another folder, the stored query no longer applies and reads as empty.
+  const [entryFilter, setEntryFilter] = useState<{ path: string; query: string } | null>(null);
   const mutationInFlight = useRef(false);
   const initialPathRef = useRef(initialPath);
   initialPathRef.current = initialPath;
@@ -315,7 +331,12 @@ export function useRemoteDirectoryPicker({
         setBrowseError({ code: res.errorCode, message: res.message });
         return;
       }
-      setCurrent(res.value);
+      const listing = res.value;
+      // Reloading the same folder (retry, a created subfolder) keeps the
+      // query; arriving anywhere else starts unfiltered, so returning to a
+      // folder later never replays a stale filter.
+      setEntryFilter((prev) => (prev?.path === listing.path ? prev : null));
+      setCurrent(listing);
       setStatus('ready');
     },
     [ops]
@@ -327,6 +348,7 @@ export function useRemoteDirectoryPicker({
       setStatus('loading');
       setBrowseError(null);
       setCurrent(null);
+      setEntryFilter(null);
       setNewFolderOpen(false);
       setCreateError(null);
       let rootsRes: RemoteDirectoryOpResult<LocalProjectBrowseRootsResult>;
@@ -610,6 +632,18 @@ export function useRemoteDirectoryPicker({
     onClose();
   }, [onClose]);
 
+  const entryQuery = current && entryFilter?.path === current.path ? entryFilter.query : '';
+  const setEntryQuery = useCallback(
+    (query: string) => {
+      if (current) setEntryFilter({ path: current.path, query });
+    },
+    [current]
+  );
+  const visibleEntries = useMemo(
+    () => (current ? filterDirectoryEntries(current.entries, entryQuery) : []),
+    [current, entryQuery]
+  );
+
   return {
     phase,
     machines,
@@ -618,6 +652,9 @@ export function useRemoteDirectoryPicker({
     blockedMachine,
     roots,
     current,
+    entryQuery,
+    setEntryQuery,
+    visibleEntries,
     sep,
     status,
     browseError,

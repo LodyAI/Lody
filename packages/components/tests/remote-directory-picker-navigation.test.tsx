@@ -347,4 +347,51 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     expect(controller!.current?.path).toBe('C:\\Users\\OranL');
     expect(controller!.status).toBe('ready');
   });
+
+  it('fuzzy-filters the current folder by name and starts unfiltered in every other folder', async () => {
+    const entry = (path: string) => ({
+      name: path.split('/').pop()!,
+      absolutePath: path,
+      isSymlink: false,
+      hidden: false,
+    });
+    const listings: Record<string, string[]> = {
+      '/home/user': ['/home/user/Documents', '/home/user/lody-app', '/home/user/loro-repo-rs'],
+      '/home/user/lody-app': ['/home/user/lody-app/packages'],
+    };
+    const h = setup({
+      browseDir: async (_id, args) => {
+        const path = args.absolutePath ?? '/home/user';
+        return {
+          ok: true,
+          value: {
+            path,
+            parentPath: '/home',
+            entries: (listings[path] ?? []).map(entry),
+            truncated: false,
+          },
+        };
+      },
+    });
+    await h.render();
+    const names = () => controller!.visibleEntries.map((e) => e.name);
+    expect(names()).toEqual(['Documents', 'lody-app', 'loro-repo-rs']);
+
+    await act(async () => controller!.setEntryQuery('lrr'));
+    expect(names()).toEqual(['loro-repo-rs']);
+    await act(async () => controller!.setEntryQuery('LO APP'));
+    expect(names()).toEqual(['lody-app']);
+    await act(async () => controller!.setEntryQuery('zzz'));
+    expect(names()).toEqual([]);
+
+    await act(async () => controller!.setEntryQuery('lody'));
+    await act(async () => controller!.entryClick(controller!.visibleEntries[0]!));
+    expect(controller!.current?.path).toBe('/home/user/lody-app');
+    expect(controller!.entryQuery).toBe('');
+    expect(names()).toEqual(['packages']);
+
+    await act(async () => controller!.navigate('/home/user'));
+    expect(controller!.entryQuery).toBe('');
+    expect(names()).toEqual(['Documents', 'lody-app', 'loro-repo-rs']);
+  });
 });
