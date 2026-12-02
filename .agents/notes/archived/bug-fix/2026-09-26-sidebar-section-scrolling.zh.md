@@ -1,6 +1,7 @@
 # 侧栏分组标题随列表滚动
 
 Status: implemented
+Archived: 2026-12-02
 Translation: current
 
 [English](2026-09-26-sidebar-section-scrolling.md)
@@ -15,7 +16,7 @@ Translation: current
 
 本次替代了[标题背景修复](2026-09-26-sticky-sidebar-group-header-background.zh.md)
 保留的吸顶行为，该行为最初来自
-[分组标签设计](../feature/2026-09-25-deep-sea-palette-and-sidebar-groups.zh.md)。
+[分组标签设计](../../implemented/feature/2026-09-25-deep-sea-palette-and-sidebar-groups.zh.md)。
 背景修正仍有历史参考价值，但让覆盖层不透明不符合本次要求的滚动行为。
 
 删除共享吸顶容器常量及机器、Chats 标题中的使用，保留控件与尺寸，并调整现有
