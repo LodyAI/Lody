@@ -62,15 +62,38 @@ import { SessionBrowserPanelView, type ManagedNavigationPhase } from './session-
 
 type SessionBrowserPanelProps = {
   session: SessionMeta;
+  /** Optional per-tab instance identifier when multiple Browser tabs are open. */
+  instanceId?: string;
   active?: boolean;
   className?: string;
   leadingSlot?: ReactNode;
   candidateNavigationRequestId?: number;
   onCandidateNavigationRequestHandled?: (requestId: number) => void;
+  /** Reports a concise dynamic label (page title or host/path) for the tab pill. */
+  onTabLabelChange?: (label: string | null) => void;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
   onToggleVisualAnnotationInChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
 };
+
+const formatBrowserTabLabel = (
+  currentAddress: BrowserAddress | null,
+  pageTitle?: string | null
+): string | null => {
+  const trimmedTitle = pageTitle?.trim();
+  if (trimmedTitle) return trimmedTitle;
+  if (!currentAddress?.logicalUrl) return null;
+  try {
+    const parsed = new URL(currentAddress.logicalUrl);
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return `${parsed.host}${path}`;
+  } catch {
+    return currentAddress.logicalUrl;
+  }
+};
+
+const toBrowserInstanceKey = (sessionId: SessionId, instanceId?: string): string =>
+  instanceId && instanceId !== 'browser' ? `${sessionId}:${instanceId}` : sessionId;
 
 type EffectivePreviewState = {
   connection?: PreviewConnection;
@@ -110,12 +133,12 @@ const sameManagedCapabilityEndpoint = (leftUrl: string, rightUrl: string): boole
 };
 
 const resolveManagedViewerUrl = (
-  sessionId: SessionId,
+  browserKey: string,
   baseViewerUrl: string,
   target: PreviewTarget,
   logicalUrl?: string
 ): string => {
-  const cachedFrameUrl = getCachedManagedPreviewFrameUrl(sessionId);
+  const cachedFrameUrl = getCachedManagedPreviewFrameUrl(browserKey);
   if (cachedFrameUrl && sameManagedCapabilityEndpoint(cachedFrameUrl, baseViewerUrl)) {
     return cachedFrameUrl;
   }
@@ -143,10 +166,10 @@ type InitialBrowserHydration = {
 };
 
 const hydrateInitialBrowserState = (
-  sessionId: SessionId,
+  browserKey: string,
   suggestedAddress: string
 ): InitialBrowserHydration => {
-  const resume = readSessionBrowserResumeState(sessionId);
+  const resume = readSessionBrowserResumeState(browserKey);
   const now = Date.now();
   const electron = isElectronRenderer();
   const machinePlane: 'local' | 'cloud' | null = electron
@@ -200,7 +223,7 @@ const hydrateInitialBrowserState = (
         currentAddress: savedAddress,
         address: savedAddress.logicalUrl,
         viewerUrl: resolveManagedViewerUrl(
-          sessionId,
+          browserKey,
           savedLocal.viewerUrl,
           savedAddress.target,
           savedAddress.logicalUrl
@@ -224,7 +247,7 @@ const hydrateInitialBrowserState = (
         currentAddress: savedAddress,
         address: savedAddress.logicalUrl,
         viewerUrl: resolveManagedViewerUrl(
-          sessionId,
+          browserKey,
           cachedRemote!.connection.publicUrl,
           savedAddress.target,
           savedAddress.logicalUrl
@@ -279,20 +302,25 @@ const hydrateInitialBrowserState = (
 };
 
 export function SessionBrowserPanel(props: SessionBrowserPanelProps) {
-  return <SessionBrowserPanelController key={props.session.id} {...props} />;
+  const browserKey = toBrowserInstanceKey(props.session.id, props.instanceId);
+  return <SessionBrowserPanelController key={browserKey} {...props} />;
 }
 
 function SessionBrowserPanelController({
   session,
+  instanceId,
   active = true,
   className,
   leadingSlot,
   candidateNavigationRequestId = 0,
   onCandidateNavigationRequestHandled,
+  onTabLabelChange,
   visualAnnotationReferenceKeys,
   onAddVisualAnnotationToChat,
   onToggleVisualAnnotationInChat,
 }: SessionBrowserPanelProps) {
+  const browserKey = toBrowserInstanceKey(session.id, instanceId);
+  const publicBrowserId = `session-browser-${browserKey}`;
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const protectedRoleSource =
@@ -327,7 +355,7 @@ function SessionBrowserPanelController({
   const metaCandidateAvailable = session.previewCandidate?.status === 'available';
 
   const [initialHydration] = useState(() =>
-    hydrateInitialBrowserState(session.id, suggestedAddress)
+    hydrateInitialBrowserState(browserKey, suggestedAddress)
   );
   const [remoteConnection, setRemoteConnection] = useState<PreviewConnection | undefined>(
     initialHydration.remoteConnection
@@ -435,7 +463,7 @@ function SessionBrowserPanelController({
         const previous = localEndpointRef.current;
         localEndpointRef.current = response.endpoint;
         setLocalEndpoint(response.endpoint);
-        rememberSessionBrowserResumeState(session.id, {
+        rememberSessionBrowserResumeState(browserKey, {
           localEndpoint: response.endpoint,
           machinePlane: 'local',
         });
@@ -453,7 +481,7 @@ function SessionBrowserPanelController({
         ) {
           setViewerUrl(
             resolveManagedViewerUrl(
-              session.id,
+              browserKey,
               response.endpoint.viewerUrl,
               current.target!,
               current.logicalUrl
@@ -467,7 +495,7 @@ function SessionBrowserPanelController({
     return () => {
       cancelled = true;
     };
-  }, [active, runtime, session.id, session.machineId, user?.id]);
+  }, [active, browserKey, runtime, session.id, session.machineId, user?.id]);
 
   useEffect(() => {
     if (!active || !runtime || !user?.id) return undefined;
@@ -504,7 +532,7 @@ function SessionBrowserPanelController({
             : null;
         setRemoteConnection(connection);
         setRemoteExpiresAt(nextExpiresAt);
-        rememberSessionRemotePreview(session.id, connection, nextExpiresAt ?? response.expiresAt);
+        rememberSessionRemotePreview(browserKey, connection, nextExpiresAt ?? response.expiresAt);
         setPreviewStatusError(null);
         const current = currentAddressRef.current;
         if (!localEndpointRef.current && current?.engine === 'managed-preview') {
@@ -517,7 +545,7 @@ function SessionBrowserPanelController({
             const existingViewer = viewerUrlRef.current;
             if (!existingViewer || !sameManagedCapabilityEndpoint(existingViewer, publicUrl)) {
               setViewerUrl(
-                resolveManagedViewerUrl(session.id, publicUrl, current.target, current.logicalUrl)
+                resolveManagedViewerUrl(browserKey, publicUrl, current.target, current.logicalUrl)
               );
             }
           } else {
@@ -582,7 +610,7 @@ function SessionBrowserPanelController({
     const endpoint = localEndpointRef.current;
     localEndpointRef.current = null;
     setLocalEndpoint(null);
-    rememberSessionBrowserResumeState(session.id, { localEndpoint: undefined });
+    rememberSessionBrowserResumeState(browserKey, { localEndpoint: undefined });
     if (!endpoint) return;
     if (!runtime) {
       console.error('Cannot release managed preview endpoint because the runtime is unavailable', {
@@ -603,7 +631,7 @@ function SessionBrowserPanelController({
         response,
       });
     }
-  }, [runtime, session.id, session.machineId]);
+  }, [browserKey, runtime, session.id, session.machineId]);
 
   // A cached frame keeps its viewer URL — and the capability token in it — alive
   // in this renderer. Once an address is open without a managed viewer URL, that
@@ -612,8 +640,8 @@ function SessionBrowserPanelController({
   // tunnel (which has no local endpoint to release) is covered too.
   useEffect(() => {
     if (!currentAddress || viewerUrl) return;
-    clearManagedPreviewFrame(session.id);
-  }, [currentAddress, session.id, viewerUrl]);
+    clearManagedPreviewFrame(browserKey);
+  }, [browserKey, currentAddress, viewerUrl]);
 
   useEffect(() => {
     if (suggestedAddress && !address && !currentAddress) setAddress(suggestedAddress);
@@ -621,13 +649,13 @@ function SessionBrowserPanelController({
 
   useEffect(() => {
     if (!currentAddress) return;
-    rememberSessionBrowserResumeState(session.id, {
+    rememberSessionBrowserResumeState(browserKey, {
       currentAddress,
       history,
       ...(machinePlane ? { machinePlane } : {}),
       ...(localEndpoint ? { localEndpoint } : {}),
     });
-  }, [currentAddress, history, localEndpoint, machinePlane, session.id]);
+  }, [browserKey, currentAddress, history, localEndpoint, machinePlane]);
 
   // Only Electron can host a local plane; every other renderer is cloud-only.
   const resolveMachinePlane = useCallback(
@@ -652,7 +680,7 @@ function SessionBrowserPanelController({
       (plane) => {
         if (!cancelled) {
           setMachinePlane(plane);
-          rememberSessionBrowserResumeState(session.id, { machinePlane: plane });
+          rememberSessionBrowserResumeState(browserKey, { machinePlane: plane });
         }
       },
       () => {
@@ -662,7 +690,7 @@ function SessionBrowserPanelController({
     return () => {
       cancelled = true;
     };
-  }, [resolveMachinePlane, runtime, session.id]);
+  }, [browserKey, resolveMachinePlane, runtime]);
 
   const commitHistory = useCallback((logicalUrl: string, historyIndex?: number) => {
     setHistory((current) => {
@@ -738,7 +766,7 @@ function SessionBrowserPanelController({
       if (!response.success) {
         setRemoteConnection(response.connection);
         setRemoteExpiresAt(null);
-        rememberSessionRemotePreview(session.id, response.connection);
+        rememberSessionRemotePreview(browserKey, response.connection);
         setPreviewStatusError(
           response.message ??
             t('sessions.browser.errors.tunnelFailed', 'Remote preview could not be created.')
@@ -765,13 +793,13 @@ function SessionBrowserPanelController({
       const nextViewerUrl = buildManagedViewerUrl(response.connection.publicUrl, next.target);
       setRemoteConnection(response.connection);
       setRemoteExpiresAt(nextExpiresAt);
-      rememberSessionRemotePreview(session.id, response.connection, nextExpiresAt);
+      rememberSessionRemotePreview(browserKey, response.connection, nextExpiresAt);
       if (options.activateViewer !== false) {
         commitOpenedAddress(next, nextViewerUrl, options.historyIndex);
       }
       return { publicUrl: response.connection.publicUrl, viewerUrl: nextViewerUrl };
     },
-    [commitOpenedAddress, runtime, session.id, session.machineId, t, user?.id]
+    [browserKey, commitOpenedAddress, runtime, session.id, session.machineId, t, user?.id]
   );
 
   const openAddress = useCallback(
@@ -853,7 +881,7 @@ function SessionBrowserPanelController({
         }
         if (sequence !== navigationSequenceRef.current) return;
         setMachinePlane(resolvedPlane);
-        rememberSessionBrowserResumeState(session.id, { machinePlane: resolvedPlane });
+        rememberSessionBrowserResumeState(browserKey, { machinePlane: resolvedPlane });
       }
 
       const useLocalEndpoint = isElectronRenderer() && resolvedPlane === 'local';
@@ -869,7 +897,7 @@ function SessionBrowserPanelController({
         if (sequence !== navigationSequenceRef.current) return;
         const nextViewerUrl = options?.restore
           ? resolveManagedViewerUrl(
-              session.id,
+              browserKey,
               connection.publicUrl,
               managedAddress.target,
               managedAddress.logicalUrl
@@ -886,7 +914,7 @@ function SessionBrowserPanelController({
       ) {
         const nextViewerUrl = options?.restore
           ? resolveManagedViewerUrl(
-              session.id,
+              browserKey,
               localEndpointRef.current.viewerUrl,
               managedAddress.target,
               managedAddress.logicalUrl
@@ -977,7 +1005,7 @@ function SessionBrowserPanelController({
         }
         localEndpointRef.current = response.endpoint;
         setLocalEndpoint(response.endpoint);
-        rememberSessionBrowserResumeState(session.id, {
+        rememberSessionBrowserResumeState(browserKey, {
           localEndpoint: response.endpoint,
           machinePlane: 'local',
         });
@@ -1216,7 +1244,7 @@ function SessionBrowserPanelController({
       getPublicBrowserBridge()
     ) {
       void getPublicBrowserBridge()
-        ?.back(`session-browser-${session.id}`)
+        ?.back(publicBrowserId)
         .then(
           (result) => {
             if (!result.ok) setError(result.error);
@@ -1235,8 +1263,8 @@ function SessionBrowserPanelController({
     history.index,
     managedState?.canGoBack,
     navigateHistory,
+    publicBrowserId,
     publicState?.canGoBack,
-    session.id,
   ]);
 
   const handleForward = useCallback(() => {
@@ -1246,7 +1274,7 @@ function SessionBrowserPanelController({
       getPublicBrowserBridge()
     ) {
       void getPublicBrowserBridge()
-        ?.forward(`session-browser-${session.id}`)
+        ?.forward(publicBrowserId)
         .then(
           (result) => {
             if (!result.ok) setError(result.error);
@@ -1265,14 +1293,14 @@ function SessionBrowserPanelController({
     history.index,
     managedState?.canGoForward,
     navigateHistory,
+    publicBrowserId,
     publicState?.canGoForward,
-    session.id,
   ]);
 
   const handleReload = useCallback(() => {
     if (currentAddress?.engine === 'public-web' && getPublicBrowserBridge()) {
       void getPublicBrowserBridge()
-        ?.reload(`session-browser-${session.id}`)
+        ?.reload(publicBrowserId)
         .then(
           (result) => {
             if (!result.ok) setError(result.error);
@@ -1291,12 +1319,12 @@ function SessionBrowserPanelController({
       // reopening the address. The explicit click authorizes the loopback target.
       void openAddress(currentAddress, { approved: currentAddress.targetClass === 'loopback' });
     }
-  }, [currentAddress, openAddress, session.id, viewerUrl]);
+  }, [currentAddress, openAddress, publicBrowserId, viewerUrl]);
 
   const handleStop = useCallback(() => {
     if (currentAddress?.engine === 'public-web' && getPublicBrowserBridge()) {
       void getPublicBrowserBridge()
-        ?.stop(`session-browser-${session.id}`)
+        ?.stop(publicBrowserId)
         .then(
           (result) => {
             if (!result.ok) setError(result.error);
@@ -1309,7 +1337,7 @@ function SessionBrowserPanelController({
       setManagedCommand((current) => ({ id: (current?.id ?? 0) + 1, action: 'stop' }));
       setManagedLoading(false);
     }
-  }, [annotationAvailable, currentAddress?.engine, session.id]);
+  }, [annotationAvailable, currentAddress?.engine, publicBrowserId]);
 
   const copyUrl = useCallback(
     async (url: string) => {
@@ -1402,14 +1430,14 @@ function SessionBrowserPanelController({
       } else if (localEndpoint) {
         setRemoteConnection(response.connection);
         setRemoteExpiresAt(null);
-        rememberSessionRemotePreview(session.id, undefined);
+        rememberSessionRemotePreview(browserKey, undefined);
         setLocalEndpoint({ ...localEndpoint, shareUrl: undefined });
         localEndpointRef.current = { ...localEndpoint, shareUrl: undefined };
       } else {
         setRemoteConnection(response.connection);
         setRemoteExpiresAt(null);
-        rememberSessionRemotePreview(session.id, undefined);
-        clearManagedPreviewFrame(session.id);
+        rememberSessionRemotePreview(browserKey, undefined);
+        clearManagedPreviewFrame(browserKey);
         setViewerUrl(null);
         setAnnotationEnabled(false);
         setAnnotationAvailable(false);
@@ -1421,7 +1449,7 @@ function SessionBrowserPanelController({
       previewObservationEpoch.current += 1;
       setBusy(false);
     }
-  }, [localEndpoint, runtime, session.id, session.machineId, t, user?.id]);
+  }, [browserKey, localEndpoint, runtime, session.id, session.machineId, t, user?.id]);
 
   const stopLocalPreview = useCallback(async () => {
     setBusy(true);
@@ -1429,7 +1457,7 @@ function SessionBrowserPanelController({
     previewControlInFlight.current = true;
     try {
       await releaseLocalEndpoint();
-      clearManagedPreviewFrame(session.id);
+      clearManagedPreviewFrame(browserKey);
       setViewerUrl(null);
       setAnnotationEnabled(false);
       setAnnotationAvailable(false);
@@ -1440,7 +1468,7 @@ function SessionBrowserPanelController({
       previewObservationEpoch.current += 1;
       setBusy(false);
     }
-  }, [releaseLocalEndpoint, session.id]);
+  }, [browserKey, releaseLocalEndpoint]);
 
   const stopPreviewAndProcess = useCallback(async () => {
     if (!runtime || !user?.id) {
@@ -1469,11 +1497,11 @@ function SessionBrowserPanelController({
       } else {
         setRemoteConnection(response.connection);
         setRemoteExpiresAt(null);
-        rememberSessionRemotePreview(session.id, undefined);
+        rememberSessionRemotePreview(browserKey, undefined);
         localEndpointRef.current = null;
         setLocalEndpoint(null);
-        rememberSessionBrowserResumeState(session.id, { localEndpoint: undefined });
-        clearManagedPreviewFrame(session.id);
+        rememberSessionBrowserResumeState(browserKey, { localEndpoint: undefined });
+        clearManagedPreviewFrame(browserKey);
         setViewerUrl(null);
         setAnnotationEnabled(false);
         setAnnotationAvailable(false);
@@ -1485,7 +1513,7 @@ function SessionBrowserPanelController({
       previewObservationEpoch.current += 1;
       setBusy(false);
     }
-  }, [runtime, session.id, session.machineId, t, user?.id]);
+  }, [browserKey, runtime, session.id, session.machineId, t, user?.id]);
 
   const handlePublicState = useCallback(
     (state: ElectronPublicBrowserState) => {
@@ -1609,6 +1637,20 @@ function SessionBrowserPanelController({
     onStopAndKillProcess: handleDisconnectAndStopProcess,
   };
 
+  const dynamicTabLabel = useMemo(() => {
+    const pageTitle =
+      currentAddress?.engine === 'public-web'
+        ? publicState?.title
+        : currentAddress?.engine === 'managed-preview'
+          ? managedState?.title
+          : null;
+    return formatBrowserTabLabel(currentAddress, pageTitle);
+  }, [currentAddress, managedState?.title, publicState?.title]);
+
+  useEffect(() => {
+    onTabLabelChange?.(dynamicTabLabel);
+  }, [dynamicTabLabel, onTabLabelChange]);
+
   return (
     <SessionBrowserPanelView
       className={className}
@@ -1649,7 +1691,7 @@ function SessionBrowserPanelController({
     >
       {currentAddress?.engine === 'public-web' ? (
         <PublicBrowserSurface
-          browserId={`session-browser-${session.id}`}
+          browserId={publicBrowserId}
           navigationRequest={publicNavigationRequest}
           active={active && !error}
           onStateChange={handlePublicState}
@@ -1658,6 +1700,7 @@ function SessionBrowserPanelController({
       ) : currentAddress?.engine === 'managed-preview' && viewerUrl ? (
         <ManagedPreviewSurface
           session={session}
+          frameKey={browserKey}
           viewerUrl={viewerUrl}
           annotationEnabled={annotationEnabled}
           logicalUrl={currentAddress.logicalUrl}

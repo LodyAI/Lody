@@ -9,9 +9,9 @@ import { parseSessionTabSearch } from './session-tab-url';
 
 const DEFAULT_SIDE_PANEL_STATE: PersistedSidePanelState = {
   open: false,
-  tab: null,
-  tabs: [],
-  sideSessionId: null,
+  instances: [],
+  tabOrder: [],
+  activeTabId: null,
   split: null,
 };
 
@@ -47,16 +47,29 @@ export const getSessionDetailInitialTabState = (
   const persistedState =
     options.readPersistedState?.(parentSessionId) ?? readStoredLastActiveTabState(parentSessionId);
   const viewerTab = persistedState?.viewerTab ?? null;
+  const viewerTabs =
+    persistedState?.viewerTabs && persistedState.viewerTabs.length > 0
+      ? persistedState.viewerTabs
+      : viewerTab
+        ? [viewerTab]
+        : [];
   const parsedUrlTab = parseSessionTabSearch(urlTab);
   const urlNamesConversationTab =
     parsedUrlTab.kind === 'session' ||
     parsedUrlTab.kind === 'draft' ||
     parsedUrlTab.kind === 'empty';
 
+  const sidePanel = persistedState?.sidePanel ?? DEFAULT_SIDE_PANEL_STATE;
+  const restoredViewerId =
+    viewerTab?.id ??
+    (sidePanel.activeTabId && viewerTabs.some((tab) => tab.id === sidePanel.activeTabId)
+      ? sidePanel.activeTabId
+      : null);
+
   return {
-    viewerTabs: viewerTab ? [viewerTab] : [],
+    viewerTabs,
     activeViewerTabId:
-      options.oneActiveSurface && urlNamesConversationTab ? null : (viewerTab?.id ?? null),
-    sidePanel: persistedState?.sidePanel ?? DEFAULT_SIDE_PANEL_STATE,
+      options.oneActiveSurface && urlNamesConversationTab ? null : restoredViewerId,
+    sidePanel,
   };
 };

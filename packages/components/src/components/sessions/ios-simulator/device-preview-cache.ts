@@ -41,8 +41,8 @@ type StatePreservingParent = HTMLElement & {
   moveBefore?: (node: Node, child: Node | null) => void;
 };
 
-const MAX_CACHED_DEVICE_SNAPSHOTS = 20;
-const MAX_CACHED_DEVICE_FRAMES = 4;
+const MAX_CACHED_DEVICE_SNAPSHOTS = 32;
+const MAX_CACHED_DEVICE_FRAMES = 8;
 
 export const devicePreviewCacheKey = ({
   platform,
@@ -50,13 +50,20 @@ export const devicePreviewCacheKey = ({
   workspaceId,
   sessionId,
   machineId,
+  instanceId,
 }: {
   platform: 'ios' | 'android';
   userId?: string | null;
   workspaceId?: string | null;
   sessionId: string;
   machineId: string;
-}): string => `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${sessionId}:${machineId}`;
+  instanceId?: string;
+}): string => {
+  const base = `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${sessionId}:${machineId}`;
+  return instanceId && instanceId !== 'ios-simulator' && instanceId !== 'android-emulator'
+    ? `${base}:${instanceId}`
+    : base;
+};
 
 /**
  * Only an atomic `moveBefore` preserves an iframe's browsing context, live
@@ -132,14 +139,16 @@ const createFrameEntry = ({
   operationId,
   title,
   frameClassName,
+  ownerDocument = document,
 }: {
   viewerUrl: string;
   viewerOrigin: string;
   operationId: string;
   title: string;
   frameClassName?: string;
+  ownerDocument?: Document;
 }): DevicePreviewFrameEntry => {
-  const iframe = document.createElement('iframe');
+  const iframe = ownerDocument.createElement('iframe');
   if (frameClassName) iframe.className = frameClassName;
   iframe.title = title;
   iframe.draggable = false;
@@ -186,6 +195,22 @@ export const acquireDevicePreviewFrame = ({
   frameClassName?: string;
   host: HTMLElement;
 }): { entry: DevicePreviewFrameEntry; reused: boolean } => {
+  const hostDocument = host.ownerDocument;
+  if (hostDocument !== document) {
+    // Foreign-document hosts (detached floating windows) cannot use `moveBefore`
+    // across Documents; create an owned iframe directly in the detached window.
+    const entry = createFrameEntry({
+      viewerUrl,
+      viewerOrigin,
+      operationId,
+      title,
+      frameClassName,
+      ownerDocument: hostDocument,
+    });
+    host.appendChild(entry.iframe);
+    return { entry, reused: false };
+  }
+
   const existing = frames.get(cacheKey);
   if (
     existing &&

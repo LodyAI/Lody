@@ -25,16 +25,21 @@ import {
   setActiveTodayWorkspace,
   updateTodayCompanion
 } from '../../today-windows'
+import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
+  DetachedPanelWindowActionSchema,
+  DetachedPanelWindowOptionsSchema,
   GLOBAL_SHORTCUT_DEFAULTS,
   IPC_PUSH_CHANNELS,
   PathLauncherRequestSchema,
   PathLauncherProbeSchema,
+  type DetachedPanelWindowAction,
+  type DetachedPanelWindowOptions,
   type NativeThemeSource,
   type RendererFatalErrorReport,
   type SetGlobalShortcutInput,
@@ -251,6 +256,28 @@ export class AppIpc extends ProductWindowIpcService {
       })
     }
     throw new Error('Invalid Today companion action')
+  }
+
+  @IpcMethod()
+  async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
+    const { event } = getIpcContext()
+    assertProductWindowSender(event)
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner) throw new Error('Missing detached panel owner')
+    const options = DetachedPanelWindowOptionsSchema.parse(raw)
+    return prepareDetachedPanelWindow(owner, options)
+  }
+
+  @IpcMethod()
+  async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
+    const { event } = getIpcContext()
+    assertProductWindowSender(event)
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner || typeof name !== 'string' || !name) {
+      throw new Error('Invalid detached panel action')
+    }
+    const action = DetachedPanelWindowActionSchema.parse(rawAction)
+    return updateDetachedPanelWindow(owner, name, action)
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */

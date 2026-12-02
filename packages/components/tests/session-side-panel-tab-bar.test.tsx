@@ -11,6 +11,16 @@ import {
   type SessionSidePanelOption,
   type SessionSidePanelTabItem,
 } from '../src/components/sessions/session-side-panel-tab-bar';
+import {
+  alignSplitPairInTabOrder,
+  createSidePanelInstanceId,
+  isMultiInstanceSidePanelKind,
+  isSingletonSidePanelKind,
+  orderSidePanelTabs,
+  parseSidePanelKindFromId,
+  reorderSidePanelTabIds,
+  resolveSidePanelDropIntent,
+} from '../src/components/sessions/side-panel';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -327,5 +337,199 @@ describe('SessionSidePanelTabBar', () => {
       container?.querySelector<HTMLButtonElement>('[aria-label="Close Android"]')?.click()
     );
     expect(onTabClose).toHaveBeenCalledWith('android-emulator');
+  });
+
+  it('reorders tabs via horizontal pointer drag and detaches via vertical tear-off drag', async () => {
+    const onTabReorder = vi.fn();
+    const onTabDetach = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionSidePanelTabBar, {
+          tabs: [
+            { id: 'files', label: 'Files', kind: 'files', closeable: true },
+            { id: 'browser:1', label: 'localhost:3000', kind: 'browser', closeable: true },
+            { id: 'browser:2', label: 'localhost:5173', kind: 'browser', closeable: true },
+          ],
+          activeTabId: 'browser:1',
+          onTabSelect,
+          onTabClose,
+          onTabReorder,
+          onTabDetach,
+          closeTabLabel: (label: string) => `Close ${label}`,
+        })
+      );
+    });
+
+    const tabElements = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const bar = container.firstElementChild as HTMLElement;
+    bar.getBoundingClientRect = () =>
+      ({ left: 0, right: 360, top: 0, bottom: 40, width: 360, height: 40 }) as DOMRect;
+    tabElements[0]!.getBoundingClientRect = () =>
+      ({ left: 0, right: 100, top: 6, bottom: 34, width: 100, height: 28 }) as DOMRect;
+    tabElements[1]!.getBoundingClientRect = () =>
+      ({ left: 106, right: 220, top: 6, bottom: 34, width: 114, height: 28 }) as DOMRect;
+    tabElements[2]!.getBoundingClientRect = () =>
+      ({ left: 226, right: 340, top: 6, bottom: 34, width: 114, height: 28 }) as DOMRect;
+
+    // Drag first tab past the third tab horizontally to reorder.
+    await act(async () => {
+      tabElements[0]!.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: 40, clientY: 20 })
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: 320, clientY: 20 })
+      );
+    });
+    expect(document.querySelector('[data-side-panel-drop-indicator]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: 320, clientY: 20 })
+      );
+    });
+    expect(onTabReorder).toHaveBeenCalledWith('files', 3);
+
+    // Pull second browser tab vertically clear of the tab strip to tear off into a window.
+    await act(async () => {
+      tabElements[2]!.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 2, clientX: 280, clientY: 20 })
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', { bubbles: true, pointerId: 2, clientX: 280, clientY: 140 })
+      );
+    });
+    expect(document.querySelector('[data-side-panel-drag-ghost]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          pointerId: 2,
+          clientX: 280,
+          clientY: 140,
+          screenX: 600,
+          screenY: 320,
+        })
+      );
+    });
+    expect(onTabDetach).toHaveBeenCalledWith('browser:2', { screenX: 600, screenY: 320 });
+  });
+});
+
+describe('side-panel registry, ordering, and unified drop intent', () => {
+  it('classifies singleton vs multi-instance kinds and parses legacy + multi-instance ids', () => {
+    expect(isSingletonSidePanelKind('files')).toBe(true);
+    expect(isSingletonSidePanelKind('changes')).toBe(true);
+    expect(isSingletonSidePanelKind('pr')).toBe(true);
+    expect(isMultiInstanceSidePanelKind('browser')).toBe(true);
+    expect(isMultiInstanceSidePanelKind('ios-simulator')).toBe(true);
+    expect(isMultiInstanceSidePanelKind('android-emulator')).toBe(true);
+
+    expect(createSidePanelInstanceId('files')).toBe('files');
+    const firstBrowser = createSidePanelInstanceId('browser');
+    const secondBrowser = createSidePanelInstanceId('browser', new Set([firstBrowser]));
+    expect(firstBrowser).not.toBe(secondBrowser);
+    expect(parseSidePanelKindFromId('browser')).toBe('browser');
+    expect(parseSidePanelKindFromId(firstBrowser)).toBe('browser');
+    expect(parseSidePanelKindFromId('ios-simulator:v17')).toBe('ios-simulator');
+    expect(parseSidePanelKindFromId('file:src/main.ts')).toBe('file');
+  });
+
+  it('orders mixed tab kinds freely and keeps split pairs adjacent on reorder', () => {
+    const ordered = orderSidePanelTabs(
+      [
+        { id: 'files' },
+        { id: 'browser:1' },
+        { id: 'file:a.ts' },
+        { id: 'side-session:s1' },
+      ],
+      ['file:a.ts', 'browser:1', 'files']
+    );
+    expect(ordered.map((item) => item.id)).toEqual([
+      'file:a.ts',
+      'browser:1',
+      'files',
+      'side-session:s1',
+    ]);
+
+    const aligned = alignSplitPairInTabOrder(
+      ['files', 'ios-simulator:1', 'browser:1', 'ios-simulator:2'],
+      ['ios-simulator:2', 'ios-simulator:1']
+    );
+    expect(aligned).toEqual(['files', 'ios-simulator:2', 'ios-simulator:1', 'browser:1']);
+
+    const movedPastSplit = reorderSidePanelTabIds({
+      tabIds: aligned,
+      draggedTabId: 'browser:1',
+      targetSlotIndex: 1,
+      split: ['ios-simulator:2', 'ios-simulator:1'],
+    });
+    expect(movedPastSplit).toEqual(['files', 'browser:1', 'ios-simulator:2', 'ios-simulator:1']);
+  });
+
+  it('resolves split for two iOS simulators, reorder between tabs, and tear-off detach', () => {
+    const slots = [
+      { id: 'files', kind: 'files' as const, left: 0, right: 100 },
+      { id: 'ios-simulator:1', kind: 'ios-simulator' as const, left: 106, right: 206 },
+      { id: 'ios-simulator:2', kind: 'ios-simulator' as const, left: 212, right: 312 },
+    ];
+    const base = {
+      barRect: { top: 0, bottom: 40 },
+      viewport: { width: 1200, height: 800 },
+      detachable: true,
+      detachArmed: false,
+      splitEnabled: true,
+      reorderEnabled: true,
+      split: null,
+      slots,
+      group: null,
+    };
+
+    // Dragging one iOS simulator onto the left inner zone of another pairs them in a split.
+    expect(
+      resolveSidePanelDropIntent({
+        ...base,
+        draggedTabId: 'ios-simulator:1',
+        draggedKind: 'ios-simulator',
+        pointerX: 255,
+        pointerY: 20,
+      })
+    ).toEqual({ kind: 'split', split: ['ios-simulator:1', 'ios-simulator:2'] });
+
+    // Dragging a non-splittable tab horizontally reorders it.
+    expect(
+      resolveSidePanelDropIntent({
+        ...base,
+        draggedTabId: 'files',
+        draggedKind: 'files',
+        pointerX: 280,
+        pointerY: 20,
+      })
+    ).toEqual({ kind: 'reorder', tabId: 'files', targetSlotIndex: 3 });
+
+    // Pulling clear of the tab strip or outside the window triggers detach.
+    expect(
+      resolveSidePanelDropIntent({
+        ...base,
+        draggedTabId: 'files',
+        draggedKind: 'files',
+        pointerX: 50,
+        pointerY: 120,
+      })
+    ).toEqual({ kind: 'detach', tabId: 'files' });
+    expect(
+      resolveSidePanelDropIntent({
+        ...base,
+        draggedTabId: 'files',
+        draggedKind: 'files',
+        pointerX: -10,
+        pointerY: 20,
+      })
+    ).toEqual({ kind: 'detach', tabId: 'files' });
   });
 });

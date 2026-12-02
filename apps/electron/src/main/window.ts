@@ -1,4 +1,5 @@
 import { allowTodayCompanion } from './today-windows'
+import { allowDetachedPanelWindow } from './detached-panel-windows'
 import { installRendererUnloadConfirmation } from './renderer-unload'
 import { isAppResourceLink } from '@lody/shared/session-link'
 import { getWindowTargetPath, presentWindowTarget } from './window-target'
@@ -498,19 +499,25 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
 
   window.webContents.setWindowOpenHandler((details) => {
-    const today = allowTodayCompanion(window, details, {
+    const companionBaseOptions = {
       show: false,
       backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
       autoHideMenuBar: true,
       ...(process.platform === 'darwin'
-        ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
+        ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
         : {}),
       ...(process.platform === 'win32'
-        ? { titleBarStyle: 'hidden', titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme) }
+        ? {
+            titleBarStyle: 'hidden' as const,
+            titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme)
+          }
         : {}),
       webPreferences: { sandbox: false, nodeIntegration: false, contextIsolation: true }
-    })
+    }
+    const today = allowTodayCompanion(window, details, companionBaseOptions)
     if (today) return today
+    const detachedPanel = allowDetachedPanelWindow(window, details, companionBaseOptions)
+    if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
       window.webContents.send('app.deepLink', details.url)
       return { action: 'deny' }

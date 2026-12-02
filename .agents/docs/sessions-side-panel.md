@@ -22,26 +22,36 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   `session-changes-sidebar.tsx` (story: `SessionChangesSidebar.stories.tsx`). Desktop file/diff
   viewers never split the conversation surface: opt-in Files, All Changes, Browser, conditional PR,
   and file/attachment/conversation-diff/turn-diff tabs all live in the right panel under
-  `session-side-panel-tab-bar.tsx`, and every tab is closeable. Functional panels start from an empty
-  state, are added through its launcher or `+` menu, return to that menu when closed, and persist
-  their open order/current selection per parent session in frontend local storage. Closing the active
-  tab selects its previous sibling (or the next sibling when closing the first tab); only a truly
-  empty tab list renders the empty state. `sidePanelTabs` is the SINGLE statement of strip order
-  (fixed panels → side chats → viewers) and every close handler must take its fallback neighbour from
-  the derived `sidePanelTabIds`; hand-building a partial order per close path silently breaks
-  "previous sibling" as soon as a new tab kind lands between the existing ones.
+  `session-side-panel-tab-bar.tsx`, and every tab is closeable. Panel kinds are declared in one
+  registry (`side-panel/registry.ts`) that owns cardinality (`singleton` for `files`, `changes`,
+  `pr`; `keyed` for `file`, `diff`, `attachment`, `session`; `multi` for `browser`,
+  `ios-simulator`, `android-emulator`), split eligibility, detachability, and detached window sizing.
+  Singleton and keyed panels focus their existing tab (or detached floating window) when reopened;
+  multi-instance panels stay available in the `+` launcher so users can open multiple browsers or
+  simulators in parallel (backed by multi-origin `LocalPreviewProxyManager`, multi-device
+  `DevicePreviewService`, and per-instance `PublicBrowserService` views). Functional panels start
+  from an empty state, are added through its launcher or `+` menu, and persist their open instances,
+  unified custom `tabOrder`, split pair, and active selection per parent session in frontend local
+  storage. Any tab can be dragged horizontally across the strip to reorder freely across kinds;
+  `sidePanelTabs` is the SINGLE statement of strip order (ordered by `sidePanelTabOrder`) and every
+  close handler takes its fallback neighbour from the derived `sidePanelTabIds`.
   The strip shrinks tab labels before it scrolls; the selected tab retains a wider minimum and a
   visible close button. Truncated labels keep their full accessible name and hover title. At the
   minimum widths the strip scrolls, and selecting a tab brings it into view.
-  Device previews (iOS Simulator, Android Emulator) can be dragged onto each other to form a
-  split: the tab bar draws the pair as one tray-and-key group, and selecting either member shows
-  both side by side (`getFixedPanelPlacement`). A `SidePanelSplitHandle` between them resizes the
-  halves within 25–75% (arrows step, double-click resets, a swap keeps each screen's width); the
-  ratio is session-local, not persisted. Dragging a member clear of its group, or closing
-  either member, dissolves the split; it persists with the open tabs as `sidePanel.split` and is
-  dropped on restore unless both members are still open. Only device kinds pair, because a single
-  fixed-aspect screen wastes most of a wide panel and comparing platforms is the use case; the drop
-  rules are the pure `resolveSidePanelTabDropIntent`.
+  Any two splittable device previews (including two iOS Simulator instances, or iOS + Android) can
+  be dragged onto each other's center zone to form a split: the tab bar draws the pair as one
+  tray-and-key group, and selecting either member shows both side by side (`getFixedPanelPlacement`).
+  A `SidePanelSplitHandle` between them resizes the halves within 25–75% (arrows step, double-click
+  resets, a swap keeps each screen's width); the ratio is session-local, not persisted. Dragging a
+  member clear of its group, detaching it, or closing either member dissolves the split; it persists
+  with the open instances as `sidePanel.split` and is dropped on restore unless both members are
+  still open. The unified drop rules live in `resolveSidePanelDropIntent`.
+  Long-pressing or dragging any tab clear of the tab strip / outside the main window (or using its
+  context menu) detaches it into an independent floating window (`DetachedPanelWindowPortal`, backed
+  by Electron companion windows in `apps/electron/src/main/detached-panel-windows.ts` and live
+  `WebContentsView` reparenting in `public-browser-service.ts`). Detached windows support Pin
+  (always on top) and Dock Back to the sidebar; closing a detached window re-docks durable Side
+  Chats and dirty file editors instead of discarding them.
   Opening a viewer dedupes by viewer id and expands that panel. Every desktop viewer activation
   path goes through `selectSidePanelTab`, so fixed panels, side chats, and viewers remain mutually
   exclusive even when content opens the viewer without a tab-strip click.

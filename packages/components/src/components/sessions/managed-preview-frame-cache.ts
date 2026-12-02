@@ -14,7 +14,7 @@ type StatePreservingParent = HTMLElement & {
   moveBefore?: (node: Node, child: Node | null) => void;
 };
 
-export const MAX_MANAGED_PREVIEW_FRAMES = 5;
+export const MAX_MANAGED_PREVIEW_FRAMES = 10;
 export const MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000;
 const PRELOAD_FRAME_TTL_MS = 2 * 60 * 1000;
 
@@ -41,7 +41,7 @@ const styles = stylex.create({
 // A single speculative frame, separate from the already-opened page LRU.
 let preload:
   | {
-      sessionId: SessionId;
+      sessionId: string;
       entry: ManagedPreviewFrameEntry;
       dispose: () => void;
     }
@@ -96,14 +96,14 @@ const destroyEntry = (entry: ManagedPreviewFrameEntry): void => {
   entry.iframe.remove();
 };
 
-const frames = new LRUCache<SessionId, ManagedPreviewFrameEntry>(MAX_MANAGED_PREVIEW_FRAMES, {
+const frames = new LRUCache<string, ManagedPreviewFrameEntry>(MAX_MANAGED_PREVIEW_FRAMES, {
   onEvict: (_sessionId, entry) => destroyEntry(entry),
 });
 
-export const canPrepareManagedPreviewFrame = (sessionId: SessionId): boolean =>
+export const canPrepareManagedPreviewFrame = (sessionId: string): boolean =>
   supportsStatePreservingMove() && !frames.has(sessionId);
 
-export const getCachedManagedPreviewFrameUrl = (sessionId: SessionId): string | null => {
+export const getCachedManagedPreviewFrameUrl = (sessionId: string): string | null => {
   if (!supportsStatePreservingMove()) return null;
   const cached = frames.get(sessionId);
   if (cached) return cached.viewerUrl;
@@ -148,9 +148,10 @@ const moveFrame = (parent: HTMLElement, entry: ManagedPreviewFrameEntry): void =
 const createEntry = (
   viewerUrl: string,
   title: string,
-  documentHtml?: string
+  documentHtml?: string,
+  ownerDocument: Document = document
 ): ManagedPreviewFrameEntry => {
-  const iframe = document.createElement('iframe');
+  const iframe = ownerDocument.createElement('iframe');
   const entry: ManagedPreviewFrameEntry = {
     iframe,
     viewerUrl,
@@ -234,7 +235,7 @@ export const acquireManagedPreviewFrame = ({
   scriptsOptedIn = false,
 }: {
   /** Cache key for application previews; static documents are never cached and need none. */
-  sessionId: SessionId | null;
+  sessionId: string | null;
   viewerUrl: string;
   title: string;
   host: HTMLElement;
@@ -253,11 +254,15 @@ export const acquireManagedPreviewFrame = ({
       throw new Error('Static HTML preview scripts require an explicit opt-in on this engine.');
     }
   }
+  const hostDocument = host.ownerDocument;
+  const inForeignDocument = hostDocument !== document;
   // Static documents can execute arbitrary user-authored JavaScript. Never
   // park them in the dormant-frame cache where they could keep running after
-  // the file tab or rendered mode is no longer visible.
-  if (documentHtml !== undefined || !supportsStatePreservingMove()) {
-    const entry = createEntry(viewerUrl, title, documentHtml);
+  // the file tab or rendered mode is no longer visible. Foreign-document hosts
+  // (detached floating windows) also skip the main-document parking lot because
+  // `moveBefore` cannot cross Document boundaries.
+  if (documentHtml !== undefined || inForeignDocument || !supportsStatePreservingMove()) {
+    const entry = createEntry(viewerUrl, title, documentHtml, hostDocument);
     host.appendChild(entry.iframe);
     return { iframe: entry.iframe, loaded: false };
   }
@@ -292,7 +297,7 @@ export const acquireManagedPreviewFrame = ({
 };
 
 export const releaseManagedPreviewFrame = (
-  sessionId: SessionId | null,
+  sessionId: string | null,
   iframe: HTMLIFrameElement
 ): void => {
   if (sessionId === null) {
@@ -316,7 +321,7 @@ export const releaseManagedPreviewFrame = (
   }, MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
 };
 
-export const clearManagedPreviewFrame = (sessionId: SessionId): void => {
+export const clearManagedPreviewFrame = (sessionId: string): void => {
   if (preload?.sessionId === sessionId) preload.dispose();
   const entry = frames.get(sessionId);
   if (!entry) return;
