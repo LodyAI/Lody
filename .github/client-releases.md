@@ -60,9 +60,10 @@ self-host harness once and every gate job, the Tonbo machine and every rerun of 
 run test with that commit. A Nightly dispatch with `mode=gate-only` runs validation
 and the gate without publishing, under its own concurrency group; `harness_ref`
 selects an unmerged private harness branch so fixture changes are tried before
-they reach every channel; a publishing run rejects any `harness_ref` other than `main`. The self-host iOS smoke runs once more, inside its job,
-only when it failed before the app launched (stack, account, simulator, build or
-install); a pass after that retry posts a yellow fixture notice to Feishu.
+they reach every channel; a publishing run rejects any `harness_ref` other than `main`.
+The gate's iOS job runs only the stub-backed Simulator smoke; the authenticated
+self-host iOS smoke is not a release gate
+([decision](../.agents/notes/implemented/testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md)).
 `release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
 when every failed job either never reached a hosted runner and ran no step, or is a
 publisher whose only failed step was waiting for that run's gate.
