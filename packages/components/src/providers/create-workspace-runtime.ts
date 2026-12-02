@@ -3692,9 +3692,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           listMachineIds: async () => {
             const authorizedMachineIds = deps.getAuthorizedMachineIds?.() ?? null;
             if (!authorizedMachineIds) return [];
-            const { machines } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-            return Object.keys(machines)
-              .map((roomId) => roomId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
+            const machines = await repo.listDoc({ prefix: MACHINE_DOC_PREFIX });
+            return machines
+              .filter((entry) => !isLoroRepoDocDeleted(entry))
+              .map(({ docId }) => docId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
               .filter((machineId) => machineId.length > 0 && authorizedMachineIds.has(machineId));
           },
           isMachineOnline: (machineId) =>
@@ -6449,25 +6450,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
 
-  const seedBackgroundSyncSnapshots = async (): Promise<void> => {
-    const { sessions } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-    for (const [roomId, meta] of Object.entries(sessions)) {
-      const sessionId = sessionIdFromRoomId(roomId);
-      backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
-    }
-  };
-
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
       return;
     }
 
+    let changedDuringSeed: Set<SessionId> | undefined = new Set();
     const watchHandle = repo.watch(
       (event) => {
-        if (event.kind !== 'doc-metadata' || !isSessionDocRoomId(event.docId)) {
+        if (
+          (event.kind !== 'doc-metadata' && event.kind !== 'doc-existence-changed') ||
+          !isSessionDocRoomId(event.docId)
+        ) {
           return;
         }
         const sessionId = sessionIdFromRoomId(event.docId);
+        changedDuringSeed?.add(sessionId);
         void repo.getDocMeta(event.docId).then((entry) => {
           if (!entry || isLoroRepoDocDeleted(entry)) {
             backgroundSyncSnapshots.delete(sessionId);
@@ -6481,7 +6479,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           backgroundSyncActivityListener?.(snapshot);
         });
       },
-      { kinds: ['doc-metadata'] }
+      { kinds: ['doc-metadata', 'doc-existence-changed'] }
     );
     watchHandles.push(watchHandle);
 
@@ -6551,7 +6549,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
 
       const coordinator = backgroundSyncCoordinator;
-      await seedBackgroundSyncSnapshots().catch(() => {});
+      try {
+        const { sessions } = await readSessionAndMachineMetas(
+          repo,
+          deps.readDocMetaCache,
+          sessionReaderAbort.signal
+        );
+        if (!disposePromise && backgroundSyncCoordinator === coordinator) {
+          for (const [roomId, meta] of Object.entries(sessions)) {
+            const sessionId = sessionIdFromRoomId(roomId);
+            if (!changedDuringSeed?.has(sessionId)) {
+              backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
+            }
+          }
+        }
+      } catch {
+        void 0;
+      }
+      changedDuringSeed = undefined;
       if (disposePromise || backgroundSyncCoordinator !== coordinator) {
         highWaterStore.close();
         if (backgroundSyncHighWaterStore === highWaterStore) {
@@ -6572,6 +6587,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         backgroundSyncHighWaterStore = null;
       })
       .finally(() => {
+        changedDuringSeed = undefined;
         backgroundSyncCoordinatorStartPromise = null;
       });
   };

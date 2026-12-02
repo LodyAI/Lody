@@ -1305,11 +1305,21 @@ describe('session command helpers', () => {
           waitUntilMetaSynced: async () => true,
           cleanSessionDoc: async () => {},
         } as unknown as Parameters<typeof runSessionOperationWithSyncedMetadata>[0];
+        const getMeta = vi.spyOn(repo, 'getMeta').mockImplementationOnce(() => {
+          throw new Error('flock query failed');
+        });
+        await expect(
+          runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
+        ).rejects.toThrow('flock query failed');
+        expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+
+        getMeta.mockReturnValueOnce(null as never);
         const listDoc = vi.spyOn(repo, 'listDoc').mockRejectedValueOnce(new Error('query failed'));
         await expect(
           runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
         ).rejects.toThrow('query failed');
         expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+        getMeta.mockRestore();
         listDoc.mockRestore();
         await repo.deleteDoc(getSessionRoomId(root.id));
         await expect(

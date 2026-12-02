@@ -597,3 +597,16 @@ forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
 tests.
+
+## Session metadata bootstrap and bucketed cache
+
+`docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
+preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
