@@ -3980,6 +3980,38 @@ export class MessageHandler {
       userId: this.userId,
       runtimeBaseUrl: this.cloudPort.runtimeArtifacts.baseUrl,
       remotePreview: this.cloudPort.remotePreview,
+      verifySessionAccess: async ({ sessionId, requesterUserId, localProjectId }) => {
+        let scope: readonly string[] = [];
+        try {
+          scope = await this.resolveSessionExecutionScope(sessionId);
+        } catch {
+          return {
+            allowed: false,
+            message: 'Unable to verify session access for preview.',
+          };
+        }
+        const targets: readonly (string | undefined)[] =
+          scope.length > 0 || localProjectId
+            ? [...new Set([...scope, ...(localProjectId ? [localProjectId] : [])])]
+            : [undefined];
+        for (const targetProjectId of targets) {
+          const access = await this.verifyMachineAccess({
+            sessionId,
+            requesterUserId,
+            ...(targetProjectId ? { localProjectId: targetProjectId } : {}),
+          });
+          if (access.outcome !== 'allowed') {
+            return {
+              allowed: false,
+              message:
+                access.outcome === 'denied'
+                  ? 'You do not have access to this machine or project preview.'
+                  : 'Unable to verify session access for preview.',
+            };
+          }
+        }
+        return { allowed: true };
+      },
     });
     const devicePreviewOptions = {
       iceServers: this.cloudPort.remotePreview?.simulatorIceServers
@@ -9276,6 +9308,36 @@ export class MessageHandler {
               requesterSessionId: request.params.requesterSessionId as SessionId,
             },
             as
+          );
+        case 'session/preview-create':
+          return await this.previewService.createPreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-revoke':
+          return await this.previewService.revokePreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-status':
+          return await this.previewService.getStatus(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
           );
         case 'local-project/list-branches':
           return await this.listLocalProjectBranchesForRpc(
