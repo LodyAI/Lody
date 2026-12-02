@@ -2489,6 +2489,13 @@ export function writeMcpReadinessToFlock(
     value.observedAt - previous.observedAt < SORBET_MIRROR_STAMP_RENEWAL_MS
   )
     return false;
+  // Signed in says less than listed tools on the same connection; keep the listing.
+  if (
+    previous?.fingerprint === value.fingerprint &&
+    previous.state === 'ready' &&
+    value.state === 'authorized'
+  )
+    return false;
   flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);
   flock.commit();
   return true;

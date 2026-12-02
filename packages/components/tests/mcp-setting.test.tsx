@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 import {
   OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
   getMachineRoomId,
   type MachineId,
   type MachineMeta,
@@ -31,6 +32,8 @@ const catalog = vi.hoisted(() => ({
   openExternal: vi.fn(async () => true),
   /** Machines whose Flock reports every current entry as ready with one tool. */
   readyMachines: new Set<string>(),
+  /** Machines whose Flock still holds an old "needs sign-in" observation. */
+  staleSignInMachines: new Set<string>(),
 }));
 vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: catalog.openExternal }));
 vi.mock('../src/atoms/runtime', async (importOriginal) => {
@@ -58,7 +61,7 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
       new Map(
         machineIds.map((machineId) => [
           machineId,
-          catalog.readyMachines.has(machineId)
+          catalog.readyMachines.has(machineId) || catalog.staleSignInMachines.has(machineId)
             ? Object.fromEntries(
                 catalog.servers.map((server) => {
                   const key = shared.machineFlockKeys.mcpReadiness(server.id);
@@ -69,8 +72,9 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
                       value: {
                         v: 1,
                         fingerprint: shared.mcpConnectionFingerprint(server.connection),
-                        state: 'ready',
-                        toolCount: 1,
+                        ...(catalog.readyMachines.has(machineId)
+                          ? { state: 'ready', toolCount: 1 }
+                          : { state: 'authorization_required' }),
                         observedAt: 1,
                       },
                     },
@@ -644,5 +648,58 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     await act(async () => root.unmount());
     container.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+it('trusts this machine’s current sign-in over an older needs-sign-in observation', async () => {
+  await initI18n('en');
+  const linear = OFFICIAL_MCP_TEMPLATES.find((template) => template.id === 'linear')!;
+  catalog.servers = [
+    createMcpServerFromOfficialTemplate(linear, { id: 'linear-entry' as McpServerId, now: 1 }),
+  ];
+  catalog.readyMachines = new Set();
+  catalog.staleSignInMachines = new Set(['local']);
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) =>
+    request.action === 'status'
+      ? { type: 'mcp/authentication', status: 'authorized', hasCredentials: true, mode: 'oauth' }
+      : { type: 'mcp/authentication', status: 'unknown', hasCredentials: false }
+  );
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId('local' as MachineId)]: { id: 'local', name: 'Laptop', ownerUserId: 'owner' },
+  } as unknown as Record<string, MachineMeta>);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <McpSetting />
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+    expect(container.textContent).not.toContain('Authorize');
+    expect(container.textContent).toContain('Check connection');
+    expect(
+      container.querySelector('[data-machine-state]')?.getAttribute('data-machine-state')
+    ).toBe('authorized');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+    catalog.staleSignInMachines = new Set();
   }
 });

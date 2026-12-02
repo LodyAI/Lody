@@ -180,12 +180,7 @@ export class McpAuthenticationLegacy {
         }
         return Effect.fail(new McpAuthenticationError({ reason: 'unsupported' }));
       });
-      const readiness = readinessOf(value);
-      // A status read must not demote an earlier tool listing to "authorized".
-      this.publish(
-        authoredServer,
-        action === 'status' && readiness === 'authorized' ? undefined : readiness
-      );
+      this.publish(authoredServer, readinessOf(value));
       return value;
     } catch (error) {
       return {

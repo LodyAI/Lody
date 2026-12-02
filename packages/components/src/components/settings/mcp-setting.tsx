@@ -18,6 +18,7 @@ import {
   describeMcpServer,
   findOfficialMcpTemplate,
   getMachineFlockMcpReadiness,
+  mcpConnectionFingerprint,
   getServerNow,
   groupWorkspaceMcpServersByOfficialTemplate,
   type MachineId,
@@ -174,6 +175,38 @@ export function McpSetting() {
       scope.current += 1;
     };
   }, [runtime, localMachineId, user?.id]);
+
+  /**
+   * Sign-in lives in this machine's vault: ask the daemon once per entry rather
+   * than trusting an older published observation.
+   */
+  const statusAsked = useRef(new Set<string>());
+  useEffect(() => {
+    statusAsked.current = new Set();
+  }, [runtime, localMachineId, user?.id]);
+  useEffect(() => {
+    if (!runtime || !localMachineId || !user?.id) return;
+    const requestScope = scope.current;
+    for (const server of servers) {
+      if (server.connection?.authentication !== 'local') continue;
+      const key = `${server.id}:${mcpConnectionFingerprint(server.connection)}`;
+      if (statusAsked.current.has(key)) continue;
+      statusAsked.current.add(key);
+      void runtime
+        .requestLocalMcpAuthentication(localMachineId, {
+          requesterUserId: user.id,
+          action: 'status',
+          server,
+        })
+        .then((status) => {
+          if (requestScope === scope.current)
+            setAuthentication((current) =>
+              current[server.id] ? current : { ...current, [server.id]: status }
+            );
+        })
+        .catch(() => undefined);
+    }
+  }, [runtime, localMachineId, user?.id, servers]);
 
   const discoverTools = async (entry: WorkspaceMcpServerMeta) => {
     if (!runtime || !localMachineId || !entry.connection) return;
@@ -346,6 +379,7 @@ export function McpSetting() {
     if (listed?.status === 'error')
       return needsSignIn ? { kind: 'authorization_required' } : { kind: 'failed' };
     if (needsSignIn) return { kind: 'authorization_required' };
+    const signedIn = auth?.status === 'authorized';
     const observed = currentMcpMachineReadiness(
       entry,
       getMachineFlockMcpReadiness(readinessRows.get(localMachineId as MachineId) ?? {}).get(
@@ -353,7 +387,8 @@ export function McpSetting() {
       )
     );
     if (observed?.state === 'ready') return { kind: 'ready', toolCount: observed.toolCount ?? 0 };
-    if (observed?.state === 'authorization_required') return { kind: 'authorization_required' };
+    if (observed?.state === 'authorization_required' && !signedIn)
+      return { kind: 'authorization_required' };
     return { kind: 'unchecked' };
   };
   /** This machine's face follows what this window just saw, ahead of its Flock row. */
@@ -375,7 +410,9 @@ export function McpSetting() {
             ? { state: 'authorization_required' }
             : local.kind === 'failed'
               ? { state: 'unavailable' }
-              : undefined;
+              : authentication[entry.id]?.status === 'authorized'
+                ? { state: 'authorized' }
+                : undefined;
       const state = live?.state ?? observed?.state ?? 'unknown';
       const toolCount = live ? live.toolCount : observed?.toolCount;
       return {

@@ -993,6 +993,31 @@ describe('MCP readiness rows', () => {
     });
   });
 
+  it('keeps a tool listing when a later status read only finds a sign-in', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint: '0a1b2c3d', state: 'authorized', observedAt: 2 },
+        2
+      )
+    ).toBe(false);
+    writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint: '0a1b2c3d', state: 'authorized', observedAt: 4 },
+        4
+      )
+    ).toBe(true);
+    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock)).get(id)?.state).toBe(
+      'authorized'
+    );
+  });
+
   it('drops rows carrying anything beyond the credential-free summary', () => {
     const flock = new FakeMachineFlock();
     flock.set(machineFlockKeys.mcpReadiness(id), {
