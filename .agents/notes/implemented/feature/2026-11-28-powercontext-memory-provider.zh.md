@@ -73,8 +73,9 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
 ## 影响
 
 连接和 EverMe 一样是全局的；Lody 每个会话的 worktree 没有绑定，所以 Lody 会话进入 PowerContext
-的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent；
-在一次使用 Claude Code 的开发构建运行中，标题生成没有产生 Source。
+的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent。
+在开发构建运行中，Claude Code 的标题生成没有产生 Source；
+Pi 的标题 Agent 是单独的 Pi 进程，会加载已选中的扩展，并把它的标题提示词采集为 Source。
 Lody 会在每条用户提示词后附加它的 MCP 工具说明，
 所以已连接 Agent 的提示词 hook 会把这段说明随每条提示词一起采集，并作为召回查询的一部分发送。
 

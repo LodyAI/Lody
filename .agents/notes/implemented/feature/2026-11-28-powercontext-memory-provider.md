@@ -89,8 +89,9 @@ contract. Codex stays `mcp` because its hooks do nothing under Lody until truste
 
 The connection is global, as EverMe's is, and Lody sessions land in PowerContext's default
 Scope because Lody's per-session worktrees carry no binding. Lody's title-generation agent runs
-the same agent type in a temporary directory; in a dev-build run with Claude Code, title
-generation added no Source. Lody appends its MCP-tool instruction to every user prompt, so a
+the same agent type in a temporary directory. In dev-build runs, Claude Code's title generation
+added no Source, while Pi's title agent, a separate Pi process, loaded the selected extensions
+and captured its title prompt as a Source. Lody appends its MCP-tool instruction to every user prompt, so a
 connected agent's prompt hooks capture that instruction with each prompt and send it as part of
 the recall query.
 
