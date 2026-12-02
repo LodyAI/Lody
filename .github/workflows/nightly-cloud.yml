@@ -65,6 +65,11 @@ jobs:
         with:
           name: nightly-candidate-${{ github.run_id }}
           path: candidate
+      - name: Reject an unmerged harness for a publishing run
+        if: inputs.harness_ref != '' && inputs.harness_ref != 'main' && inputs.mode != 'gate-only'
+        run: |-
+          echo '::error::harness_ref selects an unmerged harness and is accepted only with mode=gate-only.'
+          exit 1
       - name: Admit and freeze source pair
         id: candidate
         env:

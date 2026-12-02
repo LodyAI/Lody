@@ -14,6 +14,16 @@ export function isUnacquiredJob(job) {
   );
 }
 
+// Stable publishers wait in parallel for the same-run gate and fail when it does not
+// succeed. Their failure is a consequence of the unacquired job, not a new verdict.
+const GATE_WAIT_STEP = /^Wait for same-run /u;
+
+export function failedOnlyWaitingForGate(job) {
+  if (job.conclusion !== 'failure' || !Array.isArray(job.steps)) return false;
+  const failed = job.steps.filter((step) => step.conclusion === 'failure');
+  return failed.length === 1 && GATE_WAIT_STEP.test(failed[0].name ?? '');
+}
+
 export function planRunnerRetry({ run, jobs, maxAttempts = MAX_RUN_ATTEMPTS }) {
   if (run.conclusion !== 'failure') return { rerun: false, reason: `run ${run.conclusion}` };
   if (run.run_attempt >= maxAttempts) {
@@ -22,7 +32,7 @@ export function planRunnerRetry({ run, jobs, maxAttempts = MAX_RUN_ATTEMPTS }) {
   const bad = jobs.filter((job) => BAD_CONCLUSIONS.has(job.conclusion));
   const unacquired = bad.filter(isUnacquiredJob);
   if (unacquired.length === 0) return { rerun: false, reason: 'no unacquired job' };
-  const other = bad.filter((job) => !isUnacquiredJob(job));
+  const other = bad.filter((job) => !isUnacquiredJob(job) && !failedOnlyWaitingForGate(job));
   if (other.length > 0) {
     return {
       rerun: false,

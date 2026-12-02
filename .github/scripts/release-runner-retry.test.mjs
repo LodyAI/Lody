@@ -48,6 +48,29 @@ test('leaves real failures, timeouts and cancelled running jobs to a person', ()
   }
 });
 
+test('publishers that only failed waiting for the unacquired gate do not block the rerun', () => {
+  const waiter = (failedStep) => ({
+    name: 'publish-daemon / publish',
+    conclusion: 'failure',
+    runner_name: 'GitHub Actions 4',
+    steps: [
+      {
+        name: 'Ensure AWS CLI is available without publication credentials',
+        conclusion: 'success',
+      },
+      { name: failedStep, conclusion: 'failure' },
+    ],
+  });
+  const gateWait = waiter('Wait for same-run release gate before SEA publication');
+  assert.equal(planRunnerRetry({ run: run(), jobs: [unacquired, gateWait] }).rerun, true);
+  // Without an unacquired job the gate failed for a real reason.
+  assert.equal(planRunnerRetry({ run: run(), jobs: [gateWait] }).rerun, false);
+  assert.equal(
+    planRunnerRetry({ run: run(), jobs: [unacquired, waiter('Publish SEA binaries')] }).rerun,
+    false
+  );
+});
+
 test('stops at the attempt limit and ignores runs that were not failures', () => {
   assert.equal(planRunnerRetry({ run: run({ run_attempt: 3 }), jobs: [unacquired] }).rerun, false);
   // A manual cancel of the whole run is the operator's decision.
