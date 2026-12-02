@@ -7618,5 +7618,10 @@
   "schedules.mcp.menuDefault": "MCP: По умолчанию",
   "schedules.mcp.menuDefaultCount": "MCP: По умолчанию ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: По умолчанию (нет)",
-  "schedules.mcp.menuDefaultChat": "MCP: По умолчанию (чат)"
+  "schedules.mcp.menuDefaultChat": "MCP: По умолчанию (чат)",
+  "agents.disableReason.invalidLaunchCommand": "В команде запуска есть незакрытые кавычки",
+  "settings.agent.dialog.launchCommand.label": "Пользовательская команда запуска",
+  "settings.agent.dialog.launchCommand.hint": "Необязательно: укажите полную команду с аргументами для замены стандартного запуска Lody (например, \"docker exec -i dev agy acp\") или включите {}, чтобы обернуть команду по умолчанию (например, \"mise exec -- {}\"). Конвейеры оболочки и $VARS не раскрываются.",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "Обновите Lody на этой машине, чтобы использовать этот параметр."
 }

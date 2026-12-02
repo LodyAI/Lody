@@ -14,6 +14,7 @@ import { importMagpieProviders, resolveMagpieImport } from './magpie-import';
 import { toAgentConfigOutput } from './agent-config-output';
 import type { AgentConfigMeta, MachineMeta } from '@lody/shared';
 import {
+  applyLaunchCommandUpdate,
   inferAgentConfigCliType,
   resolveMachineOrThrow,
   resolveAgentConfigSelector,
@@ -136,6 +137,43 @@ describe('agent-config command helpers', () => {
 
   it('classifies Sorbet as a builtin agent', () => {
     expect(inferAgentConfigCliType('sorbet')).toBe('builtin');
+  });
+
+  it('sets, clears, validates, and formats custom startup commands', () => {
+    const supportedMachine = createMachine({ protocolCapabilities: { customLaunchCommand: 1 } });
+    const legacyMachine = createMachine({ protocolCapabilities: {} });
+    const base = createAgentConfig({ cliType: 'builtin', agentType: 'claude' });
+
+    const setResult = applyLaunchCommandUpdate(
+      base,
+      { launchCommand: 'mise exec -- {}' },
+      supportedMachine
+    );
+    expect(setResult.runtimeOverrides).toEqual({
+      launchCommand: { command: 'mise', args: ['exec', '--', '{}'] },
+    });
+    expect(toAgentConfigOutput({ ...base, ...setResult }).launchCommand).toBe('mise exec -- {}');
+
+    const cleared = applyLaunchCommandUpdate(
+      { ...base, ...setResult },
+      { clearLaunchCommand: true },
+      legacyMachine
+    );
+    expect(cleared.runtimeOverrides).toBeUndefined();
+
+    expect(() =>
+      applyLaunchCommandUpdate(base, { launchCommand: 'mise exec -- {}' }, legacyMachine)
+    ).toThrow(/does not support custom startup commands/i);
+    expect(() =>
+      applyLaunchCommandUpdate(base, { launchCommand: 'docker "unclosed' }, supportedMachine)
+    ).toThrow(/unclosed quotes/i);
+    expect(() =>
+      applyLaunchCommandUpdate(
+        createAgentConfig({ cliType: 'builtin', agentType: 'deepseek' }),
+        { launchCommand: 'mise exec -- {}' },
+        supportedMachine
+      )
+    ).toThrow(/DeepSeek Harness/i);
   });
 });
 

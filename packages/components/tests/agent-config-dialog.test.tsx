@@ -831,6 +831,45 @@ describe('AgentConfigDialog', () => {
     expect(saved.at(-1)?.runtimeOverrides).toBeUndefined();
   });
 
+  it('edits and gates custom startup command on builtin and registry providers', async () => {
+    const saved: AgentConfigSubmitPayload[] = [];
+    const mode = {
+      kind: 'edit' as const,
+      config: createBuiltinConfig({
+        id: claudeConfigId,
+        name: 'Claude',
+        agentType: 'claude',
+      }),
+    };
+    const input = () => document.querySelector<HTMLInputElement>('#custom-startup-command')!;
+
+    await renderDialog(mode, createMachine('Old daemon'));
+    expect(input().disabled).toBe(true);
+    expect(document.body.textContent).toContain('Update Lody on this machine');
+
+    await renderDialog(
+      mode,
+      createMachine('Workstation', { customLaunchCommand: 1 }),
+      vi.fn(async (payload: AgentConfigSubmitPayload) => {
+        saved.push(payload);
+      })
+    );
+    expect(input().disabled).toBe(false);
+    await act(async () => {
+      setNativeInputValue(input(), 'mise exec -- {}');
+    });
+    await act(async () => getPrimaryAction('Save').click());
+    expect(saved.at(-1)?.runtimeOverrides).toEqual({
+      launchCommand: { command: 'mise', args: ['exec', '--', '{}'] },
+    });
+
+    // Unclosed quotes block saving.
+    await act(async () => {
+      setNativeInputValue(input(), 'docker exec "unclosed');
+    });
+    expect(getPrimaryAction('Save').disabled).toBe(true);
+  });
+
   it('saves a default permission for new conversations and never offers Plan', async () => {
     const saved: AgentConfigSubmitPayload[] = [];
     const machine = createMachine('Workstation');

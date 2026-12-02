@@ -156,7 +156,29 @@ export type BuiltinRuntimeOverrides = {
    * {@link hasBuiltinRuntimeOverrideValues}.
    */
   antigravitySkipPermissions?: boolean;
+  /**
+   * Optional custom startup command (`command` + `args`) for builtin and registry
+   * providers. When `{}` appears as a token in `command` or `args`, Lody resolves
+   * its default launch command and substitutes `{}` with `[command, ...args]`.
+   * Otherwise Lody executes this command directly in place of the default launcher.
+   */
+  launchCommand?: CustomAcpLaunchSpec;
 };
+
+export const LAUNCH_COMMAND_PLACEHOLDER = '{}';
+
+export const isLaunchCommandWrapper = (spec: CustomAcpLaunchSpec | undefined): boolean =>
+  Boolean(
+    spec &&
+      (spec.command.trim() === LAUNCH_COMMAND_PLACEHOLDER ||
+        spec.args?.includes(LAUNCH_COMMAND_PLACEHOLDER))
+  );
+
+export const hasDirectLaunchCommandOverride = (
+  runtimeOverrides: BuiltinRuntimeOverrides | undefined
+): boolean =>
+  isCustomAcpLaunchSpec(runtimeOverrides?.launchCommand) &&
+  !isLaunchCommandWrapper(runtimeOverrides.launchCommand);
 
 export const PI_EXTENSIONS_MAX_SELECTIONS = 32;
 export const PI_EXTENSION_PATH_MAX_LENGTH = 4096;
@@ -175,10 +197,12 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
     piPath?: unknown;
     piExtensions?: unknown;
     antigravitySkipPermissions?: unknown;
+    launchCommand?: unknown;
   };
   return (
     (record.antigravitySkipPermissions === undefined ||
       typeof record.antigravitySkipPermissions === 'boolean') &&
+    (record.launchCommand === undefined || isCustomAcpLaunchSpec(record.launchCommand)) &&
     (record.antigravityPath === undefined || typeof record.antigravityPath === 'string') &&
     (record.codexPath === undefined || typeof record.codexPath === 'string') &&
     (record.claudeCodeExecutable === undefined ||
@@ -200,9 +224,9 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
 };
 
 /**
- * Whether a runtime path or Pi extension selection replaces what Lody would
- * launch by default. Launch policies such as `antigravitySkipPermissions` are
- * excluded: they keep the managed runtime, static capabilities, title ownership
+ * Whether a runtime path, custom launch command, or Pi extension selection replaces
+ * what Lody would launch by default. Launch policies such as `antigravitySkipPermissions`
+ * are excluded: they keep the managed runtime, static capabilities, title ownership
  * and Provider setup. Use {@link hasPersistedBuiltinRuntimeOverrides} to decide
  * whether the field is worth persisting.
  */
@@ -210,9 +234,10 @@ export const hasBuiltinRuntimeOverrideValues = (
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
 ): boolean =>
   !!runtimeOverrides &&
-  Object.values(runtimeOverrides).some((value) =>
-    Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
-  );
+  (isCustomAcpLaunchSpec(runtimeOverrides.launchCommand) ||
+    Object.values(runtimeOverrides).some((value) =>
+      Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
+    ));
 
 /** Whether `runtimeOverrides` carries anything a stored Provider must keep. */
 export const hasPersistedBuiltinRuntimeOverrides = (
@@ -578,9 +603,10 @@ export const getReadableAcpCapabilityCacheEntryForRuntimeOverrides = (
   const sourceVersionSuffix = getBuiltinRuntimeOverrideSourceVersionSuffix(runtimeOverrides);
   const matches = sourceVersionSuffix
     ? readableEntry.sourceVersion?.endsWith(sourceVersionSuffix) === true
-    : readableEntry.cliType !== 'builtin' ||
-      readableEntry.agentType !== 'pi' ||
-      !readableEntry.sourceVersion?.includes('+override:');
+    : !readableEntry.sourceVersion?.includes('"launchCommand"') &&
+      (readableEntry.cliType !== 'builtin' ||
+        readableEntry.agentType !== 'pi' ||
+        !readableEntry.sourceVersion?.includes('+override:'));
   return matches ? readableEntry : undefined;
 };
 

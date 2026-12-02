@@ -274,6 +274,7 @@ describe('MessageHandler machine registration', () => {
         acpCapabilityRefreshCache: 1,
         acpModelOptionsRead: 1,
         antigravitySkipPermissions: 1,
+        customLaunchCommand: 1,
         subagentCancellation: 1,
         subagentEvents: 1,
         schedules: 4,

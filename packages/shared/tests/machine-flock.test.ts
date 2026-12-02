@@ -526,6 +526,45 @@ describe('machine Flock helpers', () => {
     ).toBeUndefined();
   });
 
+  it('persists custom launchCommand for builtin and registry providers while stripping foreign keys and deepseek', () => {
+    const flock = new FakeMachineFlock();
+    const launchCommand = { command: 'mise', args: ['exec', '--', '{}'] };
+    flock.set(machineFlockKeys.agentConfig('claude' as AgentConfigId), {
+      id: 'claude',
+      machineId: 'machine-1',
+      name: 'Claude',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+      runtimeOverrides: { launchCommand },
+    });
+    flock.set(machineFlockKeys.agentConfig('reg' as AgentConfigId), {
+      id: 'reg',
+      machineId: 'machine-1',
+      name: 'OpenCode',
+      cliType: 'registry',
+      agentType: 'opencode',
+      env: {},
+      runtimeOverrides: { launchCommand, codexPath: '/ignored' },
+    });
+    flock.set(machineFlockKeys.agentConfig('dsh' as AgentConfigId), {
+      id: 'dsh',
+      machineId: 'machine-1',
+      name: 'DeepSeek',
+      cliType: 'builtin',
+      agentType: 'deepseek',
+      env: {},
+      runtimeOverrides: { launchCommand },
+    });
+
+    const configs = getMachineFlockAgentConfigs(
+      readMachineFlockRowsFromFlock(flock, { families: ['agentConfig'] })
+    );
+    expect(configs['claude' as AgentConfigId]?.runtimeOverrides).toEqual({ launchCommand });
+    expect(configs['reg' as AgentConfigId]?.runtimeOverrides).toEqual({ launchCommand });
+    expect(configs['dsh' as AgentConfigId]?.runtimeOverrides).toBeUndefined();
+  });
+
   it('keeps a Provider session defaults and drops only malformed values', () => {
     const flock = new FakeMachineFlock();
     flock.set(machineFlockKeys.agentConfig('sorbet' as AgentConfigId), {

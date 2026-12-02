@@ -2086,16 +2086,28 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
   if (!isMissing(value.runtimeOverrides)) {
     if (!isBuiltinRuntimeOverrides(value.runtimeOverrides)) return undefined;
     const runtimeOverrides = { ...value.runtimeOverrides };
-    // piExtensions and piPath only apply to builtin Pi; a foreign key must not
-    // count as an override for other agent types.
-    if (config.agentType !== 'pi') {
-      delete runtimeOverrides.piExtensions;
-      delete runtimeOverrides.piPath;
+    if (config.cliType === 'registry') {
+      const launchCommand = runtimeOverrides.launchCommand;
+      if (launchCommand) {
+        config.runtimeOverrides = { launchCommand };
+      }
+    } else if (config.cliType === 'builtin') {
+      // piExtensions and piPath only apply to builtin Pi; a foreign key must not
+      // count as an override for other agent types.
+      if (config.agentType !== 'pi') {
+        delete runtimeOverrides.piExtensions;
+        delete runtimeOverrides.piPath;
+      }
+      if (config.agentType !== 'antigravity') {
+        delete runtimeOverrides.antigravitySkipPermissions;
+      }
+      if (config.agentType === 'deepseek') {
+        delete runtimeOverrides.launchCommand;
+      }
+      if (Object.keys(runtimeOverrides).length > 0) {
+        config.runtimeOverrides = runtimeOverrides;
+      }
     }
-    if (config.agentType !== 'antigravity') {
-      delete runtimeOverrides.antigravitySkipPermissions;
-    }
-    config.runtimeOverrides = runtimeOverrides;
   }
   if (!isMissing(value.prompt)) {
     if (typeof value.prompt !== 'string') return undefined;

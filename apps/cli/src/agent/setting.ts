@@ -17,8 +17,11 @@ import {
   getBuiltinRuntimeOverrideSourceVersionSuffix,
   getRegistryAcpLaunchKind,
   getManagedBuiltinRuntimeByAgentType,
+  hasDirectLaunchCommandOverride,
   isBuiltinAgentType,
+  isLaunchCommandWrapper,
   isManagedBuiltinAgentType,
+  LAUNCH_COMMAND_PLACEHOLDER,
   type ManagedBuiltinAgentType,
   REGISTRY_ACP_AGENTS,
   type RegistryAcpAgent,
@@ -372,17 +375,17 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'codex') {
         return managedRuntimeVersion
-          ? formatBuiltinCodexCapabilitySourceVersion(managedRuntimeVersion)
+          ? `${formatBuiltinCodexCapabilitySourceVersion(managedRuntimeVersion)}${runtimeOverrideSuffix}`
           : `${BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'claude') {
         return managedRuntimeVersion
-          ? `builtin-claude-acp:${CLAUDE_ACP_ADAPTER_VERSION}+agent-sdk:${CLAUDE_AGENT_SDK_VERSION}+claude-code:${managedRuntimeVersion}`
+          ? `builtin-claude-acp:${CLAUDE_ACP_ADAPTER_VERSION}+agent-sdk:${CLAUDE_AGENT_SDK_VERSION}+claude-code:${managedRuntimeVersion}${runtimeOverrideSuffix}`
           : `${BUILTIN_CLAUDE_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'kimi') {
         return managedRuntimeVersion
-          ? `builtin-kimi:${managedRuntimeVersion}`
+          ? `builtin-kimi:${managedRuntimeVersion}${runtimeOverrideSuffix}`
           : `${BUILTIN_KIMI_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'pi') {
@@ -393,7 +396,7 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'grok') {
         return managedRuntimeVersion
-          ? `builtin-grok-acp:${GROK_ACP_ADAPTER_VERSION}+official-grok:${managedRuntimeVersion}`
+          ? `builtin-grok-acp:${GROK_ACP_ADAPTER_VERSION}+official-grok:${managedRuntimeVersion}${runtimeOverrideSuffix}`
           : `${BUILTIN_GROK_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'deepseek') {
@@ -403,15 +406,15 @@ export function getAcpCapabilitySourceVersion(
           : DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'sorbet') {
-        return `builtin-sorbet:${SORBET_ACP_PACKAGE_NAME}@${sorbetInstalledVersion ?? SORBET_ACP_DIST_TAG}+auth-discovery:1`;
+        return `builtin-sorbet:${SORBET_ACP_PACKAGE_NAME}@${sorbetInstalledVersion ?? SORBET_ACP_DIST_TAG}+auth-discovery:1${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'dimcode') {
-        return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+        return `${BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
         // cache key is static. A manual refresh re-probes after an upgrade.
-        return BUILTIN_BUB_CAPABILITY_SOURCE_VERSION;
+        return `${BUILTIN_BUB_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
     }
     return `builtin:${input.agentType}:unknown`;
@@ -422,7 +425,7 @@ export function getAcpCapabilitySourceVersion(
     return `registry:${input.agentType}:unknown`;
   }
 
-  return `${agent.id}@${agent.version}`;
+  return `${agent.id}@${agent.version}${getBuiltinRuntimeOverrideSourceVersionSuffix(input.runtimeOverrides)}`;
 }
 
 /**
@@ -465,8 +468,11 @@ export async function resolveExpectedAcpCapabilitySourceVersion(
     return getAcpCapabilitySourceVersion(input);
   }
   const overrideKey = MANAGED_BUILTIN_RUNTIME_OVERRIDE_PATH_KEYS[input.agentType];
-  if (overrideKey && trimRuntimeOverride(input.runtimeOverrides?.[overrideKey])) {
-    // An override launches the user's own binary; the launcher stamps the static
+  if (
+    hasDirectLaunchCommandOverride(input.runtimeOverrides) ||
+    (overrideKey && trimRuntimeOverride(input.runtimeOverrides?.[overrideKey]))
+  ) {
+    // An override launches the user's own binary/command; the launcher stamps the static
     // adapter version plus the override suffix, never a managed runtime version.
     return getAcpCapabilitySourceVersion(input);
   }
@@ -851,6 +857,74 @@ async function resolveBuiltinACPProcessLaunch(
   };
 }
 
+function resolveEffectiveLaunchCommand(
+  input: Pick<ResolveACPSettingInput, 'cliType' | 'agentType' | 'runtimeOverrides'>
+): CustomAcpLaunchSpec | undefined {
+  const spec = input.runtimeOverrides?.launchCommand;
+  if (!spec?.command.trim()) return undefined;
+  if (input.cliType === 'registry') return spec;
+  if (input.cliType === 'builtin' && input.agentType !== 'deepseek') return spec;
+  return undefined;
+}
+
+function resolveDirectLaunchCommand(
+  spec: CustomAcpLaunchSpec,
+  input: ResolveACPProcessLaunchInput
+): ResolvedACPProcessLaunch {
+  return {
+    command: expandHomePath(spec.command.trim()),
+    args: [...(spec.args ?? []), ...(input.extraArgs ?? [])],
+    capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+  };
+}
+
+function applyWrapperLaunchCommand(
+  wrapper: CustomAcpLaunchSpec,
+  inner: ResolvedACPProcessLaunch
+): ResolvedACPProcessLaunch {
+  const rawTokens = [wrapper.command.trim(), ...(wrapper.args ?? [])];
+  const expandedTokens: string[] = [];
+  for (const token of rawTokens) {
+    if (token === LAUNCH_COMMAND_PLACEHOLDER) {
+      expandedTokens.push(inner.command, ...inner.args);
+    } else {
+      expandedTokens.push(token);
+    }
+  }
+  const [command, ...args] = expandedTokens;
+  if (!command) {
+    return inner;
+  }
+  return {
+    ...inner,
+    command: expandHomePath(command),
+    args,
+  };
+}
+
+function applyWrapperPrefixToAuthLaunch(
+  wrapper: CustomAcpLaunchSpec | undefined,
+  inner: ResolvedACPProcessLaunch
+): ResolvedACPProcessLaunch {
+  if (!wrapper || !isLaunchCommandWrapper(wrapper)) {
+    return inner;
+  }
+  const rawTokens = [wrapper.command.trim(), ...(wrapper.args ?? [])];
+  const placeholderIndex = rawTokens.indexOf(LAUNCH_COMMAND_PLACEHOLDER);
+  if (placeholderIndex <= 0) {
+    return inner;
+  }
+  const [prefixCommand, ...prefixArgs] = rawTokens.slice(0, placeholderIndex);
+  if (!prefixCommand) {
+    return inner;
+  }
+  return {
+    ...inner,
+    command: expandHomePath(prefixCommand),
+    args: [...prefixArgs, inner.command, ...inner.args],
+  };
+}
+
 /**
  * Resolves the trusted provider CLI used for builtin authentication. Claude and
  * Codex keep credentials in their own stores, so authentication runs their
@@ -876,69 +950,85 @@ export async function resolveBuiltinAuthenticationProcessLaunch(
     );
   }
 
-  if (input.agentType === 'antigravity') {
-    if (input.action === 'status') return null;
-    const overridePath = trimRuntimeOverride(input.runtimeOverrides?.antigravityPath);
-    const runtime = overridePath
-      ? { command: overridePath }
-      : await resolveManagedRuntimeForLaunch('antigravity', input);
-    return {
-      command: runtime.command,
-      args: ['acp', '--login', '--disable-telemetry'],
-      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
-    };
-  }
+  const launchCommand = resolveEffectiveLaunchCommand(input);
+  const directLaunchOverride =
+    launchCommand !== undefined && !isLaunchCommandWrapper(launchCommand);
 
   if (input.agentType === 'kimi') {
     if (input.action === 'status') return null;
     const { capabilitySourceVersion: _capabilitySourceVersion, ...launch } =
-      await resolveBuiltinACPProcessLaunch({
+      await resolveACPProcessLaunchAsync({
         ...input,
         extraArgs: ['--login'],
       });
     return launch;
   }
 
+  if (directLaunchOverride) {
+    if (input.action === 'status') return null;
+    throw new Error(
+      'Custom startup command does not support builtin CLI login; authenticate inside your custom launch environment.'
+    );
+  }
+
+  if (input.agentType === 'antigravity') {
+    if (input.action === 'status') return null;
+    const overridePath = trimRuntimeOverride(input.runtimeOverrides?.antigravityPath);
+    const runtime = overridePath
+      ? { command: overridePath }
+      : await resolveManagedRuntimeForLaunch('antigravity', input);
+    return applyWrapperPrefixToAuthLaunch(launchCommand, {
+      command: runtime.command,
+      args: ['acp', '--login', '--disable-telemetry'],
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+    });
+  }
+
   if (input.agentType === 'codex') {
     const overridePath = trimRuntimeOverride(input.runtimeOverrides?.codexPath);
     const codexPath =
       overridePath ?? (await resolveManagedRuntimeForLaunch('codex', input)).command;
-    return {
+    return applyWrapperPrefixToAuthLaunch(launchCommand, {
       command: codexPath,
       args: input.action === 'login' ? ['login', '--device-auth'] : ['login', 'status'],
-    };
+    });
   }
   if (input.agentType === 'grok') {
     if (input.action === 'status') return null;
     const overridePath = trimRuntimeOverride(input.runtimeOverrides?.grokPath);
     const grokPath =
       overridePath ?? (await resolveManagedRuntimeForLaunch('grok-build', input)).command;
-    return {
+    return applyWrapperPrefixToAuthLaunch(launchCommand, {
       command: grokPath,
       args: ['login', '--device-auth'],
       env: { GROK_DISABLE_AUTOUPDATER: '1' },
-    };
+    });
   }
 
   const overridePath = trimRuntimeOverride(input.runtimeOverrides?.claudeCodeExecutable);
   const claudePath =
     overridePath ?? (await resolveManagedRuntimeForLaunch('claude-code', input)).command;
-  return {
+  return applyWrapperPrefixToAuthLaunch(launchCommand, {
     command: claudePath,
     args: input.action === 'login' ? ['auth', 'login', '--claudeai'] : ['auth', 'status', '--json'],
-  };
+  });
 }
 
 export function resolveACPProcessLaunch(
   input: ResolveACPProcessLaunchInput
 ): ResolvedACPProcessLaunch {
+  const launchCommand = resolveEffectiveLaunchCommand(input);
+  if (launchCommand && !isLaunchCommandWrapper(launchCommand)) {
+    return resolveDirectLaunchCommand(launchCommand, input);
+  }
   const setting = resolveACPSetting(input);
-  return {
+  const launch: ResolvedACPProcessLaunch = {
     command: setting.exec.command,
     args: [...setting.exec.args, ...(input.extraArgs ?? [])],
     env: setting.exec.env,
     capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
   };
+  return launchCommand ? applyWrapperLaunchCommand(launchCommand, launch) : launch;
 }
 
 /**
@@ -953,27 +1043,41 @@ export function resolveACPProcessLaunch(
 export async function resolveACPProcessLaunchAsync(
   input: ResolveACPProcessLaunchInput
 ): Promise<ResolvedACPProcessLaunch> {
+  const launchCommand = resolveEffectiveLaunchCommand(input);
   if (input.cliType === 'builtin') {
-    const launch = await resolveBuiltinACPProcessLaunch(input);
+    const baseLaunch =
+      launchCommand && !isLaunchCommandWrapper(launchCommand)
+        ? resolveDirectLaunchCommand(launchCommand, input)
+        : await resolveBuiltinACPProcessLaunch(input);
     const gateway = input.magpieGatewayUrl;
-    if (!gateway) return launch;
-    const magpie = await prepareMagpieRuntime(input.agentType, gateway, input.signal);
-    return {
-      ...launch,
-      env: { ...launch.env, ...magpie.env },
-      args: [...launch.args, ...magpie.args],
-    };
+    const withGateway = gateway
+      ? await (async () => {
+          const magpie = await prepareMagpieRuntime(input.agentType, gateway, input.signal);
+          return {
+            ...baseLaunch,
+            env: { ...baseLaunch.env, ...magpie.env },
+            args: [...baseLaunch.args, ...magpie.args],
+          };
+        })()
+      : baseLaunch;
+    return launchCommand && isLaunchCommandWrapper(launchCommand)
+      ? applyWrapperLaunchCommand(launchCommand, withGateway)
+      : withGateway;
   }
   if (input.cliType === 'registry') {
+    if (launchCommand && !isLaunchCommandWrapper(launchCommand)) {
+      return resolveDirectLaunchCommand(launchCommand, input);
+    }
     const agent = registryAgentsById[input.agentType];
     if (agent && getRegistryAcpLaunchKind(agent.distribution) === 'binary') {
       const launch = await getAcpBinaryManager().ensureBinary(agent, { signal: input.signal });
-      return {
+      const resolved: ResolvedACPProcessLaunch = {
         command: launch.command,
         args: [...launch.args, ...(input.extraArgs ?? [])],
         env: launch.env,
         capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
       };
+      return launchCommand ? applyWrapperLaunchCommand(launchCommand, resolved) : resolved;
     }
   }
   return resolveACPProcessLaunch(input);

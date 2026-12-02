@@ -28,6 +28,7 @@ import {
   getBuiltinTitleGenerationDefaults,
   getRegistryAcpLaunchKind,
   hasBuiltinRuntimeOverrideValues,
+  hasDirectLaunchCommandOverride,
   hasEmptyModelSelectOption,
   machineSupportsProviderSetupProtocol,
   machineSupportsProtocolCapability,
@@ -38,6 +39,7 @@ import {
   type CodexAuthProfile,
   machineSupportsPiExtensions,
   machineSupportsAntigravitySkipPermissions,
+  machineSupportsCustomLaunchCommand,
   type MachinePiExtensionsResponse,
   isManagedBuiltinAgentType,
   isAcpCapabilityCacheEntryCurrent,
@@ -1139,6 +1141,8 @@ export type AgentConfigFormData = {
   agentType: string;
   /** Raw command line the user typed for custom providers; parsed on submit. */
   customCommandLine?: string;
+  /** Raw startup command override typed for builtin/registry providers. */
+  launchCommandLine?: string;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   prompt: string;
   env: Record<string, string>;
@@ -1610,6 +1614,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         customCommandLine: mode.config.customAcp
           ? formatCustomAcpCommandLine(mode.config.customAcp)
           : undefined,
+        launchCommandLine: mode.config.runtimeOverrides?.launchCommand
+          ? formatCustomAcpCommandLine(mode.config.runtimeOverrides.launchCommand)
+          : undefined,
         runtimeOverrides: mode.config.runtimeOverrides,
         prompt: mode.config.prompt ?? '',
         env: mode.config.env || {},
@@ -1828,6 +1835,21 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     ? (formData.runtimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
     : '';
   const hasBuiltinRuntimeOverride = builtinRuntimeOverrideValue.trim().length > 0;
+  const customLaunchCommandSupported = machineSupportsCustomLaunchCommand(machine);
+  const canConfigureLaunchCommand =
+    !isCustom && !activePreset && !isDeepSeekBuiltin && !codexAuth;
+  const launchCommandLineValue = formData.launchCommandLine ?? '';
+  const trimmedLaunchCommandLine = launchCommandLineValue.trim();
+  const parsedLaunchCommand = useMemo(
+    () =>
+      canConfigureLaunchCommand && trimmedLaunchCommandLine
+        ? parseCustomAcpCommandLine(trimmedLaunchCommandLine)
+        : null,
+    [canConfigureLaunchCommand, trimmedLaunchCommandLine]
+  );
+  const hasInvalidLaunchCommand =
+    canConfigureLaunchCommand && trimmedLaunchCommandLine.length > 0 && !parsedLaunchCommand;
+  const hasDirectLaunchCommand = hasDirectLaunchCommandOverride(formData.runtimeOverrides);
   const parsedCustomAcp = useMemo(
     () => (isCustom ? parseCustomAcpCommandLine(formData.customCommandLine ?? '') : null),
     [isCustom, formData.customCommandLine]
@@ -1884,9 +1906,10 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       return false;
     }
     if (formData.cliType !== 'registry') return false;
+    if (hasDirectLaunchCommand) return false;
     const agent = REGISTRY_ACP_AGENTS.find((a) => a.id === formData.agentType);
     return agent ? getRegistryAcpLaunchKind(agent.distribution) === 'binary' : false;
-  }, [isPreset, formData.cliType, formData.agentType]);
+  }, [isPreset, formData.cliType, formData.agentType, hasDirectLaunchCommand]);
   const binaryStatus: 'unknown' | AgentBinaryRuntimeStatus =
     effectiveBinaryState && effectiveBinaryState.agentType === formData.agentType
       ? effectiveBinaryState.status
@@ -1894,7 +1917,8 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const usesDefaultManagedRuntime =
     formData.cliType === 'builtin' &&
     isManagedBuiltinAgentType(formData.agentType) &&
-    !hasBuiltinRuntimeOverride;
+    !hasBuiltinRuntimeOverride &&
+    !hasDirectLaunchCommand;
   // Deferring hands the target daemon a durable `providerSetup` row, so it is
   // only safe once that daemon advertises the protocol. Derived here rather
   // than passed in: every host already gives us the target machine, and a
@@ -2452,6 +2476,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           presetCredentialModeId: credentialMode?.id,
           presetBaseUrlOptionId: getDefaultBaseUrlOptionId(credentialMode),
           presetBaseUrl: isSamePreset ? prev.presetBaseUrl : undefined,
+          launchCommandLine: undefined,
           runtimeOverrides: undefined,
           titleGeneration: undefined,
         };
@@ -2465,6 +2490,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           // edits to the command keep probing under the same capability key.
           agentType:
             prev.cliType === 'custom' && prev.agentType ? prev.agentType : `custom-${uuidv4()}`,
+          launchCommandLine: undefined,
           presetId: undefined,
           presetToken: undefined,
           presetCredentialModeId: undefined,
@@ -2480,6 +2506,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         cliType: opt.cliType,
         agentType: opt.agentType,
         customCommandLine: undefined,
+        launchCommandLine: undefined,
         presetId: undefined,
         presetToken: undefined,
         presetCredentialModeId: undefined,
@@ -2547,6 +2574,31 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     });
   };
 
+  const updateLaunchCommandLine = (value: string) => {
+    setManuallyTested(false);
+    setAuthRequired(false);
+    setProbeError(null);
+    setProbeTick(0);
+    setBuiltinVerificationRevision((revision) => revision + 1);
+    setVerifiedBuiltinContext(null);
+    setPendingSubmitBuiltinContext(null);
+    const trimmed = value.trim();
+    const parsed = trimmed ? parseCustomAcpCommandLine(trimmed) : null;
+    setFormData((prev) => {
+      const nextOverrides = { ...(prev.runtimeOverrides ?? {}) };
+      if (parsed) {
+        nextOverrides.launchCommand = parsed;
+      } else {
+        delete nextOverrides.launchCommand;
+      }
+      return {
+        ...prev,
+        launchCommandLine: value,
+        runtimeOverrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+      };
+    });
+  };
+
   const isAntigravityBuiltin =
     formData.cliType === 'builtin' && formData.agentType === 'antigravity';
   const antigravitySkipPermissionsSupported = machineSupportsAntigravitySkipPermissions(machine);
@@ -2601,6 +2653,18 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       return (formData.customCommandLine ?? '').trim()
         ? t('agents.disableReason.invalidCustomCommand', 'The launch command has unclosed quotes')
         : t('agents.disableReason.missingCustomCommand', 'Please enter the launch command');
+    }
+    if (hasInvalidLaunchCommand) {
+      return t(
+        'agents.disableReason.invalidLaunchCommand',
+        'The startup command has unclosed quotes'
+      );
+    }
+    if (canConfigureLaunchCommand && parsedLaunchCommand && !customLaunchCommandSupported) {
+      return t(
+        'settings.agent.dialog.launchCommand.unsupported',
+        'Update Lody on this machine to use this option.'
+      );
     }
     if (isDeepSeekBuiltin && !formData.env[DEEPSEEK_HARNESS_API_KEY_ENV]?.trim()) {
       return t('agents.disableReason.missingDeepseekApiKey', 'Please enter your DeepSeek API Key');
@@ -3220,6 +3284,62 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                   />
                 </div>
               </Field>
+            </div>
+          ) : null}
+
+          {canConfigureLaunchCommand ? (
+            <div {...stylex.props(styles.stack)}>
+              <Field
+                htmlFor="custom-startup-command"
+                label={t('settings.agent.dialog.launchCommand.label', 'Custom startup command')}
+                info={t(
+                  'settings.agent.dialog.launchCommand.hint',
+                  'Optional: enter a full command and arguments to replace Lody default launch (e.g. "docker exec -i dev agy acp"), or include {} to wrap Lody default command (e.g. "mise exec -- {}"). Shell pipes and $VARS are not expanded.'
+                )}
+                icon={<SquareTerminal aria-hidden="true" {...stylex.props(catalog.icon)} />}
+              >
+                <div {...stylex.props(styles.inputWithTest)}>
+                  <Input
+                    id="custom-startup-command"
+                    value={launchCommandLineValue}
+                    disabled={!customLaunchCommandSupported && !trimmedLaunchCommandLine}
+                    onChange={(event) => updateLaunchCommandLine(event.target.value)}
+                    placeholder={t(
+                      'settings.agent.dialog.launchCommand.placeholder',
+                      'mise exec -- {}'
+                    )}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <TestButton
+                    label={t('settings.agent.dialog.custom.test', 'Test command')}
+                    status={
+                      probing
+                        ? 'testing'
+                        : probeError
+                          ? 'error'
+                          : capabilitiesReady
+                            ? 'ready'
+                            : 'idle'
+                    }
+                    disabled={!parsedLaunchCommand || !customLaunchCommandSupported || probing}
+                    onClick={() => {
+                      setProbeError(null);
+                      setManuallyTested(false);
+                      setVerifiedBuiltinContext(null);
+                      setProbeTick((n) => n + 1);
+                    }}
+                  />
+                </div>
+              </Field>
+              {!customLaunchCommandSupported ? (
+                <p {...stylex.props(styles.switchWarning)}>
+                  {t(
+                    'settings.agent.dialog.launchCommand.unsupported',
+                    'Update Lody on this machine to use this option.'
+                  )}
+                </p>
+              ) : null}
             </div>
           ) : null}
 

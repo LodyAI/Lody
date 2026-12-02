@@ -7475,5 +7475,10 @@
   "schedules.mcp.menuDefault": "MCP：デフォルト",
   "schedules.mcp.menuDefaultCount": "MCP：デフォルト（{{count}} 件）",
   "schedules.mcp.menuDefaultNone": "MCP：デフォルト（なし）",
-  "schedules.mcp.menuDefaultChat": "MCP：デフォルト（チャット）"
+  "schedules.mcp.menuDefaultChat": "MCP：デフォルト（チャット）",
+  "agents.disableReason.invalidLaunchCommand": "起動コマンドに閉じられていない引用符があります",
+  "settings.agent.dialog.launchCommand.label": "カスタム起動コマンド",
+  "settings.agent.dialog.launchCommand.hint": "任意: Lody のデフォルト起動を置き換えるコマンドと引数を入力するか（例: \"docker exec -i dev agy acp\"）、{} を含めてデフォルトコマンドをラップします（例: \"mise exec -- {}\"）。シェルのパイプや $VARS 展開は行われません。",
+  "settings.agent.dialog.launchCommand.placeholder": "mise exec -- {}",
+  "settings.agent.dialog.launchCommand.unsupported": "このオプションを使用するには、このマシンで Lody を更新してください。"
 }

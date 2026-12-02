@@ -98,6 +98,7 @@ export const BuiltinRuntimeOverridesSchema = z
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
     antigravitySkipPermissions: z.boolean().optional(),
+    launchCommand: CustomAcpLaunchSpecSchema.optional(),
   })
   .strict();
 

@@ -273,6 +273,20 @@ ACP capabilities, without AIR, terminal-output deltas or session notices. Standa
 tool fields and text fallback remain authoritative. Consumer audit and limits:
 [compatibility decision](../../../../.agents/notes/implemented/bug-fix/2026-09-29-claude-acp-sparse-updates.md).
 
+### Custom startup commands
+
+Builtin (excluding DeepSeek Harness and managed Codex account profiles) and
+registry Providers may set `runtimeOverrides.launchCommand` (`{ command, args }`,
+tokenized without a shell by `parseCustomAcpCommandLine`). When `{}` appears as
+a token, Lody resolves its default managed/registry command and substitutes `{}`
+with `[command, ...args]`, keeping adapter environment overlays and applying any
+leading wrapper prefix to builtin authentication commands. Without `{}`, Lody
+executes the configured command directly in place of the default launcher and
+skips managed runtime or registry binary downloads; builtin CLI status checks
+return `null` so ACP probing determines auth state. `launchCommand` participates
+in `hasBuiltinRuntimeOverrideValues` and `getAcpCapabilitySourceVersion`, and UI
+editing is gated by the `customLaunchCommand` v1 machine protocol capability.
+
 ### Managed Antigravity
 
 Builtin Antigravity launches the pinned official `agy acp --process-per-session

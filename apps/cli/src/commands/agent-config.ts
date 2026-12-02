@@ -15,10 +15,14 @@ import {
   getMachineFlockDocId,
   getServerNow,
   isMachineDocRoomId,
+  machineSupportsCustomLaunchCommand,
   negotiatedAcpCapabilitiesRefreshForce,
+  parseCustomAcpCommandLine,
   type AgentConfigCliType,
   type AgentConfigId,
   type AgentConfigMeta,
+  type BuiltinRuntimeOverrides,
+  type CustomAcpLaunchSpec,
   type TitleGenerationConfig,
   type LocalSessionControlResponse,
   type MachineId,
@@ -56,6 +60,7 @@ type AgentConfigCreateOptions = AgentConfigCommandOptions & {
   description?: string;
   agentType: string;
   machine?: string;
+  launchCommand?: string;
   env?: string[];
   envFile?: string;
   prompt?: string;
@@ -66,6 +71,8 @@ type AgentConfigCreateOptions = AgentConfigCommandOptions & {
 type AgentConfigUpdateOptions = AgentConfigCommandOptions & {
   name?: string;
   description?: string;
+  launchCommand?: string;
+  clearLaunchCommand?: boolean;
   env?: string[];
   envFile?: string;
   unsetEnv?: string[];
@@ -569,6 +576,62 @@ const agentConfigRefreshCapabilitiesCommand = new Command('refresh-capabilities'
     });
   });
 
+export function parseLaunchCommandOption(raw: string): CustomAcpLaunchSpec {
+  const parsed = parseCustomAcpCommandLine(raw);
+  if (!parsed) {
+    throw new Error(
+      'Invalid --launch-command: expected a non-empty command line without unclosed quotes.'
+    );
+  }
+  return parsed;
+}
+
+export function applyLaunchCommandUpdate(
+  config: AgentConfigMeta,
+  options: { launchCommand?: string; clearLaunchCommand?: boolean },
+  targetMachine?: MachineMeta
+): Pick<AgentConfigMeta, 'customAcp' | 'runtimeOverrides'> {
+  if (options.launchCommand !== undefined && options.clearLaunchCommand) {
+    throw new Error('Cannot pass both --launch-command and --clear-launch-command.');
+  }
+  if (options.launchCommand === undefined && !options.clearLaunchCommand) {
+    return { customAcp: config.customAcp, runtimeOverrides: config.runtimeOverrides };
+  }
+  if (config.cliType === 'custom') {
+    if (options.clearLaunchCommand) {
+      throw new Error('Custom ACP agent configs require a launch command.');
+    }
+    return {
+      customAcp: parseLaunchCommandOption(options.launchCommand!),
+      runtimeOverrides: config.runtimeOverrides,
+    };
+  }
+  if (config.cliType === 'builtin' && config.agentType === 'deepseek') {
+    throw new Error('DeepSeek Harness does not support custom startup commands.');
+  }
+  if (config.codexAuth) {
+    throw new Error('Codex account profiles require the managed Codex runtime.');
+  }
+  if (options.clearLaunchCommand) {
+    const nextOverrides: BuiltinRuntimeOverrides = { ...(config.runtimeOverrides ?? {}) };
+    delete nextOverrides.launchCommand;
+    return {
+      customAcp: config.customAcp,
+      runtimeOverrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+    };
+  }
+  if (targetMachine && !machineSupportsCustomLaunchCommand(targetMachine)) {
+    throw new Error(
+      `Target machine ${targetMachine.name} (${targetMachine.id}) does not support custom startup commands. Update Lody on that machine first.`
+    );
+  }
+  const launchCommand = parseLaunchCommandOption(options.launchCommand!);
+  return {
+    customAcp: config.customAcp,
+    runtimeOverrides: { ...(config.runtimeOverrides ?? {}), launchCommand },
+  };
+}
+
 const agentConfigCreateCommand = new Command('create')
   .description('Create a new agent config')
   .requiredOption('--agent-type <type>', 'Agent type identifier')
@@ -576,6 +639,10 @@ const agentConfigCreateCommand = new Command('create')
   .option('--machine <idOrName>', 'Machine id or name; defaults to the current machine')
   .option('--name <name>', 'Agent config name')
   .option('--description <text>', 'Agent config description')
+  .option(
+    '--launch-command <commandLine>',
+    'Custom startup command (use {} as placeholder to wrap Lody default launch)'
+  )
   .option(
     '--env <keyValue>',
     'Environment variable in KEY=VALUE form; repeatable',
@@ -623,7 +690,7 @@ const agentConfigCreateCommand = new Command('create')
         });
 
         const configId = uuidV4() as AgentConfigId;
-        const config: AgentConfigMeta = {
+        const baseConfig: AgentConfigMeta = {
           id: configId,
           machineId: machine.id,
           name: normalizeCliValue(options.name) ?? agentType,
@@ -633,6 +700,18 @@ const agentConfigCreateCommand = new Command('create')
           env: applyEnvUpdates({}, fileEnv, inlineEnv),
           ...(prompt ? { prompt } : {}),
           ...(titleGeneration ? { titleGeneration } : {}),
+        };
+        const launchFields = applyLaunchCommandUpdate(
+          baseConfig,
+          { launchCommand: options.launchCommand },
+          machine
+        );
+        const config: AgentConfigMeta = {
+          ...baseConfig,
+          ...(launchFields.customAcp ? { customAcp: launchFields.customAcp } : {}),
+          ...(launchFields.runtimeOverrides
+            ? { runtimeOverrides: launchFields.runtimeOverrides }
+            : {}),
         };
 
         await upsertMachineAgentConfig(manager.repo, workspace.id as WorkspaceId, config);
@@ -649,6 +728,7 @@ const agentConfigCreateCommand = new Command('create')
               'machineId',
               'env',
               ...(config.description !== undefined ? ['description'] : []),
+              ...(options.launchCommand !== undefined ? ['launchCommand'] : []),
               ...(config.prompt !== undefined ? ['prompt'] : []),
               ...(config.titleGeneration !== undefined ? ['titleGeneration'] : []),
             ],
@@ -666,6 +746,11 @@ const agentConfigUpdateCommand = new Command('update')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--name <name>', 'Updated agent config name')
   .option('--description <text>', 'Updated agent config description; pass empty to clear')
+  .option(
+    '--launch-command <commandLine>',
+    'Custom startup command (use {} as placeholder to wrap Lody default launch)'
+  )
+  .option('--clear-launch-command', 'Remove custom startup command')
   .option(
     '--env <keyValue>',
     'Environment variable in KEY=VALUE form; repeatable',
@@ -699,13 +784,16 @@ const agentConfigUpdateCommand = new Command('update')
       const requestedDescriptionUpdate = options.description !== undefined;
       const requestedTitleUpdate =
         (options.titleConfigOption?.length ?? 0) > 0 || !!options.clearTitleGeneration;
+      const requestedLaunchCommandUpdate =
+        options.launchCommand !== undefined || !!options.clearLaunchCommand;
 
       if (
         !requestedEnvUpdate &&
         !requestedPromptUpdate &&
         !requestedNameUpdate &&
         !requestedDescriptionUpdate &&
-        !requestedTitleUpdate
+        !requestedTitleUpdate &&
+        !requestedLaunchCommandUpdate
       ) {
         throw new Error('No updates specified.');
       }
@@ -743,12 +831,21 @@ const agentConfigUpdateCommand = new Command('update')
           throw new Error('Updated name must be non-empty.');
         }
 
+        const targetMachine = requestedLaunchCommandUpdate
+          ? (await listMachineMetasForWorkspace(manager)).find(
+              (machine) => machine.id === current.machineId
+            )
+          : undefined;
+        const launchFields = applyLaunchCommandUpdate(current, options, targetMachine);
+
         const nextConfig: AgentConfigMeta = {
           ...current,
           name: nextName,
           description: requestedDescriptionUpdate
             ? normalizeCliValue(options.description)
             : current.description,
+          customAcp: launchFields.customAcp,
+          runtimeOverrides: launchFields.runtimeOverrides,
           env: requestedEnvUpdate
             ? applyEnvUpdates(current.env, fileEnv, inlineEnv, unsetEnv)
             : current.env,
@@ -767,6 +864,7 @@ const agentConfigUpdateCommand = new Command('update')
             changedFields: [
               ...(requestedNameUpdate ? ['name'] : []),
               ...(requestedDescriptionUpdate ? ['description'] : []),
+              ...(requestedLaunchCommandUpdate ? ['launchCommand'] : []),
               ...(requestedEnvUpdate ? ['env'] : []),
               ...(requestedPromptUpdate ? ['prompt'] : []),
               ...(requestedTitleUpdate ? ['titleGeneration'] : []),

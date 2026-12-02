@@ -67,6 +67,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   iosSimulatorShutdown: 'iosSimulatorShutdown',
   piExtensions: 'piExtensions',
   antigravitySkipPermissions: 'antigravitySkipPermissions',
+  customLaunchCommand: 'customLaunchCommand',
   acpCapabilityRefreshCache: 'acpCapabilityRefreshCache',
   acpModelOptionsRead: 'acpModelOptionsRead',
   providerRateLimitsRefresh: 'providerRateLimitsRefresh',
@@ -157,6 +158,8 @@ export const IOS_SIMULATOR_CONTROLS_PROTOCOL_VERSION = 2;
 export const PI_EXTENSIONS_PROTOCOL_VERSION = 1;
 /** `runtimeOverrides.antigravitySkipPermissions`; older strict schemas reject the field. */
 export const ANTIGRAVITY_SKIP_PERMISSIONS_PROTOCOL_VERSION = 1;
+/** `runtimeOverrides.launchCommand`; older strict schemas reject the field and disallow registry `runtimeOverrides`. */
+export const CUSTOM_LAUNCH_COMMAND_PROTOCOL_VERSION = 1;
 export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 /** `machine/acp-capabilities-refresh` accepts `readModelOptions` and reports `reading-model-options`. */
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
@@ -322,6 +325,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.acpModelOptionsRead]: ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.antigravitySkipPermissions]:
     ANTIGRAVITY_SKIP_PERMISSIONS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.customLaunchCommand]: CUSTOM_LAUNCH_COMMAND_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.codeCollabAllChangesScope]:
     CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionHistory]: SESSION_HISTORY_PROTOCOL_VERSION,
@@ -592,6 +596,17 @@ export function machineSupportsAntigravitySkipPermissions(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.antigravitySkipPermissions,
     ANTIGRAVITY_SKIP_PERMISSIONS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the target daemon accepts `runtimeOverrides.launchCommand` on builtin and registry providers. */
+export function machineSupportsCustomLaunchCommand(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.customLaunchCommand,
+    CUSTOM_LAUNCH_COMMAND_PROTOCOL_VERSION
   );
 }
 
