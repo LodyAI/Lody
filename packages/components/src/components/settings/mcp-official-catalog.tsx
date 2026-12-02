@@ -43,7 +43,7 @@ export type OfficialMcpCardModel = {
   machines: OfficialMcpMachineState[];
 };
 
-const MAX_MACHINES = 4;
+const MAX_MACHINES = 3;
 
 const styles = stylex.create({
   grid: {
@@ -69,7 +69,6 @@ const styles = stylex.create({
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
-    minHeight: '2.6em',
   },
   footer: {
     display: 'flex',
@@ -215,60 +214,55 @@ export function OfficialMcpCard({
               onCheckedChange={onToggleDefault}
             />
           </label>
-        ) : null}
+        ) : (
+          <Button type="button" size="small" variant="secondary" onClick={onAdd}>
+            <Plus {...stylex.props(catalog.icon)} />
+            {t('settings.mcp.official.add')}
+          </Button>
+        )}
       </div>
       <p {...stylex.props(styles.description)}>{description}</p>
 
-      <div {...stylex.props(styles.footer)}>
-        {entry ? (
-          <>
-            <MachineStack
-              machines={machines}
-              command={
-                template.authentication === 'none'
-                  ? undefined
-                  : `lody mcp auth ${template.authentication === 'token' ? 'token' : 'login'} ${entry.id}`
-              }
-            />
-            <span {...stylex.props(styles.spacer)} />
-            <LocalAction
-              local={local}
-              tokenTemplate={template.authentication === 'token'}
-              onAuthorize={onAuthorize}
-              onCheck={onCheck}
-            />
-            <Button
-              type="button"
-              size="small"
-              variant="ghost"
-              icon
-              aria-label={t('settings.mcp.authentication.settings')}
-              onClick={onConfigure}
-            >
-              <Settings {...stylex.props(catalog.icon)} />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              aria-label={t('common.remove')}
-              size="small"
-              icon
-              tone="destructive"
-              onClick={onRemove}
-            >
-              <Trash2 {...stylex.props(catalog.icon)} />
-            </Button>
-          </>
-        ) : (
-          <>
-            <span {...stylex.props(styles.spacer)} />
-            <Button type="button" size="small" variant="secondary" onClick={onAdd}>
-              <Plus {...stylex.props(catalog.icon)} />
-              {t('settings.mcp.official.add')}
-            </Button>
-          </>
-        )}
-      </div>
+      {entry ? (
+        <div {...stylex.props(styles.footer)}>
+          <MachineStack
+            machines={machines}
+            command={
+              template.authentication === 'none'
+                ? undefined
+                : `lody mcp auth ${template.authentication === 'token' ? 'token' : 'login'} ${entry.id}`
+            }
+          />
+          <span {...stylex.props(styles.spacer)} />
+          <LocalAction
+            local={local}
+            tokenTemplate={template.authentication === 'token'}
+            onAuthorize={onAuthorize}
+            onCheck={onCheck}
+          />
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            icon
+            aria-label={t('settings.mcp.authentication.settings')}
+            onClick={onConfigure}
+          >
+            <Settings {...stylex.props(catalog.icon)} />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            aria-label={t('common.remove')}
+            size="small"
+            icon
+            tone="destructive"
+            onClick={onRemove}
+          >
+            <Trash2 {...stylex.props(catalog.icon)} />
+          </Button>
+        </div>
+      ) : null}
     </article>
   );
 }
