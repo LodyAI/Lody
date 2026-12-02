@@ -768,12 +768,26 @@ export async function importLegacyRoom(
   namespace: string,
   room: RoomKey,
   source: string,
-  load: () => Promise<LegacyFlockBundle | undefined>
+  load: () => Promise<LegacyFlockBundle | undefined>,
+  /**
+   * What the replica holds beyond what its remote confirmed. It is queued for
+   * upload under this process's writer, as the legacy client would have sent it
+   * next; the rest imports as synced.
+   */
+  unsynced?: () => Promise<LegacyFlockBundle | undefined>
 ): Promise<LegacyRoomImport> {
   const marker = [room.kind, room.id, source];
   await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
   if ((await client.flockGet(namespace, MIGRATIONS_ROOM, marker)).found) return 'already-published';
   await client.createRoom(namespace, room, nativeRoomEncryption(client, namespace));
+  const pending = await unsynced?.();
+  if (pending && Object.keys(pending.entries).length > 0)
+    await withNativeWriter(client, namespace, () =>
+      client.importRoomState(namespace, room, {
+        updates: [new TextEncoder().encode(JSON.stringify(pending))],
+        ...nativeLocalImportOptions(client, namespace),
+      })
+    );
   const bundle = await load();
   const entries = bundle ? Object.keys(bundle.entries).length : 0;
   if (bundle && entries > 0) {

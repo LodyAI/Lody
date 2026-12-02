@@ -597,12 +597,19 @@ priority. That only matters when two different members share one host and one is
 downgraded: the personal device and machine identity of one installation
 normally belong to the same member and change role together.
 
-Limits: the daemon imports its legacy encrypted replica as synced state (the
-renderer's is refused in main). What the replica never uploaded is then visible
-on this installation but is not uploaded by the engine, because re-uploading
-imported state would sign other authors' ops as this device; switching the
-engine off writes it back, and the legacy client uploads it. Content tokens are
-per remote, not per writer; the gateway checks only the token's scope today, and
+The daemon imports its legacy encrypted replica when the engine first opens the
+workspace. What the legacy remote confirmed (each stream's cursor lower bound,
+`readStreamServerVersion`) imports as synced; the rest is queued under the
+daemon's machine writer, exactly what the legacy client would have uploaded
+next, so a write made offline or refused reaches other devices once the remote
+accepts it, and nothing already confirmed is re-signed. A stream with no cursor
+was never synced and is queued whole.
+
+Limits: main refuses a renderer's replica for encrypted namespaces, and an
+encrypted desktop has no local plane to the daemon. A renderer's write that the
+legacy client never uploaded therefore stays in its IndexedDB replica while the
+engine is on, and uploads when the engine is switched off. Content tokens are per
+remote, not per writer; the gateway checks only the token's scope today, and
 per-writer tokens become an SDK gap if the host ever enforces submitter = signer.
 
 ## Slices and budgets
