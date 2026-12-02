@@ -20,6 +20,7 @@ import {
   getServerNow,
   groupWorkspaceMcpServersByOfficialTemplate,
   type MachineId,
+  type OfficialMcpLocale,
   type OfficialMcpTemplate,
   type McpServerId,
   type McpToolListResult,
@@ -99,7 +100,7 @@ type EditorState =
   | { mode: 'edit'; entry: WorkspaceMcpServerMeta; access?: EditorAccess };
 
 export function McpSetting() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const postHog = usePostHog();
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -108,6 +109,11 @@ export function McpSetting() {
   const { upsert, remove } = useWorkspaceMcpCatalogActions();
   const [editor, setEditor] = useState<EditorState | null>(null);
   const { shown: shownEditor, onOpenChangeComplete } = useDialogExitSnapshot(editor);
+  const shownOfficial = !shownEditor
+    ? undefined
+    : shownEditor.mode === 'add'
+      ? shownEditor.template
+      : findOfficialMcpTemplate(shownEditor.entry.connection);
   const settingsPane = useSettingsPane();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
@@ -490,13 +496,18 @@ export function McpSetting() {
         >
           <Dialog.Header>
             <Dialog.Title>
-              {shownEditor?.mode === 'edit'
-                ? t('settings.mcp.editTitle')
-                : t('settings.mcp.addTitle')}
+              {shownOfficial
+                ? shownEditor?.mode === 'edit'
+                  ? shownEditor.entry.name
+                  : shownOfficial.name
+                : shownEditor?.mode === 'edit'
+                  ? t('settings.mcp.editTitle')
+                  : t('settings.mcp.addTitle')}
             </Dialog.Title>
             <Dialog.Description>
-              {shownEditor?.mode === 'add' && shownEditor.template
-                ? officialTemplateHint(t, shownEditor.template)
+              {shownOfficial
+                ? (shownOfficial.description[i18n.language as OfficialMcpLocale] ??
+                  shownOfficial.description.en)
                 : t('settings.mcp.dialogDescription')}
             </Dialog.Description>
           </Dialog.Header>
@@ -509,6 +520,15 @@ export function McpSetting() {
               }
               initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : shownEditor.draft}
               access={shownEditor.access}
+              hideDescription={Boolean(shownOfficial)}
+              tokenHint={
+                shownOfficial?.credential?.kind === 'bearer'
+                  ? t('settings.mcp.official.hint.bearer', {
+                      reference: `\${${shownOfficial.credential.environmentVariable}}`,
+                      interpolation: { escapeValue: false },
+                    })
+                  : undefined
+              }
               submitting={submitting}
               error={error}
               onSubmit={save}
@@ -541,9 +561,11 @@ export function McpSetting() {
                       }))
                     }
                   />
-                ) : (
+                ) : shownOfficial?.authentication === 'token' ? null : (
                   <p {...stylex.props(catalog.blockHint)}>
-                    {t('settings.mcp.authentication.saveFirst')}
+                    {shownOfficial?.authentication === 'oauth'
+                      ? t('settings.mcp.official.hint.oauth')
+                      : t('settings.mcp.authentication.saveFirst')}
                   </p>
                 )
               }
@@ -597,26 +619,6 @@ function editorAccess(editor: EditorState): EditorAccess {
       : findOfficialMcpTemplate(editor.entry.connection)?.authentication;
   if (kind === 'oauth' || kind === 'token') return kind;
   return entry?.connection?.authentication === 'local' ? 'oauth' : undefined;
-}
-
-function officialTemplateHint(
-  t: ReturnType<typeof useTranslation>['t'],
-  template: OfficialMcpTemplate
-): string {
-  const credential = template.credential;
-  if (template.authentication === 'oauth') return t('settings.mcp.official.hint.oauth');
-  if (credential?.kind === 'bearer')
-    return t('settings.mcp.official.hint.bearer', { variable: credential.environmentVariable });
-  if (credential?.kind === 'header')
-    return t('settings.mcp.official.hint.header', {
-      header: credential.header ?? credential.environmentVariable,
-      variable: credential.environmentVariable,
-    });
-  return t(
-    template.transport === 'stdio'
-      ? 'settings.mcp.official.hint.stdio'
-      : 'settings.mcp.official.hint.none'
-  );
 }
 
 /** One catalog entry, as a line of the catalog's card. The row body opens the

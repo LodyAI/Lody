@@ -684,6 +684,22 @@ export function groupWorkspaceMcpServersByOfficialTemplate(
   return groups;
 }
 
+/**
+ * What a surface shows under a server's name: the description its author wrote,
+ * otherwise the official template's in the reader's language. Official entries
+ * store none, so every reader sees its own language.
+ */
+export function describeMcpServer(
+  server: Pick<WorkspaceMcpServerMeta, 'description' | 'connection'>,
+  locale?: string
+): string | undefined {
+  const own = server.description?.trim();
+  if (own) return own;
+  const template = findOfficialMcpTemplate(server.connection);
+  if (!template) return undefined;
+  return template.description[locale as OfficialMcpLocale] ?? template.description.en;
+}
+
 /** A new workspace entry from a template; the caller writes it like any other entry. */
 export function createMcpServerFromOfficialTemplate(
   template: OfficialMcpTemplate,
@@ -700,7 +716,6 @@ export function createMcpServerFromOfficialTemplate(
     id: options.id,
     name: options.name?.trim() || template.name,
     transport: template.transport,
-    description: template.description.en,
     connection,
     enabledByDefault: options.enabledByDefault === true,
     createdAt: options.now,

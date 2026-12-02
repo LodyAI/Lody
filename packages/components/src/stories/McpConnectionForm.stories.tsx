@@ -105,6 +105,7 @@ export const OfficialOAuthAdd: Story = {
   args: {
     initialEntry: official('linear'),
     access: 'oauth',
+    hideDescription: true,
     authentication: () => <SaveFirstHint />,
   },
 };
@@ -113,6 +114,7 @@ export const OfficialOAuthSaved: Story = {
   args: {
     initialEntry: official('linear'),
     access: 'oauth',
+    hideDescription: true,
     authentication: () => (
       <McpAuthenticationView
         status={{
@@ -130,12 +132,18 @@ export const OfficialOAuthSaved: Story = {
 };
 /** A token service: the bearer field takes a token kept on this machine, or a `${VAR}`. */
 export const OfficialTokenAdd: Story = {
-  args: { initialEntry: official('github'), access: 'token' },
+  args: {
+    initialEntry: official('github'),
+    access: 'token',
+    hideDescription: true,
+    tokenHint:
+      'Enter a personal access token as the bearer token to keep it only on this machine, or enter ${GITHUB_PERSONAL_ACCESS_TOKEN} to read it from each machine’s environment.',
+  },
 };
 
 function SaveFirstHint() {
   const { t } = useTranslation();
   return (
-    <p {...stylex.props(settingsCatalog.blockHint)}>{t('settings.mcp.authentication.saveFirst')}</p>
+    <p {...stylex.props(settingsCatalog.blockHint)}>{t('settings.mcp.official.hint.oauth')}</p>
   );
 }

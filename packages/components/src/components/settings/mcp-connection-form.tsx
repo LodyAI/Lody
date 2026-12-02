@@ -187,6 +187,8 @@ export function McpConnectionForm({
   xstyle,
   authentication,
   access,
+  hideDescription = false,
+  tokenHint,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
   submitting?: boolean;
@@ -202,6 +204,10 @@ export function McpConnectionForm({
    * one thing a user must supply is the first thing they see.
    */
   access?: 'oauth' | 'token';
+  /** Official services describe themselves in the reader's language instead. */
+  hideDescription?: boolean;
+  /** Where the token comes from, shown under the lifted token field. */
+  tokenHint?: string;
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
@@ -233,6 +239,7 @@ export function McpConnectionForm({
       htmlFor={`${fieldId}-token`}
       label={t('settings.mcp.form.bearerToken')}
       icon={<KeyRound {...stylex.props(catalog.icon)} aria-hidden="true" />}
+      hint={tokenFirst ? tokenHint : undefined}
     >
       <Input
         id={`${fieldId}-token`}
@@ -251,10 +258,6 @@ export function McpConnectionForm({
   return (
     <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
-        {tokenFirst ? (
-          <Section title={t('settings.mcp.form.sectionAccessToken')}>{tokenField}</Section>
-        ) : null}
-        {access ? authentication?.(dirty, draft.transport) : null}
         <Section title={t('settings.mcp.form.sectionIdentity')}>
           <Field htmlFor={`${fieldId}-name`} label={t('settings.mcp.form.name')}>
             <Input
@@ -271,22 +274,29 @@ export function McpConnectionForm({
           <Field label={t('settings.mcp.form.transport')}>
             <TransportToggle value={draft.transport} onChange={setTransport} />
           </Field>
-          <Field
-            htmlFor={`${fieldId}-description`}
-            label={t('settings.mcp.form.description')}
-            hint={t('settings.mcp.form.descriptionHint')}
-          >
-            <Textarea
-              id={`${fieldId}-description`}
-              rows={2}
-              resize="none"
-              value={draft.description}
-              onChange={(event) =>
-                setDraft((current) => ({ ...current, description: event.target.value }))
-              }
-            />
-          </Field>
+          {hideDescription ? null : (
+            <Field
+              htmlFor={`${fieldId}-description`}
+              label={t('settings.mcp.form.description')}
+              hint={t('settings.mcp.form.descriptionHint')}
+            >
+              <Textarea
+                id={`${fieldId}-description`}
+                rows={2}
+                resize="none"
+                value={draft.description}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, description: event.target.value }))
+                }
+              />
+            </Field>
+          )}
         </Section>
+
+        {tokenFirst ? (
+          <Section title={t('settings.mcp.form.sectionAccessToken')}>{tokenField}</Section>
+        ) : null}
+        {access ? authentication?.(dirty, draft.transport) : null}
 
         <Section
           title={t('settings.mcp.form.sectionConnection')}

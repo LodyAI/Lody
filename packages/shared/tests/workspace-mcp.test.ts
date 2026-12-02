@@ -5,6 +5,7 @@ import {
   OFFICIAL_MCP_LOCALES,
   OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
+  describeMcpServer,
   findOfficialMcpTemplate,
 } from '../src/official-mcp-catalog';
 import { assertPublicMcpServer } from '../src/mcp-authentication';
@@ -283,6 +284,18 @@ describe('official MCP catalog', () => {
     expect(
       findOfficialMcpTemplate({ transport: 'http', url: 'https://mcp.linear.app/other' })
     ).toBe(undefined);
+  });
+
+  it('describes official entries in the reader language and keeps authored descriptions', () => {
+    const linear = OFFICIAL_MCP_TEMPLATES.find((template) => template.id === 'linear')!;
+    const entry = createMcpServerFromOfficialTemplate(linear, { id: serverId('l'), now: 1 });
+    expect(entry.description).toBeUndefined();
+    expect(describeMcpServer(entry, 'zh_CN')).toBe(linear.description.zh_CN);
+    expect(describeMcpServer(entry, 'xx')).toBe(linear.description.en);
+    expect(describeMcpServer({ ...entry, description: ' Team tracker ' }, 'zh_CN')).toBe(
+      'Team tracker'
+    );
+    expect(describeMcpServer(stdioServer('custom'), 'zh_CN')).toBeUndefined();
   });
 
   it('only shows a machine observation for the connection it was made with', () => {

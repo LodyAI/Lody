@@ -595,18 +595,19 @@ it('puts what an official service needs first: the token, or sign-in', async () 
       )
     );
     const github = await open('github');
-    expect(github.querySelector('input')?.getAttribute('type')).toBe('password');
-    expect(github.textContent?.indexOf('Access token')).toBeLessThan(
-      github.textContent?.indexOf('Server name') ?? -1
-    );
+    const githubText = github.textContent ?? '';
+    expect(githubText.indexOf('Server name')).toBeLessThan(githubText.indexOf('Access token'));
+    expect(githubText.indexOf('Access token')).toBeLessThan(githubText.indexOf('URL'));
+    expect(github.querySelectorAll('input[type="password"]')).toHaveLength(1);
+    expect(githubText).toContain('Work with repositories, issues and pull requests on GitHub.');
+    expect(github.querySelector('textarea')).toBeNull();
     await close(github);
 
     const linear = await open('linear');
     const text = linear.textContent ?? '';
-    expect(text.indexOf('Save the configuration before authorizing.')).toBeGreaterThan(-1);
-    expect(text.indexOf('Save the configuration before authorizing.')).toBeLessThan(
-      text.indexOf('Server name')
-    );
+    const signIn = text.indexOf('Each machine that runs it then signs in once');
+    expect(signIn).toBeGreaterThan(text.indexOf('Server name'));
+    expect(signIn).toBeLessThan(text.indexOf('URL'));
     expect(text).not.toContain('Access token');
   } finally {
     await act(async () => root.unmount());

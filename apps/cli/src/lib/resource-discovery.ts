@@ -10,6 +10,7 @@ import {
   parseRateLimitEntryKey,
   OFFICIAL_MCP_TEMPLATES,
   groupWorkspaceMcpServersByOfficialTemplate,
+  describeMcpServer,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
   type AgentRole,
@@ -111,7 +112,7 @@ export function summarizeDiscoveryMcp(
   return {
     id: server.id,
     name: server.name,
-    description: server.description,
+    description: describeMcpServer(server, 'en'),
     transport: server.transport,
     configured: Boolean(server.connection),
     enabledByDefault: server.enabledByDefault === true,
