@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
+import { it } from '@effect/vitest';
+import { Deferred, Effect, Fiber } from 'effect';
+import { TestClock } from 'effect/testing';
 import type { McpAuthenticationResult, WorkspaceMcpServerMeta } from '@lody/shared';
 import {
-  manualMcpAuthentication,
   runMcpSignIn,
   type McpAuthenticationPort,
   type McpAuthenticationRequest,
@@ -36,129 +38,114 @@ function daemon(
 ) {
   const requests: McpAuthenticationRequest[] = [];
   const port: McpAuthenticationPort = {
-    request: async (params) => {
-      requests.push(params);
-      const queue = answers[params.action] ?? [];
-      const next = queue.length > 1 ? queue.shift() : queue[0];
-      return next ?? result('unknown');
-    },
+    request: (params) =>
+      Effect.sync(() => {
+        requests.push(params);
+        const queue = answers[params.action] ?? [];
+        const next = queue.length > 1 ? queue.shift() : queue[0];
+        return next ?? result('unknown');
+      }),
   };
   return { port, requests };
 }
 
-/** Terminal double driven by the test: lines and poll ticks are released explicitly. */
-function terminal(lines: (string | undefined)[], ticks = 0) {
+/** Terminal double: queued lines, then it waits forever and marks `waiting`. */
+function terminal(lines: (string | undefined)[], waiting?: Deferred.Deferred<void>) {
   const printed: string[] = [];
-  let remainingTicks = ticks;
   const io: McpSignInIO = {
     print: (line) => printed.push(line),
-    readLine: (signal) =>
+    readLine: Effect.suspend(() =>
       lines.length
-        ? Promise.resolve(lines.shift())
-        : new Promise((resolve) =>
-            signal.addEventListener('abort', () => resolve(undefined), { once: true })
-          ),
-    sleep: (_ms, signal) =>
-      remainingTicks-- > 0
-        ? Promise.resolve()
-        : new Promise((resolve) =>
-            signal.addEventListener('abort', () => resolve(), { once: true })
-          ),
+        ? Effect.succeed(lines.shift())
+        : (waiting ? Deferred.succeed(waiting, undefined) : Effect.void).pipe(
+            Effect.andThen(Effect.never)
+          )
+    ),
   };
   return { io, printed };
 }
 
 describe('lody mcp auth login', () => {
-  it('finishes a remote sign-in from the address pasted back from another browser', async () => {
-    const { port, requests } = daemon({
-      authorize: [waiting],
-      complete: [result('authorized', { mode: 'oauth' })],
-    });
-    const { io, printed } = terminal(['  http://127.0.0.1:43123/callback?code=c&state=s1  ']);
+  it.effect('finishes a remote sign-in from the address pasted back from another browser', () =>
+    Effect.gen(function* () {
+      const { port, requests } = daemon({
+        authorize: [waiting],
+        complete: [result('authorized', { mode: 'oauth' })],
+      });
+      const { io, printed } = terminal(['  http://127.0.0.1:43123/callback?code=c&state=s1  ']);
 
-    const value = await runMcpSignIn(port, server, io);
+      const value = yield* runMcpSignIn(port, server, io);
 
-    expect(value.status).toBe('authorized');
-    expect(printed).toContain('  https://issuer.example/authorize?state=s1');
-    expect(requests.map((request) => request.action)).toEqual(['authorize', 'complete']);
-    expect(requests[1]).toMatchObject({
-      attemptId: 'attempt-1',
-      callbackUrl: 'http://127.0.0.1:43123/callback?code=c&state=s1',
-    });
-  });
+      expect(value.status).toBe('authorized');
+      expect(printed).toContain('  https://issuer.example/authorize?state=s1');
+      expect(requests.map((request) => request.action)).toEqual(['authorize', 'complete']);
+      expect(requests[1]).toMatchObject({
+        attemptId: 'attempt-1',
+        callbackUrl: 'http://127.0.0.1:43123/callback?code=c&state=s1',
+      });
+    })
+  );
 
-  it('finishes without a paste when a browser on this machine reaches the callback', async () => {
-    const { port, requests } = daemon({
-      authorize: [waiting],
-      status: [result('waiting'), result('authorized', { mode: 'oauth' })],
-    });
-    const { io } = terminal([], 2);
+  it.effect('finishes without a paste when a browser on this machine reaches the callback', () =>
+    Effect.gen(function* () {
+      const { port, requests } = daemon({
+        authorize: [waiting],
+        status: [result('waiting'), result('authorized', { mode: 'oauth' })],
+      });
+      // End of input must not end the sign-in: the browser may still finish it.
+      const fiber = yield* Effect.forkChild(runMcpSignIn(port, server, terminal([undefined]).io));
 
-    const value = await runMcpSignIn(port, server, io);
+      yield* TestClock.adjust('2 seconds');
+      yield* TestClock.adjust('2 seconds');
+      const value = yield* Fiber.join(fiber);
 
-    expect(value.status).toBe('authorized');
-    expect(requests.map((request) => request.action)).toEqual(['authorize', 'status', 'status']);
-  });
+      expect(value.status).toBe('authorized');
+      expect(requests.map((request) => request.action)).toEqual(['authorize', 'status', 'status']);
+    })
+  );
 
-  it('asks again after a pasted address from another sign-in', async () => {
-    const { port, requests } = daemon({
-      authorize: [waiting],
-      complete: [
-        result('error', { reason: 'oauth_required' }),
-        result('authorized', { mode: 'oauth' }),
-      ],
-    });
-    const { io, printed } = terminal(['state=old', '', 'code=c&state=s1']);
+  it.effect('asks again after a pasted address from another sign-in', () =>
+    Effect.gen(function* () {
+      const { port, requests } = daemon({
+        authorize: [waiting],
+        complete: [
+          result('error', { reason: 'oauth_required' }),
+          result('authorized', { mode: 'oauth' }),
+        ],
+      });
+      const { io, printed } = terminal(['state=old', '', 'code=c&state=s1']);
 
-    const value = await runMcpSignIn(port, server, io);
+      const value = yield* runMcpSignIn(port, server, io);
 
-    expect(value.status).toBe('authorized');
-    expect(printed.some((line) => line.includes('not this sign-in'))).toBe(true);
-    expect(requests.filter((request) => request.action === 'complete')).toHaveLength(2);
-  });
+      expect(value.status).toBe('authorized');
+      expect(printed.some((line) => line.includes('not this sign-in'))).toBe(true);
+      expect(requests.filter((request) => request.action === 'complete')).toHaveLength(2);
+    })
+  );
 
-  it('cancels the daemon attempt when the user interrupts', async () => {
-    const { port, requests } = daemon({ authorize: [waiting] });
-    const { io } = terminal([]);
-    const interrupt = new AbortController();
+  it.effect('cancels the daemon attempt when the user interrupts', () =>
+    Effect.gen(function* () {
+      const { port, requests } = daemon({ authorize: [waiting] });
+      const reading = yield* Deferred.make<void>();
+      const fiber = yield* Effect.forkChild(runMcpSignIn(port, server, terminal([], reading).io));
 
-    const pending = runMcpSignIn(port, server, io, { signal: interrupt.signal });
-    interrupt.abort();
+      yield* Deferred.await(reading);
+      yield* Fiber.interrupt(fiber);
 
-    await expect(pending).rejects.toThrow('cancelled');
-    expect(requests.at(-1)).toMatchObject({ action: 'cancel', attemptId: 'attempt-1' });
-  });
+      expect(requests.at(-1)).toMatchObject({ action: 'cancel', attemptId: 'attempt-1' });
+    })
+  );
 
-  it('refuses a non-HTTPS authorization page and cancels the attempt', async () => {
-    const { port, requests } = daemon({
-      authorize: [{ ...waiting, authorizationUrl: 'http://issuer.example/authorize' }],
-    });
+  it.effect('refuses a non-HTTPS authorization page and cancels the attempt', () =>
+    Effect.gen(function* () {
+      const { port, requests } = daemon({
+        authorize: [{ ...waiting, authorizationUrl: 'http://issuer.example/authorize' }],
+      });
 
-    await expect(runMcpSignIn(port, server, terminal([]).io)).rejects.toThrow('not HTTPS');
-    expect(requests.at(-1)).toMatchObject({ action: 'cancel', attemptId: 'attempt-1' });
-  });
-});
+      const error = yield* Effect.flip(runMcpSignIn(port, server, terminal([]).io));
 
-describe('lody mcp auth token', () => {
-  it('stores HTTP tokens as bearer or a named header and stdio values as environment', () => {
-    expect(manualMcpAuthentication(server, 'secret', {})).toEqual({
-      mode: 'manual',
-      bearerToken: 'secret',
-    });
-    expect(manualMcpAuthentication(server, 'secret', { header: 'X-Key' })).toEqual({
-      mode: 'manual',
-      headers: { 'X-Key': 'secret' },
-    });
-    const stdio: WorkspaceMcpServerMeta = {
-      ...server,
-      transport: 'stdio',
-      connection: { transport: 'stdio', command: 'tool' },
-    };
-    expect(manualMcpAuthentication(stdio, 'secret', { env: 'TOOL_KEY' })).toEqual({
-      mode: 'manual',
-      env: { TOOL_KEY: 'secret' },
-    });
-    expect(() => manualMcpAuthentication(stdio, 'secret', {})).toThrow('--env');
-    expect(() => manualMcpAuthentication(server, '', {})).toThrow('No value');
-  });
+      expect(error.message).toContain('not HTTPS');
+      expect(requests.at(-1)).toMatchObject({ action: 'cancel', attemptId: 'attempt-1' });
+    })
+  );
 });

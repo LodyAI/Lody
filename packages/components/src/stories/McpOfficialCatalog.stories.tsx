@@ -7,11 +7,8 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { Tooltip } from '@lody/ui/tooltip';
-import {
-  OfficialMcpGallery,
-  type OfficialMcpLocalState,
-  type OfficialMcpMachineState,
-} from '@/components/settings/mcp-official-catalog';
+import { OfficialMcpGallery } from '@/components/settings/mcp-official-catalog';
+import type { McpLocalState, McpMachineState } from '@/components/settings/mcp-row-state';
 import { McpServerRow } from '@/components/settings/mcp-setting';
 import { settingsRecordsCard } from '@/components/settings/compact-layout';
 import { settingsSurface as surface } from '@/components/settings/surface';
@@ -52,22 +49,22 @@ export const Gallery: StoryObj = {
   ),
 };
 
-const laptop = (state: OfficialMcpMachineState['state'], toolCount?: number) => ({
+const laptop = (state: McpMachineState['state'], toolCount?: number) => ({
   id: 'laptop',
   name: 'Laptop',
   local: true,
   state,
   ...(toolCount !== undefined ? { toolCount } : {}),
 });
-const server = (state: OfficialMcpMachineState['state']) => ({
+const server = (state: McpMachineState['state']) => ({
   id: 'server',
   name: 'Build server',
   state,
 });
 const rows: Array<{
   id: string;
-  local: OfficialMcpLocalState;
-  machines: OfficialMcpMachineState[];
+  local: McpLocalState;
+  machines: McpMachineState[];
   enabledByDefault?: boolean;
 }> = [
   {
@@ -131,9 +128,10 @@ export const SettingsList: StoryObj = {
             <div key={row.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
               <McpServerRow
                 server={entry(row.id, row.enabledByDefault)}
-                official={{ template: template(row.id), local: row.local, machines: row.machines }}
-                onDiscoverTools={() => undefined}
-                canDiscoverTools
+                template={template(row.id)}
+                local={row.local}
+                machines={row.machines}
+                onCheck={() => undefined}
                 onEdit={() => undefined}
                 onToggleDefault={() => undefined}
                 onRemove={() => undefined}
@@ -143,8 +141,9 @@ export const SettingsList: StoryObj = {
           <div {...stylex.props(surface.line, surface.lineRuled)}>
             <McpServerRow
               server={custom}
-              onDiscoverTools={() => undefined}
-              canDiscoverTools
+              local={{ kind: 'ready', toolCount: 3 }}
+              machines={[laptop('ready', 3)]}
+              onCheck={() => undefined}
               onEdit={() => undefined}
               onToggleDefault={() => undefined}
               onRemove={() => undefined}

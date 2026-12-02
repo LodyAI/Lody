@@ -1,4 +1,4 @@
-import type { McpConnectionSpec, McpTransport, WorkspaceMcpServerMeta } from './workspace-mcp';
+import type { McpConnectionSpec, WorkspaceMcpServerMeta } from './workspace-mcp';
 import type { McpServerId } from './ids';
 
 /**
@@ -42,29 +42,19 @@ export type OfficialMcpLogoShape =
   | { kind: 'path'; d: string; fill: string; fillRule?: 'evenodd' }
   | { kind: 'rect'; width: string; height: string; rx: string; fill: string };
 
-export type OfficialMcpTemplate = {
+type OfficialMcpTemplateBase = {
   id: OfficialMcpTemplateId;
   name: string;
   publisher: string;
   description: { en: string } & Partial<Record<OfficialMcpLocale, string>>;
   category: 'documentation' | 'search' | 'productivity' | 'development' | 'design' | 'browser';
-  transport: McpTransport;
-  authentication: OfficialMcpAuthentication;
   /**
-   * The shared connection an added entry starts from. OAuth templates are
-   * already marked `authentication: 'local'`; token templates are not, because
-   * a `${VAR}` reference is a complete shared connection while a literal token
-   * marks the entry local when the editor separates it.
+   * The shared connection an added entry starts from, never with credentials.
+   * `createMcpServerFromOfficialTemplate` marks OAuth entries
+   * `authentication: 'local'`; token entries stay unmarked so a `${VAR}`
+   * reference remains a complete shared connection.
    */
   connection: McpConnectionSpec;
-  /** Credential the service reads; values are never part of a template. */
-  credential?: {
-    kind: 'bearer' | 'header';
-    /** Header name for `kind: 'header'`. */
-    header?: string;
-    environmentVariable: string;
-    required: boolean;
-  };
   /** The provider's public documentation page. Never fetched by Lody. */
   documentationUrl: string;
   /** stdio templates are recognised by package, so a pinned version still matches. */
@@ -82,6 +72,16 @@ export type OfficialMcpTemplate = {
   };
 };
 
+export type OfficialMcpTemplate = OfficialMcpTemplateBase &
+  (
+    | { authentication: 'none' | 'oauth' }
+    | {
+        authentication: 'token';
+        /** Sent as a bearer token; the editor offers `${VAR}` with this name. */
+        tokenEnvironmentVariable: string;
+      }
+  );
+
 export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
   {
     id: 'context7',
@@ -98,15 +98,8 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Актуальная документация библиотек и примеры кода.',
     },
     category: 'documentation',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://mcp.context7.com/mcp' },
-    credential: {
-      kind: 'header',
-      header: 'CONTEXT7_API_KEY',
-      environmentVariable: 'CONTEXT7_API_KEY',
-      required: false,
-    },
     documentationUrl: 'https://github.com/upstash/context7',
     logo: {
       source: 'context7',
@@ -152,7 +145,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Вопросы о публичных репозиториях GitHub.',
     },
     category: 'documentation',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://mcp.deepwiki.com/mcp' },
     documentationUrl: 'https://docs.devin.ai/work-with-devin/deepwiki-mcp',
@@ -172,7 +164,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Поиск по официальной документации Microsoft и Azure.',
     },
     category: 'documentation',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://learn.microsoft.com/api/mcp' },
     documentationUrl: 'https://learn.microsoft.com/training/support/mcp',
@@ -202,7 +193,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Поиск по документации Cloudflare для разработчиков.',
     },
     category: 'documentation',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://docs.mcp.cloudflare.com/mcp' },
     documentationUrl: 'https://developers.cloudflare.com/agents/model-context-protocol/',
@@ -238,9 +228,8 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Поиск, создание и обновление задач и проектов Linear.',
     },
     category: 'productivity',
-    transport: 'http',
     authentication: 'oauth',
-    connection: { transport: 'http', url: 'https://mcp.linear.app/mcp', authentication: 'local' },
+    connection: { transport: 'http', url: 'https://mcp.linear.app/mcp' },
     documentationUrl: 'https://linear.app/docs/mcp',
     logo: {
       source: 'simple-icons',
@@ -269,9 +258,8 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Разбор проблем, ошибок и релизов Sentry.',
     },
     category: 'development',
-    transport: 'http',
     authentication: 'oauth',
-    connection: { transport: 'http', url: 'https://mcp.sentry.dev/mcp', authentication: 'local' },
+    connection: { transport: 'http', url: 'https://mcp.sentry.dev/mcp' },
     documentationUrl: 'https://mcp.sentry.dev/',
     logo: {
       source: 'simple-icons',
@@ -300,9 +288,8 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Поиск и редактирование страниц и баз данных Notion.',
     },
     category: 'productivity',
-    transport: 'http',
     authentication: 'oauth',
-    connection: { transport: 'http', url: 'https://mcp.notion.com/mcp', authentication: 'local' },
+    connection: { transport: 'http', url: 'https://mcp.notion.com/mcp' },
     documentationUrl: 'https://developers.notion.com/guides/mcp/overview',
     logo: {
       source: 'simple-icons',
@@ -331,12 +318,10 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Управление проектами, базами данных и edge-функциями Supabase.',
     },
     category: 'development',
-    transport: 'http',
     authentication: 'oauth',
     connection: {
       transport: 'http',
       url: 'https://mcp.supabase.com/mcp',
-      authentication: 'local',
     },
     documentationUrl: 'https://supabase.com/docs/guides/ai-tools/mcp',
     logo: {
@@ -366,14 +351,9 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Работа с репозиториями, задачами и pull request в GitHub.',
     },
     category: 'development',
-    transport: 'http',
     authentication: 'token',
     connection: { transport: 'http', url: 'https://api.githubcopilot.com/mcp/' },
-    credential: {
-      kind: 'bearer',
-      environmentVariable: 'GITHUB_PERSONAL_ACCESS_TOKEN',
-      required: true,
-    },
+    tokenEnvironmentVariable: 'GITHUB_PERSONAL_ACCESS_TOKEN',
     documentationUrl: 'https://github.com/github/github-mcp-server',
     logo: {
       source: 'simple-icons',
@@ -402,7 +382,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Управление локальным браузером для тестов и веб-автоматизации.',
     },
     category: 'browser',
-    transport: 'stdio',
     authentication: 'none',
     connection: { transport: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp@latest'] },
     documentationUrl: 'https://github.com/microsoft/playwright-mcp',
@@ -464,7 +443,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Проверка, отладка и профилирование страниц в локальном Chrome.',
     },
     category: 'browser',
-    transport: 'stdio',
     authentication: 'none',
     connection: {
       transport: 'stdio',
@@ -500,7 +478,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Поиск в интернете и получение содержимого страниц для исследований.',
     },
     category: 'search',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://mcp.exa.ai/mcp' },
     documentationUrl: 'https://exa.ai/docs/get-started/exa-mcp',
@@ -532,9 +509,8 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Работа с клиентами, платежами, продуктами и документацией Stripe.',
     },
     category: 'development',
-    transport: 'http',
     authentication: 'oauth',
-    connection: { transport: 'http', url: 'https://mcp.stripe.com', authentication: 'local' },
+    connection: { transport: 'http', url: 'https://mcp.stripe.com' },
     documentationUrl: 'https://docs.stripe.com/mcp',
     logo: {
       source: 'simple-icons',
@@ -563,12 +539,10 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Запросы к аналитике, фича-флагам, экспериментам и ошибкам PostHog.',
     },
     category: 'development',
-    transport: 'http',
     authentication: 'oauth',
     connection: {
       transport: 'http',
       url: 'https://mcp.posthog.com/mcp',
-      authentication: 'local',
     },
     documentationUrl: 'https://posthog.com/docs/model-context-protocol',
     logo: {
@@ -598,7 +572,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       ru: 'Работа с открытым приложением Figma: фреймы, компоненты и переменные.',
     },
     category: 'design',
-    transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'http://127.0.0.1:3845/mcp' },
     documentationUrl:
@@ -616,9 +589,6 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
     },
   },
 ];
-
-export const isOfficialMcpTemplateId = (value: unknown): value is OfficialMcpTemplateId =>
-  typeof value === 'string' && OFFICIAL_MCP_TEMPLATES.some((template) => template.id === value);
 
 export const getOfficialMcpTemplate = (
   id: OfficialMcpTemplateId
@@ -696,7 +666,11 @@ export function describeMcpServer(
   const own = server.description?.trim();
   if (own) return own;
   const template = findOfficialMcpTemplate(server.connection);
-  if (!template) return undefined;
+  return template && officialMcpDescription(template, locale);
+}
+
+/** A template's description in `locale`, falling back to English. */
+export function officialMcpDescription(template: OfficialMcpTemplate, locale?: string): string {
   return template.description[locale as OfficialMcpLocale] ?? template.description.en;
 }
 
@@ -711,11 +685,14 @@ export function createMcpServerFromOfficialTemplate(
     createdBy?: string;
   }
 ): WorkspaceMcpServerMeta {
-  const connection = structuredClone(template.connection);
+  const connection: McpConnectionSpec =
+    template.authentication === 'oauth'
+      ? { ...structuredClone(template.connection), authentication: 'local' }
+      : structuredClone(template.connection);
   return {
     id: options.id,
     name: options.name?.trim() || template.name,
-    transport: template.transport,
+    transport: connection.transport,
     connection,
     enabledByDefault: options.enabledByDefault === true,
     createdAt: options.now,

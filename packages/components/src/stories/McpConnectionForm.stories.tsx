@@ -94,29 +94,26 @@ export const SaveFailedLocally: Story = {
 const official = (id: string) => {
   const template = OFFICIAL_MCP_TEMPLATES.find((candidate) => candidate.id === id);
   if (!template) throw new Error(`Unknown official MCP template ${id}`);
-  return createMcpServerFromOfficialTemplate(template, {
-    id: `story-${id}` as McpServerId,
-    now: 1,
-  });
+  return {
+    official: template,
+    initialEntry: createMcpServerFromOfficialTemplate(template, {
+      id: `story-${id}` as McpServerId,
+      now: 1,
+    }),
+  };
 };
 
 /** Adding an OAuth service from its card: prefilled, signed in only after saving. */
 export const OfficialOAuthAdd: Story = {
   args: {
-    initialEntry: official('linear'),
-    access: 'oauth',
-    hideDescription: true,
-    advancedCredentials: true,
+    ...official('linear'),
     authentication: () => <SaveFirstHint />,
   },
 };
 /** The same service after saving: the editor stays open on its sign-in section. */
 export const OfficialOAuthSaved: Story = {
   args: {
-    initialEntry: official('linear'),
-    access: 'oauth',
-    hideDescription: true,
-    advancedCredentials: true,
+    ...official('linear'),
     authentication: () => (
       <McpAuthenticationView
         status={{
@@ -135,12 +132,7 @@ export const OfficialOAuthSaved: Story = {
 /** A token service: the bearer field takes a token kept on this machine, or a `${VAR}`. */
 export const OfficialTokenAdd: Story = {
   args: {
-    initialEntry: official('github'),
-    access: 'token',
-    hideDescription: true,
-    advancedCredentials: true,
-    tokenHint:
-      'Enter a personal access token as the bearer token to keep it only on this machine, or enter ${GITHUB_PERSONAL_ACCESS_TOKEN} to read it from each machine’s environment.',
+    ...official('github'),
   },
 };
 

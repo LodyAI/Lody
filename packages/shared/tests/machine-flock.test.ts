@@ -27,6 +27,7 @@ import {
   type MachineFlockWritableFlock,
   type SorbetStoreMirror,
 } from '../src/machine-flock';
+import { mcpConnectionFingerprint } from '../src/mcp-readiness';
 import {
   getRateLimitEntryKey,
   parseRateLimitEntryKey,
@@ -969,9 +970,14 @@ describe('Sorbet store mirror rows', () => {
 
 describe('MCP readiness rows', () => {
   const id = 'mcp-1' as McpServerId;
+  const server = {
+    id,
+    connection: { transport: 'http' as const, url: 'https://resource.example/mcp' },
+  };
+  const fingerprint = mcpConnectionFingerprint(server.connection);
   const readiness = (state: 'ready' | 'authorization_required', observedAt: number) => ({
     v: 1 as const,
-    fingerprint: '0a1b2c3d',
+    fingerprint,
     state,
     ...(state === 'ready' ? { toolCount: 3 } : {}),
     observedAt,
@@ -988,9 +994,21 @@ describe('MCP readiness rows', () => {
       true
     );
     const rows = readMachineFlockRowsFromFlock(flock, { families: ['mcpReadiness'] });
-    expect(getMachineFlockMcpReadiness(rows).get(id)).toMatchObject({
+    expect(getMachineFlockMcpReadiness(rows, server)).toMatchObject({
       state: 'authorization_required',
     });
+  });
+
+  it('ignores an observation made with a connection the entry no longer has', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)?.state).toBe('ready');
+    const edited = {
+      id,
+      connection: { transport: 'http' as const, url: 'https://resource.example/mcp?x=1' },
+    };
+    expect(getMachineFlockMcpReadiness(rows, edited)).toBeUndefined();
   });
 
   it('keeps a tool listing when a later status read only finds a sign-in', () => {
@@ -1000,7 +1018,7 @@ describe('MCP readiness rows', () => {
       writeMcpReadinessToFlock(
         flock,
         id,
-        { v: 1, fingerprint: '0a1b2c3d', state: 'authorized', observedAt: 2 },
+        { v: 1, fingerprint, state: 'authorized', observedAt: 2 },
         2
       )
     ).toBe(false);
@@ -1009,11 +1027,11 @@ describe('MCP readiness rows', () => {
       writeMcpReadinessToFlock(
         flock,
         id,
-        { v: 1, fingerprint: '0a1b2c3d', state: 'authorized', observedAt: 4 },
+        { v: 1, fingerprint, state: 'authorized', observedAt: 4 },
         4
       )
     ).toBe(true);
-    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock)).get(id)?.state).toBe(
+    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock), server)?.state).toBe(
       'authorized'
     );
   });
@@ -1028,7 +1046,11 @@ describe('MCP readiness rows', () => {
       ...readiness('ready', 1),
       state: 'signed_in_as_alice',
     });
-    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock)).size).toBe(0);
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)).toBeUndefined();
+    expect(
+      getMachineFlockMcpReadiness(rows, { ...server, id: 'mcp-2' as McpServerId })
+    ).toBeUndefined();
     expect(() =>
       writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
     ).toThrow();

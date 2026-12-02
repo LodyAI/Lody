@@ -135,7 +135,7 @@ export function summarizeOfficialMcpTemplates(
     publisher: template.publisher,
     description: template.description.en,
     category: template.category,
-    transport: template.transport,
+    transport: template.connection.transport,
     authentication: template.authentication,
     workspaceMcpServerIds: (added.get(template.id) ?? []).map((server) => server.id),
   }));

@@ -105,6 +105,26 @@ network, guarded actions) stay visible and disabled. The Plugins page toggles th
 workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
 built-in plugins, which Sorbet configures per conversation.
 
+## MCP server rows
+
+Every MCP row, official or custom, shows the same three things: which of the
+viewer's machines loaded the server (`MachineStack`), this machine's next step
+(`LocalAction`) and the quick actions. An official entry only swaps its
+transport and address for the template's logo and description; the first
+entry made from each template is the one shown as that service.
+
+- `mcp-row-state.ts` is the one place that decides a row's state. What this
+  window saw from its own daemon (a sign-in in progress, a tool listing, a
+  status reply) wins over the machine's published `mcpReadiness` row, which
+  can predate a sign-in made since. Its unit test pins that order.
+- `use-local-mcp-probes.ts` owns those daemon replies. They are keyed by entry
+  and connection fingerprint, so editing a connection starts from nothing, and
+  a change of runtime, machine or user drops them and fences replies in flight.
+  Each entry that signs in on this machine has its status asked once on mount.
+- The editor decides once, when the form mounts, whether sign-in or a token goes
+  first (`mcpEditorAccess`). Recomputing it while an authorization runs would
+  move the sign-in section, remount it and cancel the attempt.
+
 ## Usage range transitions
 
 The interactive hourly charts follow the device time zone. The calendar and

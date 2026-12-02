@@ -9,7 +9,6 @@ import {
   findOfficialMcpTemplate,
 } from '../src/official-mcp-catalog';
 import { assertPublicMcpServer } from '../src/mcp-authentication';
-import { currentMcpMachineReadiness, mcpConnectionFingerprint } from '../src/mcp-readiness';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
@@ -296,24 +295,5 @@ describe('official MCP catalog', () => {
       'Team tracker'
     );
     expect(describeMcpServer(stdioServer('custom'), 'zh_CN')).toBeUndefined();
-  });
-
-  it('only shows a machine observation for the connection it was made with', () => {
-    const entry = createMcpServerFromOfficialTemplate(OFFICIAL_MCP_TEMPLATES[0]!, {
-      id: serverId('a'),
-      now: 1,
-    });
-    const observation = {
-      v: 1 as const,
-      fingerprint: mcpConnectionFingerprint(entry.connection),
-      state: 'ready' as const,
-      observedAt: 1,
-    };
-    expect(currentMcpMachineReadiness(entry, observation)).toBe(observation);
-    const edited = {
-      ...entry,
-      connection: { transport: 'http' as const, url: 'https://mcp.context7.com/mcp?x=1' },
-    };
-    expect(currentMcpMachineReadiness(edited, observation)).toBeUndefined();
   });
 });

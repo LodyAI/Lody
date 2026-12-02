@@ -9,6 +9,7 @@ import {
   type McpConnectionSpec,
   type McpLocalAuthentication,
   type McpTransport,
+  type OfficialMcpTemplate,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import {
@@ -177,6 +178,22 @@ const buildMcpConnectionFormValue = (
 /** Server editor body: a scrolling field stack plus the sticky action footer.
  *  It is sized by its container (the settings dialog), so it stays a plain
  *  `flex` column instead of owning any width or backdrop of its own. */
+/**
+ * What the service needs before it works. `oauth` puts sign-in first; `token`
+ * also lifts the bearer field out of the collapsed manual credentials, so the
+ * one thing a user must supply is the first thing they see. The form reads it
+ * once: moving the sign-in section while an authorization runs would remount
+ * and cancel it.
+ */
+export function mcpEditorAccess(
+  official: OfficialMcpTemplate | undefined,
+  entry: WorkspaceMcpServerMeta | undefined
+): 'oauth' | 'token' | undefined {
+  if (official?.authentication === 'oauth' || official?.authentication === 'token')
+    return official.authentication;
+  return entry?.connection?.authentication === 'local' ? 'oauth' : undefined;
+}
+
 export function McpConnectionForm({
   initialEntry,
   submitting = false,
@@ -186,10 +203,7 @@ export function McpConnectionForm({
   className,
   xstyle,
   authentication,
-  access,
-  hideDescription = false,
-  tokenHint,
-  advancedCredentials = false,
+  official,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
   submitting?: boolean;
@@ -200,20 +214,24 @@ export function McpConnectionForm({
   xstyle?: stylex.StyleXStyles;
   authentication?: (dirty: boolean, transport: McpTransport) => ReactNode;
   /**
-   * What the service needs before it works. `oauth` puts sign-in first; `token`
-   * also lifts the bearer field out of the collapsed manual credentials, so the
-   * one thing a user must supply is the first thing they see.
+   * The official service being configured. It describes itself in the reader's
+   * language, so the description field goes, and its manual credentials read as
+   * optional.
    */
-  access?: 'oauth' | 'token';
-  /** Official services describe themselves in the reader's language instead. */
-  hideDescription?: boolean;
-  /** Where the token comes from, shown under the lifted token field. */
-  tokenHint?: string;
-  /** The service needs nothing here, so the manual credentials read as optional. */
-  advancedCredentials?: boolean;
+  official?: OfficialMcpTemplate;
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const [access] = useState(() => mcpEditorAccess(official, initialEntry));
+  const hideDescription = Boolean(official);
+  const advancedCredentials = Boolean(official);
+  const tokenHint =
+    official?.authentication === 'token'
+      ? t('settings.mcp.official.hint.bearer', {
+          reference: `\${${official.tokenEnvironmentVariable}}`,
+          interpolation: { escapeValue: false },
+        })
+      : undefined;
   const [draft, setDraft] = useState(() => createMcpConnectionFormDraft(initialEntry));
   const setTransport = (transport: McpTransport) => {
     setDraft((current) => ({

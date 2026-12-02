@@ -1,11 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { Monitor, Plus, RefreshCw } from 'lucide-react';
-import type {
-  McpMachineReadinessState,
-  OfficialMcpLocale,
-  OfficialMcpTemplate,
-  WorkspaceMcpServerMeta,
+import {
+  officialMcpDescription,
+  type OfficialMcpAuthentication,
+  type OfficialMcpTemplate,
+  type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
@@ -15,27 +15,8 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { OfficialMcpIcon } from './mcp-official-icons';
 import { settingsMaterial as material } from './material.stylex';
+import type { McpLocalState, McpMachineState, McpToolSummary } from './mcp-row-state';
 import { settingsCatalog as catalog } from './surface';
-
-export type OfficialMcpLocalState =
-  | { kind: 'unavailable' }
-  | { kind: 'unchecked' }
-  | { kind: 'checking' }
-  | { kind: 'ready'; toolCount: number; tools?: McpToolSummary[] }
-  | { kind: 'authorization_required' }
-  | { kind: 'waiting' }
-  | { kind: 'failed' };
-
-export type McpToolSummary = { name: string; description?: string };
-
-export type OfficialMcpMachineState = {
-  id: string;
-  name: string;
-  state: McpMachineReadinessState | 'unknown';
-  toolCount?: number;
-  /** The machine this window's daemon runs on. */
-  local?: boolean;
-};
 
 const MAX_MACHINES = 3;
 
@@ -197,7 +178,7 @@ export function OfficialMcpGallery({
               )}
             </div>
             <p {...stylex.props(styles.description)}>
-              {template.description[i18n.language as OfficialMcpLocale] ?? template.description.en}
+              {officialMcpDescription(template, i18n.language)}
             </p>
           </article>
         );
@@ -211,7 +192,7 @@ export function MachineStack({
   machines,
   command,
 }: {
-  machines: OfficialMcpMachineState[];
+  machines: McpMachineState[];
   command?: string;
 }) {
   const { t } = useTranslation();
@@ -288,7 +269,7 @@ export function MachineStack({
   );
 }
 
-function MachineTip({ machine, command }: { machine: OfficialMcpMachineState; command?: string }) {
+function MachineTip({ machine, command }: { machine: McpMachineState; command?: string }) {
   const { t } = useTranslation();
   const state = t(`settings.mcp.official.machineState.${machine.state}`);
   const tools =
@@ -317,12 +298,13 @@ function MachineTip({ machine, command }: { machine: OfficialMcpMachineState; co
 /** One short word or one action for this machine: what the user would do next. */
 export function LocalAction({
   local,
-  tokenTemplate,
+  signIn,
   onAuthorize,
   onCheck,
 }: {
-  local: OfficialMcpLocalState;
-  tokenTemplate: boolean;
+  local: McpLocalState;
+  /** How the service signs in, when it is an official one. */
+  signIn?: OfficialMcpAuthentication;
   onAuthorize: () => void;
   onCheck: () => void;
 }) {
@@ -340,7 +322,7 @@ export function LocalAction({
       return (
         <Button type="button" size="small" variant="secondary" onClick={onAuthorize}>
           {t(
-            tokenTemplate
+            signIn === 'token'
               ? 'settings.mcp.official.addToken'
               : 'settings.mcp.authentication.authorize'
           )}
@@ -368,13 +350,11 @@ export function LocalAction({
 export function McpToolsPopover({
   count,
   tools,
-  refreshing = false,
   onRefresh,
 }: {
   count: number;
   /** Absent when only the count is known, e.g. observed on another machine. */
   tools?: McpToolSummary[];
-  refreshing?: boolean;
   onRefresh: () => void;
 }) {
   const { t } = useTranslation();
@@ -386,24 +366,13 @@ export function McpToolsPopover({
         delay={150}
         render={<Button type="button" size="small" variant="ghost" />}
       >
-        {refreshing ? <Spinner size="small" aria-hidden="true" /> : null}
         {label}
       </Popover.Trigger>
       <Popover.Content align="end" width={440}>
         <div {...stylex.props(styles.toolsHead)}>
           <span {...stylex.props(styles.toolsTitle)}>{label}</span>
-          <Button
-            type="button"
-            size="small"
-            variant="ghost"
-            disabled={refreshing}
-            onClick={onRefresh}
-          >
-            {refreshing ? (
-              <Spinner size="small" aria-hidden="true" />
-            ) : (
-              <RefreshCw {...stylex.props(catalog.iconSmall)} />
-            )}
+          <Button type="button" size="small" variant="ghost" onClick={onRefresh}>
+            <RefreshCw {...stylex.props(catalog.iconSmall)} />
             {t('settings.mcp.tools.refresh')}
           </Button>
         </div>

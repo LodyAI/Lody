@@ -79,6 +79,7 @@ import {
   writeMcpReadinessToFlock,
   type SorbetStoreMirror,
   type McpMachineReadiness,
+  type MachineFlockWritableFlock,
   type McpServerId,
   type AcpConfigOptionSummary,
   type AcpCommandSummary,
@@ -2807,11 +2808,7 @@ export class LoroDocumentManager {
 
   /** Publishes one read of a machine's Sorbet store to its Flock; see `writeSorbetStoreMirror`. */
   async writeSorbetStoreMirror(machineId: MachineId, mirror: SorbetStoreMirror): Promise<boolean> {
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
-    return await this.machine.writeSorbetStoreMirror(mirror);
+    return await (await this.machineDocument(machineId)).writeSorbetStoreMirror(mirror);
   }
 
   /** Publishes this machine owner's MCP readiness observation to its own Machine Flock. */
@@ -2820,11 +2817,15 @@ export class LoroDocumentManager {
     mcpServerId: McpServerId,
     readiness: McpMachineReadiness
   ): Promise<boolean> {
+    return await (await this.machineDocument(machineId)).writeMcpReadiness(mcpServerId, readiness);
+  }
+
+  private async machineDocument(machineId: MachineId): Promise<MachineDocument> {
     if (!this.machine) {
       this.machine = this.createMachineDocument(machineId);
       await this.machine.init();
     }
-    return await this.machine.writeMcpReadiness(mcpServerId, readiness);
+    return this.machine;
   }
 
   private createMachineDocument(machineId: MachineId): MachineDocument {
@@ -5009,6 +5010,17 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     return flockCapabilities[key];
   }
 
+  /** Publishes this machine owner's credential-free MCP observation; see `mcp-readiness.ts`. */
+  async writeMcpReadiness(
+    mcpServerId: McpServerId,
+    readiness: McpMachineReadiness
+  ): Promise<boolean> {
+    return await this.publishFlockRows(
+      (flock, now) => writeMcpReadinessToFlock(flock, mcpServerId, readiness, now),
+      'mcp-readiness'
+    );
+  }
+
   /**
    * Publishes one read of this machine's Sorbet store to its Flock, so a client
    * that cannot ask the machine — a browser in a plaintext workspace — can still
@@ -5016,29 +5028,23 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
    * source of truth, and a write here is only reached from a daemon-side read.
    * Returns whether any row changed.
    */
-  async writeMcpReadiness(
-    mcpServerId: McpServerId,
-    readiness: McpMachineReadiness
-  ): Promise<boolean> {
-    const handle = await this.openMachineFlockDoc();
-    const changed = writeMcpReadinessToFlock(handle.flock, mcpServerId, readiness, getServerNow());
-    if (!changed) return false;
-    await this.repo.flush();
-    if (this.markMachineFlockDirty) this.markMachineFlockDirty('mcp-readiness');
-    else await handle.syncOnce().catch(() => undefined);
-    return true;
+  async writeSorbetStoreMirror(mirror: SorbetStoreMirror): Promise<boolean> {
+    return await this.publishFlockRows(
+      (flock, now) => writeSorbetStoreMirrorToFlock(flock, mirror, now),
+      'sorbet-store-mirror'
+    );
   }
 
-  async writeSorbetStoreMirror(mirror: SorbetStoreMirror): Promise<boolean> {
+  /** One daemon-side write to this machine's Flock: write, persist, then sync. */
+  private async publishFlockRows(
+    write: (flock: MachineFlockWritableFlock, now: number) => boolean,
+    reason: string
+  ): Promise<boolean> {
     const handle = await this.openMachineFlockDoc();
-    const changed = writeSorbetStoreMirrorToFlock(handle.flock, mirror, getServerNow());
-    if (!changed) return false;
+    if (!write(handle.flock, getServerNow())) return false;
     await this.repo.flush();
-    if (this.markMachineFlockDirty) {
-      this.markMachineFlockDirty('sorbet-store-mirror');
-    } else {
-      await handle.syncOnce().catch(() => undefined);
-    }
+    if (this.markMachineFlockDirty) this.markMachineFlockDirty(reason);
+    else await handle.syncOnce().catch(() => undefined);
     return true;
   }
 }

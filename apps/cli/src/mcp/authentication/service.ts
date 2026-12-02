@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   Clock,
   Context,
@@ -13,7 +13,7 @@ import {
   Semaphore,
 } from 'effect';
 import {
-  publicMcpServer,
+  mcpConnectionIdentity,
   type McpAuthenticationResult,
   type McpLocalAuthentication,
   type ResolvedMcpServer,
@@ -22,6 +22,7 @@ import {
 import {
   McpStoredAuthenticationSchema,
   mcpOAuthChallenge,
+  readMcpCallback,
   type McpAuthenticationIO,
   type McpCallback,
   type McpRelayRequest,
@@ -46,8 +47,7 @@ const external = <A>(run: (signal: AbortSignal) => Promise<A>) =>
     try: run,
     catch: () => new McpAuthenticationError({ reason: 'connection_failed' }),
   });
-const targetOf = (server: WorkspaceMcpServerMeta) =>
-  JSON.stringify(publicMcpServer(server).connection);
+const targetOf = (server: WorkspaceMcpServerMeta) => mcpConnectionIdentity(server.connection);
 const result = (
   status: McpAuthenticationResult['status'],
   hasCredentials = false,
@@ -69,38 +69,17 @@ type Attempt = {
   pasted: Deferred.Deferred<McpCallback, McpAuthenticationError>;
 };
 
-/**
- * Reads the redirect a browser landed on (or only its query string) without
- * trusting anything but `state`, `code`, `iss` and `error`: the attempt's own
- * state is the authority, exactly as for the loopback listener.
- */
-export function parsePastedMcpCallback(
-  input: string
-): { state?: string; code?: string; iss?: string; error: boolean } | undefined {
+/** The query of the address a browser landed on, pasted whole or as its query string. */
+function pastedCallbackQuery(input: string): URLSearchParams | undefined {
   const value = input.trim();
   if (!value || value.length > 16_384) return undefined;
-  let params: URLSearchParams;
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      params = new URL(value).searchParams;
-    } catch {
-      return undefined;
-    }
-  } else params = new URLSearchParams(value.replace(/^[^?]*\?/, ''));
-  const code = params.get('code') ?? undefined;
-  const iss = params.get('iss') ?? undefined;
-  return {
-    state: params.get('state') ?? undefined,
-    code: code && code.length <= 4096 ? code : undefined,
-    iss: iss && iss.length <= 2048 ? iss : undefined,
-    error: params.has('error'),
-  };
+  if (!/^https?:\/\//i.test(value)) return new URLSearchParams(value.replace(/^[^?]*\?/, ''));
+  try {
+    return new URL(value).searchParams;
+  } catch {
+    return undefined;
+  }
 }
-const sameSecret = (left: string, right: string) => {
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  return a.length === b.length && timingSafeEqual(a, b);
-};
 
 export class McpAuthentication extends Context.Service<
   McpAuthentication,
@@ -495,20 +474,16 @@ export function mcpAuthenticationLayer(options: {
           const attempt = attempts.get(keyOf(server));
           if (!attempt || attempt.id !== id || !attempt.state)
             return yield* new McpAuthenticationError({ reason: 'cancelled' });
-          const pasted = parsePastedMcpCallback(callbackUrl);
-          if (!pasted?.state || !sameSecret(pasted.state, attempt.state))
+          const query = pastedCallbackQuery(callbackUrl);
+          const outcome = query ? readMcpCallback(query, attempt.state) : 'invalid';
+          if (outcome === 'invalid')
             return yield* new McpAuthenticationError({ reason: 'oauth_required' });
-          if (pasted.error)
+          if (outcome === 'declined')
             yield* Deferred.fail(
               attempt.pasted,
               new McpAuthenticationError({ reason: 'oauth_required' })
             );
-          else if (pasted.code)
-            yield* Deferred.succeed(attempt.pasted, {
-              code: pasted.code,
-              ...(pasted.iss ? { iss: pasted.iss } : {}),
-            });
-          else return yield* new McpAuthenticationError({ reason: 'oauth_required' });
+          else yield* Deferred.succeed(attempt.pasted, outcome);
           if (attempt.fiber)
             yield* Fiber.await(attempt.fiber).pipe(Effect.timeout('1 minute'), Effect.ignore);
           const { authorizationUrl: _url, ...settled } = attempt.status;

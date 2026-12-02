@@ -148,31 +148,24 @@ export class McpAuthenticationLegacy {
   async request(
     request: Extract<LocalMachineRpcRequestValidated, { method: 'mcp/authentication' }>
   ): Promise<McpAuthenticationResult> {
-    const {
-      server: authoredServer,
-      action,
-      authentication,
-      attemptId,
-      callbackUrl,
-    } = request.params;
-    if (request.params.requesterUserId !== this.userId)
+    const params = request.params;
+    const authoredServer = params.server;
+    if (params.requesterUserId !== this.userId)
       throw new Error('MCP authentication account mismatch.');
     const server = this.connectionTarget(authoredServer);
     try {
       const value = await this.run((service) => {
-        switch (action) {
+        switch (params.action) {
           case 'configure':
-            if (!authentication || server.connection?.authentication !== 'local')
+            if (!params.authentication || server.connection?.authentication !== 'local')
               return Effect.fail(new McpAuthenticationError({ reason: 'unsupported' }));
-            return service.configure(server, authentication);
+            return service.configure(server, params.authentication);
           case 'authorize':
             return service.authorize(server);
           case 'cancel':
-            return service.cancel(server, attemptId);
+            return service.cancel(server, params.attemptId);
           case 'complete':
-            if (!attemptId || !callbackUrl)
-              return Effect.fail(new McpAuthenticationError({ reason: 'unsupported' }));
-            return service.complete(server, attemptId, callbackUrl);
+            return service.complete(server, params.attemptId, params.callbackUrl);
           case 'signout':
             return service.signout(server);
           case 'status':
@@ -212,31 +205,7 @@ export class McpAuthenticationLegacy {
         : {};
     const localEnv =
       server.transport === 'stdio' ? await this.run((service) => service.environment(server)) : {};
-    const tools = await this.listOwnTools(authoredServer, server, headers, localEnv);
-    await this.run((service) => service.connected(server));
-    this.publish(authoredServer, 'ready', tools.tools.length);
-    return tools;
-  }
-  private async listOwnTools(
-    authoredServer: WorkspaceMcpServerMeta,
-    server: WorkspaceMcpServerMeta,
-    headers: Record<string, string>,
-    localEnv: Record<string, string>
-  ) {
-    try {
-      return await this.listToolsWith(server, headers, localEnv);
-    } catch (error) {
-      const status = await this.run((service) => service.status(server)).catch(() => undefined);
-      this.publish(authoredServer, readinessOf(status) ?? 'unavailable');
-      throw error;
-    }
-  }
-  private listToolsWith(
-    server: WorkspaceMcpServerMeta,
-    headers: Record<string, string>,
-    localEnv: Record<string, string>
-  ) {
-    return listMcpTools(server, {
+    const tools = await listMcpTools(server, {
       headers,
       localEnv,
       fetch: async (input, init) => {
@@ -252,7 +221,14 @@ export class McpAuthenticationLegacy {
           );
         return response;
       },
+    }).catch(async (error: unknown) => {
+      const status = await this.run((service) => service.status(server)).catch(() => undefined);
+      this.publish(authoredServer, readinessOf(status) ?? 'unavailable');
+      throw error;
     });
+    await this.run((service) => service.connected(server));
+    this.publish(authoredServer, 'ready', tools.tools.length);
+    return tools;
   }
   prepare(
     server: WorkspaceMcpServerMeta,

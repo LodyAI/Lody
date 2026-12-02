@@ -5,7 +5,6 @@ import { expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 import {
   OFFICIAL_MCP_TEMPLATES,
-  createMcpServerFromOfficialTemplate,
   getMachineRoomId,
   type MachineId,
   type MachineMeta,
@@ -17,6 +16,7 @@ import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
+import { deriveMcpLocalState, liveMachineState } from '../src/components/settings/mcp-row-state';
 import { userAtom } from '../src/atoms';
 import { initI18n } from '../src/i18n';
 
@@ -32,8 +32,6 @@ const catalog = vi.hoisted(() => ({
   openExternal: vi.fn(async () => true),
   /** Machines whose Flock reports every current entry as ready with one tool. */
   readyMachines: new Set<string>(),
-  /** Machines whose Flock still holds an old "needs sign-in" observation. */
-  staleSignInMachines: new Set<string>(),
 }));
 vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: catalog.openExternal }));
 vi.mock('../src/atoms/runtime', async (importOriginal) => {
@@ -70,7 +68,7 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
       new Map(
         machineIds.map((machineId) => [
           machineId,
-          catalog.readyMachines.has(machineId) || catalog.staleSignInMachines.has(machineId)
+          catalog.readyMachines.has(machineId)
             ? Object.fromEntries(
                 catalog.servers.map((server) => {
                   const key = shared.machineFlockKeys.mcpReadiness(server.id);
@@ -81,9 +79,8 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
                       value: {
                         v: 1,
                         fingerprint: shared.mcpConnectionFingerprint(server.connection),
-                        ...(catalog.readyMachines.has(machineId)
-                          ? { state: 'ready', toolCount: 1 }
-                          : { state: 'authorization_required' }),
+                        state: 'ready',
+                        toolCount: 1,
                         observedAt: 1,
                       },
                     },
@@ -168,9 +165,9 @@ it.each(['tools', 'empty', 'error'])(
       expect(probes).toEqual([]);
       await act(async () => {
         const discover = [...container.querySelectorAll('button')].find((button) =>
-          button.textContent?.includes('Load tools')
+          button.textContent?.includes('Check connection')
         );
-        if (!discover) throw new Error('Missing Load tools button');
+        if (!discover) throw new Error('Missing Check connection button');
         discover.click();
       });
       expect(probes.map((server) => server.connection)).toEqual([
@@ -230,7 +227,7 @@ it.each(['tools', 'empty', 'error'])(
         await act(async () => openTools(container, '0 tools'));
         expect(document.body.textContent).toContain('No tools found');
       }
-      if (outcome === 'error') expect(container.textContent).toContain('Connection failed');
+      if (outcome === 'error') expect(container.textContent).toContain('Retry');
       expect(
         [...document.querySelectorAll('[role="dialog"]')].some((dialog) =>
           dialog.textContent?.includes('Save configuration')
@@ -313,9 +310,10 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
+    /** The editor's own controls; the row behind it may offer the same words. */
     const button = (label: string) => {
-      const found = [...document.querySelectorAll('button')].find(
-        (item) => item.textContent === label
+      const found = [...document.querySelectorAll('[role="dialog"] button')].find(
+        (item): item is HTMLButtonElement => item.textContent === label
       );
       if (!found) throw new Error(`Missing ${label}`);
       return found;
@@ -680,63 +678,40 @@ it('puts what an official service needs first: the token, or sign-in', async () 
   }
 });
 
-it('trusts this machine’s current sign-in over an older needs-sign-in observation', async () => {
-  await initI18n('en');
-  const linear = OFFICIAL_MCP_TEMPLATES.find((template) => template.id === 'linear')!;
-  catalog.servers = [
-    createMcpServerFromOfficialTemplate(linear, { id: 'linear-entry' as McpServerId, now: 1 }),
-  ];
-  catalog.readyMachines = new Set();
-  catalog.staleSignInMachines = new Set(['local']);
-  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) =>
-    request.action === 'status'
-      ? { type: 'mcp/authentication', status: 'authorized', hasCredentials: true, mode: 'oauth' }
-      : { type: 'mcp/authentication', status: 'unknown', hasCredentials: false }
-  );
-  const store = createStore();
-  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
-  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
-  store.set(machineMetaCacheAtom, {
-    [getMachineRoomId('local' as MachineId)]: { id: 'local', name: 'Laptop', ownerUserId: 'owner' },
-  } as unknown as Record<string, MachineMeta>);
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    }
-  );
-  const container = document.createElement('div');
-  document.body.append(container);
-  const root = createRoot(container);
-  try {
-    await act(async () =>
-      root.render(
-        <Provider store={store}>
-          <Tooltip.Provider>
-            <McpSetting />
-          </Tooltip.Provider>
-        </Provider>
-      )
-    );
-    expect(container.textContent).not.toContain('Authorize');
-    expect(container.textContent).toContain('Check connection');
-    expect(
-      container.querySelector('[data-machine-state]')?.getAttribute('data-machine-state')
-    ).toBe('authorized');
-    const settings = container.querySelector<HTMLButtonElement>('button[aria-label="Edit"]');
-    await act(async () => settings?.click());
-    const dialog = document.querySelector('[role="dialog"]');
-    const signIn = [...(dialog?.querySelectorAll('button') ?? [])].map((button) =>
-      button.textContent?.trim()
-    );
-    expect(signIn).toContain('Sign in again');
-    expect(signIn).not.toContain('Authorize');
-  } finally {
-    await act(async () => root.unmount());
-    container.remove();
-    vi.unstubAllGlobals();
-    catalog.staleSignInMachines = new Set();
-  }
+it('trusts what this window saw over an older observation from the machine', () => {
+  const observed = (state: 'ready' | 'authorization_required') => ({
+    v: 1 as const,
+    fingerprint: 'f',
+    state,
+    ...(state === 'ready' ? { toolCount: 4 } : {}),
+    observedAt: 1,
+  });
+  const signedIn = {
+    type: 'mcp/authentication' as const,
+    status: 'authorized' as const,
+    hasCredentials: true,
+    mode: 'oauth' as const,
+  };
+  const stale = deriveMcpLocalState({
+    authentication: signedIn,
+    observed: observed('authorization_required'),
+  });
+  expect(stale).toEqual({ kind: 'unchecked' });
+  expect(liveMachineState(stale, signedIn)).toEqual({ state: 'authorized' });
+  expect(deriveMcpLocalState({ observed: observed('authorization_required') })).toEqual({
+    kind: 'authorization_required',
+  });
+  expect(deriveMcpLocalState({ observed: observed('ready') })).toEqual({
+    kind: 'ready',
+    toolCount: 4,
+  });
+  expect(
+    deriveMcpLocalState({
+      probe: { status: 'error' },
+      authentication: { ...signedIn, status: 'required', hasCredentials: false, reason: 'expired' },
+    })
+  ).toEqual({ kind: 'authorization_required' });
+  expect(deriveMcpLocalState({ probe: { status: 'error' }, authentication: signedIn })).toEqual({
+    kind: 'failed',
+  });
 });

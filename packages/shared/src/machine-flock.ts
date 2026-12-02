@@ -42,7 +42,12 @@ import {
   type SessionLaunchConfig,
   type SessionMeta,
 } from './schema';
-import { McpMachineReadinessSchema, type McpMachineReadiness } from './mcp-readiness';
+import {
+  McpMachineReadinessSchema,
+  mcpConnectionFingerprint,
+  type McpMachineReadiness,
+} from './mcp-readiness';
+import type { WorkspaceMcpServerMeta } from './workspace-mcp';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -2455,21 +2460,34 @@ export function getMachineFlockMemories(
   });
 }
 
-/** Each workspace MCP entry's latest readiness observation on this machine. */
+const readMcpReadinessRow = (
+  rows: MachineFlockRowMap,
+  mcpServerId: McpServerId
+): McpMachineReadiness | undefined => {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpReadiness(mcpServerId))];
+  return row?.key[0] === 'mcpReadiness' ? (row.value as McpMachineReadiness) : undefined;
+};
+
+/**
+ * This machine's latest observation of `server`, or undefined when there is none
+ * or it was made for an earlier connection: an observation never outlives an edit.
+ */
 export function getMachineFlockMcpReadiness(
-  rows: MachineFlockRowMap
-): Map<McpServerId, McpMachineReadiness> {
-  const readiness = new Map<McpServerId, McpMachineReadiness>();
-  for (const row of Object.values(rows))
-    if (row.key[0] === 'mcpReadiness')
-      readiness.set(row.key[1] as McpServerId, row.value as McpMachineReadiness);
-  return readiness;
+  rows: MachineFlockRowMap,
+  server: Pick<WorkspaceMcpServerMeta, 'id' | 'connection'>
+): McpMachineReadiness | undefined {
+  const observed = readMcpReadinessRow(rows, server.id);
+  return observed?.fingerprint === mcpConnectionFingerprint(server.connection)
+    ? observed
+    : undefined;
 }
 
 /**
  * Records one observation. An unchanged state, tool count and fingerprint keeps
  * the stored row, so repeated checks do not grow the document; the stamp is
- * renewed hourly like the Sorbet mirror. Returns whether anything was written.
+ * renewed hourly like the Sorbet mirror. A "ready" row is never replaced by
+ * "authorized" for the same connection: a sign-in says less than a tool listing.
+ * Returns whether anything was written.
  */
 export function writeMcpReadinessToFlock(
   flock: MachineFlockWritableFlock,
@@ -2478,22 +2496,19 @@ export function writeMcpReadinessToFlock(
   nowMs: number
 ): boolean {
   const value = McpMachineReadinessSchema.parse(readiness);
-  const previous = getMachineFlockMcpReadiness(
-    readMachineFlockRowsFromFlock(flock, { prefixes: [machineFlockKeys.mcpReadiness(mcpServerId)] })
-  ).get(mcpServerId);
+  const previous = readMcpReadinessRow(
+    readMachineFlockRowsFromFlock(flock, {
+      prefixes: [machineFlockKeys.mcpReadiness(mcpServerId)],
+    }),
+    mcpServerId
+  );
+  const sameConnection = previous?.fingerprint === value.fingerprint;
   if (
-    previous &&
-    previous.fingerprint === value.fingerprint &&
-    previous.state === value.state &&
-    previous.toolCount === value.toolCount &&
-    value.observedAt - previous.observedAt < SORBET_MIRROR_STAMP_RENEWAL_MS
-  )
-    return false;
-  // Signed in says less than listed tools on the same connection; keep the listing.
-  if (
-    previous?.fingerprint === value.fingerprint &&
-    previous.state === 'ready' &&
-    value.state === 'authorized'
+    sameConnection &&
+    ((previous.state === value.state &&
+      previous.toolCount === value.toolCount &&
+      value.observedAt - previous.observedAt < SORBET_MIRROR_STAMP_RENEWAL_MS) ||
+      (previous.state === 'ready' && value.state === 'authorized'))
   )
     return false;
   flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);

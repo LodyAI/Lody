@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { Effect } from 'effect';
 import { discoveryListCommand } from './discovery';
 import { isDeepStrictEqual } from 'node:util';
 import { v4 as uuidV4 } from 'uuid';
@@ -6,10 +7,11 @@ import {
   ENV_VAR_NAME_PATTERN,
   OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
-  findOfficialMcpTemplate,
+  getOfficialMcpTemplate,
+  groupWorkspaceMcpServersByOfficialTemplate,
   getServerNow,
-  isOfficialMcpTemplateId,
   type McpConnectionSpec,
+  type McpAuthenticationResult,
   type McpHttpConnection,
   type McpServerId,
   type McpStdioConnection,
@@ -42,7 +44,9 @@ import {
   manualMcpAuthentication,
   readSecretFromStdin,
   runMcpSignIn,
+  publicAuthenticationStatus,
   terminalLineReader,
+  untilInterrupted,
   type McpAuthenticationPort,
 } from './mcp-auth';
 
@@ -297,13 +301,11 @@ const addCommand = addConnectionOptions(
   .action(async (name: string | undefined, options: McpAddOptions) => {
     await withMcpCatalog(options, async ({ repo, workspaceId, userId, servers, writeOptions }) => {
       const official = options.official?.trim();
-      if (official !== undefined && !isOfficialMcpTemplateId(official))
+      const template = official === undefined ? undefined : getOfficialMcpTemplate(official);
+      if (official !== undefined && !template)
         throw new Error(
           `Unknown official MCP server: ${official}. Run \`lody mcp catalog\` for the list.`
         );
-      const template = official
-        ? OFFICIAL_MCP_TEMPLATES.find((candidate) => candidate.id === official)
-        : undefined;
       if (template && (hasStdioOptions(options) || hasHttpOptions(options)))
         throw new Error(
           '--official provides the connection; do not combine it with connection options.'
@@ -432,16 +434,15 @@ const catalogCommand = addCommonOptions(
   new Command('catalog').description('List official MCP servers and whether they are added')
 ).action(async (options: McpCommandOptions) => {
   await withMcpCatalog(options, async ({ workspaceId, servers }) => {
+    const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
     const rows = OFFICIAL_MCP_TEMPLATES.map((template) => {
-      const added = servers.filter(
-        (server) => findOfficialMcpTemplate(server.connection)?.id === template.id
-      );
+      const added = groups.get(template.id) ?? [];
       return {
         id: template.id,
         name: template.name,
         publisher: template.publisher,
         description: template.description.en,
-        transport: template.transport,
+        transport: template.connection.transport,
         authentication: template.authentication,
         added: added.map((server) => ({
           id: server.id,
@@ -497,11 +498,15 @@ async function requireLocalAuthentication(
 function reportAuthentication(
   options: McpCommandOptions,
   server: WorkspaceMcpServerMeta,
-  value: Awaited<ReturnType<McpAuthenticationPort['request']>>
+  value: McpAuthenticationResult
 ): void {
-  const { authorizationUrl: _url, attemptId: _attempt, ...status } = value;
   if (options.json) {
-    printJson({ ok: true, mcpServerId: server.id, name: server.name, authentication: status });
+    printJson({
+      ok: true,
+      mcpServerId: server.id,
+      name: server.name,
+      authentication: publicAuthenticationStatus(value),
+    });
     return;
   }
   console.log(`${server.name}: ${describeMcpAuthentication(value)}`);
@@ -519,14 +524,18 @@ const authStatusCommand = addCommonOptions(
       const port = context.authentication();
       const rows = [];
       for (const server of targets)
-        rows.push({ server, value: await port.request({ action: 'status', server }) });
+        rows.push({
+          server,
+          value: await Effect.runPromise(port.request({ action: 'status', server })),
+        });
       if (options.json) {
         printJson({
           ok: true,
-          servers: rows.map(({ server, value }) => {
-            const { authorizationUrl: _url, attemptId: _attempt, ...status } = value;
-            return { mcpServerId: server.id, name: server.name, authentication: status };
-          }),
+          servers: rows.map(({ server, value }) => ({
+            mcpServerId: server.id,
+            name: server.name,
+            authentication: publicAuthenticationStatus(value),
+          })),
         });
         return;
       }
@@ -552,41 +561,25 @@ const authLoginCommand = addCommonOptions(
         );
       const server = await requireLocalAuthentication(context, current);
       const reader = terminalLineReader();
-      const interrupt = new AbortController();
-      const onSigint = () => interrupt.abort();
-      process.once('SIGINT', onSigint);
       try {
-        const value = await runMcpSignIn(
-          context.authentication(),
-          server,
-          {
-            print: (line) => console.error(line),
-            readLine: reader.readLine,
-            sleep: (ms, signal) =>
-              new Promise((resolve) => {
-                const timer = setTimeout(resolve, ms);
-                signal.addEventListener(
-                  'abort',
-                  () => {
-                    clearTimeout(timer);
-                    resolve();
-                  },
-                  { once: true }
-                );
-              }),
-            ...(options.open
-              ? {
-                  open: async (url: string) =>
-                    (await import('@/utils/open-browser')).openBrowser(url),
-                }
-              : {}),
-          },
-          { signal: interrupt.signal }
+        const value = await Effect.runPromise(
+          Effect.raceFirst(
+            runMcpSignIn(context.authentication(), server, {
+              print: (line) => console.error(line),
+              readLine: reader.readLine,
+              ...(options.open
+                ? {
+                    open: async (url: string) =>
+                      (await import('@/utils/open-browser')).openBrowser(url),
+                  }
+                : {}),
+            }),
+            untilInterrupted
+          )
         );
         reportAuthentication(options, server, value);
         if (value.status !== 'authorized') process.exitCode = 1;
       } finally {
-        process.off('SIGINT', onSigint);
         reader.close();
       }
     });
@@ -616,9 +609,9 @@ const authTokenCommand = addCommonOptions(
         ...(options.env ? { env: options.env } : {}),
       });
       const server = await requireLocalAuthentication(context, current);
-      const value = await context
-        .authentication()
-        .request({ action: 'configure', server, authentication });
+      const value = await Effect.runPromise(
+        context.authentication().request({ action: 'configure', server, authentication })
+      );
       reportAuthentication(options, server, value);
       if (value.status === 'error') process.exitCode = 1;
     });
@@ -631,7 +624,9 @@ const authLogoutCommand = addCommonOptions(
   .action(async (selector: string, options: McpCommandOptions) => {
     await withMcpCatalog(options, async (context) => {
       const server = findByIdOrName(context.servers, selector);
-      const value = await context.authentication().request({ action: 'signout', server });
+      const value = await Effect.runPromise(
+        context.authentication().request({ action: 'signout', server })
+      );
       reportAuthentication(options, server, value);
     });
   });

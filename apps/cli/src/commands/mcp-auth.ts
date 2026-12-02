@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { Effect } from 'effect';
+import { Effect, Exit, type Duration } from 'effect';
 import {
   McpAuthenticationResultSchema,
   type LocalMachineRpcRequest,
@@ -8,14 +8,17 @@ import {
   type WorkspaceId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { makeLocalControlClientAuto } from '@lody/shared/node/local-ipc';
-import { classifyLocalDaemonIpcError, type AuthContext } from '@/lib/command-runtime';
+import { localMachineRpc, type AuthContext } from '@/lib/command-runtime';
 
 type AuthenticationParams = Extract<
   LocalMachineRpcRequest,
   { method: 'mcp/authentication' }
 >['params'];
-export type McpAuthenticationRequest = Omit<AuthenticationParams, 'requesterUserId'>;
+export type McpAuthenticationRequest = AuthenticationParams extends infer P
+  ? P extends unknown
+    ? Omit<P, 'requesterUserId'>
+    : never
+  : never;
 
 /**
  * This machine's daemon owns sign-in attempts and the OS vault, so every
@@ -26,42 +29,49 @@ export type McpAuthenticationPort = {
   request(
     params: McpAuthenticationRequest,
     options?: { timeoutMs?: number }
-  ): Promise<McpAuthenticationResult>;
+  ): Effect.Effect<McpAuthenticationResult, Error>;
 };
 
 export function daemonMcpAuthentication(
   auth: Pick<AuthContext, 'userId' | 'machineId'>,
   workspaceId: WorkspaceId
 ): McpAuthenticationPort {
-  const client = makeLocalControlClientAuto();
   return {
-    request: async (params, options) => {
+    request: (params, options) => {
       const timeoutMs = options?.timeoutMs ?? 35_000;
-      const outcome = await Effect.runPromise(
-        Effect.result(
-          client.machineRpc(
-            {
-              machineId: auth.machineId,
-              workspaceId,
-              method: 'mcp/authentication',
-              params: { ...params, requesterUserId: auth.userId },
-              timeoutMs,
-            },
-            { timeoutMs: timeoutMs + 5_000 }
-          )
-        )
-      );
-      if (outcome._tag === 'Failure') throw classifyLocalDaemonIpcError(outcome.failure);
-      const response = outcome.success;
-      if (!response.ok)
-        throw new Error(
-          response.error === 'invalid_request'
-            ? 'This machine’s Lody daemon does not support this MCP action. Update Lody, then retry.'
-            : response.error
-        );
-      return McpAuthenticationResultSchema.parse(response.result);
+      return Effect.tryPromise({
+        try: async () =>
+          McpAuthenticationResultSchema.parse(
+            await localMachineRpc(
+              {
+                machineId: auth.machineId,
+                workspaceId,
+                method: 'mcp/authentication',
+                params: { ...params, requesterUserId: auth.userId },
+                timeoutMs,
+              },
+              { timeoutMs: timeoutMs + 5_000 }
+            )
+          ),
+        catch: (error) =>
+          !(error instanceof Error)
+            ? new Error(String(error))
+            : error.message === 'invalid_request'
+              ? new Error(
+                  'This machine’s Lody daemon does not support this MCP action. Update Lody, then retry.'
+                )
+              : error,
+      });
     },
   };
+}
+
+/** A result without its attempt handle and authorization link, for printing. */
+export function publicAuthenticationStatus(
+  value: McpAuthenticationResult
+): Omit<McpAuthenticationResult, 'authorizationUrl' | 'attemptId'> {
+  const { authorizationUrl: _url, attemptId: _attempt, ...status } = value;
+  return status;
 }
 
 const REASONS: Record<NonNullable<McpAuthenticationResult['reason']>, string> = {
@@ -95,12 +105,18 @@ export function describeMcpAuthentication(value: McpAuthenticationResult): strin
 
 export type McpSignInIO = {
   print(line: string): void;
-  /** Resolves with one pasted line, or undefined at end of input or on abort. */
-  readLine(signal: AbortSignal): Promise<string | undefined>;
-  sleep(ms: number, signal: AbortSignal): Promise<void>;
+  /** One pasted line, or undefined at end of input. Interruptible. */
+  readLine: Effect.Effect<string | undefined>;
   /** Optional: open the authorization page on this machine's own browser. */
   open?(url: string): Promise<void>;
 };
+
+/** Fails with "cancelled" on the first Ctrl-C. */
+export const untilInterrupted: Effect.Effect<never, Error> = Effect.callback((resume) => {
+  const onSigint = () => resume(Effect.fail(new Error('MCP sign-in was cancelled.')));
+  process.once('SIGINT', onSigint);
+  return Effect.sync(() => process.off('SIGINT', onSigint));
+});
 
 /**
  * Sign in on a machine whose browser may not reach the daemon's loopback
@@ -108,63 +124,76 @@ export type McpSignInIO = {
  * anywhere; a browser on this machine completes on its own, any other browser
  * ends on an unreachable `127.0.0.1` page whose address is pasted back here.
  * Both paths end the same attempt; its `state` check stays in the daemon.
+ * Any end other than a result, including interruption, cancels the attempt.
  */
-export async function runMcpSignIn(
+export const runMcpSignIn = (
   port: McpAuthenticationPort,
   server: WorkspaceMcpServerMeta,
   io: McpSignInIO,
-  options: { pollIntervalMs?: number; signal?: AbortSignal } = {}
-): Promise<McpAuthenticationResult> {
-  const started = await port.request({ action: 'authorize', server });
-  if (started.status !== 'waiting' || !started.attemptId || !started.authorizationUrl)
-    return started;
-  const attemptId = started.attemptId;
-  const url = new URL(started.authorizationUrl);
-  if (url.protocol !== 'https:') {
-    await port.request({ action: 'cancel', server, attemptId }).catch(() => undefined);
-    throw new Error('The service returned an authorization page that is not HTTPS.');
-  }
-  io.print(`Open this link in any browser to sign in to ${server.name}:`);
-  io.print('');
-  io.print(`  ${url.toString()}`);
-  io.print('');
-  io.print(
-    'If the browser ends on an address starting with http://127.0.0.1 that does not load, copy that whole address and paste it here.'
-  );
-  if (io.open) await io.open(url.toString()).catch(() => undefined);
+  options: { pollInterval?: Duration.Input } = {}
+): Effect.Effect<McpAuthenticationResult, Error> =>
+  Effect.gen(function* () {
+    const started = yield* port.request({ action: 'authorize', server });
+    if (started.status !== 'waiting' || !started.attemptId || !started.authorizationUrl)
+      return started;
+    const attemptId = started.attemptId;
+    const url = new URL(started.authorizationUrl);
+    const signIn = Effect.gen(function* () {
+      if (url.protocol !== 'https:')
+        return yield* Effect.fail(
+          new Error('The service returned an authorization page that is not HTTPS.')
+        );
+      io.print(`Open this link in any browser to sign in to ${server.name}:`);
+      io.print('');
+      io.print(`  ${url.toString()}`);
+      io.print('');
+      io.print(
+        'If the browser ends on an address starting with http://127.0.0.1 that does not load, copy that whole address and paste it here.'
+      );
+      const open = io.open;
+      if (open) yield* Effect.promise(() => open(url.toString()).catch(() => undefined));
+      return yield* Effect.raceFirst(
+        pollUntilSettled(port, server, options.pollInterval ?? '2 seconds'),
+        completeFromPaste(port, server, io, attemptId)
+      );
+    });
+    return yield* signIn.pipe(
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.void
+          : port.request({ action: 'cancel', server, attemptId }).pipe(Effect.ignore)
+      )
+    );
+  });
 
-  const stop = new AbortController();
-  const outer = options.signal;
-  const abort = () => stop.abort();
-  outer?.addEventListener('abort', abort, { once: true });
-  // An interrupt during the authorize request has already fired.
-  if (outer?.aborted) stop.abort();
-  const interval = options.pollIntervalMs ?? 2_000;
-  const polled = (async (): Promise<McpAuthenticationResult | undefined> => {
-    while (!stop.signal.aborted) {
-      await io.sleep(interval, stop.signal);
-      if (stop.signal.aborted) return undefined;
-      const value = await port.request({ action: 'status', server });
+const pollUntilSettled = (
+  port: McpAuthenticationPort,
+  server: WorkspaceMcpServerMeta,
+  interval: Duration.Input
+) =>
+  Effect.gen(function* () {
+    for (;;) {
+      yield* Effect.sleep(interval);
+      const value = yield* port.request({ action: 'status', server });
       if (value.status !== 'waiting') return value;
     }
-    return undefined;
-  })();
-  try {
+  });
+
+/** At end of input it never settles, leaving the attempt to the browser. */
+const completeFromPaste = (
+  port: McpAuthenticationPort,
+  server: WorkspaceMcpServerMeta,
+  io: McpSignInIO,
+  attemptId: string
+) =>
+  Effect.gen(function* () {
     for (;;) {
-      const pasted = io.readLine(stop.signal).then((line) => ({ line }));
-      const next = await Promise.race([pasted, polled.then((status) => ({ status }))]);
-      if ('status' in next) {
-        if (next.status) return next.status;
-        break;
-      }
-      if (next.line === undefined) {
-        const status = await polled;
-        if (status) return status;
-        break;
-      }
-      if (!next.line.trim()) continue;
-      const completed = await port.request(
-        { action: 'complete', server, attemptId, callbackUrl: next.line.trim() },
+      const line = yield* io.readLine;
+      if (line === undefined) return yield* Effect.never;
+      const callbackUrl = line.trim();
+      if (!callbackUrl) continue;
+      const completed = yield* port.request(
+        { action: 'complete', server, attemptId, callbackUrl },
         { timeoutMs: 90_000 }
       );
       if (completed.status !== 'error' || completed.reason !== 'oauth_required') return completed;
@@ -172,17 +201,9 @@ export async function runMcpSignIn(
         'That address is not this sign-in’s callback. Paste the full address the browser ended on.'
       );
     }
-    throw new Error('MCP sign-in was cancelled.');
-  } catch (error) {
-    await port.request({ action: 'cancel', server, attemptId }).catch(() => undefined);
-    throw error;
-  } finally {
-    stop.abort();
-    outer?.removeEventListener('abort', abort);
-    await polled.catch(() => undefined);
-  }
-}
+  });
 
+/** Lines typed or piped on stdin, queued until read. */
 export function terminalLineReader(): {
   readLine: McpSignInIO['readLine'];
   close(): void;
@@ -201,23 +222,16 @@ export function terminalLineReader(): {
     for (const waiter of waiters.splice(0)) waiter(undefined);
   });
   return {
-    readLine: (signal) =>
-      new Promise((resolve) => {
-        const queued = lines.shift();
-        if (queued !== undefined) return resolve(queued);
-        if (ended || signal.aborted) return resolve(undefined);
-        const waiter = (line: string | undefined) => {
-          signal.removeEventListener('abort', onAbort);
-          resolve(line);
-        };
-        const onAbort = () => {
-          const index = waiters.indexOf(waiter);
-          if (index >= 0) waiters.splice(index, 1);
-          resolve(undefined);
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        waiters.push(waiter);
-      }),
+    readLine: Effect.callback((resume) => {
+      const queued = lines.shift();
+      if (queued !== undefined || ended) return resume(Effect.succeed(queued));
+      const waiter = (line: string | undefined) => resume(Effect.succeed(line));
+      waiters.push(waiter);
+      return Effect.sync(() => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+      });
+    }),
     close: () => reader.close(),
   };
 }

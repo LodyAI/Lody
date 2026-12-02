@@ -301,7 +301,9 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/credentials-logout'),
-      params: z.object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema }).strict(),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema })
+        .strict(),
     })
     .strict(),
   z
@@ -313,38 +315,50 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/providers-create'),
-      params: z.object({ configId: AgentConfigIdSchema, provider: SorbetCustomProviderInputSchema }).strict(),
+      params: z
+        .object({ configId: AgentConfigIdSchema, provider: SorbetCustomProviderInputSchema })
+        .strict(),
     })
     .strict(),
   z
     .object({
       method: z.literal('sorbet/providers-update'),
-      params: z.object({
-        configId: AgentConfigIdSchema,
-        providerId: SorbetProviderIdSchema,
-        provider: SorbetCustomProviderEditSchema,
-      }).strict(),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema,
+          providerId: SorbetProviderIdSchema,
+          provider: SorbetCustomProviderEditSchema,
+        })
+        .strict(),
     })
     .strict(),
   z
     .object({
       method: z.literal('sorbet/providers-delete'),
-      params: z.object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema }).strict(),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema })
+        .strict(),
     })
     .strict(),
   z
     .object({
       method: z.literal('sorbet/providers-refresh'),
-      params: z.object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() }).strict(),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+        .strict(),
     })
     .strict(),
   z
     .object({
       method: z.literal('sorbet/models-list'),
-      params: z.object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() }).strict(),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+        .strict(),
     })
     .strict(),
-  z.object({ method: z.literal('sorbet/host-settings-get'), params: z.object({}).strict() }).strict(),
+  z
+    .object({ method: z.literal('sorbet/host-settings-get'), params: z.object({}).strict() })
+    .strict(),
   z
     .object({
       method: z.literal('sorbet/host-settings-update'),
@@ -610,17 +624,28 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('mcp/authentication'),
-    params: z
-      .object({
-        server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
-        requesterUserId: z.string().min(1),
-        action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout', 'complete']),
-        authentication: McpLocalAuthenticationSchema.optional(),
-        attemptId: z.string().max(128).optional(),
-        /** `complete` only: the browser's final redirect URL, or its query string. */
-        callbackUrl: z.string().min(1).max(16_384).optional(),
-      })
-      .strict(),
+    params: z.union([
+      z
+        .object({
+          server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
+          requesterUserId: z.string().min(1),
+          action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout']),
+          authentication: McpLocalAuthenticationSchema.optional(),
+          attemptId: z.string().max(128).optional(),
+        })
+        .strict(),
+      /** `mcpLocalAuthentication` v2: finish a waiting attempt from the browser's final address. */
+      z
+        .object({
+          server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
+          requesterUserId: z.string().min(1),
+          action: z.literal('complete'),
+          attemptId: z.string().min(1).max(128),
+          /** The browser's final redirect URL, or only its query string. */
+          callbackUrl: z.string().min(1).max(16_384),
+        })
+        .strict(),
+    ]),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/call-tool'),

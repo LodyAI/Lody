@@ -1,4 +1,3 @@
-import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -7,27 +6,24 @@ import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settin
 import { SettingsEmptyState, settingsRecordsCard } from './compact-layout';
 import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
-import { ArrowUpRight, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
   OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
-  currentMcpMachineReadiness,
   describeMcpConnection,
   describeMcpServer,
   findOfficialMcpTemplate,
   getMachineFlockMcpReadiness,
-  mcpConnectionFingerprint,
+  getOfficialMcpTemplate,
   getServerNow,
   groupWorkspaceMcpServersByOfficialTemplate,
+  officialMcpDescription,
   type MachineId,
-  type OfficialMcpLocale,
   type OfficialMcpTemplate,
   type McpServerId,
-  type McpToolListResult,
   type WorkspaceMcpServerMeta,
-  type McpAuthenticationResult,
 } from '@lody/shared';
 import { settingsActionIntentAtom, userAtom } from '@/atoms';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
@@ -44,17 +40,17 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { McpConnectionForm, type McpConnectionFormValue } from './mcp-connection-form';
 import { McpAuthenticationPanel } from './mcp-authentication-panel';
+import { LocalAction, MachineStack, OfficialMcpGallery } from './mcp-official-catalog';
 import {
-  LocalAction,
-  MachineStack,
-  McpToolsPopover,
-  OfficialMcpGallery,
-  type OfficialMcpLocalState,
-  type OfficialMcpMachineState,
-} from './mcp-official-catalog';
+  deriveMcpLocalState,
+  liveMachineState,
+  type McpLocalState,
+  type McpMachineState,
+} from './mcp-row-state';
+import { useLocalMcpProbes } from './use-local-mcp-probes';
 import { OfficialMcpIcon } from './mcp-official-icons';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -70,21 +66,11 @@ import {
 const styles = stylex.create({
   actions: { gap: space[2] },
   gallery: { overflowY: 'auto', minHeight: 0, paddingBottom: space[1] },
-  tools: {
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    paddingInline: space[3],
-    paddingBlock: space[2],
-    fontSize: uiText.footnoteSize,
-    color: colors.secondaryLabel,
-  },
-  error: { color: colors.destructive },
   default: {
     display: 'flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: uiText.footnoteSize,
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
     cursor: 'pointer',
   },
@@ -92,24 +78,17 @@ const styles = stylex.create({
   defaultText: { display: { default: 'none', '@media (min-width: 640px)': 'inline' } },
 });
 
-/**
- * `access` is decided when the editor opens and kept until it closes: moving the
- * sign-in section while an authorization is running would remount and cancel it.
- */
-type EditorAccess = 'oauth' | 'token' | undefined;
 type AddTab = 'integrations' | 'custom';
 /** Wide enough for three official services per row. */
 const MCP_ADD_DIALOG_WIDTH = '860px';
+/**
+ * `pick` is the add dialog's tabs, whose Custom tab is a blank editor; `add`
+ * configures an official service before it is saved; `edit` an existing entry.
+ */
 type EditorState =
-  | {
-      mode: 'add';
-      template?: OfficialMcpTemplate;
-      draft?: WorkspaceMcpServerMeta;
-      access?: EditorAccess;
-      /** Adding without a template starts on the picker: official services or a custom server. */
-      tab?: AddTab;
-    }
-  | { mode: 'edit'; entry: WorkspaceMcpServerMeta; access?: EditorAccess };
+  | { mode: 'pick'; tab: AddTab }
+  | { mode: 'add'; template: OfficialMcpTemplate; draft: WorkspaceMcpServerMeta }
+  | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
 
 export function McpSetting() {
   const { t, i18n } = useTranslation();
@@ -119,32 +98,34 @@ export function McpSetting() {
   const localMachineId = useAtomValue(localMachineIdAtom);
   const { servers, synced } = useWorkspaceMcpCatalog();
   const { upsert, remove } = useWorkspaceMcpCatalogActions();
+  const probes = useLocalMcpProbes(servers);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const { shown: shownEditor, onOpenChangeComplete } = useDialogExitSnapshot(editor);
-  const picker: AddTab | undefined =
-    shownEditor?.mode === 'add' && !shownEditor.template
-      ? (shownEditor.tab ?? 'integrations')
-      : undefined;
-  const shownOfficial = !shownEditor
-    ? undefined
-    : shownEditor.mode === 'add'
+  const picker = shownEditor?.mode === 'pick' ? shownEditor.tab : undefined;
+  const shownOfficial =
+    shownEditor?.mode === 'add'
       ? shownEditor.template
-      : findOfficialMcpTemplate(shownEditor.entry.connection);
+      : shownEditor?.mode === 'edit'
+        ? findOfficialMcpTemplate(shownEditor.entry.connection)
+        : undefined;
   const settingsPane = useSettingsPane();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
   const [removing, setRemoving] = useState(false);
   const draftId = useRef<McpServerId | undefined>(undefined);
-  const [authentication, setAuthentication] = useState<Record<string, McpAuthenticationResult>>({});
 
-  const { cardEntries, officialEntryIds } = useMemo(() => {
-    const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
+  /** The first entry made from each official template shows as that service. */
+  const { cardEntries, officialByServerId } = useMemo(() => {
     const cardEntries = new Map<string, WorkspaceMcpServerMeta>();
-    for (const [templateId, entries] of groups)
-      if (entries[0]) cardEntries.set(templateId, entries[0]);
-    const onCards = new Set([...cardEntries.values()].map((entry) => entry.id));
-    return { cardEntries, officialEntryIds: onCards };
+    const officialByServerId = new Map<string, OfficialMcpTemplate>();
+    for (const [templateId, entries] of groupWorkspaceMcpServersByOfficialTemplate(servers)) {
+      const template = getOfficialMcpTemplate(templateId);
+      if (!entries[0] || !template) continue;
+      cardEntries.set(templateId, entries[0]);
+      officialByServerId.set(entries[0].id, template);
+    }
+    return { cardEntries, officialByServerId };
   }, [servers]);
 
   const machines = useAtomValue(getMachineMetaMapAtom);
@@ -160,13 +141,8 @@ export function McpSetting() {
     families: ['mcpReadiness'],
   });
 
-  const [toolLists, setToolLists] = useState<
-    Record<string, { connection: WorkspaceMcpServerMeta['connection']; state: McpToolListState }>
-  >({});
   const scope = useRef(0);
   useEffect(() => {
-    setToolLists({});
-    setAuthentication({});
     setEditor(null);
     setSubmitting(false);
     setError(undefined);
@@ -175,76 +151,10 @@ export function McpSetting() {
     };
   }, [runtime, localMachineId, user?.id]);
 
-  /**
-   * Sign-in lives in this machine's vault: ask the daemon once per entry rather
-   * than trusting an older published observation.
-   */
-  const statusAsked = useRef(new Set<string>());
-  useEffect(() => {
-    statusAsked.current = new Set();
-  }, [runtime, localMachineId, user?.id]);
-  useEffect(() => {
-    if (!runtime || !localMachineId || !user?.id) return;
-    const requestScope = scope.current;
-    for (const server of servers) {
-      if (server.connection?.authentication !== 'local') continue;
-      const key = `${server.id}:${mcpConnectionFingerprint(server.connection)}`;
-      if (statusAsked.current.has(key)) continue;
-      statusAsked.current.add(key);
-      void runtime
-        .requestLocalMcpAuthentication(localMachineId, {
-          requesterUserId: user.id,
-          action: 'status',
-          server,
-        })
-        .then((status) => {
-          if (requestScope === scope.current)
-            setAuthentication((current) =>
-              current[server.id] ? current : { ...current, [server.id]: status }
-            );
-        })
-        .catch(() => undefined);
-    }
-  }, [runtime, localMachineId, user?.id, servers]);
-
-  const discoverTools = async (entry: WorkspaceMcpServerMeta) => {
-    if (!runtime || !localMachineId || !entry.connection) return;
-    const requestScope = scope.current;
-    const pending = { connection: entry.connection, state: { status: 'loading' } as const };
-    setToolLists((current) => ({ ...current, [entry.id]: pending }));
-    try {
-      const { tools } = await runtime.requestLocalMcpTools(localMachineId, entry, user?.id);
-      if (requestScope === scope.current)
-        setToolLists((current) =>
-          current[entry.id] === pending
-            ? { ...current, [entry.id]: { ...pending, state: { status: 'success', tools } } }
-            : current
-        );
-    } catch {
-      try {
-        const status = await runtime.requestLocalMcpAuthentication(localMachineId, {
-          requesterUserId: user?.id ?? '',
-          action: 'status',
-          server: entry,
-        });
-        if (requestScope === scope.current)
-          setAuthentication((current) => ({ ...current, [entry.id]: status }));
-      } catch {
-        /* Old daemons still report the connection failure. */
-      }
-      if (requestScope === scope.current)
-        setToolLists((current) =>
-          current[entry.id] === pending
-            ? { ...current, [entry.id]: { ...pending, state: { status: 'error' } } }
-            : current
-        );
-    }
-  };
-
   const openEditor = (next: EditorState) => {
-    draftId.current = next.mode === 'add' ? (crypto.randomUUID() as McpServerId) : next.entry.id;
+    draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
     setError(undefined);
-    setEditor({ ...next, access: next.access ?? editorAccess(next) });
+    setEditor(next);
   };
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
@@ -257,7 +167,7 @@ export function McpSetting() {
     }
     if (act.create) {
       setActionIntent(null);
-      openEditor({ mode: 'add' });
+      openEditor({ mode: 'pick', tab: 'integrations' });
       return;
     }
     if (act.serverId) {
@@ -285,7 +195,10 @@ export function McpSetting() {
     const now = getServerNow();
     const existing = editor?.mode === 'edit' ? editor.entry : undefined;
     const entry: WorkspaceMcpServerMeta = {
-      id: existing?.id ?? draftId.current ?? (crypto.randomUUID() as McpServerId),
+      id:
+        existing?.id ??
+        (editor?.mode === 'add' ? editor.draft.id : draftId.current) ??
+        (crypto.randomUUID() as McpServerId),
       name: value.name,
       transport: value.transport,
       ...(value.description ? { description: value.description } : {}),
@@ -301,7 +214,7 @@ export function McpSetting() {
       await upsert(entry);
       if (requestScope !== scope.current) return;
       if (value.localAuthentication) {
-        setEditor((current) => ({ mode: 'edit', entry, access: current?.access }));
+        setEditor({ mode: 'edit', entry });
         if (!runtime || !localMachineId)
           throw new Error(t('settings.mcp.authentication.localRequired'));
         const result = await runtime.requestLocalMcpAuthentication(localMachineId, {
@@ -312,25 +225,26 @@ export function McpSetting() {
         });
         if (requestScope !== scope.current) return;
         if (result.status === 'error') throw new Error(t('settings.mcp.authentication.error'));
-        setAuthentication((current) => ({ ...current, [entry.id]: result }));
+        probes.setAuthentication(entry, result);
       }
-      if (editor?.mode === 'add') {
+      if (editor && editor.mode !== 'edit') {
         capturePostHogEvent(postHog, 'workspace/mcp_created', {
-          source: editor.template ? 'settings_official' : 'settings',
+          source: editor.mode === 'add' ? 'settings_official' : 'settings',
           transport: entry.transport,
           enabled_by_default: entry.enabledByDefault,
           has_description: Boolean(entry.description),
         });
         if (
-          editor.template?.authentication === 'oauth' &&
+          editor.mode === 'add' &&
+          editor.template.authentication === 'oauth' &&
           entry.connection?.authentication === 'local'
         ) {
-          setEditor((current) => ({ mode: 'edit', entry, access: current?.access }));
+          setEditor({ mode: 'edit', entry });
           return;
         }
       }
       setEditor(null);
-      if (entry.connection) void discoverTools(entry);
+      if (entry.connection) void probes.check(entry);
     } catch (cause) {
       if (requestScope === scope.current)
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -360,83 +274,44 @@ export function McpSetting() {
     }
   };
 
-  const localState = (entry: WorkspaceMcpServerMeta): OfficialMcpLocalState => {
-    if (!runtime || !localMachineId) return { kind: 'unavailable' };
-    const auth = authentication[entry.id];
-    if (auth?.status === 'waiting') return { kind: 'waiting' };
-    const listed =
-      JSON.stringify(toolLists[entry.id]?.connection) === JSON.stringify(entry.connection)
-        ? toolLists[entry.id]?.state
-        : undefined;
-    const needsSignIn =
-      auth?.reason === 'oauth_required' ||
-      auth?.reason === 'expired' ||
-      auth?.reason === 'client_required' ||
-      (auth?.status === 'required' && !auth.hasCredentials);
-    if (listed?.status === 'loading') return { kind: 'checking' };
-    if (listed?.status === 'success')
-      return { kind: 'ready', toolCount: listed.tools.length, tools: listed.tools };
-    if (listed?.status === 'error')
-      return needsSignIn ? { kind: 'authorization_required' } : { kind: 'failed' };
-    if (needsSignIn) return { kind: 'authorization_required' };
-    const signedIn = auth?.status === 'authorized';
-    const observed = currentMcpMachineReadiness(
-      entry,
-      getMachineFlockMcpReadiness(readinessRows.get(localMachineId as MachineId) ?? {}).get(
-        entry.id
-      )
-    );
-    if (observed?.state === 'ready') return { kind: 'ready', toolCount: observed.toolCount ?? 0 };
-    if (observed?.state === 'authorization_required' && !signedIn)
-      return { kind: 'authorization_required' };
-    return { kind: 'unchecked' };
-  };
-  /** This machine's face follows what this window just saw, ahead of its Flock row. */
-  const machineStates = (
-    entry: WorkspaceMcpServerMeta,
-    local: OfficialMcpLocalState
-  ): OfficialMcpMachineState[] =>
-    ownMachines.map((machine) => {
-      const observed = currentMcpMachineReadiness(
-        entry,
-        getMachineFlockMcpReadiness(readinessRows.get(machine.id) ?? {}).get(entry.id)
-      );
+  const rowState = (entry: WorkspaceMcpServerMeta) => {
+    const { tools, authentication } = probes.probe(entry);
+    const observedOn = (machineId: string) =>
+      getMachineFlockMcpReadiness(readinessRows.get(machineId as MachineId) ?? {}, entry);
+    const local: McpLocalState =
+      !probes.reachable || !localMachineId || !entry.connection
+        ? { kind: 'unavailable' }
+        : deriveMcpLocalState({
+            ...(tools ? { probe: tools } : {}),
+            ...(authentication ? { authentication } : {}),
+            observed: observedOn(localMachineId),
+          });
+    const machineStates = ownMachines.map((machine): McpMachineState => {
       const isLocal = machine.id === localMachineId;
-      const live: Pick<OfficialMcpMachineState, 'state' | 'toolCount'> | undefined = !isLocal
-        ? undefined
-        : local.kind === 'ready'
-          ? { state: 'ready', toolCount: local.toolCount }
-          : local.kind === 'authorization_required'
-            ? { state: 'authorization_required' }
-            : local.kind === 'failed'
-              ? { state: 'unavailable' }
-              : authentication[entry.id]?.status === 'authorized'
-                ? { state: 'authorized' }
-                : undefined;
-      const state = live?.state ?? observed?.state ?? 'unknown';
+      const live = isLocal ? liveMachineState(local, authentication) : undefined;
+      const observed = observedOn(machine.id);
       const toolCount = live ? live.toolCount : observed?.toolCount;
       return {
         id: machine.id,
         name: machine.name,
-        state,
+        state: live?.state ?? observed?.state ?? 'unknown',
         ...(toolCount !== undefined ? { toolCount } : {}),
         ...(isLocal ? { local: true } : {}),
       };
     });
+    return { local, machines: machineStates };
+  };
+
   const addFromTemplate = (template: OfficialMcpTemplate) => {
-    const id = crypto.randomUUID() as McpServerId;
     const taken = new Set(servers.map((server) => server.name.toLocaleLowerCase()));
     let name = template.name;
     for (let index = 2; taken.has(name.toLocaleLowerCase()); index += 1)
       name = `${template.name} ${index}`;
-    draftId.current = id;
-    setError(undefined);
-    setEditor({
+    openEditor({
       mode: 'add',
       template,
-      access: template.authentication === 'none' ? undefined : template.authentication,
       draft: createMcpServerFromOfficialTemplate(template, {
-        id,
+        id: crypto.randomUUID() as McpServerId,
         now: getServerNow(),
         name,
         ...(user?.id ? { createdBy: user.id } : {}),
@@ -449,7 +324,7 @@ export function McpSetting() {
     <Button
       size="small"
       variant="secondary"
-      onClick={() => openEditor({ mode: 'add', tab: 'integrations' })}
+      onClick={() => openEditor({ mode: 'pick', tab: 'integrations' })}
     >
       <Plus {...stylex.props(catalog.icon)} />
       {addLabel}
@@ -480,38 +355,20 @@ export function McpSetting() {
         <Tooltip.Provider delay={200}>
           <div {...stylex.props(settingsRecordsCard)}>
             {servers.map((server, index) => {
-              const template = officialEntryIds.has(server.id)
-                ? findOfficialMcpTemplate(server.connection)
-                : undefined;
-              const local = template ? localState(server) : undefined;
+              const template = officialByServerId.get(server.id);
               return (
                 <div
                   key={server.id}
                   {...stylex.props(surface.line, index > 0 && surface.lineRuled)}
                 >
                   <McpServerRow
-                    toolList={
-                      JSON.stringify(toolLists[server.id]?.connection) ===
-                      JSON.stringify(server.connection)
-                        ? toolLists[server.id]?.state
-                        : undefined
-                    }
                     server={server}
-                    authentication={authentication[server.id]}
-                    onDiscoverTools={() => void discoverTools(server)}
-                    canDiscoverTools={Boolean(runtime && localMachineId && server.connection)}
+                    {...(template ? { template } : {})}
+                    {...rowState(server)}
+                    onCheck={() => void probes.check(server)}
                     onEdit={() => openEditor({ mode: 'edit', entry: server })}
                     onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
                     onRemove={() => setPendingRemoval(server)}
-                    {...(template && local
-                      ? {
-                          official: {
-                            template,
-                            local,
-                            machines: machineStates(server, local),
-                          },
-                        }
-                      : {})}
                   />
                 </div>
               );
@@ -549,7 +406,7 @@ export function McpSetting() {
                 value={picker}
                 onValueChange={(tab) =>
                   setEditor((current) =>
-                    current?.mode === 'add' ? { ...current, tab: tab as AddTab } : current
+                    current?.mode === 'pick' ? { ...current, tab: tab as AddTab } : current
                   )
                 }
               >
@@ -562,8 +419,7 @@ export function McpSetting() {
             <Dialog.Description>
               {picker === 'integrations' ? null : shownOfficial ? (
                 <>
-                  {shownOfficial.description[i18n.language as OfficialMcpLocale] ??
-                    shownOfficial.description.en}{' '}
+                  {officialMcpDescription(shownOfficial, i18n.language)}{' '}
                   <Button
                     type="button"
                     variant="link"
@@ -593,20 +449,14 @@ export function McpSetting() {
               key={
                 shownEditor.mode === 'edit'
                   ? shownEditor.entry.id
-                  : `new:${shownEditor.template?.id ?? ''}`
+                  : `new:${shownEditor.mode === 'add' ? shownEditor.template.id : ''}`
               }
-              initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : shownEditor.draft}
-              access={shownEditor.access}
-              hideDescription={Boolean(shownOfficial)}
-              advancedCredentials={Boolean(shownOfficial)}
-              tokenHint={
-                shownOfficial?.credential?.kind === 'bearer'
-                  ? t('settings.mcp.official.hint.bearer', {
-                      reference: `\${${shownOfficial.credential.environmentVariable}}`,
-                      interpolation: { escapeValue: false },
-                    })
-                  : undefined
-              }
+              {...(shownEditor.mode === 'edit'
+                ? { initialEntry: shownEditor.entry }
+                : shownEditor.mode === 'add'
+                  ? { initialEntry: shownEditor.draft }
+                  : {})}
+              {...(shownOfficial ? { official: shownOfficial } : {})}
               submitting={submitting}
               error={error}
               onSubmit={save}
@@ -624,20 +474,11 @@ export function McpSetting() {
                         updatedAt: getServerNow(),
                       };
                       await upsert(next);
-                      setEditor((current) => ({
-                        mode: 'edit',
-                        entry: next,
-                        access: current?.access,
-                      }));
+                      setEditor({ mode: 'edit', entry: next });
                       return next;
                     }}
-                    onConnected={(entry) => void discoverTools(entry)}
-                    onStatus={(status) =>
-                      setAuthentication((current) => ({
-                        ...current,
-                        [shownEditor.entry.id]: status,
-                      }))
-                    }
+                    onConnected={(entry) => void probes.check(entry)}
+                    onStatus={(status) => probes.setAuthentication(shownEditor.entry, status)}
                   />
                 ) : shownOfficial?.authentication === 'token' ? null : (
                   <p {...stylex.props(catalog.blockHint)}>
@@ -688,172 +529,108 @@ export function McpSetting() {
   );
 }
 
-/** What the edited service needs before it works, so the editor can put it first. */
-function editorAccess(editor: EditorState): EditorAccess {
-  const entry = editor.mode === 'edit' ? editor.entry : editor.draft;
-  const kind =
-    editor.mode === 'add'
-      ? editor.template?.authentication
-      : findOfficialMcpTemplate(editor.entry.connection)?.authentication;
-  if (kind === 'oauth' || kind === 'token') return kind;
-  return entry?.connection?.authentication === 'local' ? 'oauth' : undefined;
-}
-
-/** One catalog entry, as a line of the catalog's card. The row body opens the
- *  editor (same affordance as an agent provider row); the trailing cluster keeps
- *  the two quick actions. */
+/**
+ * One catalog entry, as a line of the catalog's card. The row body opens the
+ * editor; the trailing cluster shows which of the viewer's machines loaded it,
+ * this machine's next step, and the quick actions. An official entry shows its
+ * logo and description instead of its transport and address.
+ */
 export function McpServerRow({
   server,
+  template,
+  local,
+  machines,
   onEdit,
+  onCheck,
   onToggleDefault,
   onRemove,
-  onDiscoverTools,
-  canDiscoverTools,
-  toolList,
-  authentication,
-  official,
 }: {
-  /** An entry made from an official template: its logo, local state and machines. */
-  official?: {
-    template: OfficialMcpTemplate;
-    local: OfficialMcpLocalState;
-    machines: OfficialMcpMachineState[];
-  };
-  toolList?: McpToolListState;
-  authentication?: McpAuthenticationResult;
-  onDiscoverTools: () => void;
-  canDiscoverTools: boolean;
   server: WorkspaceMcpServerMeta;
+  template?: OfficialMcpTemplate;
+  local: McpLocalState;
+  machines: McpMachineState[];
   onEdit: () => void;
+  onCheck: () => void;
   onToggleDefault: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const defaultLabel = t('settings.mcp.defaultToggle', { name: server.name });
   const description = describeMcpServer(server, i18n.language);
-  const signIn = official?.template.authentication;
+  const signIn =
+    template?.authentication ??
+    (server.connection?.authentication === 'local' ? 'oauth' : undefined);
   return (
-    <div>
-      <div {...stylex.props(catalog.row, surface.pressableLine)}>
-        <button
-          type="button"
-          onClick={onEdit}
-          aria-label={t('common.edit')}
-          {...stylex.props(catalog.rowMain)}
-        >
-          {official ? (
-            <OfficialMcpIcon template={official.template} size={24} />
-          ) : (
-            <span {...stylex.props(catalog.glyph)}>
-              <McpTransportIcon transport={server.transport} />
+    <div {...stylex.props(catalog.row, surface.pressableLine)}>
+      <button
+        type="button"
+        onClick={onEdit}
+        aria-label={t('common.edit')}
+        {...stylex.props(catalog.rowMain)}
+      >
+        {template ? (
+          <OfficialMcpIcon template={template} size={24} />
+        ) : (
+          <span {...stylex.props(catalog.glyph)}>
+            <McpTransportIcon transport={server.transport} />
+          </span>
+        )}
+        <span {...stylex.props(catalog.body)}>
+          <span {...stylex.props(catalog.titleLine)}>
+            <span {...stylex.props(catalog.name)}>{server.name}</span>
+            {template ? null : <Badge>{MCP_TRANSPORT_LABELS[server.transport]}</Badge>}
+          </span>
+          {template ? null : (
+            <span {...stylex.props(catalog.meta)}>
+              <span {...stylex.props(catalog.truncate, catalog.mono)}>
+                {describeMcpConnection(server.connection) ?? '—'}
+              </span>
             </span>
           )}
-          <span {...stylex.props(catalog.body)}>
-            <span {...stylex.props(catalog.titleLine)}>
-              <span {...stylex.props(catalog.name)}>{server.name}</span>
-              {official ? null : <Badge>{MCP_TRANSPORT_LABELS[server.transport]}</Badge>}
+          {description ? (
+            <span {...stylex.props(catalog.meta, catalog.metaHint)}>
+              <span {...stylex.props(catalog.truncate)}>{description}</span>
             </span>
-            {official ? null : (
-              <span {...stylex.props(catalog.meta)}>
-                <span {...stylex.props(catalog.truncate, catalog.mono)}>
-                  {describeMcpConnection(server.connection) ?? '—'}
-                </span>
-              </span>
-            )}
-            {description ? (
-              <span {...stylex.props(catalog.meta, catalog.metaHint)}>
-                <span {...stylex.props(catalog.truncate)}>{description}</span>
-              </span>
-            ) : null}
-          </span>
-        </button>
-        <div {...stylex.props(catalog.actions, styles.actions)}>
-          {official ? (
-            <>
-              <MachineStack
-                machines={official.machines}
-                command={
-                  signIn === 'none' || !signIn
-                    ? undefined
-                    : `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${server.id}`
-                }
-              />
-              <LocalAction
-                local={official.local}
-                tokenTemplate={signIn === 'token'}
-                onAuthorize={onEdit}
-                onCheck={onDiscoverTools}
-              />
-            </>
           ) : null}
-          {server.connection && !official && toolList?.status === 'success' ? (
-            <McpToolsPopover
-              count={toolList.tools.length}
-              tools={toolList.tools}
-              onRefresh={onDiscoverTools}
-            />
-          ) : server.connection && !official ? (
-            <Button
-              type="button"
-              size="small"
-              variant="ghost"
-              disabled={!canDiscoverTools || toolList?.status === 'loading'}
-              onClick={onDiscoverTools}
-            >
-              {toolList?.status === 'loading' ? (
-                <Spinner size="small" />
-              ) : (
-                <RefreshCw {...stylex.props(catalog.icon)} />
-              )}
-              {t('settings.mcp.tools.discover')}
-            </Button>
-          ) : null}
-          {/* The switch carries its own state attributes, so the label sits
+        </span>
+      </button>
+      <div {...stylex.props(catalog.actions, styles.actions)}>
+        <MachineStack
+          machines={machines}
+          command={
+            signIn === 'oauth' || signIn === 'token'
+              ? `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${server.id}`
+              : undefined
+          }
+        />
+        <LocalAction
+          local={local}
+          {...(signIn ? { signIn } : {})}
+          onAuthorize={onEdit}
+          onCheck={onCheck}
+        />
+        {/* The switch carries its own state attributes, so the label sits
             beside it rather than wrapping it in a tooltip trigger. */}
-          <label
-            {...stylex.props(styles.default)}
-            title={t('settings.mcp.form.defaultEnabledHint')}
-          >
-            <span {...stylex.props(styles.defaultText)}>{t('settings.mcp.default')}</span>
-            <Switch
-              checked={server.enabledByDefault === true}
-              aria-label={defaultLabel}
-              onCheckedChange={onToggleDefault}
-            />
-          </label>
-          <Button
-            type="button"
-            variant="ghost"
-            aria-label={t('common.remove')}
-            size="small"
-            icon
-            tone="destructive"
-            onClick={onRemove}
-          >
-            <Trash2 {...stylex.props(catalog.icon)} />
-          </Button>
-        </div>
+        <label {...stylex.props(styles.default)} title={t('settings.mcp.form.defaultEnabledHint')}>
+          <span {...stylex.props(styles.defaultText)}>{t('settings.mcp.default')}</span>
+          <Switch
+            checked={server.enabledByDefault === true}
+            aria-label={defaultLabel}
+            onCheckedChange={onToggleDefault}
+          />
+        </label>
+        <Button
+          type="button"
+          variant="ghost"
+          aria-label={t('common.remove')}
+          size="small"
+          icon
+          tone="destructive"
+          onClick={onRemove}
+        >
+          <Trash2 {...stylex.props(catalog.icon)} />
+        </Button>
       </div>
-      {server.connection && !official && toolList?.status === 'error' ? (
-        <div {...stylex.props(styles.tools)} aria-live="polite">
-          {toolList.status === 'error' ? (
-            authentication?.reason === 'oauth_required' ? (
-              <div {...stylex.props(catalog.actions)}>
-                <span>{t('settings.mcp.authentication.required')}</span>
-                <Button type="button" size="small" variant="secondary" onClick={onEdit}>
-                  {t('settings.mcp.authentication.authorize')}
-                </Button>
-              </div>
-            ) : (
-              <span {...stylex.props(styles.error)}>{t('settings.mcp.tools.failed')}</span>
-            )
-          ) : null}
-        </div>
-      ) : null}
     </div>
   );
 }
-
-type McpToolListState =
-  | { status: 'loading' | 'error' }
-  | { status: 'success'; tools: McpToolListResult['tools'] };

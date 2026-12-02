@@ -26,7 +26,8 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   rows never carry a template id, and surfaces recognise them by endpoint. Machine Flock
   `mcpReadiness` rows hold the machine owner's latest observation (state, tool count,
   connection fingerprint, time) and nothing else: no token, header, URL, authorization
-  link or account. Readers ignore rows whose fingerprint no longer matches the entry.
+  link or account. The only reader, `getMachineFlockMcpReadiness`, takes the entry and
+  ignores a row whose fingerprint no longer matches its connection.
 
 - MCP settings consumers save definitions before authorization and use only supported
   local-daemon authentication RPC. Private values never enter catalog writes; only an

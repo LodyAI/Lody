@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { publicMcpServer } from './mcp-authentication';
-import type { McpConnectionSpec, WorkspaceMcpServerMeta } from './workspace-mcp';
+import { mcpConnectionIdentity } from './mcp-authentication';
+import type { McpConnectionSpec } from './workspace-mcp';
 
 /**
  * What a machine's daemon last observed when its owner checked or authorized a
@@ -40,18 +40,7 @@ export type McpMachineReadiness = z.infer<typeof McpMachineReadinessSchema>;
  * already-shared fields and is only an identity check, not a secret.
  */
 export function mcpConnectionFingerprint(connection: McpConnectionSpec | undefined): string {
-  const source = connection
-    ? JSON.stringify(
-        publicMcpServer({
-          id: '',
-          name: '',
-          transport: connection.transport,
-          connection,
-          createdAt: 0,
-          updatedAt: 0,
-        } as WorkspaceMcpServerMeta).connection
-      )
-    : '';
+  const source = mcpConnectionIdentity(connection);
   // FNV-1a: synchronous and identical in daemon and renderer.
   let hash = 0x811c9dc5;
   for (let index = 0; index < source.length; index += 1) {
@@ -59,14 +48,4 @@ export function mcpConnectionFingerprint(connection: McpConnectionSpec | undefin
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, '0');
-}
-
-/** The observation for this entry, or undefined when it predates the current connection. */
-export function currentMcpMachineReadiness(
-  server: WorkspaceMcpServerMeta,
-  readiness: McpMachineReadiness | undefined
-): McpMachineReadiness | undefined {
-  return readiness && readiness.fingerprint === mcpConnectionFingerprint(server.connection)
-    ? readiness
-    : undefined;
 }
