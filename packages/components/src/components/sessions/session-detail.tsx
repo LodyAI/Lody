@@ -732,6 +732,9 @@ const detailStyles = stylex.create({
     overflow: 'hidden',
     position: 'relative',
     isolation: 'isolate',
+    // The isolated shell would otherwise rank below the window drag strip and
+    // swallow clicks on its tab bar; match the tab bar's drag-header layer.
+    zIndex: 20,
     backgroundColor: 'hsl(var(--background))',
     // Seam hairline: Chromium rounds a 0.5px border up to 1px, so scale a 1px line.
     '::after': {
