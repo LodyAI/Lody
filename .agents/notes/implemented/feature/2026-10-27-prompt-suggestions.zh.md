@@ -94,7 +94,7 @@ Core 0.3.0 在干净的独立 adapter 克隆中使用 `npm ci` 验证：Codex �
 
 - [Core 契约与协商](../../../../packages/acp-extension-core/README.zh.md#下一条提示建议)。
 - [Codex 事件 schema](../../../../packages/acp-extension-codex/src/app-server/v2/ThreadPredictionUpdatedNotification.ts)、[结果 schema](../../../../packages/acp-extension-codex/src/app-server/v2/ThreadPredictionResult.ts)及[映射](../../../../packages/acp-extension-codex/src/CodexEventHandler.ts)。
-- [Claude 映射与原生选项](../../../../packages/acp-extension-claude/src/acp-agent.ts)，锁定 SDK 0.3.293：建议在 result 后发送，设置、plan mode、首轮、错误和额度均可能抑制生成。
+- [Claude 映射与原生选项](../../../../packages/acp-extension-claude/src/v1/acp-agent.ts)，锁定 SDK 0.3.293：建议在 result 后发送，设置、plan mode、首轮、错误和额度均可能抑制生成。
 
 使用助手文本会污染历史；强制来源 turn 与 Claude 缺失原生字段冲突；折叠空结果与失败
 会丢失 Codex 语义。用户选择宽松参考性交付，不继续调查 Claude 的跨轮来源关联。
