@@ -123,7 +123,11 @@ import { createWorktreeScriptHistoryRecorder } from './worktree/worktree-script-
 import { createSessionBackend } from './session-backend';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
-import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import {
+  localProjectsLegacy,
+  type LocalProjectWorktreeBase,
+} from '@lody/shared/node/local-project';
+import { describeLocalWorktreeBaseRefresh } from './worktree/local-worktree-base-notice';
 import { ensureDefaultSessionWorkdir, Session } from './session';
 import {
   calculateAutomaticSessionSandboxLimits,
@@ -947,6 +951,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       });
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const publishAcpStep = (step: 'spawn' | 'initialize' | 'new-session') => {
+        if (step === 'new-session' && requestedResumeSessionId) {
+          config.onPresencePhase?.('resuming', 'Resuming agent session');
+          return;
+        }
         const detail =
           step === 'spawn'
             ? 'Starting agent process'
@@ -1599,6 +1607,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         logger: this.logger,
       });
       if (!worktreeManager.hasWorktree(config.parentSessionId)) {
+        config.onPresencePhase?.('git-clone', 'Preparing worktree');
         this.logger.debug(
           `[${config.sessionId}] Shared local parent worktree missing for ${config.parentSessionId}; creating it now`
         );
@@ -1637,6 +1646,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           sharedBaseRef,
           parentMeta?.branchName?.trim() || undefined
         );
+        if (sharedWorktree.localBase) {
+          if (sharedWorktree.localBase.baseRef !== sharedBaseRef) {
+            await parentSessionDoc.setBaseBranch(sharedWorktree.localBase.baseRef);
+            await this.workspaceDocument.persistPendingChanges('session-local-base-ref');
+          }
+          this.reportLocalWorktreeBase(config.sessionId!, sharedWorktree.localBase);
+        }
         await parentSessionDoc.setBranchName(sharedWorktree.branch);
         await parentSessionDoc.setIsWorktree(true);
         return sharedWorktree.hostPath;
@@ -1664,6 +1680,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       logger: this.logger,
     });
     if (!worktreeManager.hasWorktree(config.parentSessionId)) {
+      config.onPresencePhase?.('git-clone', 'Cloning repository');
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
       );
@@ -1685,6 +1702,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
     const parentWorktreePath = worktreeManager.getWorktreeHostPath(config.parentSessionId);
     return parentWorktreePath;
+  }
+
+  /** Records the conversation notice for a fresh local worktree whose base differs. */
+  private reportLocalWorktreeBase(sessionId: SessionId, localBase: LocalProjectWorktreeBase): void {
+    const notice = describeLocalWorktreeBaseRefresh(localBase.refresh);
+    if (notice) this.emit('onAgentWarning', sessionId, notice);
   }
 
   private resolveLocalWorktreeSource(
@@ -1821,6 +1844,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (config.projectRun) {
       const prepared = await materializeProjectGroup({
         onProgress: (detail) => config.onPresencePhase?.('git-clone', detail),
+        onAgentWarning: (warning) => this.emit('onAgentWarning', config.sessionId!, warning),
         sessionId: config.parentSessionId ?? config.sessionId!,
         machineId: this.machineId,
         workspaceDocument: this.workspaceDocument,
@@ -1892,6 +1916,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         `[${config.sessionId}] Preparing worktree (repoId=${worktreeTarget.managerConfig.repoId} sessionId=${config.sessionId}) in host`
       );
       const worktreeAlreadyExisted = worktreeManager.hasWorktree(config.sessionId!);
+      if (!worktreeAlreadyExisted) {
+        config.onPresencePhase?.(
+          'git-clone',
+          worktreeTarget.managerConfig.source?.kind === 'github' || Boolean(config.githubRepo)
+            ? 'Cloning repository'
+            : 'Preparing worktree'
+        );
+      }
       const worktreeInfo = await worktreeManager.createWorktree(
         config.sessionId!,
         config.branch,
@@ -1906,7 +1938,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);
         await sessionDoc.setIsWorktree(true);
+        if (worktreeInfo.localBase && worktreeInfo.localBase.baseRef !== config.branch)
+          await sessionDoc.setBaseBranch(worktreeInfo.localBase.baseRef);
       }
+      if (worktreeInfo.localBase)
+        this.reportLocalWorktreeBase(config.sessionId!, worktreeInfo.localBase);
       workdir = worktreeInfo.hostPath;
       this.logger.debug(`[${config.sessionId}] Using worktree as workdir: ${workdir}`);
       this.logger.debug(
@@ -1940,6 +1976,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             // Only a script that actually starts makes this start unsafe to repeat.
             onStart: async (event) => {
               this.reportStartStage(config, 'worktree-setup');
+              config.onPresencePhase?.('git-clone', 'Running worktree setup');
               await setupHistory.onStart?.(event);
             },
             onStepStart: (event) => setupHistory.onStepStart?.(event),

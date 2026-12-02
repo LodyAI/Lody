@@ -2,6 +2,7 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import { ContextCopyFixture } from '../support/fixtures/context-copy-fixture.js';
 import { ContextCopyPage } from '../support/pages/context-copy-page.js';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 
 type ContextCopyJourney = {
   fixture: ContextCopyFixture;
@@ -22,7 +23,7 @@ Given('用户已在隔离桌面配置上下文复制用的确定性 Agent', asyn
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new ContextCopyFixture(
-    `${this.artifacts.scenarioDir}/context-copy-scripted-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'context-copy-scripted-acp.ndjson')
   );
   const page = new ContextCopyPage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

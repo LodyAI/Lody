@@ -64,8 +64,8 @@ catalogs:
       specifier: 0.6.0
       version: 0.6.0
     '@loro-dev/roost':
-      specifier: 0.3.2
-      version: 0.3.2
+      specifier: 0.4.0
+      version: 0.4.0
     '@loro-dev/streams-client':
       specifier: 0.17.1
       version: 0.17.1
@@ -176,6 +176,7 @@ overrides:
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
   '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
   '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.1
+  '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
   loro-repo>@loro-dev/flock-wasm: ^0.5.0
   loro-repo>@loro-dev/streams-crdt: 0.26.2
   '@loro-dev/sqlite-riverrun>better-sqlite3': 13.0.3
@@ -363,7 +364,7 @@ importers:
         version: 0.5.0
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.3.2(effect@4.0.2)
+        version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
         version: 0.17.1(effect@4.0.2)
@@ -1457,7 +1458,7 @@ importers:
         version: 0.5.0
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.3.2(effect@4.0.2)
+        version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
         version: 0.17.1(effect@4.0.2)
@@ -4677,21 +4678,12 @@ packages:
     resolution: {integrity: sha512-UWe66WQDSdX0ZkNhBEDVYVFS/ZfTHbPwczgNnp8m32bKSDHTMOGWHRm8uHcfh2OVZgtpi+NHJOp6r6x9KfBPdA==}
     engines: {node: '>=22.14.0'}
 
-  '@loro-dev/roost@0.3.2':
-    resolution: {integrity: sha512-uRFPkyiu0b/eyj/3gehTSqjY1RY5jivB0QUBa02Zu9VE2xivVBlNJ0QvilzuSwygtgHwW68G/lw3wQNklBNcog==}
+  '@loro-dev/roost@0.4.0':
+    resolution: {integrity: sha512-ZbUuUKMw1CKKN80fTX+10aiAqnWBYz48LC2qd2WvMt+6sNi+DJn0VNQZrIucJWKWhcL5lWw+u4xjrPU1rqQMyA==}
 
   '@loro-dev/sqlite-riverrun@0.3.0':
     resolution: {integrity: sha512-UGolSlUDMfaRSGzhvwFmqC5HnM5Vs9mGEA8d6xyAB/pO9La+HPDhUCYdQ/wO2XJZVxiNVglIdT5W5iHO+FTr5Q==}
     engines: {node: '>=22'}
-
-  '@loro-dev/streams-client@0.16.0':
-    resolution: {integrity: sha512-+NWjig5iZ0FamC6dtdVwHUy0cr1VZZVvj6xWR98yCKjrBNk5mL1Q/SgzJo1FKhpwpDy0LkdLVXUwshg6H8ZsAA==}
-    engines: {node: '>=18'}
-    peerDependencies:
-      effect: 4.0.2
-    peerDependenciesMeta:
-      effect:
-        optional: true
 
   '@loro-dev/streams-client@0.17.1':
     resolution: {integrity: sha512-uZqEDwm54pbW5uQiYOf3V21vVP2Bc36tAPG4WpKbo+XWQ0+KkCtNS0SVdLsOEvzxeRlieVVMIKaebiCLFueupQ==}
@@ -17289,9 +17281,9 @@ snapshots:
       '@loro-dev/roost-node-win32-arm64-msvc': 0.4.0
       '@loro-dev/roost-node-win32-x64-msvc': 0.4.0
 
-  '@loro-dev/roost@0.3.2(effect@4.0.2)':
+  '@loro-dev/roost@0.4.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.16.0(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.1(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -17301,10 +17293,6 @@ snapshots:
     dependencies:
       better-sqlite3: 13.0.3
       loro-crdt: 1.19.1
-
-  '@loro-dev/streams-client@0.16.0(effect@4.0.2)':
-    optionalDependencies:
-      effect: 4.0.2
 
   '@loro-dev/streams-client@0.17.1(effect@4.0.2)':
     optionalDependencies:

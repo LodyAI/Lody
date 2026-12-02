@@ -115,6 +115,7 @@ function createFixture(
   let activeTurnId: string | undefined;
   let steerDisposition: SessionSteerResponse['disposition'] = 'applied';
   const steered: Array<{ expectedTurnId: string; userTurnId: string; prompt?: string }> = [];
+  const steeredInputConfigs: SessionTurnInputConfig[] = [];
   const machine: MachineMeta = {
     id: machineId,
     name: 'Synthetic machine',
@@ -225,6 +226,7 @@ function createFixture(
           userTurnId: input.userTurnId,
           prompt: input.inputConfig.prompt,
         });
+        steeredInputConfigs.push(input.inputConfig);
         return {
           type: 'session/steer_response',
           sessionId: input.sessionId,
@@ -332,6 +334,7 @@ function createFixture(
     metadata,
     dispatched,
     steered,
+    steeredInputConfigs,
     setActiveTurn: (turnId: string | undefined) => {
       activeTurnId = turnId;
     },
@@ -2019,6 +2022,43 @@ describe('agent chat to a busy target', () => {
 
     expect(fixture.steered).toEqual([]);
     expect(fixture.dispatched.map((entry) => entry.id)).toEqual([userTurnId]);
+  });
+
+  it('omits inherited run selectors on unconfigured steers while keeping them in persisted history', async () => {
+    const fixture = createFixture('codex');
+    fixture.setCapability(createModelCapability(), true);
+    await fixture.seedChat({
+      ...inputConfig,
+      modelId: 'model-a',
+      modeId: 'agent-auto-review',
+      configOptionValues: { reasoning_effort: 'high' },
+    });
+    fixture.setActiveTurn('assistant:earlier-turn');
+
+    const result = await fixture.run('chat', {}, userTurnId, true);
+
+    expect(result).toHaveProperty('delivery', 'steered');
+    expect(fixture.steeredInputConfigs).toHaveLength(1);
+    expect(fixture.steeredInputConfigs[0]?.modelId).toBeUndefined();
+    expect(fixture.steeredInputConfigs[0]?.modeId).toBeUndefined();
+    expect(fixture.steeredInputConfigs[0]?.configOptionValues).toBeUndefined();
+    const persisted = (await fixture.history()).find((entry) => entry.id === userTurnId);
+    expect(persisted?.inputConfig).toMatchObject({
+      modelId: 'model-a',
+      modeId: 'agent-auto-review',
+      configOptionValues: { reasoning_effort: 'high' },
+    });
+  });
+
+  it('preserves explicit run overrides on the steer offer so active-turn mismatch checks still apply', async () => {
+    const fixture = createFixture('codex');
+    fixture.setCapability(createModelCapability(), true);
+    await fixture.seedChat({ ...inputConfig, modelId: 'model-a', modeId: 'agent-auto-review' });
+    fixture.setActiveTurn('assistant:earlier-turn');
+
+    await fixture.run('chat', { modelId: 'model-b' }, userTurnId, true);
+
+    expect(fixture.steeredInputConfigs[0]?.modelId).toBe('model-b');
   });
 });
 

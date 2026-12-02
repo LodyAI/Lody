@@ -1,5 +1,6 @@
 import {
   BrowserWindow,
+  shell,
   type BrowserWindowConstructorOptions,
   type HandlerDetails,
   type WindowOpenHandlerResponse
@@ -9,6 +10,8 @@ import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import { adoptAuxiliaryReloadPath, createMainWindow, focusMainWindow } from './window'
 import { getTodayWindowPath, type TodayWindowTarget } from './today-window-target'
 import { isLocalPlatform } from './platform'
+import { allowsTodayEmbedFrameNavigation } from './embed-frames-core'
+import { normalizeExternalHttpUrl } from './utils'
 import { createTodayWindowLifecycle } from './today-window-lifecycle'
 import { getTodayWindowConstructorOptions, trackTodayWindowBounds } from './window-persistence'
 import {
@@ -161,9 +164,15 @@ export function allowTodayCompanion(
       markCompanionWindow(window, owner)
       const blockNavigation = (event: { preventDefault(): void }) => event.preventDefault()
       window.webContents.on('will-navigate', blockNavigation)
-      window.webContents.on('will-frame-navigate', blockNavigation)
+      window.webContents.on('will-frame-navigate', (event) => {
+        if (!allowsTodayEmbedFrameNavigation(event)) event.preventDefault()
+      })
       window.webContents.on('will-redirect', blockNavigation)
-      window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      window.webContents.setWindowOpenHandler((details) => {
+        const externalUrl = normalizeExternalHttpUrl(details.url)
+        if (externalUrl) void shell.openExternal(externalUrl)
+        return { action: 'deny' }
+      })
 
       const ownerContents = owner.webContents
       const fallback = () => {

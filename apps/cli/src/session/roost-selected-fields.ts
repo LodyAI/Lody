@@ -1,6 +1,7 @@
 import type { FieldSelector, Path, RoostNodeStream, ContentOp } from '@loro-dev/roost-node';
 import {
   applicationJsonText,
+  isPrimarySegmentId,
   toApplicationJson,
   type NodeLodyHistory,
 } from '@loro-dev/roost/lody-history';
@@ -349,7 +350,7 @@ export async function readRoostSelectedEntries(
     );
     const content = await selectedValue(host, member.turnId, { path: [key('content')] }, shape);
     segments.push({ ...member, content, sealed: false });
-    if (member.segmentId === 'primary') primaries.set(member.businessId, { member, content });
+    if (isPrimarySegmentId(member.segmentId)) primaries.set(member.businessId, { member, content });
   }
   const entries = projectRoostSegments(segments) as SessionEntry[];
   for (let index = 0; index < entries.length; index++) {
@@ -357,13 +358,10 @@ export async function readRoostSelectedEntries(
       primary = primaries.get(entry.id);
     if (!primary) continue;
     const primaryId = Buffer.from(primary.member.turnId).toString('hex');
-    const state = await history.lookupMember({
-      kind: 'message',
-      businessId: entry.id,
-      segmentId: `state:${primaryId}`,
-    });
+    const states = await history.listStateSegments(primary.member.turnId);
+    const state = states.at(-1);
     if (!state) continue;
-    await validateIdentity(host, state.turnId, entry.id, `state:${primaryId}`);
+    await validateIdentity(host, state.turnId, entry.id, state.segmentId);
     const stateShape = shape === roostTranscriptShape ? fullTextShape(shape) : shape;
     const baseline =
       shape === roostTranscriptShape

@@ -3442,9 +3442,89 @@ async function resolveAgentConfigForCreate(args: {
   if (defaultConfig) {
     return defaultConfig;
   }
-  throw new Error(
-    `Multiple agent configs are available on machine ${args.machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+  throw new AgentConfigAmbiguousError(
+    args.machineId,
+    configs,
+    rankAgentConfigCandidates(
+      configs,
+      args.machineId,
+      await listSessionMetasForWorkspace(args.manager).catch(() => [])
+    )
   );
+}
+
+/** One ambiguous candidate with what tells it apart from same-named configs. */
+export type AgentConfigCandidate = {
+  id: string;
+  name: string;
+  description?: string;
+  brand?: string;
+  model?: string;
+  /** Last message of a Session on this machine where this config produced a reply. */
+  lastRanAt?: string;
+};
+
+const AGENT_CONFIG_DESCRIPTION_CHARS = 80;
+
+/**
+ * Candidates most recently run on the machine first: a Session there whose assistant
+ * replied (`lastModel` set) shows the config was launchable, unlike a configured but
+ * signed-out one. Unused configs follow in name order.
+ */
+export function rankAgentConfigCandidates(
+  configs: readonly AgentConfigMeta[],
+  machineId: MachineId,
+  sessions: readonly SessionMeta[]
+): AgentConfigCandidate[] {
+  const latest = new Map<string, SessionMeta>();
+  for (const session of sessions) {
+    if (session.machineId !== machineId || !session.agentConfigId || !session.lastModel) continue;
+    const known = latest.get(session.agentConfigId);
+    if (!known || (session.lastMessageAt ?? 0) > (known.lastMessageAt ?? 0))
+      latest.set(session.agentConfigId, session);
+  }
+  return configs
+    .map((config) => {
+      const session = latest.get(config.id);
+      const description = config.description?.trim();
+      const model =
+        session?.lastModel?.name ?? session?.lastModel?.modelId ?? config.sessionDefaults?.modelId;
+      return {
+        ranAt: session?.lastMessageAt ?? 0,
+        candidate: {
+          id: config.id,
+          name: config.name,
+          ...(description
+            ? {
+                description: Array.from(description)
+                  .slice(0, AGENT_CONFIG_DESCRIPTION_CHARS)
+                  .join(''),
+              }
+            : {}),
+          ...(config.brandId ? { brand: config.brandId } : {}),
+          ...(model ? { model } : {}),
+          ...(session?.lastMessageAt
+            ? { lastRanAt: new Date(session.lastMessageAt).toISOString() }
+            : {}),
+        },
+      };
+    })
+    .sort((left, right) => right.ranAt - left.ranAt)
+    .map(({ candidate }) => candidate);
+}
+
+/** Several configs fit and none was chosen; never resolved by guessing. */
+export class AgentConfigAmbiguousError extends Error {
+  constructor(
+    readonly machineId: MachineId,
+    configs: AgentConfigMeta[],
+    readonly candidates: readonly AgentConfigCandidate[]
+  ) {
+    super(
+      `Multiple agent configs are available on machine ${machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+    );
+    this.name = 'AgentConfigAmbiguousError';
+  }
 }
 
 async function assertGitHubRepoAccess(args: {
@@ -4752,15 +4832,17 @@ export async function sendSessionChatResult(
     dispatchConfig.mcpServerIds !== undefined
       ? [...dispatchConfig.mcpServerIds]
       : (resolveSessionConversationConfig(historyForDefaults).mcpServerIds ?? []);
+  const hasExplicitRunConfigOverride = Boolean(
+    dispatchConfig.modeId ||
+    dispatchConfig.modelId ||
+    dispatchConfig.configOptionValues ||
+    dispatchConfig.runConfig
+  );
   // An unconfigured follow-up retains the target's selected Role, never the sender's.
   // Explicit execution changes clear it rather than claiming an unchanged preset.
-  const roleSelection =
-    !dispatchConfig.modeId &&
-    !dispatchConfig.modelId &&
-    !dispatchConfig.configOptionValues &&
-    !dispatchConfig.runConfig
-      ? resolveSessionConversationConfig(historyForDefaults)
-      : undefined;
+  const roleSelection = !hasExplicitRunConfigOverride
+    ? resolveSessionConversationConfig(historyForDefaults)
+    : undefined;
   const attachments =
     input?.attachments ??
     (await prepareSessionInputAttachments({
@@ -4851,11 +4933,23 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const steerInputConfig =
+    userTurn.inputConfig && !hasExplicitRunConfigOverride
+      ? (() => {
+          const {
+            modelId: _inheritedModelId,
+            modeId: _inheritedModeId,
+            configOptionValues: _inheritedConfigOptionValues,
+            ...rest
+          } = userTurn.inputConfig;
+          return rest;
+        })()
+      : userTurn.inputConfig;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
     userTurn.existingStatus === undefined &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4863,7 +4957,7 @@ export async function sendSessionChatResult(
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const inputConfig = userTurn.inputConfig;
+    const inputConfig = steerInputConfig;
     const setupTimeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
         accepting = false;
@@ -4929,7 +5023,7 @@ export async function sendSessionChatResult(
     userTurn.existingStatus === undefined &&
     !remoteMachine &&
     localHost &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4939,7 +5033,7 @@ export async function sendSessionChatResult(
       userTurnId,
       userId: requesterUserId,
       timestamp: userTurn.timestamp,
-      inputConfig: userTurn.inputConfig,
+      inputConfig: steerInputConfig,
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  MessageContentSchema,
   normalizeSessionTurnInputConfig,
   SessionHistoryInputConfigSchema,
   LocalSessionControlResponseSchema,
@@ -798,5 +799,41 @@ describe('session-image thumbnail path', () => {
     expect(
       parseSessionImageThumbnailOptions(new URLSearchParams({ width: '180', height: '' }))
     ).toEqual({ width: 180, height: 180, fit: 'scale-down', quality: 85 });
+  });
+});
+
+describe('operation_progress message schema', () => {
+  it.each(['session_create', 'session_create_many', 'session_chat', 'session_chat_many'] as const)(
+    'accepts operationKind %s',
+    (operationKind) => {
+      const parsed = MessageContentSchema.safeParse({
+        type: 'operation_progress',
+        operationId: 'op-1',
+        operationKind,
+        items: [
+          {
+            target: { sessionId: 'session-1', userTurnId: 'turn-1' },
+            label: 'Follow up',
+            status: 'running',
+          },
+        ],
+      });
+      expect(parsed.success).toBe(true);
+    }
+  );
+
+  it('rejects unknown operationKind values', () => {
+    const parsed = MessageContentSchema.safeParse({
+      type: 'operation_progress',
+      operationId: 'op-1',
+      operationKind: 'session_unknown',
+      items: [
+        {
+          target: { sessionId: 'session-1', userTurnId: 'turn-1' },
+          status: 'running',
+        },
+      ],
+    });
+    expect(parsed.success).toBe(false);
   });
 });

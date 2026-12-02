@@ -188,10 +188,10 @@ it('external text change supersedes cached visibility and body selection', async
   });
   await assertOwnerInspection(fixture);
   const peer = await nativeFixture(fixture.doc.sessionId);
-  const original = NodeLodyHistory.prototype.readActiveBranchMessages;
+  const original = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
   let injected = false;
   const selected = vi
-    .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+    .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
     .mockImplementation(async function (...args) {
       if (!injected) {
         injected = true;
@@ -374,39 +374,42 @@ it('serves certified goals and replay when the unrelated field index is unavaila
 
 it.each(
   (['replay', 'fold'] as const).flatMap((operation) =>
-    (['page', 'first-body', 'last-body'] as const).map((pauseAt) => ({ operation, pauseAt }))
+    (['first-page', 'second-page'] as const).map((pauseAt) => ({ operation, pauseAt }))
   )
 )(
   'stops $operation after the pending $pauseAt read settles on close and drains accepted writes',
   async ({ operation, pauseAt }) => {
     const fixture = await nativeFixture();
-    const entries = [nativeUser('close-user'), nativeAssistant('close-assistant')];
+    const entries =
+      pauseAt === 'second-page'
+        ? Array.from({ length: 42 }, (_, index) =>
+            index % 2 === 0 ? nativeUser(`close-user-${index}`) : nativeAssistant(`close-a-${index}`)
+          )
+        : [nativeUser('close-user'), nativeAssistant('close-assistant')];
     for (const entry of entries) await fixture.backend.appendHistoryTurn(entry);
     const original = await fixture.backend.readHistory();
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const closingStarted = Promise.withResolvers<void>();
-    const members = NodeLodyHistory.prototype.readActiveBranchMembers;
-    const messages = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const members = NodeLodyHistory.prototype.readVisiblePrimaryPage;
     let paused = false;
+    let pageCalls = 0;
     const pause = async () => {
       if (paused) return;
       paused = true;
       entered.resolve();
       await release.promise;
     };
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMembers').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockImplementation(
       async function (...args) {
         const page = await members.apply(this, args);
-        if (pauseAt === 'page' && args[1]?.from === 0) await pause();
-        return page;
-      }
-    );
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
-      async function (...args) {
-        const page = await messages.apply(this, args);
-        const target = pauseAt === 'first-body' ? entries[0]!.id : entries[1]!.id;
-        if (pauseAt !== 'page' && args[1].includes(target)) await pause();
+        pageCalls += 1;
+        if (
+          (pauseAt === 'first-page' && pageCalls === 1) ||
+          (pauseAt === 'second-page' && pageCalls === 2)
+        ) {
+          await pause();
+        }
         return page;
       }
     );
@@ -448,8 +451,9 @@ it.each(
         status: 'failed',
         error: new Error('Roost session backend is disposed'),
       });
-      if (operation === 'fold')
-        expect(visited).toEqual(pauseAt === 'last-body' ? [entries[0]!.id] : []);
+      if (operation === 'fold') {
+        expect(visited.length).toBe(pauseAt === 'second-page' ? 40 : 0);
+      }
       await write;
       await closing;
       expect(closed).toBe(true);
@@ -477,12 +481,13 @@ it('reuses unchanged transcript visibility while recalculating a written tail', 
     items: [{ type: 'text', text: ' ' }],
   });
   const before = await fixture.backend.readHistoryQuery({ transcriptVisibility: true });
-  const original = NodeLodyHistory.prototype.lookupMember;
-  vi.spyOn(NodeLodyHistory.prototype, 'lookupMember').mockImplementation(function (identity) {
-    if (identity.businessId === 'visibility-prefix')
-      throw new Error('Unchanged visibility unavailable');
-    return original.call(this, identity);
-  });
+  const original = NodeLodyHistory.prototype.readVisibleByBusinessId;
+  vi.spyOn(NodeLodyHistory.prototype, 'readVisibleByBusinessId').mockImplementation(
+    function (businessId) {
+      if (businessId === 'visibility-prefix') throw new Error('Unchanged visibility unavailable');
+      return original.call(this, businessId);
+    }
+  );
   await fixture.backend.applyAgentBatch({
     targetAssistantEntryId: 'visibility-live',
     contents: [{ type: 'text', text: 'now visible' }],
@@ -527,15 +532,15 @@ it('retains state overlays while reusing the field projection after membership c
   const before = await fixture.backend.readHistory();
   await fixture.backend.readHistoryQuery();
   await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'membership-3' });
-  const rediscovery = vi
-    .spyOn(RoostDispatchIndex.prototype, 'rebuild')
-    .mockRejectedValue(new Error('Repeated field discovery unavailable'));
   const rows = await readSessionHistoryMetadata(fixture.backend.history);
   expect(rows.map((row) => row.id)).toEqual(
     before.filter((row) => row.id !== 'membership-3').map((row) => row.id)
   );
   expect(rows[0]).toMatchObject({ id: 'retained-status', status: 'handled' });
   expect(rows[1]).toMatchObject({ id: 'retained-finish', finished: true, endedAt: 84 });
+  const rediscovery = vi
+    .spyOn(RoostDispatchIndex.prototype, 'rebuild')
+    .mockRejectedValue(new Error('Repeated field discovery unavailable'));
   expect(await fixture.backend.readDispatchHistory(['retained-status'])).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ id: 'retained-status', status: 'handled' }),
@@ -582,8 +587,8 @@ it('rediscovers fields after an external write interrupts structural projection 
     }
   );
   await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'rebase-remove' });
-  expect(injected).toBe(true);
   const rows = await readSessionHistoryMetadata(fixture.backend.history);
+  expect(injected).toBe(true);
   expect(rows.map((row) => row.id)).toEqual(['rebase-user', 'rebase-output']);
   expect(rows[0]).toMatchObject({ status: 'handled' });
   expect(await fixture.backend.readHistory()).toEqual(await peer.backend.readHistory());
@@ -688,31 +693,29 @@ it('retries a fallback range when a foreign append changes the page count', asyn
   const peer = await nativeFixture(fixture.doc.sessionId);
   await fixture.backend.flushLocalWrites();
   await peer.backend.flushLocalWrites();
-  const read = NodeLodyHistory.prototype.readActiveBranchPage;
+  const read = NodeLodyHistory.prototype.readVisiblePrimaries;
   let injected = false;
   vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockResolvedValueOnce(undefined);
-  vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockImplementation(
-    async function (viewId, input) {
-      if (!injected && input?.from === 0) {
-        injected = true;
-        await peer.backend.appendHistoryTurn(nativeUser('p2-foreign-append'));
-      }
-      return read.call(this, viewId, input);
+  vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockImplementation(async function () {
+    if (!injected) {
+      injected = true;
+      await peer.backend.appendHistoryTurn(nativeUser('p2-foreign-append'));
     }
-  );
+    return read.call(this);
+  });
   const result = await fixture.backend.history.readRange(0, 1);
   expect(injected).toBe(true);
   expect(result[0]).toMatchObject({ state: 'ready', turn: { id: 'p2-range-0' } });
 });
 
-it('uses body-page cursors in member pages before and after sparse membership changes', async () => {
+it('pages visible primary cursors consistently before and after sparse supersession changes', async () => {
   const fixture = await nativeFixture();
   for (let i = 0; i < 48; i++)
     await fixture.backend.appendHistoryTurn(nativeUser(`p2-cursor-${i}`));
   let owner: NodeLodyHistory | undefined;
-  const read = NodeLodyHistory.prototype.readActiveBranchMembers;
+  const read = NodeLodyHistory.prototype.readVisiblePrimaryPage;
   const hook = vi
-    .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMembers')
+    .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
     .mockImplementation(function (...args) {
       owner = this;
       return read.apply(this, args);
@@ -723,25 +726,14 @@ it('uses body-page cursors in member pages before and after sparse membership ch
   for (const sparse of [false, true]) {
     if (sparse)
       await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'p2-cursor-17' });
-    const latest = await owner.readActiveBranchPage(fixture.doc.sessionId, {
-      latest: true,
+    const latest = await owner.readVisiblePrimaryPage({ latest: true, limit: 7 });
+    expect(latest.oldestTurnId).toBeDefined();
+    expect(latest.hasMore).toBe(true);
+    const older = await owner.readVisiblePrimaryPage({
+      before: latest.oldestTurnId!,
       limit: 7,
     });
-    expect(latest.cursor).toBeDefined();
-    const bodies = await owner.readActiveBranchPage(fixture.doc.sessionId, {
-      before: latest.cursor!,
-      limit: 7,
-    });
-    const fields = await owner.readActiveBranchMembers(fixture.doc.sessionId, {
-      before: latest.cursor!,
-      limit: 7,
-    });
-    expect(fields.startPosition).toBe(bodies.startPosition);
-    expect(fields.totalCount).toBe(bodies.totalCount);
-    expect(
-      fields.members.map((m) => [m.businessId, m.segmentId, Buffer.from(m.turnId).toString('hex')])
-    ).toEqual(
-      bodies.messages.map((m) => [m.businessId, m.segmentId, Buffer.from(m.turnId).toString('hex')])
-    );
+    expect(older.entries).toHaveLength(7);
+    expect(older.entries.every((item) => item.primary.businessId !== 'p2-cursor-17')).toBe(true);
   }
 });

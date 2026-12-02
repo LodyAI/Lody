@@ -278,7 +278,18 @@ export class AutomationSessionActionsLegacy {
         return { state: 'blocked', reason: 'pending_work_input_unavailable' };
       const rows = work
         ? []
-        : await backend.readHistoryDirectory(0, await backend.readHistoryCount());
+        : backend.history.readLatestDirectoryPage && backend.history.readOlderDirectoryPage
+          ? await (async () => {
+              const collected: import('@lody/shared/session-data').SessionDirectoryRow[][] = [];
+              let page = await backend.history.readLatestDirectoryPage!(100);
+              collected.push([...page.rows]);
+              while (page.hasMoreOlder && page.cursor) {
+                page = await backend.history.readOlderDirectoryPage!(page.cursor, 100);
+                collected.push([...page.rows]);
+              }
+              return collected.reverse().flat();
+            })()
+          : await backend.readHistoryDirectory(0, await backend.readHistoryCount());
       const defaults =
         original?.state === 'ready'
           ? normalizeSessionTurnInputConfig(original.turn.inputConfig)

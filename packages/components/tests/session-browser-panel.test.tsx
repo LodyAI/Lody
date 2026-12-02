@@ -29,19 +29,28 @@ import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { writeTextToClipboard } from '../src/lib/clipboard';
 import {
   clearSessionBrowserResumeState,
+  nextBackgroundBrowserExpiryDelay,
+  reconcileBackgroundBrowserSessions,
   rememberSessionBrowserResumeState,
   rememberSessionRemotePreview,
+  removeBackgroundBrowserSession,
 } from '../src/components/sessions/session-browser-resume-state';
 
 const publicBrowserSurfaceRender = vi.hoisted(() => vi.fn());
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (_key: string, fallback?: string, values?: Record<string, string>) =>
-      (fallback ?? _key).replace(
+    t: (
+      _key: string,
+      fallback?: string | { defaultValue?: string },
+      values?: Record<string, string>
+    ) => {
+      const template = typeof fallback === 'string' ? fallback : (fallback?.defaultValue ?? _key);
+      return template.replace(
         /\{\{(\w+)\}\}/g,
         (placeholder, key: string) => values?.[key] ?? placeholder
-      ),
+      );
+    },
   }),
 }));
 
@@ -1331,5 +1340,146 @@ describe('SessionBrowserPanel controller', () => {
 
     expect(rendered.querySelector('[data-testid="browser-disconnect-button"]')).not.toBeNull();
     expect(rendered.querySelector('[data-testid="browser-disconnect-button-menu"]')).toBeNull();
+  });
+
+  it('allows a team member who did not initiate the session to view and restore a remote preview', async () => {
+    const expiredConnection: PreviewConnection = {
+      ...remoteConnection,
+      status: 'closed',
+      closedReason: 'idle_timeout',
+      publicUrl: undefined,
+    };
+    const testRuntime = createRuntime({
+      plane: 'cloud',
+      preview: { connection: expiredConnection },
+    });
+    const store = createStore();
+    store.set(userAtom, { id: 'teammate-2', name: 'Teammate', email: 'teammate@example.com' });
+    store.set(runtimeAtom, testRuntime.runtime);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <SessionBrowserPanel session={session} />
+        </Provider>
+      );
+      await flushMicrotasks();
+    });
+
+    expect(container.textContent).not.toContain('Only the session owner can restore this preview.');
+    const restoreButton = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Restore preview')
+    ) as HTMLButtonElement | undefined;
+    expect(restoreButton).toBeDefined();
+    expect(restoreButton?.disabled).toBe(false);
+
+    await act(async () => {
+      restoreButton?.click();
+      await flushMicrotasks();
+    });
+
+    expect(testRuntime.requestSessionPreviewCreate).toHaveBeenCalledWith(
+      session.machineId,
+      session.id,
+      'teammate-2',
+      expect.objectContaining({ host: '127.0.0.1', port: 5173 }),
+      expect.objectContaining({ confirmedByUserId: 'teammate-2' }),
+      { restart: true }
+    );
+    expect(container.querySelector('[data-testid="managed-preview"]')).not.toBeNull();
+  });
+
+  it('keeps preview recovery disabled for an encrypted workspace read-only guest', async () => {
+    const expiredConnection: PreviewConnection = {
+      ...remoteConnection,
+      status: 'closed',
+      closedReason: 'idle_timeout',
+      publicUrl: undefined,
+    };
+    const testRuntime = createRuntime({
+      plane: 'cloud',
+      preview: { connection: expiredConnection },
+    });
+    Object.assign(testRuntime.runtime, {
+      contentMode: 'e2ee',
+      protectedCodeCollabRole: { get: () => 'read' as const, subscribe: () => () => {} },
+    });
+    const store = createStore();
+    store.set(userAtom, { id: 'guest-1', name: 'Guest', email: 'guest@example.com' });
+    store.set(runtimeAtom, testRuntime.runtime);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <SessionBrowserPanel session={session} />
+        </Provider>
+      );
+      await flushMicrotasks();
+    });
+
+    const restoreButton = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Restore preview')
+    ) as HTMLButtonElement | undefined;
+    expect(restoreButton?.disabled).toBe(true);
+    expect(container.textContent).toContain('cannot create, renew or revoke remote previews');
+  });
+
+  it('keeps background browser sessions in stable DOM order across conversation switches until TTL or explicit close', () => {
+    const ttlMs = 10 * 60 * 1000;
+    const makeSession = (id: string) => ({ id: id as SessionId });
+    let entries = reconcileBackgroundBrowserSessions([], makeSession('s1'), {
+      now: 1_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    entries = reconcileBackgroundBrowserSessions(entries, null, {
+      now: 2_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    expect(entries).toEqual([{ session: { id: 's1' }, parkedAt: 2_000, lastActiveAt: 1_000 }]);
+    expect(nextBackgroundBrowserExpiryDelay(entries, { now: 2_500, ttlMs })).toBe(ttlMs - 500);
+
+    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s2'), {
+      now: 3_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's2']);
+
+    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s1'), {
+      now: 4_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's2']);
+    expect(entries[0]?.parkedAt).toBeNull();
+    expect(entries[1]?.parkedAt).toBe(4_000);
+
+    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s3'), {
+      now: 5_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    entries = reconcileBackgroundBrowserSessions(entries, makeSession('s4'), {
+      now: 6_000,
+      maxEntries: 3,
+      ttlMs,
+    });
+    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3', 's4']);
+
+    entries = removeBackgroundBrowserSession(entries, 's4' as SessionId);
+    expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3']);
+
+    entries = reconcileBackgroundBrowserSessions(entries, null, {
+      now: 6_000 + ttlMs,
+      maxEntries: 3,
+      ttlMs,
+    });
+    expect(entries).toEqual([]);
   });
 });

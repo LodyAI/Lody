@@ -80,8 +80,9 @@ converted into a task in one step.
 
 ### Outline editing
 
-- A node's content is plain text (no bold, links or other inline formatting in v1) and can be indented, folded
-  and reordered. Shift+Enter inserts a line break inside the node.
+- A node's content is plain text (no bold or other inline formatting in v1; web addresses show as links, see
+  [Links and embeds](#links-and-embeds)) and can be indented, folded and reordered. Shift+Enter inserts a line
+  break inside the node.
 - Keys (my call, following Logseq / BlockSuite conventions):
   - Enter splits at the caret; on an empty node that is nested and has no next sibling it outdents, otherwise it
     creates a sibling.
@@ -125,6 +126,23 @@ converted into a task in one step.
   peer folding or unfolding a node does not change the view of someone already looking at the page until they
   fold or unfold that node themselves (user decision). Folding is not an undo step.
 - While an IME composition is active, Enter, Tab, Backspace and the `@` menu do not react.
+
+### Links and embeds
+
+User decision (2026-12-02), after Notion.
+
+- Links are recognized when a node is shown, never stored: an `http://`, `https://` or `www.` address in a node's
+  text is a link, ending at whitespace, a mention, a line break, or CJK / full-width punctuation, without trailing
+  sentence punctuation or an unmatched closing bracket. The stored text and every client that reads it stay
+  unchanged; attaching a link to other text is out of scope.
+- A link keeps no accent colour: grey text over a lighter grey underline, the same in a static row and in the
+  node being edited. A click on a static row's link opens it in the system browser instead of editing the row;
+  in the node being edited a click places the caret and `Mod`+click opens the link.
+- On desktop, a node whose whole text (ignoring surrounding spaces) is one YouTube video address or one X/Twitter
+  post address also shows the video or post under its text; the address stays a link above it. An address that
+  shares its node with other text is only a link. Embeds load once their row scrolls near the view, in every
+  workspace, from YouTube's no-cookie player and X's post frame; links inside them open in the system browser.
+  Mobile shows links only.
 
 ### Focus view
 
@@ -287,7 +305,15 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
     text uses the native text selection of edit mode (tap the text first).
   - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
     Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
-    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete).
+    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete; the buttons share
+    the width, so all of them fit a 360px screen).
+  - Multi-block selection is a mode entered only from Select in the node menu (or Select all); a long-press that
+    selects its node as the menu's target leaves the page as it is. In the mode every row shows its select control
+    and a tap on any row adds or removes it; the mode ends when the selection empties or on Cancel.
+  - Move to today and a drag into another day do not enter multi-block selection on touch: from the node menu the
+    node moves and a "Moved to today" toast confirms it (today may be off screen); from the batch bar the moved
+    nodes stay selected in today, still in the mode (user asked to fix these mobile issues; my decision). The
+    dragged card stays inside the screen.
 - **Inline mentions, calendar, member switching and Convert to task**:
   - A conversation mention flows inline and wraps naturally across lines with surrounding prose (never forced onto
     its own truncated line with orphaned punctuation); its leading status icon and Later countdown stay attached
@@ -366,7 +392,8 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 
 ## Out of scope
 
-- Inline formatting, images. Hiding or archiving done nodes; completing a parent does not touch its children.
+- Inline formatting, images, a link on text other than its address, embeds beyond YouTube and X, and embeds
+  on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
 - Moving to tomorrow or to a chosen date; a backlog area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
 - Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
@@ -394,3 +421,8 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `createTodayLinkedHistory`), `packages/components/src/components/today/editor/today-editor-controller.ts`;
   validated by `packages/shared/tests/today-outline.test.ts` and `packages/components/tests/today-editor.test.ts`
   ("Today move between days", "Today moves between days")
+- Links and embeds: `packages/components/src/components/today/today-links.ts` (recognition),
+  `today-links-view.tsx`, `editor/link-highlights.ts`; Electron frame policy and the YouTube referrer:
+  `apps/electron/src/main/embed-frames-core.ts`, `apps/electron/src/renderer/index.html` (`frame-src`).
+  Validated by `packages/components/tests/today-links.test.ts`, `packages/components/tests/today-editor.test.ts`
+  ("Today links and embeds") and `apps/electron/src/main/embed-frames.test.mjs`.

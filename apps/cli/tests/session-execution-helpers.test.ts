@@ -5,18 +5,22 @@ import { buildPrompt } from '../src/session/session-execution-helpers';
 import { TURN_BUDGETS } from '../src/session/turn-budgets';
 
 describe('session execution prompt helpers', () => {
-  it('requires command-specific help before executing Lody commands', () => {
-    const prompt = buildPrompt('inspect the UI');
-
-    expect(prompt).toBe(
-      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before executing a Lody command, you MUST call lody_help({command: TOOL_NAME}) and read its successful command-specific response. The index and short summaries do not replace full help. Read help before issuing the command, never in parallel with it. Reuse full help already in the current context; after compaction or loss, fetch it again. lody_help itself is exempt.'
+  it('states the help rule once, in the first turn of an ACP session', () => {
+    expect(
+      buildPrompt('inspect the UI', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toBe(
+      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create, lody_session_chat or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.'
     );
+    for (const gitRepository of [true, false])
+      expect(
+        buildPrompt('inspect the UI', undefined, undefined, undefined, { gitRepository })
+      ).toBe('inspect the UI');
   });
 
   describe('approved PR-link sentence', () => {
-    const tail = 'lody_help itself is exempt.';
+    const tail = 'add detail:"full" for the complete signature.';
     const build = (options: { gitRepository?: boolean; managedGhShim?: boolean }) =>
-      buildPrompt('fix it', undefined, undefined, undefined, options);
+      buildPrompt('fix it', undefined, undefined, undefined, { ...options, firstAcpTurn: true });
 
     it('excludes gh pr create, which already links, when the managed gh shim is on PATH', () => {
       expect(
@@ -37,7 +41,9 @@ describe('session execution prompt helpers', () => {
     it('adds no sentence when the working directory is not a git repository', () => {
       for (const managedGhShim of [true, false])
         expect(build({ gitRepository: false, managedGhShim })).not.toContain('pr_link');
-      expect(buildPrompt('fix it')).not.toContain('pr_link');
+      expect(
+        buildPrompt('fix it', undefined, undefined, undefined, { firstAcpTurn: true })
+      ).not.toContain('pr_link');
     });
   });
 
@@ -94,11 +100,13 @@ describe('session execution prompt helpers', () => {
   });
 
   it('keeps GitHub guidance without opting into first-task branch naming', () => {
-    const prompt = buildPrompt('fix the bug', {
-      kind: 'github',
-      repoFullName: 'owner/repo',
-      branch: 'feature',
-    });
+    const prompt = buildPrompt(
+      'fix the bug',
+      { kind: 'github', repoFullName: 'owner/repo', branch: 'feature' },
+      undefined,
+      undefined,
+      { firstAcpTurn: true }
+    );
 
     expect(prompt).toContain("use GitHub's branch rename flow");
     expect(prompt).toContain('Use the available Lody MCP tools when relevant');

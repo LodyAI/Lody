@@ -222,7 +222,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const before = await fixture.backend.readTurn(turnId);
     const beforeCopy = structuredClone(before);
     const reread = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+      .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
       .mockRejectedValue(new Error('Synthetic body reread unavailable'));
     try {
       for (const [i, text] of ['🙂', '漢字', '\n🚀'].entries()) {
@@ -353,7 +353,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
         return { ...(await commit.apply(this, args)), metadataAttached: false };
       });
     const reread = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+      .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
       .mockRejectedValue(new Error('Synthetic authoritative refresh failure'));
     try {
       await expect(fixture.backend.applyAgentBatch(input)).rejects.toThrow(
@@ -409,12 +409,13 @@ describe('Production Roost history semantics (projections, patches and goals)', 
   it('reloads foreign branch work that arrives while sealing an installed primary', async () => {
     const fixture = await nativeFixture();
     const peer = await nativeFixture(fixture.doc.sessionId);
-    const finish = NodeLodyHistory.prototype.finish;
+    const accept = NodeLodyHistory.prototype.accept;
     const seal = vi
-      .spyOn(NodeLodyHistory.prototype, 'finish')
+      .spyOn(NodeLodyHistory.prototype, 'accept')
       .mockImplementationOnce(async function (...args) {
-        await finish.apply(this, args);
+        const result = await accept.apply(this, args);
         await peer.backend.appendHistoryTurn(nativeUser('foreign-after-seal'));
+        return result;
       });
     try {
       await fixture.backend.appendHistoryTurn({
@@ -686,20 +687,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     };
     await fixture.backend.appendHistoryTurn(turn);
     const legacy = { ...turn, items: [{ type: 'text' as const, text: 'legacy correction' }] };
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
+    const acceptState = NodeLodyHistory.prototype.acceptState;
     const previous = vi
-      .spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch')
-      .mockImplementation(async function (batchId, commands, options) {
-        return batch.call(
-          this,
-          batchId,
-          commands.map((command) =>
-            command.type === 'accept' && command.identity.segmentId.startsWith('state:')
-              ? { ...command, content: encodeRoostContent(legacy) }
-              : command
-          ),
-          options
-        );
+      .spyOn(NodeLodyHistory.prototype, 'acceptState')
+      .mockImplementationOnce(async function (input, options) {
+        return acceptState.call(this, { ...input, content: encodeRoostContent(legacy) }, options);
       });
     try {
       await fixture.backend.applyHistoryAction({
@@ -745,12 +737,12 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       items: [tool, { type: 'text' as const, text: 'base🙂' }],
     };
     let primaryId: Uint8Array | undefined;
-    const accept = NodeLodyHistory.prototype.acceptToView;
+    const accept = NodeLodyHistory.prototype.accept;
     const capture = vi
-      .spyOn(NodeLodyHistory.prototype, 'acceptToView')
+      .spyOn(NodeLodyHistory.prototype, 'accept')
       .mockImplementation(async function (...args) {
         const result = await accept.apply(this, args);
-        if (args[0].input.businessId === turn.id) primaryId = result.turnId.slice();
+        if (args[0].businessId === turn.id) primaryId = result.turnId.slice();
         return result;
       });
     try {
@@ -799,11 +791,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const before = new Map((await updates()).map((row) => [row.key.toString('hex'), row.value]));
     expect(before.size).toBeGreaterThan(0);
     let items = turn.items;
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
+    const acceptState = NodeLodyHistory.prototype.acceptState;
     const lost = vi
-      .spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch')
+      .spyOn(NodeLodyHistory.prototype, 'acceptState')
       .mockImplementationOnce(async function (...args) {
-        await batch.apply(this, args);
+        await acceptState.apply(this, args);
         throw new Error('Lost first-state reply');
       });
     items = [tool, { type: 'text', text: 'base🙂🚀' }];
@@ -937,10 +929,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const observation = fixture.backend.history.observe((change) => changes.push(change));
     await observation.initial;
     const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
       .mockRejectedValue(new Error('Full hydration is forbidden'));
     const page = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
       .mockRejectedValue(new Error('Streaming branch reload is forbidden'));
     await fixture.backend.applyHistoryAction({
       kind: 'user-status',
@@ -992,41 +984,26 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       await writer.replace([nativeUser('generation-u')], 'generation-replace');
       await Promise.all([reader.resolve(), reader.resolve(), reader.resolve()]);
       expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
+        (await reader.history.readVisiblePrimaries()).map((row) => row.primary.businessId)
       ).toEqual(['generation-u']);
+      const oldCursor = await old.observedEventCursor();
       await expect(
-        old.acceptToView({
-          viewId: 'generation-race',
-          expectedRevision: 0n,
-          expectedHead: null,
-          operationId: 'old-writer',
-          input: {
-            kind: 'message',
-            businessId: 'stale-u',
-            segmentId: 'primary',
-            parents: [],
-            content: encodeRoostContent(nativeUser('stale-u')),
-          },
-        })
+        writer.replace([], 'stale-generation', oldCursor)
       ).rejects.toMatchObject({ code: 'stale' });
       const cursor = await reader.history.observedEventCursor();
       await reader.history.accept({
-        kind: 'publication',
-        businessId: 'generation-race',
-        segmentId: 'newer',
+        kind: 'message',
+        businessId: 'generation-race-newer',
+        segmentId: 'primary',
         parents: [],
-        content: encodeRoostContent(null),
+        content: encodeRoostContent(nativeUser('generation-race-newer')),
       });
       await expect(reader.replace([], 'stale-generation', cursor)).rejects.toMatchObject({
         code: 'stale',
       });
       expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
-      ).toEqual(['generation-u']);
+        (await reader.history.readVisiblePrimaries()).map((row) => row.primary.businessId)
+      ).toEqual(['generation-u', 'generation-race-newer']);
     } finally {
       await client.close();
     }
@@ -1068,6 +1045,35 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     expect(await target.backend.readHistory()).toMatchObject([
       { extension: opaque.extension, items: opaque.items, status: 'seen' },
     ]);
+
+    const syncedTarget = await nativeFixture();
+    const { acquireRoostStreamsSyncOwner } = await import('../src/session/roost-node-session');
+    const lease = await acquireRoostStreamsSyncOwner();
+    try {
+      const rootStream = lease.client.stream(`lody-session:${syncedTarget.doc.sessionId}`);
+      await rootStream.compareAndWriteIndex(
+        [{ table: 'lody_streams_explicit_cursor_v1', key: new Uint8Array([1, 2, 3, 4]), value: null }],
+        [
+          {
+            table: 'lody_streams_explicit_cursor_v1',
+            key: new Uint8Array([1, 2, 3, 4]),
+            value: new TextEncoder().encode(JSON.stringify({ nextOffset: '-1' })),
+          },
+        ]
+      );
+      await syncedTarget.backend.importForkHistory(snapshot, snapshot.history);
+      expect(await syncedTarget.backend.readHistory()).toEqual([opaque]);
+      const gen = new RoostHistoryGeneration(
+        lease.client,
+        lease.owner,
+        syncedTarget.doc.sessionId
+      );
+      await gen.resolve();
+      expect(gen.streamId).toBe(`lody-session:${syncedTarget.doc.sessionId}`);
+    } finally {
+      await lease.release();
+      await syncedTarget.close();
+    }
   });
 
   it.each([1, 3])(
@@ -1237,7 +1243,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     );
   });
 
-  it('restores only the owned editable tail while retaining later appends and refuses concurrent edits', async () => {
+  it('atomically supersedes the editable tail, rejects rollback, and allows reusing removed identities', async () => {
     const fixture = await nativeFixture();
     await fixture.backend.appendHistoryTurn(nativeUser('editable-u'));
     const result = await fixture.backend.replaceEditableTail({
@@ -1248,28 +1254,12 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     expect(result.status).toBe('accepted');
     if (result.status !== 'accepted') throw new Error('Expected editable tail');
     await fixture.backend.appendHistoryTurn(nativeAssistant('later-a'));
-    await result.rollback();
+    // Roost 0.4.0 supersession is append-only; rollback is explicitly unsupported.
+    await expect(result.rollback()).rejects.toThrow('rollback_unsupported');
     expect((await fixture.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'editable-u',
+      'replacement-u',
       'later-a',
     ]);
-    const conflict = await nativeFixture();
-    await conflict.backend.appendHistoryTurn(nativeUser('conflict-u'));
-    const conflicting = await conflict.backend.replaceEditableTail({
-      expectedUserTurnId: 'conflict-u',
-      expectedForkTurnId: undefined,
-      replacement: nativeUser('changed-u') as never,
-    });
-    if (conflicting.status !== 'accepted') throw new Error('Expected editable tail');
-    await conflict.backend.applyHistoryAction({
-      kind: 'upsert-turn',
-      turn: { ...nativeUser('changed-u'), items: [{ type: 'text', text: 'peer edit' }] } as never,
-    });
-    await expect(conflicting.rollback()).rejects.toThrow('rollback_conflict');
-    expect(await conflict.backend.readTurn('changed-u')).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ text: 'peer edit' }] },
-    });
     const reused = await nativeFixture();
     await reused.backend.appendHistoryTurn(nativeUser('reused-u'));
     await reused.backend.appendHistoryTurn(nativeAssistant('reused-a'));
@@ -1315,7 +1305,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     };
     const before = await fixture.backend.readHistory();
     const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
       .mockRejectedValue(new Error('Cached guard must not scan'));
     try {
       expect(await fixture.backend.replaceEditableTail(input)).toEqual({

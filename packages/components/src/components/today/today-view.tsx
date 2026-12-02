@@ -1238,6 +1238,10 @@ function TodayDragLayer() {
   const controller = useTodayEditor();
   const indicator = controller?.getDropIndicator() ?? null;
   const ghost = controller?.getDragGhost() ?? null;
+  const viewWidth = controller?.getSurface()?.ownerDocument.defaultView?.innerWidth ?? 0;
+  const touchWidth = viewWidth > 0 ? Math.min(280, viewWidth - 24) : 280;
+  const touchLeft = (x: number) =>
+    Math.max(12, Math.min(x - 100, viewWidth > 0 ? viewWidth - 12 - touchWidth : x - 100));
   return (
     <>
       {indicator?.kind === 'line' ? (
@@ -1261,7 +1265,11 @@ function TodayDragLayer() {
           {...stylex.props(dragStyles.ghost, ghost.settling && dragStyles.ghostSettling)}
           style={
             ghost.touch
-              ? { top: Math.max(8, ghost.y - 44), left: Math.max(12, ghost.x - 100) }
+              ? {
+                  top: Math.max(8, ghost.y - 44),
+                  left: touchLeft(ghost.x),
+                  maxWidth: touchWidth,
+                }
               : { top: ghost.y + 8, left: ghost.x + 12 }
           }
         >
@@ -1295,6 +1303,7 @@ export type TodayConvertDialogComponent = ComponentType<{
   promptWithAncestors?: string | null;
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 }>;
 
 /**
@@ -1408,6 +1417,7 @@ export function TodayNodeActions(props: {
         open={converting !== null}
         prompt={converting?.prompt ?? ''}
         promptWithAncestors={converting?.promptWithAncestors ?? null}
+        onPresented={() => controller?.deactivate()}
         onOpenChange={(open) => {
           if (!open) {
             setConverting(null);

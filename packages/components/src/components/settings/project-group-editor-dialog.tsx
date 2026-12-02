@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   getProjectRepositoryFullName,
   getServerNow,
+  type LocalProjectId,
   type MachineId,
   type ProjectId,
   type ProjectMemberSource,
@@ -45,6 +46,7 @@ import {
   AddLocalProjectDialog,
   type RemoteDirectoryOps,
 } from '../local-projects/add-local-project-dialog';
+import { getBrowseParentPath } from '../local-projects/use-remote-directory-picker';
 import { useAddLocalProjectController } from '../local-projects/add-local-project-dialog-container';
 import { ProjectCreateWizard } from './project-create-wizard';
 import { ProjectGroupView } from './project-group-form';
@@ -54,10 +56,18 @@ import { settingsEditorDialogStyles, SETTINGS_EDITOR_DIALOG_WIDTH } from './surf
 
 /** A `create` carries its id from the moment it opens, like the Role editor. */
 export type ProjectGroupEditorState =
-  | { mode: 'add'; projectId: ProjectId; value: ProjectGroupFormValue }
+  | {
+      mode: 'add';
+      projectId: ProjectId;
+      value: ProjectGroupFormValue;
+      seed?: { sourceKey: string; label: string };
+    }
   | { mode: 'edit'; project: WorkspaceProject; value: ProjectGroupFormValue; readOnly: boolean };
 
-export const openProjectGroupEditorForCreate = (): ProjectGroupEditorState => ({
+export const openProjectGroupEditorForCreate = (): Extract<
+  ProjectGroupEditorState,
+  { mode: 'add' }
+> => ({
   mode: 'add',
   projectId: crypto.randomUUID() as ProjectId,
   value: EMPTY_PROJECT_GROUP_FORM_VALUE,
@@ -85,12 +95,14 @@ export function ProjectGroupEditorDialog({
   onChange,
   onClose,
   onSaved,
+  onFolderReady,
   probeLocal: probeLocalOverride,
 }: {
   editor: ProjectGroupEditorState | null;
   onChange: (editor: ProjectGroupEditorState) => void;
   onClose: () => void;
   onSaved?: (project: WorkspaceProject, meta: { created: boolean }) => void;
+  onFolderReady?: (folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void;
   /** Overrides the machine RPC probe of a local member's `.gitmodules` (tests). */
   probeLocal?: ProjectSubmoduleProbe;
 }) {
@@ -223,6 +235,25 @@ export function ProjectGroupEditorDialog({
   // picked folder cannot bind the project to a different machine.
   const [browseMachineId, setBrowseMachineId] = useState<MachineId | null>(null);
   const browseMachines = folderMachines.filter((machine) => machine.id === browseMachineId);
+  const browseInitialPath = useMemo(() => {
+    if (!browseMachineId) return null;
+    for (const member of value.members) {
+      if (member.directory?.machineId === browseMachineId) {
+        return getBrowseParentPath(member.directory.rootPath);
+      }
+      const source = member.source;
+      if (source.kind !== 'local' || source.machineId !== browseMachineId) continue;
+      for (const option of options) {
+        const copy = option.copies.find(
+          (candidate) =>
+            candidate.machineId === source.machineId &&
+            candidate.localProjectId === source.localProjectId
+        );
+        if (copy?.rootPath) return getBrowseParentPath(copy.rootPath);
+      }
+    }
+    return null;
+  }, [browseMachineId, options, value.members]);
   const wizardMachines = useMemo(
     () =>
       folderController.machines.map((machine) => ({
@@ -404,7 +435,8 @@ export function ProjectGroupEditorDialog({
   // and a GitHub repository needs nothing at all.
   const finishSingle = async (draft: ProjectGroupFormValue) => {
     const member = draft.members[0];
-    if (!member || !runtime || saving.current) return;
+    if (!member || !runtime || !editor || saving.current) return;
+    const seed = editor.mode === 'add' ? editor.seed : undefined;
     saving.current = true;
     setSubmitting(true);
     setError(undefined);
@@ -424,13 +456,31 @@ export function ProjectGroupEditorDialog({
           visible: true,
         });
       }
+      const folder = member.directory
+        ? {
+            machineId: member.directory.machineId,
+            localProjectId: member.directory.localProjectId,
+          }
+        : member.source.kind === 'local'
+          ? { machineId: member.source.machineId, localProjectId: member.source.localProjectId }
+          : null;
+      const replacedSeed =
+        folder &&
+        seed &&
+        seed.sourceKey !== getProjectMemberSourceKey({ kind: 'local', ...folder });
       toast.success(
-        member.source.kind === 'github' && !member.directory
-          ? t('settings.projectGroups.wizard.single.repository', { name: labelOf(member) })
-          : t('settings.projectGroups.wizard.single.folder', { name: labelOf(member) })
+        replacedSeed
+          ? t('settings.projectGroups.wizard.single.separateFolder', {
+              name: labelOf(member),
+              original: seed.label,
+            })
+          : member.source.kind === 'github' && !member.directory
+            ? t('settings.projectGroups.wizard.single.repository', { name: labelOf(member) })
+            : t('settings.projectGroups.wizard.single.folder', { name: labelOf(member) })
       );
       setSelectingFolder(false);
       onClose();
+      if (folder) onFolderReady?.(folder);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -509,6 +559,7 @@ export function ProjectGroupEditorDialog({
         onOpenChange={setSelectingFolder}
         machines={browseMachines}
         initialMachineId={browseMachineId}
+        initialPath={browseInitialPath}
         ops={folderController.ops}
         onAdded={() => undefined}
       />

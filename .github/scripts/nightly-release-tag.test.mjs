@@ -95,6 +95,24 @@ for (const status of [403, 500]) {
   });
 }
 
+await test('a workflow-permission refusal leaves the publication untagged without failing', async () => {
+  // GitHub refuses Actions' token when main changed workflow files after admission.
+  const { state, run } = fixture();
+  state.createError = Object.assign(httpError(403), {
+    response: {
+      headers: {
+        'x-accepted-github-permissions': 'contents=write; contents=write,workflows=write',
+      },
+    },
+  });
+  assert.equal(await run(), null);
+  const other = fixture();
+  other.state.createError = Object.assign(httpError(403), {
+    response: { headers: { 'x-accepted-github-permissions': 'contents=write' } },
+  });
+  await assert.rejects(other.run(), { status: 403 });
+});
+
 await test('rejects missing or malformed version and commit inputs before API writes', async () => {
   for (const override of [
     { version: '' },

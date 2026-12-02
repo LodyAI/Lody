@@ -132,7 +132,9 @@ lock tasks or reject sends as duplicates.
   default newest-first paging, or `forward` from the oldest), `role`, `since` and
   `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
   Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped.
+  never dropped. `turnId` reads one entry from a character `offset` instead of a
+  page. A truncated Operation output preview names the omitted range and the
+  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.
@@ -140,7 +142,8 @@ lock tasks or reject sends as duplicates.
   inputs that have not started. A started input returns `ALREADY_STARTED` and is
   never cancelled by this path.
 - **Machine resources.** `lody_catalog` action `machines` reports agent quota with reset
-  times and disk usage. Its `agent_configs` action and
+  times and disk usage. A quota window whose reset has passed is not current usage and
+  is left out. Its `agent_configs` action and
   `lody_session_create_options` report an exhausted scoped quota as
   `quota_exhausted` with `availableAt`, so a coordinator stops dispatching to
   that config until the window resets. Lody does not manage or report agent-held

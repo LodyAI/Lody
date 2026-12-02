@@ -48,8 +48,11 @@ ghost Button: 24px square, 6px corner radius, and shared colors and hover treatm
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
 
-Section labels scroll with their rows, per the
-[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md).
+Section headers stick to the top while their rows scroll, with project folders and
+repositories pinned directly below them, and the next section's header pushes them out, per the
+[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md);
+the [sticky header note](../../../../.agents/notes/implemented/feature/2026-12-02-sticky-sidebar-section-headers.md)
+explains why each header must be a direct child of its section's container.
 
 GitHub repository groups and local project folders both expose a desktop drag handle.
 Their orders are persisted per workspace; local project keys also include the owning

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import test from 'node:test';
 import { parseCapSyncIosArgs, syncCapacitorIos } from './cap-sync-ios.mjs';
 import {
@@ -18,6 +20,7 @@ import {
   runWithTransientRetry,
   selectIosSimulatorTarget,
   startSmokeStubServer,
+  stopProcessGroup,
 } from './native-startup-smoke-lib.mjs';
 
 test('injectSmokeProbeHtml inserts probe before </head>', () => {
@@ -456,4 +459,17 @@ test('syncCapacitorIos restores Podfiles on retry and cleans placeholder public 
   } finally {
     rmSync(scratchAppDir, { recursive: true, force: true });
   }
+});
+
+test('stopProcessGroup releases output held by children that ignore SIGTERM', async () => {
+  const child = spawn('sh', ['-c', 'trap "" TERM; sleep 600 & echo ready; wait'], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const outputClosed = once(child.stdout, 'close');
+  child.stdout.resume();
+  await once(child.stdout, 'data');
+  await stopProcessGroup(child, { graceMs: 50 });
+  await outputClosed;
+  assert.equal(child.signalCode, 'SIGKILL');
 });

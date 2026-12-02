@@ -3902,10 +3902,11 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       const rows = await history.readDirectory(0, count);
       const userTurnIndex = new Map<string, number>();
       let latestUserTurnIndex = -1;
-      for (const row of rows) {
+      for (const [idx, row] of rows.entries()) {
         if (row.state !== 'ready' || row.scalars?.role !== 'user' || !row.turnId) continue;
-        userTurnIndex.set(row.turnId, row.position);
-        latestUserTurnIndex = row.position;
+        const position = row.position ?? idx;
+        userTurnIndex.set(row.turnId, position);
+        latestUserTurnIndex = position;
       }
 
       const state = this.mirror?.getState();

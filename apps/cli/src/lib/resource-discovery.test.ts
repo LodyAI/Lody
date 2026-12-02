@@ -103,6 +103,12 @@ describe('resource discovery across MCP and CLI', () => {
   it('reports quota windows and opt-in machine resources without failing on an unavailable machine', async () => {
     const discovery = new ResourceDiscovery(
       source({
+        nowMs: () => 1_792_000_000_000,
+        machines: async () => [
+          { id: 'one', name: 'one', protocolCapabilities: { schedules: 3 } } as MachineMeta,
+          machine('two'),
+          machine('hidden'),
+        ],
         rateLimits: async (id) =>
           id === 'one'
             ? {
@@ -115,6 +121,17 @@ describe('resource discovery across MCP and CLI', () => {
                       usedPercent: 100,
                       windowDurationSeconds: 604800,
                       resetsAtEpochSeconds: 1_793_000_000,
+                    },
+                  ],
+                },
+                stale: {
+                  limitId: 'stale',
+                  scope: { providerId: 'kimi' },
+                  windows: [
+                    {
+                      usedPercent: 78,
+                      windowDurationSeconds: 604800,
+                      resetsAtEpochSeconds: 1_758_000_000,
                     },
                   ],
                 },
@@ -144,6 +161,10 @@ describe('resource discovery across MCP and CLI', () => {
       expect.not.objectContaining({ quota: expect.anything() }),
     ]);
     expect(plain.items[0]).not.toHaveProperty('resources');
+    expect(plain.items[0]).not.toHaveProperty('protocolCapabilities');
+    expect(
+      (await discovery.list('machine', { verbose: true })).items[0]?.protocolCapabilities
+    ).toEqual({ schedules: 3 });
     expect(plain.items[0]?.quota).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ resetsAt: new Date(1_793_000_000_000).toISOString() }),

@@ -23,9 +23,11 @@ import {
   injectSmokeProbeHtml,
   parseSmokeCliArgs,
   startSmokeStubServer,
+  stopProcessGroup,
 } from './native-startup-smoke-lib.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const ADB_CLEANUP_TIMEOUT_MS = 15_000;
 const APP_DIR = resolve(SCRIPT_DIR, '..');
 const ANDROID_DIR = join(APP_DIR, 'android');
 const ANDROID_ASSETS_INDEX = join(
@@ -253,6 +255,7 @@ async function main() {
             'software',
           ],
           {
+            detached: true,
             stdio: ['ignore', 'inherit', 'inherit'],
             env: {
               ...process.env,
@@ -399,21 +402,22 @@ async function main() {
     if (originalAssetsIndex !== null) {
       writeFileSync(ANDROID_ASSETS_INDEX, originalAssetsIndex, 'utf8');
     }
+    const cleanupAdb = { stdio: 'ignore', timeout: ADB_CLEANUP_TIMEOUT_MS, killSignal: 'SIGKILL' };
     if (activeSerial) {
-      spawnSync(adbPath, ['-s', activeSerial, 'shell', 'am', 'force-stop', PACKAGE_ID], {
-        stdio: 'ignore',
-      });
+      spawnSync(adbPath, ['-s', activeSerial, 'shell', 'am', 'force-stop', PACKAGE_ID], cleanupAdb);
       if (reverseConfigured && stub) {
-        spawnSync(adbPath, ['-s', activeSerial, 'reverse', '--remove', `tcp:${stub.port}`], {
-          stdio: 'ignore',
-        });
+        spawnSync(
+          adbPath,
+          ['-s', activeSerial, 'reverse', '--remove', `tcp:${stub.port}`],
+          cleanupAdb
+        );
       }
     }
     if (spawnedEmulator) {
       if (activeSerial) {
-        spawnSync(adbPath, ['-s', activeSerial, 'emu', 'kill'], { stdio: 'ignore' });
+        spawnSync(adbPath, ['-s', activeSerial, 'emu', 'kill'], cleanupAdb);
       }
-      spawnedEmulator.kill('SIGTERM');
+      await stopProcessGroup(spawnedEmulator);
     }
     if (stub) {
       await stub.close().catch(() => {});
@@ -421,9 +425,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(
-    `[android-emulator-smoke] FAIL: ${error instanceof Error ? error.stack || error.message : String(error)}`
-  );
-  process.exit(1);
-});
+main().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(
+      `[android-emulator-smoke] FAIL: ${error instanceof Error ? error.stack || error.message : String(error)}`
+    );
+    process.exit(1);
+  }
+);

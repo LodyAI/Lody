@@ -1,5 +1,6 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 import { TurnLifecycleFixture } from '../support/fixtures/turn-lifecycle-fixture.js';
 import { TurnLifecyclePage } from '../support/pages/turn-lifecycle-page.js';
 
@@ -23,7 +24,7 @@ Given('已配置 Turn 生命周期用的确定性 Agent', async function (this: 
     throw new Error('Scenario is not ready for Turn lifecycle setup');
   }
   const fixture = new TurnLifecycleFixture(
-    `${this.artifacts.scenarioDir}/turn-lifecycle-scripted-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'turn-lifecycle-scripted-acp.ndjson')
   );
   const page = new TurnLifecyclePage(this.harness.page, fixture);
   await page.configureCustomAgent();

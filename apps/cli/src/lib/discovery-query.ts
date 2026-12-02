@@ -20,13 +20,20 @@ export const DiscoveryQuerySchema = z
       .enum(['workspace', 'official'])
       .optional()
       .describe('mcp_servers only: workspace (default) or official catalog templates.'),
+    /** Machines only: include protocol capabilities. */
+    verbose: z.boolean().optional(),
   })
   .strict();
 export type DiscoveryQuery = z.input<typeof DiscoveryQuerySchema>;
 const pageKeys = { query: true, limit: true, cursor: true } as const;
 const machineScopedListSchema = DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true });
 export const ResourceListSchemas = {
-  machine: DiscoveryQuerySchema.pick({ ...pageKeys, onlineStatus: true, includeResources: true }),
+  machine: DiscoveryQuerySchema.pick({
+    ...pageKeys,
+    onlineStatus: true,
+    includeResources: true,
+    verbose: true,
+  }),
   project: DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true, kind: true }),
   agent_config: machineScopedListSchema,
   agent_role: machineScopedListSchema,

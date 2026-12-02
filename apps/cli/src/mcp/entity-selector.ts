@@ -168,15 +168,17 @@ export function createSessionTurnMentionLookup(
       };
       if (drivingTurnId && !drivingTurnId.startsWith('inbox:')) await pushTurn(drivingTurnId);
       try {
-        const total = await history.count();
-        if (total > 0) {
-          const dir = await history.readDirectory(Math.max(0, total - 80), total);
-          const ids = dir
-            .map((d) => d?.scalars)
-            .filter((s): s is NonNullable<typeof s> => s?.role === 'user' && !seen.has(s.id))
-            .slice(-25);
-          for (const s of ids) await pushTurn(s.id);
-        }
+        const dir = history.readLatestDirectoryPage
+          ? (await history.readLatestDirectoryPage(80)).rows
+          : await (async () => {
+              const total = await history.count();
+              return total > 0 ? history.readDirectory(Math.max(0, total - 80), total) : [];
+            })();
+        const ids = dir
+          .map((d) => d?.scalars)
+          .filter((s): s is NonNullable<typeof s> => s?.role === 'user' && !seen.has(s.id))
+          .slice(-25);
+        for (const s of ids) await pushTurn(s.id);
       } catch {}
       const driving: Row[] = [];
       const recent: Row[] = [];

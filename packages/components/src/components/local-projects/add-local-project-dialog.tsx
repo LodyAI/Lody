@@ -459,6 +459,7 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           pathDraft={c.pathDraft}
           adding={c.adding}
           addError={c.addError}
+          homeFolderConfirmPending={c.homeFolderConfirmPending}
           creating={c.creating}
           newFolderAction={<RemoteDirectoryNewFolderAction controller={c} />}
           newFolderControl={<RemoteDirectoryNewFolderControl controller={c} />}
@@ -616,6 +617,7 @@ function BrowseStep({
   pathDraft,
   adding,
   addError,
+  homeFolderConfirmPending,
   creating,
   newFolderAction,
   newFolderControl,
@@ -643,6 +645,7 @@ function BrowseStep({
   pathDraft: string;
   adding: boolean;
   addError: string | null;
+  homeFolderConfirmPending: boolean;
   creating: boolean;
   newFolderAction: ReactNode;
   newFolderControl: ReactNode;
@@ -842,6 +845,17 @@ function BrowseStep({
       {/* Footer */}
       <div {...stylex.props(styles.footer)}>
         {newFolderControl}
+        {homeFolderConfirmPending ? (
+          <p role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
+            <AlertTriangle
+              {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)}
+            />
+            {t(
+              'localProjects.add.homeFolderWarning',
+              'This is your home folder. An agent working here can reach all of your files. Open the folder you want to work in, or press again to use the home folder anyway.'
+            )}
+          </p>
+        ) : null}
         {addError ? (
           <p {...stylex.props(styles.message, styles.messageError)}>
             <AlertTriangle {...stylex.props(styles.icon14, styles.messageMark)} />
@@ -891,9 +905,13 @@ function BrowseStep({
               ) : (
                 <FolderPlus {...stylex.props(styles.icon16)} />
               )}
-              {selectionOnly
-                ? t('settings.projectGroups.selectFolder')
-                : t('localProjects.add.useThisFolder', 'Add')}
+              {homeFolderConfirmPending
+                ? selectionOnly
+                  ? t('settings.projectGroups.selectHomeFolderAnyway')
+                  : t('localProjects.add.addHomeFolderAnyway', 'Add home folder anyway')
+                : selectionOnly
+                  ? t('settings.projectGroups.selectFolder')
+                  : t('localProjects.add.useThisFolder', 'Add')}
             </Button>
           </div>
         </div>
@@ -992,6 +1010,7 @@ export interface AddLocalProjectDialogProps {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading?: boolean;
   initialMachineId?: RemoteDirectoryPickerArgs['initialMachineId'];
+  initialPath?: RemoteDirectoryPickerArgs['initialPath'];
   ops: RemoteDirectoryOps;
   onAdded: RemoteDirectoryPickerArgs['onAdded'];
   onLocateRegistered?: RemoteDirectoryPickerArgs['onLocateRegistered'];
@@ -1009,6 +1028,7 @@ export function AddLocalProjectDialog({
   machines,
   machinesLoading,
   initialMachineId,
+  initialPath,
   ops,
   onAdded,
   onLocateRegistered,
@@ -1040,6 +1060,7 @@ export function AddLocalProjectDialog({
             machines={machines}
             machinesLoading={machinesLoading}
             initialMachineId={initialMachineId}
+            initialPath={initialPath}
             ops={ops}
             onAdded={onAdded}
             onLocateRegistered={onLocateRegistered}
@@ -1060,6 +1081,7 @@ export function AddLocalProjectDialog({
           machines={machines}
           machinesLoading={machinesLoading}
           initialMachineId={initialMachineId}
+          initialPath={initialPath}
           ops={ops}
           onAdded={onAdded}
           onLocateRegistered={onLocateRegistered}

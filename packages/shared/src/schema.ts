@@ -498,7 +498,12 @@ export type SessionExternalHistoryCursorDocState = {
 
 /** Logical changes in an owner history publication. */
 export type SessionHistoryChange =
-  | { readonly kind: 'structure'; readonly from: number; readonly to: number }
+  | {
+      readonly kind: 'structure';
+      readonly from?: number;
+      readonly to?: number;
+      readonly ids?: readonly string[];
+    }
   | { readonly kind: 'changed'; readonly ids: readonly string[] };
 
 /**

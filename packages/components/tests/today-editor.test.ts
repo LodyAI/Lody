@@ -1293,79 +1293,81 @@ describe('Today day section opening', () => {
   });
 });
 
-describe('Today to-dos and the selection bar', () => {
-  async function render(lines: string) {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const { TodayEditorController } =
-      await import('../src/components/today/editor/today-editor-controller');
-    const { TodayEditorContext } =
-      await import('../src/components/today/editor/today-editor-context');
-    const { TodaySelectionBar } = await import('../src/components/today/today-selection-bar');
-    const { parseTodayPasteText } = await import('@lody/shared');
-    const store = createTodayPageStore({
-      docId: 'today-u1-2026-11-18',
-      doc: new LoroDoc(),
-      registered: true,
-      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
-      register: async () => {},
-      setTimer: () => () => {},
-      retryDelayMs: () => 1000,
-    });
-    store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
-    const cache = {
-      peek: () => store,
-      acquire: async () => store,
-      releaseRef: () => {},
-    } as unknown as TodayPageStoreCache;
-    const controller = new TodayEditorController(cache);
-    const surface = document.createElement('div');
-    surface.tabIndex = -1;
-    document.body.append(surface);
-    controller.attachSurface(surface);
-    const converted: string[] = [];
-    const root = createRoot(surface);
-    await act(async () =>
-      root.render(
-        withTestI18n(
-          createElement(
-            TodayEditorContext.Provider,
-            { value: controller },
-            createElement(TodayDaySection, {
-              cache,
-              userId: 'u1',
-              date: '2026-11-18' as never,
-              today: '2026-11-18' as never,
-              isTop: true,
-              onEmptyChange: () => {},
-            }),
-            createElement(TodaySelectionBar, {
-              onConvert: (_store: unknown, nodeId: string) => converted.push(nodeId),
-            })
-          ),
-          createTestI18n()
-        )
+async function renderTodayDay(lines: string) {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const { TodayEditorController } =
+    await import('../src/components/today/editor/today-editor-controller');
+  const { TodayEditorContext } =
+    await import('../src/components/today/editor/today-editor-context');
+  const { TodaySelectionBar } = await import('../src/components/today/today-selection-bar');
+  const { parseTodayPasteText } = await import('@lody/shared');
+  const store = createTodayPageStore({
+    docId: 'today-u1-2026-11-18',
+    doc: new LoroDoc(),
+    registered: true,
+    join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+    register: async () => {},
+    setTimer: () => () => {},
+    retryDelayMs: () => 1000,
+  });
+  store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+  const cache = {
+    peek: () => store,
+    acquire: async () => store,
+    releaseRef: () => {},
+  } as unknown as TodayPageStoreCache;
+  const controller = new TodayEditorController(cache);
+  const surface = document.createElement('div');
+  surface.tabIndex = -1;
+  document.body.append(surface);
+  controller.attachSurface(surface);
+  const converted: string[] = [];
+  const root = createRoot(surface);
+  await act(async () =>
+    root.render(
+      withTestI18n(
+        createElement(
+          TodayEditorContext.Provider,
+          { value: controller },
+          createElement(TodayDaySection, {
+            cache,
+            userId: 'u1',
+            date: '2026-11-18' as never,
+            today: '2026-11-18' as never,
+            isTop: true,
+            onEmptyChange: () => {},
+          }),
+          createElement(TodaySelectionBar, {
+            onConvert: (_store: unknown, nodeId: string) => converted.push(nodeId),
+          })
+        ),
+        createTestI18n()
       )
-    );
-    const rows = () => store.getSnapshot().visible.map((node) => [node.text, node.todo]);
-    const row = (index: number) =>
-      surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
-    const bar = () => surface.querySelector<HTMLElement>('[role="toolbar"]');
-    const barButton = (label: string) =>
-      [...(bar()?.querySelectorAll('button') ?? [])].find(
-        (button) => button.getAttribute('aria-label') === label || button.textContent === label
-      )!;
-    const click = (element: Element) =>
-      act(async () => {
-        element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      });
-    const done = () => {
-      act(() => root.unmount());
-      controller.dispose();
-      store.dispose();
-      surface.remove();
-    };
-    return { store, controller, surface, rows, row, bar, barButton, click, converted, done };
-  }
+    )
+  );
+  const rows = () => store.getSnapshot().visible.map((node) => [node.text, node.todo]);
+  const row = (index: number) =>
+    surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
+  const bar = () => surface.querySelector<HTMLElement>('[role="toolbar"]');
+  const barButton = (label: string) =>
+    [...(bar()?.querySelectorAll('button') ?? [])].find(
+      (button) => button.getAttribute('aria-label') === label || button.textContent === label
+    )!;
+  const click = (element: Element) =>
+    act(async () => {
+      element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+  const done = () => {
+    act(() => root.unmount());
+    controller.dispose();
+    store.dispose();
+    surface.remove();
+  };
+  return { store, controller, surface, rows, row, bar, barButton, click, converted, done };
+}
+
+describe('Today to-dos and the selection bar', () => {
+  const render = renderTodayDay;
 
   const pointer = (type: string, init: MouseEventInit = {}) => {
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...init });
@@ -2198,6 +2200,105 @@ describe('Today moves between days', () => {
     ctx.done();
   });
 
+  it('the mobile node sheet enters multi-select on Select, and its batch bar moves the nodes to today', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const ctx = await setup();
+    ctx.controller.mobile = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(
+              TodayEditorContext.Provider,
+              { value: ctx.controller },
+              createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    const button = (label: string) =>
+      [...document.querySelectorAll<HTMLElement>('button')].find(
+        (candidate) =>
+          candidate.textContent?.trim() === label || candidate.getAttribute('aria-label') === label
+      );
+    await act(async () =>
+      ctx.controller.onNodeMenu?.(ctx.yesterday, ctx.id(ctx.yesterday, 'keep'), { x: 10, y: 10 })
+    );
+    await act(async () => button('Select')!.click());
+    expect(ctx.controller.getBlockSelection()).toMatchObject({
+      store: ctx.yesterday,
+      ids: [ctx.id(ctx.yesterday, 'keep')],
+    });
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
+    await act(async () =>
+      ctx.controller.toggleBlockSelection(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'))
+    );
+    await act(async () => button('Move to today')!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('');
+    expect(ctx.render(ctx.today)).toBe('first\nkeep\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()?.store).toBe(ctx.today);
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('the mobile node sheet moves one node to today without entering multi-select', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { Toast } = await import('@lody/ui');
+    const { toastManager } = await import('../src/lib/toast');
+    const ctx = await setup();
+    ctx.controller.mobile = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(Toast.Provider, { manager: toastManager }),
+            createElement(
+              TodayEditorContext.Provider,
+              { value: ctx.controller },
+              createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    await act(async () =>
+      ctx.controller.onNodeMenu?.(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'), { x: 10, y: 10 })
+    );
+    const move = [...document.querySelectorAll<HTMLElement>('button')].find(
+      (candidate) => candidate.textContent?.trim() === 'Move to today'
+    );
+    await act(async () => move!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()).toBeNull();
+    expect(ctx.controller.isMultiSelecting()).toBe(false);
+    expect(document.body.textContent).toContain('Moved to today');
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
   it('Move to today reaches today even when the stream starts at an earlier day', async () => {
     const ctx = await setup({ todayShown: false });
     ctx.controller.selectBlocks(ctx.yesterday, [ctx.id(ctx.yesterday, 'wish')]);
@@ -2343,6 +2444,30 @@ describe('Today mobile surface', () => {
     };
     return { store, controller, host, events, done };
   }
+
+  it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
+    const ctx = await renderMobile('first\nsecond\nthird');
+    const id = (text: string) => ctx.store.outline.getAllNodes().find((n) => n.text === text)!.id;
+    const row = (text: string) =>
+      [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')].find(
+        (candidate) => candidate.dataset.todayNode === id(text)
+      )!;
+    const batchBar = () => ctx.host.querySelector('[data-testid="today-mobile-batch-bar"]');
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [id('first')]));
+    expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(0);
+    expect(batchBar()).toBeNull();
+    expect(ctx.host.textContent).not.toContain('1 selected');
+
+    await act(async () => ctx.controller.beginMultiSelect(ctx.store, [id('first')]));
+    expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(3);
+    expect(batchBar()).not.toBeNull();
+    await act(async () =>
+      row('third').querySelector<HTMLElement>('[data-today-mobile-select]')!.click()
+    );
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual([id('first'), id('third')]);
+    expect(ctx.controller.getActive()).toBeNull();
+    ctx.done();
+  });
 
   it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
     const ctx = await renderMobile(
@@ -2559,5 +2684,78 @@ describe('Today mobile surface', () => {
     expect(nodes).toHaveLength(1);
     expect(nodes[0]?.mentions).toEqual([{ start: 0, kind: 'session', id: 'sess-42' }]);
     store.dispose();
+  });
+});
+
+describe('Today links and embeds', () => {
+  const press = (target: Element, init: MouseEventInit = {}) =>
+    act(async () => {
+      target.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, ...init })
+      );
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    });
+
+  function captureOpened() {
+    const opened: string[] = [];
+    const original = window.open;
+    window.open = ((url?: string | URL) => {
+      opened.push(String(url));
+      return null;
+    }) as typeof window.open;
+    return { opened, restore: () => void (window.open = original) };
+  }
+
+  it('shows an address in a note as a link that opens in the browser without editing the row', async () => {
+    const ctx = await renderTodayDay('read https://lody.ai/docs, then reply');
+    const link = ctx.row(0).querySelector<HTMLAnchorElement>('[data-today-link]')!;
+    expect(link.textContent).toBe('https://lody.ai/docs');
+    expect(ctx.row(0).textContent).toBe('read https://lody.ai/docs, then reply');
+    const browser = captureOpened();
+    try {
+      await press(link);
+      expect(browser.opened).toEqual(['https://lody.ai/docs']);
+      expect(ctx.row(0).querySelector('[contenteditable]')).toBeNull();
+    } finally {
+      browser.restore();
+    }
+    await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
+    expect(ctx.row(0).querySelector('[contenteditable]')).not.toBeNull();
+    ctx.done();
+  });
+
+  it('draws the links of the node being edited over its own text', async () => {
+    const { todayLinkRanges } = await import('../src/components/today/editor/link-highlights');
+    const before = 'see www.notion.so/page and ';
+    const ctx = await renderTodayDay(`${before} https://x.com/a/status/1`);
+    const nodeId = ctx.store.getSnapshot().visible[0]!.id;
+    await act(async () =>
+      ctx.store.outline.insertMention(nodeId, before.length, 0, { kind: 'session', id: 'A' })
+    );
+    await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
+    const editor = ctx.row(0).querySelector<HTMLElement>('[contenteditable]')!;
+    expect(editor.querySelector('[data-today-mention]')).not.toBeNull();
+    expect(
+      todayLinkRanges(editor).map(({ range, href }) => [range.toString(), href])
+    ).toEqual([
+      ['www.notion.so/page', 'https://www.notion.so/page'],
+      ['https://x.com/a/status/1', 'https://x.com/a/status/1'],
+    ]);
+    ctx.done();
+  });
+
+  it('embeds a YouTube video or X post only for a node that is just its address', async () => {
+    const ctx = await renderTodayDay(
+      'https://youtu.be/dQw4w9WgXcQ\nhttps://x.com/jack/status/20\nwatch https://youtu.be/dQw4w9WgXcQ'
+    );
+    const frame = (index: number) =>
+      ctx.row(index).querySelector<HTMLIFrameElement>('[data-today-embed] iframe');
+    expect(new URL(frame(0)!.src).origin).toBe('https://www.youtube-nocookie.com');
+    expect(new URL(frame(1)!.src).origin).toBe('https://platform.twitter.com');
+    expect(ctx.row(2).querySelector('[data-today-embed]')).toBeNull();
+    expect(ctx.row(0).querySelector('[data-today-link]')?.textContent).toBe(
+      'https://youtu.be/dQw4w9WgXcQ'
+    );
+    ctx.done();
   });
 });

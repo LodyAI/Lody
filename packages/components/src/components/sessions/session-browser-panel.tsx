@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
@@ -30,6 +38,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { hasUsableManagedPreviewUrl } from '@/lib/managed-preview-connection';
+import { protectedPreviewControlDeniedMessage } from '@/lib/workspace-feature';
 import {
   buildManagedViewerUrl,
   buildManagedViewerUrlForLogicalUrl,
@@ -286,6 +295,21 @@ function SessionBrowserPanelController({
 }: SessionBrowserPanelProps) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const protectedRoleSource =
+    runtime?.contentMode === 'e2ee' ? runtime.protectedCodeCollabRole : undefined;
+  const subscribeProtectedRole = useCallback(
+    (listener: () => void) => protectedRoleSource?.subscribe(listener) ?? (() => undefined),
+    [protectedRoleSource]
+  );
+  const getProtectedRole = useCallback(
+    () => protectedRoleSource?.get() ?? null,
+    [protectedRoleSource]
+  );
+  const protectedRole = useSyncExternalStore(
+    subscribeProtectedRole,
+    getProtectedRole,
+    getProtectedRole
+  );
   const user = useAtomValue(userAtom);
   const sessionMachine = useAtomValue(getMachineMetaByIdAtomFamily(session.machineId));
   const machineOnline = useAtomValue(machineOnlineStatusAtomFamily(session.machineId));
@@ -1561,11 +1585,8 @@ function SessionBrowserPanelController({
         'sessions.browser.connection.sessionEnded',
         'This session is archived. Restore the session first.'
       )
-    : user?.id !== session.userId
-      ? t(
-          'sessions.browser.connection.ownerRequired',
-          'Only the session owner can restore this preview.'
-        )
+    : runtime?.contentMode === 'e2ee' && protectedRole !== null && protectedRole !== 'write'
+      ? protectedPreviewControlDeniedMessage(t)
       : machineOnline === 'offline'
         ? t(
             'sessions.browser.connection.machineOffline',
