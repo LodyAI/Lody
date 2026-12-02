@@ -81,7 +81,6 @@ const styles = stylex.create({
     outline: 'none',
     boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
   },
-  machineUnknown: { color: colors.tertiaryLabel, opacity: 0.55 },
   machineGlyph: { width: '16px', height: '16px' },
   dot: {
     position: 'absolute',
@@ -170,7 +169,7 @@ export function OfficialMcpGallery({
   );
 }
 
-/** The viewer's machines side by side; each names itself and its state on hover or focus. */
+/** The viewer's machines that have loaded the server, side by side; each names itself and its state on hover or focus. */
 export function MachineStack({
   machines,
   command,
@@ -179,9 +178,10 @@ export function MachineStack({
   command?: string;
 }) {
   const { t } = useTranslation();
-  if (machines.length === 0) return null;
-  const shown = machines.slice(0, MAX_MACHINES);
-  const hidden = machines.slice(MAX_MACHINES);
+  const loaded = machines.filter((machine) => machine.state !== 'unknown');
+  if (loaded.length === 0) return null;
+  const shown = loaded.slice(0, MAX_MACHINES);
+  const hidden = loaded.slice(MAX_MACHINES);
   return (
     <span
       role="group"
@@ -196,25 +196,20 @@ export function MachineStack({
                 tabIndex={0}
                 aria-label={`${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`}
                 data-machine-state={machine.state}
-                {...stylex.props(
-                  styles.machine,
-                  machine.state === 'unknown' && styles.machineUnknown
-                )}
+                {...stylex.props(styles.machine)}
               >
                 <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
-                {machine.state === 'unknown' ? null : (
-                  <span
-                    aria-hidden="true"
-                    {...stylex.props(
-                      styles.dot,
-                      machine.state === 'ready'
-                        ? styles.dotReady
-                        : machine.state === 'unavailable'
-                          ? styles.dotError
-                          : styles.dotAttention
-                    )}
-                  />
-                )}
+                <span
+                  aria-hidden="true"
+                  {...stylex.props(
+                    styles.dot,
+                    machine.state === 'ready' || machine.state === 'authorized'
+                      ? styles.dotReady
+                      : machine.state === 'unavailable'
+                        ? styles.dotError
+                        : styles.dotAttention
+                  )}
+                />
               </span>
             }
           />

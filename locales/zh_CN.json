@@ -634,6 +634,7 @@
   "settings.mcp.authentication.clientId": "Client ID",
   "settings.mcp.authentication.clientSecret": "Client secret",
   "settings.mcp.authentication.authorize": "前往授权",
+  "settings.mcp.authentication.reauthorize": "重新授权",
   "settings.mcp.authentication.check": "检测连接",
   "settings.mcp.authentication.signout": "退出授权",
   "settings.mcp.authentication.saveFirst": "请先保存配置，再进行授权。",

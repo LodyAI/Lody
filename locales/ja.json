@@ -633,6 +633,7 @@
   "settings.mcp.authentication.clientId": "クライアント ID",
   "settings.mcp.authentication.clientSecret": "クライアントシークレット",
   "settings.mcp.authentication.authorize": "認可する",
+  "settings.mcp.authentication.reauthorize": "再度サインイン",
   "settings.mcp.authentication.check": "接続を確認",
   "settings.mcp.authentication.signout": "サインアウト",
   "settings.mcp.authentication.saveFirst": "認可する前に設定を保存してください。",

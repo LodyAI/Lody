@@ -633,6 +633,7 @@
   "settings.mcp.authentication.clientId": "클라이언트 ID",
   "settings.mcp.authentication.clientSecret": "클라이언트 시크릿",
   "settings.mcp.authentication.authorize": "권한 부여",
+  "settings.mcp.authentication.reauthorize": "다시 로그인",
   "settings.mcp.authentication.check": "연결 확인",
   "settings.mcp.authentication.signout": "로그아웃",
   "settings.mcp.authentication.saveFirst": "권한을 부여하기 전에 구성을 먼저 저장하세요.",

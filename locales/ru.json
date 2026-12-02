@@ -633,6 +633,7 @@
   "settings.mcp.authentication.clientId": "ID клиента",
   "settings.mcp.authentication.clientSecret": "Секрет клиента",
   "settings.mcp.authentication.authorize": "Авторизовать",
+  "settings.mcp.authentication.reauthorize": "Войти снова",
   "settings.mcp.authentication.check": "Проверить подключение",
   "settings.mcp.authentication.signout": "Выйти",
   "settings.mcp.authentication.saveFirst": "Сохраните конфигурацию перед авторизацией.",

@@ -447,6 +447,11 @@ it('adds an official sign-in service from its card and finishes a remote browser
       name: 'Build server',
       ownerUserId: 'owner',
     },
+    [getMachineRoomId('idle-box' as MachineId)]: {
+      id: 'idle-box',
+      name: 'Idle box',
+      ownerUserId: 'owner',
+    },
     [getMachineRoomId('teammate' as MachineId)]: {
       id: 'teammate',
       name: 'Teammate laptop',
@@ -696,6 +701,16 @@ it('trusts this machine’s current sign-in over an older needs-sign-in observat
     expect(
       container.querySelector('[data-machine-state]')?.getAttribute('data-machine-state')
     ).toBe('authorized');
+    const settings = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Settings'
+    );
+    await act(async () => settings?.click());
+    const dialog = document.querySelector('[role="dialog"]');
+    const signIn = [...(dialog?.querySelectorAll('button') ?? [])].map((button) =>
+      button.textContent?.trim()
+    );
+    expect(signIn).toContain('Sign in again');
+    expect(signIn).not.toContain('Authorize');
   } finally {
     await act(async () => root.unmount());
     container.remove();

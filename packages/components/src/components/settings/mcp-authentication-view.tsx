@@ -41,6 +41,7 @@ export function McpAuthenticationView({
 }) {
   const { t } = useTranslation();
   const clientField = useId();
+  const signedIn = status?.status === 'authorized' && status.hasCredentials;
   const canAuthorize =
     status?.reason === 'oauth_required' ||
     status?.reason === 'expired' ||
@@ -88,10 +89,15 @@ export function McpAuthenticationView({
                 <Button
                   type="button"
                   size="small"
+                  variant={signedIn ? 'secondary' : undefined}
                   disabled={disabled || busy || !available}
                   onClick={() => onAction('authorize')}
                 >
-                  {t('settings.mcp.authentication.authorize')}
+                  {t(
+                    signedIn
+                      ? 'settings.mcp.authentication.reauthorize'
+                      : 'settings.mcp.authentication.authorize'
+                  )}
                 </Button>
               ) : (
                 <Button

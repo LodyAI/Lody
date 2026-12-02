@@ -633,6 +633,7 @@
   "settings.mcp.authentication.clientId": "Client ID",
   "settings.mcp.authentication.clientSecret": "Client secret",
   "settings.mcp.authentication.authorize": "授權",
+  "settings.mcp.authentication.reauthorize": "重新授權",
   "settings.mcp.authentication.check": "檢查連線",
   "settings.mcp.authentication.signout": "登出",
   "settings.mcp.authentication.saveFirst": "請先儲存設定，再進行授權。",
