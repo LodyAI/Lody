@@ -1262,8 +1262,16 @@ export class AgentClient implements acp.Client {
     return this.acknowledgedSteerCapability;
   }
 
-  findSteerConfigMismatch(input: SessionTurnInputConfig): string | null {
-    return findActiveSteerConfigMismatch(input, this.configOptions, this.currentModel?.modelId);
+  findSteerConfigMismatch(
+    input: SessionTurnInputConfig,
+    activeTurnInputConfig?: SessionTurnInputConfig
+  ): string | null {
+    return findActiveSteerConfigMismatch(
+      input,
+      this.configOptions,
+      this.currentModel?.modelId,
+      activeTurnInputConfig
+    );
   }
 
   async writeTextFile?(params: acp.WriteTextFileRequest): Promise<acp.WriteTextFileResponse> {
