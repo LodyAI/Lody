@@ -35,6 +35,9 @@ import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
 import { getLoroRepoSqliteDbPath } from '../src/lib/loro/sqlite-repo-store';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
+import { daemonBundleWorkspace } from '../src/lib/workspace-bundle/daemon';
+import { runWorkspaceExport, runWorkspaceImport } from '../src/lib/workspace-bundle/service';
+import { openTestRepo } from '../src/lib/workspace-bundle/test-support';
 import type { Logger } from '../src/utils/logger';
 
 const logger = (): Logger => ({
@@ -410,6 +413,101 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await daemon.close();
       await renderer.close();
       await connection.close();
+    }
+  });
+
+  it('exports a native workspace bundle that imports back with the same content', async () => {
+    const identity = await loadOrCreateLocalIdentity(logger());
+    const workspace = await ensureImplicitLocalWorkspace({
+      catalog: makeLocalWorkspaceCatalog({
+        filePath: path.join(tempDir, '.lody-oss', 'workspace-catalog.json'),
+        lockName: `native-meta-${process.pid}`,
+        cacheTtlMs: Number.POSITIVE_INFINITY,
+      }),
+      identity,
+      machineId: 'local-machine',
+      machineName: 'local-host',
+      logger: logger(),
+    });
+    const wsId = workspace.id as WorkspaceId;
+    const flockId = getWorkspaceFlockDocId(wsId);
+    const actor = { userId: identity.userId, machineId: 'local-machine', lodyVersion: 'test' };
+    const turnIds = async (repo: LoroDocumentManager['repo'], docId: string) =>
+      (await repo.openDetachedDoc(docId))
+        .getList('history')
+        .toJSON()
+        .map((turn: { id: string }) => turn.id);
+
+    startWithSetting(true);
+    await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+    const daemon = await open(workspace, identity.userId);
+    const bundleDir = await fs.mkdtemp(path.join(tempDir, 'bundle-'));
+    const nativeBundle = path.join(bundleDir, 'native.lodybundle');
+    const sessionDoc = getSessionRoomId(
+      await daemon.manager.createSession('local-machine', 'builtin', 'claude')
+    );
+    const copy = await openTestRepo(await fs.mkdtemp(path.join(tempDir, 'copy-')));
+    try {
+      expect(daemon.manager.repo.metadataMode).toBe('external');
+      await daemon.manager.repo.upsertDocMeta(sessionDoc, { title: 'exported' });
+      const { doc } = await daemon.manager.repo.openPersistedDoc(sessionDoc);
+      createHistoryWriter(doc).append({
+        id: 'native-turn',
+        role: 'user',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'native-turn' }],
+        fileDiff: [],
+      } as SessionHistory);
+      await daemon.manager.repo.persistDocNow(sessionDoc, doc);
+      const flock = (await daemon.manager.repo.openFlockDoc(flockId)).flock;
+      flock.put(['mcpServer', 'native'], { name: 'native' });
+      await daemon.manager.repo.persistFlockDocNow(flockId, flock);
+
+      await runWorkspaceExport({
+        workspace: daemonBundleWorkspace(workspace.id, daemon.manager, { sync: false }),
+        role: 'owner',
+        actor,
+        out: nativeBundle,
+      });
+
+      // Imported into an empty replica of the same workspace, the bundle reads the same.
+      await runWorkspaceImport({
+        workspace: { id: workspace.id, repo: copy.repo },
+        role: 'owner',
+        actor,
+        file: nativeBundle,
+        journalDir: bundleDir,
+      });
+      expect((await copy.repo.getDocMeta(sessionDoc))?.meta.title).toBe('exported');
+      expect(await turnIds(copy.repo, sessionDoc)).toEqual(['native-turn']);
+      expect((await copy.repo.openDetachedFlockDoc(flockId)).get(['mcpServer', 'native'])).toEqual({
+        name: 'native',
+      });
+
+      // A bundle carrying a Meta change imports into the native workspace.
+      await copy.repo.upsertDocMeta(sessionDoc, { title: 'imported' });
+      await copy.repo.flush();
+      const back = path.join(bundleDir, 'back.lodybundle');
+      await runWorkspaceExport({
+        workspace: { id: workspace.id, repo: copy.repo },
+        role: 'owner',
+        actor,
+        out: back,
+      });
+      await runWorkspaceImport({
+        workspace: daemonBundleWorkspace(workspace.id, daemon.manager, { sync: false }),
+        role: 'owner',
+        actor,
+        file: back,
+        journalDir: bundleDir,
+      });
+      expect((await daemon.manager.repo.getDocMeta(sessionDoc))?.meta.title).toBe('imported');
+      expect(await turnIds(daemon.manager.repo, sessionDoc)).toEqual(['native-turn']);
+    } finally {
+      await copy.close();
+      await daemon.close();
     }
   });
 });
