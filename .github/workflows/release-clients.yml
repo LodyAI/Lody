@@ -466,6 +466,10 @@ jobs:
         with:
           bun-version: 1.4.4
       - name: Install dependencies
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
         run: corepack pnpm install --frozen-lockfile --prefer-offline
       - name: Prepare macOS signing and notarization credentials
         if: startsWith(matrix.target, 'mac')
