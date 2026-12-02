@@ -12,6 +12,7 @@ import {
   PairingAttackLab,
   PairingExchangeDiagram,
 } from './docs-explainers/pairing-code-explainers';
+import { SequenceDiagram } from './docs-explainers/sequence-diagram';
 import { MentionPreview, SlashCommandsPreview } from './docs-replica/command-reference-previews';
 import {
   BrowserPreview,
@@ -103,6 +104,7 @@ export function getMDXComponents(components?: MDXComponents) {
     // Interactive explainers; see `components/docs-explainers/`.
     PairingAttackLab,
     PairingExchangeDiagram,
+    SequenceDiagram,
     // Page shells already render the document title as H1.
     h1: () => null,
     img: ({ ref: _ref, src, ...props }) => {
