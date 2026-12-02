@@ -94,14 +94,14 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   input/results, pause, unknown evidence and monotonic sequences. Host v3
   rejects old workers before storage; end prior Workers before handoff. Passive
   results are not busy. Never journal process identities or let cleanup state gate admission.
-- Create Operations may also maintain one stable `role: system` `operation_progress`
+- Create and chat Operations may maintain one stable `role: system` `operation_progress`
   Turn in the requester Session, written only by the Host-lease Worker, never by MCP
   replicas. It is durable UI state, never agent input/dispatch. Merge duplicate rows through
   HistoryWriter without raw alias writes. Publish cards only from materialized Session/UserTurn evidence or an existing
   target, and merge status monotonically by exact target.
   Progress failures must not fail acceptance, materialization, cancellation, finalization,
-  result persistence, or target cancellation. Set `progressMessageId` only when the row covers every durable
-  target and successful result; otherwise retain completion fallback cards. Root cancellation,
+  result persistence, or target cancellation. Set `progressMessageId` only on covered create Operations;
+  chat completions keep reply cards and uncovered creates retain fallbacks. Root cancellation,
   errors, and deadlines do not terminate targets. Result consumption does not end reconciliation:
   retain it through target terminal state and local Loro flush, and preserve it through SQLite
   cleanup/restart. Missing evidence or writes retain an owned retry and never wake the agent.

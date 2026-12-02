@@ -3,8 +3,15 @@ import type { LodyOperationItemResult, StoredLodyOperation } from '../session-or
 import type {
   OperationProgressContent,
   OperationProgressItem,
+  OperationProgressKind,
   OperationProgressStatus,
 } from '../session-orchestration';
+
+export const isOperationProgressKind = (kind: string): kind is OperationProgressKind =>
+  kind === 'session_create' ||
+  kind === 'session_create_many' ||
+  kind === 'session_chat' ||
+  kind === 'session_chat_many';
 import type { SessionId } from '../ids';
 import type { SessionEntry, SessionTurn } from './domain';
 import { MessageContentSchema } from '../message-schemas';
@@ -52,7 +59,7 @@ export const buildOperationProgressContent = (
   statusByTarget?: OperationProgressStatusByTarget,
   materializedTargets?: ReadonlySet<string>
 ): OperationProgressContent | null => {
-  if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') return null;
+  if (!isOperationProgressKind(operation.kind)) return null;
   const items = operation.items.reduce<OperationProgressItem[]>((acc, item) => {
     const status = progressStatusForItem(item, statusByTarget, materializedTargets);
     if (!status || !('target' in item) || !item.target) return acc;
@@ -112,8 +119,7 @@ export function planOperationProgress(
   statusEntries?: readonly (readonly [string, OperationProgressStatus])[]
 ): SessionEntry[] {
   const statusByTarget = statusEntries ? new Map(statusEntries) : undefined;
-  if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many')
-    return currentHistory;
+  if (!isOperationProgressKind(operation.kind)) return currentHistory;
   const id = getOperationProgressTurnId(operation.requesterSessionId, operation.operationId);
   // The shared HistoryWriter identifies existing rows before applying deletions,
   // so duplicate legacy ids can be merged without raw CRDT alias writes.

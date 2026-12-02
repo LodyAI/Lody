@@ -1202,6 +1202,7 @@ it('expires consumed copied payloads with Operations, retaining unconsumed resul
   const f = fixture(() => time);
   f.start();
   f.add('consumed');
+  f.store.settleProgress(f.input.sessionId as SessionId, 'consumed');
   const batch = f.sql.prepare(f.input, 'owner')!;
   f.sql.fence(batch, 'execution-1');
   f.sql.settle(batch, 'settled');

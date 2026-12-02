@@ -4012,7 +4012,12 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
   z.object({
     type: z.literal('operation_progress'),
     operationId: LodyOperationIdSchema,
-    operationKind: z.enum(['session_create', 'session_create_many']),
+    operationKind: z.enum([
+      'session_create',
+      'session_create_many',
+      'session_chat',
+      'session_chat_many',
+    ]),
     items: z.array(
       z
         .object({
