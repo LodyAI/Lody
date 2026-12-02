@@ -93,7 +93,6 @@ void describe('a scenario that deletes its profile', () => {
       writeFileSync(join(repoDir, 'engine.json'), JSON.stringify({ pid: host.pid }));
       await stopNativeRepoHost(dataDir);
       await exited;
-      // On Windows this is what failed: the host still had the database open.
       rmSync(dataDir, { recursive: true });
     } finally {
       host.kill('SIGKILL');
