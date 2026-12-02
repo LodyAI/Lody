@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "Serveurs officiels",
   "settings.mcp.official.description": "Maintenus par Lody. En ajouter un crée un serveur d’espace de travail ordinaire ; connexions et jetons restent sur chaque machine.",
   "settings.mcp.official.add": "Ajouter",
+  "settings.mcp.official.documentation": "Guide officiel",
   "settings.mcp.official.addToken": "Ajouter un jeton",
   "settings.mcp.official.retry": "Réessayer",
   "settings.mcp.official.auth.oauth": "Connexion",

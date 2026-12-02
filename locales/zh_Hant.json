@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "官方精選",
   "settings.mcp.official.description": "由 Lody 維護。加入後會成為一般的工作區伺服器；登入授權與權杖只保存在各台機器本地。",
   "settings.mcp.official.add": "加入",
+  "settings.mcp.official.documentation": "官方使用說明",
   "settings.mcp.official.addToken": "加入權杖",
   "settings.mcp.official.retry": "重試",
   "settings.mcp.official.auth.oauth": "需登入授權",

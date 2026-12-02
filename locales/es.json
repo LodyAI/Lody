@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "Servidores oficiales",
   "settings.mcp.official.description": "Mantenidos por Lody. Al añadir uno se crea un servidor normal del espacio de trabajo; los inicios de sesión y tokens se quedan en cada máquina.",
   "settings.mcp.official.add": "Añadir",
+  "settings.mcp.official.documentation": "Guía oficial",
   "settings.mcp.official.addToken": "Añadir token",
   "settings.mcp.official.retry": "Reintentar",
   "settings.mcp.official.auth.oauth": "Inicio de sesión",

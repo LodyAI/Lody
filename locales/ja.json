@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "公式サーバー",
   "settings.mcp.official.description": "Lody が管理しています。追加すると通常のワークスペースサーバーになり、サインインとトークンは各マシンにのみ保存されます。",
   "settings.mcp.official.add": "追加",
+  "settings.mcp.official.documentation": "公式ガイド",
   "settings.mcp.official.addToken": "トークンを追加",
   "settings.mcp.official.retry": "再試行",
   "settings.mcp.official.auth.oauth": "サインイン",

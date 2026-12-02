@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "공식 서버",
   "settings.mcp.official.description": "Lody가 관리합니다. 추가하면 일반 워크스페이스 서버가 되며, 로그인과 토큰은 각 머신에만 저장됩니다.",
   "settings.mcp.official.add": "추가",
+  "settings.mcp.official.documentation": "공식 가이드",
   "settings.mcp.official.addToken": "토큰 추가",
   "settings.mcp.official.retry": "다시 시도",
   "settings.mcp.official.auth.oauth": "로그인",

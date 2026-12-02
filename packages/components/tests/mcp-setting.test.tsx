@@ -602,6 +602,14 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(githubText).toContain('Work with repositories, issues and pull requests on GitHub.');
     expect(github.querySelector('textarea')).toBeNull();
     expect(githubText).toContain('Other request headers (advanced)');
+    catalog.openExternal.mockClear();
+    const guide = [...github.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Official guide'
+    );
+    await act(async () => guide?.click());
+    expect(catalog.openExternal).toHaveBeenCalledWith(
+      'https://github.com/github/github-mcp-server'
+    );
     expect(githubText).not.toContain('Manual credentials');
     await close(github);
 

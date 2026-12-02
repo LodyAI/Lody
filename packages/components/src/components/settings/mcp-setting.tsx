@@ -7,7 +7,7 @@ import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settin
 import { SettingsEmptyState, settingsRecordsCard } from './compact-layout';
 import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
-import { Plus, RefreshCw, Trash2, Settings } from 'lucide-react';
+import { ArrowUpRight, Plus, RefreshCw, Trash2, Settings } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
@@ -34,6 +34,7 @@ import {
   useWorkspaceMcpCatalogActions,
 } from '@/hooks/use-workspace-mcp-catalog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { openExternalUrl } from '@/lib/native-browser';
 import { MCP_TRANSPORT_LABELS, McpTransportIcon } from '@/components/shared/mcp-transport';
 import { AlertDialog } from '@/ui/dialog';
 import { Badge } from '@lody/ui/badge';
@@ -505,10 +506,23 @@ export function McpSetting() {
                   : t('settings.mcp.addTitle')}
             </Dialog.Title>
             <Dialog.Description>
-              {shownOfficial
-                ? (shownOfficial.description[i18n.language as OfficialMcpLocale] ??
-                  shownOfficial.description.en)
-                : t('settings.mcp.dialogDescription')}
+              {shownOfficial ? (
+                <>
+                  {shownOfficial.description[i18n.language as OfficialMcpLocale] ??
+                    shownOfficial.description.en}{' '}
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="small"
+                    onClick={() => void openExternalUrl(shownOfficial.documentationUrl)}
+                  >
+                    {t('settings.mcp.official.documentation')}
+                    <ArrowUpRight {...stylex.props(catalog.iconSmall)} aria-hidden="true" />
+                  </Button>
+                </>
+              ) : (
+                t('settings.mcp.dialogDescription')
+              )}
             </Dialog.Description>
           </Dialog.Header>
           {shownEditor ? (

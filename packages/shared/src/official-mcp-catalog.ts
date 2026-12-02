@@ -272,7 +272,7 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
     transport: 'http',
     authentication: 'oauth',
     connection: { transport: 'http', url: 'https://mcp.sentry.dev/mcp', authentication: 'local' },
-    documentationUrl: 'https://docs.sentry.io/product/sentry-mcp/',
+    documentationUrl: 'https://mcp.sentry.dev/',
     logo: {
       source: 'simple-icons',
       viewBox: '0 0 24 24',
@@ -303,7 +303,7 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
     transport: 'http',
     authentication: 'oauth',
     connection: { transport: 'http', url: 'https://mcp.notion.com/mcp', authentication: 'local' },
-    documentationUrl: 'https://developers.notion.com/docs/mcp',
+    documentationUrl: 'https://developers.notion.com/guides/mcp/overview',
     logo: {
       source: 'simple-icons',
       viewBox: '0 0 24 24',
@@ -338,7 +338,7 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
       url: 'https://mcp.supabase.com/mcp',
       authentication: 'local',
     },
-    documentationUrl: 'https://supabase.com/docs/guides/getting-started/mcp',
+    documentationUrl: 'https://supabase.com/docs/guides/ai-tools/mcp',
     logo: {
       source: 'simple-icons',
       viewBox: '0 0 24 24',
@@ -503,7 +503,7 @@ export const OFFICIAL_MCP_TEMPLATES: readonly OfficialMcpTemplate[] = [
     transport: 'http',
     authentication: 'none',
     connection: { transport: 'http', url: 'https://mcp.exa.ai/mcp' },
-    documentationUrl: 'https://docs.exa.ai/reference/exa-mcp',
+    documentationUrl: 'https://exa.ai/docs/get-started/exa-mcp',
     logo: {
       source: 'lobe-icons',
       viewBox: '0 0 24 24',

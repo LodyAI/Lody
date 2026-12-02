@@ -4291,6 +4291,7 @@
   "settings.mcp.official.title": "Официальные серверы",
   "settings.mcp.official.description": "Поддерживаются Lody. Добавленный сервер становится обычным сервером рабочего пространства; входы и токены остаются на каждой машине.",
   "settings.mcp.official.add": "Добавить",
+  "settings.mcp.official.documentation": "Официальное руководство",
   "settings.mcp.official.addToken": "Добавить токен",
   "settings.mcp.official.retry": "Повторить",
   "settings.mcp.official.auth.oauth": "Вход",

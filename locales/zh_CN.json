@@ -4292,6 +4292,7 @@
   "settings.mcp.official.title": "官方精选",
   "settings.mcp.official.description": "由 Lody 维护。添加后会成为普通的工作区服务器；登录授权与令牌只保存在各台机器本地。",
   "settings.mcp.official.add": "添加",
+  "settings.mcp.official.documentation": "官方使用说明",
   "settings.mcp.official.addToken": "添加令牌",
   "settings.mcp.official.retry": "重试",
   "settings.mcp.official.auth.oauth": "需登录授权",

@@ -4292,6 +4292,7 @@
   "settings.mcp.official.title": "Official servers",
   "settings.mcp.official.description": "Maintained by Lody. Adding one creates an ordinary workspace server; sign-ins and tokens stay on each machine.",
   "settings.mcp.official.add": "Add",
+  "settings.mcp.official.documentation": "Official guide",
   "settings.mcp.official.addToken": "Add token",
   "settings.mcp.official.retry": "Retry",
   "settings.mcp.official.auth.oauth": "Sign-in",
