@@ -151,6 +151,36 @@ const findDocumentRemoteCursorUrls = (
     .map(({ stream_url }) => stream_url);
 };
 
+/**
+ * The version a stream's remote confirmed, as the legacy client last recorded
+ * it (the cursor's lower bound); undefined when this replica never synced it.
+ * Matched by path, so any base URL or alias of the stream counts.
+ */
+export async function readStreamServerVersion(
+  store: CliSqliteRepoStore,
+  streamId: string,
+  bucketId = LORO_STREAMS_BUCKET_ID
+): Promise<Record<string, unknown> | undefined> {
+  const pathname = new URL(
+    createLoroStreamUrl({ bucketId, baseUrl: 'https://cursor-mapping.invalid', streamId })
+  ).pathname;
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all('%' + pathname) as Array<{ stream_url: string }>;
+  let latest: { updatedAtMs: number; version: Record<string, unknown> } | undefined;
+  for (const { stream_url } of rows) {
+    let matches = false;
+    try {
+      matches = new URL(stream_url).pathname === pathname;
+    } catch {}
+    if (!matches) continue;
+    const cursor = await store.sharedDocumentRemoteCursorStore.load(stream_url);
+    if (cursor && (!latest || cursor.updatedAtMs > latest.updatedAtMs))
+      latest = { updatedAtMs: cursor.updatedAtMs, version: cursor.serverLowerBoundVersion };
+  }
+  return latest?.version;
+}
+
 const initializeNewSqliteAutoVacuum = async (dbPath: string): Promise<void> => {
   try {
     await fs.access(dbPath);

@@ -3,9 +3,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLocalCloudPort } from '@lody/platform';
 import {
+  createLoroStreamUrl,
   type SessionHistory,
   getMachineFlockDocId,
   getScheduleRegistryFlockDocId,
@@ -18,8 +19,10 @@ import {
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import {
   attachNativeEncryptedWorkspace,
+  NATIVE_CONTENT_REMOTE_ID,
   nativeLocalIdentities,
 } from '@lody/shared/node/native-encrypted-workspace';
+import { createNativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import { LoroRepo, type JsonObject } from 'loro-repo';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
 import {
@@ -35,7 +38,8 @@ import {
   writeNativeEngineRemote,
   writeNativeEngineSetting,
 } from '@lody/shared/node/native-engine-switch';
-import { META_ROOM } from '@loro-dev/loro-repo-client';
+import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
+import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { createNativeRemoteHistoryPort } from '@lody/shared/node/native-docs';
 import { createRemoteHistoryCommands } from '@lody/shared/session-data';
 import { connectEngine } from '@loro-dev/loro-repo-client/node';
@@ -46,6 +50,10 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import {
+  createCliSqliteRepoStore,
+  readStreamServerVersion,
+} from '../src/lib/loro/sqlite-repo-store';
 import {
   openNativeWorkspaceMeta,
   usesNativeWorkspaceMetaFor,
@@ -485,15 +493,26 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
   });
 
-  it('an encrypted workspace keeps its legacy replica on the native engine and writes the backlog back when switched off', async () => {
+  it('an encrypted workspace upgrade keeps local sessions, uploads what the legacy client never sent, and switches back off with every write', async () => {
     process.env.LODY_PLATFORM = 'cloud';
     const ws = 'ws-e2ee-upgrade';
+    const bucketId = 'lody-e2ee-upgrade';
     const sessionDoc = getSessionRoomId('legacy-session' as SessionId);
     const dataDir = nativeRepoDataDir('cloud');
+    const streamsDir = await fs.mkdtemp(path.join(tempDir, 'streams-'));
+    const streams = await startDevServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(streamsDir, 'riverrun.sqlite'),
+      protocol: 'http1',
+    });
+    await fetch(`${streams.baseUrl}/ds/${bucketId}`, { method: 'PUT' });
     const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
     const dbPath = path.join(storeDir, 'repo.sqlite3');
     /** Each phase opens the replica as its process would; destroying a repo closes its store. */
     const openStore = () => new SqliteRepoStore({ path: dbPath });
+    const legacyRepo = (store: SqliteRepoStore) =>
+      LoroRepo.create<JsonObject>({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
     const appendTurn = async (repo: LoroRepo<JsonObject>, id: string) => {
       const { doc } = await repo.openPersistedDoc(sessionDoc);
       createHistoryWriter(doc).append({
@@ -505,113 +524,275 @@ describe('native Workspace Meta in the CLI daemon', () => {
       } as SessionHistory);
       await repo.persistDocNow(sessionDoc, doc);
     };
+    const turnsOf = (history: unknown) =>
+      ((history ?? []) as { id: string }[]).map((turn) => turn.id);
     const turns = async (repo: LoroRepo<JsonObject>) =>
-      (await repo.openDetachedDoc(sessionDoc))
-        .getList('history')
-        .toJSON()
-        .map((turn: { id: string }) => turn.id);
-    const legacyRepo = (store: SqliteRepoStore) =>
-      LoroRepo.create<JsonObject>({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
-
-    // The released version left a session in this machine's replica (it never
-    // reached the content bucket: the remote here is unreachable throughout).
-    const released = await legacyRepo(openStore());
-    await released.upsertDocMeta(sessionDoc, { title: 'legacy' });
-    await appendTurn(released, 'legacy-turn');
-    await released.flush();
-    await released.destroy();
-
-    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
-    const { client } = await connectNativeRepo({
-      launcher: () => ({ command: process.execPath, args: [hostScript] }),
-      dataDir,
-    });
+      turnsOf((await repo.openDetachedDoc(sessionDoc)).getList('history').toJSON());
     const genesis = new Uint8Array(32).fill(0x42);
-    const seed = new Uint8Array(32).fill(0x11);
-    const signer = new Uint8Array(
-      createPublicKey(
-        createPrivateKey({
-          key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
-          format: 'der',
-          type: 'pkcs8',
-        })
-      )
-        .export({ format: 'der', type: 'spki' })
-        .subarray(-32)
-    );
-    let attached: { close(): void } | undefined;
-    const encrypted = {
-      attachNativeEngine: async () => {
-        let wipe = false;
-        attached = await attachNativeEncryptedWorkspace({
-          client,
-          workspaceId: ws,
-          genesisHash: Buffer.from(genesis).toString('hex'),
-          writer: 'machine-test',
-          contentToken: async () => ({
-            token: 'token',
-            bucketId: 'lody-e2ee-test',
-            gatewayBaseUrl: 'http://127.0.0.1:9',
-            expiresIn: 480,
-          }),
-          syncKeyring: async () => {
-            await client.keyringConfigure(ws, genesis);
-            await client.keyringAdmit(ws, [signer]);
-            await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
-            await client.keyringSetSigner(ws, 'machine-test', seed);
-            await client.keyringSetSealEpoch(ws, 0);
-            return { mayWrite: true };
-          },
-          pendingWipe: {
-            read: async () => wipe,
-            write: async () => void (wipe = true),
-            clear: async () => void (wipe = false),
-          },
-          identities: nativeLocalIdentities(dataDir, ws),
-          scheduleRetry: () => () => {},
-        });
-      },
+    const seeds = { daemon: new Uint8Array(32).fill(0x11), other: new Uint8Array(32).fill(0x22) };
+    const publicKey = (seed: Uint8Array) =>
+      new Uint8Array(
+        createPublicKey(
+          createPrivateKey({
+            key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+            format: 'der',
+            type: 'pkcs8',
+          })
+        )
+          .export({ format: 'der', type: 'spki' })
+          .subarray(-32)
+      );
+    const network = { online: false };
+    const attach = (client: RepoClient, deviceDir: string, writer: string, seed: Uint8Array) => {
+      let wipe = false;
+      return attachNativeEncryptedWorkspace({
+        client,
+        workspaceId: ws,
+        genesisHash: Buffer.from(genesis).toString('hex'),
+        writer,
+        contentToken: async () => {
+          if (!network.online) throw new Error('synthetic_offline');
+          return { token: 'token', bucketId, gatewayBaseUrl: streams.baseUrl, expiresIn: 480 };
+        },
+        syncKeyring: async () => {
+          await client.keyringConfigure(ws, genesis);
+          await client.keyringAdmit(ws, [publicKey(seeds.daemon), publicKey(seeds.other)]);
+          await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
+          await client.keyringSetSigner(ws, writer, seed);
+          await client.keyringSetSealEpoch(ws, 0);
+          return { mayWrite: true };
+        },
+        pendingWipe: {
+          read: async () => wipe,
+          write: async () => void (wipe = true),
+          clear: async () => void (wipe = false),
+        },
+        identities: nativeLocalIdentities(deviceDir, ws),
+        scheduleRetry: () => () => {},
+      });
     };
+    const launcher = () => ({ command: process.execPath, args: [hostScript] });
 
-    // Native on: the session is listed and readable, and a new turn is written.
-    const nativeStore = openStore();
-    const native = await openNativeWorkspaceMeta(
-      ws,
-      nativeStore.storage,
-      dbPath,
-      logger(),
-      encrypted
-    );
-    const onNative = await LoroRepo.createWithExternalMetadata<JsonObject>(
-      {
-        storageAdapter: nativeStore.storage,
-        externalFlockDocs: native.flockDocs,
-        externalDocs: native.docs,
-      },
-      native.meta
-    );
     try {
-      expect((await onNative.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
-      expect(await turns(onNative)).toEqual(['legacy-turn']);
-      await appendTurn(onNative, 'native-turn');
+      // The released version wrote a session while offline: its replica holds
+      // it, and no cursor records the remote ever confirming it.
+      const released = await legacyRepo(openStore());
+      await released.upsertDocMeta(sessionDoc, { title: 'legacy' });
+      await appendTurn(released, 'legacy-turn');
+      await released.flush();
+      await released.destroy();
+
+      // Native on, still offline: the session is listed, reads back and continues.
+      for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
+        process.env[name] = '1';
+      const { client } = await connectNativeRepo({ launcher, dataDir });
+      let daemon: Awaited<ReturnType<typeof attach>> | undefined;
+      const nativeStore = openStore();
+      const native = await openNativeWorkspaceMeta(ws, nativeStore.storage, dbPath, logger(), {
+        attachNativeEngine: async () => {
+          daemon = await attach(client, dataDir, 'machine-daemon', seeds.daemon);
+        },
+        serverVersion: async () => undefined,
+      });
+      const onNative = await LoroRepo.createWithExternalMetadata<JsonObject>(
+        {
+          storageAdapter: nativeStore.storage,
+          externalFlockDocs: native.flockDocs,
+          externalDocs: native.docs,
+        },
+        native.meta
+      );
+      try {
+        expect((await onNative.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
+        expect(await turns(onNative)).toEqual(['legacy-turn']);
+        await appendTurn(onNative, 'native-turn');
+
+        // Back online: another device reads what the legacy client never sent.
+        network.online = true;
+        await daemon!.refresh();
+        await vi.waitFor(
+          async () =>
+            expect(
+              (await client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID)).reduce(
+                (total, status) => total + status.pendingOutbox,
+                0
+              )
+            ).toBe(0),
+          { timeout: 30_000, interval: 200 }
+        );
+        const otherDir = await fs.mkdtemp(path.join(tempDir, 'other-device-'));
+        const other = await connectNativeRepo({ launcher, dataDir: otherDir });
+        const otherHandle = await attach(other.client, otherDir, 'device-other', seeds.other);
+        try {
+          const room = { kind: 'loro_doc' as const, id: sessionDoc };
+          await other.client.createRoom(ws, META_ROOM, 'encrypted');
+          await other.client.createRoom(ws, room, 'encrypted');
+          await other.client.syncRooms(ws, [META_ROOM, room], NATIVE_CONTENT_REMOTE_ID);
+          const otherMeta = createNativeWorkspaceMeta(other.client, ws, (r) => new Error(r));
+          try {
+            expect((await otherMeta.readDoc(sessionDoc))?.meta).toMatchObject({ title: 'legacy' });
+          } finally {
+            await otherMeta.close();
+          }
+          const body = (await other.client.readDoc(ws, room)).value as { history?: unknown };
+          expect(turnsOf(body.history)).toEqual(['legacy-turn', 'native-turn']);
+        } finally {
+          otherHandle.close();
+          await other.close();
+          const pid = JSON.parse(await fs.readFile(path.join(otherDir, 'engine.json'), 'utf8'))
+            .pid as number;
+          process.kill(pid, 'SIGTERM');
+        }
+      } finally {
+        await onNative.destroy();
+        await native.meta.close();
+        daemon?.close();
+      }
+
+      // Switched off: the workspace runs legacy and its replica holds every write.
+      for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
+        process.env[name] = '0';
+      expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+      const backStore = openStore();
+      const back = await legacyRepo(backStore);
+      try {
+        await writeBackNativeWorkspaceMeta(ws, back, backStore.storage, dbPath, logger(), true);
+        expect((await back.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
+        expect(await turns(back)).toEqual(['legacy-turn', 'native-turn']);
+      } finally {
+        await back.destroy();
+      }
     } finally {
-      await onNative.destroy();
-      await native.meta.close();
-      attached?.close();
+      await streams.close();
     }
+  }, 90_000);
 
-    // Switched off with that turn never uploaded: the workspace runs legacy and the
-    // replica holds every write.
-    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '0';
-    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
-    const backStore = openStore();
-    const back = await legacyRepo(backStore);
+  it('an encrypted upgrade queues only what the legacy remote never confirmed', async () => {
+    process.env.LODY_PLATFORM = 'cloud';
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
+    const sessionDoc = getSessionRoomId('confirmed-session' as SessionId);
+    const dataDir = nativeRepoDataDir('cloud');
+    const pendingFor = async (ws: string, confirmed: boolean) => {
+      const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
+      const dbPath = path.join(storeDir, 'repo.sqlite3');
+      const released = await LoroRepo.create<JsonObject>({
+        storageAdapter: new SqliteRepoStore({ path: dbPath }).storage,
+        metaDebounceCommitMs: 0,
+      });
+      await released.upsertDocMeta(sessionDoc, { title: 'synced' });
+      const { doc } = await released.openPersistedDoc(sessionDoc);
+      doc.getMap('session').set('note', 'synced');
+      await released.persistDocNow(sessionDoc, doc);
+      const versions = new Map<string, Record<string, unknown>>([
+        [`${ws}:meta`, released.getMeta().version() as unknown as Record<string, unknown>],
+        [
+          `${ws}:s:confirmed-session`,
+          Object.fromEntries(doc.oplogVersion().toJSON()) as Record<string, unknown>,
+        ],
+      ]);
+      await released.flush();
+      await released.destroy();
+
+      const { client } = await connectNativeRepo({
+        launcher: () => ({ command: process.execPath, args: [hostScript] }),
+        dataDir,
+      });
+      const seed = new Uint8Array(32).fill(0x11);
+      const signer = new Uint8Array(
+        createPublicKey(
+          createPrivateKey({
+            key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+            format: 'der',
+            type: 'pkcs8',
+          })
+        )
+          .export({ format: 'der', type: 'spki' })
+          .subarray(-32)
+      );
+      let handle: { close(): void } | undefined;
+      const store = new SqliteRepoStore({ path: dbPath });
+      const native = await openNativeWorkspaceMeta(ws, store.storage, dbPath, logger(), {
+        attachNativeEngine: async () => {
+          let wipe = false;
+          handle = await attachNativeEncryptedWorkspace({
+            client,
+            workspaceId: ws,
+            genesisHash: '42'.repeat(32),
+            writer: 'machine-daemon',
+            // Configured, never reachable: whatever is queued stays queued.
+            contentToken: async () => ({
+              token: 'token',
+              bucketId: 'lody-e2ee-test',
+              gatewayBaseUrl: 'http://127.0.0.1:9',
+              expiresIn: 480,
+            }),
+            syncKeyring: async () => {
+              await client.keyringConfigure(ws, new Uint8Array(32).fill(0x42));
+              await client.keyringAdmit(ws, [signer]);
+              await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
+              await client.keyringSetSigner(ws, 'machine-daemon', seed);
+              await client.keyringSetSealEpoch(ws, 0);
+              return { mayWrite: true };
+            },
+            pendingWipe: {
+              read: async () => wipe,
+              write: async () => void (wipe = true),
+              clear: async () => void (wipe = false),
+            },
+            identities: nativeLocalIdentities(dataDir, ws),
+            scheduleRetry: () => () => {},
+          });
+        },
+        serverVersion: async (streamId) => (confirmed ? versions.get(streamId) : undefined),
+      });
+      const repo = await LoroRepo.createWithExternalMetadata<JsonObject>(
+        {
+          storageAdapter: store.storage,
+          externalFlockDocs: native.flockDocs,
+          externalDocs: native.docs,
+        },
+        native.meta
+      );
+      try {
+        expect((await repo.getDocMeta(sessionDoc))?.meta.title).toBe('synced');
+        await repo.openDetachedDoc(sessionDoc);
+        return (await client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID)).reduce(
+          (total, status) => total + status.pendingOutbox,
+          0
+        );
+      } finally {
+        await repo.destroy();
+        await native.meta.close();
+        handle?.close();
+      }
+    };
+    // Everything confirmed: nothing is re-signed. Nothing confirmed: all of it is queued.
+    expect(await pendingFor('ws-e2ee-confirmed', true)).toBe(0);
+    expect(await pendingFor('ws-e2ee-unconfirmed', false)).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("reads a stream's confirmed version from the legacy cursor under any gateway URL", async () => {
+    const wsId = 'ws-e2ee-cursor' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(
+      wsId,
+      undefined,
+      await fs.mkdtemp(path.join(tempDir, 'cursor-'))
+    );
     try {
-      await writeBackNativeWorkspaceMeta(ws, back, backStore.storage, dbPath, logger(), true);
-      expect((await back.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
-      expect(await turns(back)).toEqual(['legacy-turn', 'native-turn']);
+      const streamId = `${wsId}:s:cursor-session`;
+      expect(await readStreamServerVersion(store, streamId, 'lody-e2ee-test')).toBeUndefined();
+      const cursor = (baseUrl: string, updatedAtMs: number, counter: number) => ({
+        streamUrl: createLoroStreamUrl({ bucketId: 'lody-e2ee-test', baseUrl, streamId }),
+        nextOffset: '1',
+        serverLowerBoundVersion: { '7': counter },
+        updatedAtMs,
+      });
+      await store.sharedDocumentRemoteCursorStore.save(cursor('https://old.example', 1, 3));
+      await store.sharedDocumentRemoteCursorStore.save(cursor('https://new.example', 2, 5));
+      expect(await readStreamServerVersion(store, streamId, 'lody-e2ee-test')).toEqual({ '7': 5 });
+      expect(await readStreamServerVersion(store, streamId, 'other-bucket')).toBeUndefined();
     } finally {
-      await back.destroy();
+      store.sqliteStore.close();
     }
   });
 });
