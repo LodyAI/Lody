@@ -1221,7 +1221,6 @@ const TodayRow = memo(function TodayRow(props: {
               if (!controller || event.button !== 0 || event.metaKey || event.ctrlKey) return;
               if (event.altKey) return;
               event.preventDefault();
-              // A link opens on its click instead of starting to edit the row.
               if (!event.shiftKey && todayLinkTarget(event.target)) return;
               if (!node) controller.startPage(store);
               else controller.pointerDown(store, node.id, event.currentTarget, event);

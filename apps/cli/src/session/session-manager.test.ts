@@ -1830,4 +1830,70 @@ describe('SessionManager failed agent creation', () => {
     expect(terminated).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
     expect(manager.getSession(sessionId)).toBeNull();
   });
+
+  it('publishes resuming presence step when reviving a session vs creating a fresh ACP session', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.spyOn(Session.prototype, 'createAgent').mockImplementation(async (agentConfig) => {
+      agentConfig.onStartupStage?.({ type: 'initialize_start' });
+      agentConfig.onStartupStage?.({ type: 'new_session_start' });
+      return (agentConfig.resumeSessionId ?? 'acp-fresh') as ACPSessionId;
+    });
+
+    const resumePhases: Array<{ phase: string; detail?: string }> = [];
+    const resumeId = 'resume-stage-session' as SessionId;
+    docs.set(resumeId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: resumeId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => resumePhases.push({ phase, detail }),
+      }),
+      { resumeSessionId: 'acp-old' as ACPSessionId }
+    );
+    expect(resumePhases).toEqual(
+      expect.arrayContaining([
+        { phase: 'acp', detail: 'Starting agent process' },
+        { phase: 'acp', detail: 'Negotiating ACP capabilities' },
+        { phase: 'resuming', detail: 'Resuming agent session' },
+      ])
+    );
+    expect(resumePhases).not.toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+
+    const freshPhases: Array<{ phase: string; detail?: string }> = [];
+    const freshId = 'fresh-stage-session' as SessionId;
+    docs.set(freshId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: freshId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => freshPhases.push({ phase, detail }),
+      })
+    );
+    expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
 });

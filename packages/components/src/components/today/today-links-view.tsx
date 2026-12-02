@@ -13,7 +13,6 @@ import {
 } from './today-links';
 
 const styles = stylex.create({
-  // Notion's link: no accent colour, grey text over a lighter grey underline.
   link: {
     color: colors.secondaryLabel,
     textDecorationLine: 'underline',
