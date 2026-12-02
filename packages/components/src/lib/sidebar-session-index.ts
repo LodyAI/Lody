@@ -65,7 +65,7 @@ export function saveSidebarSessionIndex(
     const value = JSON.stringify(ids);
     if (localStorage.getItem(key) !== value) localStorage.setItem(key, value);
   } catch {
-    // The index is rebuildable and optional.
+    return;
   }
 }
 

@@ -91,7 +91,6 @@ export function useSidebarSessionPreview(runtime: WorkspaceRuntime | null) {
         const id = getSessionIdFromRoomId(event.docId);
         if (!id || closed) return;
         if (!requested.has(id)) return;
-        // Revalidate changed rows before showing them again, including ACL-relevant fields.
         if (rows.delete(id)) publish();
         void read(id).then(publish);
       },

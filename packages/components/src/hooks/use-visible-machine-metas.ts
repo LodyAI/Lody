@@ -66,8 +66,6 @@ export function useVisibleMachineMetas(
   const canQuery =
     enabled && legacyQueriesEnabled && canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated);
   const cachedMachines = useAtomValue(getMachineMetaMapAtom);
-  // Before the full projection is scoped, use the authenticated access rows
-  // only. A machine cache from a previous runtime cannot grant visibility.
   const rawMachines = options.docMetaRequired === false ? EMPTY_MACHINE_METAS : cachedMachines;
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
   const currentUserId = useWorkspaceLocalAccountId();

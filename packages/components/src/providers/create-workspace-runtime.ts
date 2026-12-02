@@ -6339,8 +6339,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
 
-    // A range scan can yield between rooms. An event already observed during
-    // seeding owns that room, including a deletion that removed its snapshot.
     let changedDuringSeed: Set<SessionId> | undefined = new Set();
     const watchHandle = repo.watch(
       (event) => {
@@ -6450,7 +6448,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           }
         }
       } catch {
-        // The live watch still provides activity when the initial read fails.
+        void 0;
       }
       changedDuringSeed = undefined;
       if (disposePromise || backgroundSyncCoordinator !== coordinator) {

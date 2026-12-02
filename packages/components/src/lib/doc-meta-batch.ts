@@ -81,8 +81,6 @@ export function createScanYielder() {
   };
 }
 
-// Session room IDs usually have a uniformly distributed UUID prefix. Open
-// ranges at both ends also include historical IDs and other room types.
 const EXISTENCE_BOUNDARIES = Array.from('0123456789abcdef').flatMap((digit) => [
   SESSION_DOC_PREFIX + digit,
   SESSION_DOC_PREFIX + digit + '8',
@@ -144,8 +142,6 @@ async function tryListDocMetaEntriesFromFlock(
       }
     }
 
-    // Flock sorts composite keys. Each boundary keeps all fields (and any
-    // legacy object-valued row) for the same document in a single scan.
     const docIds = [...existence.keys()];
     for (let i = 0; i < docIds.length; i += META_DOCS_PER_SCAN) {
       signal?.throwIfAborted();
@@ -415,7 +411,10 @@ export async function scanActiveDocMetaBootstrap(
         if (meta) {
           const parent = meta.parentSessionId;
           if (meta.isArchived === true && !(typeof parent === 'string' && parent.length > 0)) {
-            unhydratedArchivedRooms.set(docId, typeof meta.userId === 'string' ? meta.userId : null);
+            unhydratedArchivedRooms.set(
+              docId,
+              typeof meta.userId === 'string' ? meta.userId : null
+            );
           } else {
             entries.push({ docId, meta, exists: true });
           }

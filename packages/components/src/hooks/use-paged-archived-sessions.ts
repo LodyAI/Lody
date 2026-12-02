@@ -42,10 +42,7 @@ import {
   type WorkspaceScopeOptions,
 } from './use-resolved-workspace-scope';
 import { useSessionAccess } from './use-session-access';
-import {
-  useVisibleLocalProjectKeySet,
-  useVisibleMachineIdSet,
-} from './use-visible-session-metas';
+import { useVisibleLocalProjectKeySet, useVisibleMachineIdSet } from './use-visible-session-metas';
 import { useWorkspaceHistoryAccess } from './use-workspace-history-access';
 import { usePlatform } from '@lody/platform/react';
 
@@ -169,8 +166,7 @@ function compareArchiveIndexEntries(
     const cmp = a.title.localeCompare(b.title);
     return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
   }
-  const delta =
-    sortMode === 'newest' ? b.activityAt - a.activityAt : a.activityAt - b.activityAt;
+  const delta = sortMode === 'newest' ? b.activityAt - a.activityAt : a.activityAt - b.activityAt;
   return delta !== 0 ? delta : a.id.localeCompare(b.id);
 }
 
@@ -301,7 +297,8 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
   const usePagedPath =
     scope.enabled &&
     !!runtime &&
-    (unhydratedRooms.size > 0 || (allowEarlyWarmPreview && readArchiveSessionIndex(runtime).length > 0));
+    (unhydratedRooms.size > 0 ||
+      (allowEarlyWarmPreview && readArchiveSessionIndex(runtime).length > 0));
 
   useEffect(() => {
     if (!usePagedPath || !runtime) return undefined;
@@ -360,13 +357,10 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
       return false;
     };
 
-    setPagedResult((prev) =>
-      prev?.runtime === runtime ? { ...prev, loading: true } : null
-    );
+    setPagedResult((prev) => (prev?.runtime === runtime ? { ...prev, loading: true } : null));
 
     void (async () => {
       try {
-        // Fast warm first page on plaintext workspaces before full index finishes.
         if (
           runtime.contentMode === 'plaintext' &&
           admittedRuntime &&
@@ -406,7 +400,9 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
               setPagedResult({
                 runtime,
                 sessions: warmSessions,
-                hasMore: unhydratedRooms.size > warmSessions.length || warmIds.length > warmSessions.length,
+                hasMore:
+                  unhydratedRooms.size > warmSessions.length ||
+                  warmIds.length > warmSessions.length,
                 loading: unhydratedRooms.size > 0,
                 groupTotals: new Map(),
               });
@@ -430,7 +426,6 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
           combinedById.set(session.id, entryFromArchivedSessionMeta(session));
         }
 
-        // Persist top newest hints on admitted plaintext runtimes for fast subsequent Archive opens.
         if (runtime.contentMode === 'plaintext' && admittedRuntime && combinedById.size > 0) {
           const allEntries = [...combinedById.values()];
           allEntries.sort((a, b) => b.activityAt - a.activityAt || a.id.localeCompare(b.id));
@@ -459,9 +454,7 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
         const groupTotals = new Map<string, number>();
         for (const entry of combinedById.values()) {
           if (!passesArchiveScopeAndPrivacy(entry)) continue;
-          if (
-            !matchesSearchIndexEntry(entry, normalizedQuery, effectiveLocalProjectSearchByKey)
-          ) {
+          if (!matchesSearchIndexEntry(entry, normalizedQuery, effectiveLocalProjectSearchByKey)) {
             continue;
           }
           matchingCandidates.push(entry);
@@ -471,16 +464,18 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
           }
         }
 
-        matchingCandidates.sort((a, b) =>
-          compareArchiveIndexEntries(a, b, sortMode, groupMode)
-        );
+        matchingCandidates.sort((a, b) => compareArchiveIndexEntries(a, b, sortMode, groupMode));
 
         const hydratedMap = new Map<string, SessionMeta>(hydratedById);
         const verifiedRows: SessionListEntry[] = [];
         const includedIds = new Set<SessionId>();
         let cursor = 0;
 
-        while (!closed && cursor < matchingCandidates.length && verifiedRows.length < effectiveLimit) {
+        while (
+          !closed &&
+          cursor < matchingCandidates.length &&
+          verifiedRows.length < effectiveLimit
+        ) {
           const batch = matchingCandidates.slice(cursor, cursor + 15);
           cursor += batch.length;
           const loaded = await Promise.all(
@@ -608,7 +603,7 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
       ownedMachineIds,
       readSharedSessions,
       scope.enabled,
-       scope.workspaceId,
+      scope.workspaceId,
       usePagedPath,
       visibleLocalProjectKeys,
       visibleMachineIds,
@@ -661,14 +656,15 @@ export function usePagedArchivedSessions(options: UsePagedArchivedSessionsOption
   ]);
 
   const hasMore = usePagedPath && pagedResult?.runtime === runtime ? pagedResult.hasMore : false;
-  const pageLoading =
-    usePagedPath && (pagedResult?.runtime !== runtime || pagedResult.loading);
+  const pageLoading = usePagedPath && (pagedResult?.runtime !== runtime || pagedResult.loading);
 
   const loadMore = useCallback(() => {
     if (!hasMore || pageLoading) return;
     setPageState((prev) => ({
       key: queryKey,
-      limit: (prev.key === queryKey ? prev.limit : ARCHIVE_SESSION_PAGE_SIZE) + ARCHIVE_SESSION_PAGE_SIZE,
+      limit:
+        (prev.key === queryKey ? prev.limit : ARCHIVE_SESSION_PAGE_SIZE) +
+        ARCHIVE_SESSION_PAGE_SIZE,
     }));
   }, [hasMore, pageLoading, queryKey]);
 

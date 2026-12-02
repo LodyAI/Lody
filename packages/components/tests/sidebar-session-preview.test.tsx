@@ -132,12 +132,24 @@ it('fences in-flight rows on workspace replacement and does not open a plaintext
   localStorage.clear();
   saveSidebarSessionIndex(
     { ...protectedRuntime, contentMode: 'plaintext' },
-    [{ id: 'leaked-plaintext-hint' as SessionId, title: 'Leaked', lastMessageAt: 99 } as SessionMeta],
+    [
+      {
+        id: 'leaked-plaintext-hint' as SessionId,
+        title: 'Leaked',
+        lastMessageAt: 99,
+      } as SessionMeta,
+    ],
     (s) => s.lastMessageAt ?? 0
   );
   saveSidebarSessionIndex(
     protectedRuntime,
-    [{ id: 'e2ee-own' as SessionId, title: 'encrypted conversation 0', lastMessageAt: 10 } as SessionMeta],
+    [
+      {
+        id: 'e2ee-own' as SessionId,
+        title: 'encrypted conversation 0',
+        lastMessageAt: 10,
+      } as SessionMeta,
+    ],
     (s) => s.lastMessageAt ?? 0
   );
   expect(readSidebarSessionIndex(protectedRuntime)).toEqual([]);
@@ -170,14 +182,12 @@ it('discovers cold-start pinned and child-boosted recent candidates in one bound
       lastMessageAt: i * 10,
     });
   }
-  // A child tab with fresh activity promotes its older root (`cold-0`) to the top of unpinned rows.
   await repo.upsertDocMeta(getSessionRoomId('cold-0-tab' as SessionId), {
     id: 'cold-0-tab' as SessionId,
     title: 'Child tab',
     parentSessionId: 'cold-0' as SessionId,
     lastMessageAt: 99_999,
   });
-  // Archived root sessions never enter cold preview candidates.
   await repo.upsertDocMeta(getSessionRoomId('cold-archived' as SessionId), {
     id: 'cold-archived' as SessionId,
     title: 'Archived conversation',

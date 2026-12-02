@@ -19,8 +19,6 @@ export const unhydratedArchivedRoomsAtom = atom<UnhydratedArchivedRooms>(
   EMPTY_UNHYDRATED_ARCHIVED_ROOMS
 );
 
-// A live update only copies the buckets containing the changed rooms. Keep
-// insertion order separately so existing list ordering survives bucketing.
 const buckets = Array.from({ length: 128 }, () => atom<SessionBucket>(new Map()));
 const nextOrderAtom = atom(0);
 
@@ -159,7 +157,6 @@ function collectVisibleRows(
   rows.sort(byInsertionOrder);
   if (Object.keys(pending).length === 0) return rows;
 
-  // Pending sessions retain their first position when the durable row arrives.
   const first: SessionRow[] = [];
   for (const [roomId, placeholder] of Object.entries(pending)) {
     const meta = getCachedSessionMeta(get, roomId) ?? placeholder;
@@ -226,8 +223,6 @@ export const sessionReadRootsAtom = atom(
   (get) => new Map(get(sessionReadRootRowsAtom).map((meta) => [meta.id, meta]))
 );
 
-// Build each relationship once per changed bucket, shared by all parent and
-// opener views. Checking containment and access still happens in the caller.
 const relatedRows = buckets.map((bucket) =>
   atom((get) => {
     const byId = new Map<string, SessionRow[]>();

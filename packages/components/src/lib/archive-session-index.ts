@@ -67,7 +67,10 @@ export function readArchiveSessionIndex(runtime: WorkspaceRuntime): SessionId[] 
 
 export function saveArchiveSessionIndex(
   runtime: WorkspaceRuntime,
-  sessions: readonly Pick<SessionMeta, 'id' | 'isArchived' | 'parentSessionId' | 'lastMessageAt' | 'createdAt'>[]
+  sessions: readonly Pick<
+    SessionMeta,
+    'id' | 'isArchived' | 'parentSessionId' | 'lastMessageAt' | 'createdAt'
+  >[]
 ): void {
   const key = indexKey(runtime);
   if (!key) return;
@@ -89,7 +92,7 @@ export function saveArchiveSessionIndex(
     const value = JSON.stringify(ids);
     if (localStorage.getItem(key) !== value) localStorage.setItem(key, value);
   } catch {
-    // Rebuildable local hint only.
+    return;
   }
 }
 
@@ -110,7 +113,9 @@ export async function readArchivedSession(
 }
 
 function getFlockGetter(runtime: WorkspaceRuntime): FlockGetter | null {
-  const raw = (runtime.repo as { getMeta?: () => Partial<FlockGetter> | null | undefined }).getMeta?.();
+  const raw = (
+    runtime.repo as { getMeta?: () => Partial<FlockGetter> | null | undefined }
+  ).getMeta?.();
   return raw && typeof raw.get === 'function' ? (raw as FlockGetter) : null;
 }
 
