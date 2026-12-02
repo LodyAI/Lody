@@ -361,7 +361,6 @@ export class TodayEditorController {
     );
   }
 
-  // --- external store for React ------------------------------------------
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -530,7 +529,6 @@ export class TodayEditorController {
     return this.dragGhost;
   }
 
-  // --- drag and drop ------------------------------------------------------
   private dayRows(store: TodayPageStore, day: Element) {
     const nodes = new Map(this.rowsOf(store).map((node) => [node.id, node] as const));
     const rows: TodayDropRow[] = [];
@@ -1143,7 +1141,6 @@ export class TodayEditorController {
     };
   }
 
-  // --- activation ---------------------------------------------------------
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
     if (!store.outline.getNode(nodeId)) return;
     this.selection = null;
@@ -1648,7 +1645,6 @@ export class TodayEditorController {
     this.apply(store, focus);
   }
 
-  // --- keys ---------------------------------------------------------------
   /**
    * The selection as offsets. The browser moves the DOM caret before Lexical
    * hears `selectionchange` (e.g. Home then Backspace): read the live DOM
@@ -1777,7 +1773,6 @@ export class TodayEditorController {
     return true;
   }
 
-  // --- keys (outline) -----------------------------------------------------
   private onKeyDown(event: KeyboardEvent): boolean {
     const active = this.active;
     const root = this.root;

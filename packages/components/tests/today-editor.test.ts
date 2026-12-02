@@ -2719,7 +2719,6 @@ describe('Today links and embeds', () => {
     } finally {
       browser.restore();
     }
-    // The text around the link still starts editing.
     await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
     expect(ctx.row(0).querySelector('[contenteditable]')).not.toBeNull();
     ctx.done();
@@ -2754,7 +2753,6 @@ describe('Today links and embeds', () => {
     expect(new URL(frame(0)!.src).origin).toBe('https://www.youtube-nocookie.com');
     expect(new URL(frame(1)!.src).origin).toBe('https://platform.twitter.com');
     expect(ctx.row(2).querySelector('[data-today-embed]')).toBeNull();
-    // The address stays a link above its embed.
     expect(ctx.row(0).querySelector('[data-today-link]')?.textContent).toBe(
       'https://youtu.be/dQw4w9WgXcQ'
     );
