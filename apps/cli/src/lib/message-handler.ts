@@ -3772,7 +3772,6 @@ export class MessageHandler {
         this.activateConversationTurnForACPUpdates(sessionId, turnId),
       clearConversationTurn: (sessionId, turnId) =>
         this.clearConversationTurnIfMatches(sessionId, turnId),
-      getActiveTurnId: (sessionId) => this.store.getActiveTurnId(sessionId),
       clearActiveTurnId: (sessionId, turnId) => this.clearActiveTurnIdIfMatches(sessionId, turnId),
       hasPromptEventsForTurn: (sessionId, turnId) => this.hasPromptEventsForTurn(sessionId, turnId),
       observePromptContentForTurn: (sessionId, turnId) =>

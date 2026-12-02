@@ -198,6 +198,15 @@ import {
 import { buildPrompt } from './session-execution-helpers';
 import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import type { ISession, SessionManager } from './session-manager';
+import {
+  cancelTurnWorkflow,
+  makeTurnRegistry,
+  type ActiveStopPreparation,
+  type InactiveStopOutcome,
+  type PendingInputCancellationPolicy,
+  type TurnHandle,
+  type TurnRegistry,
+} from './turn-control';
 import { readLodyDataDiskInfo } from '@/lib/machine-disk';
 import type { SessionConfig } from './types';
 import { isAllocatedSessionBranchName } from './worktree/branch-name-allocation';
@@ -371,9 +380,10 @@ type TurnInvocation = {
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
 
 type TurnRuntimeState = {
+  readonly handle: TurnHandle<TurnRuntimeState>;
   sessionId: SessionId;
   /** Logical chain tail exposed to Web, cancel, and optimistic steer validation. */
-  turnId: string;
+  readonly turnId: string;
   userTurnId?: string;
   invocation?: TurnInvocation;
   /** Encrypted only: whose authority admitted the claimed turn's verified signer. */
@@ -387,9 +397,9 @@ type TurnRuntimeState = {
   session?: ISession;
   project?: ProjectRef;
   promptStarted: boolean;
-  promptInFlight: boolean;
+  readonly promptInFlight: boolean;
   promptFailed: boolean;
-  finalizeStarted: boolean;
+  readonly finalizeStarted: boolean;
   finalizeCompleted: boolean;
   failureFinalized?: boolean;
   notificationOutcome?: TurnOutcome;
@@ -399,14 +409,14 @@ type TurnRuntimeState = {
   prePromptFailureRecorded: boolean;
   /** Start step in progress; cleared once a Session is bound, so later failures name none. */
   startStage?: SessionStartStage;
-  cancelRequested: boolean;
+  readonly cancelRequested: boolean;
   /**
    * Shutdown interrupted this input's running prompt; the user did not stop it. Its
    * cancellation keeps the dispatch claim in Session metadata, exactly as a crash
    * leaves it, so the next start continues the Turn once.
    */
-  interruptedByProcessEnd?: boolean;
-  pendingInputOnCancel: PendingInputCancellationPolicy;
+  readonly interruptedByProcessEnd: boolean;
+  readonly pendingInputOnCancel: PendingInputCancellationPolicy;
   releaseFailure?: unknown;
   releaseParentAdmission?: () => void;
   rawPromptCompletion?: Promise<void>;
@@ -438,11 +448,11 @@ type TurnRuntimeState = {
    * `finalizeCancelledTurnEffect` — the race interrupts the losing body fiber,
    * which would otherwise read as a user cancellation.
    */
-  initializationStalled: boolean;
+  readonly initializationStalled: boolean;
   fiber?: Fiber.Fiber<unknown, unknown>;
 };
 
-export type PendingInputCancellationPolicy = 'promote' | 'preserve';
+export type { PendingInputCancellationPolicy };
 
 export type SessionExecutionSnapshot = {
   /** Assistant turn currently owned by this service, if any. */
@@ -710,7 +720,6 @@ export type SessionExecutionServiceDeps = {
   ) => string;
   activateConversationTurnForACPUpdates: (sessionId: SessionId, turnId: string) => void;
   clearConversationTurn: (sessionId: SessionId, turnId: string) => void;
-  getActiveTurnId: (sessionId: SessionId) => string | undefined;
   clearActiveTurnId: (sessionId: SessionId, turnId: string) => void;
   buildAcpPromptBlocks: (args: {
     requesterUserId?: string;
@@ -992,7 +1001,7 @@ export class SessionExecutionService {
 
   isMachineIdentityRestoreIdle(): boolean {
     // An execution owner can exist before its active presence is published.
-    return !this.machineIdentityRestoreSealed && this.turnRuntimeBySession.size === 0;
+    return !this.machineIdentityRestoreSealed && this.turnControl.size() === 0;
   }
 
   stopNewIdentityRestoreExecutions(): void {
@@ -1060,7 +1069,7 @@ export class SessionExecutionService {
   }
   waitForImageUploads(id: SessionId, turnId: string | undefined, uploads: Promise<unknown>) {
     const owned = this.ownBookkeeping(id, uploads);
-    const turn = turnId ?? this.turnRuntimeBySession.get(id)?.turnId ?? '';
+    const turn = turnId ?? this.turnControl.get(id)?.turnId ?? '';
     return this.runWorkspaceFinalization(id, turn, () => owned);
   }
   async waitForInboxReleases(): Promise<void> {
@@ -1074,7 +1083,7 @@ export class SessionExecutionService {
     ).catch(async (error: unknown) => {
       this.deps.logger.warn(formatErrorMessage(error));
       if (!this.shutdownAbort.signal.aborted) return;
-      const receipts = [...this.turnRuntimeBySession.values()].map(async (runtime) => {
+      const receipts = this.turnControl.values().map(async ({ data: runtime }) => {
         const owner = runtime.inboxOwner;
         if (!owner || !this.liveInboxExecutionIds.has(owner.id)) return;
         this.deps.logger.warn(
@@ -1096,16 +1105,16 @@ export class SessionExecutionService {
   async drainInboxExecutions(): Promise<void> {
     // Completed executions can enqueue delivery while the first snapshot drains.
     while (this.ownedWork.size) await Promise.allSettled([...this.ownedWork]);
-    const failures = [...this.turnRuntimeBySession.values()].flatMap((runtime) =>
-      runtime.releaseFailure ? [runtime.releaseFailure] : []
-    );
+    const failures = this.turnControl
+      .values()
+      .flatMap(({ data: runtime }) => (runtime.releaseFailure ? [runtime.releaseFailure] : []));
     if (failures.length)
       this.deps.logger.warn(
         `Execution cleanup incomplete for ${failures.length} turns; continuing shutdown`
       );
   }
   async recoverUnreleasedInboxExecutions(): Promise<void> {
-    for (const runtime of this.turnRuntimeBySession.values())
+    for (const { data: runtime } of this.turnControl.values())
       if (runtime.releaseFailure) await this.requestReleaseRecovery(runtime.sessionId);
   }
   private notificationWork:
@@ -1194,7 +1203,7 @@ export class SessionExecutionService {
     );
   }
   async cancelAutomationInput(sessionId: SessionId, turnId: string): Promise<boolean> {
-    const runtime = this.turnRuntimeBySession.get(sessionId);
+    const runtime = this.turnControl.get(sessionId)?.data;
     if (runtime?.invocation?.sourceTurnId === turnId) {
       const result = await this.cancelSession(
         {
@@ -1224,7 +1233,7 @@ export class SessionExecutionService {
 
   /** True once this input drives the session's active runtime turn. */
   automationInputStarted(sessionId: SessionId, turnId: string): boolean {
-    return this.turnRuntimeBySession.get(sessionId)?.invocation?.sourceTurnId === turnId;
+    return this.turnControl.get(sessionId)?.data.invocation?.sourceTurnId === turnId;
   }
   /** Withdraws one queued input without touching an active runtime that already owns it. */
   async withdrawAutomationInput(sessionId: SessionId, turnId: string): Promise<void> {
@@ -1334,15 +1343,14 @@ export class SessionExecutionService {
   }
   quiesceInboxExecutions(): void {
     this.shutdownAbort.abort();
-    for (const runtime of this.turnRuntimeBySession.values()) {
+    for (const handle of this.turnControl.values()) {
+      const runtime = handle.data;
       // A Turn whose prompt already ended is only finishing bookkeeping: not continued.
-      if (runtime.inboxOwner?.input && runtime.promptInFlight && !runtime.cancelRequested)
-        runtime.interruptedByProcessEnd = true;
-      runtime.cancelRequested = true;
-      runtime.pendingInputOnCancel = 'preserve';
+      const interruptedByProcessEnd = Boolean(runtime.inboxOwner?.input && runtime.promptInFlight);
+      const verdict = Effect.runSync(handle.escalateShutdown(interruptedByProcessEnd));
+      if (verdict._tag !== 'Signaled') continue;
       runtime.terminateSessionOnCancel = true;
       runtime.steerWaitController?.abort();
-      this.markTurnCancelled(runtime.sessionId, runtime.turnId);
       this.requestAgentCancelInBackground(runtime, 'active');
       this.requestTurnInterrupt(runtime);
     }
@@ -1354,7 +1362,7 @@ export class SessionExecutionService {
   requestReleaseRecovery(sessionId: SessionId, retired?: TurnRuntimeState): Promise<boolean> {
     const inFlight = this.releaseRecoveryBySession.get(sessionId);
     if (inFlight) return inFlight;
-    const runtime = retired ?? this.turnRuntimeBySession.get(sessionId);
+    const runtime = retired ?? this.turnControl.get(sessionId)?.data;
     if (runtime?.releaseFailure === undefined) {
       return Promise.resolve(false);
     }
@@ -1392,7 +1400,7 @@ export class SessionExecutionService {
   }
 
   async recoverInboxExecution(sessionId: SessionId, retired?: TurnRuntimeState): Promise<void> {
-    const runtime = retired ?? this.turnRuntimeBySession.get(sessionId);
+    const runtime = retired ?? this.turnControl.get(sessionId)?.data;
     if (!runtime?.releaseFailure) return;
     if (runtime.inboxOwner) {
       await runtime.inboxOwner.recover(
@@ -1421,9 +1429,9 @@ export class SessionExecutionService {
     this.releaseParentAdmission(runtime);
   }
 
-  private readonly canceledTurnBySession = new Map<SessionId, string>();
-  private readonly currentTurnBySession = new Map<SessionId, string>();
-  private readonly turnRuntimeBySession = new Map<SessionId, TurnRuntimeState>();
+  /** Single source of truth for live per-session turn ownership, stop reason, and release signals. */
+  private readonly turnControl: TurnRegistry<TurnRuntimeState> =
+    Effect.runSync(makeTurnRegistry<TurnRuntimeState>());
   /**
    * The last cleanly released turn per Session. Work its own Agent continues by itself
    * (woken by a background task, a scheduled wake-up or a cron) still acts for this
@@ -1437,7 +1445,6 @@ export class SessionExecutionService {
   private readonly rewriteBarrierSessions = new Set<SessionId>();
   private readonly childAdmissions = new Map<SessionId, number>();
   private readonly rewriteConflictLeaseSessions = new Set<SessionId>();
-  private readonly turnReleaseWaiters = new Map<SessionId, Map<string, Set<() => void>>>();
   /** At most one goal action waits per session; a newer action replaces it. */
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
@@ -1645,10 +1652,7 @@ export class SessionExecutionService {
         runtime.steerWaitController?.abort();
       }
       const decision = await this.steerMutationQueue.enqueue(runtime.sessionId, async () => {
-        if (
-          this.turnRuntimeBySession.get(runtime.sessionId) !== runtime ||
-          !runtime.promptInFlight
-        ) {
+        if (this.turnControl.get(runtime.sessionId)?.data !== runtime || !runtime.promptInFlight) {
           return { type: 'owner-closed' as const };
         }
 
@@ -1662,7 +1666,7 @@ export class SessionExecutionService {
           throw new Error(`Prompt ${run.turnId} signalled handoff without a successor`);
         }
 
-        runtime.promptInFlight = false;
+        Effect.runSync(runtime.handle.setPhase('finalizing'));
         runtime.activePromptRun = undefined;
         return { type: 'completed' as const, outcome: settled.outcome };
       });
@@ -1941,9 +1945,8 @@ export class SessionExecutionService {
   }
 
   getExecutionSnapshot(sessionId: SessionId): SessionExecutionSnapshot {
-    const runtime = this.turnRuntimeBySession.get(sessionId);
-    const currentTurnId = this.currentTurnBySession.get(sessionId);
-    const activeTurnId = runtime?.turnId ?? currentTurnId;
+    const runtime = this.turnControl.get(sessionId)?.data;
+    const activeTurnId = runtime?.turnId;
     const hasActiveTurn = typeof activeTurnId === 'string' && activeTurnId.length > 0;
     const pendingSession = this.deps.sessionManager.getPendingSession(sessionId);
 
@@ -1999,36 +2002,13 @@ export class SessionExecutionService {
   }
 
   async waitForTurnRelease(sessionId: SessionId, turnId: string): Promise<void> {
-    if (!this.isTurnOwned(sessionId, turnId)) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      let byTurn = this.turnReleaseWaiters.get(sessionId);
-      if (!byTurn) {
-        byTurn = new Map();
-        this.turnReleaseWaiters.set(sessionId, byTurn);
-      }
-      let waiters = byTurn.get(turnId);
-      if (!waiters) {
-        waiters = new Set();
-        byTurn.set(turnId, waiters);
-      }
-      waiters.add(resolve);
-      if (!this.isTurnOwned(sessionId, turnId)) {
-        this.resolveTurnReleaseWaiters(sessionId, turnId);
-      }
-    });
+    await Effect.runPromise(this.turnControl.awaitRelease(sessionId, turnId));
   }
 
   getActiveTurnIds(): Array<{ sessionId: SessionId; turnId: string }> {
-    const bySession = new Map<SessionId, string>();
-    for (const [sessionId, turnId] of this.currentTurnBySession) {
-      bySession.set(sessionId, turnId);
-    }
-    for (const [sessionId, runtime] of this.turnRuntimeBySession) {
-      bySession.set(sessionId, runtime.turnId);
-    }
-    return Array.from(bySession, ([sessionId, turnId]) => ({ sessionId, turnId }));
+    return this.turnControl
+      .values()
+      .map((handle) => ({ sessionId: handle.sessionId, turnId: handle.turnId }));
   }
 
   /**
@@ -2326,7 +2306,7 @@ export class SessionExecutionService {
     // A steer canceled before any provider work has started must remain
     // `pending_apply`; opening the doc here would make the recovery path rewrite
     // it to `pending` and turn a canceled steer into an ordinary follow-up.
-    const runtime = this.turnRuntimeBySession.get(options.sessionId);
+    const runtime = this.turnControl.get(options.sessionId)?.data;
     if (!runtime || !runtime.session) {
       return await rejectAndPromote('no-active-turn');
     }
@@ -2361,7 +2341,7 @@ export class SessionExecutionService {
       expectedPromptRun?: PromptHandoffRun
     ): ProviderSubmissionRejection | null => {
       if (
-        this.turnRuntimeBySession.get(options.sessionId) !== runtime ||
+        this.turnControl.get(options.sessionId)?.data !== runtime ||
         runtime.turnId !== options.expectedTurnId
       ) {
         return 'stale-turn';
@@ -2703,7 +2683,7 @@ export class SessionExecutionService {
         });
         if (
           runtime.cancelRequested ||
-          this.turnRuntimeBySession.get(options.sessionId) !== runtime ||
+          this.turnControl.get(options.sessionId)?.data !== runtime ||
           !runtime.promptInFlight ||
           runtime.turnId !== previousTurnId ||
           runtime.activePromptRun !== ownedPromptRun
@@ -2770,7 +2750,10 @@ export class SessionExecutionService {
           } catch (cause) {
             switchInvocation();
             runtime.releaseFailure = cause;
-            runtime.cancelRequested = true;
+            Effect.runSync(
+              runtime.handle.stopAnyTurn({ _tag: 'InternalAbort', pendingInput: 'preserve' })
+            );
+            runtime.steerWaitController?.abort();
             this.requestAgentCancelInBackground(runtime, 'active');
             this.requestTurnInterrupt(runtime);
             throw cause;
@@ -2802,6 +2785,11 @@ export class SessionExecutionService {
           dispatchSource: 'rpc',
           sessionDoc,
         });
+        // Advance the live handle synchronously with beginConversationTurn so a Stop
+        // arriving during createAssistantEntryForTurn matches this exact handle.
+        Effect.runSync(runtime.handle.advanceTurn(nextTurnId));
+        runtime.workspaceFinalizationDeadlineMs = undefined;
+        runtime.userTurnId = options.userTurnId;
         try {
           await this.deps.createAssistantEntryForTurn(
             options.sessionId,
@@ -2829,11 +2817,7 @@ export class SessionExecutionService {
         });
         ownedPromptRun.successor = nextPromptRun;
         runtime.activePromptRun = nextPromptRun;
-        runtime.turnId = nextTurnId;
-        runtime.workspaceFinalizationDeadlineMs = undefined;
-        runtime.userTurnId = options.userTurnId;
         if (!runtime.cancelRequested) runtime.steerWaitController = new AbortController();
-        this.markCurrentTurn(options.sessionId, nextTurnId);
         ownedPromptRun.signalSuccessor();
         return {
           type: 'session/steer_response',
@@ -3366,36 +3350,52 @@ export class SessionExecutionService {
     options: Pick<
       VisibleSessionTurnOptions,
       'sessionId' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
-    > & { turnId: string }
+    > & { handle: TurnHandle<TurnRuntimeState> }
   ): TurnRuntimeState {
+    const { handle } = options;
     return {
+      handle,
       sessionId: options.sessionId,
-      turnId: options.turnId,
+      get turnId() {
+        return handle.turnId;
+      },
       userTurnId: options.userTurnId,
       invocation: options.invocation,
       goalControl: options.goalControl,
       session: options.session,
       promptStarted: false,
-      promptInFlight: false,
+      get promptInFlight() {
+        return handle.phase === 'prompting';
+      },
       promptFailed: false,
-      finalizeStarted: false,
+      get finalizeStarted() {
+        return handle.phase === 'finalizing';
+      },
       finalizeCompleted: false,
       workspaceGitStateSynced: false,
       prePromptFailureRecorded: false,
-      cancelRequested: false,
-      pendingInputOnCancel: 'preserve',
+      get cancelRequested() {
+        return handle.isCancelled;
+      },
+      get interruptedByProcessEnd() {
+        return handle.interruptedByProcessEnd;
+      },
+      get pendingInputOnCancel() {
+        return handle.pendingInputOnCancel;
+      },
       cancelFinalized: false,
       interruptRequested: false,
       terminateSessionOnCancel: false,
-      initializationStalled: false,
+      get initializationStalled() {
+        return handle.isInitStalled;
+      },
       yieldedFinalization: Promise.resolve(),
       afterRelease: [],
     };
   }
 
   private getTurnRuntime(sessionId: SessionId, turnId: string): TurnRuntimeState | undefined {
-    const runtime = this.turnRuntimeBySession.get(sessionId);
-    return runtime?.turnId === turnId ? runtime : undefined;
+    return this.turnControl.getExact(sessionId, turnId)?.data;
   }
 
   private shouldReportCancelledTurnError(runtime: TurnRuntimeState | undefined): boolean {
@@ -3405,11 +3405,22 @@ export class SessionExecutionService {
     return !runtime.finalizeCompleted;
   }
 
-  private registerTurnRuntime(runtime: TurnRuntimeState): void {
-    this.releasedTurnBySession.delete(runtime.sessionId);
-    this.turnRuntimeBySession.set(runtime.sessionId, runtime);
+  private registerTurnRuntime(
+    options: Pick<
+      VisibleSessionTurnOptions,
+      'sessionId' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
+    > & { turnId: string }
+  ): TurnRuntimeState | undefined {
+    const handle = Effect.runSync(
+      this.turnControl.tryRegister(options.sessionId, options.turnId, (createdHandle) =>
+        this.createTurnRuntime({ ...options, handle: createdHandle })
+      )
+    );
+    if (!handle) return undefined;
+    this.releasedTurnBySession.delete(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
-    this.withdrawNativeWorkCompletion(runtime.sessionId);
+    this.withdrawNativeWorkCompletion(options.sessionId);
+    return handle.data;
   }
 
   /** Completion publications still waiting for agent work that outlived their Turn. */
@@ -3491,7 +3502,7 @@ export class SessionExecutionService {
    * matter (Codex reports none to Lody). A replaced or exited Agent acts for nobody.
    */
   private readInvokingRuntime(sessionId: SessionId): TurnRuntimeState | undefined {
-    const live = this.turnRuntimeBySession.get(sessionId);
+    const live = this.turnControl.get(sessionId)?.data;
     if (live) return live;
     const released = this.releasedTurnBySession.get(sessionId);
     if (!released) return undefined;
@@ -3529,12 +3540,12 @@ export class SessionExecutionService {
 
   /**
    * The only way a turn gives up its in-process slot: drop its live Inbox execution id
-   * and its runtime registration. Idempotent and keyed by turn, so it never frees a
-   * successor. Writing the durable release receipt is the caller's separate step.
+   * and its runtime registration. Idempotent and keyed by handle identity, so it never
+   * frees a successor. Writing the durable release receipt is the caller's separate step.
    */
   private freeTurnSlot(runtime: TurnRuntimeState): void {
     if (runtime.inboxOwner) this.liveInboxExecutionIds.delete(runtime.inboxOwner.id);
-    this.releaseTurnRuntime(runtime.sessionId, runtime.turnId);
+    this.releaseTurnRuntime(runtime);
   }
 
   /** A retired or force-released execution ends as `failed`; a repeated write is a no-op. */
@@ -3546,9 +3557,9 @@ export class SessionExecutionService {
     });
   }
 
-  private releaseTurnRuntime(sessionId: SessionId, turnId: string): void {
-    const runtime = this.turnRuntimeBySession.get(sessionId);
-    const releasedOwner = runtime?.turnId === turnId;
+  private releaseTurnRuntime(runtime: TurnRuntimeState): void {
+    const { sessionId, turnId } = runtime;
+    const releasedOwner = Effect.runSync(runtime.handle.release());
     if (releasedOwner) {
       const rawPrompt =
         runtime.session?.agentClient?.pendingPromptCompletion ?? runtime.rawPromptCompletion;
@@ -3564,7 +3575,6 @@ export class SessionExecutionService {
       } else {
         this.releaseParentAdmission(runtime);
       }
-      this.turnRuntimeBySession.delete(sessionId);
       if (this.canContinueAfterRelease(runtime)) this.releasedTurnBySession.set(sessionId, runtime);
       else this.releasedTurnBySession.delete(sessionId);
       daemonLossObserver.changed();
@@ -3574,36 +3584,12 @@ export class SessionExecutionService {
     if (releasedOwner || this.turnAnalyticsBySession.get(sessionId)?.turnId === turnId) {
       this.turnAnalyticsBySession.delete(sessionId);
     }
-    this.clearCurrentTurn(sessionId, turnId);
-    this.resolveTurnReleaseWaiters(sessionId, turnId);
   }
 
   private releaseParentAdmission(runtime: TurnRuntimeState): void {
     const release = runtime.releaseParentAdmission;
     runtime.releaseParentAdmission = undefined;
     release?.();
-  }
-
-  private isTurnOwned(sessionId: SessionId, turnId: string): boolean {
-    return (
-      this.turnRuntimeBySession.get(sessionId)?.turnId === turnId ||
-      this.currentTurnBySession.get(sessionId) === turnId
-    );
-  }
-
-  private resolveTurnReleaseWaiters(sessionId: SessionId, turnId: string): void {
-    const byTurn = this.turnReleaseWaiters.get(sessionId);
-    const waiters = byTurn?.get(turnId);
-    if (!waiters) {
-      return;
-    }
-    byTurn?.delete(turnId);
-    if (byTurn?.size === 0) {
-      this.turnReleaseWaiters.delete(sessionId);
-    }
-    for (const resolve of waiters) {
-      resolve();
-    }
   }
 
   private tryPromise<T>(
@@ -3887,11 +3873,7 @@ export class SessionExecutionService {
     lease: SessionActivePresenceLease
   ): Effect.Effect<never, unknown, never> {
     return lease.awaitInitializationStall.pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          runtime.initializationStalled = true;
-        })
-      ),
+      Effect.tap(() => runtime.handle.recordInitStall()),
       Effect.flatMap((stall) =>
         this.recordKnownChatFailureAndHaltEffect({
           sessionId,
@@ -3911,10 +3893,6 @@ export class SessionExecutionService {
     return this.deps.holdSessionActivePresence(sessionId, phase);
   }
 
-  private async finalizeCancelledTurn(options: TurnCancellationFinalizerOptions): Promise<void> {
-    await Effect.runPromise(this.finalizeCancelledTurnEffect(options));
-  }
-
   private finalizeCancelledTurnEffect(
     options: TurnCancellationFinalizerOptions
   ): Effect.Effect<void, never, never> {
@@ -3927,7 +3905,7 @@ export class SessionExecutionService {
     return Effect.gen(function* () {
       if (runtime) {
         runtime.cancelFinalized = true;
-        runtime.cancelRequested = true;
+        yield* runtime.handle.stopAnyTurn({ _tag: 'InternalAbort', pendingInput: 'preserve' });
         runtime.steerWaitController?.abort();
       }
       self.deps.clearActiveTurnId(options.sessionId, options.turnId);
@@ -4049,12 +4027,6 @@ export class SessionExecutionService {
       }
     }).pipe(
       Effect.uninterruptible,
-      Effect.ensuring(
-        Effect.sync(() => {
-          self.clearTurnCancellation(options.sessionId, options.turnId);
-          self.clearCurrentTurn(options.sessionId, options.turnId);
-        })
-      ),
       Effect.catch((error) =>
         Effect.sync(() => {
           self.deps.logger.warn(
@@ -4237,7 +4209,7 @@ export class SessionExecutionService {
     code?: string;
     message: string;
   }): Promise<void> {
-    const notificationRuntime = this.turnRuntimeBySession.get(options.sessionId);
+    const notificationRuntime = this.turnControl.get(options.sessionId)?.data;
     if (notificationRuntime)
       notificationRuntime.notificationOutcome = {
         kind: 'failed',
@@ -4245,12 +4217,7 @@ export class SessionExecutionService {
       };
     // turn_failed (spec §5b, P0). These are known, pre-prompt halts — not ACP
     // protocol errors — so is_acp_error=false.
-    this.captureTurnFailed(
-      options.sessionId,
-      this.currentTurnBySession.get(options.sessionId),
-      options.reason,
-      false
-    );
+    this.captureTurnFailed(options.sessionId, notificationRuntime?.turnId, options.reason, false);
     // session/restore_failed & session/init_failed (spec §5b, P0): the two known
     // halts that map to dedicated lifecycle events.
     if (options.reason === 'session_restore_failed') {
@@ -4464,7 +4431,7 @@ export class SessionExecutionService {
             self.deps.logger.warn(
               `[${sessionId}] Session start hit a temporary system error (${failure}); starting attempt ${index + 2} of ${attempts} in ${waitMs}ms`
             );
-            if (self.turnRuntimeBySession.get(sessionId) === runtime) {
+            if (self.turnControl.get(sessionId)?.data === runtime) {
               self.deps.setSessionActivePresencePhase(
                 sessionId,
                 'initializing',
@@ -4654,8 +4621,7 @@ export class SessionExecutionService {
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
-    const turnId =
-      this.turnRuntimeBySession.get(sessionId)?.turnId ?? this.currentTurnBySession.get(sessionId);
+    const turnId = this.turnControl.get(sessionId)?.turnId;
     try {
       await this.deps.turnFinalization.finalizeACPState(sessionId, turnId);
     } catch (finalizationError) {
@@ -4684,7 +4650,7 @@ export class SessionExecutionService {
 
         this.captureTurnFailed(
           sessionId,
-          this.currentTurnBySession.get(sessionId),
+          this.turnControl.get(sessionId)?.turnId,
           failureReason,
           true
         );
@@ -4717,7 +4683,7 @@ export class SessionExecutionService {
 
         this.captureTurnFailed(
           sessionId,
-          this.currentTurnBySession.get(sessionId),
+          this.turnControl.get(sessionId)?.turnId,
           'agent_disconnected',
           true
         );
@@ -4743,14 +4709,14 @@ export class SessionExecutionService {
 
     await this.runWorkspaceFinalization(
       sessionId,
-      this.turnRuntimeBySession.get(sessionId)?.turnId ?? '',
+      this.turnControl.get(sessionId)?.turnId ?? '',
       (signal) =>
         this.deps.turnFinalization.refreshCodeCollabSharedState?.(sessionId, signal) ??
         Promise.resolve()
     );
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
-    const requesterUserId = this.turnRuntimeBySession.get(sessionId)?.invocation?.requesterUserId;
+    const requesterUserId = this.turnControl.get(sessionId)?.data.invocation?.requesterUserId;
     if (requesterUserId) {
       this.scheduleLiveActivitySummarySync(requesterUserId, {
         sessionId,
@@ -5084,7 +5050,7 @@ export class SessionExecutionService {
       span.end({ outcome });
       return outcome;
     }
-    const existingRuntime = this.turnRuntimeBySession.get(sessionId);
+    const existingRuntime = this.turnControl.get(sessionId)?.data;
     if (existingRuntime) {
       releaseConflict();
       this.captureDuplicateDispatchPrevented(sessionId, existingRuntime.turnId, userTurnId);
@@ -5224,9 +5190,15 @@ export class SessionExecutionService {
         sessionDoc,
         deferACPUpdateTarget: true,
       });
-      this.markCurrentTurn(sessionId, turnId);
-      runtime = this.createTurnRuntime({ ...options, turnId });
-      this.registerTurnRuntime(runtime);
+      const registered = this.registerTurnRuntime({ ...options, turnId });
+      if (!registered) {
+        const activeTurnId = this.turnControl.get(sessionId)?.turnId ?? turnId;
+        this.deps.clearConversationTurn(sessionId, turnId);
+        this.captureDuplicateDispatchPrevented(sessionId, activeTurnId, userTurnId);
+        span.end({ outcome: 'duplicate', activeTurnId });
+        return 'duplicate';
+      }
+      runtime = registered;
     } finally {
       releaseConflict();
     }
@@ -5353,10 +5325,7 @@ export class SessionExecutionService {
           Effect.gen(function* () {
             const turnRuntime = runtime;
             const wasInterrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause);
-            const wasCancelled =
-              turnRuntime.cancelRequested ||
-              self.isTurnCancelled(sessionId, turnRuntime.turnId) ||
-              wasInterrupted;
+            const wasCancelled = turnRuntime.cancelRequested || wasInterrupted;
             if (turnRuntime.initializationStalled) {
               yield* self.finalizeStalledInitializationEffect(turnRuntime);
             } else if (wasCancelled) {
@@ -5409,8 +5378,7 @@ export class SessionExecutionService {
                 }).pipe(Effect.andThen(Effect.failCause(cause)))
               )
             );
-            if (!turnRuntime.releaseFailure && !inboxInput)
-              self.releaseTurnRuntime(sessionId, turnRuntime.turnId);
+            if (!turnRuntime.releaseFailure && !inboxInput) self.releaseTurnRuntime(turnRuntime);
           })
       ).pipe(
         Effect.flatMap((presenceScope) =>
@@ -5420,8 +5388,10 @@ export class SessionExecutionService {
                 isSessionCollaborationStopped(self.deps.workspaceDocument.repo, sessionId)
               )
             ) {
-              runtime.cancelRequested = true;
-              runtime.pendingInputOnCancel = 'preserve';
+              yield* runtime.handle.stopAnyTurn({
+                _tag: 'InternalAbort',
+                pendingInput: 'preserve',
+              });
               return undefined;
             }
             const presenceLease = yield* Scope.provide(
@@ -5480,11 +5450,7 @@ export class SessionExecutionService {
               const userTurnWasCancelled = yield* self.tryPromise(() =>
                 self.isUserTurnCancelled(sessionDoc, runtime.userTurnId)
               );
-              if (
-                !runtime.cancelRequested &&
-                !self.isTurnCancelled(sessionId, runtime.turnId) &&
-                !userTurnWasCancelled
-              ) {
+              if (!runtime.cancelRequested && !userTurnWasCancelled) {
                 // A completed create/restore fence must not override a later
                 // keep cancellation after a replacement has been prepared.
                 if (cancelOptions?.terminateSession) {
@@ -5582,8 +5548,10 @@ export class SessionExecutionService {
                   isSessionCollaborationStopped(self.deps.workspaceDocument.repo, sessionId)
                 )
               ) {
-                runtime.cancelRequested = true;
-                runtime.pendingInputOnCancel = 'preserve';
+                yield* runtime.handle.stopAnyTurn({
+                  _tag: 'InternalAbort',
+                  pendingInput: 'preserve',
+                });
               }
               yield* abortIfCancelled();
               if (!runtime.promptStarted && options.onTurnStarted) {
@@ -5678,10 +5646,7 @@ export class SessionExecutionService {
               self.deps.activateConversationTurnForACPUpdates(sessionId, runtime.turnId);
 
               yield* Effect.acquireUseRelease(
-                Effect.sync(() => {
-                  runtime.promptInFlight = true;
-                  return activeSession;
-                }),
+                runtime.handle.setPhase('prompting').pipe(Effect.as(activeSession)),
                 () =>
                   self
                     .tryPromise((signal) =>
@@ -5787,8 +5752,10 @@ export class SessionExecutionService {
                       )
                     ),
                 () =>
-                  Effect.sync(() => {
-                    runtime.promptInFlight = false;
+                  Effect.gen(function* () {
+                    if (runtime.handle.phase === 'prompting') {
+                      yield* runtime.handle.setPhase('preparing');
+                    }
                     runtime.activePromptRun = undefined;
                   })
               );
@@ -6008,13 +5975,10 @@ export class SessionExecutionService {
       isSessionTurnCancelled(error) ||
       runtime.cancelFinalized ||
       runtime.cancelRequested ||
-      this.isTurnCancelled(sessionId, runtime.turnId) ||
       (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId))
     ) {
       const explicitlyCancelled =
-        runtime.cancelRequested ||
-        this.isTurnCancelled(sessionId, runtime.turnId) ||
-        (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId));
+        runtime.cancelRequested || (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId));
       runtime.notificationOutcome = explicitlyCancelled
         ? { kind: 'cancelled' }
         : { kind: 'unknown', code: 'execution_interrupted' };
@@ -6289,7 +6253,7 @@ export class SessionExecutionService {
     sourceTurnId: string,
     audience: TurnResultAudience
   ): void {
-    const invocation = this.turnRuntimeBySession.get(sessionId)?.invocation;
+    const invocation = this.turnControl.get(sessionId)?.data.invocation;
     if (
       invocation?.sourceTurnId === sourceTurnId &&
       (!invocation.notificationAudience || invocation.notificationAudience.kind === 'unknown')
@@ -6370,22 +6334,6 @@ export class SessionExecutionService {
       this.deps.logger.error(
         `[${fact.sessionId}] Turn notification submission failed: ${formatErrorMessage(error)}`
       );
-    }
-  }
-
-  private markCurrentTurn(sessionId: SessionId, turnId: string): void {
-    this.currentTurnBySession.set(sessionId, turnId);
-  }
-
-  private clearCurrentTurn(sessionId: SessionId, turnId?: string): void {
-    const currentTurnId = this.currentTurnBySession.get(sessionId);
-    if (!turnId || currentTurnId === turnId) {
-      this.currentTurnBySession.delete(sessionId);
-      daemonLossObserver.changed();
-      const releasedTurnId = turnId ?? currentTurnId;
-      if (releasedTurnId && this.turnRuntimeBySession.get(sessionId)?.turnId !== releasedTurnId) {
-        this.resolveTurnReleaseWaiters(sessionId, releasedTurnId);
-      }
     }
   }
 
@@ -6512,7 +6460,7 @@ export class SessionExecutionService {
 
   /** The `userTurnId` owned by the session's active turn runtime, if any. */
   getActiveUserTurnId(sessionId: SessionId): string | undefined {
-    return this.turnRuntimeBySession.get(sessionId)?.userTurnId;
+    return this.turnControl.get(sessionId)?.data.userTurnId;
   }
 
   /**
@@ -6673,18 +6621,12 @@ export class SessionExecutionService {
     });
   }
 
-  private markTurnCancelled(sessionId: SessionId, turnId: string): void {
-    this.canceledTurnBySession.set(sessionId, turnId);
-  }
-
-  private isTurnCancelled(sessionId: SessionId, turnId: string): boolean {
-    return this.canceledTurnBySession.get(sessionId) === turnId;
-  }
-
-  private clearTurnCancellation(sessionId: SessionId, turnId?: string): void {
-    if (!turnId || this.canceledTurnBySession.get(sessionId) === turnId) {
-      this.canceledTurnBySession.delete(sessionId);
-    }
+  private clearCancelRequestBestEffort(sessionId: SessionId): Effect.Effect<void, never, never> {
+    return this.ignoreWithWarning(
+      sessionId,
+      'Failed to clear cancel request',
+      this.tryPromise(() => this.clearCancelRequest(sessionId))
+    );
   }
 
   private async getSessionHistoryQuery(sessionDoc: SessionDocument) {
@@ -7497,15 +7439,14 @@ export class SessionExecutionService {
         userEmail,
         onPresencePhase: (phase, detail) => {
           if (
-            self.turnRuntimeBySession.get(sessionId) === ctx.runtime &&
+            self.turnControl.get(sessionId)?.data === ctx.runtime &&
             !ctx.runtime.initializationStalled &&
             !ctx.runtime.cancelRequested
           )
             self.deps.setSessionActivePresencePhase(sessionId, phase, detail);
         },
         onStartStage: (stage) => {
-          if (self.turnRuntimeBySession.get(sessionId) === ctx.runtime)
-            ctx.runtime.startStage = stage;
+          if (self.turnControl.get(sessionId)?.data === ctx.runtime) ctx.runtime.startStage = stage;
         },
       };
 
@@ -8030,7 +7971,7 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      runtime.finalizeStarted = true;
+      yield* runtime.handle.setPhase('finalizing');
       yield* self.tryPromise((signal) =>
         traceAsync(
           self.deps.logger,
@@ -8044,7 +7985,7 @@ export class SessionExecutionService {
               turnId: completedTurnId,
               project,
               producedOutput,
-              isTurnCancelled: () => self.isTurnCancelled(sessionId, completedTurnId),
+              isTurnCancelled: () => runtime.cancelRequested,
               abortSignal: signal,
             })
         )
@@ -8089,8 +8030,6 @@ export class SessionExecutionService {
       }
 
       yield* abortIfCancelled();
-
-      self.clearTurnCancellation(sessionId, completedTurnId);
 
       yield* self
         .tryPromise(() =>
@@ -8699,14 +8638,14 @@ export class SessionExecutionService {
           // Capture the exact Turn owner, not a session-id lookup at callback time.
           sessionConfig.onPresencePhase = (phase, detail) => {
             if (
-              self.turnRuntimeBySession.get(sessionId) === runtime &&
+              self.turnControl.get(sessionId)?.data === runtime &&
               !runtime.initializationStalled &&
               !runtime.cancelRequested
             )
               self.deps.setSessionActivePresencePhase(sessionId, phase, detail);
           };
           sessionConfig.onStartStage = (stage) => {
-            if (self.turnRuntimeBySession.get(sessionId) === runtime) runtime.startStage = stage;
+            if (self.turnControl.get(sessionId)?.data === runtime) runtime.startStage = stage;
           };
           sessionConfig.worktreeScriptHistoryInsertBeforeEntryId = turnId;
           // Parent metadata may change after authorization; recheck before any process starts.
@@ -8880,7 +8819,7 @@ export class SessionExecutionService {
 
           yield* abortIfCancelled();
 
-          runtime.finalizeStarted = true;
+          yield* runtime.handle.setPhase('finalizing');
           yield* self.tryPromise((signal) =>
             traceAsync(
               self.deps.logger,
@@ -8894,7 +8833,7 @@ export class SessionExecutionService {
                   turnId: completedTurnId,
                   project,
                   producedOutput,
-                  isTurnCancelled: () => self.isTurnCancelled(sessionId, completedTurnId),
+                  isTurnCancelled: () => runtime.cancelRequested,
                   abortSignal: signal,
                 })
             )
@@ -8941,8 +8880,6 @@ export class SessionExecutionService {
 
           yield* abortIfCancelled();
 
-          self.clearTurnCancellation(sessionId, completedTurnId);
-
           yield* self.tryPromise(() =>
             traceAsync(
               self.deps.logger,
@@ -8962,13 +8899,14 @@ export class SessionExecutionService {
       if (await isSessionCollaborationStopped(this.deps.workspaceDocument.repo, sessionId))
         this.releasedTurnBySession.delete(sessionId);
     }
-    for (const [sessionId, runtime] of this.turnRuntimeBySession) {
+    for (const handle of this.turnControl.values()) {
+      const { sessionId } = handle;
       if (await isSessionCollaborationStopped(this.deps.workspaceDocument.repo, sessionId)) {
         await this.cancelSession(
           {
             type: 'session/cancel',
             sessionId,
-            turnId: runtime.turnId,
+            turnId: handle.turnId,
             machineId: this.deps.machineId,
             workspaceId: this.deps.workspaceId,
           },
@@ -9027,11 +8965,7 @@ export class SessionExecutionService {
   }
 
   private liveTurnId(sessionId: SessionId): string | undefined {
-    return (
-      this.deps.getActiveTurnId(sessionId) ??
-      this.currentTurnBySession.get(sessionId) ??
-      this.turnRuntimeBySession.get(sessionId)?.turnId
-    );
+    return this.turnControl.get(sessionId)?.turnId;
   }
 
   /**
@@ -9110,255 +9044,220 @@ export class SessionExecutionService {
   }> {
     const { sessionId, turnId } = message;
     const pendingInput = options.pendingInput ?? 'preserve';
+    const prePromptSession = options.prePromptSession ?? 'discard';
+    const shouldPauseLegacyDrafts = options.pauseInbox !== false && message.pauseInbox !== false;
     // Legacy clients cannot send trusted human receipts to resume a persistent pause.
     // Their Stop still cancels this execution, without opting into Inbox pause.
     const pauseInbox =
-      options.pauseInbox !== false &&
-      message.pauseInbox !== false &&
+      shouldPauseLegacyDrafts &&
       (options.pauseInbox === true || message.pauseInbox === true || Boolean(message.cancelId));
-    if (message.subagentTaskId) {
-      // This control never writes lastCanceledTurn or interrupts the parent runtime.
-      if (
-        this.deps.getActiveTurnId(sessionId) !== turnId &&
-        this.currentTurnBySession.get(sessionId) !== turnId
+
+    const self = this;
+    return await Effect.runPromise(
+      cancelTurnWorkflow(
+        this.turnControl,
+        {
+          sessionId,
+          turnId,
+          ...(message.subagentTaskId ? { subagentTaskId: message.subagentTaskId } : {}),
+          reason: { _tag: 'UserStop', pendingInput, prePromptSession },
+        },
+        {
+          cancelSubagent: (_handle, subagentTaskId) =>
+            Effect.gen(function* () {
+              const client = self.deps.sessionManager.getSession(sessionId)?.agentClient;
+              if (!client?.isCreated()) {
+                return { success: false as const, error: 'The agent is no longer connected.' };
+              }
+              return yield* self
+                .tryPromise(() => client.cancelSubagent(subagentTaskId))
+                .pipe(
+                  Effect.as({ success: true as const }),
+                  Effect.catch((error) =>
+                    Effect.succeed({
+                      success: false as const,
+                      error: error instanceof Error ? error.message : String(error),
+                    })
+                  )
+                );
+            }),
+          onStopRequested: (targetSessionId, targetTurnId) =>
+            Effect.sync(() => {
+              // Stop also ends the authority of work the Agent continues by itself.
+              this.releasedTurnBySession.delete(targetSessionId);
+              this.withdrawNativeWorkCompletion(targetSessionId);
+              this.deps.logger.info(`Session stop requested: ${targetSessionId}`);
+              this.deps.logger.debug(
+                `[${targetSessionId}] Received stop request for turn ${targetTurnId}`
+              );
+            }),
+          prepareActiveStop: (handle, targetTurnId) =>
+            this.tryPromise(async (): Promise<ActiveStopPreparation<TurnRuntimeState>> => {
+              const stoppedRuntime = handle.data;
+              // Legacy and degraded hosts still retain ordinary queued drafts on Stop.
+              // Interrupt-and-send and Edit & Resend opt out explicitly.
+              if ((!this.operationInbox || !pauseInbox) && shouldPauseLegacyDrafts) {
+                await this.pauseQueuedDrafts(sessionId);
+              }
+              if (this.operationInbox && stoppedRuntime.invocation?.requesterUserId && pauseInbox) {
+                const scope = {
+                  workspaceId: this.deps.workspaceId,
+                  sessionId,
+                  userId: stoppedRuntime.invocation.requesterUserId,
+                };
+                const pendingIds = await this.pendingInboxInputIds(sessionId);
+                try {
+                  const paused = await this.operationInbox.pause(
+                    scope,
+                    stoppedRuntime.inboxOwner?.id ?? targetTurnId,
+                    pendingIds,
+                    message.cancelId
+                  );
+                  if (!paused) {
+                    return { _tag: 'Reject', error: 'Execution changed before Stop.' };
+                  }
+                  await this.retainStoppedQueue(sessionId);
+                  const successor = this.turnControl.get(sessionId);
+                  if (
+                    successor &&
+                    successor !== handle &&
+                    successor.data.inboxOwner?.input?.inputId ===
+                      `inbox:${stoppedRuntime.inboxOwner?.id ?? targetTurnId}`
+                  ) {
+                    return {
+                      _tag: 'RedirectToSuccessor',
+                      successor,
+                      turnId: successor.turnId,
+                    };
+                  }
+                } catch (error) {
+                  return {
+                    _tag: 'FailSafeAbort',
+                    error: `Stop could not be saved: ${formatErrorMessage(error)}`,
+                  };
+                }
+              }
+              if (this.operationInbox && stoppedRuntime.inboxOwner?.input && !pauseInbox) {
+                const cancelled = await this.operationInbox.cancelExecution(
+                  stoppedRuntime.inboxOwner.input,
+                  stoppedRuntime.inboxOwner.id ?? targetTurnId,
+                  shouldPauseLegacyDrafts ? 'user_stop' : undefined
+                );
+                if (!cancelled) {
+                  return { _tag: 'Reject', error: 'Execution changed before cancellation.' };
+                }
+              }
+              return { _tag: 'Proceed' };
+            }),
+          applyActiveStop: (handle, phase, firstStop, reason) =>
+            Effect.sync(() => {
+              const runtime = handle.data;
+              this.pendingGoalTurnBySession.delete(sessionId);
+              if (firstStop && !runtime.promptStarted && reason.prePromptSession !== 'keep') {
+                // Config calls already sent to ACP can outlive the owner interruption.
+                // Stop discards that process; Edit & Resend keeps its prepared replacement.
+                // Creation/restoration retain their independent terminate-on-cancel fence.
+                runtime.terminateSessionOnCancel = true;
+              }
+              runtime.steerWaitController?.abort();
+              const runtimeSession =
+                runtime.session ?? this.deps.sessionManager.getSession(sessionId);
+              if (
+                runtime.cancellationDrain &&
+                (runtimeSession?.agentClient?.pendingPromptCompletion ||
+                  runtime.pendingSteerConfig?.size)
+              ) {
+                return;
+              }
+              if (phase === 'finalizing') {
+                this.deps.logger.debug(
+                  `[${sessionId}] Stop request received while turn ${runtime.turnId} is finalizing; interrupting owner turn`
+                );
+                this.requestTurnInterrupt(runtime);
+                return;
+              }
+              if (phase === 'prompting') {
+                if (!runtimeSession?.agentClient?.isCreated() || !runtimeSession.acpSessionId) {
+                  this.deps.logger.debug(
+                    `[${sessionId}] Stop requested while prompt is in flight but ACP session is not ready; interrupting owner turn`
+                  );
+                  this.requestTurnInterrupt(runtime);
+                  return;
+                }
+                // Keep the owner alive until ACP returns; cancel acknowledgement is not prompt completion.
+                this.requestAgentCancelInBackground(runtime, 'active');
+                void this.drainCancelledPrompt(runtimeSession, runtime).catch((error: unknown) => {
+                  this.deps.logger.warn(
+                    `[${sessionId}] Failed to drain cancelled prompt: ${formatErrorMessage(error)}`
+                  );
+                });
+                return;
+              }
+              this.deps.logger.debug(
+                `[${sessionId}] Stop request recorded for turn ${runtime.turnId}; interrupting owner turn`
+              );
+              this.requestTurnInterrupt(runtime);
+            }),
+          applyFailSafeStop: (handle) =>
+            Effect.sync(() => {
+              const runtime = handle.data;
+              runtime.steerWaitController?.abort();
+              this.requestAgentCancelInBackground(runtime, 'active');
+              this.requestTurnInterrupt(runtime);
+            }),
+          handleInactiveStop: (targetSessionId, targetTurnId) =>
+            this.tryPromise(async (): Promise<InactiveStopOutcome<TurnRuntimeState>> => {
+              const target = this.operationInbox?.pauseTarget(
+                this.deps.workspaceId,
+                targetSessionId,
+                targetTurnId
+              );
+              if (this.operationInbox && target && pauseInbox) {
+                const pendingIds = await this.pendingInboxInputIds(targetSessionId);
+                const paused = await this.operationInbox.pause(
+                  target,
+                  target.executionId,
+                  pendingIds,
+                  message.cancelId
+                );
+                if (paused) {
+                  await this.retainStoppedQueue(targetSessionId);
+                  const successor = this.turnControl.get(targetSessionId);
+                  if (
+                    successor?.data.inboxOwner?.input?.inputId === `inbox:${target.executionId}`
+                  ) {
+                    return {
+                      _tag: 'RedirectToSuccessor',
+                      successor,
+                      turnId: successor.turnId,
+                    };
+                  }
+                  return { _tag: 'Paused' };
+                }
+              }
+              // Stop always ends the turn the user sees: with no execution here, the
+              // unfinished entry is closed instead of ignored.
+              if (
+                await this.closeDeadAssistantTurn(targetSessionId, {
+                  turnId: targetTurnId,
+                  requireSettledUserTurn: false,
+                })
+              ) {
+                if (shouldPauseLegacyDrafts) await this.pauseQueuedDrafts(targetSessionId);
+                this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
+              } else {
+                const currentTurnId = this.turnControl.get(targetSessionId)?.turnId;
+                this.deps.logger.debug(
+                  `[${targetSessionId}] Ignoring stop request for stale turn ${targetTurnId} (current=${currentTurnId ?? 'none'})`
+                );
+              }
+              return { _tag: 'NotLive' };
+            }),
+          clearCancelRequestBestEffort: (targetSessionId) =>
+            this.clearCancelRequestBestEffort(targetSessionId),
+        }
       )
-        return { success: false, error: 'The parent turn is no longer active.' };
-      const client = this.deps.sessionManager.getSession(sessionId)?.agentClient;
-      if (!client?.isCreated())
-        return { success: false, error: 'The agent is no longer connected.' };
-      try {
-        await client.cancelSubagent(message.subagentTaskId);
-        return { success: true };
-      } catch (error) {
-        return { success: false, error: error instanceof Error ? error.message : String(error) };
-      }
-    }
-    // Stop also ends the authority of work the Agent continues by itself.
-    this.releasedTurnBySession.delete(sessionId);
-    this.withdrawNativeWorkCompletion(sessionId);
-    this.deps.logger.info(`Session stop requested: ${sessionId}`);
-    this.deps.logger.debug(`[${sessionId}] Received stop request for turn ${turnId}`);
-    const activeTurnId = this.deps.getActiveTurnId(sessionId);
-    const executionTurnId = this.currentTurnBySession.get(sessionId);
-    const runtimeTurnId = this.turnRuntimeBySession.get(sessionId)?.turnId;
-    const isPrompting = activeTurnId === turnId;
-    const isCurrentExecutionTurn = executionTurnId === turnId || runtimeTurnId === turnId;
-    const currentTurnId = activeTurnId ?? executionTurnId ?? runtimeTurnId;
-    // Cancel is exact-match only: a stale stop request must not interrupt a newer assistant turn.
-    if (!isPrompting && !isCurrentExecutionTurn) {
-      const target = this.operationInbox?.pauseTarget(this.deps.workspaceId, sessionId, turnId);
-      if (this.operationInbox && target && pauseInbox) {
-        const pendingIds = await this.pendingInboxInputIds(sessionId);
-        const paused = await this.operationInbox.pause(
-          target,
-          target.executionId,
-          pendingIds,
-          message.cancelId
-        );
-        if (paused) {
-          await this.retainStoppedQueue(sessionId);
-          const successor = this.turnRuntimeBySession.get(sessionId);
-          if (successor?.inboxOwner?.input?.inputId === `inbox:${target.executionId}`)
-            return this.cancelSession({ ...message, turnId: successor.turnId }, options);
-          return { success: true };
-        }
-      }
-      // Stop always ends the turn the user sees: with no execution here, the
-      // unfinished entry is closed instead of ignored.
-      if (await this.closeDeadAssistantTurn(sessionId, { turnId, requireSettledUserTurn: false })) {
-        if (options.pauseInbox !== false && message.pauseInbox !== false)
-          await this.pauseQueuedDrafts(sessionId);
-        this.refreshCodeCollabSharedStateAfterTurn(sessionId);
-      } else {
-        this.deps.logger.debug(
-          `[${sessionId}] Ignoring stop request for stale turn ${turnId} (current=${currentTurnId ?? 'none'})`
-        );
-      }
-      await this.clearCancelRequest(sessionId);
-      this.clearTurnCancellation(sessionId, turnId);
-      return { success: true };
-    }
-
-    const stoppedRuntime = this.turnRuntimeBySession.get(sessionId);
-    // Legacy and degraded hosts still retain ordinary queued drafts on Stop.
-    // Interrupt-and-send and Edit & Resend opt out explicitly.
-    if (
-      (!this.operationInbox || !pauseInbox) &&
-      options.pauseInbox !== false &&
-      message.pauseInbox !== false
-    ) {
-      await this.pauseQueuedDrafts(sessionId);
-    }
-    if (this.operationInbox && stoppedRuntime?.invocation?.requesterUserId && pauseInbox) {
-      const scope = {
-        workspaceId: this.deps.workspaceId,
-        sessionId,
-        userId: stoppedRuntime.invocation.requesterUserId,
-      };
-      const pendingIds = await this.pendingInboxInputIds(sessionId);
-      try {
-        const paused = await this.operationInbox.pause(
-          scope,
-          stoppedRuntime.inboxOwner?.id ?? turnId,
-          pendingIds,
-          message.cancelId
-        );
-        if (!paused) return { success: false, error: 'Execution changed before Stop.' };
-        await this.retainStoppedQueue(sessionId);
-        const successor = this.turnRuntimeBySession.get(sessionId);
-        if (
-          successor &&
-          successor !== stoppedRuntime &&
-          successor.inboxOwner?.input?.inputId ===
-            `inbox:${stoppedRuntime.inboxOwner?.id ?? turnId}`
-        )
-          return this.cancelSession({ ...message, turnId: successor.turnId }, options);
-      } catch (error) {
-        stoppedRuntime.cancelRequested = true;
-        this.markTurnCancelled(sessionId, turnId);
-        this.requestAgentCancelInBackground(stoppedRuntime, 'active');
-        this.requestTurnInterrupt(stoppedRuntime);
-        return { success: false, error: `Stop could not be saved: ${formatErrorMessage(error)}` };
-      }
-    }
-    if (this.operationInbox && stoppedRuntime?.inboxOwner?.input && !pauseInbox) {
-      if (
-        !(await this.operationInbox.cancelExecution(
-          stoppedRuntime.inboxOwner!.input,
-          stoppedRuntime.inboxOwner?.id ?? turnId,
-          options.pauseInbox !== false && message.pauseInbox !== false ? 'user_stop' : undefined
-        ))
-      )
-        return { success: false, error: 'Execution changed before cancellation.' };
-    }
-    this.pendingGoalTurnBySession.delete(sessionId);
-    this.markTurnCancelled(sessionId, turnId);
-    const runtime = this.getTurnRuntime(sessionId, turnId);
-    if (runtime) {
-      if (!runtime.cancelRequested) {
-        runtime.pendingInputOnCancel = pendingInput;
-        // Config calls already sent to ACP can outlive the owner interruption.
-        // Stop discards that process; Edit & Resend keeps its prepared replacement.
-        // Creation/restoration retain their independent terminate-on-cancel fence.
-        if (!runtime.promptStarted && options.prePromptSession !== 'keep') {
-          runtime.terminateSessionOnCancel = true;
-        }
-      }
-      runtime.cancelRequested = true;
-      runtime.steerWaitController?.abort();
-      const runtimeSession = runtime.session ?? this.deps.sessionManager.getSession(sessionId);
-      if (
-        runtime.cancellationDrain &&
-        (runtimeSession?.agentClient?.pendingPromptCompletion || runtime.pendingSteerConfig?.size)
-      ) {
-        return { success: true };
-      }
-      if (runtime.finalizeStarted) {
-        this.deps.logger.debug(
-          `[${sessionId}] Stop request received while turn ${turnId} is finalizing; interrupting owner turn`
-        );
-        this.requestTurnInterrupt(runtime);
-        return { success: true };
-      }
-      if (runtime.promptInFlight) {
-        if (!runtimeSession?.agentClient?.isCreated() || !runtimeSession.acpSessionId) {
-          this.deps.logger.debug(
-            `[${sessionId}] Stop requested while prompt is in flight but ACP session is not ready; interrupting owner turn`
-          );
-          this.requestTurnInterrupt(runtime);
-          return { success: true };
-        }
-        // Keep the owner alive until ACP returns; cancel acknowledgement is not prompt completion.
-        this.requestAgentCancelInBackground(runtime, 'active');
-        void this.drainCancelledPrompt(runtimeSession, runtime).catch((error: unknown) => {
-          this.deps.logger.warn(
-            `[${sessionId}] Failed to drain cancelled prompt: ${formatErrorMessage(error)}`
-          );
-        });
-        return { success: true };
-      }
-
-      this.deps.logger.debug(
-        `[${sessionId}] Stop request recorded for turn ${turnId}; interrupting owner turn`
-      );
-      this.requestTurnInterrupt(runtime);
-      return { success: true };
-    }
-
-    const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-    const liveTurnId =
-      this.turnRuntimeBySession.get(sessionId)?.turnId ??
-      this.currentTurnBySession.get(sessionId) ??
-      this.deps.getActiveTurnId(sessionId);
-    if (liveTurnId && liveTurnId !== turnId) return { success: true };
-    if (this.getTurnRuntime(sessionId, turnId)) return this.cancelSession(message, options);
-    if (isPrompting) {
-      this.deps.clearActiveTurnId(sessionId, turnId);
-    }
-    const session = this.deps.sessionManager.getSession(sessionId);
-
-    if (!session) {
-      this.deps.logger.debug(`[${sessionId}] Current turn exists but session is missing in memory`);
-      this.deps.clearSessionActivePresence(sessionId);
-      await this.finalizeCancelledTurn({
-        sessionId,
-        sessionDoc,
-        turnId,
-        reportTurnError: false,
-      });
-      return { success: true };
-    }
-
-    if (!isPrompting) {
-      this.deps.logger.debug(
-        `[${sessionId}] Stop request received while turn ${turnId} is finalizing; skipping remaining post-processing`
-      );
-      this.deps.clearSessionActivePresence(sessionId);
-      await this.finalizeCancelledTurn({
-        sessionId,
-        sessionDoc,
-        turnId,
-        session,
-        reportTurnError: false,
-      });
-      return { success: true };
-    }
-
-    if (!session.agentClient?.isCreated() || !session.acpSessionId) {
-      this.deps.logger.debug(`[${sessionId}] Cancelling active turn before ACP session is ready`);
-      this.deps.clearSessionActivePresence(sessionId);
-      await this.finalizeCancelledTurn({
-        sessionId,
-        sessionDoc,
-        turnId,
-        session,
-        reportTurnError: true,
-      });
-      return { success: true };
-    }
-
-    try {
-      await session.agentClient.cancel(session.acpSessionId);
-      this.deps.logger.debug(`[${sessionId}] Cancel signal sent to agent for turn ${turnId}`);
-      this.deps.clearSessionActivePresence(sessionId);
-      await this.finalizeCancelledTurn({
-        sessionId,
-        sessionDoc,
-        turnId,
-        session,
-        reportTurnError: true,
-      });
-      this.deps.logger.info(`Session cancelled: ${sessionId}`);
-      return { success: true };
-    } catch (error) {
-      const errorMessage = formatErrorMessage(error);
-      this.deps.logger.error(`[${sessionId}] Failed to stop session: ${errorMessage}`);
-      this.reportSessionStopFailure(sessionId, turnId, 'cancel', error);
-      return {
-        success: false,
-        error: errorMessage,
-      };
-    }
+    );
   }
 
   async getMachineStatus(message: MachineStatusRequestValidated): Promise<MachineStatusResponse> {
