@@ -44,8 +44,6 @@ jobs:
           path: .selfhost-e2e
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
-          sparse-checkout: package.json
-          sparse-checkout-cone-mode: false
 
       - name: Record harness commit
         id: resolve
