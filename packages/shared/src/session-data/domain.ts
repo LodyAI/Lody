@@ -104,7 +104,10 @@ export type SessionTurnRead =
 export type SessionDirectoryRow = {
   /** Marks a complete v1 attribution/config/schedule projection. */
   readonly metadataVersion?: 1;
-  readonly position: number;
+  /** Raw slot index for position-addressed backends (Loro); omitted by ID-keyed backends (Roost). */
+  readonly position?: number;
+  /** Opaque per-row cursor for ID-keyed pagination (Roost physical turn id). */
+  readonly cursor?: string;
   readonly state: 'ready' | 'invalid' | 'missing' | 'unavailable';
   /** Business id when the slot declares one; absent for invalid/unknown slots. */
   readonly turnId?: string;

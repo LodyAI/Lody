@@ -220,7 +220,7 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
       rows.put({
         scope,
         slot,
-        position: row.position,
+        position: row.position ?? (page.startPosition ?? 0) + i,
         turnId: turns[i]!.id,
         row,
         turn: turns[i]!,
@@ -305,13 +305,15 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         if (replaceHead && (!head || !sameHead(head, replaceHead))) return done(false);
         if (head && head.revision > revision && !(ownerReset && replaceHead && page.checkpoint))
           return done(false);
-        if (!replaceHead && head?.revision === revision && head.count !== page.totalCount) {
+        const pageStart = page.startPosition ?? 0;
+        const pageTotal = page.totalCount ?? pageStart + page.rows.length;
+        if (!replaceHead && head?.revision === revision && head.count !== pageTotal) {
           tx.abort();
           return;
         }
-        const end = page.startPosition + page.rows.length;
-        const isLatest = end === page.totalCount;
-        const coversWindow = head && page.startPosition <= head.start && isLatest;
+        const end = pageStart + page.rows.length;
+        const isLatest = end === pageTotal;
+        const coversWindow = head && pageStart <= head.start && isLatest;
         if (!head) {
           if (!isLatest) return done(false);
           put(0);
@@ -320,15 +322,15 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
               revision,
               directoryRevision: revision,
               ...(page.checkpoint ? { checkpoint: page.checkpoint } : {}),
-              count: page.totalCount,
-              start: page.startPosition,
+              count: pageTotal,
+              start: pageStart,
               slot: 0,
             } satisfies RoostCachedHead,
             key('head')
           );
           return done(true);
         }
-        if (!replaceHead && head.revision === revision && head.count === page.totalCount) {
+        if (!replaceHead && head.revision === revision && head.count === pageTotal) {
           // A late legacy reply cannot improve this already observed revision.
           // Keep its verified patch base instead of overwriting it without proof.
           if (!page.checkpoint && (head.checkpoint || head.recoveryCheckpoint)) return done(false);
@@ -351,7 +353,7 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
                 recoveryCheckpoint: checkpoint
                   ? undefined
                   : (head.checkpoint ?? head.recoveryCheckpoint),
-                start: Math.min(head.start, page.startPosition),
+                start: Math.min(head.start, pageStart),
               },
               key('head')
             );
@@ -372,16 +374,19 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         const coversDelta =
           !replaceHead &&
           revision === head.revision + 1 &&
-          ((change === null && head.count === page.totalCount) ||
+          ((change === null && head.count === pageTotal) ||
             (change?.kind === 'changed' &&
-              head.count === page.totalCount &&
+              head.count === pageTotal &&
               change.ids.every((id) => turns.some((turn) => turn.id === id))) ||
             (change?.kind === 'structure' &&
+              change.from !== undefined &&
               isLatest &&
-              page.startPosition <= change.from &&
+              pageStart <= change.from &&
               change.from >= head.start));
         if (coversDelta) {
-          if (change?.kind === 'structure') store.delete(positions(head.slot, change.from));
+          if (change?.kind === 'structure' && change.from !== undefined) {
+            store.delete(positions(head.slot, change.from));
+          }
           put(head.slot);
           const checkpoint =
             head.checkpoint !== undefined || coversWindow ? page.checkpoint : undefined;
@@ -396,8 +401,8 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
               recoveryCheckpoint: checkpoint
                 ? undefined
                 : (head.checkpoint ?? head.recoveryCheckpoint),
-              count: page.totalCount,
-              start: Math.min(head.start, page.startPosition),
+              count: pageTotal,
+              start: Math.min(head.start, pageStart),
             },
             key('head')
           );
@@ -415,8 +420,8 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
             revision,
             directoryRevision: revision,
             checkpoint: page.checkpoint,
-            count: page.totalCount,
-            start: page.startPosition,
+            count: pageTotal,
+            start: pageStart,
             slot,
           } satisfies RoostCachedHead,
           key('head')

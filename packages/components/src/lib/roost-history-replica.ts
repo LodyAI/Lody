@@ -997,7 +997,7 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
     } catch (error) {
       if (!(error instanceof Error) || !('code' in error) || error.code !== 'stale') throw error;
       let current = await latest(replica, limit);
-      while (current.startPosition > before.position && current.cursor)
+      while ((current.startPosition ?? 0) > before.position && current.cursor)
         current = await older(replica, current.cursor, limit);
       return current;
     }
@@ -1011,8 +1011,8 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
     let id = positions.get(position);
     if (id) return bodies.get(id);
     let current = await latest(replica);
-    if (position >= current.totalCount) return undefined;
-    while (position < current.startPosition && current.cursor)
+    if (position >= (current.totalCount ?? 0)) return undefined;
+    while (position < (current.startPosition ?? 0) && current.cursor)
       current = await older(replica, current.cursor, PAGE_SIZE);
     id = positions.get(position);
     return id ? bodies.get(id) : undefined;
@@ -1149,7 +1149,7 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
       assertOpen();
       return hasLiveWindowGrant() && lastBranchRevision !== undefined
         ? totalCount
-        : run(async () => (await latest(await open())).totalCount);
+        : run(async () => (await latest(await open())).totalCount ?? 0);
     },
     readAt: (position) => {
       assertOpen();
@@ -1183,7 +1183,7 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
         const replica = await open();
         const result: SessionTurnRead[] = [];
         const count =
-          lastBranchRevision === undefined ? (await latest(replica)).totalCount : totalCount;
+          lastBranchRevision === undefined ? ((await latest(replica)).totalCount ?? 0) : totalCount;
         for (let i = Math.max(0, from); i < Math.min(to, count); i++)
           result.push(await readCached(replica, await ensurePosition(replica, i)));
         return result;
@@ -1197,7 +1197,7 @@ export function createRoostHistoryReplica(options: RoostHistoryReplicaOptions): 
         const replica = await open();
         const result: SessionDirectoryRow[] = [];
         const count =
-          lastBranchRevision === undefined ? (await latest(replica)).totalCount : totalCount;
+          lastBranchRevision === undefined ? ((await latest(replica)).totalCount ?? 0) : totalCount;
         for (let i = Math.max(0, from); i < Math.min(to, count); i++) {
           const cached = await ensurePosition(replica, i);
           const read = await readCached(replica, cached);

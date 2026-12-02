@@ -563,7 +563,10 @@ const createNodeServicesForLease = async (
 
   const recordChange = (change: RoostHistoryChange): void => {
     if (change.kind === 'changed') for (const id of change.businessIds) pendingChangedIds.add(id);
-    else pendingStructuralFrom = Math.min(pendingStructuralFrom ?? change.from, change.from);
+    else {
+      const from = change.from ?? 0;
+      pendingStructuralFrom = Math.min(pendingStructuralFrom ?? from, from);
+    }
     if (!pendingChange) {
       pendingChange = change;
       return;
@@ -571,8 +574,8 @@ const createNodeServicesForLease = async (
     if (pendingChange.kind === 'structure' && change.kind === 'structure') {
       pendingChange = {
         kind: 'structure',
-        from: Math.min(pendingChange.from, change.from),
-        to: Math.max(pendingChange.to, change.to),
+        from: Math.min(pendingChange.from ?? 0, change.from ?? 0),
+        to: Math.max(pendingChange.to ?? 0, change.to ?? 0),
       };
       return;
     }
@@ -789,9 +792,9 @@ const createNodeServicesForLease = async (
                 kind: 'structure' as const,
                 from:
                   previousStart === loadedStartPosition
-                    ? loadedStartPosition + change.from
+                    ? loadedStartPosition + (change.from ?? 0)
                     : Math.min(previousStart, loadedStartPosition),
-                to: loadedStartPosition + change.to,
+                to: loadedStartPosition + (change.to ?? 0),
               }
             : change;
         recordChange(adjusted);
@@ -862,11 +865,11 @@ const createNodeServicesForLease = async (
       const movedStart = previousStart !== loadedStartPosition;
       const from = movedStart
         ? Math.min(previousStart, loadedStartPosition)
-        : loadedStartPosition + change.from;
+        : loadedStartPosition + (change.from ?? 0);
       change = {
         kind: 'structure',
         from,
-        to: loadedStartPosition + change.to,
+        to: loadedStartPosition + (change.to ?? 0),
       };
     }
     if (change) {

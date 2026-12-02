@@ -43,6 +43,7 @@ export type RoostCloudSyncState = {
     | 'refused';
   httpStatus?: number;
   newerVersionPending?: boolean;
+  writeBlocked?: boolean;
 };
 
 export type RoostHistorySyncState = RoostCloudSyncState & { source: 'machine' | 'streams' };

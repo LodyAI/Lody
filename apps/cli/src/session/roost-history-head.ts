@@ -37,8 +37,10 @@ export function decodeRoostHead(raw: Uint8Array): RoostPublishedHead {
           ? !Array.isArray(value.change.businessIds) ||
             value.change.businessIds.some((id) => typeof id !== 'string')
           : value.change.kind !== 'structure' ||
+            value.change.from === undefined ||
             !Number.isSafeInteger(value.change.from) ||
             value.change.from < 0 ||
+            value.change.to === undefined ||
             !Number.isSafeInteger(value.change.to) ||
             value.change.to < value.change.from)))
   )
