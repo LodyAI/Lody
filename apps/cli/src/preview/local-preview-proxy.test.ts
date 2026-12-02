@@ -639,6 +639,36 @@ describe('LocalPreviewProxyManager', () => {
     await expect(fetch(second.viewerUrl)).rejects.toThrow();
   });
 
+  it('keeps concurrent proxy endpoints alive across different loopback ports for one session', async () => {
+    const firstUpstream = await listenHtmlServer();
+    const secondUpstream = await listenHtmlServer();
+    servers.push(firstUpstream.server, secondUpstream.server);
+    const manager = new LocalPreviewProxyManager({ logger: createLogger() });
+    managers.push(manager);
+    const sessionId = 'session-multi-browser-origins' as SessionId;
+
+    const first = await manager.acquire({
+      sessionId,
+      target: { ...firstUpstream.target, path: '/a' },
+    });
+    const second = await manager.acquire({
+      sessionId,
+      target: { ...secondUpstream.target, path: '/b' },
+    });
+
+    expect(first.endpointId).not.toBe(second.endpointId);
+    expect((await fetch(first.viewerUrl)).status).toBe(200);
+    expect((await fetch(second.viewerUrl)).status).toBe(200);
+
+    // Releasing one origin leaves the other browser tab's proxy serving.
+    await manager.release(sessionId, first.endpointId);
+    await expect(fetch(first.viewerUrl)).rejects.toThrow();
+    expect((await fetch(second.viewerUrl)).status).toBe(200);
+
+    await manager.closeSession(sessionId, 'done');
+    await expect(fetch(second.viewerUrl)).rejects.toThrow();
+  });
+
   it('isolates application cookies across endpoints and forwards them over HTTP and WebSocket', async () => {
     const observed: string[] = [];
     const server = http.createServer((request, response) => {

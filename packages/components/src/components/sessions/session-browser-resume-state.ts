@@ -27,10 +27,10 @@ export type SessionBrowserResumeState = {
   remotePreview?: CachedRemotePreviewLink;
 };
 
-const MAX_RESUMABLE_BROWSER_SESSIONS = 50;
+const MAX_RESUMABLE_BROWSER_SESSIONS = 80;
 export const DEFAULT_REMOTE_PREVIEW_LINK_TTL_MS = 60 * 60 * 1000;
 
-const resumeStateBySessionId = new LRUCache<SessionId, SessionBrowserResumeState>(
+const resumeStateBySessionId = new LRUCache<string, SessionBrowserResumeState>(
   MAX_RESUMABLE_BROWSER_SESSIONS
 );
 
@@ -94,17 +94,17 @@ export const isCachedRemotePreviewValid = (
 } => Boolean(cached && hasUsableManagedPreviewUrl(cached.connection) && cached.expiresAt > now);
 
 export const readSessionBrowserResumeState = (
-  sessionId: SessionId
+  browserKey: string
 ): SessionBrowserResumeState | null => {
-  const state = resumeStateBySessionId.get(sessionId);
+  const state = resumeStateBySessionId.get(browserKey);
   return state ? cloneResumeState(state) : null;
 };
 
 export const rememberSessionBrowserResumeState = (
-  sessionId: SessionId,
+  browserKey: string,
   patch: Partial<SessionBrowserResumeState>
 ): void => {
-  const existing = resumeStateBySessionId.get(sessionId);
+  const existing = resumeStateBySessionId.get(browserKey);
   const next: SessionBrowserResumeState = {
     history: existing?.history ?? { entries: [], index: -1 },
     ...(existing?.currentAddress ? { currentAddress: existing.currentAddress } : {}),
@@ -119,29 +119,29 @@ export const rememberSessionBrowserResumeState = (
   if ('remotePreview' in patch && patch.remotePreview === undefined) {
     delete next.remotePreview;
   }
-  resumeStateBySessionId.set(sessionId, cloneResumeState(next));
+  resumeStateBySessionId.set(browserKey, cloneResumeState(next));
 };
 
 export const rememberSessionRemotePreview = (
-  sessionId: SessionId,
+  browserKey: string,
   connection: PreviewConnection | undefined,
   expiresAt?: number,
   now = Date.now()
 ): CachedRemotePreviewLink | undefined => {
   if (!hasUsableManagedPreviewUrl(connection)) {
-    rememberSessionBrowserResumeState(sessionId, { remotePreview: undefined });
+    rememberSessionBrowserResumeState(browserKey, { remotePreview: undefined });
     return undefined;
   }
   const cached: CachedRemotePreviewLink = {
     connection,
     expiresAt: resolveRemotePreviewExpiresAt(connection, expiresAt, now),
   };
-  rememberSessionBrowserResumeState(sessionId, { remotePreview: cached });
+  rememberSessionBrowserResumeState(browserKey, { remotePreview: cached });
   return cached;
 };
 
-export const clearSessionBrowserResumeState = (sessionId: SessionId): void => {
-  resumeStateBySessionId.delete(sessionId);
+export const clearSessionBrowserResumeState = (browserKey: string): void => {
+  resumeStateBySessionId.delete(browserKey);
 };
 
 export const clearAllSessionBrowserResumeStates = (): void => {

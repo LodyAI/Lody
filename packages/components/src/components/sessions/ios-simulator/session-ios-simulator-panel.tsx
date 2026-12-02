@@ -75,6 +75,16 @@ import {
 type SessionIosSimulatorPanelProps = {
   platform?: 'ios' | 'android';
   session: Pick<SessionMeta, 'id' | 'machineId'>;
+  /** Optional per-tab instance identifier when multiple device panels are open. */
+  instanceId?: string;
+  /**
+   * Whether initial mount should attach to an existing session-level operation
+   * without an explicit operationId (true for the primary/legacy tab, false for
+   * additional multi-instance tabs so they open cleanly to the device picker).
+   */
+  autoAttachExisting?: boolean;
+  /** Reports a dynamic device label (e.g. "iPhone 16 Pro · iOS 18") for the tab pill. */
+  onTabLabelChange?: (label: string | null) => void;
   /** On screen: the only state in which it polls; the viewer is told otherwise. */
   active?: boolean;
   leadingSlot?: ReactNode;
@@ -111,10 +121,16 @@ const appOrigin = (): string => (typeof window === 'undefined' ? '' : window.loc
 export function SessionDevicePreviewPanel(props: SessionIosSimulatorPanelProps) {
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const instanceSuffix =
+    props.instanceId &&
+    props.instanceId !== 'ios-simulator' &&
+    props.instanceId !== 'android-emulator'
+      ? `:${props.instanceId}`
+      : '';
   return (
     <DevicePreviewPlatformContext.Provider value={props.platform ?? 'ios'}>
       <SessionIosSimulatorPanelController
-        key={`${props.platform ?? 'ios'}:${user?.id}:${runtime?.workspaceId}:${props.session.id}:${props.session.machineId}`}
+        key={`${props.platform ?? 'ios'}:${user?.id}:${runtime?.workspaceId}:${props.session.id}:${props.session.machineId}${instanceSuffix}`}
         {...props}
       />
     </DevicePreviewPlatformContext.Provider>
@@ -124,6 +140,9 @@ export function SessionDevicePreviewPanel(props: SessionIosSimulatorPanelProps) 
 function SessionIosSimulatorPanelController({
   session,
   platform = 'ios',
+  instanceId,
+  autoAttachExisting = true,
+  onTabLabelChange,
   active = true,
   leadingSlot,
   controlsLayout = 'toolbar',
@@ -158,10 +177,15 @@ function SessionIosSimulatorPanelController({
             accountId: user?.id,
             workspaceId: runtime.workspaceId,
             machineId: session.machineId,
-            sessionId: platform === 'android' ? `android:${session.id}` : session.id,
+            sessionId:
+              instanceId && instanceId !== 'ios-simulator' && instanceId !== 'android-emulator'
+                ? `${platform}:${session.id}:${instanceId}`
+                : platform === 'android'
+                  ? `android:${session.id}`
+                  : session.id,
           }
         : null,
-    [platform, runtime, session.id, session.machineId, user?.id]
+    [instanceId, platform, runtime, session.id, session.machineId, user?.id]
   );
 
   const cacheKey = useMemo(
@@ -172,8 +196,9 @@ function SessionIosSimulatorPanelController({
         workspaceId: runtime?.workspaceId,
         sessionId: session.id,
         machineId: session.machineId,
+        instanceId,
       }),
-    [platform, runtime?.workspaceId, session.id, session.machineId, user?.id]
+    [instanceId, platform, runtime?.workspaceId, session.id, session.machineId, user?.id]
   );
   const [initialSnapshot] = useState(() => readDevicePreviewSnapshot(cacheKey));
   const defaultQuality: AndroidEmulatorQuality = isLocalMachine ? 'clear' : 'balanced';
@@ -308,8 +333,15 @@ function SessionIosSimulatorPanelController({
       loadedRef.current = true;
       void refreshCatalog();
     }
-    void refreshStatus();
-  }, [live, refreshCatalog, refreshStatus]);
+    if (autoAttachExisting) {
+      void refreshStatus();
+    } else {
+      const boundOperationId = getIosSimulatorOperationId(statusRef.current);
+      if (boundOperationId) {
+        void refreshStatus(boundOperationId);
+      }
+    }
+  }, [autoAttachExisting, live, refreshCatalog, refreshStatus]);
 
   // Preparing is polled, and only so long. Polls count per operation.
   const operationId = getIosSimulatorOperationId(status);
@@ -377,6 +409,22 @@ function SessionIosSimulatorPanelController({
     preferredUdid,
     status,
   });
+
+  const activeDeviceLabel = useMemo(() => {
+    const activeUdid = getIosSimulatorStatusUdid(status);
+    if (!activeUdid) return null;
+    const device = devices.find((candidate) => candidate.udid === activeUdid);
+    if (!device) return null;
+    const runtimeName =
+      catalog.phase === 'ready'
+        ? catalog.runtimes.find((runtime) => runtime.key === device.runtimeKey)?.name
+        : undefined;
+    return runtimeName ? `${device.name} (${runtimeName})` : device.name;
+  }, [catalog, devices, status]);
+
+  useEffect(() => {
+    onTabLabelChange?.(activeDeviceLabel);
+  }, [activeDeviceLabel, onTabLabelChange]);
 
   const [deviceExterior, setDeviceExterior] = useState<{
     udid: string;
@@ -451,12 +499,19 @@ function SessionIosSimulatorPanelController({
 
   const startPreview = useCallback(
     (device: IosSimulatorDeviceEntry) => {
+      const previousOpId = getIosSimulatorOperationId(statusRef.current);
+      const previousUdid = getIosSimulatorStatusUdid(statusRef.current);
       setBootExpected(device.state !== 'booted' && device.state !== 'booting');
       handleSelectDevice(device.udid);
       setStatus({ phase: 'preparing', udid: device.udid, stage: 'preparing' });
-      void runAction('start', device.udid, { action: 'start', udid: device.udid });
+      void (async () => {
+        if (previousOpId && previousUdid && previousUdid !== device.udid) {
+          await request({ action: 'stop', operationId: previousOpId }).catch(() => {});
+        }
+        await runAction('start', device.udid, { action: 'start', udid: device.udid });
+      })();
     },
-    [handleSelectDevice, runAction]
+    [handleSelectDevice, request, runAction]
   );
 
   const statusUdid = getIosSimulatorStatusUdid(status) ?? undefined;

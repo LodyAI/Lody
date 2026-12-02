@@ -740,3 +740,114 @@ it('shuts down the simulator only on explicit user stop with shutdownDevice whil
   expect(leaseHeldDuringShutdown).toBe(true);
   expect(leases.occupancy('ios:' + udid, 'other')).toBe('available');
 });
+
+it('streams multiple distinct iOS simulators concurrently for one session without aborting siblings', async () => {
+  const secondUdid = '6620DC22-82DA-47EA-BF00-84DA7F2215F1';
+  const devices: IosSimulatorDevice[] = [
+    device,
+    { ...device, udid: secondUdid, name: 'Phone 17', runtime: 'iOS 17' },
+  ];
+  const leases = new SimulatorControlLeases();
+  const readyByDevice = new Map<string, ReturnType<typeof deferred<void>>>();
+  const closedProxyKeys: string[] = [];
+  const service = new IosSimulatorService({
+    workspaceId: 'w',
+    leases,
+    logger,
+    runtimeBaseUrl: 'https://example.test',
+    authorize: async () => {},
+    list: async () => devices,
+    boot: async () => {},
+    binary: async () => '/managed/Baguette',
+    process: async () => {
+      const done = deferred<void>();
+      return {
+        port: 1,
+        closed: done.promise,
+        control: async () => {},
+        stop: async () => done.resolve(),
+      };
+    },
+    gateway: async ({ operationId }) => ({
+      port: 2,
+      path: `/simulator/${operationId}/`,
+      remotePath: `/simulator/${operationId}/remote/`,
+      close: async () => {},
+    }),
+    localProxy: {
+      acquire: async ({ sessionId, target }) => {
+        const key = String(sessionId);
+        readyByDevice.get(key)?.resolve();
+        return {
+          endpointId: `ep-${key}`,
+          kind: 'local-proxy',
+          viewerUrl: `http://127.0.0.1:2${target.path}?token=${key}`,
+          capabilities: { visualAnnotation: false, shareable: false },
+          createdAt: 0,
+        };
+      },
+      closeSession: async (sessionId) => {
+        closedProxyKeys.push(String(sessionId));
+      },
+    },
+  });
+  services.push(service);
+
+  const first = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'start', udid } },
+    false
+  );
+  const second = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'start', udid: secondUdid } },
+    false
+  );
+  expect(first.success).toBe(true);
+  expect(second.success).toBe(true);
+  expect(first.preview?.operationId).not.toBe(second.preview?.operationId);
+
+  // Wait briefly for both async local-proxy setups to reach ready.
+  await vi.waitFor(async () => {
+    const s1 = await service.control(
+      {
+        sessionId: 's',
+        requestedByUserId: 'u',
+        command: { action: 'status', operationId: first.preview!.operationId },
+      },
+      false
+    );
+    const s2 = await service.control(
+      {
+        sessionId: 's',
+        requestedByUserId: 'u',
+        command: { action: 'status', operationId: second.preview!.operationId },
+      },
+      false
+    );
+    expect(s1.preview?.phase).toBe('ready');
+    expect(s2.preview?.phase).toBe('ready');
+  });
+
+  // Stopping the first simulator leaves the second streaming undisturbed.
+  await service.control(
+    {
+      sessionId: 's',
+      requestedByUserId: 'u',
+      command: { action: 'stop', operationId: first.preview!.operationId },
+    },
+    false
+  );
+  const afterStopFirst = await service.control(
+    {
+      sessionId: 's',
+      requestedByUserId: 'u',
+      command: { action: 'status', operationId: second.preview!.operationId },
+    },
+    false
+  );
+  expect(afterStopFirst.preview?.phase).toBe('ready');
+  expect(closedProxyKeys).toContain(`s:${first.preview!.operationId}`);
+  expect(closedProxyKeys).not.toContain(`s:${second.preview!.operationId}`);
+
+  await service.closeSession('s');
+  expect(closedProxyKeys).toContain(`s:${second.preview!.operationId}`);
+});

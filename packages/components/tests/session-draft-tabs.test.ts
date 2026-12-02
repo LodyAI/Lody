@@ -189,4 +189,60 @@ describe('session draft tabs', () => {
     );
     expect(readStoredLastActiveTabState('session-1')?.sidePanel.split).toBeNull();
   });
+
+  it('persists multi-instance panels, custom mixed tab order, and splits across two iOS simulators', () => {
+    installWindowStorage();
+
+    writeStoredLastActiveTabState('session-2' as SessionId, {
+      sessionTabId: 'session-2',
+      viewerTab: {
+        id: 'file:src/index.ts',
+        type: 'file',
+        filePath: 'src/index.ts',
+        label: 'index.ts',
+      },
+      viewerTabs: [
+        {
+          id: 'file:src/index.ts',
+          type: 'file',
+          filePath: 'src/index.ts',
+          label: 'index.ts',
+        },
+      ],
+      sidePanel: {
+        open: true,
+        instances: [
+          { id: 'browser:a', kind: 'browser' },
+          { id: 'browser:b', kind: 'browser' },
+          { id: 'ios-simulator:17', kind: 'ios-simulator' },
+          { id: 'ios-simulator:18', kind: 'ios-simulator' },
+          { id: 'files', kind: 'files' },
+        ],
+        tabOrder: [
+          'file:src/index.ts',
+          'browser:b',
+          'ios-simulator:18',
+          'ios-simulator:17',
+          'browser:a',
+          'files',
+        ],
+        activeTabId: 'browser:b',
+        split: ['ios-simulator:18', 'ios-simulator:17'],
+      },
+    });
+
+    const restored = readStoredLastActiveTabState('session-2' as SessionId);
+    expect(restored?.sidePanel.instances).toHaveLength(5);
+    expect(restored?.sidePanel.tabOrder).toEqual([
+      'file:src/index.ts',
+      'browser:b',
+      'ios-simulator:18',
+      'ios-simulator:17',
+      'browser:a',
+      'files',
+    ]);
+    expect(restored?.sidePanel.activeTabId).toBe('browser:b');
+    expect(restored?.sidePanel.split).toEqual(['ios-simulator:18', 'ios-simulator:17']);
+    expect(restored?.viewerTabs).toHaveLength(1);
+  });
 });

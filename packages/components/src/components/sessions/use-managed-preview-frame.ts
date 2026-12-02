@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import type { SessionId } from '@lody/shared';
 import {
   MANAGED_BROWSER_COMMAND_MESSAGE_TYPE,
   MANAGED_BROWSER_DOCUMENT_UNLOAD_MESSAGE_TYPE,
@@ -19,6 +18,7 @@ import {
   acquireManagedPreviewFrame,
   releaseManagedPreviewFrame,
 } from './managed-preview-frame-cache';
+import { useDetachedWindow } from './side-panel/detached-window-context';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;
@@ -44,7 +44,7 @@ const isManagedBrowserNavigationRequestMessage = (
 export type ManagedPreviewFrameOptions = {
   hostRef: RefObject<HTMLDivElement | null>;
   /** Cache key for application previews. Static documents are never cached. */
-  sessionId: SessionId | null;
+  sessionId: string | null;
   viewerUrl: string;
   logicalUrl: string;
   /** A policy-owned static document (`buildStaticHtmlPreviewDocument`). */
@@ -92,6 +92,8 @@ export function useManagedPreviewFrame({
   onNavigationRequest,
   onRuntimeMessage,
 }: ManagedPreviewFrameOptions) {
+  const detachedWindow = useDetachedWindow();
+  const ownerWindow = detachedWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const handledCommandIdRef = useRef(0);
@@ -320,8 +322,9 @@ export function useManagedPreviewFrame({
         handleRuntimeMessage(event.data);
       }
     };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    const targetWindow = ownerWindow ?? window;
+    targetWindow.addEventListener('message', handleMessage);
+    return () => targetWindow.removeEventListener('message', handleMessage);
   }, [
     annotationEnabled,
     documentHtml,
@@ -333,6 +336,7 @@ export function useManagedPreviewFrame({
     onLoadingChange,
     onNavigationRequest,
     onRuntimeError,
+    ownerWindow,
     previewOrigin,
     previewPostMessageOrigin,
     retireReplacedStaticFrame,

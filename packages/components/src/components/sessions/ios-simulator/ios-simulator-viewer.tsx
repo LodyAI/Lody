@@ -49,6 +49,7 @@ import {
   type DevicePreviewFrameEntry,
 } from './device-preview-cache';
 import { IosSimulatorDeviceFrame } from './ios-simulator-device-frame';
+import { useDetachedWindow } from '../side-panel/detached-window-context';
 
 const styles = stylex.create({
   frameHost: {
@@ -103,15 +104,16 @@ export type IosSimulatorViewerProps = {
   buttonLabel: (button: IosSimulatorHardwareButton) => string;
 };
 
-function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(
-    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
-  );
+function useDocumentVisible(ownerDocument?: Document | null): boolean {
+  const doc = ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  const [visible, setVisible] = useState(() => !doc || doc.visibilityState !== 'hidden');
   useEffect(() => {
-    const update = () => setVisible(document.visibilityState !== 'hidden');
-    document.addEventListener('visibilitychange', update);
-    return () => document.removeEventListener('visibilitychange', update);
-  }, []);
+    if (!doc) return undefined;
+    const update = () => setVisible(doc.visibilityState !== 'hidden');
+    update();
+    doc.addEventListener('visibilitychange', update);
+    return () => doc.removeEventListener('visibilitychange', update);
+  }, [doc]);
   return visible;
 }
 
@@ -149,6 +151,11 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
     },
     ref
   ) {
+    const detachedWindow = useDetachedWindow();
+    const ownerWindow =
+      detachedWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+    const ownerDocument =
+      detachedWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
     const useCachedFrame = Boolean(cacheKey) && supportsDevicePreviewFrameCache();
     const stageRef = useRef<HTMLDivElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
@@ -168,7 +175,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
     const [fullscreen, setFullscreen] = useState(false);
     const firstFrameTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
     const sentVisibleRef = useRef<boolean | null>(null);
-    const documentVisible = useDocumentVisible();
+    const documentVisible = useDocumentVisible(ownerDocument);
     const documentVisibleRef = useRef(documentVisible);
     documentVisibleRef.current = documentVisible;
     // Interactive controls & capture require the panel to be on screen AND the document visible.
@@ -201,10 +208,14 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
         visible: targetVisible,
         rotateWithDevice,
       };
-      // file:// has no addressable origin. The port is delivered only to this
-      // viewer's exact origin and dies with this document's navigation/unmount.
-      // Electron reports file:// here but serializes message origins as null.
-      if (window.location.protocol === 'file:' || window.origin === 'null') {
+      // file:// and detached about:blank companion windows use an explicit
+      // MessageChannel so the viewer replies directly over the transferred port.
+      const targetWindow = ownerWindow ?? window;
+      if (
+        targetWindow.location.protocol === 'file:' ||
+        targetWindow.origin === 'null' ||
+        targetWindow !== window
+      ) {
         const channel = new MessageChannel();
         parentPort.current = channel.port1;
         channel.port1.onmessage = (event) => {
@@ -219,7 +230,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
         cachedEntryRef.current.sentVisible = targetVisible;
       }
       setLoaded(true);
-    }, [operationId, rotateWithDevice, viewerOrigin]);
+    }, [operationId, ownerWindow, rotateWithDevice, viewerOrigin]);
 
     const handleLoadRef = useRef(handleLoad);
     handleLoadRef.current = handleLoad;
@@ -355,12 +366,13 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
           return;
         receive(event);
       };
-      window.addEventListener('message', receiveWindow);
+      const targetWindow = ownerWindow ?? window;
+      targetWindow.addEventListener('message', receiveWindow);
       return () => {
         receivePort.current = () => {};
-        window.removeEventListener('message', receiveWindow);
+        targetWindow.removeEventListener('message', receiveWindow);
       };
-    }, [operationId, viewerOrigin]);
+    }, [operationId, ownerWindow, viewerOrigin]);
 
     // A failed iframe navigation may never send a state. Offer Restore instead of
     // leaving a blank screen indefinitely, unless a resumed cached stream is

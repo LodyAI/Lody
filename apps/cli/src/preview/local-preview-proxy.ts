@@ -78,6 +78,7 @@ const LOCAL_PREVIEW_TOKEN_COOKIE = PREVIEW_ACCESS_TOKEN_COOKIE;
 // larger than Node's default 16 KiB before filtering it for this endpoint.
 const LOCAL_PREVIEW_MAX_HEADER_BYTES = 1024 * 1024;
 const LOCAL_PREVIEW_BIND_ATTEMPTS = 8;
+const MAX_ORIGINS_PER_SESSION = 8;
 
 const listenLoopback = (
   server: http.Server,
@@ -244,12 +245,28 @@ const mirrorWebSocketClose = (peer: LocalWebSocket, code: number, reason: Buffer
 };
 
 export class LocalPreviewProxyManager {
-  private readonly records = new Map<SessionId, LocalPreviewProxyRecord>();
+  // Keyed by sessionId -> target origin so one session can preview multiple
+  // loopback servers simultaneously (e.g. multiple Browser tabs on different ports).
+  private readonly records = new Map<SessionId, Map<string, LocalPreviewProxyRecord>>();
 
   constructor(private readonly deps: LocalPreviewProxyManagerDeps) {}
 
+  private getLatestRecord(sessionId: SessionId): LocalPreviewProxyRecord | undefined {
+    const sessionRecords = this.records.get(sessionId);
+    if (!sessionRecords || sessionRecords.size === 0) return undefined;
+    let latest: LocalPreviewProxyRecord | undefined;
+    for (const record of sessionRecords.values()) {
+      latest = record;
+    }
+    return latest;
+  }
+
   bindViewerOrigin(sessionId: SessionId, origin: string): SessionPreviewEndpoint {
-    const record = this.records.get(sessionId);
+    const sessionRecords = this.records.get(sessionId);
+    const record =
+      (sessionRecords
+        ? [...sessionRecords.values()].reverse().find((candidate) => candidate.remote)
+        : undefined) ?? this.getLatestRecord(sessionId);
     if (!record || !record.active || !record.remote) {
       throw new Error('Remote preview endpoint is not active.');
     }
@@ -276,12 +293,18 @@ export class LocalPreviewProxyManager {
   }
 
   async acquire(options: AcquireLocalPreviewEndpointOptions): Promise<SessionPreviewEndpoint> {
-    const existing = this.records.get(options.sessionId);
+    const originKey = buildLocalOrigin(options.target).origin;
+    let sessionRecords = this.records.get(options.sessionId);
+    const existing = sessionRecords?.get(originKey);
     if (
       existing &&
       existing.endpoint.target &&
-      sameTargetOrigin(existing.endpoint.target, options.target)
+      sameTargetOrigin(existing.endpoint.target, options.target) &&
+      existing.remote === Boolean(options.remote)
     ) {
+      // Refresh LRU position.
+      sessionRecords!.delete(originKey);
+      sessionRecords!.set(originKey, existing);
       existing.endpoint = {
         ...existing.endpoint,
         viewerUrl: buildLocalViewerUrl(options.target.path, existing.proxyOrigin, existing.token),
@@ -295,38 +318,64 @@ export class LocalPreviewProxyManager {
       return existing.endpoint;
     }
     if (existing) {
-      await this.closeRecord(options.sessionId, existing, 'Preview target changed');
+      await this.closeRecord(options.sessionId, originKey, existing, 'Preview target changed');
     }
 
     const record = await this.createRecord(options);
-    this.records.set(options.sessionId, record);
+    sessionRecords = this.records.get(options.sessionId);
+    if (!sessionRecords) {
+      sessionRecords = new Map();
+      this.records.set(options.sessionId, sessionRecords);
+    }
+    sessionRecords.set(originKey, record);
+    while (sessionRecords.size > MAX_ORIGINS_PER_SESSION) {
+      const oldest = sessionRecords.entries().next().value;
+      if (!oldest) break;
+      await this.closeRecord(
+        options.sessionId,
+        oldest[0],
+        oldest[1],
+        'Preview session origin limit reached'
+      );
+    }
     return record.endpoint;
   }
 
   async release(sessionId: SessionId, endpointId: string): Promise<void> {
-    const record = this.records.get(sessionId);
-    if (!record || record.endpoint.endpointId !== endpointId) {
-      return;
+    const sessionRecords = this.records.get(sessionId);
+    if (!sessionRecords) return;
+    for (const [originKey, record] of sessionRecords.entries()) {
+      if (record.endpoint.endpointId === endpointId) {
+        await this.closeRecord(sessionId, originKey, record, 'Preview endpoint released');
+        return;
+      }
     }
-    await this.closeRecord(sessionId, record, 'Preview endpoint released');
   }
 
   getSessionTarget(sessionId: SessionId): PreviewTarget | undefined {
-    return this.records.get(sessionId)?.endpoint.target;
+    return this.getLatestRecord(sessionId)?.endpoint.target;
   }
 
   async closeSession(sessionId: SessionId, reason: string): Promise<void> {
-    const record = this.records.get(sessionId);
-    if (record) {
-      await this.closeRecord(sessionId, record, reason);
-    }
+    const sessionRecords = this.records.get(sessionId);
+    if (!sessionRecords) return;
+    const entries = [...sessionRecords.entries()];
+    const results = await Promise.allSettled(
+      entries.map(([originKey, record]) => this.closeRecord(sessionId, originKey, record, reason))
+    );
+    throwCleanupFailures(results);
   }
 
   async closeAll(reason: string): Promise<void> {
-    const entries = [...this.records.entries()];
+    const entries: Array<[SessionId, string, LocalPreviewProxyRecord]> = [];
+    for (const [sessionId, sessionRecords] of this.records.entries()) {
+      for (const [originKey, record] of sessionRecords.entries()) {
+        entries.push([sessionId, originKey, record]);
+      }
+    }
     const results = await Promise.allSettled(
-      entries.map(async ([sessionId, record]) => {
-        await this.closeRecord(sessionId, record, reason);
+      entries.map(async ([sessionId, originKey, record]) => {
+        await this.closeRecord(sessionId, originKey, record, reason);
       })
     );
     const failures = results.filter((result) => result.status === 'rejected');
@@ -851,10 +900,17 @@ export class LocalPreviewProxyManager {
 
   private async closeRecord(
     sessionId: SessionId,
+    originKey: string,
     record: LocalPreviewProxyRecord,
     reason: string
   ): Promise<void> {
-    this.records.delete(sessionId);
+    const sessionRecords = this.records.get(sessionId);
+    if (sessionRecords?.get(originKey) === record) {
+      sessionRecords.delete(originKey);
+      if (sessionRecords.size === 0) {
+        this.records.delete(sessionId);
+      }
+    }
     record.active = false;
     for (const controller of record.requests)
       controller.abort(new Error(`Preview endpoint closed: ${reason}`));

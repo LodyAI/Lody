@@ -112,6 +112,8 @@ const styles = stylex.create({
 
 type ManagedPreviewSurfaceProps = {
   session: SessionMeta;
+  /** Optional per-tab cache key when multiple Browser instances share one Session. */
+  frameKey?: string;
   viewerUrl: string;
   annotationEnabled: boolean;
   logicalUrl: string;
@@ -296,6 +298,7 @@ const getDraftPosition = (
 
 export function ManagedPreviewSurface({
   session,
+  frameKey,
   viewerUrl,
   annotationEnabled,
   logicalUrl,
@@ -434,7 +437,7 @@ export function ManagedPreviewSurface({
   });
   const { iframeLoaded, postToPreview, mapRuntimeUrl } = useManagedPreviewFrame({
     hostRef: iframeHostRef,
-    sessionId: session.id,
+    sessionId: frameKey ?? session.id,
     viewerUrl,
     logicalUrl,
     documentHtml,

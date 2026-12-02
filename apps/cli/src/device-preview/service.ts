@@ -88,7 +88,10 @@ export type DevicePreviewDependencies = {
 };
 /** Simulator state is ephemeral, never Browser metadata or a second durable owner. */
 export class DevicePreviewService {
-  private readonly operations = new Map<string, Operation>();
+  // Keyed by ownerSessionId -> deviceKey so one session can stream multiple
+  // distinct devices concurrently (e.g. two iOS Simulators on different runtimes).
+  private readonly operations = new Map<string, Map<string, Operation>>();
+  private readonly latestOperationIds = new Map<string, string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly leases: DeviceControlLeases;
   private readonly local: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
@@ -107,6 +110,36 @@ export class DevicePreviewService {
   }
   private deviceKey(id: string): string {
     return `${this.deps.adapter.platform}:${this.deps.adapter.normalize(id)}`;
+  }
+  private findOperation(ownerSessionId: string, operationId?: string): Operation | undefined {
+    const sessionOps = this.operations.get(ownerSessionId);
+    if (!sessionOps || sessionOps.size === 0) return undefined;
+    if (operationId) {
+      for (const op of sessionOps.values()) {
+        if (op.state.operationId === operationId) return op;
+      }
+      return undefined;
+    }
+    const latestId = this.latestOperationIds.get(ownerSessionId);
+    if (latestId) {
+      for (const op of sessionOps.values()) {
+        if (op.state.operationId === latestId) return op;
+      }
+    }
+    let last: Operation | undefined;
+    for (const op of sessionOps.values()) {
+      last = op;
+    }
+    return last;
+  }
+  private allOperations(): Operation[] {
+    const all: Operation[] = [];
+    for (const sessionOps of this.operations.values()) {
+      for (const op of sessionOps.values()) {
+        all.push(op);
+      }
+    }
+    return all;
   }
   controlFromAgent(request: DeviceRequest): Promise<DeviceResponse> {
     return this.handleControl(request, false, undefined, true);
@@ -197,7 +230,7 @@ export class DevicePreviewService {
         });
       }
       if (command.action === 'status') {
-        const op = this.operations.get(ownerSessionId);
+        const op = this.findOperation(ownerSessionId, command.operationId);
         const matches =
           op && (!command.operationId || op.state.operationId === command.operationId);
         // Agent starts have no viewer location. The first authenticated panel
@@ -223,7 +256,7 @@ export class DevicePreviewService {
             message: 'Agents cannot shut down simulators or emulators.',
           };
         }
-        const op = this.operations.get(ownerSessionId);
+        const op = this.findOperation(ownerSessionId, command.operationId);
         if (op?.state.operationId === command.operationId) {
           op.resumeAfterIdle = false;
           if (command.shutdownDevice) op.shutdownOnStop = true;
@@ -249,9 +282,11 @@ export class DevicePreviewService {
         };
       }
       const startCommand = command;
-      return await this.serialize(ownerSessionId, async () => {
+      const targetDeviceKey = this.deviceKey(startCommand.id);
+      return await this.serialize(`${ownerSessionId}:${targetDeviceKey}`, async () => {
         if (this.disposed || !current()) throw new Error('Simulator service is stopping.');
-        const existing = this.operations.get(ownerSessionId);
+        let sessionOps = this.operations.get(ownerSessionId);
+        const existing = sessionOps?.get(targetDeviceKey);
         if (resumeOperation && existing !== resumeOperation) {
           return {
             ...base,
@@ -262,9 +297,10 @@ export class DevicePreviewService {
         if (
           existing &&
           !existing.abort.signal.aborted &&
-          this.deviceKey(existing.state.id) === this.deviceKey(startCommand.id) &&
+          this.deviceKey(existing.state.id) === targetDeviceKey &&
           existing.quality === (startCommand.quality ?? existing.quality)
         ) {
+          this.latestOperationIds.set(ownerSessionId, existing.state.operationId);
           if (!fromAgent) this.attachViewer(existing, remote, true);
           else await this.reportAgentPreview(ownerSessionId, existing.state.operationId);
           return {
@@ -286,7 +322,7 @@ export class DevicePreviewService {
           return { ...base, success: true, preview: this.snapshot(resumeOperation, remote) };
         }
         const operationId = randomUUID();
-        if (!this.leases.acquire(this.deviceKey(startCommand.id), owner, operationId))
+        if (!this.leases.acquire(targetDeviceKey, owner, operationId))
           return {
             ...base,
             success: false,
@@ -321,7 +357,13 @@ export class DevicePreviewService {
           op.timer.unref?.();
         }
         if (!fromAgent) this.attachViewer(op, remote);
-        this.operations.set(ownerSessionId, op);
+        sessionOps = this.operations.get(ownerSessionId);
+        if (!sessionOps) {
+          sessionOps = new Map();
+          this.operations.set(ownerSessionId, sessionOps);
+        }
+        sessionOps.set(targetDeviceKey, op);
+        this.latestOperationIds.set(ownerSessionId, operationId);
         op.done = this.run(ownerSessionId, op);
         if (fromAgent) await this.reportAgentPreview(ownerSessionId, operationId);
         return {
@@ -498,9 +540,10 @@ export class DevicePreviewService {
             };
             endpoint.viewerUrl = (await tunnel.ready).viewerUrl;
           } else {
+            const localProxyKey = `${sessionId}:${op.state.operationId}` as SessionId;
             endpoint.viewerUrl = (
               await this.local.acquire({
-                sessionId: sessionId as SessionId,
+                sessionId: localProxyKey,
                 target,
                 visualAnnotation: false,
                 onActivity: () => active(),
@@ -531,7 +574,10 @@ export class DevicePreviewService {
           if (closed.cleanupFailed)
             throw closed.error ?? new Error('Simulator tunnel cleanup failed.');
         } else if (!remote)
-          await this.local.closeSession(sessionId as SessionId, 'Simulator stopped');
+          await this.local.closeSession(
+            `${sessionId}:${op.state.operationId}` as SessionId,
+            'Simulator stopped'
+          );
       };
       for (const [remote, endpoint] of op.endpoints) {
         endpoint.done = op.connect(remote, endpoint);
@@ -589,11 +635,23 @@ export class DevicePreviewService {
   }
   async closeSession(sessionId: string): Promise<void> {
     this.generations.set(sessionId, (this.generations.get(sessionId) ?? 0) + 1);
-    const op = this.operations.get(sessionId);
-    if (op) {
-      op.abort.abort();
-      await op.done;
-      if (this.operations.get(sessionId) === op) this.operations.delete(sessionId);
+    const sessionOps = this.operations.get(sessionId);
+    if (sessionOps) {
+      const entries = [...sessionOps.entries()];
+      for (const [, op] of entries) {
+        op.abort.abort();
+      }
+      await Promise.all(entries.map(([, op]) => op.done));
+      const currentSessionOps = this.operations.get(sessionId);
+      if (currentSessionOps) {
+        for (const [key, op] of entries) {
+          if (currentSessionOps.get(key) === op) currentSessionOps.delete(key);
+        }
+        if (currentSessionOps.size === 0) {
+          this.operations.delete(sessionId);
+          this.latestOperationIds.delete(sessionId);
+        }
+      }
     }
   }
   enableRemote(): void {
@@ -603,7 +661,7 @@ export class DevicePreviewService {
   revokeRemote(): void {
     this.remoteEnabled = false;
     this.remoteGeneration++;
-    for (const op of this.operations.values())
+    for (const op of this.allOperations())
       if (op.endpoints.has(true) || op.state.transport === 'remote') {
         op.resumeAfterIdle = false;
         op.abort.abort();
@@ -613,9 +671,11 @@ export class DevicePreviewService {
     this.disposed = true;
     this.exteriorAbort.abort();
     this.exteriors.clear();
-    for (const op of this.operations.values()) op.abort.abort();
-    await Promise.all([...this.operations.values()].map((op) => op.done));
+    const ops = this.allOperations();
+    for (const op of ops) op.abort.abort();
+    await Promise.all(ops.map((op) => op.done));
     await Promise.allSettled(this.queues.values());
     this.operations.clear();
+    this.latestOperationIds.clear();
   }
 }

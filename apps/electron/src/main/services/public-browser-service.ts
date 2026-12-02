@@ -13,7 +13,8 @@ import { observePublicBrowserInteraction } from './public-browser-interaction'
 type PublicBrowserRecord = {
   browserId: string
   view: WebContentsView
-  window: BrowserWindow
+  ownerWindow: BrowserWindow
+  hostWindow: BrowserWindow
   state: ElectronPublicBrowserState
   visible: boolean
   trackInteraction: boolean
@@ -21,7 +22,7 @@ type PublicBrowserRecord = {
   navigationSequence: number
 }
 
-const MAX_PUBLIC_BROWSER_RECORDS = 8
+const MAX_PUBLIC_BROWSER_RECORDS = 16
 
 const toPartitionName = (browserId: string): string =>
   `lody-public-browser-${browserId.replace(/[^a-z0-9_-]/gi, '-').slice(0, 120)}`
@@ -100,11 +101,27 @@ export class PublicBrowserService {
 
   constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
 
-  create(browserId: string, bounds: ElectronPublicBrowserBounds): ElectronPublicBrowserResult {
+  create(
+    browserId: string,
+    bounds: ElectronPublicBrowserBounds,
+    targetHostWindow?: BrowserWindow | null
+  ): ElectronPublicBrowserResult {
     try {
+      const ownerWindow = this.getMainWindow()
+      const hostWindow =
+        targetHostWindow && !targetHostWindow.isDestroyed() ? targetHostWindow : ownerWindow
+      if (!ownerWindow || ownerWindow.isDestroyed() || !hostWindow || hostWindow.isDestroyed()) {
+        return { ok: false, error: 'The main Electron window is not available.' }
+      }
+
       const existing = this.records.get(browserId)
-      if (existing && !existing.window.isDestroyed() && !existing.view.webContents.isDestroyed()) {
-        existing.view.setBounds(normalizeBounds(existing.window, bounds))
+      if (
+        existing &&
+        !existing.ownerWindow.isDestroyed() &&
+        !existing.view.webContents.isDestroyed()
+      ) {
+        this.reparentIfNeeded(existing, hostWindow)
+        existing.view.setBounds(normalizeBounds(existing.hostWindow, bounds))
         existing.view.setVisible(true)
         existing.visible = true
         existing.lastUsedAt = performance.now()
@@ -112,11 +129,6 @@ export class PublicBrowserService {
         return { ok: true, state: existing.state }
       }
       if (existing) this.destroy(browserId)
-
-      const window = this.getMainWindow()
-      if (!window || window.isDestroyed()) {
-        return { ok: false, error: 'The main Electron window is not available.' }
-      }
 
       const capacityFailure = this.evictHiddenRecordAtCapacity()
       if (capacityFailure) return { ok: false, error: capacityFailure }
@@ -135,7 +147,8 @@ export class PublicBrowserService {
       const record: PublicBrowserRecord = {
         browserId,
         view,
-        window,
+        ownerWindow,
+        hostWindow,
         state: {
           browserId,
           phase: 'idle',
@@ -150,13 +163,11 @@ export class PublicBrowserService {
       this.records.set(browserId, record)
       this.configureSession(record)
       this.configureWebContents(record)
-      window.contentView.addChildView(view)
-      view.setBounds(normalizeBounds(window, bounds))
+      hostWindow.contentView.addChildView(view)
+      view.setBounds(normalizeBounds(hostWindow, bounds))
       view.setVisible(true)
-      if (!this.observedWindows.has(window)) {
-        this.observedWindows.add(window)
-        window.once('closed', () => this.destroyWindowRecords(window))
-      }
+      this.observeWindow(ownerWindow)
+      this.observeWindow(hostWindow)
       this.publish(record)
       return { ok: true, state: record.state }
     } catch (error) {
@@ -235,11 +246,20 @@ export class PublicBrowserService {
     return { ok: true, state: record.state }
   }
 
-  setBounds(browserId: string, bounds: ElectronPublicBrowserBounds): ElectronPublicBrowserResult {
+  setBounds(
+    browserId: string,
+    bounds: ElectronPublicBrowserBounds,
+    targetHostWindow?: BrowserWindow | null
+  ): ElectronPublicBrowserResult {
     const record = this.records.get(browserId)
     if (!record) return { ok: false, error: 'Public browser surface has not been created.' }
     try {
-      record.view.setBounds(normalizeBounds(record.window, bounds))
+      const desiredHost =
+        targetHostWindow && !targetHostWindow.isDestroyed() ? targetHostWindow : record.ownerWindow
+      if (!desiredHost.isDestroyed()) {
+        this.reparentIfNeeded(record, desiredHost)
+      }
+      record.view.setBounds(normalizeBounds(record.hostWindow, bounds))
       return { ok: true, state: record.state }
     } catch (error) {
       return { ok: false, error: formatUnknownError(error) }
@@ -286,11 +306,12 @@ export class PublicBrowserService {
       if (
         !record.trackInteraction ||
         !record.visible ||
-        record.window.isDestroyed() ||
-        !record.window.isFocused()
+        record.ownerWindow.isDestroyed() ||
+        record.hostWindow.isDestroyed() ||
+        !record.hostWindow.isFocused()
       )
         return
-      record.window.webContents.send('publicBrowser.interaction', {
+      record.ownerWindow.webContents.send('publicBrowser.interaction', {
         browserId: record.browserId,
         source
       })
@@ -357,9 +378,27 @@ export class PublicBrowserService {
     patch: Partial<ElectronPublicBrowserState> = {}
   ): void {
     record.state = toState(record, patch)
-    if (!record.window.isDestroyed()) {
-      record.window.webContents.send(ELECTRON_PUBLIC_BROWSER_STATE_CHANNEL, record.state)
+    if (!record.ownerWindow.isDestroyed()) {
+      record.ownerWindow.webContents.send(ELECTRON_PUBLIC_BROWSER_STATE_CHANNEL, record.state)
     }
+  }
+
+  private observeWindow(window: BrowserWindow): void {
+    if (this.observedWindows.has(window)) return
+    this.observedWindows.add(window)
+    window.once('closed', () => this.destroyWindowRecords(window))
+  }
+
+  private reparentIfNeeded(record: PublicBrowserRecord, nextHost: BrowserWindow): void {
+    if (record.hostWindow === nextHost || nextHost.isDestroyed()) return
+    if (!record.hostWindow.isDestroyed()) {
+      try {
+        record.hostWindow.contentView.removeChildView(record.view)
+      } catch {}
+    }
+    record.hostWindow = nextHost
+    nextHost.contentView.addChildView(record.view)
+    this.observeWindow(nextHost)
   }
 
   private evictHiddenRecordAtCapacity(): string | null {
@@ -376,13 +415,28 @@ export class PublicBrowserService {
 
   private destroyWindowRecords(window: BrowserWindow): void {
     for (const record of [...this.records.values()]) {
-      if (record.window === window) this.destroy(record.browserId)
+      if (record.ownerWindow === window) {
+        this.destroy(record.browserId)
+      } else if (record.hostWindow === window) {
+        if (!record.ownerWindow.isDestroyed() && !record.view.webContents.isDestroyed()) {
+          record.view.setVisible(false)
+          record.visible = false
+          record.hostWindow = record.ownerWindow
+          record.ownerWindow.contentView.addChildView(record.view)
+        } else {
+          this.destroy(record.browserId)
+        }
+      }
     }
   }
 
   private disposeRecord(record: PublicBrowserRecord): void {
     this.records.delete(record.browserId)
-    if (!record.window.isDestroyed()) record.window.contentView.removeChildView(record.view)
+    if (!record.hostWindow.isDestroyed()) {
+      try {
+        record.hostWindow.contentView.removeChildView(record.view)
+      } catch {}
+    }
     if (!record.view.webContents.isDestroyed()) record.view.webContents.close()
   }
 }
