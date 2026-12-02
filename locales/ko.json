@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "구성 경로: {{path}}",
   "settings.mcp.authentication.stdio": "환경 변수 필드에 자격 증명을 입력한 뒤 저장하세요.",
   "settings.mcp.authentication.title": "로그인 및 권한 부여",
-  "settings.mcp.authentication.settings": "설정",
   "settings.mcp.authentication.saveConfiguration": "구성 저장",
   "settings.mcp.authentication.manual": "자격 증명 수동 설정",
   "settings.mcp.authentication.client": "자체 OAuth 애플리케이션 사용",

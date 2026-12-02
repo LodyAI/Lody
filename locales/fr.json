@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "Chemin de configuration : {{path}}",
   "settings.mcp.authentication.stdio": "Configurez les identifiants dans les champs d'environnement, puis enregistrez.",
   "settings.mcp.authentication.title": "Connexion et autorisation",
-  "settings.mcp.authentication.settings": "Paramètres",
   "settings.mcp.authentication.saveConfiguration": "Enregistrer la configuration",
   "settings.mcp.authentication.manual": "Identifiants manuels",
   "settings.mcp.authentication.client": "Utiliser votre propre application OAuth",

@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "Ruta de configuración: {{path}}",
   "settings.mcp.authentication.stdio": "Configura las credenciales en los campos de entorno y luego guarda.",
   "settings.mcp.authentication.title": "Inicio de sesión y autorización",
-  "settings.mcp.authentication.settings": "Configuración",
   "settings.mcp.authentication.saveConfiguration": "Guardar configuración",
   "settings.mcp.authentication.manual": "Credenciales manuales",
   "settings.mcp.authentication.client": "Usar tu propia aplicación OAuth",

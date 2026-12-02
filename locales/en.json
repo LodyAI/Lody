@@ -627,7 +627,6 @@
   "settings.agent.dialog.deepseek.configPath": "Configuration path: {{path}}",
   "settings.mcp.authentication.stdio": "Configure credentials in the environment fields, then save.",
   "settings.mcp.authentication.title": "Sign-in and authorization",
-  "settings.mcp.authentication.settings": "Settings",
   "settings.mcp.authentication.saveConfiguration": "Save configuration",
   "settings.mcp.authentication.manual": "Manual credentials",
   "settings.mcp.authentication.client": "Use your own OAuth application",

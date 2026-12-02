@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "設定パス: {{path}}",
   "settings.mcp.authentication.stdio": "環境変数フィールドに認証情報を設定してから保存してください。",
   "settings.mcp.authentication.title": "サインインと認可",
-  "settings.mcp.authentication.settings": "設定",
   "settings.mcp.authentication.saveConfiguration": "設定を保存",
   "settings.mcp.authentication.manual": "手動認証情報",
   "settings.mcp.authentication.client": "独自の OAuth アプリケーションを使用",

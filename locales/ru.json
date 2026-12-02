@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "Путь к конфигурации: {{path}}",
   "settings.mcp.authentication.stdio": "Укажите учётные данные в полях переменных окружения и сохраните.",
   "settings.mcp.authentication.title": "Вход и авторизация",
-  "settings.mcp.authentication.settings": "Настройки",
   "settings.mcp.authentication.saveConfiguration": "Сохранить конфигурацию",
   "settings.mcp.authentication.manual": "Учётные данные вручную",
   "settings.mcp.authentication.client": "Использовать собственное OAuth-приложение",

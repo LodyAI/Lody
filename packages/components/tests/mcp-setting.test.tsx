@@ -331,7 +331,9 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
         )
       );
       expect(catalog.openExternal).not.toHaveBeenCalled();
-      await act(async () => button('Settings').click());
+      await act(async () =>
+        document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+      );
       expect(catalog.openExternal).not.toHaveBeenCalled();
       if (scenario === 'manual') {
         await act(async () => button('Manual credentials').click());
@@ -350,7 +352,9 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
         await act(async () => openTools(container, '1 tool'));
         expect(document.body.textContent).toContain('private_tool');
         expect(catalog.openExternal).not.toHaveBeenCalled();
-        await act(async () => button('Settings').click());
+        await act(async () =>
+          document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+        );
         const url = document.querySelector<HTMLInputElement>('input[id$="-url"]');
         if (!url) throw new Error('Missing MCP URL input');
         await act(async () => {
@@ -721,9 +725,7 @@ it('trusts this machine’s current sign-in over an older needs-sign-in observat
     expect(
       container.querySelector('[data-machine-state]')?.getAttribute('data-machine-state')
     ).toBe('authorized');
-    const settings = [...container.querySelectorAll('button')].find(
-      (button) => button.textContent === 'Settings'
-    );
+    const settings = container.querySelector<HTMLButtonElement>('button[aria-label="Edit"]');
     await act(async () => settings?.click());
     const dialog = document.querySelector('[role="dialog"]');
     const signIn = [...(dialog?.querySelectorAll('button') ?? [])].map((button) =>

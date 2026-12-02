@@ -626,7 +626,6 @@
   "settings.agent.dialog.deepseek.configPath": "設定路徑：{{path}}",
   "settings.mcp.authentication.stdio": "請在環境變數欄位中設定憑證，然後儲存。",
   "settings.mcp.authentication.title": "登入與授權",
-  "settings.mcp.authentication.settings": "設定",
   "settings.mcp.authentication.saveConfiguration": "儲存設定",
   "settings.mcp.authentication.manual": "手動設定憑證",
   "settings.mcp.authentication.client": "使用自己的 OAuth 應用程式",

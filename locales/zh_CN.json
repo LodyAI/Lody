@@ -627,7 +627,6 @@
   "settings.agent.dialog.deepseek.configPath": "配置路径: {{path}}",
   "settings.mcp.authentication.stdio": "在环境变量中填写凭证，然后保存配置。",
   "settings.mcp.authentication.title": "登录与授权",
-  "settings.mcp.authentication.settings": "设置",
   "settings.mcp.authentication.saveConfiguration": "保存配置",
   "settings.mcp.authentication.manual": "手动配置凭证",
   "settings.mcp.authentication.client": "使用自己的 OAuth 应用",

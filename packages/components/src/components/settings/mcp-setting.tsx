@@ -7,7 +7,7 @@ import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settin
 import { SettingsEmptyState, settingsRecordsCard } from './compact-layout';
 import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
-import { ArrowUpRight, Plus, RefreshCw, Trash2, Settings } from 'lucide-react';
+import { ArrowUpRight, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
@@ -786,10 +786,6 @@ export function McpServerRow({
               />
             </>
           ) : null}
-          <Button type="button" size="small" variant="ghost" onClick={onEdit}>
-            <Settings {...stylex.props(catalog.icon)} />
-            {t('settings.mcp.authentication.settings')}
-          </Button>
           {server.connection && !official && toolList?.status === 'success' ? (
             <McpToolsPopover
               count={toolList.tools.length}
