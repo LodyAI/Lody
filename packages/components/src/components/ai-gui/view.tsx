@@ -929,12 +929,10 @@ const viewStyles = stylex.create({
   userTextFrameEditing: { width: '100%' },
   userTextFrameFitted: { width: 'fit-content' },
   userTextFrameWide: { minWidth: '480px' },
-  userTextFrameCapped: {
-    maxWidth: {
-      default: '100%',
-      '@media (min-width: 640px)': '800px',
-    },
-  },
+  // A window-width breakpoint must never lift the column bound: a narrow chat
+  // pane in a wide window would let a quote chip (one unbreakable inline-flex
+  // box) grow this fit-content frame past the column and onto the avatar.
+  userTextFrameCapped: { maxWidth: 'min(100%, 800px)' },
   editingStack: {
     display: 'flex',
     minWidth: 0,
