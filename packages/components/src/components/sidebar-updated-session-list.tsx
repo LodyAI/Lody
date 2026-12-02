@@ -95,6 +95,7 @@ import {
   SidebarRowEndSlot,
   SidebarListSkeleton,
   SidebarSectionHeader,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   summarizeSidebarGroupActivity,
   withSessionSendStates,
   SidebarSessionTitleText,
@@ -940,18 +941,20 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             >
               {/* Same shared section header as Workspace mode, so section labels
                   read identically (13px medium) across organize modes. */}
-              {(renderHeader ?? identityHeader)(
-                <SidebarSectionHeader
-                  label={headerLabel}
-                  collapsed={collapsed}
-                  activity={collapsedActivity}
-                  menu={bucketHeaderMenu}
-                  action={bucketHeaderAction}
-                  isMobile={isMobile}
-                  toggleLabel={toggleBucketLabel}
-                  onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
-                />
-              )}
+              <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>
+                {(renderHeader ?? identityHeader)(
+                  <SidebarSectionHeader
+                    label={headerLabel}
+                    collapsed={collapsed}
+                    activity={collapsedActivity}
+                    menu={bucketHeaderMenu}
+                    action={bucketHeaderAction}
+                    isMobile={isMobile}
+                    toggleLabel={toggleBucketLabel}
+                    onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
+                  />
+                )}
+              </div>
               {!collapsed ? (
                 <div
                   ref={pinDrag?.rowsRef}

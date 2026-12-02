@@ -1,6 +1,7 @@
 # 侧栏吸顶分组标题要用 `bg-sidebar`，而不是 `bg-sidebar-background`
 
 Status: implemented
+Archived: 2026-12-02
 Translation: current
 
 [English](2026-09-26-sticky-sidebar-group-header-background.md)
@@ -18,7 +19,7 @@ Translation: current
 
 ## 决策与证据
 
-缺陷随分组标签改造（[deep-sea 配色](../feature/2026-09-25-deep-sea-palette-and-sidebar-groups.zh.md)）
+缺陷随分组标签改造（[deep-sea 配色](../../implemented/feature/2026-09-25-deep-sea-palette-and-sidebar-groups.zh.md)）
 引入：`sticky top-0 z-10 bg-sidebar-background` 看起来像侧栏背景工具类，但
 `--sidebar-background` 对应的主题键是 `sidebar.DEFAULT`，所以 `bg-sidebar-background`
 解析不到任何规则，标题保持透明。改动前渲染出的标题 `getComputedStyle` 背景为

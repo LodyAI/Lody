@@ -109,6 +109,8 @@ import {
   SIDEBAR_MENU_TRIGGER_OPEN_CLASS,
   SIDEBAR_ROW_LIST_CLASS,
   SIDEBAR_GROUP_LABEL_CLASS,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SIDEBAR_ROW_TEXT_CLASS,
   SIDEBAR_CAPTION_TEXT_CLASS,
   SidebarSessionMetaLine,
@@ -2247,7 +2249,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   // regular in the sidebar row color with a 16px avatar and a hover fill.
   // "Chats" is a top-level group label like a machine or GitHub Worktrees:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
-  // and it scrolls with its conversations.
+  // and it sticks over its conversations while they scroll.
   const isGroupLabel = group.kind === 'chat';
   // A repo row takes its ink from `sidebarSurface.row`.
   const headerBaseColorClass = isGroupLabel ? SIDEBAR_GROUP_LABEL_COLOR_CLASS : undefined;
@@ -2270,6 +2272,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
       }
     >
       {isProjectGroup ? (
+        <div className={SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS}>
         <ProjectGroupHeaderRow
           group={group}
           selected={showActiveGroupState}
@@ -2295,6 +2298,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
           }
           headerAction={headerAction}
         />
+        </div>
       ) : (
         <div
           data-session-list-group
@@ -2304,7 +2308,10 @@ const SessionGroupSection = memo(function SessionGroupSection({
               stylex.defaultMarker(),
               rowStyles.groupRow,
               isGroupLabel ? rowStyles.groupRowLabel : rowStyles.groupRowSection
-            ).className
+            ).className,
+            isGroupLabel
+              ? SIDEBAR_STICKY_SECTION_HEADER_CLASS
+              : SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS
           )}
         >
           {(() => {

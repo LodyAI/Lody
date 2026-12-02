@@ -9,8 +9,10 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 ## Sidebar and session rows
 
 - Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
-  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon or sticky positioning; labels scroll
-  with their rows. Project, repo and conversation rows
+  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
+  `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
+  so the next section pushes it out; project folders and repos pin below it through
+  `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)). Project, repo and conversation rows
   are 1em. A machine is identified by its Offline pill and hover card
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 

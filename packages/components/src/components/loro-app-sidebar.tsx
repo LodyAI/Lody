@@ -549,6 +549,8 @@ import {
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarSectionHeader,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SidebarGroupActivityMark,
   SidebarSessionMetaLine,
   SessionRowOpenedByMenuItems,
@@ -1620,7 +1622,8 @@ export const LocalProjectItem = memo(function LocalProjectItem({
       <div
         className={cn(
           'group',
-          stylex.props(appStyles.flexRow, appStyles.projectListSpacing).className
+          stylex.props(appStyles.flexRow, appStyles.projectListSpacing).className,
+          SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS
         )}
       >
         <ContextMenu.Root onOpenChange={setProjectMenuOpen}>
@@ -1887,11 +1890,6 @@ const SortableLocalProjectItem = memo(
     prev.canReorder === next.canReorder &&
     localProjectItemPropsEqual(prev, next)
 );
-
-export const hasWorkspaceSidebarTopContent = (
-  localProjectSectionCount: number,
-  showGithubWorktrees: boolean
-): boolean => localProjectSectionCount > 0 || showGithubWorktrees;
 
 const EMPTY_REPO_STATES: SessionListRepoState[] = [];
 
@@ -3948,7 +3946,12 @@ export function LoroAppSidebar({
 
           return (
             <div key={section.sectionKey} className={SIDEBAR_TOP_GROUP_SPACING(sectionCollapsed)}>
-              <div {...stylex.props(appStyles.projectListSpacing)}>
+              <div
+                className={cn(
+                  stylex.props(appStyles.projectListSpacing).className,
+                  SIDEBAR_STICKY_SECTION_HEADER_CLASS
+                )}
+              >
                 {/* No icon: a machine group reads like GitHub Worktrees and
                     Chats. "Offline" marks the exception, and hovering the
                     header tells what the group is (owner, status, OS). */}
@@ -4365,31 +4368,24 @@ export function LoroAppSidebar({
         : null,
     [githubWorktreesSectionCollapsed, sendStates, workspaceRepoSessions]
   );
-  const sidebarTopContent = hasWorkspaceSidebarTopContent(
-    localProjectSections.length,
-    showGithubWorktrees
-  ) ? (
-    // Sections carry their own bottom margin: 12px expanded (wider than the
-    // 10px between repo groups and the 2-4px between a section header and its
-    // content, so headers bind to the list below them), 4px collapsed so a
-    // stack of folded sections reads as one compact block.
-    <div>
-      {localProjectsTopContent}
-
-      {showGithubWorktrees ? (
-        <SidebarSectionHeader
-          label={githubWorktreesLabel}
-          collapsed={githubWorktreesSectionCollapsed}
-          activity={githubWorktreesCollapsedActivity}
-          isMobile={isMobile}
-          toggleLabel={toggleLabel}
-          onToggleCollapsed={handleToggleGithubWorktreesSection}
-          action={
-            localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined
-          }
-        />
-      ) : null}
-    </div>
+  // Sections carry their own bottom margin: 12px expanded (wider than the
+  // 10px between repo groups and the 2-4px between a section header and its
+  // content, so headers bind to the list below them), 4px collapsed so a
+  // stack of folded sections reads as one compact block.
+  const sidebarTopContent = localProjectsTopContent;
+  // LoroSidebar keeps this header with the repo list so it sticks over it.
+  const githubWorktreesHeader = showGithubWorktrees ? (
+    <SidebarSectionHeader
+      label={githubWorktreesLabel}
+      collapsed={githubWorktreesSectionCollapsed}
+      activity={githubWorktreesCollapsedActivity}
+      isMobile={isMobile}
+      toggleLabel={toggleLabel}
+      onToggleCollapsed={handleToggleGithubWorktreesSection}
+      action={
+        localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined
+      }
+    />
   ) : null;
 
   // Chats renders after the GitHub Worktrees list so it reads as the last
@@ -4847,6 +4843,7 @@ export function LoroAppSidebar({
         }
         desktopFilterAction={sidebarFilterPopover ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
+        sessionListHeader={githubWorktreesHeader ?? undefined}
         bottomFloatingContent={
           sidebarBottomFloatingContent ??
           (!isMobile && resolvedWorkspaceId ? (

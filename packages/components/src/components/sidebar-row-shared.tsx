@@ -1627,6 +1627,42 @@ export const SIDEBAR_GROUP_LABEL_CLASS = cn(
   SIDEBAR_GROUP_LABEL_COLOR_CLASS
 );
 
+/** Height of a top-level section header (`rowParts.treeRow`), the subsection pin line. */
+const SIDEBAR_SECTION_HEADER_HEIGHT = '26px';
+const sidebarStickySection = stylex.create({
+  header: {
+    position: 'sticky',
+    top: 0,
+    // Above row controls (z 20) that scroll beneath it.
+    zIndex: 30,
+    backgroundColor: themeColors.sidebar,
+  },
+  // Below the section header, so a subsection pushed out slides beneath it.
+  subheader: {
+    position: 'sticky',
+    top: SIDEBAR_SECTION_HEADER_HEIGHT,
+    zIndex: 29,
+    backgroundColor: themeColors.sidebar,
+  },
+});
+/**
+ * A top-level section header that sticks to the top of the sidebar viewport
+ * while its rows scroll beneath it. Apply it to the header's element that is a
+ * direct child of the section's own container: sticky positioning is bounded by
+ * that parent, so the next section's header pushes this one out as it arrives.
+ * The pinned box must be exactly the header's height (spacing goes in margins),
+ * because subsection headers pin directly below it.
+ */
+export const SIDEBAR_STICKY_SECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.header).className ?? '';
+/**
+ * A second-level header (a machine's project folder, a GitHub repository or
+ * project group) that pins directly below its section's header, under the same
+ * direct-child rule as {@link SIDEBAR_STICKY_SECTION_HEADER_CLASS}.
+ */
+export const SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.subheader).className ?? '';
+
 /**
  * One branch segment of a row meta line: the GitBranch mark and the
  * truncating branch name. Shared by Workspace rows (`SidebarSessionMetaLine`)

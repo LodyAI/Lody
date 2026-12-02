@@ -105,6 +105,7 @@ import {
   SIDEBAR_CAPTION_TEXT_CLASS,
   SIDEBAR_HELPER_TEXT_CLASS,
   SIDEBAR_CONTROL_TEXT_CLASS,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
 } from './sidebar-row-shared';
 
 /**
@@ -113,6 +114,9 @@ import {
  */
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+/** Keyboard focus scrolls a row clear of the pinned section and subsection headers. */
+const STICKY_SECTION_HEADER_CLEARANCE = '60px';
 
 const shellStyles = stylex.create({
   recovery: {
@@ -212,8 +216,13 @@ const shellStyles = stylex.create({
   trayPadding: { padding: themeSpace[1] },
   trayItem: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   chatsPadding: { paddingTop: themeSpace[2] },
-  viewportDesktop: { paddingInline: themeSpace[1.5], paddingBottom: themeSpace[3] },
+  viewportDesktop: {
+    paddingInline: themeSpace[1.5],
+    paddingBottom: themeSpace[3],
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+  },
   viewportMobile: {
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
@@ -553,6 +562,9 @@ const shellStyles = stylex.create({
   },
   repoGroup: { display: 'flex', flexDirection: 'column', gap: themeSpace[2] },
   pinnedBottom: { paddingBottom: themeSpace[1] },
+  // Margins, not padding: a pinned header box is exactly the header's height.
+  stickyHeaderTop: { marginTop: themeSpace[1] },
+  stickyHeaderBottom: { marginBottom: themeSpace[1] },
 });
 
 export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
@@ -679,6 +691,12 @@ export interface LoroSidebarProps {
    * filter action; the preceding list must not mount a second fallback action.
    */
   afterSessionListContent?: ReactNode;
+  /**
+   * Header of the section {@link sessionListProps} lists (workspace mode only).
+   * It shares a container with that list so it stays pinned while the list
+   * scrolls beneath it, and the next section's header pushes it out.
+   */
+  sessionListHeader?: ReactNode;
   bottomFloatingContent?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
@@ -1305,6 +1323,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   desktopFilterBar,
   onFilterShortcut,
   afterSessionListContent,
+  sessionListHeader,
   bottomFloatingContent,
   repoSections = defaultRepoSections,
   chats = defaultChats,
@@ -1594,6 +1613,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   const isWorkspaceEmpty =
     organizeMode === 'workspace' &&
     !topContent &&
+    !sessionListHeader &&
     !hasPinnedItems &&
     !afterSessionListContent &&
     !sessionListProps?.isLoading;
@@ -2214,31 +2234,52 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last topContent item is the GitHub
-                  Worktrees section header, whose repo list renders just below
-                  as the sibling SessionList — the header must hug its content. */}
+                {/* pb-1 (not pb-3): the last item above the GitHub Worktrees
+                  repo list is its section header, which must hug its content. */}
                 {topContent ? (
                   <div
                     className={
                       stylex.props(
-                        hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
+                        hasPinnedItems
+                          ? !sessionListHeader && shellStyles.pinnedBottom
+                          : shellStyles.pinnedStack
                       ).className
                     }
                   >
                     {topContent}
                   </div>
                 ) : null}
-                {sessionListProps ? (
-                  <SessionList
-                    {...sessionListProps}
-                    className={sessionListClassName}
-                    emptyState={workspaceEmptyState}
-                    headerAction={
-                      topContent || hasPinnedItems || afterSessionListContent
-                        ? sessionListProps.headerAction
-                        : (sessionListProps.headerAction ?? sectionHeaderFilterAction ?? undefined)
-                    }
-                  />
+                {sessionListHeader || sessionListProps ? (
+                  <div>
+                    {sessionListHeader ? (
+                      <div
+                        className={cn(
+                          SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+                          stylex.props(
+                            hasPinnedItems
+                              ? shellStyles.stickyHeaderBottom
+                              : !topContent && shellStyles.stickyHeaderTop
+                          ).className
+                        )}
+                      >
+                        {sessionListHeader}
+                      </div>
+                    ) : null}
+                    {sessionListProps ? (
+                      <SessionList
+                        {...sessionListProps}
+                        className={sessionListClassName}
+                        emptyState={workspaceEmptyState}
+                        headerAction={
+                          topContent || sessionListHeader || hasPinnedItems || afterSessionListContent
+                            ? sessionListProps.headerAction
+                            : (sessionListProps.headerAction ??
+                              sectionHeaderFilterAction ??
+                              undefined)
+                        }
+                      />
+                    ) : null}
+                  </div>
                 ) : null}
                 {afterSessionListContent}
               </>
