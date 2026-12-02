@@ -1,19 +1,13 @@
 import * as stylex from '@stylexjs/stylex';
-import type { CoordinatorReplyRef } from '@lody/shared';
+import { DEFAULT_BOT_NAME, type CoordinatorReplyRef } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import {
-  Check,
-  ChevronRight,
-  Copy,
-  MessageSquareText,
-  Reply,
-  X,
-} from 'lucide-react';
+import { Check, ChevronRight, Copy, MessageSquareText, Reply, X } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { Tooltip } from '@/ui/armed-overlays';
+import { useCoordinatorConversation } from './coordinator-conversation';
 
 const QUOTE_BAR = `color-mix(in oklab, transparent, ${colors.accent} 70%)`;
 
@@ -229,17 +223,23 @@ const styles = stylex.create({
 
 export function CoordinatorComposerReplyBanner({
   reply,
+  botName,
   onClear,
   onOpenThread,
 }: {
   reply: CoordinatorReplyRef;
+  botName?: string | null;
   onClear?: () => void;
   onOpenThread?: (threadRootId: string, previewHint?: string) => void;
 }) {
   const { t } = useTranslation();
+  const coordinator = useCoordinatorConversation();
+  const resolvedBotName = botName?.trim() || coordinator?.botName || DEFAULT_BOT_NAME;
   const authorLabel =
     reply.author === 'coordinator'
-      ? t('projectMode.reply.replyingToCoordinator', 'Replying to coordinator')
+      ? t('projectMode.reply.replyingToCoordinator', 'Replying to {{name}}', {
+          name: resolvedBotName,
+        })
       : t('projectMode.reply.replyingToYou', 'Replying to you');
 
   return (
@@ -278,16 +278,18 @@ export function CoordinatorComposerReplyBanner({
 
 export function CoordinatorInlineQuoteChip({
   replyTo,
+  botName,
   onOpenThread,
 }: {
   replyTo: CoordinatorReplyRef;
+  botName?: string | null;
   onOpenThread?: (threadRootId: string, previewHint?: string) => void;
 }) {
   const { t } = useTranslation();
+  const coordinator = useCoordinatorConversation();
+  const resolvedBotName = botName?.trim() || coordinator?.botName || DEFAULT_BOT_NAME;
   const authorName =
-    replyTo.author === 'coordinator'
-      ? t('projectMode.reply.quotedCoordinator', 'Coordinator')
-      : t('projectMode.reply.quotedYou', 'You');
+    replyTo.author === 'coordinator' ? resolvedBotName : t('projectMode.reply.quotedYou', 'You');
   const interactive = Boolean(onOpenThread);
 
   return (

@@ -671,6 +671,13 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   projectIconGlyph: { width: 'calc(var(--spacing) * 3.5)', height: 'calc(var(--spacing) * 3.5)' },
+  projectIconAvatar: {
+    display: 'block',
+    width: '16px',
+    height: '16px',
+    borderRadius: '9999px',
+    objectFit: 'cover',
+  },
   projectTitle: {
     overflow: 'hidden',
     fontWeight: 500,
@@ -1406,13 +1413,26 @@ export function SessionProjectInfo({
 
   if (!hasProjectInfo) {
     const isBot = isCoordinatorSession(session);
-    const botName = isBot ? (readSessionBotProfile(session)?.name ?? DEFAULT_BOT_NAME) : null;
+    const botProfile = isBot ? readSessionBotProfile(session) : null;
+    const botName = isBot ? (botProfile?.name ?? DEFAULT_BOT_NAME) : null;
+    const botAvatarUrl = botProfile?.avatarUrl ?? null;
     return (
       <div {...stylex.props(styles.projectRoot)}>
         <div {...stylex.props(styles.projectLine)}>
           <span {...stylex.props(styles.projectIcon)}>
             {isBot ? (
-              <LodyBotIcon {...stylex.props(styles.projectIconGlyph)} strokeWidth={1.5} />
+              botAvatarUrl ? (
+                <img
+                  src={botAvatarUrl}
+                  alt=""
+                  width={16}
+                  height={16}
+                  draggable={false}
+                  {...stylex.props(styles.projectIconAvatar)}
+                />
+              ) : (
+                <LodyBotIcon {...stylex.props(styles.projectIconGlyph)} strokeWidth={1.5} />
+              )
             ) : (
               <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
             )}

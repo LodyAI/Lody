@@ -1,10 +1,12 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   createCoordinatorReplyRef,
+  DEFAULT_BOT_NAME,
   formatCoordinatorAnchorId,
   getSessionRoomId,
   parseCoordinatorAnchorId,
   parseThreadRootsScalar,
+  readSessionBotProfile,
   type CoordinatorReplyRef,
   type GitHubMergeMethod,
   type SessionHistoryParsed,
@@ -629,9 +631,18 @@ export function CoordinatorThreadPanel({
 
   const threadActivityLabel = threadIsActivelyWorking ? agentActivityLabel : null;
 
+  const coordinatorMeta = useAtomValue(
+    sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
+  );
+  const botProfile = readSessionBotProfile(coordinatorMeta);
+  const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
+  const botAvatarUrl = botProfile?.avatarUrl ?? null;
+
   const nestedConversationValue = useMemo<CoordinatorConversationValue>(
     () => ({
       tasks,
+      botName,
+      botAvatarUrl,
       openTask: onOpenTask,
       openExternalLink: onOpenExternalLink,
       activeThreadRootId: canonicalRootId,
@@ -642,6 +653,8 @@ export function CoordinatorThreadPanel({
       onDismissBubbleCard,
     }),
     [
+      botAvatarUrl,
+      botName,
       canonicalRootId,
       handleReplyInsideThread,
       onDismissBubbleCard,

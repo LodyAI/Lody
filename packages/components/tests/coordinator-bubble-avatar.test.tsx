@@ -17,7 +17,7 @@ import {
 } from '../src/components/project-mode/coordinator-bubble-avatar';
 import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
 import { BotOnboardingView } from '../src/components/project-mode/bot-onboarding';
-import { BotSessionTopBar } from '../src/components/project-mode/lody-bot-icon';
+import { BotSessionTopBar, BotSidebarAvatar } from '../src/components/project-mode/lody-bot-icon';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 import { CoordinatorProactiveCard } from '../src/components/project-mode/coordinator-action-bar';
 import { COORDINATOR_CARD_DISMISSED_ACTION_ID } from '../src/components/project-mode/coordinator-action-engine';
@@ -549,7 +549,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
 
     const dialog = document.querySelector('[data-testid="coordinator-triggers-dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog!.textContent).toContain('协调者触发器与集成');
+    expect(dialog!.textContent).toContain('触发器与集成');
 
     const scheduleCard = dialog!.querySelector<HTMLButtonElement>(
       '[data-connector-card="schedule"]'
@@ -617,7 +617,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     );
     expect(quoteChip).not.toBeNull();
     expect(quoteChip!.getAttribute('title')).toBe(longPreview);
-    expect(quoteChip!.textContent).toContain('协调者');
+    expect(quoteChip!.textContent).toContain('Lody');
     expect(quoteChip!.textContent).toContain(longPreview);
 
     await act(async () => {
@@ -914,11 +914,12 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     vi.useRealTimers();
   });
 
-  it('walks through the 2-step Bot onboarding flow, restricts agent selection to Lody Agent, and renders the simplified BotSessionTopBar', async () => {
+  it('walks through the 2-step Bot onboarding flow with custom avatar upload, restricts agent selection to Lody Agent, and renders custom identity across Bot UI', async () => {
     await initI18n('zh_CN');
     const completions: Array<{
       name: string;
       customPrompt: string;
+      avatarUrl?: string;
       machineId: MachineId;
       agentId: string;
     }> = [];
@@ -946,12 +947,36 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         React.createElement(BotOnboardingView, {
           machines: [{ id: machineA, name: 'Mac Studio', isOnline: true }],
           lodyAgentConfigs: configs,
-          onComplete: ({ name, customPrompt, machineId, agentConfig }) => {
-            completions.push({ name, customPrompt, machineId, agentId: agentConfig.id });
+          onComplete: ({ name, customPrompt, avatarUrl, machineId, agentConfig }) => {
+            completions.push({
+              name,
+              customPrompt,
+              avatarUrl,
+              machineId,
+              agentId: agentConfig.id,
+            });
           },
         })
       );
     });
+
+    const avatarInput = container!.querySelector<HTMLInputElement>(
+      '[data-bot-onboarding-avatar-input]'
+    );
+    expect(avatarInput).not.toBeNull();
+    const fakeAvatarFile = new File(['avatar-bytes'], 'zelda.png', { type: 'image/png' });
+    await act(async () => {
+      Object.defineProperty(avatarInput!, 'files', {
+        value: [fakeAvatarFile],
+        configurable: true,
+      });
+      avatarInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const avatarPreview = container!.querySelector<HTMLImageElement>(
+      '[data-bot-onboarding-avatar-preview]'
+    );
+    expect(avatarPreview?.src).toMatch(/^data:image\/png;base64,/);
 
     const nameBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-name-btn]');
     expect(nameBtn?.textContent).toContain('Lody');
@@ -968,7 +993,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         window.HTMLInputElement.prototype,
         'value'
       )?.set;
-      setter?.call(nameInput, '小水母');
+      setter?.call(nameInput, '塞尔达');
       nameInput!.dispatchEvent(new Event('input', { bubbles: true }));
       nameInput!.dispatchEvent(new Event('change', { bubbles: true }));
       nameInput!.blur();
@@ -1002,39 +1027,90 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       startBtn!.click();
     });
 
-    expect(completions).toEqual([
-      {
-        name: '小水母',
-        customPrompt: '简洁直接，优先标注需要我确认的风险',
-        machineId: machineA,
-        agentId: 'cfg-lody-agent',
-      },
-    ]);
+    expect(completions).toHaveLength(1);
+    expect(completions[0]?.name).toBe('塞尔达');
+    expect(completions[0]?.customPrompt).toBe('简洁直接，优先标注需要我确认的风险');
+    expect(completions[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
+    expect(completions[0]?.machineId).toBe(machineA);
+    expect(completions[0]?.agentId).toBe('cfg-lody-agent');
 
+    const customAvatarUrl = completions[0]!.avatarUrl!;
     const onLeftClick = vi.fn();
     const onRightClick = vi.fn();
     await act(async () => {
       root!.render(
-        React.createElement(BotSessionTopBar, {
-          botName: '小水母',
-          machineName: 'Mac Studio',
-          leftSlot: React.createElement(
-            'button',
-            { type: 'button', 'data-testid': 'bot-left-btn', onClick: onLeftClick },
-            'Sidebar'
-          ),
-          rightSlot: React.createElement(
-            'button',
-            { type: 'button', 'data-testid': 'bot-right-btn', onClick: onRightClick },
-            'Triggers'
-          ),
-        })
+        React.createElement(
+          CoordinatorConversationPreviewProvider,
+          {
+            value: {
+              tasks: new Map(),
+              botName: '塞尔达',
+              botAvatarUrl: customAvatarUrl,
+              openTask: () => {},
+            },
+          },
+          React.createElement(BotSessionTopBar, {
+            botName: '塞尔达',
+            avatarUrl: customAvatarUrl,
+            machineName: 'Mac Studio',
+            leftSlot: React.createElement(
+              'button',
+              { type: 'button', 'data-testid': 'bot-left-btn', onClick: onLeftClick },
+              'Sidebar'
+            ),
+            rightSlot: React.createElement(
+              'button',
+              { type: 'button', 'data-testid': 'bot-right-btn', onClick: onRightClick },
+              'Triggers'
+            ),
+          }),
+          React.createElement(BotSidebarAvatar, { avatarUrl: customAvatarUrl, active: false }),
+          React.createElement(CoordinatorBubbleAvatar, {
+            scopeKey: 'bot:main',
+            bubbleKey: 'b-custom',
+            entry: { body: '你好，林克。' },
+            avatarUrl: customAvatarUrl,
+          }),
+          React.createElement(CoordinatorComposerReplyBanner, {
+            reply: {
+              target: { kind: 'coordinator_bubble', turnId: 't1', bubbleId: 'b1' },
+              threadRootId: 'bubble:t1:b1',
+              author: 'coordinator',
+              previewText: '你好，林克。',
+            },
+          }),
+          React.createElement(CoordinatorInlineQuoteChip, {
+            replyTo: {
+              target: { kind: 'coordinator_bubble', turnId: 't1', bubbleId: 'b1' },
+              threadRootId: 'bubble:t1:b1',
+              author: 'coordinator',
+              previewText: '你好，林克。',
+            },
+          })
+        )
       );
     });
     const topBar = container!.querySelector('[data-testid="bot-session-top-bar"]');
-    expect(topBar?.textContent).toContain('小水母');
+    expect(topBar?.textContent).toContain('塞尔达');
     expect(topBar?.textContent).toContain('Mac Studio');
-    expect(topBar?.querySelector('svg')).not.toBeNull();
+    expect(topBar?.querySelector<HTMLImageElement>('[data-bot-topbar-avatar]')?.src).toBe(
+      customAvatarUrl
+    );
+    expect(container!.querySelector<HTMLImageElement>('[data-bot-sidebar-avatar]')?.src).toBe(
+      customAvatarUrl
+    );
+    expect(
+      container!
+        .querySelector('[data-coordinator-bubble-avatar]')
+        ?.getAttribute('data-avatar-custom')
+    ).toBe('true');
+    expect(container!.querySelector('[data-coordinator-reply-banner]')?.textContent).toContain(
+      '回复 塞尔达'
+    );
+    expect(container!.querySelector('[data-coordinator-inline-quote]')?.textContent).toContain(
+      '塞尔达'
+    );
+    expect(container!.textContent).not.toContain('协调者');
 
     const leftBtn = topBar?.querySelector<HTMLButtonElement>('[data-testid="bot-left-btn"]');
     const rightBtn = topBar?.querySelector<HTMLButtonElement>('[data-testid="bot-right-btn"]');

@@ -45,6 +45,7 @@ import {
   findFreshSessionPresenceState,
   isStandaloneBotSession,
   machineSupportsLocalProjectRemovalProtocol,
+  readSessionBotProfile,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
@@ -3821,6 +3822,10 @@ export function LoroAppSidebar({
     () => (botModeEnabled ? findWorkspaceBotSession(allActiveSessions, myAccountId) : null),
     [allActiveSessions, botModeEnabled, myAccountId]
   );
+  const workspaceBotProfile = useMemo(
+    () => (workspaceBotSession ? readSessionBotProfile(workspaceBotSession) : null),
+    [workspaceBotSession]
+  );
   const botNeedsYouBadge = useMemo(
     () =>
       botModeEnabled
@@ -4949,6 +4954,9 @@ export function LoroAppSidebar({
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
         activeNav={activeNav}
         botBadge={botNeedsYouBadge}
+        botName={workspaceBotProfile?.name ?? null}
+        botAvatarUrl={workspaceBotProfile?.avatarUrl ?? null}
+        hasBot={Boolean(workspaceBotSession)}
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />

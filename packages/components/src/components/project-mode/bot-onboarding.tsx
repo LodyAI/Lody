@@ -13,8 +13,18 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useNavigate } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
-import { ArrowLeft, ArrowRight, Check, Laptop, Pencil, Settings, Sparkles } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  Check,
+  Laptop,
+  Pencil,
+  RotateCcw,
+  Settings,
+  Sparkles,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
@@ -98,6 +108,80 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[4],
     minWidth: 0,
+  },
+  avatarPickerCol: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  avatarPickerBtn: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 94,
+    height: 94,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: 'transparent',
+    cursor: 'pointer',
+    outlineColor: colors.accent,
+  },
+  avatarPreviewImg: {
+    display: 'block',
+    width: 94,
+    height: 94,
+    borderRadius: radius.full,
+    objectFit: 'cover',
+    borderWidth: 2,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    userSelect: 'none',
+  },
+  avatarCameraBadge: {
+    position: 'absolute',
+    right: 2,
+    bottom: 2,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 26,
+    height: 26,
+    borderRadius: radius.full,
+    borderWidth: 2,
+    borderStyle: 'solid',
+    borderColor: colors.elevatedBackground,
+    backgroundColor: {
+      default: colors.raisedBackground,
+      [stylex.when.ancestor(':hover')]: colors.accent,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      [stylex.when.ancestor(':hover')]: colors.background,
+    },
+    boxShadow: shadow.card,
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+  },
+  avatarResetBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    cursor: 'pointer',
+  },
+  hiddenFileInput: {
+    display: 'none',
   },
   identityCol: {
     display: 'flex',
@@ -224,6 +308,10 @@ const styles = stylex.create({
     height: 28,
     objectFit: 'contain',
     flexShrink: 0,
+  },
+  miniAvatarCircle: {
+    borderRadius: radius.full,
+    objectFit: 'cover',
   },
   step2HeaderText: {
     display: 'flex',
@@ -363,6 +451,65 @@ const styles = stylex.create({
   },
 });
 
+const AVATAR_EXPORT_SIZE_PX = 160;
+
+/**
+ * Reads a user-selected local image file into a compact square data URL so the
+ * Bot's custom circular avatar persists across reloads without a cloud upload.
+ */
+async function readLocalAvatarDataUrl(file: File): Promise<string> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read image file'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read image file'));
+    reader.readAsDataURL(file);
+  });
+
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return rawDataUrl;
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = AVATAR_EXPORT_SIZE_PX;
+    canvas.height = AVATAR_EXPORT_SIZE_PX;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return rawDataUrl;
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error('Image decode failed'));
+      element.src = rawDataUrl;
+    });
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (!width || !height) return rawDataUrl;
+
+    const cropSize = Math.min(width, height);
+    const sx = (width - cropSize) / 2;
+    const sy = (height - cropSize) / 2;
+    ctx.drawImage(
+      img,
+      sx,
+      sy,
+      cropSize,
+      cropSize,
+      0,
+      0,
+      AVATAR_EXPORT_SIZE_PX,
+      AVATAR_EXPORT_SIZE_PX
+    );
+    const encoded = canvas.toDataURL('image/jpeg', 0.85);
+    return encoded.startsWith('data:image/') ? encoded : rawDataUrl;
+  } catch {
+    return rawDataUrl;
+  }
+}
+
 export type BotOnboardingMachineOption = {
   readonly id: MachineId;
   readonly name: string;
@@ -388,6 +535,7 @@ export function BotOnboardingView({
   onComplete: (params: {
     name: string;
     customPrompt: string;
+    avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => Promise<void> | void;
@@ -397,7 +545,9 @@ export function BotOnboardingView({
   const [botName, setBotName] = useState(DEFAULT_BOT_NAME);
   const [editingName, setEditingName] = useState(false);
   const [customPrompt, setCustomPrompt] = useState('');
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const lodyConfigsByMachine = useMemo(() => {
     const map = new Map<MachineId, AgentConfigMeta[]>();
@@ -471,6 +621,19 @@ export function BotOnboardingView({
     setEditingName(false);
   };
 
+  const handleAvatarFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    void readLocalAvatarDataUrl(file)
+      .then((dataUrl) => {
+        setAvatarUrl(dataUrl);
+      })
+      .catch(() => {
+        toast.error(t('bot.onboarding.avatarLoadFailed', 'Could not load that image.'));
+      });
+  };
+
   return (
     <div {...stylex.props(styles.page)} data-testid="bot-onboarding">
       <div {...stylex.props(styles.card)}>
@@ -485,7 +648,50 @@ export function BotOnboardingView({
         {step === 1 ? (
           <>
             <div {...stylex.props(styles.heroRow)}>
-              <LodyBotMascot size={74} />
+              <div {...stylex.props(styles.avatarPickerCol)}>
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/*"
+                  data-bot-onboarding-avatar-input=""
+                  onChange={handleAvatarFileChange}
+                  {...stylex.props(styles.hiddenFileInput)}
+                />
+                <button
+                  type="button"
+                  data-bot-onboarding-avatar-btn=""
+                  onClick={() => avatarInputRef.current?.click()}
+                  aria-label={t('bot.onboarding.uploadAvatar', 'Click to upload avatar')}
+                  title={t('bot.onboarding.uploadAvatar', 'Click to upload avatar')}
+                  {...stylex.props(stylex.defaultMarker(), styles.avatarPickerBtn)}
+                >
+                  {avatarUrl ? (
+                    <img
+                      src={avatarUrl}
+                      alt={effectiveName}
+                      draggable={false}
+                      data-bot-onboarding-avatar-preview=""
+                      {...stylex.props(styles.avatarPreviewImg)}
+                    />
+                  ) : (
+                    <LodyBotMascot size={74} />
+                  )}
+                  <span {...stylex.props(styles.avatarCameraBadge)} aria-hidden="true">
+                    <Camera size={13} />
+                  </span>
+                </button>
+                {avatarUrl ? (
+                  <button
+                    type="button"
+                    data-bot-onboarding-avatar-reset=""
+                    onClick={() => setAvatarUrl(null)}
+                    {...stylex.props(styles.avatarResetBtn)}
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    {t('bot.onboarding.resetAvatar', 'Default')}
+                  </button>
+                ) : null}
+              </div>
               <div {...stylex.props(styles.identityCol)}>
                 <span {...stylex.props(styles.identityEyebrow)}>
                   {t('bot.onboarding.step1Eyebrow', 'Your personal assistant in Lody')}
@@ -571,10 +777,10 @@ export function BotOnboardingView({
           <>
             <div {...stylex.props(styles.step2Header)}>
               <img
-                src={coordinatorIdleAvatarUrl}
+                src={avatarUrl ?? coordinatorIdleAvatarUrl}
                 alt=""
                 draggable={false}
-                {...stylex.props(styles.miniAvatar)}
+                {...stylex.props(styles.miniAvatar, Boolean(avatarUrl) && styles.miniAvatarCircle)}
               />
               <div {...stylex.props(styles.step2HeaderText)}>
                 <h2 {...stylex.props(styles.step2Title)}>
@@ -717,6 +923,7 @@ export function BotOnboardingView({
                   void onComplete({
                     name: effectiveName,
                     customPrompt: customPrompt.trim(),
+                    ...(avatarUrl ? { avatarUrl } : {}),
                     machineId: selectedMachineId,
                     agentConfig: selectedAgentConfig,
                   });
@@ -779,18 +986,20 @@ export function BotOnboarding({
   const handleComplete = async ({
     name,
     customPrompt,
+    avatarUrl,
     machineId,
     agentConfig,
   }: {
     name: string;
     customPrompt: string;
+    avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => {
     if (submitting || !userId) return;
     setSubmitting(true);
     try {
-      const coordinator = createSessionCoordinatorMarker({ name, customPrompt });
+      const coordinator = createSessionCoordinatorMarker({ name, customPrompt, avatarUrl });
       const created = await createSession({
         userId,
         machineId,

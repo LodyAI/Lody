@@ -8001,6 +8001,7 @@ const SessionDetail = ({
   const tabBar = isProjectCoordinator ? (
     <BotSessionTopBar
       botName={botProfile?.name ?? DEFAULT_BOT_NAME}
+      avatarUrl={botProfile?.avatarUrl ?? null}
       machineName={sessionMachine?.name ?? null}
       leftSlot={leftSidebarExpandButton}
       rightSlot={desktopHeaderToolbar}

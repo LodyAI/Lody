@@ -176,6 +176,41 @@ const topBarStyles = stylex.create({
     color: colors.secondaryLabel,
     flexShrink: 0,
   },
+  topBarAvatar: {
+    display: 'block',
+    width: 20,
+    height: 20,
+    borderRadius: radius.full,
+    objectFit: 'cover',
+    flexShrink: 0,
+    userSelect: 'none',
+  },
+  sidebarAvatar: {
+    display: 'block',
+    width: 16,
+    height: 16,
+    borderRadius: radius.full,
+    objectFit: 'cover',
+    flexShrink: 0,
+    userSelect: 'none',
+    transitionProperty: 'filter, opacity',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  sidebarAvatarIdle: {
+    filter: {
+      default: 'grayscale(0.6) saturate(0.75)',
+      '@media (hover: hover)': { [stylex.when.ancestor(':hover')]: 'grayscale(0.15)' },
+    },
+    opacity: {
+      default: 0.85,
+      '@media (hover: hover)': { [stylex.when.ancestor(':hover')]: 1 },
+    },
+  },
+  sidebarAvatarActive: {
+    filter: 'none',
+    opacity: 1,
+  },
   name: {
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
@@ -213,18 +248,50 @@ const topBarStyles = stylex.create({
 });
 
 /**
+ * Circular sidebar avatar for a named Bot. Rests subtly desaturated so it blends
+ * with the sidebar's quiet project iconography, and warms into full color on
+ * hover or when active.
+ */
+export function BotSidebarAvatar({
+  avatarUrl,
+  active,
+}: {
+  avatarUrl?: string | null;
+  active: boolean;
+}) {
+  const src = avatarUrl?.trim() || coordinatorIdleAvatarUrl;
+  return (
+    <img
+      src={src}
+      alt=""
+      width={16}
+      height={16}
+      draggable={false}
+      data-bot-sidebar-avatar=""
+      {...stylex.props(
+        topBarStyles.sidebarAvatar,
+        active ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
+      )}
+    />
+  );
+}
+
+/**
  * Minimalist desktop top bar for the standalone Bot interface: displays only
- * the line-art Lody Bot logo, Bot name, host machine pill, and Bot-native
- * controls (no tabs, no IDE launcher, no team sharing, no normal overflow menu).
+ * the Bot's circular avatar (or line-art Lody Bot logo), Bot name, host machine
+ * pill, and Bot-native controls (no tabs, no IDE launcher, no team sharing, no
+ * normal overflow menu).
  */
 export function BotSessionTopBar({
   botName,
+  avatarUrl,
   machineName,
   leftSlot,
   rightSlot,
   xstyle,
 }: {
   botName: string;
+  avatarUrl?: string | null;
   machineName?: string | null;
   leftSlot?: ReactNode;
   rightSlot?: ReactNode;
@@ -232,6 +299,7 @@ export function BotSessionTopBar({
 }) {
   const windowDragStyle = useWindowDragRegionStyle();
   const barProps = stylex.props(topBarStyles.bar, windowDragStyle, xstyle);
+  const customAvatarUrl = avatarUrl?.trim() || null;
 
   return (
     <div {...barProps} data-testid="bot-session-top-bar">
@@ -247,7 +315,19 @@ export function BotSessionTopBar({
           </div>
         ) : null}
         <div {...stylex.props(topBarStyles.identity)}>
-          <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
+          {customAvatarUrl ? (
+            <img
+              src={customAvatarUrl}
+              alt=""
+              width={20}
+              height={20}
+              draggable={false}
+              data-bot-topbar-avatar=""
+              {...stylex.props(topBarStyles.topBarAvatar)}
+            />
+          ) : (
+            <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
+          )}
           <span {...stylex.props(topBarStyles.name)}>{botName}</span>
         </div>
         {machineName ? (

@@ -5,8 +5,10 @@ import { themeColors } from '../../style/theme-colors.stylex';
 import { Button } from '@lody/ui/button';
 import { toast } from '@/lib/toast';
 import {
+  DEFAULT_BOT_NAME,
   getServerNow,
   LODY_PRESENCE_TTL_MS,
+  readSessionBotProfile,
   type SessionId,
   type SessionPullRequestView,
   type SessionStatus,
@@ -670,6 +672,18 @@ export function ProjectBoard({
 }) {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { allActiveSessions } = useVisibleSessionMetas();
+  const { currentUserId } = useMySessionScope();
+  const botSession = useMemo(
+    () =>
+      (coordinatorSessionId
+        ? allActiveSessions.find((session) => session.id === coordinatorSessionId)
+        : null) ??
+      findWorkspaceBotSession(allActiveSessions, currentUserId) ??
+      null,
+    [allActiveSessions, coordinatorSessionId, currentUserId]
+  );
+  const botDisplayName = readSessionBotProfile(botSession)?.name ?? DEFAULT_BOT_NAME;
   const board = useProjectBoardData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
   const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);
@@ -701,6 +715,7 @@ export function ProjectBoard({
   return (
     <ProjectBoardView
       board={board}
+      botName={botDisplayName}
       getSessionHref={getSessionHref}
       onOpenSession={handleOpen}
       onOpenPr={onOpenPr}
@@ -716,6 +731,7 @@ export function ProjectBoard({
 /** Pure presentation of the Task Card board — also mounted by Storybook. */
 export function ProjectBoardView({
   board,
+  botName = DEFAULT_BOT_NAME,
   getSessionHref,
   onOpenSession,
   onOpenPr,
@@ -726,6 +742,7 @@ export function ProjectBoardView({
   hideTitle = false,
 }: {
   board: ProjectBoardData;
+  botName?: string;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
@@ -763,7 +780,8 @@ export function ProjectBoardView({
           <p {...stylex.props(styles.emptyBody)}>
             {t(
               'projectMode.board.emptyBody',
-              'Tell the coordinator what you want done. Every conversation it starts shows up here with its progress.'
+              'Tell {{name}} what you want done. Every conversation it starts shows up here with its progress.',
+              { name: botName }
             )}
           </p>
         </div>

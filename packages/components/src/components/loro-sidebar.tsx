@@ -55,7 +55,7 @@ import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
-import { LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
+import { BotSidebarAvatar, LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
 import {
   AppWindow,
   Archive,
@@ -664,6 +664,12 @@ export interface LoroSidebarProps {
   topContent?: ReactNode;
   /** Trailing attention badge count on the standalone Bot nav entry. */
   botBadge?: number;
+  /** Whether the user has completed Bot onboarding in this workspace. */
+  hasBot?: boolean;
+  /** User-chosen name of their Bot; replaces "Bot" in the sidebar once created. */
+  botName?: string | null;
+  /** Optional custom circular avatar URL/data URL for the user's Bot. */
+  botAvatarUrl?: string | null;
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
@@ -1307,6 +1313,9 @@ export const LoroSidebar = memo(function LoroSidebar({
   activeNav = null,
   topContent,
   botBadge,
+  hasBot = false,
+  botName,
+  botAvatarUrl,
   desktopFilterAction,
   desktopFilterBar,
   onFilterShortcut,
@@ -2089,8 +2098,14 @@ export const LoroSidebar = memo(function LoroSidebar({
             <NavButton
               active={activeNav === 'bot'}
               isMobile={isMobile}
-              label={t('bot.nav', 'Bot')}
-              icon={<LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+              icon={
+                hasBot ? (
+                  <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                ) : (
+                  <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                )
+              }
               badge={botBadge && botBadge > 0 ? botBadge : undefined}
               onClick={onBotClicked}
             />

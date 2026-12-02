@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  DEFAULT_BOT_NAME,
   getSessionRoomId,
+  readSessionBotProfile,
   type CoordinatorReplyRef,
   type GitHubMergeMethod,
   type SessionId,
@@ -40,6 +42,8 @@ import type { CoordinatorPreviewChildAttentionItem } from './coordinator-child-a
  */
 type CoordinatorConversationValue = {
   tasks: ReadonlyMap<string, ProjectBoardRow>;
+  botName?: string;
+  botAvatarUrl?: string | null;
   openTask: (sessionId: string) => void;
   openPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   acceptTasks?: (sessionIds: readonly string[]) => void;
@@ -96,6 +100,12 @@ export function CoordinatorConversationProvider({
   onPrefillChildSession?: (sessionId: SessionId, prompt: string) => void;
   children: ReactNode;
 }) {
+  const sessionMeta = useAtomValue(
+    sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId as SessionId))
+  );
+  const botProfile = readSessionBotProfile(sessionMeta);
+  const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
+  const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const tasks = useCoordinatorTasksData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
   const {
@@ -117,6 +127,8 @@ export function CoordinatorConversationProvider({
   const value = useMemo<CoordinatorConversationValue>(
     () => ({
       tasks,
+      botName,
+      botAvatarUrl,
       openTask: onOpenTask,
       openPr: onOpenPr,
       acceptTasks,
@@ -134,6 +146,8 @@ export function CoordinatorConversationProvider({
     [
       acceptTasks,
       activeThreadRootId,
+      botAvatarUrl,
+      botName,
       dismissCard,
       executeBubbleAction,
       onOpenExternalLink,

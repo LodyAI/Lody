@@ -559,12 +559,13 @@ export type PendingScheduledTask = {
 
 export type SessionHistoryBackendKind = 'loro' | 'roost';
 
-/** Versioned Bot/coordinator contract marker, optionally carrying the user's Bot name and custom prompt. */
+/** Versioned Bot contract marker carrying the user's Bot name, optional custom prompt, and optional avatar image URL/data URL. */
 export type SessionCoordinatorMarker = {
   version: 1;
   mode?: 'bot';
   name?: string;
   customPrompt?: string;
+  avatarUrl?: string;
 };
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */

@@ -152,6 +152,10 @@ const styles = stylex.create({
     backgroundColor: `color-mix(in oklab, ${colors.background} 92%, transparent)`,
     objectFit: 'contain',
   },
+  avatarCover: {
+    borderRadius: radius.full,
+    objectFit: 'cover',
+  },
   peekBody: {
     display: 'flex',
     flexDirection: 'column',
@@ -302,7 +306,10 @@ const styles = stylex.create({
     borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
-    boxShadow: { default: shadow.inset, ':focus-within': `${shadow.inset}, 0 0 0 2px ${colors.accent}` },
+    boxShadow: {
+      default: shadow.inset,
+      ':focus-within': `${shadow.inset}, 0 0 0 2px ${colors.accent}`,
+    },
     transitionProperty: 'box-shadow',
     transitionDuration: duration.fast,
   },
@@ -679,12 +686,15 @@ export function CoordinatorNeedsYouIslandBanner({
             {...stylex.props(styles.peek)}
           >
             <img
-              src={coordinatorIdleAvatarUrl}
+              src={coordinator?.botAvatarUrl || coordinatorIdleAvatarUrl}
               alt=""
               width={32}
               height={32}
               draggable={false}
-              {...stylex.props(styles.peekAvatar)}
+              {...stylex.props(
+                styles.peekAvatar,
+                Boolean(coordinator?.botAvatarUrl) && styles.avatarCover
+              )}
             />
             <span {...stylex.props(styles.peekBody)}>
               <span {...stylex.props(styles.peekEyebrow)}>
@@ -811,12 +821,15 @@ export function CoordinatorNeedsYouIslandBanner({
         <div {...stylex.props(styles.topBar)}>
           <div {...stylex.props(styles.titleGroup)}>
             <img
-              src={coordinatorIdleAvatarUrl}
+              src={coordinator?.botAvatarUrl || coordinatorIdleAvatarUrl}
               alt=""
               width={28}
               height={28}
               draggable={false}
-              {...stylex.props(styles.panelAvatar)}
+              {...stylex.props(
+                styles.panelAvatar,
+                Boolean(coordinator?.botAvatarUrl) && styles.avatarCover
+              )}
             />
             <div {...stylex.props(styles.titleText)}>
               <span {...stylex.props(styles.eyebrow)}>
@@ -976,10 +989,16 @@ export function CoordinatorNeedsYouIslandBanner({
               >
                 <Hand size={13} aria-hidden="true" {...stylex.props(styles.waitingIcon)} />
                 {child.taskNumber !== null ? (
-                  <span {...stylex.props(styles.taskNum)}>{formatTaskNumber(child.taskNumber)}</span>
+                  <span {...stylex.props(styles.taskNum)}>
+                    {formatTaskNumber(child.taskNumber)}
+                  </span>
                 ) : null}
                 <span {...stylex.props(styles.taskTitle)}>{child.title}</span>
-                <ChevronRight size={14} aria-hidden="true" {...stylex.props(styles.waitingChevron)} />
+                <ChevronRight
+                  size={14}
+                  aria-hidden="true"
+                  {...stylex.props(styles.waitingChevron)}
+                />
               </button>
             ))}
           </div>

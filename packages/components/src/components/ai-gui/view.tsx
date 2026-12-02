@@ -6,6 +6,7 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   createCoordinatorReplyRef,
+  DEFAULT_BOT_NAME,
   formatCoordinatorAnchorId,
   isCoordinatorSession,
   normalizeSessionTurnInputConfig,
@@ -8687,7 +8688,7 @@ function CoordinatorReplyBubble({
   conversationFontSize: ConversationFontSize;
 }) {
   const coordinator = useCoordinatorConversation();
-  const { t, i18n } = useTranslation();
+  const { i18n } = useTranslation();
   const isMobile = useIsMobile();
   const [isBubbleHovered, setIsBubbleHovered] = useState(false);
   const timestampLabel = isRunStart
@@ -8759,6 +8760,7 @@ function CoordinatorReplyBubble({
             bubbleKey={bubbleKey}
             entry={entry}
             createdAt={entry.createdAt}
+            avatarUrl={coordinator?.botAvatarUrl}
           />
         ) : (
           <span {...stylex.props(coordinatorBubbleStyles.avatarSpacer)} aria-hidden="true" />
@@ -8767,7 +8769,7 @@ function CoordinatorReplyBubble({
           {isRunStart ? (
             <div {...stylex.props(coordinatorBubbleStyles.runMeta)}>
               <span {...stylex.props(coordinatorBubbleStyles.runName)}>
-                {t('projectMode.coordinator.name', 'Coordinator')}
+                {coordinator?.botName ?? DEFAULT_BOT_NAME}
               </span>
               {timestampLabel ? (
                 <span {...stylex.props(coordinatorBubbleStyles.runTime)}>{timestampLabel}</span>

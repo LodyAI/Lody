@@ -66,25 +66,27 @@ export interface CoordinatorBubbleAvatarProps {
   readonly bubbleKey: string;
   readonly entry: CoordinatorBubbleMoodSource;
   readonly createdAt?: number;
+  readonly avatarUrl?: string | null;
 }
 
 /**
- * 32 × 32 coordinator jellyfish bubble avatar.
+ * 32 × 32 Bot bubble avatar.
  *
- * Plays the content-selected Lottie (`thinking`, `happy`, `confused`, `sad`, or
- * `angry`) once on a genuinely new message event and seamlessly returns to the
- * static `idle.png` frame afterwards. Historical messages, virtualized remounts,
- * and reduced-motion hosts remain static on `idle.png`.
+ * When the user uploaded a custom avatar, renders it in a crisp circular frame.
+ * Otherwise displays the jellyfish avatar, playing the content-selected Lottie
+ * once on a genuinely new message event before settling back onto `idle.png`.
  */
 export const CoordinatorBubbleAvatar = memo(function CoordinatorBubbleAvatar({
   scopeKey,
   bubbleKey,
   entry,
   createdAt,
+  avatarUrl,
 }: CoordinatorBubbleAvatarProps) {
+  const customAvatarUrl = avatarUrl?.trim() || null;
   const mood = useMemo(() => inferCoordinatorBubbleMood(entry), [entry]);
   const [shouldAnimate, setShouldAnimate] = useState<boolean>(() => {
-    if (prefersReducedMotion()) {
+    if (customAvatarUrl || prefersReducedMotion()) {
       return false;
     }
     return claimCoordinatorBubbleAvatarPlayback(scopeKey, bubbleKey, createdAt);
@@ -93,7 +95,7 @@ export const CoordinatorBubbleAvatar = memo(function CoordinatorBubbleAvatar({
   const lottieHostRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!shouldAnimate) {
+    if (customAvatarUrl || !shouldAnimate) {
       setSvgVisible(false);
       return undefined;
     }
@@ -129,7 +131,28 @@ export const CoordinatorBubbleAvatar = memo(function CoordinatorBubbleAvatar({
       cancelled = true;
       teardownPlayer?.();
     };
-  }, [mood, shouldAnimate]);
+  }, [customAvatarUrl, mood, shouldAnimate]);
+
+  if (customAvatarUrl) {
+    return (
+      <div
+        {...stylex.props(styles.root)}
+        data-coordinator-bubble-avatar=""
+        data-avatar-custom="true"
+        aria-hidden="true"
+      >
+        <img
+          src={customAvatarUrl}
+          alt=""
+          width={AVATAR_SIZE_PX}
+          height={AVATAR_SIZE_PX}
+          draggable={false}
+          decoding="sync"
+          {...stylex.props(styles.customImage)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -173,6 +196,14 @@ const styles = stylex.create({
     width: AVATAR_SIZE_PX,
     height: AVATAR_SIZE_PX,
     objectFit: 'contain',
+    userSelect: 'none',
+  },
+  customImage: {
+    display: 'block',
+    width: AVATAR_SIZE_PX,
+    height: AVATAR_SIZE_PX,
+    borderRadius: 9999,
+    objectFit: 'cover',
     userSelect: 'none',
   },
   hidden: {

@@ -9,19 +9,23 @@ export const SESSION_COORDINATOR_MARKER: SessionCoordinatorMarker = { version: 1
 export type SessionBotProfile = {
   readonly name: string;
   readonly customPrompt?: string;
+  readonly avatarUrl?: string;
 };
 
 export const createSessionCoordinatorMarker = (profile?: {
   name?: string | null;
   customPrompt?: string | null;
+  avatarUrl?: string | null;
 }): SessionCoordinatorMarker => {
   const name = profile?.name?.trim() || DEFAULT_BOT_NAME;
   const customPrompt = profile?.customPrompt?.trim();
+  const avatarUrl = profile?.avatarUrl?.trim();
   return {
     version: 1,
     mode: 'bot',
     name,
     ...(customPrompt ? { customPrompt } : {}),
+    ...(avatarUrl ? { avatarUrl } : {}),
   };
 };
 
@@ -43,12 +47,17 @@ export const readSessionBotProfile = (
   meta: Pick<SessionMeta, 'coordinator'> | null | undefined
 ): SessionBotProfile | null => {
   if (readSessionCoordinatorKind(meta) !== 'v1') return null;
-  const marker = meta?.coordinator as { name?: unknown; customPrompt?: unknown } | null | undefined;
+  const marker = meta?.coordinator as
+    | { name?: unknown; customPrompt?: unknown; avatarUrl?: unknown }
+    | null
+    | undefined;
   const rawName = typeof marker?.name === 'string' ? marker.name.trim() : '';
   const rawPrompt = typeof marker?.customPrompt === 'string' ? marker.customPrompt.trim() : '';
+  const rawAvatarUrl = typeof marker?.avatarUrl === 'string' ? marker.avatarUrl.trim() : '';
   return {
     name: rawName || DEFAULT_BOT_NAME,
     ...(rawPrompt ? { customPrompt: rawPrompt } : {}),
+    ...(rawAvatarUrl ? { avatarUrl: rawAvatarUrl } : {}),
   };
 };
 
