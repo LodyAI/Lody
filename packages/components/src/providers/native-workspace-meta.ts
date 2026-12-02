@@ -40,7 +40,7 @@ export async function openRendererNativeWorkspaceMeta(
   workspaceId: string,
   legacyStorage: StorageAdapter,
   replicaName: string,
-  /** Encrypted rooms bootstrap from the content bucket; nothing local is imported. */
+  /** Encrypted: main refuses a renderer replica; the daemon imports its own. */
   encrypted = false
 ): Promise<IncrementalExternalMetadataAdapter<JsonObject> | null> {
   const api = getIpcServices()?.nativeWorkspaceMeta;
