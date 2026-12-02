@@ -4275,6 +4275,7 @@
   "settings.mcp.form.namePlaceholder": "例如：Workspace files",
   "settings.mcp.form.saving": "保存中…",
   "settings.mcp.form.sectionConnection": "连接",
+  "settings.mcp.form.sectionAccessToken": "访问令牌",
   "settings.mcp.form.sectionIdentity": "基本信息",
   "settings.mcp.form.transport": "传输方式",
   "settings.mcp.form.url": "URL",

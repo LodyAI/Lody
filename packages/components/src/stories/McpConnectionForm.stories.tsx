@@ -104,6 +104,7 @@ const official = (id: string) => {
 export const OfficialOAuthAdd: Story = {
   args: {
     initialEntry: official('linear'),
+    access: 'oauth',
     authentication: () => <SaveFirstHint />,
   },
 };
@@ -111,6 +112,7 @@ export const OfficialOAuthAdd: Story = {
 export const OfficialOAuthSaved: Story = {
   args: {
     initialEntry: official('linear'),
+    access: 'oauth',
     authentication: () => (
       <McpAuthenticationView
         status={{
@@ -127,7 +129,9 @@ export const OfficialOAuthSaved: Story = {
   },
 };
 /** A token service: the bearer field takes a token kept on this machine, or a `${VAR}`. */
-export const OfficialTokenAdd: Story = { args: { initialEntry: official('github') } };
+export const OfficialTokenAdd: Story = {
+  args: { initialEntry: official('github'), access: 'token' },
+};
 
 function SaveFirstHint() {
   const { t } = useTranslation();

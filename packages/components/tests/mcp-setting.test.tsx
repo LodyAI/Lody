@@ -543,3 +543,74 @@ it('adds an official sign-in service from its card and finishes a remote browser
     catalog.readyMachines = new Set();
   }
 });
+
+it('puts what an official service needs first: the token, or sign-in', async () => {
+  await initI18n('en');
+  catalog.servers = [];
+  catalog.readyMachines = new Set();
+  catalog.requestLocalMcpAuthentication.mockImplementation(async () => ({
+    type: 'mcp/authentication',
+    status: 'unknown',
+    hasCredentials: false,
+  }));
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const open = async (templateId: string) => {
+    const card = container.querySelector(`[data-testid="mcp-official-${templateId}"]`);
+    const add = [...(card?.querySelectorAll('button') ?? [])].find(
+      (button) => button.textContent === 'Add'
+    );
+    if (!add) throw new Error(`Missing Add on ${templateId}`);
+    await act(async () => add.click());
+    const dialog = document.querySelector('[role="dialog"]');
+    if (!dialog) throw new Error('Missing editor');
+    return dialog;
+  };
+  const close = async (dialog: Element) => {
+    const button = [...dialog.querySelectorAll('button')].find(
+      (item) => item.textContent === 'Close'
+    );
+    await act(async () => button?.click());
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <McpSetting />
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+    const github = await open('github');
+    expect(github.querySelector('input')?.getAttribute('type')).toBe('password');
+    expect(github.textContent?.indexOf('Access token')).toBeLessThan(
+      github.textContent?.indexOf('Server name') ?? -1
+    );
+    await close(github);
+
+    const linear = await open('linear');
+    const text = linear.textContent ?? '';
+    expect(text.indexOf('Save the configuration before authorizing.')).toBeGreaterThan(-1);
+    expect(text.indexOf('Save the configuration before authorizing.')).toBeLessThan(
+      text.indexOf('Server name')
+    );
+    expect(text).not.toContain('Access token');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

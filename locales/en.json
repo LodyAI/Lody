@@ -4275,6 +4275,7 @@
   "settings.mcp.form.namePlaceholder": "Workspace files",
   "settings.mcp.form.saving": "Saving…",
   "settings.mcp.form.sectionConnection": "Connection",
+  "settings.mcp.form.sectionAccessToken": "Access token",
   "settings.mcp.form.sectionIdentity": "General",
   "settings.mcp.form.transport": "Transport",
   "settings.mcp.form.url": "URL",

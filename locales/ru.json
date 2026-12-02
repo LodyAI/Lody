@@ -4274,6 +4274,7 @@
   "settings.mcp.form.namePlaceholder": "Файлы рабочего пространства",
   "settings.mcp.form.saving": "Сохранение…",
   "settings.mcp.form.sectionConnection": "Подключение",
+  "settings.mcp.form.sectionAccessToken": "Токен доступа",
   "settings.mcp.form.sectionIdentity": "Основное",
   "settings.mcp.form.transport": "Транспорт",
   "settings.mcp.form.url": "URL",

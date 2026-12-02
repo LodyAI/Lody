@@ -15,6 +15,7 @@ import {
   createMcpServerFromOfficialTemplate,
   currentMcpMachineReadiness,
   describeMcpConnection,
+  findOfficialMcpTemplate,
   getMachineFlockMcpReadiness,
   getServerNow,
   groupWorkspaceMcpServersByOfficialTemplate,
@@ -83,9 +84,19 @@ const styles = stylex.create({
   defaultText: { display: { default: 'none', '@media (min-width: 640px)': 'inline' } },
 });
 
+/**
+ * `access` is decided when the editor opens and kept until it closes: moving the
+ * sign-in section while an authorization is running would remount and cancel it.
+ */
+type EditorAccess = 'oauth' | 'token' | undefined;
 type EditorState =
-  | { mode: 'add'; template?: OfficialMcpTemplate; draft?: WorkspaceMcpServerMeta }
-  | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
+  | {
+      mode: 'add';
+      template?: OfficialMcpTemplate;
+      draft?: WorkspaceMcpServerMeta;
+      access?: EditorAccess;
+    }
+  | { mode: 'edit'; entry: WorkspaceMcpServerMeta; access?: EditorAccess };
 
 export function McpSetting() {
   const { t } = useTranslation();
@@ -179,7 +190,7 @@ export function McpSetting() {
   const openEditor = (next: EditorState) => {
     draftId.current = next.mode === 'add' ? (crypto.randomUUID() as McpServerId) : next.entry.id;
     setError(undefined);
-    setEditor(next);
+    setEditor({ ...next, access: next.access ?? editorAccess(next) });
   };
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
@@ -236,7 +247,7 @@ export function McpSetting() {
       await upsert(entry);
       if (requestScope !== scope.current) return;
       if (value.localAuthentication) {
-        setEditor({ mode: 'edit', entry });
+        setEditor((current) => ({ mode: 'edit', entry, access: current?.access }));
         if (!runtime || !localMachineId)
           throw new Error(t('settings.mcp.authentication.localRequired'));
         const result = await runtime.requestLocalMcpAuthentication(localMachineId, {
@@ -260,7 +271,7 @@ export function McpSetting() {
           editor.template?.authentication === 'oauth' &&
           entry.connection?.authentication === 'local'
         ) {
-          setEditor({ mode: 'edit', entry });
+          setEditor((current) => ({ mode: 'edit', entry, access: current?.access }));
           return;
         }
       }
@@ -374,6 +385,7 @@ export function McpSetting() {
     setEditor({
       mode: 'add',
       template,
+      access: template.authentication === 'none' ? undefined : template.authentication,
       draft: createMcpServerFromOfficialTemplate(template, {
         id,
         now: getServerNow(),
@@ -496,6 +508,7 @@ export function McpSetting() {
                   : `new:${shownEditor.template?.id ?? ''}`
               }
               initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : shownEditor.draft}
+              access={shownEditor.access}
               submitting={submitting}
               error={error}
               onSubmit={save}
@@ -513,7 +526,11 @@ export function McpSetting() {
                         updatedAt: getServerNow(),
                       };
                       await upsert(next);
-                      setEditor({ mode: 'edit', entry: next });
+                      setEditor((current) => ({
+                        mode: 'edit',
+                        entry: next,
+                        access: current?.access,
+                      }));
                       return next;
                     }}
                     onConnected={(entry) => void discoverTools(entry)}
@@ -569,6 +586,17 @@ export function McpSetting() {
       </AlertDialog.Root>
     </div>
   );
+}
+
+/** What the edited service needs before it works, so the editor can put it first. */
+function editorAccess(editor: EditorState): EditorAccess {
+  const entry = editor.mode === 'edit' ? editor.entry : editor.draft;
+  const kind =
+    editor.mode === 'add'
+      ? editor.template?.authentication
+      : findOfficialMcpTemplate(editor.entry.connection)?.authentication;
+  if (kind === 'oauth' || kind === 'token') return kind;
+  return entry?.connection?.authentication === 'local' ? 'oauth' : undefined;
 }
 
 function officialTemplateHint(

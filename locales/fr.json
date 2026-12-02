@@ -4274,6 +4274,7 @@
   "settings.mcp.form.namePlaceholder": "Fichiers de l'espace de travail",
   "settings.mcp.form.saving": "Enregistrement…",
   "settings.mcp.form.sectionConnection": "Connexion",
+  "settings.mcp.form.sectionAccessToken": "Jeton d’accès",
   "settings.mcp.form.sectionIdentity": "Général",
   "settings.mcp.form.transport": "Transport",
   "settings.mcp.form.url": "URL",
