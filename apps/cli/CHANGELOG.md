@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.119.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.118.1...lody-cli-v0.119.0) (2026-12-02)
+
+
+### Features
+
+* **antigravity:** revert [#3580](https://github.com/LodyAI/Lody/issues/3580) to restore subscription quota querying and display ([#3633](https://github.com/LodyAI/Lody/issues/3633)) ([771e56e](https://github.com/LodyAI/Lody/commit/771e56efe3a78326994bb00bf4bae83d0c17272f))
+* **cli:** add lody upgrade self-upgrade with daemon restart ([#3631](https://github.com/LodyAI/Lody/issues/3631)) ([e7e999f](https://github.com/LodyAI/Lody/commit/e7e999fabd67b00e818640efa9c5a8c62c7a9cd0))
+* **cli:** resolve human-readable MCP entity selectors and candidate hints ([#3547](https://github.com/LodyAI/Lody/issues/3547)) ([546ef28](https://github.com/LodyAI/Lody/commit/546ef28ee9796ea612f48c90a61071a2a27402a6))
+* **cli:** switch Roost daemon cloud history sync to Durable Streams explicit mode (M3) ([#3636](https://github.com/LodyAI/Lody/issues/3636)) ([4a36cd6](https://github.com/LodyAI/Lody/commit/4a36cd6ca5203f86a2b09b9949dce9d31ff9da7e))
+* **git-identity:** add per-member WorkspaceFlock Git commit identity config, CLI, and Preferences UI ([#3644](https://github.com/LodyAI/Lody/issues/3644)) ([fc4492a](https://github.com/LodyAI/Lody/commit/fc4492a9774a6a6c815edb888ad8078e02ddf322))
+* **mcp:** continue truncated Operation output through session history ([#3652](https://github.com/LodyAI/Lody/issues/3652)) ([0c5b179](https://github.com/LodyAI/Lody/commit/0c5b179667470a5405d67d849b3d56c5c560629e))
+* **mcp:** name created Sessions, explain ambiguous configs, slim machines ([#3653](https://github.com/LodyAI/Lody/issues/3653)) ([bbb6c7e](https://github.com/LodyAI/Lody/commit/bbb6c7e07684f310f8a30c77c5edae87562c1a33))
+* **mcp:** official MCP catalog with remote sign-in ([#3584](https://github.com/LodyAI/Lody/issues/3584)) ([5cace4b](https://github.com/LodyAI/Lody/commit/5cace4b7393a10b24ac9f0a5392a157d13f9d3fa))
+* **mcp:** serve Lody command help on demand with compact schemas ([#3651](https://github.com/LodyAI/Lody/issues/3651)) ([1169f6d](https://github.com/LodyAI/Lody/commit/1169f6d2364773fbca7a7630b386aac9e07c7167))
+* **orchestration,components:** show live operation_progress for session_chat ([#3703](https://github.com/LodyAI/Lody/issues/3703)) ([08a70a1](https://github.com/LodyAI/Lody/commit/08a70a1fb5e64d8b4bbaf5a60718ac13842e03b8))
+* **preview:** allow team members to view remote previews and cache background panels ([#3685](https://github.com/LodyAI/Lody/issues/3685)) ([0565b98](https://github.com/LodyAI/Lody/commit/0565b9822d1a82498fd979291066a522ecc51d44))
+* release 0.119.0 ([55b8171](https://github.com/LodyAI/Lody/commit/55b81718f34dfda7a4b0271fd97ceffebe69eafd))
+* **roost:** add shared message-state contracts, cursor paging, and upload-ACK send delivery (M4 1/3) ([#3675](https://github.com/LodyAI/Lody/issues/3675)) ([59177ff](https://github.com/LodyAI/Lody/commit/59177ffc725507c94a22d7f60a344a3fa03027bb))
+* **roost:** migrate CLI backend to Roost 0.4.0 multi-writer, protocol v5, and cache v4 (M4 2/3) ([#3676](https://github.com/LodyAI/Lody/issues/3676)) ([734511f](https://github.com/LodyAI/Lody/commit/734511f53858769a8f90ce7fdfe88342ab4d3e93))
+* **roost:** modularize browser Roost 0.4.0 replica with direct writes and runtime wiring (M4 3/3) ([#3677](https://github.com/LodyAI/Lody/issues/3677)) ([0450059](https://github.com/LodyAI/Lody/commit/0450059f8459732116e5f6f8df4342d5bfd6f475))
+* **schedules:** allow selecting workspace MCP servers [risk:high] ([#3599](https://github.com/LodyAI/Lody/issues/3599)) ([9ab021f](https://github.com/LodyAI/Lody/commit/9ab021f9cd213f0830fd28506dcdb69fd6a437a3))
+* **session-data:** paged Loro conversation view, history index, and detached derivation (M0) ([#3623](https://github.com/LodyAI/Lody/issues/3623)) ([b21c193](https://github.com/LodyAI/Lody/commit/b21c1935fd4dc61a32d8188fb3687b030018477b))
+* **session:** surface remote initialization and resume stages on mobile ([#3706](https://github.com/LodyAI/Lody/issues/3706)) ([794c86b](https://github.com/LodyAI/Lody/commit/794c86b7eba1194763036627d158bcbdf158ee03))
+* upgrade Loro Streams/Repo SDKs and enable wake verifyLive probing ([#3594](https://github.com/LodyAI/Lody/issues/3594)) ([cc4cd29](https://github.com/LodyAI/Lody/commit/cc4cd2954eb2b0c7f1484c42425ef0612c6834b3))
+
+
+### Bug Fixes
+
+* **automations:** scope auto delivery to the target session and tabs ([#3645](https://github.com/LodyAI/Lody/issues/3645)) ([84d3599](https://github.com/LodyAI/Lody/commit/84d3599f0ec0e2b7d5c943753a03a829049b2614))
+* **cli:** do not cancel newer latestUserMsgId when stopping system turns ([#3337](https://github.com/LodyAI/Lody/issues/3337)) ([817f0c0](https://github.com/LodyAI/Lody/commit/817f0c077a5130abda20389220cd2731529ea8f0))
+* **cli:** normalize MCP tool schemas for cross-client compatibility ([#3632](https://github.com/LodyAI/Lody/issues/3632)) ([df1d083](https://github.com/LodyAI/Lody/commit/df1d08395ae07df250e156ecb0c4002c79c244df))
+* **cli:** release transient Loro docs during bulk sync and workspace bundle ops ([#3629](https://github.com/LodyAI/Lody/issues/3629)) ([3bca2c1](https://github.com/LodyAI/Lody/commit/3bca2c15b733a3ba26cbb6c1846a221775ecb215))
+* **cli:** start local worktrees from the newer of the branch and its remote ([#3662](https://github.com/LodyAI/Lody/issues/3662)) ([a45a354](https://github.com/LodyAI/Lody/commit/a45a354cebb778dcf1ec1f5dcf31def56749d686))
+* **e2ee:** harden remote machine pairing endpoints and CLI paired-workspace flow ([#3637](https://github.com/LodyAI/Lody/issues/3637)) ([cecaf5e](https://github.com/LodyAI/Lody/commit/cecaf5e3e28c4e101555ee9476cfcd49de9aa3c5))
+* **e2ee:** isolate rpcOnly WS pool key and fix Loro Streams WS/E2EE startup bugs [risk:high] ([#3643](https://github.com/LodyAI/Lody/issues/3643)) ([634af9a](https://github.com/LodyAI/Lody/commit/634af9a043c05692b51f3842d8d075625dc80407))
+* **session:** prevent steer config false rejections and clarify queued/steered UI ([#3690](https://github.com/LodyAI/Lody/issues/3690)) ([081c9ef](https://github.com/LodyAI/Lody/commit/081c9efacfa3743ffa0c7ed1b7275d853c2ce605))
+
+
+### Performance
+
+* **components:** bucket session metadata cache and yield Flock bootstrap scans ([#3680](https://github.com/LodyAI/Lody/issues/3680)) ([8699a70](https://github.com/LodyAI/Lody/commit/8699a70d892ce21a3d60909c4a9cc6946179b0f5))
+
 ## [0.118.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.118.0...lody-cli-v0.118.1) (2026-11-30)
 
 

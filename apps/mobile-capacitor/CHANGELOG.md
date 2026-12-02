@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.119.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.118.1...lody-mobile-v0.119.0) (2026-12-02)
+
+
+### Features
+
+* **antigravity:** revert [#3580](https://github.com/LodyAI/Lody/issues/3580) to restore subscription quota querying and display ([#3633](https://github.com/LodyAI/Lody/issues/3633)) ([771e56e](https://github.com/LodyAI/Lody/commit/771e56efe3a78326994bb00bf4bae83d0c17272f))
+* release 0.119.0 ([55b8171](https://github.com/LodyAI/Lody/commit/55b81718f34dfda7a4b0271fd97ceffebe69eafd))
+
+
+### Bug Fixes
+
+* **e2ee:** harden remote machine pairing endpoints and CLI paired-workspace flow ([#3637](https://github.com/LodyAI/Lody/issues/3637)) ([cecaf5e](https://github.com/LodyAI/Lody/commit/cecaf5e3e28c4e101555ee9476cfcd49de9aa3c5))
+
 ## [0.118.1](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.118.0...lody-mobile-v0.118.1) (2026-11-30)
 
 
