@@ -7354,5 +7354,8 @@
   "settings.nativeEngine.environment": "已由環境變數設定。",
   "settings.nativeEngine.restartPending": "重新啟動 Lody 後生效。",
   "settings.nativeEngine.restartNote": "變更在重新啟動 Lody 後生效。",
-  "settings.nativeEngine.restart": "立即重新啟動"
+  "settings.nativeEngine.restart": "立即重新啟動",
+  "settings.nativeEngine.remote": "Lody 已暫時關閉。",
+  "nativeEngine.remoteDisabled.title": "重新啟動 Lody 以完成關閉原生引擎",
+  "nativeEngine.remoteDisabled.description": "Lody 關閉了實驗性原生引擎。資料都會保留，重新啟動後切回原來的路徑。"
 }

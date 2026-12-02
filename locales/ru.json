@@ -7494,5 +7494,8 @@
   "settings.nativeEngine.environment": "Задано переменной окружения.",
   "settings.nativeEngine.restartPending": "Перезапустите Lody, чтобы применить изменение.",
   "settings.nativeEngine.restartNote": "Изменения вступят в силу после перезапуска Lody.",
-  "settings.nativeEngine.restart": "Перезапустить сейчас"
+  "settings.nativeEngine.restart": "Перезапустить сейчас",
+  "settings.nativeEngine.remote": "Временно отключено Lody.",
+  "nativeEngine.remoteDisabled.title": "Перезапустите Lody, чтобы завершить отключение нативного движка",
+  "nativeEngine.remoteDisabled.description": "Lody отключил экспериментальный нативный движок. Данные сохранятся и вернутся к прежнему способу после перезапуска."
 }
