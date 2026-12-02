@@ -159,6 +159,56 @@ function readAppConfig(): AppConfig {
   return { env, args };
 }
 
+/**
+ * The native repo host outlives the app by design and idles out on its own
+ * (`packages/shared/src/node/native-repo.ts`). A scenario that deletes its
+ * profile stops the host serving it first: Windows cannot delete a database
+ * another process still has open.
+ */
+export async function stopNativeRepoHost(lodyDataDir: string): Promise<void> {
+  let pid: unknown;
+  try {
+    ({ pid } = JSON.parse(
+      readFileSync(join(lodyDataDir, 'native-repo', 'v1', 'engine.json'), 'utf8')
+    ) as { pid?: unknown });
+  } catch {
+    return;
+  }
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return;
+  const hostPid = pid;
+  const alive = () => {
+    try {
+      process.kill(hostPid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    process.kill(hostPid, 'SIGKILL');
+  } catch {
+    return;
+  }
+  await expect.poll(alive, { timeout: 30_000 }).toBe(false);
+}
+
+/**
+ * A variable as the app under test is launched with it: `LODY_E2E_APP_CONFIG`'s
+ * `env` wins over the inherited allowlist, as in `launch`. Steps that depend on
+ * the app's mode read it here, never from this test process's own environment,
+ * which a run may set differently.
+ */
+export function appLaunchEnv(name: string): string | undefined {
+  const configured = readAppConfig().env[name];
+  if (configured !== undefined) return configured;
+  return (INHERITED_ENV_ALLOWLIST as readonly string[]).includes(name)
+    ? process.env[name]
+    : undefined;
+}
+
+/** Whether the app under test runs native Workspace Meta. */
+export const appUsesNativeWorkspaceMeta = () => appLaunchEnv('LODY_NATIVE_WORKSPACE_META') === '1';
+
 export class ElectronHarness {
   app: ElectronApplication | null = null;
   page: Page | null = null;
@@ -574,6 +624,7 @@ export class ElectronHarness {
     }
     try {
       if (this.tempRoot && !options.preserveRoot) {
+        if (this.lodyDataDir) await stopNativeRepoHost(this.lodyDataDir);
         rmSync(this.tempRoot, { recursive: true, force: true });
       }
     } catch (error) {

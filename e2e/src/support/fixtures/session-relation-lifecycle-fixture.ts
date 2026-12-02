@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import { appUsesNativeWorkspaceMeta } from '../electron-harness.js';
 
 type SeedMap = {
   set: (key: string, value: unknown) => void;
@@ -53,7 +54,7 @@ export type RelationGraphSeed = {
  * remote documents, so a renderer cannot write a Session body; the daemon owns it.
  * The relations under test live in the metadata rows, which both modes write.
  */
-const nativeWorkspaceMeta = () => process.env.LODY_NATIVE_WORKSPACE_META === '1';
+const nativeWorkspaceMeta = appUsesNativeWorkspaceMeta;
 
 export class SessionRelationLifecycleFixture {
   async seedRelationGraph(page: Page, relationGraph: RelationGraphSeed): Promise<void> {
