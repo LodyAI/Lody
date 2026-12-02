@@ -300,7 +300,7 @@ export interface BillingOverviewData {
   currentPeriodEnd: number | null;
   seatCount: number;
   canManageBilling: boolean;
-  /** Backend supports the Stripe Billing Portal `customer_update` single-action flow. */
+  /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
   billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: {
@@ -396,7 +396,7 @@ export interface BillingSettingsViewProps {
   switchIntervalPending: boolean;
   /** Opens the Stripe payment-method-only Portal. */
   onPaymentMethod?: () => void;
-  /** Opens the Stripe customer billing-details-only Portal (`customer_update`). */
+  /** Opens the restricted Stripe billing-details-only Portal (`flow: "billing_details"`). */
   onBillingDetails?: () => void;
   /** Opens the cancel-at-period-end confirmation dialog (container-owned). */
   onCancelSubscription: () => void;

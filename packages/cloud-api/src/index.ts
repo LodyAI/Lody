@@ -786,7 +786,7 @@ export type CloudApi = {
         workspaceId: string;
         returnUrl?: string;
         returnTarget?: 'web' | 'desktop';
-        flow?: 'payment_method_update' | 'customer_update';
+        flow?: 'payment_method_update' | 'billing_details';
       },
       { url: string }
     >;

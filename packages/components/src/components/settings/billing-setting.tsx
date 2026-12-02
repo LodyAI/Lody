@@ -473,14 +473,15 @@ function CloudBillingSettings() {
     return 'in-app';
   };
 
-  const openBillingPortal = async (flow: 'payment_method_update' | 'customer_update') => {
+  const openBillingPortal = async (flow: 'payment_method_update' | 'billing_details') => {
     if (!workspaceId || !overview?.canManageBilling || portalInFlight.current) return;
+    if (flow === 'billing_details' && !overview.billingDetailsPortalSupported) return;
     portalInFlight.current = true;
-    setPendingAction(flow === 'customer_update' ? 'billing_details' : 'portal');
+    setPendingAction(flow === 'billing_details' ? 'billing_details' : 'portal');
     try {
       const result = await createBillingPortalSession({
         workspaceId,
-        ...(flow === 'customer_update' ? { flow: 'customer_update' as const } : {}),
+        ...(flow === 'billing_details' ? { flow: 'billing_details' as const } : {}),
         ...(isDesktop ? { returnTarget: 'desktop' as const } : { returnUrl }),
       });
       trackBilling('billing/portal_opened', { flow });
@@ -489,7 +490,7 @@ function CloudBillingSettings() {
       const code = getBillingErrorCode(error);
       trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed', flow });
       const fallbackErrorKey =
-        flow === 'customer_update' ? 'billing.billingDetailsError' : 'billing.paymentMethodError';
+        flow === 'billing_details' ? 'billing.billingDetailsError' : 'billing.paymentMethodError';
       toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || fallbackErrorKey));
     } finally {
       portalInFlight.current = false;
@@ -498,7 +499,7 @@ function CloudBillingSettings() {
   };
 
   const handlePaymentMethod = () => openBillingPortal('payment_method_update');
-  const handleBillingDetails = () => openBillingPortal('customer_update');
+  const handleBillingDetails = () => openBillingPortal('billing_details');
 
   // Ask the server before promising the newcomer discount: a stored link is only a hint.
   const [policyRefreshKey, refreshPolicy] = useState(0);

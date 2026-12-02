@@ -426,7 +426,7 @@ describe('billing checkout return confirmation', () => {
     }
   );
 
-  it('opens Stripe customer_update portal flow for billing details and omits flow for payment method updates', async () => {
+  it('opens billing_details portal flow for billing details and omits flow for payment method updates', async () => {
     vi.useRealTimers();
     const calls: Array<Record<string, unknown>> = [];
     const portalAction = vi.fn(async (args: Record<string, unknown>) => {
@@ -466,7 +466,7 @@ describe('billing checkout return confirmation', () => {
       });
       expect(calls[0]).toEqual({
         workspaceId: 'workspace-1',
-        flow: 'customer_update',
+        flow: 'billing_details',
         returnUrl: 'https://lody.ai/acme/settings/billing',
       });
 
