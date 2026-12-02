@@ -213,6 +213,15 @@ export function createWorkspaceAcceptedInputs(args: {
           await deliverWithAck(delivered.waitForUploadAck);
           return undefined;
         }
+        if (delivered.status === 'accepted' && delivered.active && send.delivery.interruptTurnId) {
+          throwIfSendAborted(signal);
+          await interruptActiveTurnForFollowUp(
+            args.runtimeForDelivery?.(signal) ?? runtime,
+            send.sessionId,
+            send.delivery.interruptTurnId,
+            send.targetMachineId ?? null
+          );
+        }
         return delivered;
       }
       const replicaWait =
