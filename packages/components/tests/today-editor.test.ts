@@ -1944,6 +1944,369 @@ describe('Today block selection on the surface', () => {
   });
 });
 
+describe('Today moves between days', () => {
+  const rect = (left: number, top: number, right: number, bottom: number) =>
+    ({
+      left,
+      top,
+      right,
+      bottom,
+      width: right - left,
+      height: bottom - top,
+      x: left,
+      y: top,
+    }) as DOMRect;
+
+  /** Today (2026-11-20) above yesterday, each a section of 28px rows in the column at x 440–1160. */
+  async function setup(options: { todayShown?: boolean } = {}) {
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { getTodayDocId, parseTodayPasteText } = await import('@lody/shared');
+    const docs = new Map<string, LoroDoc>();
+    const cache = createTodayPageStoreCache({
+      releaseDelayMs: 1000,
+      idleCap: 4,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+      repo: {
+        openDoc: async (docId) => {
+          const doc = docs.get(docId) ?? new LoroDoc();
+          docs.set(docId, doc);
+          return { doc, joinRoom: async () => null };
+        },
+        isRegistered: async () => true,
+        upsertDocMeta: async () => {},
+        unloadDoc: async () => {},
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+    });
+    const yesterday = await cache.acquire(getTodayDocId('me', '2026-11-19' as never));
+    yesterday.outline.paste({ kind: 'page-start' }, parseTodayPasteText('keep\nwish\n  detail'));
+    yesterday.undo.clear();
+    const today = await cache.acquire(getTodayDocId('me', '2026-11-20' as never));
+    today.outline.paste({ kind: 'page-start' }, parseTodayPasteText('first'));
+    today.undo.clear();
+    const controller = new TodayEditorController(cache);
+    controller.today = '2026-11-20' as never;
+    const surface = document.createElement('div');
+    document.body.append(surface);
+    controller.attachSurface(surface);
+    const sections = new Map<Element, typeof today>();
+    const section = (store: typeof today, top: number) => {
+      const day = document.createElement('section');
+      day.dataset.todayDate = store.date;
+      const rows = store.getSnapshot().visible;
+      day.getBoundingClientRect = () => rect(440, top, 1160, top + 28 * rows.length + 4);
+      rows.forEach((node, index) => {
+        const row = document.createElement('div');
+        row.dataset.todayNode = node.id;
+        row.getBoundingClientRect = () =>
+          rect(440 + node.depth * 22, top + index * 28, 1160, top + index * 28 + 28);
+        day.append(row);
+      });
+      surface.append(day);
+      sections.set(day, store);
+      controller.registerDay(store.date, store);
+      return day;
+    };
+    if (options.todayShown !== false) section(today, 0);
+    const yesterdayDay = section(yesterday, 100);
+    const elementsFromPoint = document.elementsFromPoint;
+    document.elementsFromPoint = (_x: number, y: number) =>
+      [...sections.keys()].filter((day) => {
+        const box = day.getBoundingClientRect();
+        return y >= box.top && y <= box.bottom;
+      });
+    const id = (store: typeof today, text: string) =>
+      store.outline.getAllNodes().find((node) => node.text === text)!.id;
+    const render = (store: typeof today) =>
+      store.outline
+        .getAllNodes()
+        .map((node) => `${'  '.repeat(node.depth)}${node.text}`)
+        .join('\n');
+    const mod = navigator.platform.includes('Mac') ? { metaKey: true } : { ctrlKey: true };
+    const press = async (key: string, init: KeyboardEventInit = {}) => {
+      const handled = controller.onBlockKey(new KeyboardEvent('keydown', { key, ...init }));
+      await Promise.resolve();
+      return handled;
+    };
+    const pointer = (type: string, x: number, y: number) =>
+      window.dispatchEvent(new MouseEvent(type, { clientX: x, clientY: y, buttons: 1 }));
+    /** Press the bullet of `text` in yesterday, then move through `points`. */
+    const drag = (text: string, points: Array<[number, number]>) => {
+      const bullet = document.createElement('span');
+      [...yesterdayDay.querySelectorAll<HTMLElement>('[data-today-node]')]
+        .find((row) => row.dataset.todayNode === id(yesterday, text))!
+        .append(bullet);
+      controller.beginNodeDrag(yesterday, id(yesterday, text), bullet, {
+        clientX: 450,
+        clientY: 142,
+      });
+      for (const [x, y] of points) pointer('pointermove', x, y);
+    };
+    const done = () => {
+      document.elementsFromPoint = elementsFromPoint;
+      controller.dispose();
+      surface.remove();
+    };
+    return { cache, controller, yesterday, today, id, render, mod, press, pointer, drag, done };
+  }
+
+  it('drags a node with its children into another day, and one undo puts both days back', async () => {
+    const ctx = await setup();
+    ctx.drag('wish', [
+      [450, 120],
+      [450, 20],
+    ]);
+    expect(ctx.controller.getDropIndicator()?.kind).toBe('line');
+    ctx.pointer('pointerup', 450, 20);
+
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()?.store).toBe(ctx.today);
+
+    expect(await ctx.press('z', ctx.mod)).toBe(true);
+    expect(ctx.render(ctx.yesterday)).toBe('keep\nwish\n  detail');
+    expect(ctx.render(ctx.today)).toBe('first');
+    expect(ctx.controller.getBlockSelection()).toMatchObject({
+      store: ctx.yesterday,
+      ids: [ctx.id(ctx.yesterday, 'wish')],
+    });
+
+    expect(await ctx.press('z', { ...ctx.mod, shiftKey: true })).toBe(true);
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    ctx.done();
+  });
+
+  it('shows the drag blocked between days, and dropping there changes nothing', async () => {
+    const ctx = await setup();
+    ctx.drag('wish', [
+      [450, 120],
+      [450, 70],
+    ]);
+    expect(ctx.controller.getDropIndicator()?.kind).toBe('blocked');
+    ctx.pointer('pointerup', 450, 70);
+    expect(ctx.render(ctx.yesterday)).toBe('keep\nwish\n  detail');
+    expect(ctx.render(ctx.today)).toBe('first');
+    ctx.done();
+  });
+
+  it('Move to today appends the nodes to the end of today, selected, and one undo moves them back', async () => {
+    const ctx = await setup();
+    ctx.controller.selectBlocks(ctx.yesterday, [
+      ctx.id(ctx.yesterday, 'keep'),
+      ctx.id(ctx.yesterday, 'wish'),
+    ]);
+    expect(ctx.controller.canMoveToToday(ctx.yesterday)).toBe(true);
+    expect(ctx.controller.canMoveToToday(ctx.today)).toBe(false);
+    await ctx.controller.moveSelectionToToday();
+
+    expect(ctx.render(ctx.yesterday)).toBe('');
+    expect(ctx.render(ctx.today)).toBe('first\nkeep\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()).toMatchObject({
+      store: ctx.today,
+      ids: [ctx.id(ctx.today, 'keep'), ctx.id(ctx.today, 'wish')],
+    });
+    await ctx.press('z', ctx.mod);
+    expect(ctx.render(ctx.yesterday)).toBe('keep\nwish\n  detail');
+    expect(ctx.render(ctx.today)).toBe('first');
+    ctx.done();
+  });
+
+  it('the node menu offers Move to today on an earlier day only, and it moves the node', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const ctx = await setup();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayEditorContext.Provider,
+            { value: ctx.controller },
+            createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    const menuItem = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Move to today'
+      );
+    const openMenu = (store: typeof ctx.today, text: string) =>
+      act(async () => ctx.controller.onNodeMenu?.(store, ctx.id(store, text), { x: 10, y: 10 }));
+
+    await openMenu(ctx.today, 'first');
+    expect(document.querySelector('[role="menuitem"]')).not.toBeNull();
+    expect(menuItem()).toBeUndefined();
+    await act(async () =>
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    );
+
+    await openMenu(ctx.yesterday, 'wish');
+    await act(async () => menuItem()!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()).toMatchObject({
+      store: ctx.today,
+      ids: [ctx.id(ctx.today, 'wish')],
+    });
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('the selection bar offers Move to today for several sibling nodes, and moves them all', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const ctx = await setup();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayEditorContext.Provider,
+            { value: ctx.controller },
+            createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    await act(async () =>
+      ctx.controller.selectBlocks(ctx.yesterday, [
+        ctx.id(ctx.yesterday, 'keep'),
+        ctx.id(ctx.yesterday, 'wish'),
+      ])
+    );
+    const button = document.querySelector<HTMLElement>('[aria-label="Move to today"]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('');
+    expect(ctx.render(ctx.today)).toBe('first\nkeep\nwish\n  detail');
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('the mobile node sheet enters multi-select on Select, and its batch bar moves the nodes to today', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const ctx = await setup();
+    ctx.controller.mobile = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(
+              TodayEditorContext.Provider,
+              { value: ctx.controller },
+              createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    const button = (label: string) =>
+      [...document.querySelectorAll<HTMLElement>('button')].find(
+        (candidate) =>
+          candidate.textContent?.trim() === label || candidate.getAttribute('aria-label') === label
+      );
+    await act(async () =>
+      ctx.controller.onNodeMenu?.(ctx.yesterday, ctx.id(ctx.yesterday, 'keep'), { x: 10, y: 10 })
+    );
+    await act(async () => button('Select')!.click());
+    expect(ctx.controller.getBlockSelection()).toMatchObject({
+      store: ctx.yesterday,
+      ids: [ctx.id(ctx.yesterday, 'keep')],
+    });
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
+    await act(async () =>
+      ctx.controller.toggleBlockSelection(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'))
+    );
+    await act(async () => button('Move to today')!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('');
+    expect(ctx.render(ctx.today)).toBe('first\nkeep\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()?.store).toBe(ctx.today);
+    expect(ctx.controller.isMultiSelecting()).toBe(true);
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('the mobile node sheet moves one node to today without entering multi-select', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayNodeActions } = await import('../src/components/today/today-view');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { Toast } = await import('@lody/ui');
+    const { toastManager } = await import('../src/lib/toast');
+    const ctx = await setup();
+    ctx.controller.mobile = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayMobileContext.Provider,
+            { value: true },
+            createElement(Toast.Provider, { manager: toastManager }),
+            createElement(
+              TodayEditorContext.Provider,
+              { value: ctx.controller },
+              createElement(TodayNodeActions, { pinned: false, ConvertDialog: () => null })
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    await act(async () =>
+      ctx.controller.onNodeMenu?.(ctx.yesterday, ctx.id(ctx.yesterday, 'wish'), { x: 10, y: 10 })
+    );
+    const move = [...document.querySelectorAll<HTMLElement>('button')].find(
+      (candidate) => candidate.textContent?.trim() === 'Move to today'
+    );
+    await act(async () => move!.click());
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    expect(ctx.controller.getBlockSelection()).toBeNull();
+    expect(ctx.controller.isMultiSelecting()).toBe(false);
+    expect(document.body.textContent).toContain('Moved to today');
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('Move to today reaches today even when the stream starts at an earlier day', async () => {
+    const ctx = await setup({ todayShown: false });
+    ctx.controller.selectBlocks(ctx.yesterday, [ctx.id(ctx.yesterday, 'wish')]);
+    await ctx.controller.moveSelectionToToday();
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('first\nwish\n  detail');
+    ctx.done();
+  });
+});
+
 describe('Open Today command', () => {
   it('registers as a built-in command regardless of legacy experimental preferences and yields to the mounted command', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -2079,6 +2442,30 @@ describe('Today mobile surface', () => {
     };
     return { store, controller, host, events, done };
   }
+
+  it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
+    const ctx = await renderMobile('first\nsecond\nthird');
+    const id = (text: string) => ctx.store.outline.getAllNodes().find((n) => n.text === text)!.id;
+    const row = (text: string) =>
+      [...ctx.host.querySelectorAll<HTMLElement>('[data-today-node]')].find(
+        (candidate) => candidate.dataset.todayNode === id(text)
+      )!;
+    const batchBar = () => ctx.host.querySelector('[data-testid="today-mobile-batch-bar"]');
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [id('first')]));
+    expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(0);
+    expect(batchBar()).toBeNull();
+    expect(ctx.host.textContent).not.toContain('1 selected');
+
+    await act(async () => ctx.controller.beginMultiSelect(ctx.store, [id('first')]));
+    expect(ctx.host.querySelectorAll('[data-today-mobile-select]')).toHaveLength(3);
+    expect(batchBar()).not.toBeNull();
+    await act(async () =>
+      row('third').querySelector<HTMLElement>('[data-today-mobile-select]')!.click()
+    );
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual([id('first'), id('third')]);
+    expect(ctx.controller.getActive()).toBeNull();
+    ctx.done();
+  });
 
   it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
     const ctx = await renderMobile(

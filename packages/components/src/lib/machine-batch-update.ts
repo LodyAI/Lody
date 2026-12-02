@@ -37,6 +37,18 @@ export function daemonChannelOfVersion(version: string | undefined): DaemonChann
   return prerelease.startsWith('nightly') ? 'nightly' : 'next';
 }
 
+/**
+ * The newer release a machine can move to within its own channel, or undefined
+ * when it already runs that channel's latest (or the latest is unknown).
+ */
+export function newerReleaseForMachine(
+  cliVersion: string | undefined,
+  latestByChannel: Partial<Record<DaemonChannel, string>> | null | undefined
+): string | undefined {
+  const latest = latestByChannel?.[daemonChannelOfVersion(cliVersion)];
+  return isCliVersionOutdated(cliVersion, latest) ? latest : undefined;
+}
+
 export type BatchUnsupportedReason =
   | 'desktop'
   | 'foreground'

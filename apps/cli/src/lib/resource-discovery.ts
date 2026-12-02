@@ -80,6 +80,8 @@ export type DiscoverySource = {
   rateLimits?(machineId: MachineId): Promise<Record<string, RateLimit>>;
   /** Live memory/disk from the Machine itself; undefined when it cannot answer. */
   machineResources?(machine: MachineMeta): Promise<Record<string, unknown> | undefined>;
+  /** Clock for quota reset comparisons; defaults to the wall clock. */
+  nowMs?(): number;
   projects(machineId: MachineId): Promise<LocalProjectMeta[]>;
   roles(): Promise<AgentRole[]>;
   mcpServers(): Promise<WorkspaceMcpServerMeta[]>;
@@ -381,7 +383,11 @@ export class ResourceDiscovery {
       (row) => JSON.stringify([row.kind ?? resource, row.machineId ?? '', row.id])
     );
     if (resource === 'machine')
-      page.items = await this.withMachineDetails(page.items, query.includeResources === true);
+      page.items = await this.withMachineDetails(
+        page.items,
+        query.includeResources === true,
+        query.verbose === true
+      );
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
@@ -399,21 +405,24 @@ export class ResourceDiscovery {
    */
   private async withMachineDetails(
     rows: DiscoveryRow[],
-    includeResources: boolean
+    includeResources: boolean,
+    verbose: boolean
   ): Promise<DiscoveryRow[]> {
+    const nowMs = this.source.nowMs?.() ?? Date.now();
     const machines = includeResources
       ? new Map((await this.source.machines()).map((machine) => [machine.id, machine]))
       : undefined;
     return mapWithConcurrency(rows, MACHINE_DETAIL_CONCURRENCY, async (row) => {
       const rateLimits = await this.source.rateLimits?.(row.id as MachineId).catch(() => undefined);
-      const quota = rateLimits ? summarizeMachineQuota(rateLimits) : [];
+      const quota = rateLimits ? summarizeMachineQuota(rateLimits, nowMs) : [];
       const machine = machines?.get(row.id as MachineId);
       const resources =
         machine && row.onlineStatus !== 'offline'
           ? await this.source.machineResources?.(machine).catch(() => undefined)
           : undefined;
+      const { protocolCapabilities, ...summary } = row;
       return {
-        ...row,
+        ...(verbose ? { ...summary, protocolCapabilities } : summary),
         ...(quota.length ? { quota } : {}),
         ...(includeResources ? { resources: resources ?? 'unavailable' } : {}),
       };
@@ -548,31 +557,42 @@ export function agentConfigQuotaResetAt(
   return latest === undefined ? undefined : new Date(latest).toISOString();
 }
 
-export function summarizeMachineQuota(rateLimits: Record<string, unknown>) {
-  const nowMs = Date.now();
+/**
+ * A window whose reset has passed describes usage that is gone: rows written by versions
+ * before per-config keys, and configs not used since, are never overwritten, so they are
+ * left out rather than shown as current usage.
+ */
+const windowExpired = (window: RateLimit['windows'][number], nowMs: number): boolean =>
+  typeof window.resetsAtEpochSeconds === 'number' &&
+  Number.isFinite(window.resetsAtEpochSeconds) &&
+  window.resetsAtEpochSeconds * 1000 <= nowMs;
+
+export function summarizeMachineQuota(rateLimits: Record<string, unknown>, nowMs = Date.now()) {
   return Object.entries(rateLimits)
     .filter((entry): entry is [string, RateLimit] => isCurrentRateLimit(entry[1]))
     .flatMap(([key, limit]) => {
       const { agentConfigId } = parseRateLimitEntryKey(key);
-      return limit.windows.map((window) => {
-        const resetsAtMs = quotaResetMs(window, nowMs);
-        return {
-          provider: limit.scope.providerId,
-          ...(limit.scope.modelId ? { model: limit.scope.modelId } : {}),
-          ...(agentConfigId ? { agentConfigId } : {}),
-          ...(limit.limitName ? { limit: limit.limitName } : {}),
-          ...(window.label ? { label: window.label } : {}),
-          usedPercent: window.usedPercent,
-          exhausted: window.usedPercent >= 100,
-          ...(typeof window.resetsAtEpochSeconds === 'number' &&
-          Number.isFinite(window.resetsAtEpochSeconds)
-            ? { resetsAt: new Date(window.resetsAtEpochSeconds * 1000).toISOString() }
-            : {}),
-          ...(window.usedPercent >= 100 && resetsAtMs !== undefined
-            ? { unavailableUntil: new Date(resetsAtMs).toISOString() }
-            : {}),
-        };
-      });
+      return limit.windows
+        .filter((window) => !windowExpired(window, nowMs))
+        .map((window) => {
+          const resetsAtMs = quotaResetMs(window, nowMs);
+          return {
+            provider: limit.scope.providerId,
+            ...(limit.scope.modelId ? { model: limit.scope.modelId } : {}),
+            ...(agentConfigId ? { agentConfigId } : {}),
+            ...(limit.limitName ? { limit: limit.limitName } : {}),
+            ...(window.label ? { label: window.label } : {}),
+            usedPercent: window.usedPercent,
+            exhausted: window.usedPercent >= 100,
+            ...(typeof window.resetsAtEpochSeconds === 'number' &&
+            Number.isFinite(window.resetsAtEpochSeconds)
+              ? { resetsAt: new Date(window.resetsAtEpochSeconds * 1000).toISOString() }
+              : {}),
+            ...(window.usedPercent >= 100 && resetsAtMs !== undefined
+              ? { unavailableUntil: new Date(resetsAtMs).toISOString() }
+              : {}),
+          };
+        });
     })
     .sort((left, right) => right.usedPercent - left.usedPercent)
     .slice(0, MAX_QUOTA_WINDOWS);

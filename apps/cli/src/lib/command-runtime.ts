@@ -416,18 +416,17 @@ export async function withMachineRpcClient<T>(
           process.env.LODY_LORO_RPC_CONNECT_TIMEOUT_MS ?? '',
           10
         );
-        const wsAuthCallback = webSocketEnabled
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+        const authCallback = streamsTokenProvider.createAuthCallback();
         return createLoroStreamsJsonStreamClient({
           bucketId: LORO_STREAMS_BUCKET_ID,
           getToken: () => streamsTokenProvider.getToken(),
+          auth: authCallback,
           getBaseUrl: () => streamsTokenProvider.getGatewayBaseUrl() ?? baseUrl,
           ...loroStreamsWebSocketOptions(
             webSocketEnabled,
             baseUrl,
             args.workspaceId,
-            wsAuthCallback ? createLoroStreamsWebSocketAuth(wsAuthCallback) : undefined
+            webSocketEnabled ? createLoroStreamsWebSocketAuth(authCallback) : undefined
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),

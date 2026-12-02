@@ -1,5 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import {
+  actionOfCall,
   commandHelpReminder,
   type LodyToolConfig,
   type LodyToolExtra,
@@ -38,7 +39,11 @@ export function createSessionToolRegistrar(
       if (!parsed.success) {
         throw new z.ZodError([
           ...parsed.error.issues,
-          { code: 'custom', path: [], message: commandHelpReminder(name) },
+          {
+            code: 'custom',
+            path: [],
+            message: commandHelpReminder(name, actionOfCall(config.actions, args)),
+          },
         ]);
       }
       if (executeLocally?.(parsed.data))

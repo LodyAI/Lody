@@ -7,10 +7,7 @@ import { buildChatLandingSurfaceDraftKey } from '@/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '@/atoms/local-storage-cache';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { ChatLanding, type ChatLandingEmbedding } from '@/components/chat/chat-landing';
-import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
-import { useFoldAwareSheetHeight } from '@/components/mobile/use-vertical-division';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
-import { isNativeAppShell } from '@/lib/native-platform';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import * as stylex from '@stylexjs/stylex';
@@ -36,6 +33,7 @@ export type TodayConvertDialogProps = {
   /** Called once `startSession` has accepted the first turn, before the dialog closes. */
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 };
 
 const SURFACE = 'today-convert' as const;
@@ -53,16 +51,11 @@ const styles = stylex.create({
   },
   hint: { color: colors.tertiaryLabel },
   mobileSheet: {
-    height: 'auto',
-    maxHeight: '92dvh',
-  },
-  mobileBody: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
-    paddingInline: space[4],
-    paddingBottom: 'calc(16px + var(--safe-area-bottom, 0px))',
-    overflowY: 'auto',
+    height: 'calc(100dvh - var(--safe-area-top, 0px) - 12px)',
+    maxHeight: 'none',
+    overflow: 'hidden',
   },
 });
 
@@ -80,6 +73,7 @@ export function TodayConvertDialog({
   promptWithAncestors = null,
   onAccepted,
   onOpenChange,
+  onPresented,
 }: TodayConvertDialogProps) {
   const { t } = useTranslation();
   const store = useStore();
@@ -129,6 +123,8 @@ export function TodayConvertDialog({
   onAcceptedRef.current = onAccepted;
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
+  const onPresentedRef = useRef(onPresented);
+  onPresentedRef.current = onPresented;
   const submitLabel = t('today.convertSubmit', 'Start task');
   const embedding = useMemo<ChatLandingEmbedding>(
     () => ({
@@ -146,6 +142,7 @@ export function TodayConvertDialog({
       onCancel: () => {
         if (!pendingRef.current) onOpenChangeRef.current(false);
       },
+      onPresented: () => onPresentedRef.current?.(),
     }),
     [submitLabel]
   );
@@ -178,8 +175,6 @@ export function TodayConvertDialog({
   );
 
   const mobile = useContext(TodayMobileContext);
-  const keyboard = useKeyboardAwareSheet();
-  const maxHeight = useFoldAwareSheetHeight(92, true);
 
   const ancestorsControl =
     promptWithAncestors !== null ? (
@@ -213,33 +208,23 @@ export function TodayConvertDialog({
           if (!nextOpen) setLandingMounted(false);
           onOpenChange(nextOpen);
         }}
-        repositionInputs={isNativeAppShell() ? false : undefined}
+        repositionInputs={false}
       >
-        <DrawerContent
-          style={{
-            maxHeight: `min(${maxHeight}, calc(100dvh - var(--native-keyboard-height, 0px)))`,
-          }}
-          xstyle={[styles.mobileSheet, keyboard.contentXstyle]}
-          data-testid="today-convert-dialog"
-        >
+        <DrawerContent xstyle={styles.mobileSheet} data-testid="today-convert-dialog">
           <DrawerTitle visuallyHidden>{t('today.convertTitle', 'Convert to task')}</DrawerTitle>
           <DrawerDescription visuallyHidden>
             {t('today.convertTitle', 'Convert to task')}
           </DrawerDescription>
-          <div
-            ref={keyboard.scrollRef}
-            style={keyboard.scrollStyle}
-            {...stylex.props(styles.mobileBody)}
-          >
-            <TodayConvertDialogHeader
-              parent={t('today.nav', 'Today')}
-              title={t('today.convertTitle', 'Convert to task')}
+          {landingMounted && workspaceSlug ? (
+            <ChatLanding
+              workspaceSlug={workspaceSlug}
+              embedding={{
+                ...embedding,
+                title: t('today.convertTitle', 'Convert to task'),
+                accessory: ancestorsControl,
+              }}
             />
-            {ancestorsControl}
-            {landingMounted && workspaceSlug ? (
-              <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
-            ) : null}
-          </div>
+          ) : null}
         </DrawerContent>
       </Drawer>
     );

@@ -1,5 +1,4 @@
 import type { ManagedDaemonUpdateStatus } from '@lody/shared';
-import { collectClientBuildInfo } from '@/lib/client-build-info';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import {
   useLegacyWorkspaceMutation,
@@ -101,7 +100,12 @@ import {
   type BatchUpdateMachine,
   type BatchUpdateProbe,
 } from './machine-batch-update-dialog';
-import { batchUpgradeOptions } from '@/lib/machine-batch-update';
+import {
+  batchUpgradeOptions,
+  daemonChannelOfVersion,
+  newerReleaseForMachine,
+  type DaemonChannel,
+} from '@/lib/machine-batch-update';
 import {
   MachineConnectedResources,
   type MachineConnectedProject,
@@ -909,7 +913,10 @@ export function MachineAgentSettings({
   useLayoutEffect(() => {
     if (dialogMode && dialogMachineAvailable) setDialogOpen(true);
   }, [dialogMode, dialogMachineAvailable]);
-  const [latestCliVersion, setLatestCliVersion] = useState<string | null>(null);
+  // Compare and update each machine within its own release channel.
+  const [latestByChannel, setLatestByChannel] = useState<Partial<
+    Record<DaemonChannel, string>
+  > | null>(null);
   const [managedUpdateObservation, setManagedUpdateObservation] = useState<{
     machineId: MachineId;
     status: ManagedDaemonUpdateStatus | null | undefined;
@@ -989,16 +996,15 @@ export function MachineAgentSettings({
     selectedCanManageLifecycle &&
     selectedIsOnline &&
     selectedLifecycleCapability?.canRemoteUpgrade === true;
-  const selectedUpdateAvailable =
-    selectedCanRemoteUpgrade &&
-    !!latestCliVersion &&
-    !!resolvedSelectedMachine?.cliVersion &&
-    resolvedSelectedMachine.cliVersion !== latestCliVersion;
+  const selectedLatestVersion = newerReleaseForMachine(
+    resolvedSelectedMachine?.cliVersion,
+    latestByChannel
+  );
   const selectedDaemonUpdate =
-    selectedUpdateAvailable && resolvedSelectedMachine?.cliVersion && latestCliVersion
+    selectedCanRemoteUpgrade && resolvedSelectedMachine?.cliVersion && selectedLatestVersion
       ? {
           currentVersion: resolvedSelectedMachine.cliVersion,
-          latestVersion: latestCliVersion,
+          latestVersion: selectedLatestVersion,
         }
       : undefined;
   const machineMonitor = useMachineMonitor({
@@ -1057,22 +1063,24 @@ export function MachineAgentSettings({
     [runtime, t]
   );
 
+  const [batchUpdateOpen, setBatchUpdateOpen] = useState(false);
   useEffect(() => {
-    // The latest-version probe only feeds the remote upgrade affordance; skip
-    // the network call entirely when remote lifecycle is unavailable.
+    // Feeds remote upgrade affordances only; refreshed in place by the batch dialog.
     if (!remoteMachinesAvailable) return undefined;
     let cancelled = false;
-    const releaseChannel = collectClientBuildInfo().releaseChannel;
-    const channel =
-      releaseChannel === 'nightly' ? 'nightly' : releaseChannel === 'staging' ? 'next' : 'stable';
-    void fetchLatestDaemonVersion(channel).then((result) => {
+    void Promise.all(
+      (['stable', 'next', 'nightly'] as const).map(async (channel) => {
+        const result = await fetchLatestDaemonVersion(channel);
+        return [channel, result.ok ? result.latestVersion : undefined] as const;
+      })
+    ).then((entries) => {
       if (cancelled) return;
-      setLatestCliVersion(result.ok ? result.latestVersion : null);
+      setLatestByChannel(Object.fromEntries(entries.filter((entry) => entry[1] !== undefined)));
     });
     return () => {
       cancelled = true;
     };
-  }, [remoteMachinesAvailable]);
+  }, [remoteMachinesAvailable, batchUpdateOpen]);
 
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
 
@@ -1220,16 +1228,13 @@ export function MachineAgentSettings({
       targetVersion: string,
       switchPolicy: 'when-idle' | 'immediate' = 'when-idle'
     ) => {
-      const releaseChannel = collectClientBuildInfo().releaseChannel;
-      const channel =
-        releaseChannel === 'nightly' ? 'nightly' : releaseChannel === 'staging' ? 'next' : 'stable';
       await requestMachineLifecycle({
         machineId,
         action: 'upgrade',
         targetVersion,
         upgrade: {
           protocol: 1,
-          channel,
+          channel: daemonChannelOfVersion(targetVersion),
           switchPolicy,
           confirmChannelChange: true,
           confirmDowngrade: true,
@@ -1239,29 +1244,6 @@ export function MachineAgentSettings({
     [requestMachineLifecycle]
   );
 
-  const [batchUpdateOpen, setBatchUpdateOpen] = useState(false);
-  // Each machine updates within its own channel, so the dialog needs every
-  // channel's latest release, not only the initiating client's.
-  const [latestByChannel, setLatestByChannel] = useState<Partial<
-    Record<'stable' | 'next' | 'nightly', string>
-  > | null>(null);
-  useEffect(() => {
-    if (!batchUpdateOpen) return undefined;
-    setLatestByChannel(null);
-    let cancelled = false;
-    void Promise.all(
-      (['stable', 'next', 'nightly'] as const).map(async (channel) => {
-        const result = await fetchLatestDaemonVersion(channel);
-        return [channel, result.ok ? result.latestVersion : undefined] as const;
-      })
-    ).then((entries) => {
-      if (cancelled) return;
-      setLatestByChannel(Object.fromEntries(entries.filter((entry) => entry[1] !== undefined)));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [batchUpdateOpen]);
   const batchUpdateMachines = useMemo((): BatchUpdateMachine[] => {
     const running = new Map<string, number>();
     for (const meta of Object.values(sessionMetaCache)) {
@@ -1816,7 +1798,7 @@ export function MachineAgentSettings({
     mode === 'machines' &&
     legacyQueriesEnabled &&
     remoteMachinesAvailable &&
-    latestCliVersion &&
+    latestByChannel &&
     batchUpdateMachines.length > 0 ? (
       <Button
         size="small"
@@ -1827,17 +1809,16 @@ export function MachineAgentSettings({
         {t('settings.machines.batchUpdate.open', 'Update all my machines')}
       </Button>
     ) : null;
-  const batchUpdateDialog =
-    batchUpdateButton && latestCliVersion ? (
-      <MachineBatchUpdateDialog
-        open={batchUpdateOpen}
-        onOpenChange={setBatchUpdateOpen}
-        machines={batchUpdateMachines}
-        latestByChannel={latestByChannel}
-        probe={probeBatchMachine}
-        requestUpgrade={requestBatchUpgrade}
-      />
-    ) : null;
+  const batchUpdateDialog = batchUpdateButton ? (
+    <MachineBatchUpdateDialog
+      open={batchUpdateOpen}
+      onOpenChange={setBatchUpdateOpen}
+      machines={batchUpdateMachines}
+      latestByChannel={latestByChannel}
+      probe={probeBatchMachine}
+      requestUpgrade={requestBatchUpgrade}
+    />
+  ) : null;
   // In the pane the header names the page; batch update sits beside the title.
   const header = inSettingsPane ? (
     <SettingsPageActions>
@@ -1877,9 +1858,15 @@ export function MachineAgentSettings({
     [pingMachine, pingingMachineIds, t]
   );
 
+  // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
   const updateMachineIds = useMemo(
-    () => new Set(batchUpdateMachines.map((machine) => machine.id)),
-    [batchUpdateMachines]
+    () =>
+      new Set(
+        batchUpdateMachines
+          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
+          .map((machine) => machine.id)
+      ),
+    [batchUpdateMachines, latestByChannel]
   );
   const allFleetItems = useMemo(
     () =>

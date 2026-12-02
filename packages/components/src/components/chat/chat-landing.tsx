@@ -731,6 +731,9 @@ export type ChatLandingEmbedding = {
   submitLabel?: string;
   /** Dismisses the host; the dialog layout shows Cancel only when given. */
   onCancel?: () => void;
+  title?: string;
+  accessory?: ReactNode;
+  onPresented?: () => void;
 };
 
 /** Everything an embedded landing does differently, derived in one place. */
@@ -949,9 +952,10 @@ function WorkspaceChatLanding({
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
   const isMobile = viewportIsMobile && !isEmbedded;
+  const embeddedMobile = isEmbedded && viewportIsMobile;
   const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
-  const usesMobileKeyboardAction = isMobile || isNativeAppShell();
+  const usesMobileKeyboardAction = isMobile || embeddedMobile || isNativeAppShell();
   const hidesBillingUi = usesMobileKeyboardAction;
   const promptEnterKeyHint = resolveMobileKeyboardEnterKeyHint(
     mobileKeyboardAction,
@@ -1904,6 +1908,18 @@ function WorkspaceChatLanding({
     },
     [numberFormatter, prompt, setSessionState, t]
   );
+
+  useEffect(() => {
+    if (!embeddedMobile) return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLTextAreaElement ||
+      active?.closest('[contenteditable]:not([contenteditable="false"])')
+    ) {
+      promptTextareaRef.current?.focus({ preventScroll: true });
+    }
+    embeddingRef.current?.onPresented?.();
+  }, [embeddedMobile, embeddingRef]);
 
   // Auto-focus textarea on mount (desktop only)
   const mobileKeyboardRef = useRef(usesMobileKeyboardAction);
@@ -4403,6 +4419,7 @@ function WorkspaceChatLanding({
       requestProjectEditor({
         kind: 'create',
         onCreated: (projectId) => handleDesktopProjectChange({ kind: 'group', projectId }),
+        onFolderReady: (folder) => handleDesktopProjectChange({ kind: 'local', ...folder }),
       }),
     [handleDesktopProjectChange, requestProjectEditor]
   );
@@ -7282,6 +7299,7 @@ function WorkspaceChatLanding({
             </div>
           </div>
         ) : null}
+        {embedding?.accessory}
       </div>
     ),
     composer: (
@@ -7309,7 +7327,7 @@ function WorkspaceChatLanding({
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}
-            promptId={MOBILE_NEW_CHAT_PROMPT_ID}
+            promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
             promptRef={promptTextareaRef}
             promptValue={submitting ? '' : prompt}
             onPromptChange={setPrompt}
@@ -7895,112 +7913,125 @@ function WorkspaceChatLanding({
 
   return (
     <>
-      <input
-        ref={attachmentInputRef}
-        type="file"
-        multiple
-        {...stylex.props(landingStyles.hidden)}
-        onChange={handleAttachmentInputChange}
-      />
-      <ChatLandingView
-        tone={tone}
-        isMobile={isMobile}
-        layout={isEmbedded ? 'dialog' : 'page'}
-        promptId={embeddedSurface?.promptId}
-        navRootRef={keyboardNavRef}
-        mentionSource={mentionSource}
-        availableCommands={availableCommands}
-        skillAgent={skillAgent}
-        title={title}
-        ambient={
-          <HomeDashboardHost
-            usageOptions={homeWeekUsageOptions}
-            composerAgentId={selectedConfig?.id ?? null}
-            onOpenSession={handleOpenHomeSession}
+      {embeddedMobile ? (
+        <MobileNewChatSheet
+          {...mobileNewChatSheetContentProps}
+          open
+          onOpenChange={() => embedding?.onCancel?.()}
+          labels={{ title: embedding?.title, closeAriaLabel: t('common.close', 'Close') }}
+          targetNode={embedding?.title}
+          presentation="sheet"
+        />
+      ) : (
+        <>
+          <input
+            ref={attachmentInputRef}
+            type="file"
+            multiple
+            {...stylex.props(landingStyles.hidden)}
+            onChange={handleAttachmentInputChange}
           />
-        }
-        promptValue={prompt}
-        onPromptChange={setPrompt}
-        onPromptKeyDown={handlePromptKeyDown}
-        onPromptPaste={handlePromptPaste}
-        onImageDrop={attachFilesToDraft}
-        promptPlaceholder={promptPlaceholder}
-        compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
-        promptEnterKeyHint={promptEnterKeyHint}
-        promptRef={promptTextareaRef}
-        pastedTextDrafts={pastedTextDrafts}
-        onPastedTextDraftsChange={setPastedTextDrafts}
-        onMentionRangesChange={handleMentionRangesChange}
-        persistedMentions={persistedMentionRanges}
-        imageItems={imageItems}
-        attachmentAddDisabled={attachmentAddDisabled}
-        imageUnsupportedReason={imageUnsupportedReason}
-        onAttachmentAddClick={handleOpenAttachmentPicker}
-        onImageRemove={handleRemoveImage}
-        onImageRetry={handleRetryImage}
-        fileItems={fileItems}
-        onFileRemove={handleRemoveFile}
-        onFileRetry={handleRetryFile}
-        mcp={mcpSelection.menu}
-        topSelector={
-          isEmbedded ? (
-            topSelectorNode
-          ) : (
-            <div {...stylex.props(landingStyles.topSelector)}>{topSelectorNode}</div>
-          )
-        }
-        footerSelector={footerSelectorNode}
-        bottomBar={bottomBarNode}
-        composerNotice={composerNoticeNode}
-        composerStatusMessage={visibleComposerStatus?.message}
-        composerStatusTone={visibleComposerStatus?.tone}
-        submitDisabled={submitDisabled}
-        submissionPending={submitting}
-        onSubmit={() => {
-          void handleSubmit();
-        }}
-        submitLabel={embedding?.submitLabel ?? t('chat.send')}
-        submittingLabel={t('chat.submitting')}
-        onCancel={embedding?.onCancel}
-        cancelLabel={t('common.cancel', 'Cancel')}
-        hintType={hintType}
-        noMachineVariant={isElectron ? 'daemon-starting' : 'download-client'}
-        hintDownloadClientTitle={t('chat.cliHint.downloadClientTitle')}
-        hintDownloadClientMessage={t('chat.cliHint.downloadClient')}
-        hintDownloadClientLabel={t('chat.cliHint.downloadClientButton')}
-        hintDaemonStartingTitle={t('chat.cliHint.daemonStartingTitle')}
-        hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
-        hintReportBugLabel={t('chat.cliHint.reportBug')}
-        hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
-        hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
-        hintDiscordMessage={t(
-          'chat.cliHint.discordMessage',
-          'Have questions? Join our Discord community for help.'
-        )}
-        hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
-        onDownloadClient={handleDownloadClient}
-        onReportBug={handleReportBug}
-        onGoToAgentSettings={handleGoToAgentSettings}
-        onOpenMobileDrawer={() => openMobileDrawer(true)}
-        leftSidebarExpandSlot={
-          !isMobile && isLeftSidebarHidden ? (
-            <SidebarHistoryControls
-              onToggleSidebar={() => showNavigationSidebar()}
-              className={stylex.props(landingStyles.nonShrinking).className}
-            />
-          ) : null
-        }
-        resetKeys={[workspaceId, workspaceSlug, contextType, isMobile]}
-        errorLabels={{
-          somethingWentWrong: t('common.somethingWentWrong', 'Something went wrong'),
-          composerCrashed: t(
-            'chat.composerCrashed',
-            'The chat composer failed to render. Your draft is preserved below.'
-          ),
-          tryAgain: t('common.tryAgain', 'Try again'),
-          unavailable: t('common.unavailable', 'Unavailable'),
-        }}
-      />
+          <ChatLandingView
+            tone={tone}
+            isMobile={isMobile}
+            layout={isEmbedded ? 'dialog' : 'page'}
+            promptId={embeddedSurface?.promptId}
+            navRootRef={keyboardNavRef}
+            mentionSource={mentionSource}
+            availableCommands={availableCommands}
+            skillAgent={skillAgent}
+            title={title}
+            ambient={
+              <HomeDashboardHost
+                usageOptions={homeWeekUsageOptions}
+                composerAgentId={selectedConfig?.id ?? null}
+                onOpenSession={handleOpenHomeSession}
+              />
+            }
+            promptValue={prompt}
+            onPromptChange={setPrompt}
+            onPromptKeyDown={handlePromptKeyDown}
+            onPromptPaste={handlePromptPaste}
+            onImageDrop={attachFilesToDraft}
+            promptPlaceholder={promptPlaceholder}
+            compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
+            promptEnterKeyHint={promptEnterKeyHint}
+            promptRef={promptTextareaRef}
+            pastedTextDrafts={pastedTextDrafts}
+            onPastedTextDraftsChange={setPastedTextDrafts}
+            onMentionRangesChange={handleMentionRangesChange}
+            persistedMentions={persistedMentionRanges}
+            imageItems={imageItems}
+            attachmentAddDisabled={attachmentAddDisabled}
+            imageUnsupportedReason={imageUnsupportedReason}
+            onAttachmentAddClick={handleOpenAttachmentPicker}
+            onImageRemove={handleRemoveImage}
+            onImageRetry={handleRetryImage}
+            fileItems={fileItems}
+            onFileRemove={handleRemoveFile}
+            onFileRetry={handleRetryFile}
+            mcp={mcpSelection.menu}
+            topSelector={
+              isEmbedded ? (
+                topSelectorNode
+              ) : (
+                <div {...stylex.props(landingStyles.topSelector)}>{topSelectorNode}</div>
+              )
+            }
+            footerSelector={footerSelectorNode}
+            bottomBar={bottomBarNode}
+            composerNotice={composerNoticeNode}
+            composerStatusMessage={visibleComposerStatus?.message}
+            composerStatusTone={visibleComposerStatus?.tone}
+            submitDisabled={submitDisabled}
+            submissionPending={submitting}
+            onSubmit={() => {
+              void handleSubmit();
+            }}
+            submitLabel={embedding?.submitLabel ?? t('chat.send')}
+            submittingLabel={t('chat.submitting')}
+            onCancel={embedding?.onCancel}
+            cancelLabel={t('common.cancel', 'Cancel')}
+            hintType={hintType}
+            noMachineVariant={isElectron ? 'daemon-starting' : 'download-client'}
+            hintDownloadClientTitle={t('chat.cliHint.downloadClientTitle')}
+            hintDownloadClientMessage={t('chat.cliHint.downloadClient')}
+            hintDownloadClientLabel={t('chat.cliHint.downloadClientButton')}
+            hintDaemonStartingTitle={t('chat.cliHint.daemonStartingTitle')}
+            hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
+            hintReportBugLabel={t('chat.cliHint.reportBug')}
+            hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
+            hintDiscordMessage={t(
+              'chat.cliHint.discordMessage',
+              'Have questions? Join our Discord community for help.'
+            )}
+            hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
+            onDownloadClient={handleDownloadClient}
+            onReportBug={handleReportBug}
+            onGoToAgentSettings={handleGoToAgentSettings}
+            onOpenMobileDrawer={() => openMobileDrawer(true)}
+            leftSidebarExpandSlot={
+              !isMobile && isLeftSidebarHidden ? (
+                <SidebarHistoryControls
+                  onToggleSidebar={() => showNavigationSidebar()}
+                  className={stylex.props(landingStyles.nonShrinking).className}
+                />
+              ) : null
+            }
+            resetKeys={[workspaceId, workspaceSlug, contextType, isMobile]}
+            errorLabels={{
+              somethingWentWrong: t('common.somethingWentWrong', 'Something went wrong'),
+              composerCrashed: t(
+                'chat.composerCrashed',
+                'The chat composer failed to render. Your draft is preserved below.'
+              ),
+              tryAgain: t('common.tryAgain', 'Try again'),
+              unavailable: t('common.unavailable', 'Unavailable'),
+            }}
+          />
+        </>
+      )}
       <AddLocalProjectDialogContainer
         open={addProjectOpen}
         onOpenChange={handleAddProjectOpenChange}

@@ -1,4 +1,5 @@
 import { atom } from 'jotai';
+import type { LocalProjectId, MachineId } from '@lody/shared';
 
 /**
  * A request to open the multi-repository project editor, from wherever the
@@ -18,6 +19,7 @@ export type ProjectEditorRequest =
       seedSourceKey?: string;
       seedName?: string;
       onCreated?: (projectId: string) => void;
+      onFolderReady?: (folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void;
     }
   | { kind: 'edit'; projectId: string }
   | { kind: 'delete'; projectId: string };

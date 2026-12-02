@@ -65,10 +65,20 @@ export const LodyErrorSchema = z
 export type LodyError = z.infer<typeof LodyErrorSchema>;
 
 const OperationTargetSchema = z.object({ sessionId: z.string(), userTurnId: z.string() }).strict();
+const CharacterOffsetSchema = z.number().int().nonnegative();
 const OperationOutputPreviewSchema = z
   .object({
-    text: z.string(),
     truncated: z.literal(true).optional(),
+    totalChars: CharacterOffsetSchema.optional(),
+    omitted: z
+      .object({ from: CharacterOffsetSchema, to: CharacterOffsetSchema })
+      .strict()
+      .optional(),
+    continue: z
+      .object({ sessionId: z.string(), turnId: z.string(), offset: CharacterOffsetSchema })
+      .strict()
+      .optional(),
+    text: z.string(),
     omittedBytes: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -176,9 +186,18 @@ export type LodyOperationItemTarget = {
   userTurnId: string;
 };
 
+/**
+ * Keys are written in this order so a reader that keeps only the start of the JSON still
+ * sees the omitted range and the `lody_session_history` read that returns it. Offsets
+ * count Unicode code points. Previews stored before this shape carry only `truncated`
+ * and `omittedBytes`.
+ */
 export type LodyOperationOutputPreview = {
-  text: string;
   truncated?: true;
+  totalChars?: number;
+  omitted?: { from: number; to: number };
+  continue?: { sessionId: string; turnId: string; offset: number };
+  text: string;
   omittedBytes?: number;
 };
 

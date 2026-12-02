@@ -11,10 +11,7 @@ import {
 } from 'react';
 import { useAtomValue } from 'jotai';
 import type { LoroRepo } from 'loro-repo';
-import {
-  createLoroStreamsWebSocketAuth,
-  loroStreamsWebSocketAuthPoolKey,
-} from '@lody/shared';
+import { createLoroStreamsWebSocketAuth, loroStreamsWebSocketAuthPoolKey } from '@lody/shared';
 import type { PromptShortcutRuntime, ShortcutRuntimeSnapshot } from '@lody/shared/prompt-shortcuts';
 import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/access';
 import { usePlatform, usePlatformSession } from '@lody/platform/react';
@@ -116,6 +113,7 @@ export function PromptShortcutProvider({
   const localDataScope = workspaceRuntime?.localDataScope;
   const waitForContentAdmission = workspaceRuntime?.waitForContentAdmission;
   const workspaceGrantProvider = workspaceRuntime?.getWorkspaceStreamsGrant;
+  const workspaceWebSocketAuth = workspaceRuntime?.streamsWebSocketAuth;
   const shortcutRole = workspaceRuntime?.shortcutRole;
   const canWrite =
     useSyncExternalStore(
@@ -215,15 +213,28 @@ export function PromptShortcutProvider({
       )
         throw new Error('Shortcut identity changed');
     };
-    const webSocketAuth = workspaceGrantProvider
-      ? createLoroStreamsWebSocketAuth(async ({ reason }) =>
-          (
-            await workspaceGrantProvider({
-              forceRefresh: reason === 'unauthorized',
-            })
-          ).token
-        )
-      : undefined;
+    const webSocketAuth =
+      workspaceWebSocketAuth ??
+      (workspaceGrantProvider
+        ? createLoroStreamsWebSocketAuth(async ({ reason, previousToken }) => {
+            const identity = platform.identity.session.get();
+            if (
+              current.current.workspaceId !== workspaceId ||
+              current.current.userId !== userId ||
+              identity.status !== 'authenticated' ||
+              identity.user.id !== userId
+            )
+              throw new Error('Shortcut identity changed');
+            return (
+              await workspaceGrantProvider({
+                forceRefresh: reason === 'unauthorized',
+                ...(reason === 'unauthorized' && previousToken !== undefined
+                  ? { previousToken }
+                  : {}),
+              })
+            ).token;
+          })
+        : undefined);
     const opening = (async () => {
       await previousClose;
       if (encrypted) await waitForContentAdmission?.();
@@ -346,6 +357,7 @@ export function PromptShortcutProvider({
     streamsWebSocketEnabled,
     wsAuthPoolAccountId,
     workspaceGrantProvider,
+    workspaceWebSocketAuth,
     platform,
     generation,
     encrypted,

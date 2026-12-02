@@ -1133,4 +1133,168 @@ describe('local-project helpers', () => {
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
+
+  function commitFile(dir: string, file: string): string {
+    fs.writeFileSync(path.join(dir, file), `${file}\n`, 'utf8');
+    runGit(dir, ['add', file]);
+    runGit(dir, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      file,
+    ]);
+    return runGit(dir, ['rev-parse', 'HEAD']);
+  }
+
+  /** A shared remote, a teammate clone that pushes to it, and the user's project clone. */
+  function createProjectWithTeammate(baseDir: string): { projectDir: string; teammateDir: string } {
+    const remoteDir = path.join(baseDir, 'remote.git');
+    const seedDir = path.join(baseDir, 'seed');
+    buildBaseGitProjectTemplate(seedDir);
+    runGit(baseDir, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(seedDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(seedDir, ['push', 'origin', 'main']);
+    const teammateDir = path.join(baseDir, 'teammate');
+    const projectDir = path.join(baseDir, 'project');
+    runGit(baseDir, ['clone', remoteDir, teammateDir]);
+    runGit(baseDir, ['clone', remoteDir, projectDir]);
+    return { projectDir, teammateDir };
+  }
+
+  const refreshWorktreeBase = (projectDir: string, baseRef: string) =>
+    localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(projectDir, baseRef);
+  const sides = (branch: string) => ({
+    localRef: `refs/heads/${branch}`,
+    remoteRef: `refs/remotes/origin/${branch}`,
+  });
+
+  it(
+    'starts a fresh worktree from whichever of the local branch and its remote is newer',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      const localBefore = runGit(projectDir, ['rev-parse', 'refs/heads/main']);
+
+      // A teammate pushed: the remote is ahead and the user never fetched.
+      const pushed = commitFile(teammateDir, 'teammate-1.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/origin/main',
+        refresh: { kind: 'remote-ahead', ...sides('main'), behind: 1 },
+      });
+      expect(runGit(projectDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+      expect(runGit(projectDir, ['rev-parse', 'refs/heads/main'])).toBe(localBefore);
+      expect(runGit(projectDir, ['rev-parse', 'HEAD'])).toBe(localBefore);
+
+      // Local unpushed work on top of the remote: local is ahead.
+      runGit(projectDir, ['merge', '--ff-only', 'origin/main']);
+      commitFile(projectDir, 'local-1.txt');
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: { kind: 'local-ahead', ...sides('main'), ahead: 1 },
+      });
+
+      // Both sides moved: the local branch wins.
+      commitFile(teammateDir, 'teammate-2.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: { kind: 'diverged', ...sides('main'), ahead: 1, behind: 1 },
+      });
+
+      // A selected remote branch is used as chosen; left-out local commits are reported.
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/origin/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/origin/main',
+        refresh: { kind: 'local-unused', ...sides('main'), ahead: 1 },
+      });
+
+      // A local-only branch without an upstream has nothing to compare against.
+      runGit(projectDir, ['branch', 'topic']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/topic')).resolves.toEqual({
+        baseRef: 'refs/heads/topic',
+        refresh: { kind: 'no-upstream' },
+      });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'compares a branch pushed without an upstream against its same-named remote branch',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['branch', 'release']);
+      runGit(projectDir, ['push', 'origin', 'release']);
+      runGit(teammateDir, ['fetch', 'origin']);
+      runGit(teammateDir, ['checkout', 'release']);
+      commitFile(teammateDir, 'teammate-release.txt');
+      runGit(teammateDir, ['push', 'origin', 'release']);
+
+      const remoteAhead = {
+        baseRef: 'refs/remotes/origin/release',
+        refresh: { kind: 'remote-ahead', ...sides('release'), behind: 1 },
+      };
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/release')).resolves.toEqual(
+        remoteAhead
+      );
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/origin/release')).resolves.toEqual(
+        remoteAhead
+      );
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'never moves a user branch even when the configured refspec maps onto local branches',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['checkout', '-b', 'release', '--track', 'origin/main']);
+      const unpushed = commitFile(projectDir, 'unpushed.txt');
+      runGit(projectDir, ['checkout', 'main']);
+      runGit(projectDir, [
+        'config',
+        '--add',
+        'remote.origin.fetch',
+        '+refs/heads/main:refs/heads/release',
+      ]);
+      commitFile(teammateDir, 'teammate-main.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/release')).resolves.toMatchObject({
+        baseRef: 'refs/heads/release',
+        refresh: { kind: 'diverged', ahead: 1, behind: 1 },
+      });
+      expect(runGit(projectDir, ['rev-parse', 'refs/heads/release'])).toBe(unpushed);
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'keeps the selected base when the remote cannot be fetched or no longer exists',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['remote', 'set-url', 'origin', path.join(tempDir, 'missing.git')]);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: {
+          kind: 'fetch-failed',
+          remoteRef: 'refs/remotes/origin/main',
+          reason: 'git-error',
+        },
+      });
+
+      // A tracking ref left behind by a removed remote is still cut from, as before.
+      runGit(projectDir, ['update-ref', 'refs/remotes/gone/main', 'HEAD']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/gone/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/gone/main',
+        refresh: { kind: 'no-upstream' },
+      });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
 });

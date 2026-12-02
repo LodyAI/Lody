@@ -33,6 +33,7 @@ import {
   LodyOperationStoreError,
   runWithOperationStoreBusyRetry,
 } from './operation-store';
+import { previewOutput } from './output-preview';
 
 const queuedResults = (store: LodyOperationStore, workspaceId: WorkspaceId) =>
   (store as unknown as { db: Database.Database }).db
@@ -1362,6 +1363,54 @@ describe('LodyOperationStore', () => {
       );
       expect(item.output).toMatchObject({ truncated: true });
       expect(item.output.text).not.toContain('�');
+    } finally {
+      store.close();
+    }
+  });
+  it('re-bounds output previews for the completion limit and keeps their omitted ranges exact', async () => {
+    const store = await makeStore();
+    try {
+      store.accept(baseInput());
+      const outputs = Array.from({ length: 12 }, (_, index) =>
+        Array.from({ length: 1_500 }, (_, line) => `item ${index} line ${line} 🚀`).join('\n')
+      );
+      const finished = store.finish('requester-1' as SessionId, 'review-round-1', {
+        type: 'result',
+        value: {
+          items: outputs.map((text, index) => ({
+            status: 'succeeded' as const,
+            target: { sessionId: `target-${index}` as SessionId, userTurnId: `turn-${index}` },
+            assistantTurnId: `assistant:turn-${index}`,
+            output: previewOutput(text, 8 * 1024, {
+              sessionId: `target-${index}`,
+              turnId: `assistant:turn-${index}`,
+            }),
+          })),
+        },
+      });
+      expect(Buffer.byteLength(JSON.stringify(finished.completion), 'utf8')).toBeLessThanOrEqual(
+        LODY_OPERATION_COMPLETION_MAX_BYTES
+      );
+      if (finished.completion?.type !== 'result') throw new Error('expected result');
+      expect(finished.completion.truncation).toMatchObject({ truncated: true });
+      finished.completion.value.items.forEach((item, index) => {
+        if (item.status !== 'succeeded' || !item.output?.omitted)
+          throw new Error('expected preview');
+        const original = Array.from(outputs[index] ?? '');
+        const { from, to } = item.output.omitted;
+        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(8 * 1024);
+        expect(item.output).toMatchObject({
+          totalChars: original.length,
+          continue: {
+            sessionId: `target-${index}`,
+            turnId: `assistant:turn-${index}`,
+            offset: from,
+          },
+        });
+        expect(item.output.text).toBe(
+          `${original.slice(0, from).join('')}\n…\n${original.slice(to).join('')}`
+        );
+      });
     } finally {
       store.close();
     }

@@ -63,6 +63,7 @@ export type EphemeralRoomStartArgs = {
   bucketId?: string;
   baseUrl: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   auth: EphemeralRoomAuthCallback;
   /** Hosted shard topology (bare host suffix) injected at runtime; absent for unsharded gateways. */
   shardHostSuffix?: string;
@@ -155,7 +156,8 @@ export abstract class EphemeralRoomTransport<
       ...loroStreamsWebSocketOptions(
         args.webSocketEnabled === true,
         args.baseUrl,
-        this.options.authPoolKey ?? this.options.workspaceId
+        this.options.authPoolKey ?? this.options.workspaceId,
+        args.webSocketAuth
       ),
     });
     this.store = store;

@@ -236,7 +236,16 @@ const styles = stylex.create({
     gap: space[2],
     marginTop: space[3],
   },
+  updateNested: { marginTop: 0 },
   updateText: { minWidth: 0 },
+  updateActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    marginInlineStart: 'auto',
+  },
   updateTitle: { fontSize: uiText.footnoteSize, color: colors.label },
   updateVersion: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   body: { flexGrow: 1, minHeight: 0, overflowY: 'auto' },
@@ -872,7 +881,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               </div>
             ) : null}
             {updateVisible && daemonUpdate ? (
-              <div {...stylex.props(surface.formBlock, styles.update)}>
+              <div {...stylex.props(surface.formBlock, styles.update, styles.updateNested)}>
                 <div {...stylex.props(styles.updateText)}>
                   <div {...stylex.props(styles.updateTitle)}>
                     {t('settings.agent.machineLifecycle.updateAvailable', 'Update available')}
@@ -888,29 +897,46 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                     )}
                   </div>
                 </div>
-                <Button
-                  size="small"
-                  disabled={restartingDaemon || upgradingDaemon}
-                  onClick={() => void handleUpgradeDaemon()}
-                >
-                  {upgradingDaemon ? (
-                    <Spinner size="small" />
-                  ) : (
-                    <Download {...stylex.props(styles.icon14)} />
-                  )}
-                  {t('settings.agent.machineLifecycle.upgradeAfterIdleButton', 'Update when idle')}
-                </Button>
-                <Button
-                  size="small"
-                  variant="ghost"
-                  disabled={restartingDaemon || upgradingDaemon}
-                  onClick={() => void handleUpgradeDaemon('immediate')}
-                >
-                  {t(
-                    'settings.agent.machineLifecycle.upgradeImmediatelyButton',
-                    'Update now (interrupt conversations)'
-                  )}
-                </Button>
+                <div {...stylex.props(styles.updateActions)}>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      render={
+                        <Button
+                          size="small"
+                          variant="secondary"
+                          disabled={restartingDaemon || upgradingDaemon}
+                          onClick={() => void handleUpgradeDaemon('immediate')}
+                        >
+                          {t(
+                            'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                            'Update now'
+                          )}
+                        </Button>
+                      }
+                    />
+                    <Tooltip.Content>
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                        'Interrupts running conversations'
+                      )}
+                    </Tooltip.Content>
+                  </Tooltip.Root>
+                  <Button
+                    size="small"
+                    disabled={restartingDaemon || upgradingDaemon}
+                    onClick={() => void handleUpgradeDaemon()}
+                  >
+                    {upgradingDaemon ? (
+                      <Spinner size="small" />
+                    ) : (
+                      <Download {...stylex.props(styles.icon14)} />
+                    )}
+                    {t(
+                      'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                      'Update when idle'
+                    )}
+                  </Button>
+                </div>
               </div>
             ) : null}
 
@@ -1443,32 +1469,46 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                       )}
                     </div>
                   </div>
-                  <Button
-                    size="small"
-                    disabled={restartingDaemon || upgradingDaemon}
-                    onClick={() => void handleUpgradeDaemon()}
-                  >
-                    {upgradingDaemon ? (
-                      <Spinner size="small" />
-                    ) : (
-                      <Download {...stylex.props(styles.icon14)} />
-                    )}
-                    {t(
-                      'settings.agent.machineLifecycle.upgradeAfterIdleButton',
-                      'Update when idle'
-                    )}
-                  </Button>
-                  <Button
-                    size="small"
-                    variant="ghost"
-                    disabled={restartingDaemon || upgradingDaemon}
-                    onClick={() => void handleUpgradeDaemon('immediate')}
-                  >
-                    {t(
-                      'settings.agent.machineLifecycle.upgradeImmediatelyButton',
-                      'Update now (interrupt conversations)'
-                    )}
-                  </Button>
+                  <div {...stylex.props(styles.updateActions)}>
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <Button
+                            size="small"
+                            variant="secondary"
+                            disabled={restartingDaemon || upgradingDaemon}
+                            onClick={() => void handleUpgradeDaemon('immediate')}
+                          >
+                            {t(
+                              'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                              'Update now'
+                            )}
+                          </Button>
+                        }
+                      />
+                      <Tooltip.Content>
+                        {t(
+                          'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                          'Interrupts running conversations'
+                        )}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                    <Button
+                      size="small"
+                      disabled={restartingDaemon || upgradingDaemon}
+                      onClick={() => void handleUpgradeDaemon()}
+                    >
+                      {upgradingDaemon ? (
+                        <Spinner size="small" />
+                      ) : (
+                        <Download {...stylex.props(styles.icon14)} />
+                      )}
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                        'Update when idle'
+                      )}
+                    </Button>
+                  </div>
                 </div>
               )}
             </header>

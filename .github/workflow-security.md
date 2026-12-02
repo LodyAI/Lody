@@ -21,12 +21,16 @@ apply; read this file before changing a workflow.
 
 ## Darwin coverage
 
-`macos-product-tests.yml` preserves full Darwin product coverage on hosted ARM64 macOS
-for each main SHA. Keep read-only permissions, no production credentials, adapter
-preparation before tests, and non-canceling concurrency per SHA. Manual runs cannot
-replace main-push evidence. This workflow does not run on pull requests; Darwin-only
-failures are detected after merge by the full product suite, which includes CLI
-and Electron release/packaging tests. Main-push coverage remains non-canceling.
+`macos-product-tests.yml` preserves full Darwin product coverage on hosted ARM64 macOS,
+including the iroh native module, once a day on the latest main. Keep read-only
+permissions, no production credentials, adapter preparation before tests, and
+non-canceling concurrency. Neither pull requests nor main pushes start macOS jobs:
+per-push runs saturated the shared macOS pool and starved the release gate's iOS
+jobs. Darwin-only failures are detected within a day by the full product suite,
+which includes CLI and Electron release/packaging tests. The release gate's own
+macOS jobs remain the evidence for each published candidate. The
+[release gate stability note](../.agents/notes/implemented/process/2026-12-02-release-gate-stability.md)
+records the failure evidence and the alternatives considered.
 
 ## Merge admission
 
@@ -84,6 +88,8 @@ explains why the build is not reproduced from public configuration.
 - Preserve non-canceling release locks, same-run immutable retry artifacts, reserved
   Nightly versions, immutable-object conflict checks and assets-before-feed ordering.
   Every client publisher waits for public SEA installation checks for its exact version.
+- `release-runner-retry.yml` checks out only the default branch, holds `actions: write`
+  and no release secret, and reruns only runs whose failed jobs never reached a runner.
 - Private and public publishers must never write the same channel concurrently.
   Cutover disables the private writer first; rollback disables the public writer first.
 

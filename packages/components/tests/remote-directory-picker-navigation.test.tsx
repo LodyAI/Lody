@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalProjectId, MachineId } from '@lody/shared';
 
 import {
+  getBrowseParentPath,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerController,
   type RemoteDirectoryPickerMachine,
@@ -43,7 +44,7 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     canAddProjects: true,
     supportsCreateDirectory: true,
   };
-  function setup(overrides: Partial<RemoteDirectoryOps> = {}) {
+  function setup(overrides: Partial<RemoteDirectoryOps> = {}, initialPath?: string) {
     const created: string[] = [];
     const added: string[] = [];
     const onAdded = vi.fn();
@@ -87,6 +88,7 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
       controller = useRemoteDirectoryPicker({
         machines,
         initialMachineId: machineId,
+        initialPath,
         ops,
         onAdded,
         onClose,
@@ -282,5 +284,67 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     expect(browseDir).toHaveBeenLastCalledWith(machineId, { absolutePath: registeredPath });
     expect(controller?.current?.path).toBe(registeredPath);
     expect(onClose).not.toHaveBeenCalled();
+  });
+  const windowsRoots: RemoteDirectoryOps['listRoots'] = async () => ({
+    ok: true,
+    value: {
+      platform: 'win32',
+      pathSeparator: '\\',
+      homeDir: 'C:\\Users\\OranL',
+      drives: ['C:\\', 'N:\\'],
+    },
+  });
+
+  it('asks a second time before adding the home folder, but adds a project folder at once', async () => {
+    const h = setup({ listRoots: windowsRoots });
+    await h.render();
+    expect(controller!.current?.path).toBe('C:\\Users\\OranL');
+    expect(controller!.isHomeFolder).toBe(true);
+
+    await act(async () => controller!.addCurrentFolder());
+    expect(h.added).toEqual([]);
+    expect(controller!.homeFolderConfirmPending).toBe(true);
+
+    await act(async () => controller!.navigate('N:\\sync\\Projects'));
+    await act(async () => controller!.navigate('c:\\users\\oranl\\'));
+    expect(controller!.isHomeFolder).toBe(true);
+    expect(controller!.homeFolderConfirmPending).toBe(false);
+    await act(async () => controller!.addCurrentFolder());
+    expect(h.added).toEqual([]);
+    await act(async () => controller!.addCurrentFolder());
+    expect(h.added).toEqual(['c:\\users\\oranl\\']);
+
+    const other = setup({ listRoots: windowsRoots });
+    await other.render();
+    await act(async () => controller!.navigate('N:\\sync\\Projects\\thesis'));
+    expect(controller!.isHomeFolder).toBe(false);
+    await act(async () => controller!.addCurrentFolder());
+    expect(other.added).toEqual(['N:\\sync\\Projects\\thesis']);
+  });
+
+  it('opens beside an existing folder and falls back to home when that folder is unreadable', async () => {
+    const start = getBrowseParentPath('N:\\sync\\Projects\\thesis');
+    expect(start).toBe('N:\\sync\\Projects');
+    expect(getBrowseParentPath('C:\\Users')).toBe('C:\\');
+
+    const opened = setup({ listRoots: windowsRoots }, start);
+    await opened.render();
+    expect(controller!.current?.path).toBe('N:\\sync\\Projects');
+    expect(controller!.status).toBe('ready');
+
+    const browse = opened.ops.browseDir;
+    const missing = setup(
+      {
+        listRoots: windowsRoots,
+        browseDir: async (id, args) =>
+          args.absolutePath === 'N:\\gone'
+            ? { ok: false, errorCode: 'path_invalid', message: 'Not found' }
+            : browse(id, args),
+      },
+      'N:\\gone'
+    );
+    await missing.render();
+    expect(controller!.current?.path).toBe('C:\\Users\\OranL');
+    expect(controller!.status).toBe('ready');
   });
 });

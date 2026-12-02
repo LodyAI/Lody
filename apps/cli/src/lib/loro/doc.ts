@@ -91,6 +91,7 @@ import {
   isSensitiveAcpConfigOptionId,
   BuiltinRuntimeOverridesSchema,
   CustomAcpLaunchSpecSchema,
+  createLoroStreamsWebSocketAuth,
 } from '@lody/shared';
 import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
 import { getProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
@@ -1024,7 +1025,7 @@ export class LoroDocumentManager {
     const documentRemoteCursorStore = createDocumentRemoteCursorStore(
       cliSqliteRepoStore,
       options.documentCursorScope ?? 'process',
-      options.encryptedWorkspace?.bucketId()
+      options.encryptedWorkspace ? () => options.encryptedWorkspace?.bucketId() : undefined
     );
     let repo: LoroRepo | null = null;
     let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
@@ -1257,7 +1258,7 @@ export class LoroDocumentManager {
         store: createSqliteRepoMaintenanceStore(
           this.sqliteRepoStore,
           options.documentCursorScope,
-          this.encryptedWorkspace?.bucketId()
+          this.encryptedWorkspace ? () => this.encryptedWorkspace?.bucketId() : undefined
         ),
         logger: this.logger,
         isDocActive: (docId) => {
@@ -1325,10 +1326,14 @@ export class LoroDocumentManager {
     );
     this.remoteStreamsTokens = streamsTokens;
     if (this.encryptedWorkspace) await streamsTokens.legacy.getToken();
+    const encryptedBucketId = this.encryptedWorkspace?.bucketId();
     const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
       undefined,
       process.env.LODY_LORO_STREAMS_WS_ENABLED
     );
+    const sharedWebSocketAuth = streamsWebSocketEnabled
+      ? createLoroStreamsWebSocketAuth(streamsTokens.legacy.createAuthCallback())
+      : undefined;
     const streamsTransport = await createCliStreamsTransport({
       incompleteRecoveryScope: this.incompleteRecoveryScope,
       incompleteRecoveryStore: createCliIncompleteRecoveryStore(
@@ -1338,9 +1343,10 @@ export class LoroDocumentManager {
           : 'shared-durable'
       ),
       content: this.encryptedWorkspace?.content ?? { mode: 'plaintext' },
-      bucketId: this.encryptedWorkspace?.bucketId(),
+      bucketId: encryptedBucketId,
       workspaceId: this.workspaceId,
       webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWebSocketAuth,
       tokenProvider: streamsTokens.legacy,
       repo: this.repo,
       documentRemoteCursorStore: this.documentRemoteCursorStore,
@@ -1385,7 +1391,10 @@ export class LoroDocumentManager {
           auth: streamsTokens.native.createAuthCallback(),
           shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
           webSocketEnabled: streamsWebSocketEnabled,
-          ...(this.encryptedWorkspace ? { bucketId: this.encryptedWorkspace.bucketId() } : {}),
+          webSocketAuth: sharedWebSocketAuth,
+          ...(this.encryptedWorkspace
+            ? { bucketId: encryptedBucketId, requireExplicitBucketId: true }
+            : {}),
         });
         if (this.encryptedWorkspace) {
           // Liveness failure remains unknown and cannot roll back protected document sync.
@@ -1401,12 +1410,14 @@ export class LoroDocumentManager {
             auth: streamsTransport.tokenProvider.createAuthCallback(),
             shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
             webSocketEnabled: streamsWebSocketEnabled,
+            webSocketAuth: sharedWebSocketAuth,
           });
           this.machineMonitorRuntime?.attachStreams({
             streamsBaseUrl: streamsTransport.gatewayBaseUrl,
             auth: streamsTransport.tokenProvider.createAuthCallback(),
             shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
             webSocketEnabled: streamsWebSocketEnabled,
+            webSocketAuth: sharedWebSocketAuth,
           });
         }
       }

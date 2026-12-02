@@ -1684,7 +1684,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await flushPromises();
 
     const crdtOpts = mocks.streamsTransportConstructors.mock.calls[0]?.[0] as {
-      webSocket?: { enabled: true; url: string; authPoolKey: string };
+      webSocket?: { enabled: true; url: string; authPoolKey: string; auth?: unknown };
     };
     const rpcOpts = vi.mocked(createLoroStreamsJsonStreamClient).mock.calls[0]?.[0] as {
       webSocket?: {
@@ -1702,12 +1702,13 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       enabled: true,
       url: expect.any(String),
       authPoolKey: 'workspace-ws-pool:account-a',
+      auth: runtime.streamsWebSocketAuth,
     });
     expect(rpcOpts.webSocket).toEqual({
       enabled: true,
       url: crdtOpts.webSocket?.url,
       authPoolKey: 'workspace-ws-pool:account-a',
-      auth: expect.any(Function),
+      auth: runtime.streamsWebSocketAuth,
     });
 
     await rpcOpts.webSocket!.auth!({ reason: 'reauth', previousToken: 'stale-token' });

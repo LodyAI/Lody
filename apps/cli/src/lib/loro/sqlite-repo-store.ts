@@ -298,7 +298,7 @@ const decodeAutoVacuum = (value: number): SqliteRepoSpaceStats['autoVacuum'] =>
 export const createSqliteRepoMaintenanceStore = (
   store: CliSqliteRepoStore,
   _scope: 'shared-durable',
-  bucketId = LORO_STREAMS_BUCKET_ID
+  bucketId: string | (() => string | undefined) = LORO_STREAMS_BUCKET_ID
 ): SqliteRepoMaintenanceStore => {
   const openDb = (): Database.Database | null => {
     const db = getSqliteRepoDatabase(store);
@@ -359,8 +359,16 @@ export const createSqliteRepoMaintenanceStore = (
       const cursorUrls = new Set<string>(
         (await store.storageAdapter.docCursorIndex?.load(docId)) ?? []
       );
-      for (const url of findDocumentRemoteCursorUrls(db, store.workspaceId, docId, bucketId)) {
-        cursorUrls.add(url);
+      const resolvedBucketId = typeof bucketId === 'function' ? bucketId() : bucketId;
+      if (resolvedBucketId) {
+        for (const url of findDocumentRemoteCursorUrls(
+          db,
+          store.workspaceId,
+          docId,
+          resolvedBucketId
+        )) {
+          cursorUrls.add(url);
+        }
       }
       for (const url of cursorUrls) {
         await store.sharedDocumentRemoteCursorStore.delete?.(url);
@@ -403,20 +411,24 @@ export const createSqliteRepoMaintenanceStore = (
 export const createDocumentRemoteCursorStore = (
   store: CliSqliteRepoStore,
   scope: DocumentCursorScope,
-  bucketId = LORO_STREAMS_BUCKET_ID
+  bucketId: string | (() => string | undefined) = LORO_STREAMS_BUCKET_ID
 ): RemoteCursorStore => {
   if (scope === 'shared-durable') return store.sharedDocumentRemoteCursorStore;
   return new ProcessDocumentRemoteCursorStore(
     store.sqliteStore.createProcessDocumentCursorStore({
       // Older Lody writers did not populate docCursorIndex. Resolve only this
       // workspace/document/bucket's existing URLs inside the capture transaction.
-      documentStreamUrls: (docId) =>
-        findDocumentRemoteCursorUrls(
-          getSqliteRepoDatabase(store),
-          store.workspaceId,
-          docId,
-          bucketId
-        ),
+      documentStreamUrls: (docId) => {
+        const resolvedBucketId = typeof bucketId === 'function' ? bucketId() : bucketId;
+        return resolvedBucketId
+          ? findDocumentRemoteCursorUrls(
+              getSqliteRepoDatabase(store),
+              store.workspaceId,
+              docId,
+              resolvedBucketId
+            )
+          : [];
+      },
       resolveStreamUrlAliases: getLoroStreamsRemoteCursorUrlAliases,
     })
   );

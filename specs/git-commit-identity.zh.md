@@ -5,45 +5,63 @@ Translation: current
 
 [English](git-commit-identity.md)
 
-Lody 每轮依据请求者的批准和机器所有权选择 host Session 的 Git identity，而不是 workspace
-成员数或共享状态。优先级为：
+Lody 每轮依据请求者在当前工作区的个人配置和机器所有权选择 host Session 的 Git commit 身份。
+Git commit 身份与 GitHub 的「Act as you」完全解耦：后者仅控制 GitHub API 操作
+（PR、评论、合并和推送凭据），不再决定 commit 的 author/committer。
 
-1. 由机器 owner 发起的轮次，session workdir 所在仓库自身配置的身份（仓库或 worktree 配置）；
-2. 请求者本人的 Lody/GitHub 身份，仅当该请求者批准了 "Act as you"；
-3. 由机器 owner 发起的轮次，Git 自身在 session workdir 中解析出的其他身份；
-4. 中性的 `LodyAI <agent@lody.ai>` 身份。
+工作区里的每位成员都可以在 Workspace Flock 中保存自己独立的 Git commit 身份配置
+（Key 为 `['gitId', userId]`，通过 Loro Streams 在纯本地、云端明文和 E2EE 加密工作区中同步）：
 
-仓库身份是 owner 针对该项目最具体的选择，因此也优先于 owner 自己的 "Act as you" 批准。
+- **身份模式（`mode`）**：
+  - `auto`（默认）：优先使用请求者已关联的 GitHub 匿名提交邮箱 `<id>+<login>@users.noreply.github.com`（降低暴露私人邮箱及触发 GitHub `GH007` 推送被拒的风险），未关联 GitHub 时再回退到 Lody 账户姓名与邮箱；
+  - `github_noreply`：严格使用请求者的 GitHub 匿名提交邮箱 `<id>+<login>@users.noreply.github.com`（未关联 GitHub 时绝不回退到真实账户邮箱）；
+  - `account`：使用请求者在 Lody 绑定的姓名与邮箱（仅当账户邮箱缺失或为占位邮箱时，回退到已关联 GitHub 的 noreply 邮箱）；
+  - `custom`：成员自行指定的 Git 姓名与邮箱。
+- **在我的机器上覆盖 Git 配置（`overrideMyMachine`，默认 `false`）**：控制在请求者本人拥有的机器上，是否用上述 Lody 身份覆盖本机 Git 配置。
 
-只有 Lody 已经确定身份时（已批准的请求者、LodyAI，或下文所述的替换），才会把它导出为
-Git author 与 committer 环境变量。这些变量会覆盖所有 Git 配置层级，因此除此之外 owner
-自己的配置交给 Git 处理：仓库与 worktree 配置、条件 include、用户级配置和 daemon 环境，
-都和直接运行 `git commit` 时一样生效。例外是 Lody 管理的共享 GitHub clone 的仓库配置：
-agent 可以写入它，且该仓库的所有 Session 共享它，所以来自它的身份会被替换为 owner 的
-用户级身份，或 LodyAI。
+解析优先级：
 
-其他 workspace 成员发起的轮次绝不读取或回退到机器 Git identity。未批准时使用 LodyAI，
-请求者的账户邮箱不会进入 commit。owner 的派发资料是占位身份，因此已批准的 owner 轮次会
-进行一次有界的账户查询；失败时本轮保留 owner 的本地身份。
+- **在请求者自己的机器上**（`requesterUserId === machineOwnerUserId`）：
+  - 当 `overrideMyMachine` 为 `false`（默认）：
+    1. session workdir 所在仓库/worktree 自身的 Git 配置（排除 `<data dir>/repos/<repoId>/bare.git` 下 Lody 托管的共享裸仓库，避免被 agent 写入污染）；
+    2. 本机其他原生 Git 配置（进程环境变量、`~/.gitconfig` / XDG 用户级配置、`includeIf` 条件包含）；
+    3. 请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户）；
+    4. 中性的 `LodyAI <agent@lody.ai>` 兜底。
+  - 当 `overrideMyMachine` 为 `true`（始终覆盖）：
+    1. 直接导出请求者配置的 Lody 身份（通过环境变量同时覆盖本机全局与仓库级 Git 配置）；
+    2. 仅当所选 Lody 身份不可用时，回退到本机原生 Git 配置，再回退到 `LodyAI <agent@lody.ai>`。
+- **在他人或团队共享机器上**（`requesterUserId !== machineOwnerUserId`）：
+  - 绝不读取或继承目标机器上预置的任何 Git 身份。
+  - 始终导出请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户），不可用时回退到 `LodyAI <agent@lody.ai>`。
 
-云端用户资料查询最多等待 60 秒。失败或超时后，本轮使用占位身份，并最终回退为中性
-Git 身份；下一次查询可以重试。晚到的结果不得覆盖更新的缓存。机器授权和 GitHub 凭据
-仍是独立检查，不会因资料查询兜底而跳过。
+只有 Lody 明确决定要接管身份时（覆盖、回退、非机器主人轮次，或替换共享裸仓库中不可信的仓库级配置），
+才会导出 `GIT_AUTHOR_*` 与 `GIT_COMMITTER_*` 环境变量；其余情况下交给 Git 原生解析，
+确保仓库配置、worktree 配置、`includeIf` 和用户级配置与直接执行 `git commit` 一致。
 
-缺失邮箱占位符不是可用身份。GitHub 鉴权仍是独立的、绑定请求者的决策，不会改变 commit
-对象中的 author 或 committer。
+**信任边界**：WorkspaceFlock 是同一工作区内已认证成员共享的 CRDT 文档（与工作区 MCP 服务器、
+Agent Role 和会话历史沿用同一同工作区成员互信模型）。客户端仅写入当前登录用户自己的
+`['gitId', userId]` 行，读取端对解码结果做严格校验与清洗（格式错误或不完整的 `custom` 行一律
+丢弃并退回默认）。WorkspaceFlock 内部不额外做按写入者粒度的行级加密 ACL，写入权限以工作区
+成员身份为边界（E2EE 工作区在加密工作区层验证成员身份）。
 
-切换请求者或 Git identity 不得触发 ACP 进程或 sandbox 重启。
-新身份会更新 host Session 配置，供此后经该配置启动的命令使用。已运行 ACP 仍持有启动时的
-环境，其自行启动的 Git 命令可能继续使用旧身份。无重启的身份传播尚未实现。
+WorkspaceFlock 偏好读取和按需云端账户资料查询各自限时 3 秒，确保存储或网络抖动绝不阻塞对话。
+当机器主人未开启覆盖且本机已具备可用 Git 身份，或 `mode` 为 `custom` 时，跳过云端账户查询；
+确需查询时配合 5 分钟 TTL 缓存与失败复用旧缓存（stale-while-error）。纯本地模式下会过滤占位邮箱
+`local@lody.local` 且不发起任何云端请求。
+
+用户可在 **设置 → 偏好设置 → Git 提交身份** 或通过 `lody git-identity show|set|reset` 配置。
+切换请求者或修改配置不会重启运行中的 ACP 进程或 sandbox；更改对新启动的会话或重启后的 Agent 生效。
 
 ## 证据
 
-身份选择实现在 `apps/cli/src/session/git-identity.ts`。初次创建 session 时，
-`apps/cli/src/session/session-manager.ts` 应用所有权策略；后续轮次由
-`apps/cli/src/session/session-execution-service.ts` 重新应用。
-
-本 draft 记录请求者已确认的策略；批准优先级和 owner 原生配置的理由见
-[原生身份说明](../.agents/notes/implemented/bug-fix/2026-11-16-native-owner-git-identity.zh.md)。有界查询的验证情况记录于
-[实现说明](../.agents/notes/implemented/bug-fix/2026-09-16-bounded-session-user-identity.zh.md)；
-已部署客户端的验收仍未验证。
+- 共享 Schema 与紧凑 WorkspaceFlock 行（`['gitId', userId]`）：
+  `packages/shared/src/git-commit-identity.ts`、`packages/shared/src/workspace-flock.ts`
+- 主机身份解析与有界查询：
+  `apps/cli/src/session/git-identity.ts`、`apps/cli/src/session/git-identity-policy.ts`、
+  `apps/cli/src/session/session-manager.ts`、`apps/cli/src/session/session-execution-service.ts`、
+  `apps/cli/src/lib/workspace-git-identity-store.ts`
+- CLI 与设置 UI：
+  `apps/cli/src/commands/git-identity.ts`、
+  `packages/components/src/components/settings/git-commit-identity-setting.tsx`
+- 原生探测与共享裸仓库隔离背景：
+  [原生身份说明](../.agents/notes/implemented/bug-fix/2026-11-16-native-owner-git-identity.zh.md)

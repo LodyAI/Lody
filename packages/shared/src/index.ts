@@ -212,6 +212,7 @@ export * from './message-author';
 export * from './magpie-import';
 
 export * from './workspace-project';
+export * from './git-commit-identity';
 
 export * from './project-path';
 

@@ -3442,9 +3442,89 @@ async function resolveAgentConfigForCreate(args: {
   if (defaultConfig) {
     return defaultConfig;
   }
-  throw new Error(
-    `Multiple agent configs are available on machine ${args.machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+  throw new AgentConfigAmbiguousError(
+    args.machineId,
+    configs,
+    rankAgentConfigCandidates(
+      configs,
+      args.machineId,
+      await listSessionMetasForWorkspace(args.manager).catch(() => [])
+    )
   );
+}
+
+/** One ambiguous candidate with what tells it apart from same-named configs. */
+export type AgentConfigCandidate = {
+  id: string;
+  name: string;
+  description?: string;
+  brand?: string;
+  model?: string;
+  /** Last message of a Session on this machine where this config produced a reply. */
+  lastRanAt?: string;
+};
+
+const AGENT_CONFIG_DESCRIPTION_CHARS = 80;
+
+/**
+ * Candidates most recently run on the machine first: a Session there whose assistant
+ * replied (`lastModel` set) shows the config was launchable, unlike a configured but
+ * signed-out one. Unused configs follow in name order.
+ */
+export function rankAgentConfigCandidates(
+  configs: readonly AgentConfigMeta[],
+  machineId: MachineId,
+  sessions: readonly SessionMeta[]
+): AgentConfigCandidate[] {
+  const latest = new Map<string, SessionMeta>();
+  for (const session of sessions) {
+    if (session.machineId !== machineId || !session.agentConfigId || !session.lastModel) continue;
+    const known = latest.get(session.agentConfigId);
+    if (!known || (session.lastMessageAt ?? 0) > (known.lastMessageAt ?? 0))
+      latest.set(session.agentConfigId, session);
+  }
+  return configs
+    .map((config) => {
+      const session = latest.get(config.id);
+      const description = config.description?.trim();
+      const model =
+        session?.lastModel?.name ?? session?.lastModel?.modelId ?? config.sessionDefaults?.modelId;
+      return {
+        ranAt: session?.lastMessageAt ?? 0,
+        candidate: {
+          id: config.id,
+          name: config.name,
+          ...(description
+            ? {
+                description: Array.from(description)
+                  .slice(0, AGENT_CONFIG_DESCRIPTION_CHARS)
+                  .join(''),
+              }
+            : {}),
+          ...(config.brandId ? { brand: config.brandId } : {}),
+          ...(model ? { model } : {}),
+          ...(session?.lastMessageAt
+            ? { lastRanAt: new Date(session.lastMessageAt).toISOString() }
+            : {}),
+        },
+      };
+    })
+    .sort((left, right) => right.ranAt - left.ranAt)
+    .map(({ candidate }) => candidate);
+}
+
+/** Several configs fit and none was chosen; never resolved by guessing. */
+export class AgentConfigAmbiguousError extends Error {
+  constructor(
+    readonly machineId: MachineId,
+    configs: AgentConfigMeta[],
+    readonly candidates: readonly AgentConfigCandidate[]
+  ) {
+    super(
+      `Multiple agent configs are available on machine ${machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+    );
+    this.name = 'AgentConfigAmbiguousError';
+  }
 }
 
 async function assertGitHubRepoAccess(args: {

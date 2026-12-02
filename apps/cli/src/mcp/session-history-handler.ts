@@ -1,6 +1,8 @@
 import { describeChatFailure, readChatFailureNotice } from '@lody/shared';
 import { pageVisibleTranscript, type SessionHistoryReader } from '@lody/shared/session-data';
 import { isVisibleTranscriptTurn, toSessionTranscriptEntry } from '@/commands/session';
+import { LodyOperationStoreError } from '@/orchestration/operation-store';
+import { assistantOutputText } from '@/orchestration/coordinator-model';
 import {
   buildSessionHistoryPage,
   parseSessionHistoryCursor,
@@ -24,6 +26,36 @@ export type SessionHistoryReadFilters = {
   since?: string;
   /** Per-entry character cap; longer text is truncated, never dropped. */
   maxChars?: number;
+  /** Return each entry's complete author record instead of the compact one. */
+  verbose?: boolean;
+};
+
+/**
+ * Who wrote an entry, without routing and configuration fields: kind, name, Role and
+ * model name. An author from another Session keeps its Session and Turn, which name
+ * the source an agent-origin input came from.
+ */
+export const compactHistoryAuthor = (author: unknown, sessionId: string): unknown => {
+  if (typeof author !== 'object' || author === null) return author;
+  const record = author as Record<string, unknown>;
+  const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+  const nested = (value: unknown, key: string) =>
+    typeof value === 'object' && value !== null
+      ? text((value as Record<string, unknown>)[key])
+      : undefined;
+  const name = text(record.name);
+  const role = nested(record.role, 'name');
+  const model = nested(record.model, 'name') ?? nested(record.model, 'id');
+  const source = text(record.sessionId);
+  return {
+    kind: record.kind,
+    ...(name ? { name } : {}),
+    ...(role ? { role } : {}),
+    ...(model ? { model } : {}),
+    ...(source && source !== sessionId
+      ? { sessionId: source, ...(text(record.turnId) ? { turnId: record.turnId } : {}) }
+      : {}),
+  };
 };
 
 const capEntryText = (entry: SessionHistoryPageEntry, maxChars: number | undefined) => {
@@ -111,7 +143,13 @@ export async function buildSessionHistoryForReader(
       turn.role === 'assistant' && turn.userTurnId
         ? failedTurns.get(turn.userTurnId)
         : failedTurns.get(turn.id);
-    return failure ? { ...entry, isError: true as const, errorReason: failure.reason } : entry;
+    const authored =
+      params.verbose || !('author' in entry)
+        ? entry
+        : { ...entry, author: compactHistoryAuthor(entry.author, params.sessionId) };
+    return failure
+      ? { ...authored, isError: true as const, errorReason: failure.reason }
+      : authored;
   });
   return buildSessionHistoryPage({
     sessionId: params.sessionId,
@@ -120,4 +158,79 @@ export async function buildSessionHistoryForReader(
     maxBytes: params.maxBytes,
     ...(forward ? { forward: { nextPosition: Number(page.nextCursor ?? position) } } : {}),
   });
+}
+
+/** Characters one by-turn read returns unless `maxChars` asks for another amount. */
+export const DEFAULT_TURN_READ_CHARS = 8_000;
+
+export type SessionHistoryTurnRead = {
+  sessionId: string;
+  item: Record<string, unknown>;
+};
+
+/**
+ * One entry's text from `offset`, for continuing an Operation output preview or a
+ * truncated entry. An assistant entry pages every visible text item joined, the text
+ * an output preview was cut from; other entries page their transcript text. Offsets
+ * count Unicode code points, and the reply stays within `maxBytes`.
+ */
+export async function readSessionHistoryTurn(params: {
+  sessionId: string;
+  history: SessionHistoryReader;
+  turnId: string;
+  offset?: number;
+  maxChars?: number;
+  maxBytes: number;
+  verbose?: boolean;
+}): Promise<SessionHistoryTurnRead> {
+  const read = await params.history.readTurn(params.turnId);
+  if (read.state === 'unavailable')
+    throw new LodyOperationStoreError(
+      'SESSION_HISTORY_UNAVAILABLE',
+      `Turn ${params.turnId} is not readable yet; retry the same read.`,
+      true
+    );
+  const transcript = read.state === 'ready' ? toSessionTranscriptEntry(0, read.turn) : undefined;
+  if (read.state !== 'ready' || !transcript)
+    throw new LodyOperationStoreError(
+      'TURN_NOT_FOUND',
+      `No visible entry ${params.turnId} in Session ${params.sessionId}.`,
+      false
+    );
+  const text =
+    (read.turn.role === 'assistant' ? assistantOutputText(read.turn) : undefined) ??
+    transcript.text;
+  const characters = Array.from(text);
+  const offset = Math.min(params.offset ?? 0, characters.length);
+  const author =
+    transcript.author === undefined
+      ? {}
+      : {
+          author: params.verbose
+            ? transcript.author
+            : compactHistoryAuthor(transcript.author, params.sessionId),
+        };
+  const render = (count: number): SessionHistoryTurnRead => {
+    const end = offset + count;
+    return {
+      sessionId: params.sessionId,
+      item: {
+        id: transcript.id,
+        role: transcript.role,
+        ...author,
+        timestamp: transcript.timestamp,
+        totalChars: characters.length,
+        offset,
+        ...(end < characters.length ? { nextOffset: end } : {}),
+        text: characters.slice(offset, end).join(''),
+      },
+    };
+  };
+  let count = Math.min(params.maxChars ?? DEFAULT_TURN_READ_CHARS, characters.length - offset);
+  let reply = render(count);
+  while (count > 0 && Buffer.byteLength(JSON.stringify(reply), 'utf8') > params.maxBytes) {
+    count = Math.floor(count / 2);
+    reply = render(count);
+  }
+  return reply;
 }
