@@ -8,11 +8,11 @@ import defaultMdxComponents from 'fumadocs-ui/mdx';
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps } from 'react';
 import { Callout } from './docs-callout';
+import { MermaidDiagram } from './mermaid-diagram';
 import {
   PairingAttackLab,
   PairingExchangeDiagram,
 } from './docs-explainers/pairing-code-explainers';
-import { SequenceDiagram } from './docs-explainers/sequence-diagram';
 import { MentionPreview, SlashCommandsPreview } from './docs-replica/command-reference-previews';
 import {
   BrowserPreview,
@@ -104,7 +104,8 @@ export function getMDXComponents(components?: MDXComponents) {
     // Interactive explainers; see `components/docs-explainers/`.
     PairingAttackLab,
     PairingExchangeDiagram,
-    SequenceDiagram,
+    // ```mermaid fences, rendered to SVG at build time by lib/remark-mermaid.ts.
+    MermaidDiagram,
     // Page shells already render the document title as H1.
     h1: () => null,
     img: ({ ref: _ref, src, ...props }) => {

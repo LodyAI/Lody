@@ -68,22 +68,23 @@ HMAC 用一把密钥为一段消息计算出一个"标签"。性质：**没有�
 
 下图是一次正常配对的完整消息顺序。服务器只负责转发，所以每条消息都穿过它的那一列。
 
-<SequenceDiagram
-  participants={["新设备", "Lody 服务器（转发）", "旧设备"]}
-  rows={[
-    { from: 0, to: 2, label: "① 申请：账户、工作区、请求编号、设备名、到期时间" },
-    { over: 2, note: "生成临时密钥对（公钥 A）和 256 位随机数 r" },
-    { from: 2, to: 0, label: "② 承诺 = 哈希（申请，公钥 A，r）" },
-    { over: 0, note: "记住第一个承诺；生成临时密钥对（公钥 N）" },
-    { from: 0, to: 2, label: "③ 公钥 N" },
-    { over: 2, note: "记住第一把公钥 N" },
-    { from: 2, to: 0, label: "④ 公钥 A，随机数 r" },
-    { over: 0, note: "重新计算哈希，必须等于承诺", tone: "ok" },
-    { over: [0, 2], note: "⑤⑥ 双方各自：ECDH 得到共享秘密 → HKDF 派生 6 位数和配对密钥" },
-    { over: 0, note: "显示 6 位数" },
-    { over: 2, note: "不显示，等你输入后比对" },
-  ]}
-/>
+```mermaid title="正常配对的消息顺序"
+sequenceDiagram
+  participant N as 新设备
+  participant S as Lody 服务器（转发）
+  participant A as 旧设备
+  N->>A: ① 申请：账户、工作区、请求编号、设备名、到期时间
+  Note over A: 生成临时密钥对（公钥 A）<br/>和 256 位随机数 r
+  A->>N: ② 承诺 = 哈希（申请，公钥 A，r）
+  Note over N: 记住第一个承诺<br/>生成临时密钥对（公钥 N）
+  N->>A: ③ 公钥 N
+  Note over A: 记住第一把公钥 N
+  A->>N: ④ 公钥 A，随机数 r
+  Note over N: 重新计算哈希<br/>必须等于承诺
+  Note over N,A: ⑤⑥ 双方各自：ECDH 得到共享秘密，再用 HKDF 派生 6 位数和配对密钥
+  Note over N: 显示 6 位数
+  Note over A: 不显示，等你输入后比对
+```
 
 <Steps>
 <Step>
@@ -165,27 +166,32 @@ HMAC 用一把密钥为一段消息计算出一个"标签"。性质：**没有�
 
 这样，新设备算出的 6 位数（记作 **X**）来自它和服务器之间的共享秘密，旧设备算出的（记作 **Y**）来自另一个。你照着新设备输入 X，只有 **X = Y** 时旧设备才会批准。所以服务器要做的，就是让 X 和 Y 相同。
 
-下图是一次中间人攻击的消息顺序。红色是服务器自己伪造的消息，黄色标出它必须做决定的时刻：
+下图是一次中间人攻击的消息顺序。虚线箭头是服务器伪造的消息，两个高亮的备注是它必须做决定的时刻：
 
-<SequenceDiagram
-  participants={["新设备", "坏服务器", "旧设备"]}
-  rows={[
-    { from: 0, to: 1, label: "申请" },
-    { from: 1, to: 2, label: "申请（原样转给旧设备）" },
-    { over: 2, note: "生成公钥 A 和随机数 r" },
-    { from: 2, to: 1, label: "承诺 = 哈希（申请，公钥 A，r）" },
-    { over: 1, note: "冒充旧设备：现在就要选定假公钥 E1，并为它发承诺。此时还没见过公钥 N", tone: "warn" },
-    { from: 1, to: 0, label: "承诺′ = 哈希（申请，E1，r1）", tone: "attack" },
-    { from: 0, to: 1, label: "公钥 N" },
-    { from: 1, to: 0, label: "E1，r1", tone: "attack" },
-    { over: 0, note: "算出 X（服务器也能算出 X）" },
-    { over: 1, note: "冒充新设备：现在就要交出假公钥 E2。此时公钥 A 和 r 还封在承诺里", tone: "warn" },
-    { from: 1, to: 2, label: "E2", tone: "attack" },
-    { from: 2, to: 1, label: "公钥 A，随机数 r" },
-    { over: 2, note: "算出 Y" },
-    { over: [0, 2], note: "X 和 Y 相当于两个独立的随机 6 位数，相同的概率约百万分之一", tone: "attack" },
-  ]}
-/>
+```mermaid title="中间人攻击的消息顺序"
+sequenceDiagram
+  participant N as 新设备
+  participant S as 坏服务器
+  participant A as 旧设备
+  N->>S: 申请
+  S->>A: 申请（原样转给旧设备）
+  Note over A: 生成公钥 A 和随机数 r
+  A->>S: 承诺 = 哈希（申请，公钥 A，r）
+  rect rgba(245, 158, 11, 0.15)
+  Note over S: 决定点 1：冒充旧设备<br/>必须现在选定假公钥 E1 并发出承诺<br/>此时还没见过公钥 N
+  end
+  S-->>N: 承诺′ = 哈希（申请，E1，r1）
+  N->>S: 公钥 N
+  S-->>N: E1，r1
+  Note over N: 算出 X（服务器也能算出 X）
+  rect rgba(245, 158, 11, 0.15)
+  Note over S: 决定点 2：冒充新设备<br/>必须现在交出假公钥 E2<br/>此时公钥 A 和 r 还封在承诺里
+  end
+  S-->>A: E2
+  A->>S: 公钥 A，随机数 r
+  Note over A: 算出 Y
+  Note over N,A: X 和 Y 相当于两个独立的随机 6 位数，相同的概率约百万分之一
+```
 
 服务器要让 X = Y，就得**在交出一把假公钥之前，先算出这把公钥会带来什么数字**，然后挑一把合适的。承诺让它在两边都做不到：
 

@@ -127,6 +127,9 @@ tuning shortcut are in [`README.md`](README.md).
   Their prerendered HTML must hold a complete, readable state; JavaScript only adds
   stepping and controls. MDX `Callout` resolves to the site-owned
   `components/docs-callout.tsx`, not the Fumadocs component.
+- ```mermaid fences render to SVG at build time through `lib/remark-mermaid.ts`
+  with Pele, the renderer the app uses for chat diagrams, so diagrams ship in the
+  static HTML without a client renderer. A fence Pele rejects fails the build.
 
 ## Recovery passkey association exception
 

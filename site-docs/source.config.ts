@@ -5,6 +5,7 @@ import {
   frontmatterSchema,
 } from 'fumadocs-mdx/config';
 import { z } from 'zod';
+import { remarkMermaid } from './lib/remark-mermaid';
 
 const docsSchema = frontmatterSchema.extend({
   title: z.string(),
@@ -235,4 +236,8 @@ export const pagesRu = defineCollections({
   schema: pageSchema,
 });
 
-export default defineConfig({});
+export default defineConfig({
+  mdxOptions: {
+    remarkPlugins: [remarkMermaid],
+  },
+});

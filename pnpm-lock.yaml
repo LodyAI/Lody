@@ -2336,6 +2336,9 @@ importers:
       next-themes:
         specifier: ^0.4.6
         version: 0.4.6(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+      pele:
+        specifier: 1.6.0
+        version: 1.6.0
       react:
         specifier: 'catalog:'
         version: 19.2.0

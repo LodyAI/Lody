@@ -16,6 +16,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `metadata.ts` creates canonical, alternate/hreflang, Open Graph, Twitter, robots, and
   article metadata records for TanStack `head()`.
 - `docs-faq.ts` emits FAQPage JSON-LD through `pageHead`.
+- `remark-mermaid.ts` turns ```mermaid fences into build-time Pele SVG; colors stay
+  `--pele-*` properties that `components/mermaid-diagram.tsx` maps to the docs theme.
 - `after-first-paint.ts` schedules post-`load` idle work so the landing hero H1
   can become LCP without WebGL, rotating copy, or below-fold preview chunks.
 - `module-preload.ts` is the HTML-only `modulepreload` allowlist. JS hosts keep
