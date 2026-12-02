@@ -20,6 +20,7 @@ import { resolveProjectFileRoots } from './worktree/project-member-access';
 import { type AcpLauncher, resolveAcpLauncher } from '@/agent/acp-analytics';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { queryLocalAcpRateLimits, AcpQuotaCleanupError } from '@/agent/acp-runner';
+import { getSubmissionOutcomeFromError } from '@/agent/runtime/legacy-facade';
 import { isLoroRepoDocDeleted, normalizeSessionTurnInputConfig } from '@lody/shared';
 import {
   isSubscriptionQuotaEligible,
@@ -5804,7 +5805,7 @@ export class SessionExecutionService {
                             runtime.rawPromptCompletion = raw.then(
                               () => undefined,
                               (cause) => {
-                                const verdict = agentClient.getLastSubmissionOutcome?.();
+                                const verdict = getSubmissionOutcomeFromError(cause);
                                 runtime.disconnectedTransport =
                                   verdict?.status === 'rejected_before_insert'
                                     ? false

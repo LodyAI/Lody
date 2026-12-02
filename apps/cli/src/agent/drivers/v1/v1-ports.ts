@@ -3,30 +3,35 @@
  *
  * Adapts V1 wire methods (`session/new`, `session/load`, `session/resume`, `session/fork`,
  * `session/set_config_option`, `session/cancel`, `_lody/subagents/cancel`) and shared
- * Lody extensions into `CandidateDriverPorts` for `assembleSessionPorts`.
+ * P3 Lody extensions into `AgentSessionPorts`.
  */
 
 import type * as acp from '@agentclientprotocol/sdk/unstable';
-import type {
-  AgentSessionPorts,
-  CancellationPort,
-  DomainMcpServerConfig,
-  EstablishedAgentSession,
-  NegotiatedAgentCapabilities,
-  PromptSubmissionPort,
-  SessionConfigPort,
-  SessionForkPort,
-  SessionLifecyclePort,
+import {
+  asAgentWireSessionId,
+  type AgentSessionPorts,
+  type CancellationPort,
+  type DomainMcpServerConfig,
+  type EstablishedAgentSession,
+  type NegotiatedAgentCapabilities,
+  type PromptSubmissionPort,
+  type SessionConfigPort,
+  type SessionForkPort,
+  type SessionLifecyclePort,
 } from '@lody/shared/agent-domain';
-import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from 'acp-extension-core';
-import { assembleSessionPorts } from '../../runtime/port-assembler';
-import { makeLodyExtArchivePort } from '../extensions/archive-port';
-import { makeLodyGoalControlPort } from '../extensions/goal-port';
+import {
+  LODY_EXTENSION_METHODS,
+  type LodyExtensionCapabilities,
+  type LodyWorktreeProject,
+} from 'acp-extension-core';
+import { assembleLodyExtensionPorts } from '../extensions/lody-extension-ports';
 import { encodeSessionSetupExtensionMeta } from '../extensions/lody-meta-codec';
-import { makeLodyMcpAppsPort } from '../extensions/mcp-apps-port';
-import { makeLodyRateLimitsPort } from '../extensions/rate-limits-port';
+import { classifyPromptSubmissionError } from '../shared/wire-codecs';
 import type { V1WireConnection } from './v1-driver';
 import { downcastDomainContentBlockToV1, upliftV1ConfigOptions } from './v1-uplift-mapper';
+
+const toSendOptions = (signal?: AbortSignal): acp.SendRequestOptions | undefined =>
+  signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
 
 const downcastMcpServersToV1 = (servers: readonly DomainMcpServerConfig[]): acp.McpServer[] => {
   const out: acp.McpServer[] = [];
@@ -64,20 +69,23 @@ export const assembleV1SessionPorts = (args: {
       const ext = encodeSessionSetupExtensionMeta({
         protocolVersion: 1,
         clientIdentifier: args.clientIdentifier,
-        worktreeProject: params.worktreeProject as never,
+        worktreeProject: params.worktreeProject as LodyWorktreeProject | undefined,
         configOptionValues: params.initialConfigValues,
         includeSessionConfigInMeta: true,
       });
-      const res = await connection.newSession({
-        cwd: params.cwd,
-        mcpServers: downcastMcpServersToV1(params.mcpServers),
-        ...(params.additionalDirectories?.length
-          ? { additionalDirectories: [...params.additionalDirectories] }
-          : {}),
-        ...(ext._meta ? { _meta: ext._meta } : {}),
-      });
+      const res = await connection.newSession(
+        {
+          cwd: params.cwd,
+          mcpServers: downcastMcpServersToV1(params.mcpServers),
+          ...(params.additionalDirectories?.length
+            ? { additionalDirectories: [...params.additionalDirectories] }
+            : {}),
+          ...(ext._meta ? { _meta: ext._meta } : {}),
+        },
+        toSendOptions(params.signal)
+      );
       return {
-        sessionId: res.sessionId,
+        sessionId: asAgentWireSessionId(res.sessionId),
         configOptions: upliftV1ConfigOptions(res.configOptions ?? []),
       };
     },
@@ -90,24 +98,31 @@ export const assembleV1SessionPorts = (args: {
               configOptionValues: params.initialConfigValues,
               includeSessionConfigInMeta: true,
             });
+            const sendOpts = toSendOptions(params.signal);
             if (params.mode === 'replay_from_start' && capabilities.session.loadLegacy) {
-              const res = await connection.loadSession({
-                sessionId: params.sessionId,
-                cwd: params.cwd,
-                mcpServers: downcastMcpServersToV1(params.mcpServers),
-                ...(ext._meta ? { _meta: ext._meta } : {}),
-              });
+              const res = await connection.loadSession(
+                {
+                  sessionId: params.sessionId,
+                  cwd: params.cwd,
+                  mcpServers: downcastMcpServersToV1(params.mcpServers),
+                  ...(ext._meta ? { _meta: ext._meta } : {}),
+                },
+                sendOpts
+              );
               return {
                 sessionId: params.sessionId,
                 configOptions: upliftV1ConfigOptions(res.configOptions ?? []),
               };
             }
-            const res = await connection.resumeSession({
-              sessionId: params.sessionId,
-              cwd: params.cwd,
-              mcpServers: downcastMcpServersToV1(params.mcpServers),
-              ...(ext._meta ? { _meta: ext._meta } : {}),
-            });
+            const res = await connection.resumeSession(
+              {
+                sessionId: params.sessionId,
+                cwd: params.cwd,
+                mcpServers: downcastMcpServersToV1(params.mcpServers),
+                ...(ext._meta ? { _meta: ext._meta } : {}),
+              },
+              sendOpts
+            );
             return {
               sessionId: params.sessionId,
               configOptions: upliftV1ConfigOptions(res.configOptions ?? []),
@@ -117,28 +132,31 @@ export const assembleV1SessionPorts = (args: {
       : {}),
     ...(capabilities.session.close
       ? {
-          async closeSession(sessionId): Promise<void> {
-            await connection.closeSession({ sessionId });
+          async closeSession(sessionId, signal): Promise<void> {
+            await connection.closeSession({ sessionId }, toSendOptions(signal));
           },
         }
       : {}),
     ...(capabilities.session.delete
       ? {
-          async deleteSession(sessionId): Promise<void> {
-            await connection.deleteSession({ sessionId });
+          async deleteSession(sessionId, signal): Promise<void> {
+            await connection.deleteSession({ sessionId }, toSendOptions(signal));
           },
         }
       : {}),
     ...(capabilities.session.list
       ? {
           async listSessions(params) {
-            const res = await connection.listSessions({
-              ...(params?.cwd ? { cwd: params.cwd } : {}),
-              ...(params?.cursor ? { cursor: params.cursor } : {}),
-            });
+            const res = await connection.listSessions(
+              {
+                ...(params?.cwd ? { cwd: params.cwd } : {}),
+                ...(params?.cursor ? { cursor: params.cursor } : {}),
+              },
+              toSendOptions(params?.signal)
+            );
             return {
               sessions: res.sessions.map((item) => ({
-                sessionId: item.sessionId,
+                sessionId: asAgentWireSessionId(item.sessionId),
                 cwd: item.cwd,
                 title: item.title,
                 updatedAt: item.updatedAt,
@@ -155,41 +173,28 @@ export const assembleV1SessionPorts = (args: {
     supportsMidTurnSteer: capabilities.lodyExtensions.acknowledgedSteerLegacy,
     async submit(submission) {
       try {
-        await connection.prompt({
-          sessionId: submission.sessionId,
-          prompt: submission.content.map(downcastDomainContentBlockToV1),
-          ...(submission.meta ? { _meta: submission.meta } : {}),
-        });
+        await connection.prompt(
+          {
+            sessionId: submission.sessionId,
+            prompt: submission.content.map(downcastDomainContentBlockToV1),
+            ...(submission.meta ? { _meta: submission.meta } : {}),
+          },
+          toSendOptions(submission.signal)
+        );
         return { status: 'inserted' };
       } catch (error) {
-        const code =
-          typeof error === 'object' && error !== null && 'code' in error
-            ? Number((error as { code?: unknown }).code)
-            : Number.NaN;
-        if (code === -32600 || code === -32602 || code === -32000) {
-          return {
-            status: 'rejected_before_insert',
-            code,
-            reason: error instanceof Error ? error.message : String(error),
-            isAuthRequired: code === -32000,
-          };
-        }
-        return {
-          status: 'transport_ambiguous',
-          message: error instanceof Error ? error.message : String(error),
-          cause: error,
-        };
+        return classifyPromptSubmissionError(error);
       }
     },
   };
 
   const config: SessionConfigPort = {
-    async setConfigOption(sessionId, configId, value) {
+    async setConfigOption(sessionId, configId, value, signal) {
       const req: acp.SetSessionConfigOptionRequest =
         typeof value === 'boolean'
           ? { sessionId, configId, type: 'boolean', value }
           : { sessionId, configId, value };
-      const res = await connection.setSessionConfigOption(req);
+      const res = await connection.setSessionConfigOption(req, toSendOptions(signal));
       return upliftV1ConfigOptions(res.configOptions ?? []);
     },
   };
@@ -220,38 +225,32 @@ export const assembleV1SessionPorts = (args: {
             configOptionValues: params.initialConfigValues,
             includeSessionConfigInMeta: true,
           });
-          const res = await connection.forkSession({
-            sessionId: params.sourceSessionId,
-            cwd: params.cwd,
-            mcpServers: downcastMcpServersToV1(params.mcpServers),
-            ...(ext._meta ? { _meta: ext._meta } : {}),
-          });
+          const res = await connection.forkSession(
+            {
+              sessionId: params.sourceSessionId,
+              cwd: params.cwd,
+              mcpServers: downcastMcpServersToV1(params.mcpServers),
+              ...(ext._meta ? { _meta: ext._meta } : {}),
+            },
+            toSendOptions(params.signal)
+          );
           return {
-            sessionId: res.sessionId,
+            sessionId: asAgentWireSessionId(res.sessionId),
             configOptions: upliftV1ConfigOptions(res.configOptions ?? []),
           };
         },
       }
     : undefined;
 
-  return assembleSessionPorts({
+  const lodyExtPorts = assembleLodyExtensionPorts(connection, lodyCapabilities);
+
+  return Object.freeze({
     capabilities,
     lifecycle,
     prompt,
     config,
     cancel,
-    lodyExtensions: {
-      ...(fork ? { fork } : {}),
-      ...(lodyCapabilities.sessionArchive
-        ? { archive: makeLodyExtArchivePort(connection, lodyCapabilities.sessionArchive.mode) }
-        : {}),
-      ...(lodyCapabilities.goal
-        ? { goal: makeLodyGoalControlPort(connection, lodyCapabilities.goal) }
-        : {}),
-      ...(lodyCapabilities.rateLimits
-        ? { rateLimits: makeLodyRateLimitsPort(connection, lodyCapabilities.rateLimits) }
-        : {}),
-      mcpApps: makeLodyMcpAppsPort(connection),
-    },
+    ...(fork ? { fork } : {}),
+    ...lodyExtPorts,
   });
 };

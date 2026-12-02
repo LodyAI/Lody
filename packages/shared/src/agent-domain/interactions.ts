@@ -68,18 +68,6 @@ export type PermissionResolution =
       readonly meta?: Record<string, unknown>;
     };
 
-/** Derive the stable `toolCallId` used to anchor a `PermissionInteraction` in Loro history. */
-export const resolvePermissionAnchorToolCallId = (interaction: PermissionInteraction): string => {
-  switch (interaction.subject.kind) {
-    case 'tool_call':
-      return interaction.subject.toolCallId;
-    case 'command':
-      return interaction.subject.toolCallId ?? `permission-cmd:${interaction.requestId}`;
-    case 'unstructured':
-      return interaction.subject.syntheticId;
-  }
-};
-
 /** Form field schema inside an `elicitation/create` (`mode: 'form'`) request. */
 export type ElicitationFieldSchema =
   | {

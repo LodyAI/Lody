@@ -1,15 +1,15 @@
 /**
  * Isolated ACP V1 wire protocol driver (`drivers/v1/v1-driver.ts`).
  *
- * Replaces `@agentclientprotocol/sdk@1.x` `ClientSideConnection` with the
- * `@agentclientprotocol/sdk/unstable` `client()...connect(...)` App API, binding
- * V1 client-side filesystem, terminal, permission, elicitation, and `_lody/*`
- * extension handlers in one boundary module.
+ * Wraps `@agentclientprotocol/sdk/unstable` `acp.client()`, serializes inbound
+ * `session/update` notifications in arrival order, honors `AbortSignal`s on
+ * `requestPermission` / `createElicitation`, and exposes typed V1 RPC operations.
  */
 
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type { SendRequestOptions } from '@agentclientprotocol/sdk/unstable';
 import type { WireConnectionHandle } from '../protocol-driver';
+import { closeWireTarget, isPlainRecord } from '../shared/wire-codecs';
 
 export type V1ConnectTarget = acp.Stream | acp.AgentApp;
 
@@ -102,10 +102,7 @@ export type V1WireConnector = (
   callbacks: V1ClientHostCallbacks
 ) => V1WireConnection;
 
-const asRecord = (value: unknown): Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+const asRecord = (value: unknown): Record<string, unknown> => (isPlainRecord(value) ? value : {});
 
 /**
  * Connect an ACP v1 client over `target` (`Stream` or in-memory `AgentApp`) using
@@ -115,48 +112,50 @@ export const connectV1WireDriver: V1WireConnector = (
   target: V1ConnectTarget,
   callbacks: V1ClientHostCallbacks
 ): V1WireConnection => {
+  let updateChain: Promise<void> = Promise.resolve();
+
   let app = acp
     .client({ name: 'lody-cli' })
     .onNotification(acp.methods.client.session.update, async ({ params }) => {
-      await callbacks.sessionUpdate(params);
+      const next = updateChain.then(() => callbacks.sessionUpdate(params));
+      updateChain = next.catch(() => {});
+      await next;
     })
     .onRequest(acp.methods.client.session.requestPermission, async ({ params, signal }) => {
+      if (signal.aborted) {
+        return { outcome: { outcome: 'cancelled' } };
+      }
       return await callbacks.requestPermission(params, signal);
     });
 
   if (callbacks.createElicitation) {
     const handler = callbacks.createElicitation;
     app = app.onRequest(acp.methods.client.elicitation.create, async ({ params, signal }) => {
+      if (signal.aborted) {
+        return { action: 'cancel' };
+      }
       return await handler(params, signal);
     });
   }
 
   if (callbacks.readTextFile) {
     const handler = callbacks.readTextFile;
-    app = app.onRequest(acp.methods.client.fs.readTextFile, async ({ params }) => {
-      return await handler(params);
-    });
+    app = app.onRequest(acp.methods.client.fs.readTextFile, ({ params }) => handler(params));
   }
 
   if (callbacks.writeTextFile) {
     const handler = callbacks.writeTextFile;
-    app = app.onRequest(acp.methods.client.fs.writeTextFile, async ({ params }) => {
-      return await handler(params);
-    });
+    app = app.onRequest(acp.methods.client.fs.writeTextFile, ({ params }) => handler(params));
   }
 
   if (callbacks.createTerminal) {
     const handler = callbacks.createTerminal;
-    app = app.onRequest(acp.methods.client.terminal.create, async ({ params }) => {
-      return await handler(params);
-    });
+    app = app.onRequest(acp.methods.client.terminal.create, ({ params }) => handler(params));
   }
 
   if (callbacks.terminalOutput) {
     const handler = callbacks.terminalOutput;
-    app = app.onRequest(acp.methods.client.terminal.output, async ({ params }) => {
-      return await handler(params);
-    });
+    app = app.onRequest(acp.methods.client.terminal.output, ({ params }) => handler(params));
   }
 
   if (callbacks.releaseTerminal) {
@@ -168,9 +167,7 @@ export const connectV1WireDriver: V1WireConnector = (
 
   if (callbacks.waitForTerminalExit) {
     const handler = callbacks.waitForTerminalExit;
-    app = app.onRequest(acp.methods.client.terminal.waitForExit, async ({ params }) => {
-      return await handler(params);
-    });
+    app = app.onRequest(acp.methods.client.terminal.waitForExit, ({ params }) => handler(params));
   }
 
   if (callbacks.killTerminal) {
@@ -182,20 +179,15 @@ export const connectV1WireDriver: V1WireConnector = (
 
   if (callbacks.onExtensionRequest) {
     const handler = callbacks.onExtensionRequest;
-    app = app.onRequest('*', async ({ method, params }) => {
-      return await handler(method, asRecord(params));
-    });
+    app = app.onRequest('*', ({ method, params }) => handler(method, asRecord(params)));
   }
 
   if (callbacks.onExtensionNotification) {
     const handler = callbacks.onExtensionNotification;
-    app = app.onNotification('*', async ({ method, params }) => {
-      await handler(method, asRecord(params));
-    });
+    app = app.onNotification('*', ({ method, params }) => handler(method, asRecord(params)));
   }
 
-  const conn: acp.ClientConnection =
-    'readable' in target && 'writable' in target ? app.connect(target) : app.connect(target);
+  const conn: acp.ClientConnection = app.connect(target as acp.Stream);
 
   const sendCustomRequest = <Response = unknown, Params = unknown>(
     method: string,
@@ -212,12 +204,7 @@ export const connectV1WireDriver: V1WireConnector = (
     protocolVersion: 1,
     signal: conn.signal,
     closed: conn.closed,
-    close: (error?: unknown) => {
-      conn.close(error);
-      if ('writable' in target && target.writable && !target.writable.locked) {
-        void target.writable.close().catch(() => {});
-      }
-    },
+    close: (error?: unknown) => closeWireTarget(conn, target, error),
     rawRequest: <Response = unknown, Params = unknown>(
       method: string,
       params?: Params,

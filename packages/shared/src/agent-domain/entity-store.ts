@@ -1,19 +1,23 @@
 /**
  * Pure deterministic entity store (`AcpEntityStore`) for ACP v2 and uplifted v1 streams.
  *
- * Replaces scattered per-document `WeakMap` accumulators with an immutable,
- * replay-safe state machine keyed by `(sessionId, entityKind, entityId)`.
- *
- * Responsibilities:
- * - Three-state field patches (`keep`, `clear`, `set`) and V2 top-level `_meta` key patches
- * - `content: []` replay reset frames on messages and compactions without ghost items
- * - Prompt submission echo deduplication (`acknowledgePromptMessageId`) in any arrival order
- * - Pure streaming UTF-8 byte decoding across split base64 `terminal_output_chunk` boundaries
- * - Snapshot-style terminal output overlap merging for uplifted V1 streams
- * - Edit diff accumulation across non-terminal tool updates so bare `completed` updates keep diffs
- * - Hierarchical parent/child session tree registration, `cwd` inheritance, and `CursorRegistry`
+ * Invariants maintained by this module:
+ * - Three-state field patches (`undefined` keep, `null` clear, `T` set) and top-level `_meta`
+ *   key replacement (`ai.lody/*` and `_meta.lody.*`).
+ * - `content: []` replay reset clears prior blocks without emitting a ghost bubble and clears
+ *   `awaitingPostResetChunks` on the first subsequent chunk.
+ * - Prompt echo deduplication (`acknowledgePromptMessageId`) is order-independent: works identically
+ *   whether `PromptResponse.messageId` or `message_upserted(role: 'user')` arrives first.
+ * - Accumulated edit diffs survive bare `completed` tool updates unless explicitly cleared.
+ * - Streaming UTF-8 decoding buffers incomplete 1–3 byte trailing sequences across split base64
+ *   `terminal_output_chunk` frames and flushes upon terminal settlement (`status !== 'running'`).
+ * - `resetSessionForReplay` recursively purges descendant partitions AND all cursor records
+ *   belonging to the reset session and its purged descendants.
+ * - Cursor target index keys stay private to this module; callers query via `getForkCursorId`
+ *   or `resolveForkCursorId`.
  */
 
+import { mergeTerminalOutputSnapshot, truncateUtf8Tail } from '../acp/tool-call-history';
 import {
   INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   areActivitySnapshotsEqual,
@@ -24,10 +28,8 @@ import {
 } from './events';
 import {
   applyMetaKeyPatch,
-  applyNullablePatch,
-  applyOptionalPatch,
-  applyRequiredPatch,
-  isTerminalDomainToolStatus,
+  childSessionScope,
+  rootSessionScope,
   type AgentWireSessionId,
   type CanonicalDiff,
   type DomainAvailableCommand,
@@ -40,17 +42,17 @@ import {
   type DomainToolCallStatus,
   type DomainToolKind,
   type DomainUsageBreakdown,
+  type Patch,
   type SessionScope,
 } from './types';
 
 /** Maximum UTF-8 bytes retained per terminal in runtime memory before tail-trimming. */
-export const MAX_ENTITY_STORE_TERMINAL_BUFFER_BYTES = 256 * 1024;
+const MAX_ENTITY_STORE_TERMINAL_BUFFER_BYTES = 256 * 1024;
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
-const utf8Encoder = new TextEncoder();
+const CURSOR_TARGET_INDEX = Symbol('AcpEntityStore.cursorTargetIndex');
 
-/** Decode a standard base64 string into a `Uint8Array` without Node `Buffer` dependency. */
-export const decodeBase64ToBytes = (base64: string): Uint8Array => {
+const decodeBase64ToBytes = (base64: string): Uint8Array => {
   const sanitized = base64.replace(/[\r\n\s]/g, '');
   if (sanitized.length === 0) return new Uint8Array(0);
   const binary = globalThis.atob(sanitized);
@@ -61,10 +63,7 @@ export const decodeBase64ToBytes = (base64: string): Uint8Array => {
   return bytes;
 };
 
-/**
- * Determine how many trailing bytes in `bytes` belong to an incomplete, valid UTF-8
- * multi-byte sequence so they can be held until the next `terminal_output_chunk`.
- */
+/** Count trailing bytes belonging to an incomplete valid UTF-8 multi-byte code point. */
 const countTrailingIncompleteUtf8Bytes = (bytes: Uint8Array): number => {
   const len = bytes.length;
   if (len === 0) return 0;
@@ -78,22 +77,20 @@ const countTrailingIncompleteUtf8Bytes = (bytes: Uint8Array): number => {
       break;
     }
   }
-
   if (leadOffset === -1) return 0;
 
   const lead = bytes[leadOffset]!;
   if (lead < 0x80) return 0;
 
-  let expectedLength = 0;
-  if (lead >= 0xc2 && lead <= 0xdf) {
-    expectedLength = 2;
-  } else if (lead >= 0xe0 && lead <= 0xef) {
-    expectedLength = 3;
-  } else if (lead >= 0xf0 && lead <= 0xf4) {
-    expectedLength = 4;
-  } else {
-    return 0;
-  }
+  const expectedLength =
+    lead >= 0xc2 && lead <= 0xdf
+      ? 2
+      : lead >= 0xe0 && lead <= 0xef
+        ? 3
+        : lead >= 0xf0 && lead <= 0xf4
+          ? 4
+          : 0;
+  if (expectedLength === 0) return 0;
 
   const available = len - leadOffset;
   if (available >= expectedLength) return 0;
@@ -109,12 +106,8 @@ const countTrailingIncompleteUtf8Bytes = (bytes: Uint8Array): number => {
   return available;
 };
 
-/**
- * Pure streaming UTF-8 decoder: joins `pendingBytes` (0–3 trailing incomplete bytes)
- * with `incomingBytes`, decodes all complete UTF-8 sequences, and returns the new
- * `remainder` bytes without mutating any stateful `TextDecoder`.
- */
-export const decodeStreamingUtf8 = (
+/** Pure streaming UTF-8 decoder holding 0–3 trailing incomplete bytes without mutating `TextDecoder`. */
+const decodeStreamingUtf8 = (
   pendingBytes: Uint8Array,
   incomingBytes: Uint8Array,
   flush = false
@@ -130,82 +123,39 @@ export const decodeStreamingUtf8 = (
     combined.set(incomingBytes, pendingBytes.length);
   }
 
-  if (combined.length === 0) {
-    return { text: '', remainder: new Uint8Array(0) };
-  }
-
-  if (flush) {
-    return {
-      text: utf8Decoder.decode(combined),
-      remainder: new Uint8Array(0),
-    };
-  }
+  if (combined.length === 0) return { text: '', remainder: new Uint8Array(0) };
+  if (flush) return { text: utf8Decoder.decode(combined), remainder: new Uint8Array(0) };
 
   const incomplete = countTrailingIncompleteUtf8Bytes(combined);
-  if (incomplete === 0) {
-    return {
-      text: utf8Decoder.decode(combined),
-      remainder: new Uint8Array(0),
-    };
-  }
+  if (incomplete === 0) return { text: utf8Decoder.decode(combined), remainder: new Uint8Array(0) };
 
   const completeSlice = combined.subarray(0, combined.length - incomplete);
-  const remainder = combined.slice(combined.length - incomplete);
   return {
     text: completeSlice.length > 0 ? utf8Decoder.decode(completeSlice) : '',
-    remainder,
+    remainder: combined.slice(combined.length - incomplete),
   };
 };
 
-/**
- * Merge snapshot-style terminal updates by suffix/prefix overlap (used when V1
- * providers send cumulative output snapshots rather than byte deltas).
- */
-export const mergeSnapshotTerminalOutput = (previous: string, snapshot: string): string => {
-  if (!previous) return snapshot;
-  if (!snapshot) return previous;
-  if (snapshot.startsWith(previous)) return snapshot;
-  if (previous.endsWith(snapshot)) return previous;
+const applyNullable = <T>(current: T | null, incoming: T | null | undefined): T | null =>
+  incoming === undefined ? current : incoming;
 
-  const maxOverlap = Math.min(previous.length, snapshot.length);
-  for (let len = maxOverlap; len > 0; len -= 1) {
-    if (previous.endsWith(snapshot.slice(0, len))) {
-      return previous + snapshot.slice(len);
-    }
-  }
-  return snapshot;
+const applyOptional = <T>(current: T | undefined, incoming: T | null | undefined): T | undefined =>
+  incoming === undefined ? current : (incoming ?? undefined);
+
+const applyValuePatch = <T>(current: T | undefined, patch: Patch<T> | undefined): T | undefined => {
+  if (!patch) return current;
+  return patch.kind === 'clear' ? undefined : patch.value;
 };
 
-/** Trim a runtime string tail to `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
-const boundUtf8Tail = (
-  value: string,
-  maxBytes: number
-): { readonly text: string; readonly truncated: boolean } => {
-  if (value.length * 3 <= maxBytes) {
-    return { text: value, truncated: false };
-  }
-  const encoded = utf8Encoder.encode(value);
-  if (encoded.byteLength <= maxBytes) {
-    return { text: value, truncated: false };
-  }
-  let start = value.length;
-  let bytes = 0;
-  while (start > 0) {
-    const prev = value.charCodeAt(start - 1);
-    const beforePrev = start >= 2 ? value.charCodeAt(start - 2) : 0;
-    const isPair = prev >= 0xdc00 && prev <= 0xdfff && beforePrev >= 0xd800 && beforePrev <= 0xdbff;
-    const width = isPair ? 4 : prev < 0x80 ? 1 : prev < 0x800 ? 2 : 3;
-    if (bytes + width > maxBytes) break;
-    bytes += width;
-    start -= isPair ? 2 : 1;
-  }
-  return { text: value.slice(start), truncated: true };
+const setInMap = <K, V>(map: ReadonlyMap<K, V>, key: K, value: V): ReadonlyMap<K, V> => {
+  const next = new Map(map);
+  next.set(key, value);
+  return next;
 };
 
 /** Authoritative message entity materialized in `AcpEntityStore`. */
 export interface StoredMessageEntity {
   readonly messageId: string;
-  readonly sequence: number;
   readonly role: DomainMessageRole;
   readonly blocks: readonly DomainContentBlock[];
   readonly phase?: DomainMessagePhase;
@@ -219,7 +169,6 @@ export interface StoredMessageEntity {
 /** Authoritative tool call entity materialized in `AcpEntityStore`. */
 export interface StoredToolCallEntity {
   readonly toolCallId: string;
-  readonly sequence: number;
   readonly baseTitle: string | null;
   readonly refinedTitle: string | null;
   readonly effectiveTitle: string | null;
@@ -239,7 +188,6 @@ export interface StoredToolCallEntity {
 /** Authoritative terminal entity materialized in `AcpEntityStore`. */
 export interface StoredTerminalEntity {
   readonly terminalId: string;
-  readonly sequence: number;
   readonly toolCallId: string | null;
   readonly command: string | null;
   readonly args: readonly string[] | null;
@@ -256,7 +204,6 @@ export interface StoredTerminalEntity {
 /** Authoritative compaction entity materialized in `AcpEntityStore`. */
 export interface StoredCompactionEntity {
   readonly compactionId: string;
-  readonly sequence: number;
   readonly status: 'in_progress' | 'completed' | 'failed' | 'cancelled';
   readonly trigger: 'auto' | 'manual' | null;
   readonly preTokens: number | null;
@@ -268,7 +215,6 @@ export interface StoredCompactionEntity {
 /** Authoritative subagent / child-session link materialized on a parent session. */
 export interface StoredSubagentEntity {
   readonly subagentId: string;
-  readonly sequence: number;
   readonly parentSessionId: AgentWireSessionId;
   readonly childSessionId: AgentWireSessionId;
   readonly name: string | null;
@@ -305,7 +251,7 @@ export interface StoredSessionInfo {
 export interface SessionEntityPartition {
   readonly scope: SessionScope;
   readonly cwd: string | null;
-  readonly nextSequence: number;
+  readonly nextStreamId: number;
   readonly activity: SessionActivitySnapshot;
   readonly activeStreamingMessageByRole: Readonly<Record<string, string>>;
   readonly acknowledgedPromptMessageIds: ReadonlySet<string>;
@@ -328,87 +274,7 @@ export interface AcpEntityStore {
   readonly rootSessionId: AgentWireSessionId | null;
   readonly partitions: ReadonlyMap<AgentWireSessionId, SessionEntityPartition>;
   readonly cursorsById: ReadonlyMap<string, StoredCursorRecord>;
-  readonly cursorIdByTargetKey: ReadonlyMap<string, string>;
-}
-
-/** Atomic state transition emitted by `applyDomainEvent` for downstream consumers (`HistoryProjector`). */
-export type EntityTransition =
-  | {
-      readonly kind: 'activity_updated';
-      readonly scope: SessionScope;
-      readonly previous: SessionActivitySnapshot;
-      readonly current: SessionActivitySnapshot;
-    }
-  | {
-      readonly kind: 'message_changed';
-      readonly scope: SessionScope;
-      readonly entity: StoredMessageEntity;
-      readonly isResetOnly: boolean;
-    }
-  | {
-      readonly kind: 'tool_call_changed';
-      readonly scope: SessionScope;
-      readonly entity: StoredToolCallEntity;
-      readonly linkedTerminals: readonly StoredTerminalEntity[];
-    }
-  | {
-      readonly kind: 'standalone_terminal_changed';
-      readonly scope: SessionScope;
-      readonly entity: StoredTerminalEntity;
-    }
-  | {
-      readonly kind: 'compaction_changed';
-      readonly scope: SessionScope;
-      readonly entity: StoredCompactionEntity;
-      readonly isResetOnly: boolean;
-    }
-  | {
-      readonly kind: 'plan_changed';
-      readonly scope: SessionScope;
-      readonly planId: string;
-      readonly plan: DomainPlanDocument | null;
-    }
-  | {
-      readonly kind: 'subagent_changed';
-      readonly scope: SessionScope;
-      readonly entity: StoredSubagentEntity;
-    }
-  | {
-      readonly kind: 'commands_changed';
-      readonly scope: SessionScope;
-      readonly commands: readonly DomainAvailableCommand[];
-    }
-  | {
-      readonly kind: 'config_options_changed';
-      readonly scope: SessionScope;
-      readonly configOptions: readonly DomainConfigOption[];
-    }
-  | {
-      readonly kind: 'session_info_changed';
-      readonly scope: SessionScope;
-      readonly sessionInfo: StoredSessionInfo;
-    }
-  | {
-      readonly kind: 'usage_changed';
-      readonly scope: SessionScope;
-      readonly usage: DomainUsageBreakdown;
-    }
-  | {
-      readonly kind: 'notice_emitted';
-      readonly scope: SessionScope;
-      readonly level: 'info' | 'warning' | 'error';
-      readonly message: string;
-      readonly code?: string;
-    }
-  | {
-      readonly kind: 'replay_completed';
-      readonly scope: SessionScope;
-    };
-
-/** Result of applying an event or acknowledgement to `AcpEntityStore`. */
-export interface EntityStoreStep {
-  readonly store: AcpEntityStore;
-  readonly transitions: readonly EntityTransition[];
+  readonly [CURSOR_TARGET_INDEX]: ReadonlyMap<string, string>;
 }
 
 const makeCursorTargetKey = (
@@ -423,7 +289,7 @@ const createEmptyPartition = (
 ): SessionEntityPartition => ({
   scope,
   cwd,
-  nextSequence: 1,
+  nextStreamId: 1,
   activity: INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   activeStreamingMessageByRole: {},
   acknowledgedPromptMessageIds: new Set(),
@@ -446,6 +312,49 @@ const createEmptyPartition = (
   replayCompleted: false,
 });
 
+const defaultToolCall = (toolCallId: string): StoredToolCallEntity => ({
+  toolCallId,
+  baseTitle: null,
+  refinedTitle: null,
+  effectiveTitle: null,
+  toolKind: undefined,
+  status: 'in_progress',
+  content: [],
+  accumulatedDiffs: [],
+  streamedTextBuffer: '',
+  locations: [],
+  rawInput: undefined,
+  rawOutput: undefined,
+  cancellable: false,
+  linkedTerminalIds: [],
+  meta: null,
+});
+
+const defaultTerminal = (terminalId: string, cwd: string | null): StoredTerminalEntity => ({
+  terminalId,
+  toolCallId: null,
+  command: null,
+  args: null,
+  cwd,
+  status: 'running',
+  output: '',
+  pendingUtf8Bytes: new Uint8Array(0),
+  truncated: false,
+  exitStatus: null,
+  cancellable: false,
+  meta: null,
+});
+
+const defaultCompaction = (compactionId: string): StoredCompactionEntity => ({
+  compactionId,
+  status: 'in_progress',
+  trigger: null,
+  preTokens: null,
+  summaryBlocks: [],
+  awaitingPostResetChunks: false,
+  meta: null,
+});
+
 /** Create an empty `AcpEntityStore`, optionally pre-seeded with a root session scope and `cwd`. */
 export const createAcpEntityStore = (options?: {
   readonly rootSessionId?: AgentWireSessionId;
@@ -455,32 +364,43 @@ export const createAcpEntityStore = (options?: {
   if (options?.rootSessionId) {
     partitions.set(
       options.rootSessionId,
-      createEmptyPartition(
-        {
-          rootSessionId: options.rootSessionId,
-          sessionId: options.rootSessionId,
-          parentSessionId: null,
-        },
-        options.cwd ?? null
-      )
+      createEmptyPartition(rootSessionScope(options.rootSessionId), options.cwd ?? null)
     );
   }
   return {
     rootSessionId: options?.rootSessionId ?? null,
     partitions,
     cursorsById: new Map(),
-    cursorIdByTargetKey: new Map(),
+    [CURSOR_TARGET_INDEX]: new Map(),
   };
 };
 
-/** Look up a forkable `cursorId` associated with a message, tool call, or turn. */
+/** Look up a forkable `cursorId` for an exact `(sessionId, targetType, targetId)` tuple. */
 export const getForkCursorId = (
   store: AcpEntityStore,
   sessionId: AgentWireSessionId,
   targetType: 'message' | 'tool_call' | 'turn',
   targetId: string
 ): string | undefined =>
-  store.cursorIdByTargetKey.get(makeCursorTargetKey(sessionId, targetType, targetId));
+  store[CURSOR_TARGET_INDEX].get(makeCursorTargetKey(sessionId, targetType, targetId));
+
+/**
+ * Resolve a fork anchor given either a direct `cursorId` or a target entity ID
+ * (`message`, `turn`, or `tool_call`) scoped to `sessionId`.
+ */
+export const resolveForkCursorId = (
+  store: AcpEntityStore,
+  sessionId: AgentWireSessionId,
+  cursorOrTargetId: string
+): string | undefined => {
+  const direct = store.cursorsById.get(cursorOrTargetId);
+  if (direct && direct.sessionId === sessionId) return direct.cursorId;
+  for (const targetType of ['message', 'turn', 'tool_call'] as const) {
+    const matched = getForkCursorId(store, sessionId, targetType, cursorOrTargetId);
+    if (matched) return matched;
+  }
+  return undefined;
+};
 
 /**
  * Record an authoritative `PromptResponse.messageId` for echo deduplication.
@@ -490,53 +410,38 @@ export const acknowledgePromptMessageId = (
   store: AcpEntityStore,
   scope: SessionScope,
   messageId: string
-): EntityStoreStep => {
-  if (!messageId) return { store, transitions: [] };
+): AcpEntityStore => {
+  if (!messageId) return store;
   const existingPartition = store.partitions.get(scope.sessionId) ?? createEmptyPartition(scope);
-  if (existingPartition.acknowledgedPromptMessageIds.has(messageId)) {
-    return { store, transitions: [] };
-  }
+  if (existingPartition.acknowledgedPromptMessageIds.has(messageId)) return store;
 
   const nextAck = new Set(existingPartition.acknowledgedPromptMessageIds);
   nextAck.add(messageId);
 
-  let nextMessages = existingPartition.messages;
-  const transitions: EntityTransition[] = [];
   const existingMsg = existingPartition.messages.get(messageId);
-  if (existingMsg && !existingMsg.isAcknowledgedLocalEcho) {
-    const updatedMsg: StoredMessageEntity = {
-      ...existingMsg,
-      isAcknowledgedLocalEcho: true,
-    };
-    const copy = new Map(existingPartition.messages);
-    copy.set(messageId, updatedMsg);
-    nextMessages = copy;
-    transitions.push({
-      kind: 'message_changed',
-      scope,
-      entity: updatedMsg,
-      isResetOnly: false,
-    });
-  }
-
-  const nextPartitions = new Map(store.partitions);
-  nextPartitions.set(scope.sessionId, {
-    ...existingPartition,
-    acknowledgedPromptMessageIds: nextAck,
-    messages: nextMessages,
-  });
+  const nextMessages =
+    existingMsg && !existingMsg.isAcknowledgedLocalEcho
+      ? setInMap(existingPartition.messages, messageId, {
+          ...existingMsg,
+          isAcknowledgedLocalEcho: true,
+        })
+      : existingPartition.messages;
 
   return {
-    store: {
-      ...store,
-      rootSessionId: store.rootSessionId ?? scope.rootSessionId,
-      partitions: nextPartitions,
-    },
-    transitions,
+    ...store,
+    rootSessionId: store.rootSessionId ?? scope.rootSessionId,
+    partitions: setInMap(store.partitions, scope.sessionId, {
+      ...existingPartition,
+      acknowledgedPromptMessageIds: nextAck,
+      messages: nextMessages,
+    }),
   };
 };
 
-/** Reset child-session state upon re-resuming a parent session (per ACP v2 Child Sessions RFD). */
+/**
+ * Reset a session partition, its descendant child partitions, and all fork cursors
+ * belonging to those partitions upon re-resuming from `start` (per ACP v2 Child Sessions RFD).
+ */
 export const resetSessionForReplay = (
   store: AcpEntityStore,
   sessionId: AgentWireSessionId
@@ -544,11 +449,11 @@ export const resetSessionForReplay = (
   const target = store.partitions.get(sessionId);
   if (!target) return store;
 
-  const toRemove = new Set<AgentWireSessionId>();
+  const purgedSessions = new Set<AgentWireSessionId>([sessionId]);
   const collectDescendants = (parentId: AgentWireSessionId) => {
     for (const [candidateId, partition] of store.partitions.entries()) {
-      if (partition.scope.parentSessionId === parentId && !toRemove.has(candidateId)) {
-        toRemove.add(candidateId);
+      if (partition.scope.parentSessionId === parentId && !purgedSessions.has(candidateId)) {
+        purgedSessions.add(candidateId);
         collectDescendants(candidateId);
       }
     }
@@ -556,8 +461,8 @@ export const resetSessionForReplay = (
   collectDescendants(sessionId);
 
   const nextPartitions = new Map(store.partitions);
-  for (const childId of toRemove) {
-    nextPartitions.delete(childId);
+  for (const id of purgedSessions) {
+    if (id !== sessionId) nextPartitions.delete(id);
   }
   nextPartitions.set(sessionId, {
     ...createEmptyPartition(target.scope, target.cwd),
@@ -567,9 +472,22 @@ export const resetSessionForReplay = (
     sessionInfo: target.sessionInfo,
   });
 
+  const nextCursorsById = new Map<string, StoredCursorRecord>();
+  const nextCursorTargetIndex = new Map<string, string>();
+  for (const [cursorId, record] of store.cursorsById.entries()) {
+    if (purgedSessions.has(record.sessionId)) continue;
+    nextCursorsById.set(cursorId, record);
+    nextCursorTargetIndex.set(
+      makeCursorTargetKey(record.sessionId, record.targetType, record.targetId),
+      cursorId
+    );
+  }
+
   return {
     ...store,
     partitions: nextPartitions,
+    cursorsById: nextCursorsById,
+    [CURSOR_TARGET_INDEX]: nextCursorTargetIndex,
   };
 };
 
@@ -580,12 +498,14 @@ const mergeAdjacentTextBlocks = (
   if (incoming.type === 'text' && existing.length > 0) {
     const last = existing[existing.length - 1]!;
     if (last.type === 'text') {
-      const merged: DomainContentBlock = {
-        ...last,
-        text: last.text + incoming.text,
-        meta: applyMetaKeyPatch(last.meta ?? null, incoming.meta),
-      };
-      return [...existing.slice(0, -1), merged];
+      return [
+        ...existing.slice(0, -1),
+        {
+          ...last,
+          text: last.text + incoming.text,
+          meta: applyMetaKeyPatch(last.meta ?? null, incoming.meta),
+        },
+      ];
     }
   }
   return [...existing, incoming];
@@ -596,9 +516,7 @@ const extractDiffsFromToolContent = (
 ): readonly CanonicalDiff[] => {
   const diffs: CanonicalDiff[] = [];
   for (const block of blocks) {
-    if (block.type === 'diff') {
-      diffs.push(block.diff);
-    }
+    if (block.type === 'diff') diffs.push(block.diff);
   }
   return diffs;
 };
@@ -640,115 +558,69 @@ const extractTerminalRefsFromToolContent = (
   return ids;
 };
 
-const collectLinkedTerminals = (
+/** Resolve the owning tool call symmetrically by `terminal.toolCallId` or `toolCall.linkedTerminalIds`. */
+const findOwningToolCall = (
   partition: SessionEntityPartition,
-  toolCall: StoredToolCallEntity
-): readonly StoredTerminalEntity[] => {
-  const seen = new Set<string>();
-  const result: StoredTerminalEntity[] = [];
-  for (const id of toolCall.linkedTerminalIds) {
-    const term = partition.terminals.get(id);
-    if (term && !seen.has(id)) {
-      seen.add(id);
-      result.push(term);
+  terminal: StoredTerminalEntity
+): StoredToolCallEntity | undefined => {
+  if (terminal.toolCallId) {
+    const direct = partition.toolCalls.get(terminal.toolCallId);
+    if (direct) return direct;
+  }
+  for (const toolCall of partition.toolCalls.values()) {
+    if (toolCall.linkedTerminalIds.includes(terminal.terminalId)) {
+      return toolCall;
     }
   }
-  for (const term of partition.terminals.values()) {
-    if (term.toolCallId === toolCall.toolCallId && !seen.has(term.terminalId)) {
-      seen.add(term.terminalId);
-      result.push(term);
-    }
-  }
-  return result;
+  return undefined;
 };
 
-/**
- * Pure reducer applying one `AgentDomainEvent` to `AcpEntityStore` and returning
- * the updated store alongside precise `EntityTransition` descriptors.
- */
-export const applyDomainEvent = (
-  store: AcpEntityStore,
-  event: AgentDomainEvent
-): EntityStoreStep => {
+/** Pure reducer applying one `AgentDomainEvent` to `AcpEntityStore`. */
+export const applyDomainEvent = (store: AcpEntityStore, event: AgentDomainEvent): AcpEntityStore => {
   const scope = event.scope;
   const inheritedCwd =
-    scope.parentSessionId !== null
-      ? (store.partitions.get(scope.parentSessionId)?.cwd ?? null)
-      : null;
+    scope.kind === 'child' ? (store.partitions.get(scope.parentSessionId)?.cwd ?? null) : null;
   const partition =
     store.partitions.get(scope.sessionId) ?? createEmptyPartition(scope, inheritedCwd);
 
   const commitPartition = (
     nextPartition: SessionEntityPartition,
-    transitions: readonly EntityTransition[],
-    extraPartitions?: ReadonlyMap<AgentWireSessionId, SessionEntityPartition>
-  ): EntityStoreStep => {
-    const nextPartitions = new Map(extraPartitions ?? store.partitions);
-    nextPartitions.set(scope.sessionId, nextPartition);
-    return {
-      store: {
-        ...store,
-        rootSessionId: store.rootSessionId ?? scope.rootSessionId,
-        partitions: nextPartitions,
-      },
-      transitions,
-    };
-  };
+    basePartitions: ReadonlyMap<AgentWireSessionId, SessionEntityPartition> = store.partitions
+  ): AcpEntityStore => ({
+    ...store,
+    rootSessionId: store.rootSessionId ?? scope.rootSessionId,
+    partitions: setInMap(basePartitions, scope.sessionId, nextPartition),
+  });
 
   switch (event.kind) {
     case 'activity_changed': {
-      if (areActivitySnapshotsEqual(partition.activity, event.snapshot)) {
-        return { store, transitions: [] };
-      }
-      const previous = partition.activity;
-      const nextUsage = event.snapshot.usage ?? partition.latestUsage;
-      const transitions: EntityTransition[] = [
-        {
-          kind: 'activity_updated',
-          scope,
-          previous,
-          current: event.snapshot,
-        },
-      ];
-      if (event.snapshot.usage) {
-        transitions.push({
-          kind: 'usage_changed',
-          scope,
-          usage: event.snapshot.usage,
-        });
-      }
-      return commitPartition(
-        {
-          ...partition,
-          activity: event.snapshot,
-          activeStreamingMessageByRole:
-            event.snapshot.state === 'idle' ? {} : partition.activeStreamingMessageByRole,
-          latestUsage: nextUsage,
-        },
-        transitions
-      );
+      if (areActivitySnapshotsEqual(partition.activity, event.snapshot)) return store;
+      return commitPartition({
+        ...partition,
+        activity: event.snapshot,
+        activeStreamingMessageByRole:
+          event.snapshot.state === 'idle' ? {} : partition.activeStreamingMessageByRole,
+        latestUsage: event.snapshot.usage ?? partition.latestUsage,
+      });
     }
 
     case 'message_upserted': {
       const existing = partition.messages.get(event.messageId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
       const isEcho =
         event.role === 'user' && partition.acknowledgedPromptMessageIds.has(event.messageId);
 
       let nextBlocks = existing?.blocks ?? [];
       let awaitingPostResetChunks = existing?.awaitingPostResetChunks ?? false;
-      if (event.content.kind === 'clear') {
+      if (event.content === null) {
         nextBlocks = [];
         awaitingPostResetChunks = false;
-      } else if (event.content.kind === 'set') {
-        nextBlocks = event.content.value;
-        awaitingPostResetChunks = event.content.value.length === 0;
+      } else if (event.content !== undefined) {
+        nextBlocks = event.content;
+        awaitingPostResetChunks = event.content.length === 0;
       }
 
       const entity: StoredMessageEntity = {
         messageId: event.messageId,
-        sequence,
         role: event.role,
         blocks: nextBlocks,
         phase: event.phase ?? existing?.phase,
@@ -759,32 +631,24 @@ export const applyDomainEvent = (
         meta: applyMetaKeyPatch(existing?.meta ?? null, event.meta),
       };
 
-      const nextMessages = new Map(partition.messages);
-      nextMessages.set(event.messageId, entity);
-      const nextActiveByRole = {
-        ...partition.activeStreamingMessageByRole,
-        [event.role]: event.messageId,
-      };
-      const isResetOnly = awaitingPostResetChunks && nextBlocks.length === 0;
-
-      return commitPartition(
-        {
-          ...partition,
-          nextSequence,
-          messages: nextMessages,
-          activeStreamingMessageByRole: nextActiveByRole,
+      return commitPartition({
+        ...partition,
+        messages: setInMap(partition.messages, event.messageId, entity),
+        activeStreamingMessageByRole: {
+          ...partition.activeStreamingMessageByRole,
+          [event.role]: event.messageId,
         },
-        [{ kind: 'message_changed', scope, entity, isResetOnly }]
-      );
+      });
     }
 
     case 'message_chunk': {
       const roleKey = `${event.role}:${event.phase ?? ''}`;
+      const fallbackId = `stream-${event.role}-${partition.nextStreamId}`;
       const resolvedId =
         event.messageId ??
         partition.activeStreamingMessageByRole[roleKey] ??
         partition.activeStreamingMessageByRole[event.role] ??
-        `stream-${event.role}-${partition.nextSequence}`;
+        fallbackId;
       const existing = partition.messages.get(resolvedId);
       const canAppendToExisting =
         existing !== undefined &&
@@ -792,103 +656,68 @@ export const applyDomainEvent = (
         (event.messageId !== undefined ||
           (existing.phase ?? undefined) === (event.phase ?? undefined));
 
-      const targetId = canAppendToExisting
-        ? resolvedId
-        : (event.messageId ?? `stream-${event.role}-${partition.nextSequence}`);
+      const targetId = canAppendToExisting ? resolvedId : (event.messageId ?? fallbackId);
       const base = canAppendToExisting ? existing : partition.messages.get(targetId);
-      const sequence = base?.sequence ?? partition.nextSequence;
-      const nextSequence = base ? partition.nextSequence : partition.nextSequence + 1;
+      const nextStreamId = base ? partition.nextStreamId : partition.nextStreamId + 1;
       const isEcho = event.role === 'user' && partition.acknowledgedPromptMessageIds.has(targetId);
 
-      const nextBlocks = mergeAdjacentTextBlocks(base?.blocks ?? [], event.block);
       const entity: StoredMessageEntity = {
         messageId: targetId,
-        sequence,
         role: event.role,
-        blocks: nextBlocks,
+        blocks: mergeAdjacentTextBlocks(base?.blocks ?? [], event.block),
         phase: event.phase ?? base?.phase,
         isAcknowledgedLocalEcho: base?.isAcknowledgedLocalEcho === true || isEcho,
         awaitingPostResetChunks: false,
         meta: applyMetaKeyPatch(base?.meta ?? null, event.meta),
       };
 
-      const nextMessages = new Map(partition.messages);
-      nextMessages.set(targetId, entity);
-      const nextActiveByRole = {
-        ...partition.activeStreamingMessageByRole,
-        [event.role]: targetId,
-        [roleKey]: targetId,
-      };
-
-      return commitPartition(
-        {
-          ...partition,
-          nextSequence,
-          messages: nextMessages,
-          activeStreamingMessageByRole: nextActiveByRole,
+      return commitPartition({
+        ...partition,
+        nextStreamId,
+        messages: setInMap(partition.messages, targetId, entity),
+        activeStreamingMessageByRole: {
+          ...partition.activeStreamingMessageByRole,
+          [event.role]: targetId,
+          [roleKey]: targetId,
         },
-        [{ kind: 'message_changed', scope, entity, isResetOnly: false }]
-      );
+      });
     }
 
     case 'tool_call_upserted': {
       const existing = partition.toolCalls.get(event.toolCallId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
 
       let baseTitle = existing?.baseTitle ?? null;
       let refinedTitle = existing?.refinedTitle ?? null;
-      if (event.title.kind === 'clear') {
+      if (event.title === null) {
         refinedTitle = null;
         if (event.isInitial) baseTitle = null;
-      } else if (event.title.kind === 'set') {
-        const incomingTitle = event.title.value;
+      } else if (event.title !== undefined) {
         if (!existing || event.isInitial || baseTitle === null) {
-          baseTitle = incomingTitle;
-        } else if (incomingTitle.length > 0 && incomingTitle !== baseTitle) {
-          refinedTitle = incomingTitle;
+          baseTitle = event.title;
+        } else if (event.title.length > 0 && event.title !== baseTitle) {
+          refinedTitle = event.title;
         }
       }
-      const effectiveTitle = refinedTitle ?? baseTitle;
-
-      const toolKind = applyOptionalPatch(existing?.toolKind, event.toolKind);
-      const status = applyRequiredPatch(
-        existing?.status ?? 'pending',
-        event.status,
-        existing?.status ?? 'pending'
-      );
 
       let content = existing?.content ?? [];
       let accumulatedDiffs = existing?.accumulatedDiffs ?? [];
-      if (event.content.kind === 'clear') {
+      if (event.content === null) {
         content = [];
         accumulatedDiffs = [];
-      } else if (event.content.kind === 'set') {
-        content = event.content.value;
-        if (event.content.value.length === 0 && !event.isInitial) {
-          accumulatedDiffs = [];
-        } else {
-          accumulatedDiffs = mergeAccumulatedDiffs(
-            accumulatedDiffs,
-            extractDiffsFromToolContent(event.content.value)
-          );
-        }
+      } else if (event.content !== undefined) {
+        content = event.content;
+        accumulatedDiffs =
+          event.content.length === 0 && !event.isInitial
+            ? []
+            : mergeAccumulatedDiffs(accumulatedDiffs, extractDiffsFromToolContent(event.content));
       }
 
       const locations =
-        event.locations.kind === 'clear'
+        event.locations === null
           ? []
-          : event.locations.kind === 'set'
-            ? event.locations.value
+          : event.locations !== undefined
+            ? event.locations
             : (existing?.locations ?? []);
-
-      const rawInput = applyOptionalPatch(existing?.rawInput, event.rawInput);
-      const rawOutput = applyOptionalPatch(existing?.rawOutput, event.rawOutput);
-      const cancellable = applyRequiredPatch(
-        existing?.cancellable ?? false,
-        event.cancellable,
-        false
-      );
 
       const contentTermIds = extractTerminalRefsFromToolContent(content);
       const mergedTermIds = Array.from(
@@ -897,107 +726,49 @@ export const applyDomainEvent = (
 
       const entity: StoredToolCallEntity = {
         toolCallId: event.toolCallId,
-        sequence,
         baseTitle,
         refinedTitle,
-        effectiveTitle,
-        toolKind,
-        status,
+        effectiveTitle: refinedTitle ?? baseTitle,
+        toolKind: applyOptional(existing?.toolKind, event.toolKind),
+        status: event.status ?? existing?.status ?? 'pending',
         content,
         accumulatedDiffs,
         streamedTextBuffer:
-          event.content.kind === 'clear' ||
-          (event.content.kind === 'set' && event.content.value.length > 0)
+          event.content === null || (event.content !== undefined && event.content.length > 0)
             ? ''
             : (existing?.streamedTextBuffer ?? ''),
         locations,
-        rawInput,
-        rawOutput,
-        cancellable,
+        rawInput: applyValuePatch(existing?.rawInput, event.rawInput),
+        rawOutput: applyValuePatch(existing?.rawOutput, event.rawOutput),
+        cancellable: event.cancellable ?? existing?.cancellable ?? false,
         linkedTerminalIds: mergedTermIds,
         meta: applyMetaKeyPatch(existing?.meta ?? null, event.meta),
       };
 
-      const nextToolCalls = new Map(partition.toolCalls);
-      nextToolCalls.set(event.toolCallId, entity);
-      const nextPartition: SessionEntityPartition = {
+      return commitPartition({
         ...partition,
-        nextSequence,
-        toolCalls: nextToolCalls,
-      };
-
-      return commitPartition(nextPartition, [
-        {
-          kind: 'tool_call_changed',
-          scope,
-          entity,
-          linkedTerminals: collectLinkedTerminals(nextPartition, entity),
-        },
-      ]);
+        toolCalls: setInMap(partition.toolCalls, event.toolCallId, entity),
+      });
     }
 
     case 'tool_call_chunk': {
-      const existing = partition.toolCalls.get(event.toolCallId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
-      const streamedTextBuffer = (existing?.streamedTextBuffer ?? '') + event.deltaText;
-
-      const entity: StoredToolCallEntity = existing
-        ? {
-            ...existing,
-            streamedTextBuffer,
-          }
-        : {
-            toolCallId: event.toolCallId,
-            sequence,
-            baseTitle: null,
-            refinedTitle: null,
-            effectiveTitle: null,
-            toolKind: undefined,
-            status: 'in_progress',
-            content: [],
-            accumulatedDiffs: [],
-            streamedTextBuffer,
-            locations: [],
-            rawInput: undefined,
-            rawOutput: undefined,
-            cancellable: false,
-            linkedTerminalIds: [],
-            meta: null,
-          };
-
-      const nextToolCalls = new Map(partition.toolCalls);
-      nextToolCalls.set(event.toolCallId, entity);
-      const nextPartition: SessionEntityPartition = {
+      const existing = partition.toolCalls.get(event.toolCallId) ?? defaultToolCall(event.toolCallId);
+      return commitPartition({
         ...partition,
-        nextSequence,
-        toolCalls: nextToolCalls,
-      };
-
-      return commitPartition(nextPartition, [
-        {
-          kind: 'tool_call_changed',
-          scope,
-          entity,
-          linkedTerminals: collectLinkedTerminals(nextPartition, entity),
-        },
-      ]);
+        toolCalls: setInMap(partition.toolCalls, event.toolCallId, {
+          ...existing,
+          streamedTextBuffer: existing.streamedTextBuffer + event.deltaText,
+        }),
+      });
     }
 
     case 'terminal_upserted': {
       const existing = partition.terminals.get(event.terminalId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
-      const status = applyRequiredPatch(
-        existing?.status ?? 'running',
-        event.status,
-        existing?.status ?? 'running'
-      );
-      const isSettled = status !== 'running';
+      const status = event.status ?? existing?.status ?? 'running';
 
       let output = existing?.output ?? '';
       let pendingUtf8Bytes = existing?.pendingUtf8Bytes ?? new Uint8Array(0);
-      if (isSettled && pendingUtf8Bytes.length > 0) {
+      if (status !== 'running' && pendingUtf8Bytes.length > 0) {
         const flushed = decodeStreamingUtf8(pendingUtf8Bytes, new Uint8Array(0), true);
         output += flushed.text;
         pendingUtf8Bytes = flushed.remainder;
@@ -1005,288 +776,173 @@ export const applyDomainEvent = (
 
       const entity: StoredTerminalEntity = {
         terminalId: event.terminalId,
-        sequence,
-        toolCallId: applyNullablePatch(existing?.toolCallId ?? null, event.toolCallId),
-        command: applyNullablePatch(existing?.command ?? null, event.command),
-        args: applyNullablePatch(existing?.args ?? null, event.args),
-        cwd: applyNullablePatch(existing?.cwd ?? partition.cwd, event.cwd),
+        toolCallId: applyNullable(existing?.toolCallId ?? null, event.toolCallId),
+        command: applyNullable(existing?.command ?? null, event.command),
+        args: applyNullable(existing?.args ?? null, event.args),
+        cwd: applyNullable(existing?.cwd ?? partition.cwd, event.cwd),
         status,
         output,
         pendingUtf8Bytes,
         truncated: existing?.truncated ?? false,
-        exitStatus: applyNullablePatch(existing?.exitStatus ?? null, event.exitStatus),
-        cancellable: applyRequiredPatch(existing?.cancellable ?? false, event.cancellable, false),
+        exitStatus: applyNullable(existing?.exitStatus ?? null, event.exitStatus),
+        cancellable: event.cancellable ?? existing?.cancellable ?? false,
         meta: applyMetaKeyPatch(existing?.meta ?? null, event.meta),
       };
 
-      const nextTerminals = new Map(partition.terminals);
-      nextTerminals.set(event.terminalId, entity);
-
       let nextToolCalls = partition.toolCalls;
-      let linkedToolEntity: StoredToolCallEntity | undefined;
-      if (entity.toolCallId) {
-        const parentTool = partition.toolCalls.get(entity.toolCallId);
-        if (parentTool) {
-          const updatedIds = parentTool.linkedTerminalIds.includes(entity.terminalId)
-            ? parentTool.linkedTerminalIds
-            : [...parentTool.linkedTerminalIds, entity.terminalId];
-          linkedToolEntity =
-            updatedIds === parentTool.linkedTerminalIds
-              ? parentTool
-              : { ...parentTool, linkedTerminalIds: updatedIds };
-          if (linkedToolEntity !== parentTool) {
-            const copy = new Map(partition.toolCalls);
-            copy.set(parentTool.toolCallId, linkedToolEntity);
-            nextToolCalls = copy;
-          }
-        }
+      const owningTool = findOwningToolCall(partition, entity);
+      if (owningTool && !owningTool.linkedTerminalIds.includes(entity.terminalId)) {
+        nextToolCalls = setInMap(partition.toolCalls, owningTool.toolCallId, {
+          ...owningTool,
+          linkedTerminalIds: [...owningTool.linkedTerminalIds, entity.terminalId],
+        });
       }
 
-      const nextPartition: SessionEntityPartition = {
+      return commitPartition({
         ...partition,
-        nextSequence,
-        terminals: nextTerminals,
+        terminals: setInMap(partition.terminals, event.terminalId, entity),
         toolCalls: nextToolCalls,
-      };
-
-      const transitions: EntityTransition[] = linkedToolEntity
-        ? [
-            {
-              kind: 'tool_call_changed',
-              scope,
-              entity: linkedToolEntity,
-              linkedTerminals: collectLinkedTerminals(nextPartition, linkedToolEntity),
-            },
-          ]
-        : [{ kind: 'standalone_terminal_changed', scope, entity }];
-
-      return commitPartition(nextPartition, transitions);
+      });
     }
 
     case 'terminal_output_chunk': {
-      const existing = partition.terminals.get(event.terminalId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
+      const existing =
+        partition.terminals.get(event.terminalId) ?? defaultTerminal(event.terminalId, partition.cwd);
 
-      let nextOutput = existing?.output ?? '';
-      let nextRemainder = existing?.pendingUtf8Bytes ?? new Uint8Array(0);
+      let nextOutput = existing.output;
+      let nextRemainder = existing.pendingUtf8Bytes;
 
-      if (event.dataBase64 !== undefined) {
-        const incomingBytes = decodeBase64ToBytes(event.dataBase64);
-        const decoded = decodeStreamingUtf8(
-          nextRemainder,
-          incomingBytes,
-          existing !== undefined && existing.status !== 'running'
-        );
-        nextOutput += decoded.text;
-        nextRemainder = decoded.remainder;
-      } else if (event.textDelta !== undefined) {
-        nextOutput += event.textDelta;
-      } else if (event.snapshotText !== undefined) {
-        nextOutput = mergeSnapshotTerminalOutput(nextOutput, event.snapshotText);
+      switch (event.payload.encoding) {
+        case 'base64': {
+          const decoded = decodeStreamingUtf8(
+            nextRemainder,
+            decodeBase64ToBytes(event.payload.dataBase64),
+            existing.status !== 'running'
+          );
+          nextOutput += decoded.text;
+          nextRemainder = decoded.remainder;
+          break;
+        }
+        case 'text_delta': {
+          nextOutput += event.payload.text;
+          break;
+        }
+        case 'snapshot': {
+          nextOutput = mergeTerminalOutputSnapshot(nextOutput, event.payload.text, {
+            maxWindow: 4096,
+            minOverlap: 1,
+          });
+          break;
+        }
       }
 
-      const bounded = boundUtf8Tail(nextOutput, MAX_ENTITY_STORE_TERMINAL_BUFFER_BYTES);
-      const entity: StoredTerminalEntity = existing
-        ? {
-            ...existing,
-            output: bounded.text,
-            pendingUtf8Bytes: nextRemainder,
-            truncated: existing.truncated || bounded.truncated || event.truncated === true,
-          }
-        : {
-            terminalId: event.terminalId,
-            sequence,
-            toolCallId: null,
-            command: null,
-            args: null,
-            cwd: partition.cwd,
-            status: 'running',
-            output: bounded.text,
-            pendingUtf8Bytes: nextRemainder,
-            truncated: bounded.truncated || event.truncated === true,
-            exitStatus: null,
-            cancellable: false,
-            meta: null,
-          };
-
-      const nextTerminals = new Map(partition.terminals);
-      nextTerminals.set(event.terminalId, entity);
-      const nextPartition: SessionEntityPartition = {
-        ...partition,
-        nextSequence,
-        terminals: nextTerminals,
+      const bounded = truncateUtf8Tail(nextOutput, MAX_ENTITY_STORE_TERMINAL_BUFFER_BYTES);
+      const entity: StoredTerminalEntity = {
+        ...existing,
+        output: bounded.text,
+        pendingUtf8Bytes: nextRemainder,
+        truncated: existing.truncated || bounded.truncated || event.truncated === true,
       };
 
-      const owningTool =
-        (entity.toolCallId ? nextPartition.toolCalls.get(entity.toolCallId) : undefined) ??
-        Array.from(nextPartition.toolCalls.values()).find((tc) =>
-          tc.linkedTerminalIds.includes(entity.terminalId)
-        );
+      let nextToolCalls = partition.toolCalls;
+      const owningTool = findOwningToolCall(partition, entity);
+      if (owningTool && !owningTool.linkedTerminalIds.includes(entity.terminalId)) {
+        nextToolCalls = setInMap(partition.toolCalls, owningTool.toolCallId, {
+          ...owningTool,
+          linkedTerminalIds: [...owningTool.linkedTerminalIds, entity.terminalId],
+        });
+      }
 
-      const transitions: EntityTransition[] = owningTool
-        ? [
-            {
-              kind: 'tool_call_changed',
-              scope,
-              entity: owningTool,
-              linkedTerminals: collectLinkedTerminals(nextPartition, owningTool),
-            },
-          ]
-        : [{ kind: 'standalone_terminal_changed', scope, entity }];
-
-      return commitPartition(nextPartition, transitions);
+      return commitPartition({
+        ...partition,
+        terminals: setInMap(partition.terminals, event.terminalId, entity),
+        toolCalls: nextToolCalls,
+      });
     }
 
     case 'compaction_upserted': {
       const existing = partition.compactions.get(event.compactionId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
-
       let summaryBlocks = existing?.summaryBlocks ?? [];
       let awaitingPostResetChunks = existing?.awaitingPostResetChunks ?? false;
-      if (event.summary.kind === 'clear') {
+      if (event.summary === null) {
         summaryBlocks = [];
         awaitingPostResetChunks = false;
-      } else if (event.summary.kind === 'set') {
-        summaryBlocks = event.summary.value;
-        awaitingPostResetChunks = event.summary.value.length === 0;
+      } else if (event.summary !== undefined) {
+        summaryBlocks = event.summary;
+        awaitingPostResetChunks = event.summary.length === 0;
       }
 
       const entity: StoredCompactionEntity = {
         compactionId: event.compactionId,
-        sequence,
-        status: applyRequiredPatch(
-          existing?.status ?? 'in_progress',
-          event.status,
-          existing?.status ?? 'in_progress'
-        ),
-        trigger: applyNullablePatch(existing?.trigger ?? null, event.trigger),
-        preTokens: applyNullablePatch(existing?.preTokens ?? null, event.preTokens),
+        status: event.status ?? existing?.status ?? 'in_progress',
+        trigger: applyNullable(existing?.trigger ?? null, event.trigger),
+        preTokens: applyNullable(existing?.preTokens ?? null, event.preTokens),
         summaryBlocks,
         awaitingPostResetChunks,
         meta: applyMetaKeyPatch(existing?.meta ?? null, event.meta),
       };
 
-      const nextCompactions = new Map(partition.compactions);
-      nextCompactions.set(event.compactionId, entity);
-      const isResetOnly =
-        awaitingPostResetChunks &&
-        summaryBlocks.length === 0 &&
-        existing !== undefined &&
-        existing.status === entity.status;
-
-      return commitPartition(
-        {
-          ...partition,
-          nextSequence,
-          compactions: nextCompactions,
-        },
-        [{ kind: 'compaction_changed', scope, entity, isResetOnly }]
-      );
+      return commitPartition({
+        ...partition,
+        compactions: setInMap(partition.compactions, event.compactionId, entity),
+      });
     }
 
     case 'compaction_summary_chunk': {
-      const existing = partition.compactions.get(event.compactionId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
-
-      const entity: StoredCompactionEntity = existing
-        ? {
-            ...existing,
-            summaryBlocks: mergeAdjacentTextBlocks(existing.summaryBlocks, event.block),
-            awaitingPostResetChunks: false,
-          }
-        : {
-            compactionId: event.compactionId,
-            sequence,
-            status: 'in_progress',
-            trigger: null,
-            preTokens: null,
-            summaryBlocks: [event.block],
-            awaitingPostResetChunks: false,
-            meta: null,
-          };
-
-      const nextCompactions = new Map(partition.compactions);
-      nextCompactions.set(event.compactionId, entity);
-
-      return commitPartition(
-        {
-          ...partition,
-          nextSequence,
-          compactions: nextCompactions,
-        },
-        [{ kind: 'compaction_changed', scope, entity, isResetOnly: false }]
-      );
+      const existing =
+        partition.compactions.get(event.compactionId) ?? defaultCompaction(event.compactionId);
+      return commitPartition({
+        ...partition,
+        compactions: setInMap(partition.compactions, event.compactionId, {
+          ...existing,
+          summaryBlocks: mergeAdjacentTextBlocks(existing.summaryBlocks, event.block),
+          awaitingPostResetChunks: false,
+        }),
+      });
     }
 
     case 'plan_upserted': {
-      const nextPlans = new Map(partition.plans);
-      nextPlans.set(event.plan.planId, event.plan);
-      return commitPartition(
-        {
-          ...partition,
-          plans: nextPlans,
-        },
-        [{ kind: 'plan_changed', scope, planId: event.plan.planId, plan: event.plan }]
-      );
+      return commitPartition({
+        ...partition,
+        plans: setInMap(partition.plans, event.plan.planId, event.plan),
+      });
     }
 
     case 'plan_removed': {
-      if (!partition.plans.has(event.planId)) return { store, transitions: [] };
+      if (!partition.plans.has(event.planId)) return store;
       const nextPlans = new Map(partition.plans);
       nextPlans.delete(event.planId);
-      return commitPartition(
-        {
-          ...partition,
-          plans: nextPlans,
-        },
-        [{ kind: 'plan_changed', scope, planId: event.planId, plan: null }]
-      );
+      return commitPartition({
+        ...partition,
+        plans: nextPlans,
+      });
     }
 
     case 'subagent_upserted': {
       const existing = partition.subagents.get(event.subagentId);
-      const sequence = existing?.sequence ?? partition.nextSequence;
-      const nextSequence = existing ? partition.nextSequence : partition.nextSequence + 1;
-      const resolvedCwd = applyNullablePatch(existing?.cwd ?? partition.cwd, event.cwd);
+      const resolvedCwd = applyNullable(existing?.cwd ?? partition.cwd, event.cwd);
 
       const entity: StoredSubagentEntity = {
         subagentId: event.subagentId,
-        sequence,
         parentSessionId: scope.sessionId,
         childSessionId: event.childSessionId,
-        name: applyNullablePatch(existing?.name ?? null, event.name),
-        role: applyNullablePatch(existing?.role ?? null, event.role),
-        description: applyNullablePatch(existing?.description ?? null, event.description),
-        status: applyRequiredPatch(
-          existing?.status ?? 'pending',
-          event.status,
-          existing?.status ?? 'pending'
-        ),
-        toolCallId: applyNullablePatch(existing?.toolCallId ?? null, event.toolCallId),
+        name: applyNullable(existing?.name ?? null, event.name),
+        role: applyNullable(existing?.role ?? null, event.role),
+        description: applyNullable(existing?.description ?? null, event.description),
+        status: event.status ?? existing?.status ?? 'pending',
+        toolCallId: applyNullable(existing?.toolCallId ?? null, event.toolCallId),
         cwd: resolvedCwd,
-        modelId: applyNullablePatch(existing?.modelId ?? null, event.modelId),
-        cancellable: applyRequiredPatch(existing?.cancellable ?? false, event.cancellable, false),
-        summary: applyNullablePatch(existing?.summary ?? null, event.summary),
-        error: applyNullablePatch(existing?.error ?? null, event.error),
+        modelId: applyNullable(existing?.modelId ?? null, event.modelId),
+        cancellable: event.cancellable ?? existing?.cancellable ?? false,
+        summary: applyNullable(existing?.summary ?? null, event.summary),
+        error: applyNullable(existing?.error ?? null, event.error),
         meta: applyMetaKeyPatch(existing?.meta ?? null, event.meta),
       };
 
-      const nextSubagents = new Map(partition.subagents);
-      nextSubagents.set(event.subagentId, entity);
-      const nextChildMap = new Map(partition.childSessionToSubagentId);
-      nextChildMap.set(event.childSessionId, event.subagentId);
-
-      const extraPartitions = new Map(store.partitions);
-      const childScope: SessionScope = {
-        rootSessionId: scope.rootSessionId,
-        sessionId: event.childSessionId,
-        parentSessionId: scope.sessionId,
-      };
-      const existingChild = extraPartitions.get(event.childSessionId);
-      extraPartitions.set(
+      const childScope = childSessionScope(scope, event.childSessionId);
+      const existingChild = store.partitions.get(event.childSessionId);
+      const basePartitions = setInMap(
+        store.partitions,
         event.childSessionId,
         existingChild
           ? { ...existingChild, scope: childScope, cwd: resolvedCwd ?? existingChild.cwd }
@@ -1296,120 +952,87 @@ export const applyDomainEvent = (
       return commitPartition(
         {
           ...partition,
-          nextSequence,
-          subagents: nextSubagents,
-          childSessionToSubagentId: nextChildMap,
+          subagents: setInMap(partition.subagents, event.subagentId, entity),
+          childSessionToSubagentId: setInMap(
+            partition.childSessionToSubagentId,
+            event.childSessionId,
+            event.subagentId
+          ),
         },
-        [{ kind: 'subagent_changed', scope, entity }],
-        extraPartitions
+        basePartitions
       );
     }
 
     case 'cursor_updated': {
       const targetKey = makeCursorTargetKey(scope.sessionId, event.targetType, event.targetId);
       const nextCursorsById = new Map(store.cursorsById);
-      const nextCursorIdByTargetKey = new Map(store.cursorIdByTargetKey);
+      const nextCursorTargetIndex = new Map(store[CURSOR_TARGET_INDEX]);
 
       if (!event.canFork) {
         nextCursorsById.delete(event.cursorId);
-        if (nextCursorIdByTargetKey.get(targetKey) === event.cursorId) {
-          nextCursorIdByTargetKey.delete(targetKey);
+        if (nextCursorTargetIndex.get(targetKey) === event.cursorId) {
+          nextCursorTargetIndex.delete(targetKey);
         }
       } else {
-        const record: StoredCursorRecord = {
+        nextCursorsById.set(event.cursorId, {
           cursorId: event.cursorId,
           sessionId: scope.sessionId,
           targetType: event.targetType,
           targetId: event.targetId,
-        };
-        nextCursorsById.set(event.cursorId, record);
-        nextCursorIdByTargetKey.set(targetKey, event.cursorId);
+        });
+        nextCursorTargetIndex.set(targetKey, event.cursorId);
       }
 
       return {
-        store: {
-          ...store,
-          cursorsById: nextCursorsById,
-          cursorIdByTargetKey: nextCursorIdByTargetKey,
-        },
-        transitions: [],
+        ...store,
+        cursorsById: nextCursorsById,
+        [CURSOR_TARGET_INDEX]: nextCursorTargetIndex,
       };
     }
 
     case 'commands_updated': {
-      return commitPartition(
-        {
-          ...partition,
-          commands: event.commands,
-        },
-        [{ kind: 'commands_changed', scope, commands: event.commands }]
-      );
+      return commitPartition({
+        ...partition,
+        commands: event.commands,
+      });
     }
 
     case 'config_options_updated': {
-      return commitPartition(
-        {
-          ...partition,
-          configOptions: event.configOptions,
-        },
-        [{ kind: 'config_options_changed', scope, configOptions: event.configOptions }]
-      );
+      return commitPartition({
+        ...partition,
+        configOptions: event.configOptions,
+      });
     }
 
     case 'session_info_updated': {
-      const sessionInfo: StoredSessionInfo = {
-        title: applyNullablePatch(partition.sessionInfo.title, event.title),
-        titleSource: event.titleSource ?? partition.sessionInfo.titleSource,
-        updatedAt: applyNullablePatch(partition.sessionInfo.updatedAt, event.updatedAt),
-        archived: applyRequiredPatch(
-          partition.sessionInfo.archived,
-          event.archived,
-          partition.sessionInfo.archived
-        ),
-        meta: applyMetaKeyPatch(partition.sessionInfo.meta, event.meta),
-      };
-      return commitPartition(
-        {
-          ...partition,
-          sessionInfo,
+      return commitPartition({
+        ...partition,
+        sessionInfo: {
+          title: applyNullable(partition.sessionInfo.title, event.title),
+          titleSource: event.titleSource ?? partition.sessionInfo.titleSource,
+          updatedAt: applyNullable(partition.sessionInfo.updatedAt, event.updatedAt),
+          archived: event.archived ?? partition.sessionInfo.archived,
+          meta: applyMetaKeyPatch(partition.sessionInfo.meta, event.meta),
         },
-        [{ kind: 'session_info_changed', scope, sessionInfo }]
-      );
+      });
     }
 
     case 'usage_updated': {
-      return commitPartition(
-        {
-          ...partition,
-          latestUsage: event.usage,
-        },
-        [{ kind: 'usage_changed', scope, usage: event.usage }]
-      );
+      return commitPartition({
+        ...partition,
+        latestUsage: event.usage,
+      });
     }
 
     case 'notice': {
-      return {
-        store,
-        transitions: [
-          {
-            kind: 'notice_emitted',
-            scope,
-            level: event.level,
-            message: event.message,
-            code: event.code,
-          },
-        ],
-      };
+      return store;
     }
 
     case 'replay_completed': {
-      return commitPartition(
-        {
-          ...partition,
-          replayCompleted: true,
-        },
-        [{ kind: 'replay_completed', scope }]
-      );
+      return commitPartition({
+        ...partition,
+        replayCompleted: true,
+      });
     }
   }
 };

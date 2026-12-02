@@ -16,7 +16,7 @@ import { readLodyExtensionMeta, type AgentProtocolVersion } from '@lody/shared/a
 import type { LodySessionConfig, LodyWorktreeProject } from 'acp-extension-core';
 import { z } from 'zod';
 
-const LodyGoalSnapshotSchema = z.object({
+export const LodyGoalSnapshotSchema = z.object({
   objective: z.string(),
   status: z.enum(['active', 'paused', 'blocked', 'limited', 'complete']),
   tokenBudget: z.number().nullable().optional(),
@@ -32,9 +32,7 @@ const LodyNoticeInnerSchema = z.object({
   source: z.string().optional(),
 });
 
-const LodySessionTitleSchema = z.object({
-  titleSource: z.enum(['explicit', 'generated', 'fallback', 'unset']),
-});
+const TitleSourceSchema = z.enum(['explicit', 'generated', 'fallback', 'unset']);
 
 /** Build `_meta` extension payload for `session/new`, `session/load`, `session/resume`, or `session/fork`. */
 export const encodeSessionSetupExtensionMeta = (args: {
@@ -59,30 +57,6 @@ export const encodeSessionSetupExtensionMeta = (args: {
         }
       : undefined;
 
-  if (args.protocolVersion === 2) {
-    const v2Meta: Record<string, unknown> = {};
-    if (args.worktreeProject) {
-      v2Meta['ai.lody/worktree_project'] = args.worktreeProject;
-    }
-    if (args.forkAtTurnId !== undefined) {
-      v2Meta['ai.lody/fork_at_turn'] = { version: 1, turnId: args.forkAtTurnId };
-    }
-    if (sessionConfig) {
-      v2Meta['ai.lody/session_config'] = sessionConfig;
-    }
-    const legacyMirror: Record<string, unknown> = {
-      ...(args.worktreeProject ? { worktreeProject: args.worktreeProject } : {}),
-      ...(args.forkAtTurnId !== undefined
-        ? { forkAtTurn: { version: 1, turnId: args.forkAtTurnId } }
-        : {}),
-      ...(sessionConfig ? { sessionConfig } : {}),
-    };
-    if (Object.keys(legacyMirror).length > 0) {
-      v2Meta.lody = legacyMirror;
-    }
-    return Object.keys(v2Meta).length > 0 ? { _meta: v2Meta } : {};
-  }
-
   const lody: Record<string, unknown> = {
     ...(args.worktreeProject ? { worktreeProject: args.worktreeProject } : {}),
     ...(args.forkAtTurnId !== undefined
@@ -90,6 +64,18 @@ export const encodeSessionSetupExtensionMeta = (args: {
       : {}),
     ...(sessionConfig ? { sessionConfig } : {}),
   };
+
+  if (args.protocolVersion === 2) {
+    const v2Meta: Record<string, unknown> = {
+      ...(args.worktreeProject ? { 'ai.lody/worktree_project': args.worktreeProject } : {}),
+      ...(args.forkAtTurnId !== undefined
+        ? { 'ai.lody/fork_at_turn': { version: 1, turnId: args.forkAtTurnId } }
+        : {}),
+      ...(sessionConfig ? { 'ai.lody/session_config': sessionConfig } : {}),
+      ...(Object.keys(lody).length > 0 ? { lody } : {}),
+    };
+    return Object.keys(v2Meta).length > 0 ? { _meta: v2Meta } : {};
+  }
 
   if (args.clientIdentifier === undefined && Object.keys(lody).length === 0) {
     return {};
@@ -114,22 +100,9 @@ export const decodeGoalFromSessionInfoMeta = (
   | { readonly kind: 'updated'; readonly goal: SessionGoalContent } => {
   if (!meta) return { kind: 'absent' };
   const raw = readLodyExtensionMeta(meta, 'goal', 'goal');
-  if (raw === undefined) {
-    const legacy = meta.lody;
-    const explicitlyNullLegacy =
-      typeof legacy === 'object' &&
-      legacy !== null &&
-      !Array.isArray(legacy) &&
-      Object.hasOwn(legacy, 'goal') &&
-      (legacy as Record<string, unknown>).goal === null;
-    if (explicitlyNullLegacy) {
-      return { kind: 'cleared', threadId };
-    }
-    return { kind: 'absent' };
-  }
-  if (raw === null) {
-    return { kind: 'cleared', threadId };
-  }
+  if (raw === undefined) return { kind: 'absent' };
+  if (raw === null) return { kind: 'cleared', threadId };
+
   const parsed = LodyGoalSnapshotSchema.safeParse(raw);
   if (!parsed.success) {
     return { kind: 'invalid', message: parsed.error.message };
@@ -177,23 +150,10 @@ export const resolveAuthoritativeSessionTitle = (args: {
   readonly cliType?: AgentConfigCliType;
   readonly agentType?: string;
 }): string | null => {
-  const rawV2Source = args.meta?.['ai.lody/title_source'];
-  const legacyLody = args.meta?.lody;
-  const hasLegacyTitleSource =
-    typeof legacyLody === 'object' && legacyLody !== null && 'titleSource' in legacyLody;
-
-  let parsedSource: 'explicit' | 'generated' | 'fallback' | 'unset' | undefined;
-  let hasTitleSourceTag = false;
-
-  if (rawV2Source !== undefined) {
-    hasTitleSourceTag = true;
-    const v2Check = z.enum(['explicit', 'generated', 'fallback', 'unset']).safeParse(rawV2Source);
-    if (v2Check.success) parsedSource = v2Check.data;
-  } else if (hasLegacyTitleSource) {
-    hasTitleSourceTag = true;
-    const legacyCheck = LodySessionTitleSchema.safeParse(legacyLody);
-    if (legacyCheck.success) parsedSource = legacyCheck.data.titleSource;
-  }
+  const rawSource = readLodyExtensionMeta(args.meta, 'title_source', 'titleSource');
+  const hasTitleSourceTag = rawSource !== undefined;
+  const parsed = hasTitleSourceTag ? TitleSourceSchema.safeParse(rawSource) : undefined;
+  const parsedSource = parsed?.success ? parsed.data : undefined;
 
   const trustsUntagged = trustsUntaggedAcpSessionTitle(args.cliType, args.agentType);
   const isAuthoritative = hasTitleSourceTag

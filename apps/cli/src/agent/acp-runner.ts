@@ -4,14 +4,14 @@ import {
   isAntigravityRegistryAgent,
 } from './antigravity-quota';
 import {
+  initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
   type StandaloneSessionArchiveResult,
-} from './drivers/extensions/archive-port';
-import { initializeAndQueryAcpRateLimits } from './drivers/extensions/rate-limits-port';
+} from './drivers/extensions/lody-extension-ports';
 import {
   createProtocolVersionCacheStore,
   type ProtocolVersionCacheStore,
-} from './runtime/negotiator';
+} from './drivers/negotiate-connection';
 import { platformLayer, toShared } from '@/platform/process-options';
 import { Effect } from 'effect';
 import { z } from 'zod';
@@ -168,8 +168,7 @@ export const daemonProtocolVersionCache: ProtocolVersionCacheStore =
 export const createAcpClient = async (options: CreateAcpClientOptions) => {
   const sessionId = options.sessionId ?? (uuidV4() as SessionId);
   options.logger.debug(`[${sessionId}] createAcpClient: creating AgentClient`);
-  const effectiveVersionCache =
-    options.versionCache ?? (options.agentVersionKey ? daemonProtocolVersionCache : undefined);
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const client = new AgentClient({
     logger: options.logger,
     sessionId,
@@ -206,15 +205,21 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     onWriteTextFile: options.onWriteTextFile,
   });
   options.logger.debug(`[${sessionId}] createAcpClient: AgentClient created, calling startSession`);
-  const sessionResponse = await client.startSession(
-    options.stream,
-    options.workdir,
-    options.resumeSessionId,
-    options.startupTimeouts,
-    options.startupAbort,
-    options.forkSessionId,
-    options.forkSessionTurnId
-  );
+  let sessionResponse: Awaited<ReturnType<AgentClient['startSession']>>;
+  try {
+    sessionResponse = await client.startSession(
+      options.stream,
+      options.workdir,
+      options.resumeSessionId,
+      options.startupTimeouts,
+      options.startupAbort,
+      options.forkSessionId,
+      options.forkSessionTurnId
+    );
+  } catch (error) {
+    await client.shutdownRuntime().catch(() => {});
+    throw error;
+  }
   options.logger.debug(
     `[${sessionId}] createAcpClient: startSession returned (acpSessionId=${sessionResponse.sessionId})`
   );
@@ -434,9 +439,10 @@ export class AcpQuotaCleanupError extends Error {
 
 export async function initializeAndReadAcpRateLimits(
   stream: Stream,
-  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string }
+  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string },
+  signal?: AbortSignal
 ) {
-  return await initializeAndQueryAcpRateLimits(stream, agent);
+  return await initializeAndQueryAcpRateLimits(stream, signal, agent);
 }
 
 /** Core queries need no session; official Antigravity /usage needs an isolated scratch session. */
@@ -487,17 +493,19 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     const started = await startLocalAcpProtocol(
       workdir ? { ...options, workdir } : options,
       async ({ stream, startupAbort }) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutController = new AbortController();
+        const timer = setTimeout(
+          () => timeoutController.abort(new Error('Rate-limit query timed out')),
+          20_000
+        );
         try {
           const snapshot = await Promise.race([
-            initializeAndReadAcpRateLimits(stream, {
-              ...options,
-              workdir: workdir ?? options.workdir,
-            }),
+            initializeAndReadAcpRateLimits(
+              stream,
+              { ...options, workdir: workdir ?? options.workdir },
+              timeoutController.signal
+            ),
             ...(startupAbort ? [startupAbort] : []),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error('Rate-limit query timed out')), 20_000);
-            }),
           ]);
           return { snapshot };
         } finally {
