@@ -796,7 +796,6 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(status.success).toBe(true);
     expect(status.connection?.publicUrl).toBe(created.connection?.publicUrl);
 
-    // Encrypted shared member checks execution principal while preserving display account approval.
     const e2eeStatus = await service.getStatus(
       {
         type: 'session/preview-status',
@@ -810,7 +809,6 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(e2eeStatus.success).toBe(true);
     expect(e2eeStatus.connection?.publicUrl).toBe(created.connection?.publicUrl);
 
-    // Unauthorized team member is rejected on every control path without affecting the live preview.
     await expect(
       service.authorizeRemoteControl(
         sessionId,
@@ -842,7 +840,6 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(deniedRevoke).toMatchObject({ success: false, error: 'grant_denied' });
     expect(state().connection?.status).toBe('active');
 
-    // Authorized team member can revoke the preview.
     const revoked = await service.revokePreview({
       type: 'session/preview-revoke',
       machineId,

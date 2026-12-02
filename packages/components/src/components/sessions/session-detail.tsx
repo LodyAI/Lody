@@ -1303,8 +1303,6 @@ const SessionDetail = ({
     id: number;
   } | null>(null);
   const browserCandidateNavigationSequenceRef = useRef(0);
-  // Keeps recently-opened desktop Browser panels mounted across conversation and
-  // tab switches for a bounded TTL so remote web pages stay alive without reloading.
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
@@ -3786,8 +3784,6 @@ const SessionDetail = ({
     return () => clearTimeout(timer);
   }, [cachedBrowserSessions, openDesktopBrowserSession]);
 
-  // Wait for session metadata before discarding a restored Browser tab; only a
-  // draft tab has no persisted session to browse.
   useEffect(() => {
     if (activeSidebarTab === 'browser' && activeDraftTab) {
       setActiveSidebarTab(null);

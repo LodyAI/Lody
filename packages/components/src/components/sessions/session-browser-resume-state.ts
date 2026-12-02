@@ -151,18 +151,10 @@ export const clearAllSessionBrowserResumeStates = (): void => {
 export type BackgroundBrowserSessionEntry<TSession extends { id: SessionId } = { id: SessionId }> =
   {
     readonly session: TSession;
-    /** Epoch ms when the panel moved to the background, or null while open in the current session. */
     readonly parkedAt: number | null;
-    /** Monotonic recency timestamp used for LRU eviction without reordering mounted DOM nodes. */
     readonly lastActiveAt: number;
   };
 
-/**
- * Maintains mounted background Browser panels in insertion order so switching
- * back to a cached conversation never reorders iframe ancestors in the DOM
- * (which would force a reload via `insertBefore`), while still evicting the
- * least-recently-used parked panel when over capacity or past its TTL.
- */
 export const reconcileBackgroundBrowserSessions = <TSession extends { id: SessionId }>(
   entries: readonly BackgroundBrowserSessionEntry<TSession>[],
   activeSession: TSession | null,

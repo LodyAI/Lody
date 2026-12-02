@@ -753,7 +753,6 @@ describe('ManagedPreviewSurface', () => {
     const { firstIframe, remountedIframe } = await mountRemountCycle(onLoadingChange);
     expect(remountedIframe).toBe(firstIframe);
 
-    // Park the live iframe and verify the parking host is offscreen/inert (not display:none).
     await act(async () => {
       root?.render(null);
     });
@@ -766,7 +765,6 @@ describe('ManagedPreviewSurface', () => {
     expect(parkingLot?.getAttribute('aria-hidden')).toBe('true');
     expect(parkingLot?.contains(firstIframe)).toBe(true);
 
-    // Reacquiring before the TTL cancels eviction so the live frame survives past the original deadline.
     vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS / 2);
     const reacquiredHost = document.createElement('div');
     document.body.appendChild(reacquiredHost);
@@ -781,7 +779,6 @@ describe('ManagedPreviewSurface', () => {
     vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
     expect(firstIframe.isConnected).toBe(true);
 
-    // Once released again, the parked frame stays cached until TTL and is evicted afterwards.
     releaseManagedPreviewFrame(session.id, firstIframe);
     vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS - 1);
     expect(firstIframe.isConnected).toBe(true);

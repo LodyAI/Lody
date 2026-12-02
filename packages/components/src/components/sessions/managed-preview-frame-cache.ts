@@ -116,8 +116,6 @@ let parkingLot: HTMLDivElement | null = null;
 const getParkingLot = (): HTMLDivElement => {
   if (parkingLot?.isConnected) return parkingLot;
   parkingLot = document.createElement('div');
-  // Keep non-zero off-screen dimensions rather than `hidden` (`display: none`)
-  // so parked pages retain their layout viewport instead of collapsing to 0x0.
   parkingLot.className = stylex.props(styles.preload).className ?? '';
   parkingLot.inert = true;
   parkingLot.setAttribute('aria-hidden', 'true');

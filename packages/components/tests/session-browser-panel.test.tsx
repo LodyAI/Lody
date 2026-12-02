@@ -1436,7 +1436,6 @@ describe('SessionBrowserPanel controller', () => {
       maxEntries: 3,
       ttlMs,
     });
-    // Switching away to a conversation without Browser parks s1.
     entries = reconcileBackgroundBrowserSessions(entries, null, {
       now: 2_000,
       maxEntries: 3,
@@ -1445,7 +1444,6 @@ describe('SessionBrowserPanel controller', () => {
     expect(entries).toEqual([{ session: { id: 's1' }, parkedAt: 2_000, lastActiveAt: 1_000 }]);
     expect(nextBackgroundBrowserExpiryDelay(entries, { now: 2_500, ttlMs })).toBe(ttlMs - 500);
 
-    // Opening s2 keeps s1 parked at index 0.
     entries = reconcileBackgroundBrowserSessions(entries, makeSession('s2'), {
       now: 3_000,
       maxEntries: 3,
@@ -1453,7 +1451,6 @@ describe('SessionBrowserPanel controller', () => {
     });
     expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's2']);
 
-    // Returning to s1 keeps DOM order ['s1', 's2'] unchanged so neither iframe ancestor moves!
     entries = reconcileBackgroundBrowserSessions(entries, makeSession('s1'), {
       now: 4_000,
       maxEntries: 3,
@@ -1463,7 +1460,6 @@ describe('SessionBrowserPanel controller', () => {
     expect(entries[0]?.parkedAt).toBeNull();
     expect(entries[1]?.parkedAt).toBe(4_000);
 
-    // Opening s3 and s4 evicts the least-recently-used parked session (s2), keeping stable order.
     entries = reconcileBackgroundBrowserSessions(entries, makeSession('s3'), {
       now: 5_000,
       maxEntries: 3,
@@ -1476,11 +1472,9 @@ describe('SessionBrowserPanel controller', () => {
     });
     expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3', 's4']);
 
-    // Explicitly closing s4 removes it immediately.
     entries = removeBackgroundBrowserSession(entries, 's4' as SessionId);
     expect(entries.map((entry) => entry.session.id)).toEqual(['s1', 's3']);
 
-    // Advancing past TTL evicts expired parked sessions.
     entries = reconcileBackgroundBrowserSessions(entries, null, {
       now: 6_000 + ttlMs,
       maxEntries: 3,
