@@ -266,7 +266,6 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       operation: StoredLodyOperation
     ): Effect.fn.Return<void, unknown> {
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') return;
       const metaRecord = yield* this.ports.metadata(operation.requesterSessionId);
       if (!metaRecord?.meta) return;
       const sessionDoc = yield* this.ports.session(operation.requesterSessionId);
@@ -337,7 +336,7 @@ export class CoordinatorWorkflow {
               (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
             );
             const key = getOperationProgressTargetKey(target);
-            if (userTurn.status === 'failed') {
+            if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
               statuses.set(key, 'failed');
               return;
             }

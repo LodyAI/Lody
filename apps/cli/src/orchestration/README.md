@@ -139,7 +139,10 @@ Operation completion writes directly into `inbox_results` in the same transactio
 there is no Delivery table, insert trigger or separate per-result execution claim.
 A persistent sequence counter survives deletion so post-claim results cannot enter a fixed batch.
 Settlement records consumption time; consumed payloads expire after seven days, while
-unfinished creation progress keeps its Operation until projection is settled. Retired
+unfinished operation progress keeps its Operation until projection is settled. An
+idempotent one-time `chat_progress_settlements_backfilled` flag settles pre-existing
+finished `session_chat*` rows without bumping `schema_version` above 2, so upgrading
+does not retroactively publish progress cards for old chats. Retired
 Operation IDs still prevent replay. Pending result data is passive, not busy work;
 automation admission observes active Operations, executions and runnable intents.
 

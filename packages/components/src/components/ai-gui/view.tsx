@@ -269,7 +269,8 @@ import type { TurnIndexRow } from '@/lib/conversation-view';
 import { TurnPlaceholderRow, estimatePlaceholderHeight } from './turn-placeholder-row';
 import {
   CreatedSessionList,
-  getCreatedSessionCards,
+  getOperationProgressGroup,
+  getOperationProgressGroupKind,
   summarizeOperationOutput,
 } from './created-session-list';
 import { OperationReplyCard } from './operation-reply-card';
@@ -2465,13 +2466,16 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      if (groupCreatedSessions && getCreatedSessionCards(item.message)) {
+      const progressGroup = groupCreatedSessions
+        ? getOperationProgressGroup(item.message)
+        : null;
+      if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
           if (
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
-            !getCreatedSessionCards(next.message)
+            getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
           )
             break;
           groupedItems.push(next);
@@ -4378,9 +4382,15 @@ const SystemMessageRowView = ({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
 }) => {
-  const creationCards = getCreatedSessionCards(message);
-  if (creationCards) {
-    return <CreatedSessionList cards={creationCards} onNavigateSession={onNavigateSession} />;
+  const progressGroup = getOperationProgressGroup(message);
+  if (progressGroup) {
+    return (
+      <CreatedSessionList
+        cards={progressGroup.cards}
+        kind={progressGroup.kind}
+        onNavigateSession={onNavigateSession}
+      />
+    );
   }
   const systemItems = message.items.flatMap((item, itemIndex) =>
     shouldRenderSystemRowItem(item) && hasVisibleOperationContent(item) ? [{ item, itemIndex }] : []
@@ -4440,6 +4450,7 @@ const SystemMessageRowView = ({
         ) : item.type === 'operation_progress' ? (
           <CreatedSessionList
             key={item.operationId}
+            kind={getOperationProgressGroupKind(item.operationKind)}
             cards={item.items.map((target) => ({
               sessionId: target.target.sessionId,
               fallbackTitle: target.label,

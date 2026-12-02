@@ -153,10 +153,7 @@ export type LodyOperationKind =
   | 'session_chat'
   | 'session_chat_many';
 
-export type OperationProgressKind = Extract<
-  LodyOperationKind,
-  'session_create' | 'session_create_many'
->;
+export type OperationProgressKind = LodyOperationKind;
 
 export type OperationProgressStatus = 'created' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
