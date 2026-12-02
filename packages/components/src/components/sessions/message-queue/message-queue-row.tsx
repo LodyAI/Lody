@@ -20,7 +20,8 @@ import {
 import { useTranslation } from 'react-i18next';
 import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/shared';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
-import { normalizeSessionInputBlocks } from '@lody/shared';
+import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
+import { normalizeSessionInputBlocks, readMessageAuthor } from '@lody/shared';
 import { Menu } from '@lody/ui/menu';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Popover } from '@lody/ui/popover';
@@ -208,6 +209,12 @@ export const queueRowStyles = stylex.create({
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   overflowCount: { fontSize: '10px', color: MUTED_FOREGROUND_70 },
+  externalOrigin: {
+    marginRight: themeSpace[1],
+    fontSize: type.captionSize,
+    fontWeight: themeFontWeight.medium,
+    color: MUTED_FOREGROUND_70,
+  },
   rowBody: {
     display: 'flex',
     minWidth: 0,
@@ -492,11 +499,17 @@ function LeadingHandle({
 }
 
 function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[] }) {
+  const { t } = useTranslation();
   const { sessionId, item, imageBlocks, senderAvatar, runConfig } = props;
   const inlineImages = imageBlocks.slice(0, MAX_INLINE_IMAGES);
   const overflowImageCount = Math.max(0, imageBlocks.length - inlineImages.length);
   // The difference tag is a hint; narrow sheets and touch rows leave it to the details.
   const tag = !props.compact && !props.roomy ? runConfig?.differenceTag : null;
+  const externalAuthor = readMessageAuthor(item.author);
+  const externalOriginLabel =
+    externalAuthor?.kind === 'external'
+      ? formatExternalAuthorOrigin(t, externalAuthor).originLabel
+      : null;
   const failure =
     props.pendingEdit && !props.pendingEdit.busy ? props.pendingEdit.error : undefined;
   // The held row's message dims; its failure, status and actions stay at full strength.
@@ -504,7 +517,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
 
   return (
     <div {...stylex.props(queueRowStyles.rowBody, props.roomy && queueSurface.roomyBody)}>
-      {senderAvatar ? (
+      {senderAvatar && externalAuthor?.kind !== 'external' ? (
         <span
           {...stylex.props(queueRowStyles.sender, props.roomy && queueRowStyles.roomySender, dim)}
           title={item.userName}
@@ -540,6 +553,9 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             </span>
           ) : null}
           {props.footerPosition === 'inline' && props.footer ? <>{props.footer} </> : null}
+          {externalOriginLabel ? (
+            <span {...stylex.props(queueRowStyles.externalOrigin)}>[{externalOriginLabel}]</span>
+          ) : null}
           <QueuedRowText item={item} />
         </div>
         {failure ? (

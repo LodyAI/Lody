@@ -201,6 +201,7 @@ export interface Attachment {
 }
 
 export * from './schedule-control';
+export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
 export * from './ios-simulator';

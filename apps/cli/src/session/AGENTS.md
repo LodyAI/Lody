@@ -23,10 +23,12 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   `CloudPort` profiles: 60s deadline, retry failures, reject placeholders.
   Attribution preserves ACP. Owner changes replace ACP before prompt submission.
 
+- Non-owner sessions skip `RYUGI_HOSTS_CONFIG` injection ([spec](../../../../specs/ryugi-feedback-delivery.md)).
+
 ## Dispatch
 
 - Metadata reconciliation keeps four global slots and fills each free slot without waiting for siblings.
-- [Queue promotion](README.md#queue-promotion) preserves frozen fields; remove only after history+activation succeed.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author; remove only after history+activation succeed.
 - Queue dispatch uses the same normalized input config as history dispatch. JavaScript-only
   undefined fields must not make an unchanged encrypted original fail equality.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed

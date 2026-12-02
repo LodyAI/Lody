@@ -47,11 +47,17 @@ export const compactHistoryAuthor = (author: unknown, sessionId: string): unknow
   const role = nested(record.role, 'name');
   const model = nested(record.model, 'name') ?? nested(record.model, 'id');
   const source = text(record.sessionId);
+  const externalSource = record.kind === 'external' ? text(record.source) : undefined;
+  const label = record.kind === 'external' ? text(record.label) : undefined;
+  const artifact = record.kind === 'external' ? text(record.artifact) : undefined;
   return {
     kind: record.kind,
     ...(name ? { name } : {}),
     ...(role ? { role } : {}),
     ...(model ? { model } : {}),
+    ...(externalSource ? { source: externalSource } : {}),
+    ...(label ? { label } : {}),
+    ...(artifact ? { artifact } : {}),
     ...(source && source !== sessionId
       ? { sessionId: source, ...(text(record.turnId) ? { turnId: record.turnId } : {}) }
       : {}),

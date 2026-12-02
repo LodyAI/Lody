@@ -32,6 +32,7 @@ export {
   MachineFlockReadUnavailableError,
   SessionRunConfigValidationError,
 } from './session-catalog-read';
+import { sessionInboxCommand } from './session-inbox';
 import {
   formatDidYouMeanSuffix,
   resolveMcpAgentConfigSelection,
@@ -6593,6 +6594,7 @@ export const sessionCommand = new Command('session')
   .description('Manage sessions without the web UI')
   .addCommand(sessionCreateCommand)
   .addCommand(sessionChatCommand)
+  .addCommand(sessionInboxCommand)
   .addCommand(sessionCancelCommand)
   .addCommand(sessionListCommand)
   .addCommand(sessionHistoryCommand)

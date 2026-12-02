@@ -948,13 +948,26 @@ export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'p
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
-  'project' | 'acpSessionConfig' | 'paused' | 'userName'
+  'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author'
 > & {
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
+  author?: import('./message-author').MessageAuthor;
   acpSessionConfig?: import('./ai').ACPSessionConfig &
     Pick<import('./ai').SessionTurnInputConfig, '_lodyAutomation'>;
+};
+
+/**
+ * Fields written when saving a composer edit of a queued row. `author` is a
+ * required key so taking ownership explicitly clears any external origin rather
+ * than leaving stale Loro metadata behind.
+ */
+export type QueuedMessageEditPatch = Pick<
+  MessageQueueItem,
+  'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+> & {
+  author: import('./message-author').MessageAuthor | undefined;
 };
 
 /**

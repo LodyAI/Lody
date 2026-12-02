@@ -4,10 +4,18 @@ import { collectFileDownload } from '@/lib/file-download';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import type { SessionLocalAttachment } from '@lody/shared';
+import {
+  isHumanOrLegacyMessageAuthor,
+  readMessageAuthor,
+  type SessionLocalAttachment,
+} from '@lody/shared';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
 import type { AgentRoleProposalMeta } from '@lody/shared';
-import { MessageAuthorIdentity } from './message-author-identity';
+import {
+  ExternalMessageAuthorIdentity,
+  formatExternalAuthorOrigin,
+  MessageAuthorIdentity,
+} from './message-author-identity';
 import { useSessionLinkNavigator } from './session-link-context';
 import { resolveSenderDisplayName } from '@/lib/workspace-sender-identity';
 import * as stylex from '@stylexjs/stylex';
@@ -5530,13 +5538,16 @@ export function UserMessageAuthorSlot({
 }) {
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
+  const parsedAuthor = readMessageAuthor(author);
   return (
     <div {...stylex.props(conversationSurface.author)}>
-      {author?.kind === 'agent' ? (
-        <MessageAuthorIdentity author={author} onNavigateSession={navigateSourceSession} />
-      ) : (
+      {parsedAuthor?.kind === 'agent' ? (
+        <MessageAuthorIdentity author={parsedAuthor} onNavigateSession={navigateSourceSession} />
+      ) : parsedAuthor?.kind === 'external' ? (
+        <ExternalMessageAuthorIdentity author={parsedAuthor} />
+      ) : isHumanOrLegacyMessageAuthor(author) ? (
         <UserMessageAuthorAvatar user={user} isMobile={isMobile} showProfile={showSenderIdentity} />
-      )}
+      ) : null}
     </div>
   );
 }
@@ -5556,16 +5567,18 @@ export function UserMessageMetadataAuthor({
   isMobile: boolean;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
+  const { t } = useTranslation();
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
+  const parsedAuthor = readMessageAuthor(author);
   const sourceSessionId =
-    author?.kind === 'agent' && author.sessionId && author.sessionId !== sessionId
-      ? (author.sessionId as SessionId)
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId && parsedAuthor.sessionId !== sessionId
+      ? (parsedAuthor.sessionId as SessionId)
       : null;
   const senderDisplayName = resolveSenderDisplayName(user);
 
-  if (author?.kind === 'agent') {
-    const agentLabel = author.role?.name ?? author.name;
+  if (parsedAuthor?.kind === 'agent') {
+    const agentLabel = parsedAuthor.role?.name ?? parsedAuthor.name;
     return (
       <>
         <span title={agentLabel}>{agentLabel}</span>
@@ -5580,7 +5593,19 @@ export function UserMessageMetadataAuthor({
     );
   }
 
-  if (showSenderIdentity && senderDisplayName) {
+  if (parsedAuthor?.kind === 'external') {
+    const { originLabel, originWithArtifact } = formatExternalAuthorOrigin(t, parsedAuthor);
+    return (
+      <span
+        {...stylex.props(conversationSurface.metadataSenderName)}
+        title={originWithArtifact}
+      >
+        {originLabel}
+      </span>
+    );
+  }
+
+  if (showSenderIdentity && senderDisplayName && isHumanOrLegacyMessageAuthor(author)) {
     return (
       <span {...stylex.props(conversationSurface.metadataSenderName)} title={senderDisplayName}>
         {senderDisplayName}
