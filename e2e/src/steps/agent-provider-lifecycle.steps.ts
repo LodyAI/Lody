@@ -2,6 +2,7 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import { AgentProviderLifecycleFixture } from '../support/fixtures/agent-provider-lifecycle-fixture.js';
 import { AgentProviderLifecyclePage } from '../support/pages/agent-provider-lifecycle-page.js';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 
 type AgentProviderJourney = {
   fixture: AgentProviderLifecycleFixture;
@@ -22,7 +23,7 @@ Given('用户已进入隔离桌面并准备管理 Agent Provider', async functio
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new AgentProviderLifecycleFixture(
-    `${this.artifacts.scenarioDir}/agent-provider-lifecycle-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'agent-provider-lifecycle-acp.ndjson')
   );
   const page = new AgentProviderLifecyclePage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

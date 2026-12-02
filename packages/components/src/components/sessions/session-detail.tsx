@@ -3799,6 +3799,29 @@ const SessionDetail = ({
     return () => clearTimeout(timer);
   }, [cachedBrowserSessions, openDesktopBrowserSession]);
 
+  // Must stay above the loading/not-found early returns: a Session that opens
+  // before its metadata hydrates renders through them first, and a hook that
+  // only runs afterwards changes the hook count and crashes the page.
+  const renderedDesktopBrowserSessions = useMemo(() => {
+    if (isMobile || !previewAllowed) return [];
+    const byId = new Map<SessionId, SessionMeta>();
+    if (browserCacheWorkspaceRef.current === browserCacheWorkspaceKey) {
+      for (const entry of cachedBrowserSessions) {
+        byId.set(entry.session.id, entry.session);
+      }
+    }
+    if (openDesktopBrowserSession) {
+      byId.set(openDesktopBrowserSession.id, openDesktopBrowserSession);
+    }
+    return [...byId.values()];
+  }, [
+    browserCacheWorkspaceKey,
+    cachedBrowserSessions,
+    isMobile,
+    openDesktopBrowserSession,
+    previewAllowed,
+  ]);
+
   useEffect(() => {
     if (activeSidebarTab === 'browser' && activeDraftTab) {
       setActiveSidebarTab(null);
@@ -7759,26 +7782,6 @@ const SessionDetail = ({
         </div>
       );
     });
-
-  const renderedDesktopBrowserSessions = useMemo(() => {
-    if (isMobile || !previewAllowed) return [];
-    const byId = new Map<SessionId, SessionMeta>();
-    if (browserCacheWorkspaceRef.current === browserCacheWorkspaceKey) {
-      for (const entry of cachedBrowserSessions) {
-        byId.set(entry.session.id, entry.session);
-      }
-    }
-    if (openDesktopBrowserSession) {
-      byId.set(openDesktopBrowserSession.id, openDesktopBrowserSession);
-    }
-    return [...byId.values()];
-  }, [
-    browserCacheWorkspaceKey,
-    cachedBrowserSessions,
-    isMobile,
-    openDesktopBrowserSession,
-    previewAllowed,
-  ]);
 
   const desktopBrowserSurfaces = renderedDesktopBrowserSessions.map((browserSession) => {
     const isCurrentBrowserActive =
