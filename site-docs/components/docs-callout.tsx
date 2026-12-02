@@ -50,7 +50,7 @@ export function Callout({
       ) : null}
       <div
         className={cn(
-          'col-start-2 min-w-0 leading-6 text-fd-muted-foreground [&_a]:text-fd-foreground [&_a]:underline [&_a]:underline-offset-4 [&_code]:text-[0.9em] [&_p]:m-0 [&_p+p]:mt-2',
+          'col-start-2 min-w-0 leading-6 text-fd-muted-foreground [&_a]:text-fd-foreground [&_a]:underline [&_a]:underline-offset-4 [&_code]:text-[0.9em] [&_li]:mt-1 [&_li]:ps-1 [&_p]:m-0 [&_p+p]:mt-2 [&_ul]:m-0 [&_ul]:list-disc [&_ul]:ps-5',
           !title && 'text-fd-foreground/85'
         )}
       >
