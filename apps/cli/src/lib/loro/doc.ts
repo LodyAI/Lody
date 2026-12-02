@@ -377,6 +377,7 @@ import {
   withTimeout,
 } from './timeout-utils';
 import { FlockSyncUnavailableError } from './flock-sync-errors';
+import { Flock } from '@loro-dev/flock-wasm';
 import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
@@ -749,6 +750,23 @@ export class LoroDocumentManager {
   }
   /** Native Workspace Meta owner; released after the repo on destroy. */
   private nativeMeta: NativeWorkspaceMeta | null = null;
+
+  /**
+   * Workspace Meta as raw Flock bytes when the engine holds it; null under legacy
+   * Meta, where `repo.getMeta()` is the Meta Flock. Workspace bundles use this.
+   */
+  get nativeWorkspaceMeta() {
+    const meta = this.nativeMeta;
+    if (!meta) return null;
+    return {
+      exportFile: () => meta.exportFile(),
+      async update(edit: (meta: Flock) => Promise<void>) {
+        const flock = Flock.fromFile(await meta.exportFile());
+        await edit(flock);
+        await meta.importFile(flock.exportFile());
+      },
+    };
+  }
 
   /** Reader interest belongs to the daemon, never to a discovery request. */
   isEncryptedWorkspace(): boolean {
