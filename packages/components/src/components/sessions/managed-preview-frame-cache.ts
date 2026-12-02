@@ -7,13 +7,15 @@ type ManagedPreviewFrameEntry = {
   iframe: HTMLIFrameElement;
   viewerUrl: string;
   loaded: boolean;
+  parkedTimer?: ReturnType<typeof setTimeout>;
 };
 
 type StatePreservingParent = HTMLElement & {
   moveBefore?: (node: Node, child: Node | null) => void;
 };
 
-const MAX_MANAGED_PREVIEW_FRAMES = 5;
+export const MAX_MANAGED_PREVIEW_FRAMES = 5;
+export const MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000;
 const PRELOAD_FRAME_TTL_MS = 2 * 60 * 1000;
 
 const styles = stylex.create({
@@ -82,7 +84,15 @@ export const getExecutableHtmlPreviewSupport = (): ExecutableHtmlPreviewSupport 
   return 'unsupported';
 };
 
+const clearParkedTimer = (entry: ManagedPreviewFrameEntry): void => {
+  if (entry.parkedTimer !== undefined) {
+    clearTimeout(entry.parkedTimer);
+    entry.parkedTimer = undefined;
+  }
+};
+
 const destroyEntry = (entry: ManagedPreviewFrameEntry): void => {
+  clearParkedTimer(entry);
   entry.iframe.remove();
 };
 
@@ -106,7 +116,11 @@ let parkingLot: HTMLDivElement | null = null;
 const getParkingLot = (): HTMLDivElement => {
   if (parkingLot?.isConnected) return parkingLot;
   parkingLot = document.createElement('div');
-  parkingLot.hidden = true;
+  // Keep non-zero off-screen dimensions rather than `hidden` (`display: none`)
+  // so parked pages retain their layout viewport instead of collapsing to 0x0.
+  parkingLot.className = stylex.props(styles.preload).className ?? '';
+  parkingLot.inert = true;
+  parkingLot.setAttribute('aria-hidden', 'true');
   parkingLot.setAttribute('data-lody-managed-preview-parking', 'true');
   document.body.appendChild(parkingLot);
   return parkingLot;
@@ -258,6 +272,7 @@ export const acquireManagedPreviewFrame = ({
   if (!entry) {
     entry = createEntry(viewerUrl, title, documentHtml);
   } else {
+    clearParkedTimer(entry);
     entry.iframe.title = title;
     if (entry.viewerUrl !== viewerUrl) {
       entry.viewerUrl = viewerUrl;
@@ -294,6 +309,13 @@ export const releaseManagedPreviewFrame = (
     return;
   }
   moveFrame(getParkingLot(), entry);
+  clearParkedTimer(entry);
+  entry.parkedTimer = setTimeout(() => {
+    if (frames.get(sessionId) === entry) {
+      frames.delete(sessionId);
+      destroyEntry(entry);
+    }
+  }, MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
 };
 
 export const clearManagedPreviewFrame = (sessionId: SessionId): void => {

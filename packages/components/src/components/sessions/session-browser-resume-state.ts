@@ -147,3 +147,99 @@ export const clearSessionBrowserResumeState = (sessionId: SessionId): void => {
 export const clearAllSessionBrowserResumeStates = (): void => {
   resumeStateBySessionId.clear();
 };
+
+export type BackgroundBrowserSessionEntry<TSession extends { id: SessionId } = { id: SessionId }> =
+  {
+    readonly session: TSession;
+    /** Epoch ms when the panel moved to the background, or null while open in the current session. */
+    readonly parkedAt: number | null;
+    /** Monotonic recency timestamp used for LRU eviction without reordering mounted DOM nodes. */
+    readonly lastActiveAt: number;
+  };
+
+/**
+ * Maintains mounted background Browser panels in insertion order so switching
+ * back to a cached conversation never reorders iframe ancestors in the DOM
+ * (which would force a reload via `insertBefore`), while still evicting the
+ * least-recently-used parked panel when over capacity or past its TTL.
+ */
+export const reconcileBackgroundBrowserSessions = <TSession extends { id: SessionId }>(
+  entries: readonly BackgroundBrowserSessionEntry<TSession>[],
+  activeSession: TSession | null,
+  options: { now: number; maxEntries: number; ttlMs: number }
+): BackgroundBrowserSessionEntry<TSession>[] => {
+  const { now, maxEntries, ttlMs } = options;
+  let changed = false;
+  let foundActive = false;
+  const retained: BackgroundBrowserSessionEntry<TSession>[] = [];
+
+  for (const entry of entries) {
+    if (activeSession && entry.session.id === activeSession.id) {
+      foundActive = true;
+      if (entry.parkedAt !== null || entry.session !== activeSession) {
+        retained.push({ session: activeSession, parkedAt: null, lastActiveAt: now });
+        changed = true;
+      } else {
+        retained.push(entry);
+      }
+      continue;
+    }
+    if (entry.parkedAt !== null && now - entry.parkedAt >= ttlMs) {
+      changed = true;
+      continue;
+    }
+    if (entry.parkedAt === null) {
+      retained.push({ ...entry, parkedAt: now });
+      changed = true;
+    } else {
+      retained.push(entry);
+    }
+  }
+
+  if (activeSession && !foundActive) {
+    retained.push({ session: activeSession, parkedAt: null, lastActiveAt: now });
+    changed = true;
+  }
+
+  while (retained.length > maxEntries) {
+    let evictIndex = -1;
+    let oldestRecency = Infinity;
+    for (let index = 0; index < retained.length; index++) {
+      const candidate = retained[index]!;
+      if (candidate.parkedAt === null) continue;
+      if (candidate.lastActiveAt < oldestRecency) {
+        oldestRecency = candidate.lastActiveAt;
+        evictIndex = index;
+      }
+    }
+    retained.splice(evictIndex >= 0 ? evictIndex : 0, 1);
+    changed = true;
+  }
+
+  return changed ? retained : (entries as BackgroundBrowserSessionEntry<TSession>[]);
+};
+
+export const removeBackgroundBrowserSession = <TSession extends { id: SessionId }>(
+  entries: readonly BackgroundBrowserSessionEntry<TSession>[],
+  sessionId: SessionId
+): BackgroundBrowserSessionEntry<TSession>[] => {
+  const next = entries.filter((entry) => entry.session.id !== sessionId);
+  return next.length === entries.length
+    ? (entries as BackgroundBrowserSessionEntry<TSession>[])
+    : next;
+};
+
+export const nextBackgroundBrowserExpiryDelay = <TSession extends { id: SessionId }>(
+  entries: readonly BackgroundBrowserSessionEntry<TSession>[],
+  options: { now: number; ttlMs: number }
+): number | null => {
+  let minRemaining: number | null = null;
+  for (const entry of entries) {
+    if (entry.parkedAt === null) continue;
+    const remaining = Math.max(0, entry.parkedAt + options.ttlMs - options.now);
+    if (minRemaining === null || remaining < minRemaining) {
+      minRemaining = remaining;
+    }
+  }
+  return minRemaining;
+};

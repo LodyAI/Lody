@@ -222,6 +222,16 @@ import { matchesPrTabUrl, resolveActivePrTab } from './pr-tab-target';
 import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
 import { SessionBrowserPanel } from './session-browser-panel';
 import {
+  MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
+  MAX_MANAGED_PREVIEW_FRAMES,
+} from './managed-preview-frame-cache';
+import {
+  nextBackgroundBrowserExpiryDelay,
+  reconcileBackgroundBrowserSessions,
+  removeBackgroundBrowserSession,
+  type BackgroundBrowserSessionEntry,
+} from './session-browser-resume-state';
+import {
   SessionDevicePreviewPanel,
   SessionIosSimulatorPanel,
 } from './ios-simulator/session-ios-simulator-panel';
@@ -1293,6 +1303,11 @@ const SessionDetail = ({
     id: number;
   } | null>(null);
   const browserCandidateNavigationSequenceRef = useRef(0);
+  // Keeps recently-opened desktop Browser panels mounted across conversation and
+  // tab switches for a bounded TTL so remote web pages stay alive without reloading.
+  const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
+    BackgroundBrowserSessionEntry<SessionMeta>[]
+  >([]);
   const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => initialTabState.viewerTabs);
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => initialTabState.activeViewerTabId
@@ -3723,11 +3738,61 @@ const SessionDetail = ({
     }
   }, [activePrTab, activeSidebarTab]);
 
+  const openDesktopBrowserSession =
+    !isMobile && previewAllowed && activeBrowserSession && openedSidebarTabs.includes('browser')
+      ? activeBrowserSession
+      : null;
+  const browserCacheWorkspaceKey = runtime?.workspaceId ?? currentWorkspaceId ?? null;
+  const browserCacheWorkspaceRef = useRef(browserCacheWorkspaceKey);
+
   useEffect(() => {
-    if (activeSidebarTab === 'browser' && !activeBrowserSession) {
+    if (browserCacheWorkspaceRef.current !== browserCacheWorkspaceKey) {
+      browserCacheWorkspaceRef.current = browserCacheWorkspaceKey;
+      setCachedBrowserSessions(
+        openDesktopBrowserSession
+          ? [{ session: openDesktopBrowserSession, parkedAt: null, lastActiveAt: Date.now() }]
+          : []
+      );
+      return;
+    }
+    if (isMobile || !previewAllowed) {
+      setCachedBrowserSessions((current) => (current.length === 0 ? current : []));
+      return;
+    }
+    setCachedBrowserSessions((current) =>
+      reconcileBackgroundBrowserSessions(current, openDesktopBrowserSession, {
+        now: Date.now(),
+        maxEntries: MAX_MANAGED_PREVIEW_FRAMES,
+        ttlMs: MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
+      })
+    );
+  }, [browserCacheWorkspaceKey, isMobile, openDesktopBrowserSession, previewAllowed]);
+
+  useEffect(() => {
+    const delay = nextBackgroundBrowserExpiryDelay(cachedBrowserSessions, {
+      now: Date.now(),
+      ttlMs: MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
+    });
+    if (delay === null) return undefined;
+    const timer = setTimeout(() => {
+      setCachedBrowserSessions((current) =>
+        reconcileBackgroundBrowserSessions(current, openDesktopBrowserSession, {
+          now: Date.now(),
+          maxEntries: MAX_MANAGED_PREVIEW_FRAMES,
+          ttlMs: MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
+        })
+      );
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [cachedBrowserSessions, openDesktopBrowserSession]);
+
+  // Wait for session metadata before discarding a restored Browser tab; only a
+  // draft tab has no persisted session to browse.
+  useEffect(() => {
+    if (activeSidebarTab === 'browser' && activeDraftTab) {
       setActiveSidebarTab(null);
     }
-  }, [activeBrowserSession, activeSidebarTab]);
+  }, [activeDraftTab, activeSidebarTab]);
 
   // Wait for the machine's metadata before deciding it is not a Mac, so a
   // restored iOS Simulator selection survives the first render.
@@ -4984,9 +5049,15 @@ const SessionDetail = ({
       }
       if (tabId === 'browser') {
         setBrowserCandidateNavigationRequest(null);
+        if (activeBrowserSession) {
+          setCachedBrowserSessions((current) =>
+            removeBackgroundBrowserSession(current, activeBrowserSession.id)
+          );
+        }
       }
     },
     [
+      activeBrowserSession,
       activePrTab?.isAssociated,
       activeSidebarTab,
       activeViewerTabId,
@@ -7379,10 +7450,9 @@ const SessionDetail = ({
       placement === 'hidden' && detailStyles.invisibleFill
     ).className;
 
-  // Keep the browser and device previews mounted while another sidebar tab,
-  // file viewer, or side chat is selected. Managed pages and device streams
-  // stay alive in memory and Electron's native view is only hidden, so tab
-  // switching never reconnects an active preview.
+  // Keep device previews mounted while another sidebar tab, file viewer, or side
+  // chat is selected. Browser panels render in `desktopBrowserSurfaces` below so
+  // they also stay alive in the background across conversation switches.
   const sidebarContent = (
     <div
       {...stylex.props(detailStyles.sidebarContentRoot)}
@@ -7395,38 +7465,6 @@ const SessionDetail = ({
           onRatioChange={setSidePanelSplitRatio}
           onDraggingChange={setSidePanelSplitResizing}
         />
-      ) : null}
-      {previewAllowed && activeBrowserSession && openedSidebarTabs.includes('browser') ? (
-        <div
-          className={
-            stylex.props(
-              detailStyles.absoluteFill,
-              activeSidebarTab !== 'browser' && detailStyles.invisibleFill
-            ).className
-          }
-          aria-hidden={activeSidebarTab !== 'browser'}
-        >
-          <SessionBrowserPanel
-            session={activeBrowserSession}
-            active={showFixedSidePanelBody && activeSidebarTab === 'browser' && isSidebarVisible}
-            candidateNavigationRequestId={
-              browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id
-                ? browserCandidateNavigationRequest.id
-                : 0
-            }
-            onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
-            visualAnnotationReferenceKeys={
-              visualAnnotationReferenceKeysBySession[activeBrowserSession.id] ??
-              EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
-            }
-            onAddVisualAnnotationToChat={(reference) =>
-              handleAddPreviewAnnotationToChat(activeBrowserSession.id, reference)
-            }
-            onToggleVisualAnnotationInChat={(reference) =>
-              handleTogglePreviewAnnotationInChat(activeBrowserSession.id, reference)
-            }
-          />
-        </div>
       ) : null}
       {activeIosSimulatorSession && openedSidebarTabs.includes('ios-simulator') ? (
         <div
@@ -7711,6 +7749,67 @@ const SessionDetail = ({
       );
     });
 
+  const renderedDesktopBrowserSessions = useMemo(() => {
+    if (isMobile || !previewAllowed) return [];
+    const byId = new Map<SessionId, SessionMeta>();
+    if (browserCacheWorkspaceRef.current === browserCacheWorkspaceKey) {
+      for (const entry of cachedBrowserSessions) {
+        byId.set(entry.session.id, entry.session);
+      }
+    }
+    if (openDesktopBrowserSession) {
+      byId.set(openDesktopBrowserSession.id, openDesktopBrowserSession);
+    }
+    return [...byId.values()];
+  }, [
+    browserCacheWorkspaceKey,
+    cachedBrowserSessions,
+    isMobile,
+    openDesktopBrowserSession,
+    previewAllowed,
+  ]);
+
+  const desktopBrowserSurfaces = renderedDesktopBrowserSessions.map((browserSession) => {
+    const isCurrentBrowserActive =
+      showFixedSidePanelBody &&
+      activeSidebarTab === 'browser' &&
+      openDesktopBrowserSession?.id === browserSession.id;
+    return (
+      <div
+        key={browserSession.id}
+        className={
+          stylex.props(
+            detailStyles.absoluteFill,
+            !isCurrentBrowserActive && detailStyles.invisibleFill
+          ).className
+        }
+        inert={!isCurrentBrowserActive}
+        aria-hidden={!isCurrentBrowserActive}
+      >
+        <SessionBrowserPanel
+          session={browserSession}
+          active={isCurrentBrowserActive && isSidebarVisible}
+          candidateNavigationRequestId={
+            browserCandidateNavigationRequest?.sessionId === browserSession.id
+              ? browserCandidateNavigationRequest.id
+              : 0
+          }
+          onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
+          visualAnnotationReferenceKeys={
+            visualAnnotationReferenceKeysBySession[browserSession.id] ??
+            EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
+          }
+          onAddVisualAnnotationToChat={(reference) =>
+            handleAddPreviewAnnotationToChat(browserSession.id, reference)
+          }
+          onToggleVisualAnnotationInChat={(reference) =>
+            handleTogglePreviewAnnotationInChat(browserSession.id, reference)
+          }
+        />
+      </div>
+    );
+  });
+
   // White reading surface (not bg-sidebar): the file editor/monaco canvas is
   // pure white, so a gray panel shell left a two-tone mismatch. Full-bleed
   // panel with a left hairline against the conversation.
@@ -7760,15 +7859,23 @@ const SessionDetail = ({
             className={
               stylex.props(
                 detailStyles.absoluteFill,
-                (!showFixedSidePanelBody || activeSidebarTab === null) && detailStyles.invisibleFill
+                (!showFixedSidePanelBody ||
+                  activeSidebarTab === null ||
+                  activeSidebarTab === 'browser') &&
+                  detailStyles.invisibleFill
               ).className
             }
-            inert={!showFixedSidePanelBody || activeSidebarTab === null}
-            aria-hidden={!showFixedSidePanelBody || activeSidebarTab === null}
+            inert={
+              !showFixedSidePanelBody || activeSidebarTab === null || activeSidebarTab === 'browser'
+            }
+            aria-hidden={
+              !showFixedSidePanelBody || activeSidebarTab === null || activeSidebarTab === 'browser'
+            }
           >
             {sidebarContent}
           </div>
         ) : null}
+        {desktopBrowserSurfaces}
         {showFixedSidePanelBody && activeSidebarTab === null && sidePanelTabs.length === 0 ? (
           <SessionSidePanelEmptyState
             panels={sidePanelOptions}
