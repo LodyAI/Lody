@@ -410,15 +410,19 @@ enabling the flag again re-imports every replica, the CLI's and each renderer's,
 including edits made while the flag was off: a renderer asks main
 (`needsLegacy`) instead of remembering its import locally.
 
-An encrypted workspace is not written back: its legacy store re-syncs from the
-cloud. What the cloud lacks is the engine's outbox. Neither the daemon nor main
-can upload another process's rows, because only the connection that installed a
-writer's seed may seal for it, so switching off does not take effect while the
-namespace still holds rows not yet uploaded (`nativeEncryptedPendingUpload`). That
-process keeps the workspace native, logs why, and uploads; a later start honors
-the switch. Nothing is started where the engine was never used. Native mode
-has no released data, so this is a development switch-back with no compatibility
-handling; a failed write-back is logged and retried on the next start.
+An encrypted workspace switched off runs legacy at once. If its namespace still
+holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
+its replica (the marker file), the daemon writes the engine's state back into
+its legacy replica: Meta and owned Flocks merge by clock, and a document is
+written only when the engine holds operations the replica lacks. The legacy
+client then uploads them. The rows also stay in the namespace, so a later start
+repeats the check without growing the replica. The start-up log names the
+backlog per remote (counts, health, last error with URL queries removed, and
+blocked rooms as a hash of their id). Limit: the backlog may hold rows the
+desktop's writer wrote, which the daemon's legacy client then uploads under the
+machine's signature. Native mode has no released data, so this is a development
+switch-back with no compatibility handling; a failed write-back is logged and
+retried on the next start, and nothing is started where the engine was never used.
 
 ## Encrypted workspaces
 
@@ -581,11 +585,20 @@ priority. That only matters when two different members share one host and one is
 downgraded: the personal device and machine identity of one installation
 normally belong to the same member and change role together.
 
-Limits: an encrypted namespace does not import the legacy local store. It
-bootstraps from the cloud, because re-uploading imported state would sign
-other authors' ops as this device. Content tokens are per remote, not per writer;
-the gateway checks only the token's scope today, and per-writer tokens become an
-SDK gap if the host ever enforces submitter = signer.
+The daemon imports its legacy encrypted replica when the engine first opens the
+workspace. What the legacy remote confirmed (each stream's cursor lower bound,
+`readStreamServerVersion`) imports as synced; the rest is queued under the
+daemon's machine writer, exactly what the legacy client would have uploaded
+next, so a write made offline or refused reaches other devices once the remote
+accepts it, and nothing already confirmed is re-signed. A stream with no cursor
+was never synced and is queued whole.
+
+Limits: main refuses a renderer's replica for encrypted namespaces, and an
+encrypted desktop has no local plane to the daemon. A renderer's write that the
+legacy client never uploaded therefore stays in its IndexedDB replica while the
+engine is on, and uploads when the engine is switched off. Content tokens are per
+remote, not per writer; the gateway checks only the token's scope today, and
+per-writer tokens become an SDK gap if the host ever enforces submitter = signer.
 
 ## Slices and budgets
 

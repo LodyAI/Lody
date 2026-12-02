@@ -111,7 +111,7 @@ async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'writ
   return access
 }
 
-/** Encrypted namespaces bootstrap from the cloud; nothing local is imported into them. */
+/** A renderer's replica is never imported into an encrypted namespace (the daemon imports its own). */
 function refuseEncryptedImport(workspaceId: string) {
   if (encryptedMode(workspaceId)) throw new Error('native_meta_scope_denied')
 }

@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
-import { Flock } from '@loro-dev/flock-wasm';
+import { Flock, type VersionVector as FlockVersionVector } from '@loro-dev/flock-wasm';
+import { VersionVector } from 'loro-crdt';
+import { getLoroMetaStreamId, getLoroStreamIdForDocId, type WorkspaceId } from '@lody/shared';
 import {
   ExternalMetadataNotCommittedError,
   type ExternalDocsAdapter,
@@ -92,9 +95,10 @@ export const usesNativeWorkspaceMeta = (encrypted: boolean) =>
     : getCliPlatformKind() === 'local');
 
 /**
- * Whether one workspace runs on the native engine: the switches, except that an
- * encrypted workspace whose namespace still holds rows not yet uploaded stays
- * native until they are (`nativeEncryptedPendingUpload`).
+ * Whether one workspace runs on the native engine: the switches. An encrypted
+ * workspace switched off with rows its namespace never uploaded runs legacy too:
+ * the start-up write-back (`writeBackNativeWorkspaceMeta`) carries them into the
+ * legacy replica, which uploads them. They stay in the namespace until then.
  */
 export async function usesNativeWorkspaceMetaFor(
   workspaceId: string,
@@ -102,19 +106,48 @@ export async function usesNativeWorkspaceMetaFor(
   logger: Logger
 ): Promise<boolean> {
   if (usesNativeWorkspaceMeta(encrypted)) return true;
-  if (!encrypted || getCliPlatformKind() !== 'cloud') return false;
-  const pending = await nativeEncryptedPendingUpload(
-    nativeRepoDataDir('cloud'),
-    workspaceId,
-    connectCliNativeRepo
-  ).catch(() => 0);
-  if (pending > 0)
-    logger.warn(
-      `[${workspaceId}] Native engine switch is off, but ${pending} rows are not uploaded yet; ` +
-        'the workspace stays native until they are'
-    );
-  return pending > 0;
+  if (encrypted && getCliPlatformKind() === 'cloud') {
+    const backlog = await nativeEncryptedBacklog(workspaceId).catch(() => undefined);
+    if (backlog && backlog.pending > 0)
+      logger.warn(
+        `[${workspaceId}] Native engine switch is off with ${backlog.pending} rows not uploaded; ` +
+          `writing them back to the legacy replica (${backlog.detail})`
+      );
+  }
+  return false;
 }
+
+/** What an encrypted namespace has not uploaded and why: counts, health and blocked rooms. */
+async function nativeEncryptedBacklog(workspaceId: string) {
+  const dataDir = nativeRepoDataDir('cloud');
+  if (!existsSync(dataDir)) return undefined;
+  const pending = await nativeEncryptedPendingUpload(dataDir, workspaceId, connectCliNativeRepo);
+  if (pending === 0) return { pending, detail: '' };
+  const { client } = await connectCliNativeRepo();
+  const statuses = await client.getRemoteStatus(workspaceId).catch(() => []);
+  const detail = statuses
+    .map((status) => {
+      const blocked = status.blockedRooms
+        .map(
+          (room) => `${room.room.kind}:${opaqueRoomId(room.room.id)} ${room.direction} ${room.kind}`
+        )
+        .join(', ');
+      return (
+        `remote ${status.remoteId}: health=${String(status.health)} pending=${status.pendingOutbox} ` +
+        `unsealed=${status.unsealedOutbox} sealed=${status.sealedOutbox}` +
+        (status.lastError ? ` lastError=${redactUrls(status.lastError).slice(0, 300)}` : '') +
+        (blocked ? ` blocked=[${blocked}]` : '')
+      );
+    })
+    .join('; ');
+  return { pending, detail };
+}
+
+/** Errors may quote request URLs; their queries can carry tokens. */
+const redactUrls = (text: string) => text.replace(/\?[^\s"']*/g, '?…');
+
+/** A short stable tag for a room id in logs; ids themselves name sessions and machines. */
+const opaqueRoomId = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 12);
 
 /**
  * The bug report's native engine section for `workspaceId`: the switch this
@@ -190,47 +223,85 @@ async function openNativeWorkspaceMetaOnce(
   legacyDbPath: string,
   logger: Logger,
   /**
-   * An encrypted workspace's verified runtime, attached before any room exists.
-   * Its rooms are encrypted and arrive from the content bucket, never imported:
-   * the legacy replica's copies are the same cloud rooms.
+   * An encrypted workspace's verified runtime, attached before any room is read.
+   * Its rooms also sync from the content bucket. The legacy replica imports as
+   * synced up to what its remote confirmed (`serverVersion`, the legacy cursor's
+   * lower bound for a stream, absent when the stream was never synced); the rest
+   * is queued under this process's writer, as the legacy client would have
+   * uploaded it next. Nothing the remote already confirmed is re-signed.
    */
-  encrypted?: { attachNativeEngine(client: RepoClient, dataDir: string): Promise<void> }
+  encrypted?: {
+    attachNativeEngine(client: RepoClient, dataDir: string): Promise<void>;
+    serverVersion(streamId: string): Promise<Record<string, unknown> | undefined>;
+  }
 ): Promise<{
   meta: NativeWorkspaceMeta;
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
 }> {
   const { client, dataDir } = await connectCliNativeRepo();
-  if (encrypted) {
-    await encrypted.attachNativeEngine(client, dataDir);
-    logger.info(
-      `[${workspaceId}] Native Workspace Meta: encrypted, synced from the content bucket`
-    );
-    return nativeAdapters(client, workspaceId);
-  }
+  if (encrypted) await encrypted.attachNativeEngine(client, dataDir);
   const inventory = await legacyStorage.inventory?.();
   const stored = inventory?.flockDocIds ?? [];
   const loadLegacyDoc = async (docId: string) => {
     const legacy = await legacyStorage.loadDoc(docId);
     if (!legacy) return undefined;
+    const confirmed =
+      encrypted &&
+      (await encrypted.serverVersion(getLoroStreamIdForDocId(workspaceId as WorkspaceId, docId)));
     return {
       snapshot: legacy.export({ mode: 'snapshot' }),
       version: Object.fromEntries(legacy.oplogVersion().toJSON()),
+      ...(encrypted
+        ? {
+            unsynced: confirmed
+              ? legacy.export({
+                  mode: 'update',
+                  from: VersionVector.parseJSON(
+                    new Map(Object.entries(confirmed) as [`${number}`, number][])
+                  ),
+                })
+              : legacy.export({ mode: 'update' }),
+          }
+        : {}),
     };
   };
+  /** A legacy Flock's state beyond what its stream's remote confirmed (encrypted only). */
+  const unsyncedFlock =
+    (streamId: string, load: () => Promise<Flock | undefined>) =>
+    async (): Promise<LegacyFlockBundle | undefined> => {
+      if (!encrypted) return undefined;
+      const legacy = await load();
+      if (!legacy) return undefined;
+      const confirmed = await encrypted.serverVersion(streamId);
+      return (
+        confirmed ? legacy.exportJson(confirmed as FlockVersionVector) : legacy.exportJson()
+      ) as LegacyFlockBundle;
+    };
+  const loadMeta = async () => (await legacyStorage.loadMeta()) ?? undefined;
   const results = [
-    await importLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE, async () => {
-      const legacy = await legacyStorage.loadMeta();
-      return legacy?.exportJson() as LegacyFlockBundle | undefined;
-    }),
+    await importLegacyRoom(
+      client,
+      workspaceId,
+      META_ROOM,
+      CLI_SOURCE,
+      async () => (await loadMeta())?.exportJson() as LegacyFlockBundle | undefined,
+      unsyncedFlock(getLoroMetaStreamId(workspaceId as WorkspaceId), loadMeta)
+    ),
   ];
-  for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
+  for (const id of ownedLegacyFlockDocIds(workspaceId, stored)) {
+    const loadFlock = async () => (await legacyStorage.loadFlockDoc?.(id)) ?? undefined;
     results.push(
-      await importLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE, async () => {
-        const legacy = await legacyStorage.loadFlockDoc?.(id);
-        return legacy?.exportJson() as LegacyFlockBundle | undefined;
-      })
+      await importLegacyRoom(
+        client,
+        workspaceId,
+        flockRoom(id),
+        CLI_SOURCE,
+        async () => (await loadFlock())?.exportJson() as LegacyFlockBundle | undefined,
+        unsyncedFlock(id, loadFlock)
+      )
     );
+  }
   let rendererDocsImported = 0;
   for (const docId of inventory?.docIds ?? [])
     if (
@@ -242,8 +313,8 @@ async function openNativeWorkspaceMetaOnce(
       rendererDocsImported += 1;
   await writeFile(publishedMarker(legacyDbPath), workspaceId);
   logger.info(
-    `[${workspaceId}] Native Workspace Meta: legacy CLI sources ${results.join(', ')}; ` +
-      `${rendererDocsImported} renderer-only documents imported`
+    `[${workspaceId}] Native Workspace Meta${encrypted ? ' (encrypted, synced from the content bucket)' : ''}: ` +
+      `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
   );
   return nativeAdapters(client, workspaceId, { source: CLI_SOURCE, load: loadLegacyDoc });
 }
@@ -272,46 +343,80 @@ function nativeAdapters(
 /**
  * Flag-off after native use: merge the native room (complete Flock export with
  * clocks and tombstones) back into the legacy replica, then return the source to
- * legacy ownership. Renderers receive it through the local data plane. Native
- * mode has no released data, so this is a development switch-back, not a
- * compatibility path; a failure keeps the marker and retries on next start.
+ * legacy ownership. Renderers receive it through the local data plane. A
+ * failure keeps the marker and retries on next start.
+ *
+ * An encrypted workspace writes back whenever its namespace holds rows it never
+ * uploaded, also when it was opened before imports left a marker: the legacy
+ * replica uploads them under its own writer. A document is written back only
+ * when the engine holds operations the replica lacks, so a backlog that stays in
+ * the namespace costs reads, not replica growth, on later starts.
  */
 export async function writeBackNativeWorkspaceMeta(
   workspaceId: string,
   legacyRepo: LoroRepo,
   legacyStorage: StorageAdapter,
   legacyDbPath: string,
-  logger: Logger
+  logger: Logger,
+  encrypted = false
 ): Promise<void> {
   const marker = publishedMarker(legacyDbPath);
-  if (getCliPlatformKind() !== 'local' || !existsSync(marker)) return;
+  if (encrypted) {
+    if (getCliPlatformKind() !== 'cloud' || !existsSync(nativeRepoDataDir('cloud'))) return;
+    const pending = existsSync(marker)
+      ? 1
+      : await nativeEncryptedPendingUpload(
+          nativeRepoDataDir('cloud'),
+          workspaceId,
+          connectCliNativeRepo
+        );
+    if (pending === 0) return;
+  } else if (getCliPlatformKind() !== 'local' || !existsSync(marker)) return;
   const connection = await connectCliNativeRepo();
   try {
     const { client } = connection;
+    const missingRoom = (error: unknown) => {
+      if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
+      throw error;
+    };
     legacyRepo.getMeta().importFile((await client.exportFlockRaw(workspaceId, META_ROOM)).bytes);
     await legacyRepo.persistMetaNow();
     const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
     for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
+      if (!encrypted) await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
+      const exported = await client.exportFlockRaw(workspaceId, flockRoom(id)).catch(missingRoom);
+      if (!exported) continue;
       const handle = await legacyRepo.openFlockDoc(id);
-      await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
-      handle.flock.importFile((await client.exportFlockRaw(workspaceId, flockRoom(id))).bytes);
+      handle.flock.importFile(exported.bytes);
       await legacyRepo.persistFlockDocNow(id, handle.flock);
     }
     const docIds = new Set(await listNativeDocIds(client, workspaceId));
     for (const row of await legacyRepo.listDoc()) docIds.add(row.docId);
+    let written = 0;
     for (const docId of docIds) {
       if (!isNativeDocId(docId)) continue;
       const room = { kind: 'loro_doc' as const, id: docId };
-      const exported = await client.exportLoroRaw(workspaceId, room).catch((error: unknown) => {
-        if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
-        throw error;
-      });
+      if (encrypted) {
+        const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
+        if (!causal) continue;
+        const legacy = new Map<string, number>(
+          (await legacyStorage.loadDoc(docId))?.oplogVersion().toJSON()
+        );
+        const behind = Object.entries(causal.version).some(
+          ([peer, counter]) => (legacy.get(peer) ?? 0) < counter
+        );
+        if (!behind) continue;
+      }
+      const exported = await client.exportLoroRaw(workspaceId, room).catch(missingRoom);
       if (!exported) continue;
       await legacyStorage.save({ type: 'doc-update', docId, update: exported.bytes });
+      written += 1;
     }
     await clearMigrationMarkers(client, workspaceId);
     await rm(marker, { force: true });
-    logger.info(`[${workspaceId}] Native Workspace Meta written back to the legacy replica`);
+    logger.info(
+      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents)`
+    );
   } finally {
     await connection.close();
   }
