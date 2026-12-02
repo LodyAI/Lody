@@ -22,18 +22,20 @@ Supersedes: [分组标题随列表滚动](../../archived/bug-fix/2026-09-26-side
 
 - 透明标题让行透出。背景必须是可解析的侧栏 token（`themeColors.sidebar`）；看似
   合理但无法解析的 token 会透明上线。行内控件使用 z-index 20，标题使用 30。
-- GitHub Worktrees 的仓库列表渲染在标题容器之外，因此无法吸顶。`LoroSidebar`
-  现在接收 `sessionListHeader`，与 `sessionListProps` 渲染在同一容器里。
+- GitHub Worktrees 的仓库列表渲染在标题容器之外，因此无法吸顶。`SessionList`
+  现在接收 `sectionHeader`，在任何状态（已加载、折叠、加载中）下都把它作为自身
+  根节点的第一个子元素渲染；`session-list-opened-by` 测试固定了这一包含关系。
 
 第二层标题（机器下的项目文件夹、GitHub 仓库、项目组）通过
-`SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` 固定在其正下方：`top` 等于 26px 的分组标题
-高度，z-index 低一级，所以被顶出的文件夹会滑到机器标题下面。因此每个固定的分组
-标题盒子必须恰好等于标题高度：固定标题周围的间距用 margin，不能用 padding。视口
+`SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` 固定在其正下方：`top` 为
+`sidebar.sectionHeaderHeight`，z-index 低一级，所以被顶出的文件夹会滑到机器标题下面。
+该 token（`sidebar.tokens.stylex.ts`）同时决定分组标题行的高度，两者不会漂移。每个
+固定的分组标题盒子仍必须恰好等于标题高度：固定标题周围的间距用 margin，不能用 padding。视口
 设置 `scroll-padding-top`，键盘焦点滚动时行不会被两层固定标题遮住。
 
 ## 验证与限制
 
 `LoroSidebar.stories.tsx` 中的 `Sticky section headers` 包含两台机器的展开项目、
 Chats 和八个仓库。在无头 Chromium 中滚动列表，顶部固定的标题依次从 Chats 变为
-Mac Studio、MacBook Pro，再到 GitHub Worktrees，其下 26px 处固定着当前的文件夹或仓库。未新增自动化
+Mac Studio、MacBook Pro，再到 GitHub Worktrees，其下 26px 处固定着当前的文件夹或仓库。吸顶本身没有自动化
 浏览器断言，也未运行 Windows 或 macOS 桌面构建。

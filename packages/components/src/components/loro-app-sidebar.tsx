@@ -3862,8 +3862,10 @@ export function LoroAppSidebar({
     pinnedItems.length === 0 && pinSections.length === 0 ? sidebarFilterPopover : null;
   const localProjectsTopContent =
     localProjectSections.length === 0 ? null : (
-      // Sections carry their own bottom margin (see sidebarTopContent): 12px
-      // when expanded, 4px when collapsed so folded sections stack compactly.
+      // Sections carry their own bottom margin: 12px expanded (wider than the
+      // 10px between repo groups and the 2-4px between a section header and its
+      // content, so headers bind to the list below them), 4px collapsed so a
+      // stack of folded sections reads as one compact block.
       <div>
         {localProjectSections.map((section, sectionIndex) => {
           const sectionCollapsed =
@@ -4368,25 +4370,34 @@ export function LoroAppSidebar({
         : null,
     [githubWorktreesSectionCollapsed, sendStates, workspaceRepoSessions]
   );
-  // Sections carry their own bottom margin: 12px expanded (wider than the
-  // 10px between repo groups and the 2-4px between a section header and its
-  // content, so headers bind to the list below them), 4px collapsed so a
-  // stack of folded sections reads as one compact block.
-  const sidebarTopContent = localProjectsTopContent;
-  // LoroSidebar keeps this header with the repo list so it sticks over it.
-  const githubWorktreesHeader = showGithubWorktrees ? (
-    <SidebarSectionHeader
-      label={githubWorktreesLabel}
-      collapsed={githubWorktreesSectionCollapsed}
-      activity={githubWorktreesCollapsedActivity}
-      isMobile={isMobile}
-      toggleLabel={toggleLabel}
-      onToggleCollapsed={handleToggleGithubWorktreesSection}
-      action={
-        localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined
-      }
-    />
-  ) : null;
+  // The repo list renders this header itself, so it pins while the repos scroll.
+  // Memoized: it rides in `sidebarSessionListProps`, whose identity keeps the list memoized.
+  const githubWorktreesHeaderAction =
+    localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined;
+  const githubWorktreesHeader = useMemo(
+    () =>
+      showGithubWorktrees ? (
+        <SidebarSectionHeader
+          label={githubWorktreesLabel}
+          collapsed={githubWorktreesSectionCollapsed}
+          activity={githubWorktreesCollapsedActivity}
+          isMobile={isMobile}
+          toggleLabel={toggleLabel}
+          onToggleCollapsed={handleToggleGithubWorktreesSection}
+          action={githubWorktreesHeaderAction}
+        />
+      ) : null,
+    [
+      githubWorktreesCollapsedActivity,
+      githubWorktreesHeaderAction,
+      githubWorktreesLabel,
+      githubWorktreesSectionCollapsed,
+      handleToggleGithubWorktreesSection,
+      isMobile,
+      showGithubWorktrees,
+      toggleLabel,
+    ]
+  );
 
   // Chats renders after the GitHub Worktrees list so it reads as the last
   // section in Workspace mode.
@@ -4475,10 +4486,12 @@ export function LoroAppSidebar({
       onOpenPullRequest: handleOpenTaskPullRequest,
       onNavigateToNewSession: handleNavigateToNewSession,
       getSessionHref,
+      sectionHeader: githubWorktreesHeader,
     }),
     [
       activeNewSessionGroup,
       getSessionHref,
+      githubWorktreesHeader,
       githubWorktreesSectionCollapsed,
       handleArchiveSession,
       handleMarkSessionUnread,
@@ -4838,12 +4851,11 @@ export function LoroAppSidebar({
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
-            {sidebarTopContent}
+            {localProjectsTopContent}
           </>
         }
         desktopFilterAction={sidebarFilterPopover ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
-        sessionListHeader={githubWorktreesHeader ?? undefined}
         bottomFloatingContent={
           sidebarBottomFloatingContent ??
           (!isMobile && resolvedWorkspaceId ? (

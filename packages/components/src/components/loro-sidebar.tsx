@@ -105,7 +105,6 @@ import {
   SIDEBAR_CAPTION_TEXT_CLASS,
   SIDEBAR_HELPER_TEXT_CLASS,
   SIDEBAR_CONTROL_TEXT_CLASS,
-  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
 } from './sidebar-row-shared';
 
 /**
@@ -562,9 +561,6 @@ const shellStyles = stylex.create({
   },
   repoGroup: { display: 'flex', flexDirection: 'column', gap: themeSpace[2] },
   pinnedBottom: { paddingBottom: themeSpace[1] },
-  // Margins, not padding: a pinned header box is exactly the header's height.
-  stickyHeaderTop: { marginTop: themeSpace[1] },
-  stickyHeaderBottom: { marginBottom: themeSpace[1] },
 });
 
 export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
@@ -691,12 +687,6 @@ export interface LoroSidebarProps {
    * filter action; the preceding list must not mount a second fallback action.
    */
   afterSessionListContent?: ReactNode;
-  /**
-   * Header of the section {@link sessionListProps} lists (workspace mode only).
-   * It shares a container with that list so it stays pinned while the list
-   * scrolls beneath it, and the next section's header pushes it out.
-   */
-  sessionListHeader?: ReactNode;
   bottomFloatingContent?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
@@ -1323,7 +1313,6 @@ export const LoroSidebar = memo(function LoroSidebar({
   desktopFilterBar,
   onFilterShortcut,
   afterSessionListContent,
-  sessionListHeader,
   bottomFloatingContent,
   repoSections = defaultRepoSections,
   chats = defaultChats,
@@ -1613,7 +1602,6 @@ export const LoroSidebar = memo(function LoroSidebar({
   const isWorkspaceEmpty =
     organizeMode === 'workspace' &&
     !topContent &&
-    !sessionListHeader &&
     !hasPinnedItems &&
     !afterSessionListContent &&
     !sessionListProps?.isLoading;
@@ -2234,52 +2222,30 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last item above the GitHub Worktrees
-                  repo list is its section header, which must hug its content. */}
+                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
                 {topContent ? (
                   <div
                     className={
                       stylex.props(
-                        hasPinnedItems
-                          ? !sessionListHeader && shellStyles.pinnedBottom
-                          : shellStyles.pinnedStack
+                        hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
                       ).className
                     }
                   >
                     {topContent}
                   </div>
                 ) : null}
-                {sessionListHeader || sessionListProps ? (
-                  <div>
-                    {sessionListHeader ? (
-                      <div
-                        className={cn(
-                          SIDEBAR_STICKY_SECTION_HEADER_CLASS,
-                          stylex.props(
-                            hasPinnedItems
-                              ? shellStyles.stickyHeaderBottom
-                              : !topContent && shellStyles.stickyHeaderTop
-                          ).className
-                        )}
-                      >
-                        {sessionListHeader}
-                      </div>
-                    ) : null}
-                    {sessionListProps ? (
-                      <SessionList
-                        {...sessionListProps}
-                        className={sessionListClassName}
-                        emptyState={workspaceEmptyState}
-                        headerAction={
-                          topContent || sessionListHeader || hasPinnedItems || afterSessionListContent
-                            ? sessionListProps.headerAction
-                            : (sessionListProps.headerAction ??
-                              sectionHeaderFilterAction ??
-                              undefined)
-                        }
-                      />
-                    ) : null}
-                  </div>
+                {sessionListProps ? (
+                  <SessionList
+                    {...sessionListProps}
+                    className={sessionListClassName}
+                    emptyState={workspaceEmptyState}
+                    headerAction={
+                      topContent || hasPinnedItems || afterSessionListContent
+                        ? sessionListProps.headerAction
+                        : (sessionListProps.headerAction ?? sectionHeaderFilterAction ?? undefined)
+                    }
+                  />
                 ) : null}
                 {afterSessionListContent}
               </>

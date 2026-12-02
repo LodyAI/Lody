@@ -29,15 +29,17 @@ The earlier sticky attempt failed on two points that this design keeps closed:
   does not resolve ships transparent. Row controls use z-index 20, so the header
   sits at 30.
 - GitHub Worktrees could not stick because its repo list rendered outside the
-  header's container. `LoroSidebar` now takes `sessionListHeader` and renders it
-  in one container with `sessionListProps`.
+  header's container. `SessionList` now takes `sectionHeader` and renders it first
+  in its own root in every state (loaded, folded, loading); the
+  `session-list-opened-by` suite pins that containment.
 
 Second-level headers (a machine's project folders, GitHub repositories, project
 groups) pin directly below through `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS`, at
-`top` equal to the 26px section header and one z-index lower, so a folder pushed
-out slides beneath its machine header. Every pinned section box must therefore be
-exactly the header's height: spacing around a pinned header is margin, never
-padding. The viewport sets `scroll-padding-top` so keyboard focus scrolls a row
+`top: sidebar.sectionHeaderHeight` and one z-index lower, so a folder pushed out
+slides beneath its machine header. That token (`sidebar.tokens.stylex.ts`) also
+sets the section header rows' height, so the two cannot drift. Every pinned
+section box must still be exactly the header's height: spacing around a pinned
+header is margin, never padding. The viewport sets `scroll-padding-top` so keyboard focus scrolls a row
 clear of both pinned headers.
 
 ## Verification and limits
@@ -46,5 +48,5 @@ clear of both pinned headers.
 expanded projects, Chats and eight repositories. In headless Chromium, the
 pinned header at the viewport top changed from Chats to Mac Studio, MacBook Pro,
 then GitHub Worktrees as the list scrolled, each with its current folder or
-repository pinned at 26px below it. No
-automated browser assertion was added; a Windows or macOS desktop build was not run.
+repository pinned at 26px below it. Sticky positioning itself has no automated
+browser assertion; a Windows or macOS desktop build was not run.

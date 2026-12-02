@@ -1724,19 +1724,18 @@ export function WorkspaceSidebarHarness({
           expandLocalProjects={expandLocalProjects}
         />
       }
-      // Mirrors LoroAppSidebar: the header shares a container with its repo list.
-      sessionListHeader={
-        repos.length > 0 ? (
-          <SidebarSectionHeader
-            label="GitHub Worktrees"
-            collapsed={githubCollapsed}
-            isMobile={isMobile}
-            toggleLabel="Toggle"
-            onToggleCollapsed={() => setGithubCollapsed((v) => !v)}
-          />
-        ) : undefined
-      }
       sessionListProps={{
+        // Mirrors LoroAppSidebar: the repo list renders its own section header.
+        sectionHeader:
+          repos.length > 0 ? (
+            <SidebarSectionHeader
+              label="GitHub Worktrees"
+              collapsed={githubCollapsed}
+              isMobile={isMobile}
+              toggleLabel="Toggle"
+              onToggleCollapsed={() => setGithubCollapsed((v) => !v)}
+            />
+          ) : undefined,
         sessions: githubCollapsed ? [] : repoSessions,
         repos: githubCollapsed ? [] : repos,
         selectedSessionId,

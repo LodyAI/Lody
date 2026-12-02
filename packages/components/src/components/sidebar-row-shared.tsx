@@ -307,7 +307,7 @@ const rowParts = stylex.create({
   sectionButton: {
     position: 'relative',
     display: 'flex',
-    height: '26px',
+    height: sidebar.sectionHeaderHeight,
     minWidth: 0,
     flexGrow: 1,
     flexShrink: 1,
@@ -403,7 +403,7 @@ const rowParts = stylex.create({
   /** The tree row's own box. */
   treeRow: {
     display: 'flex',
-    height: '26px',
+    height: sidebar.sectionHeaderHeight,
     alignItems: 'center',
     gap: themeSpace[1],
     borderRadius: themeRadius.md,
@@ -1627,8 +1627,6 @@ export const SIDEBAR_GROUP_LABEL_CLASS = cn(
   SIDEBAR_GROUP_LABEL_COLOR_CLASS
 );
 
-/** Height of a top-level section header (`rowParts.treeRow`), the subsection pin line. */
-const SIDEBAR_SECTION_HEADER_HEIGHT = '26px';
 const sidebarStickySection = stylex.create({
   header: {
     position: 'sticky',
@@ -1640,7 +1638,7 @@ const sidebarStickySection = stylex.create({
   // Below the section header, so a subsection pushed out slides beneath it.
   subheader: {
     position: 'sticky',
-    top: SIDEBAR_SECTION_HEADER_HEIGHT,
+    top: sidebar.sectionHeaderHeight,
     zIndex: 29,
     backgroundColor: themeColors.sidebar,
   },

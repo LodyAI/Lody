@@ -12,7 +12,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
   `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
   so the next section pushes it out; project folders and repos pin below it through
-  `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)). Project, repo and conversation rows
+  `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)).
+  A pinned header box is exactly `sidebar.sectionHeaderHeight` tall; spacing is margin. Project, repo and conversation rows
   are 1em. A machine is identified by its Offline pill and hover card
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
