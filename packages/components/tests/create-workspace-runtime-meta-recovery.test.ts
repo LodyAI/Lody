@@ -1684,7 +1684,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await flushPromises();
 
     const crdtOpts = mocks.streamsTransportConstructors.mock.calls[0]?.[0] as {
-      webSocket?: { enabled: true; url: string; authPoolKey: string };
+      webSocket?: { enabled: true; url: string; authPoolKey: string; auth?: unknown };
     };
     const rpcOpts = vi.mocked(createLoroStreamsJsonStreamClient).mock.calls[0]?.[0] as {
       webSocket?: {
@@ -1702,12 +1702,13 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       enabled: true,
       url: expect.any(String),
       authPoolKey: 'workspace-ws-pool:account-a',
+      auth: runtime.streamsWebSocketAuth,
     });
     expect(rpcOpts.webSocket).toEqual({
       enabled: true,
       url: crdtOpts.webSocket?.url,
       authPoolKey: 'workspace-ws-pool:account-a',
-      auth: expect.any(Function),
+      auth: runtime.streamsWebSocketAuth,
     });
 
     await rpcOpts.webSocket!.auth!({ reason: 'reauth', previousToken: 'stale-token' });
@@ -1764,6 +1765,154 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       mocks.removeTransport.mockImplementation(async () => {});
       mocks.tokenProviderClose.mockImplementation(async () => {});
       await runtime.dispose();
+    }
+  });
+
+  it('gates wake verifyLive on WS enablement, network-online, >=30s hidden dwell, and cloud plane in dual mode', async () => {
+    const emitOnline = () => dispatchWindowEvent('online');
+    const setHiddenAndWake = async (hiddenMs: number) => {
+      (document as { visibilityState: string }).visibilityState = 'hidden';
+      dispatchDocumentEvent('visibilitychange');
+      vi.advanceTimersByTime(hiddenMs);
+      (document as { visibilityState: string }).visibilityState = 'visible';
+      dispatchDocumentEvent('visibilitychange');
+      await flushPromises();
+    };
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const wsRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-ws-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: true,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(5_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+    } finally {
+      await wsRuntime.dispose();
+    }
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const httpRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-http-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: false,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+    } finally {
+      await httpRuntime.dispose();
+    }
+
+    enableElectronLocalDataPlane();
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const dualWsRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-dual-ws-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      streamsWebSocketEnabled: true,
+    });
+    try {
+      await dualWsRuntime.setAuthToken('auth-token');
+      await flushPromises();
+
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+        verifyLive: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(5_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['local'],
+        resetBackoff: true,
+      });
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['local'],
+        resetBackoff: true,
+      });
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+        verifyLive: true,
+      });
+    } finally {
+      await dualWsRuntime.dispose();
+    }
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const dualHttpRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-dual-http-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      streamsWebSocketEnabled: false,
+    });
+    try {
+      await dualHttpRuntime.setAuthToken('auth-token');
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+      });
+    } finally {
+      await dualHttpRuntime.dispose();
     }
   });
 });

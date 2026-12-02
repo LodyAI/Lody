@@ -2483,7 +2483,10 @@ export class SessionExecutionService {
       return await rejectAndPromote('unsupported');
     }
     if (steerCapability.configPolicy === 'active') {
-      const mismatch = agentClient.findSteerConfigMismatch(options.inputConfig);
+      const mismatch = agentClient.findSteerConfigMismatch(
+        options.inputConfig,
+        runtime.invocation?.inputConfig
+      );
       if (mismatch) {
         return await rejectAndPromote(
           'unsupported',
@@ -2720,6 +2723,21 @@ export class SessionExecutionService {
 
         // The provider has accepted this steer and may execute tools before
         // history/finalization catches up. Switch causal identity first.
+        const previousInputConfig = runtime.invocation?.inputConfig;
+        const effectiveSteerInputConfig: SessionTurnInputConfig = {
+          ...options.inputConfig,
+          ...(options.inputConfig.modelId === undefined &&
+          previousInputConfig?.modelId !== undefined
+            ? { modelId: previousInputConfig.modelId }
+            : {}),
+          ...(options.inputConfig.modeId === undefined && previousInputConfig?.modeId !== undefined
+            ? { modeId: previousInputConfig.modeId }
+            : {}),
+          ...(options.inputConfig.configOptionValues === undefined &&
+          previousInputConfig?.configOptionValues !== undefined
+            ? { configOptionValues: previousInputConfig.configOptionValues }
+            : {}),
+        };
         const switchInvocation = () => {
           runtime.notificationOutcome = undefined;
           // A steered input carries no verified principal of its own here.
@@ -2728,7 +2746,7 @@ export class SessionExecutionService {
           runtime.invocation = {
             sourceTurnId: options.userTurnId,
             requesterUserId: options.userId,
-            inputConfig: options.inputConfig,
+            inputConfig: effectiveSteerInputConfig,
           };
         };
         if (runtime.inboxOwner?.input && this.operationInbox) {
@@ -2745,7 +2763,7 @@ export class SessionExecutionService {
                 },
                 options.userTurnId
               ) ?? 'task',
-            config: options.inputConfig,
+            config: effectiveSteerInputConfig,
           };
           try {
             await runtime.inboxOwner!.adopt(next, switchInvocation);
@@ -3960,7 +3978,7 @@ export class SessionExecutionService {
       // where a cancelled turn can be durably folded as succeeded.
       // A shutdown interruption leaves the same trace as a crash: the input stays
       // `processing` and claimed in metadata until the next start continues it.
-      if (!runtime?.interruptedByProcessEnd)
+      if (!runtime?.interruptedByProcessEnd && (!runtime || options.userTurnId))
         yield* self.ignoreWithWarning(
           options.sessionId,
           'Failed to mark dispatch cancelled',
@@ -6893,9 +6911,8 @@ export class SessionExecutionService {
     sessionDoc: SessionDocument,
     userTurnId?: string
   ): Promise<void> {
-    const existingMeta = await this.getSessionMeta(sessionId);
     const cancelledUserMsgId =
-      userTurnId ?? existingMeta?.processingUserMsgId ?? existingMeta?.latestUserMsgId;
+      userTurnId ?? (await this.getSessionMeta(sessionId))?.processingUserMsgId;
     if (cancelledUserMsgId) {
       await this.setTerminalUserTurnStatus(sessionId, sessionDoc, cancelledUserMsgId, 'canceled');
       await this.upsertSessionMeta(sessionId, {
@@ -7719,19 +7736,25 @@ export class SessionExecutionService {
       let staleAcpPromptRecoveryAttempted = false;
 
       // A requester switch re-derives commit identity for this turn only;
-      // the bounded policy lookup falls back to owner rules on failure.
+      // failures fall back to default owner/requester rules without blocking the turn.
+      let readyWorkdir: string | undefined;
+      try {
+        readyWorkdir = readySession.getWorkdir();
+      } catch {
+        readyWorkdir = undefined;
+      }
       const gitIdentityOptions = yield* self.tryPromise(async (signal) => {
         try {
           return await self.deps.sessionManager.resolveGitIdentityOptions(
             message.userId,
             signal,
-            sessionId
+            sessionId,
+            readyWorkdir
           );
         } catch {
           signal.throwIfAborted();
           return {
             preferMachineIdentity: message.userId === self.deps.userId,
-            personalIdentityEnabled: false,
           };
         }
       });
@@ -8571,6 +8594,9 @@ export class SessionExecutionService {
                   workdir,
                   branch: requestedBranch,
                   onBaseRefResolved: async (baseRef) => {
+                    // Worktree creation records the start ref it actually used; a retried
+                    // start must not reset it to the selection.
+                    if (project.useWorktree === true && existingMeta?.baseBranch?.trim()) return;
                     await self.upsertSessionMeta(sessionId, { baseBranch: baseRef });
                     await self.deps.workspaceDocument.persistPendingChanges(
                       'session-local-base-ref'
@@ -8646,6 +8672,7 @@ export class SessionExecutionService {
                   gitRepository,
                   // The same fact that puts the shim on PATH: managed broker credentials.
                   managedGhShim: session.getGitHubCredentials().mode === 'managed',
+                  firstAcpTurn: !hasPriorAcpSession,
                 }
               ),
             });
@@ -9023,10 +9050,13 @@ export class SessionExecutionService {
     try {
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc);
-      const count = await backend.readHistoryCount();
-      const rows = (
-        await backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count)
-      ).flatMap((row) => (row.scalars ? [row.scalars] : []));
+      const rawRows = backend.history.readLatestDirectoryPage
+        ? (await backend.history.readLatestDirectoryPage(DEAD_TURN_SCAN_ROWS)).rows
+        : await (async () => {
+            const count = await backend.readHistoryCount();
+            return backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count);
+          })();
+      const rows = rawRows.flatMap((row) => (row.scalars ? [row.scalars] : []));
       const turnId = resolveActiveAssistantTurnId(rows);
       if (
         turnId === undefined ||

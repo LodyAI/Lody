@@ -1,15 +1,10 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { decodeJson } from '@loro-dev/roost';
+import { decodeJson, type ParentRef } from '@loro-dev/roost';
 import {
   NodeLodyHistory,
   applicationJsonText,
+  isPrimarySegmentId,
   toApplicationJson,
-  type HistoryBatchCommand,
-  type HistoryIdentity,
-  type ForkAndActivateInput,
-  type RestoreActiveBranchInput,
-  type ReplaceActiveBranchMembersInput,
-  type HistoryInputIdentity,
 } from '@loro-dev/roost/lody-history';
 import type {
   RoostNativeClient,
@@ -20,14 +15,20 @@ import type {
 } from '@loro-dev/roost-node';
 import type { SessionHistoryInput } from '@lody/shared';
 import { encodeRoostContent } from './roost-history-port';
-import { AGENT_RECEIPTS_TABLE, agentReceiptKey, decodeAgentReceipt } from './roost-content-patches';
+import {
+  AGENT_RECEIPTS_TABLE,
+  agentReceiptKey,
+  decodeAgentReceipt,
+  type AgentReceiptIdentity,
+} from './roost-content-patches';
 import { roostCommitMetadata } from './roost-history-changes';
 import { ROOST_HEAD_KEY, decodeRoostHead, encodeRoostHead } from './roost-history-head';
 
-const nextKey = { table: 'lody_history_generation_v1', key: new TextEncoder().encode('next') };
-const epochKey = { table: 'lody_history_epoch_v1', key: new TextEncoder().encode('current') };
-const sameEpoch = (left: Uint8Array | null, right: Uint8Array | null) =>
-  left === null || right === null ? left === right : Buffer.from(left).equals(Buffer.from(right));
+export const ROOST_HISTORY_GENERATION_NEXT_KEY = {
+  table: 'lody_history_generation_v1',
+  key: new TextEncoder().encode('next'),
+} as const;
+const nextKey = ROOST_HISTORY_GENERATION_NEXT_KEY;
 const stale = () => Object.assign(new Error('Roost history generation changed'), { code: 'stale' });
 type WriteEvidence = {
   raw: RoostNodeStream;
@@ -42,30 +43,28 @@ const indexKey = (table: string, key: Uint8Array) => `${table}:${Buffer.from(key
 const addEvidence = (counts: Map<string, number>, key: string) =>
   counts.set(key, (counts.get(key) ?? 0) + 1);
 
-/** Application-owned activation; branch/envelope formats remain entirely SDK-owned. */
+/** Generation routing over multi-writer Roost streams; no branch locks remain. */
 export class RoostHistoryGeneration {
   private readonly root: string;
   private streamId: string;
+  private readonly chain: string[];
   private raw: RoostNodeStream;
   private readonly ancestors: NodeLodyHistory[] = [];
   private readonly checkedReceiptFormats = new WeakSet<RoostNodeStream>();
   private resolveSerial: Promise<void> = Promise.resolve();
-  private epoch: Uint8Array | null = null;
   private retireBinding: (() => void) | undefined;
   private writeEvidence: WriteEvidence | undefined;
-  private activation:
-    | { raw: RoostNodeStream; operationId: string; cursor: bigint; key: Uint8Array }
-    | undefined;
   externalHistoryCursor: import('@lody/shared').SessionExternalHistoryCursorDocState | undefined;
   history: NodeLodyHistory;
 
   constructor(
     private readonly client: RoostNativeClient,
     private readonly owner: Uint8Array,
-    private readonly viewId: string
+    viewId: string
   ) {
     this.root = `lody-session:${viewId}`;
     this.streamId = this.root;
+    this.chain = [this.root];
     this.raw = client.stream(this.streamId);
     this.history = this.bind(this.raw);
   }
@@ -78,8 +77,12 @@ export class RoostHistoryGeneration {
     return this.streamId;
   }
 
+  get generationStreams(): readonly string[] {
+    return [...this.chain];
+  }
+
   get observationIndexKeys() {
-    return [nextKey, epochKey];
+    return [nextKey];
   }
 
   get host(): RoostNodeStream {
@@ -93,9 +96,17 @@ export class RoostHistoryGeneration {
     changedIds: readonly string[],
     derivedIndexPuts: IndexPut[] = [],
     expectedIndexes: IndexEntry[] = [],
-    unclaimedIdentities: HistoryIdentity[] = []
+    structuralFrom?: number
   ) {
-    return this.history.commitContentBatch(writes, {
+    const through =
+      cursor === undefined
+        ? undefined
+        : cursor +
+          writes.reduce(
+            (total, write) => total + (write.kind === 'edit' ? BigInt(write.ops.length) : 1n),
+            0n
+          );
+    return this.host.writeBatch(writes, {
       indexPuts: receipts,
       receiptChecks: receipts.map(({ table, key, value }) => ({ table, key, value })),
       expectedEventCursor: cursor,
@@ -103,16 +114,20 @@ export class RoostHistoryGeneration {
         ...receipts.map(({ table, key }) => ({ table, key, value: null })),
         ...expectedIndexes,
       ],
-      commitMetadata: roostCommitMetadata(this.observationScope, changedIds),
-      derivedIndexPuts,
-      unclaimedIdentities,
+      commitMetadata: roostCommitMetadata(this.observationScope, changedIds, structuralFrom),
+      ...(through !== undefined && derivedIndexPuts.length
+        ? {
+            derivedIndexes: {
+              through,
+              indexPuts: derivedIndexPuts.map(({ table, key, value }) => ({ table, key, value })),
+            },
+          }
+        : {}),
     });
   }
 
   private async assertReceiptFormat(raw: RoostNodeStream): Promise<void> {
     if (this.checkedReceiptFormats.has(raw)) return;
-    // Presence check only: experimental v1 sessions are rejected, never migrated
-    // or looked up as missing v2 receipts. Cache only for this stream handle's lifetime.
     const previous = await raw.scanIndex('lody_agent_operation_receipts_v1', new Uint8Array(), 1n);
     if (previous.length)
       throw new Error('Unsupported Roost agent receipt format; create a new test session');
@@ -140,8 +155,6 @@ export class RoostHistoryGeneration {
       metadataCovered: (through: bigint) =>
         evidence.raw === this.raw && evidence.metadataThrough === through,
       verify: async (through: bigint): Promise<boolean> => {
-        // Native certifies the whole interval only when no pending remote work
-        // added events. Contiguous certified commits need no second event scan.
         if (
           evidence.raw === this.raw &&
           (evidence.metadataThrough === through || evidence.exclusiveThrough === through)
@@ -166,8 +179,6 @@ export class RoostHistoryGeneration {
           if (key === undefined || !counts.get(key)) return false;
           counts.set(key, (counts.get(key) ?? 0) - 1);
         }
-        // Native index puts emit only when their value changes; unused index
-        // candidates are expected, unlike the signed update receipts.
         return last === through && [...updates.values()].every((count) => count === 0);
       },
       stop: () => {
@@ -213,8 +224,6 @@ export class RoostHistoryGeneration {
     for (const put of options?.indexPuts ?? []) {
       if (!put.emitEvent) continue;
       if (put.onceKey && put.key.length === 0) {
-        // The public native onceKey contract substitutes its Turn id for an
-        // empty key. Candidate ids come only from this transaction's receipts.
         for (const update of result.updates)
           addEvidence(evidence.indexes, indexKey(put.table, update.turnId));
       } else addEvidence(evidence.indexes, indexKey(put.table, put.key));
@@ -237,70 +246,22 @@ export class RoostHistoryGeneration {
     this.retireBinding = () => {
       retired = true;
     };
-    let boundEpoch = this.epoch?.slice() ?? null;
     const checkCurrent = async () => {
       await this.assertReceiptFormat(raw);
-      const [next, epoch] = await raw.readIndex([nextKey, epochKey]);
-      if (retired || next !== null || !sameEpoch(boundEpoch, epoch ?? null)) throw stale();
+      const [next] = await raw.readIndex([nextKey]);
+      if (retired || next !== null) throw stale();
     };
     const guardedWrite: RoostNodeStream['writeBatch'] = async (writes, options) => {
-      const activation = this.activation?.raw === raw ? this.activation : undefined;
-      const cursor =
-        activation?.cursor ??
-        options?.expectedEventCursor ??
-        (await unguarded.observedEventCursor());
+      const cursor = options?.expectedEventCursor ?? (await unguarded.observedEventCursor());
       await this.assertReceiptFormat(raw);
       if (retired) throw stale();
-      // Compare the bound generation in the SAME transaction as content and
-      // receipts. This also catches pointer changes that emit no history event.
-      const expectedIndexes = [
-        ...(options?.expectedIndexes ?? []),
-        { ...nextKey, value: null },
-        { ...epochKey, value: boundEpoch },
-      ];
-      if (!activation) {
-        const result = await raw.writeBatch(writes, {
-          ...options,
-          expectedEventCursor: cursor,
-          expectedIndexes,
-        });
-        this.recordWrite(raw, result, options);
-        return result;
-      }
-      const indexPuts = [
-        ...(options?.indexPuts ?? []),
-        { ...epochKey, value: new Uint8Array(), onceKey: activation.key, emitEvent: true },
-      ];
-      const result = await raw.writeBatch(
-        [
-          ...writes,
-          {
-            kind: 'createOnce',
-            key: activation.key,
-            parents: [],
-            contentJson: applicationJsonText({
-              version: 1,
-              viewId: this.viewId,
-              operationId: activation.operationId,
-            }),
-          },
-          { kind: 'sealOnce', key: activation.key, expectedNextSeq: 1n },
-        ],
-        {
-          ...options,
-          expectedEventCursor: cursor,
-          expectedIndexes,
-          indexPuts,
-        }
-      );
-      this.recordWrite(raw, result, { ...options, indexPuts });
-      const epoch = result.updates.at(-1)?.turnId;
-      if (!epoch) throw new Error('Roost branch activation receipt is missing');
-      // Advance only from this transaction's receipt. A subsequent index read
-      // could accidentally bind this writer to somebody else's activation.
-      boundEpoch = epoch.slice();
-      this.epoch = epoch.slice();
-      this.activation = undefined;
+      const expectedIndexes = [...(options?.expectedIndexes ?? []), { ...nextKey, value: null }];
+      const result = await raw.writeBatch(writes, {
+        ...options,
+        expectedEventCursor: cursor,
+        expectedIndexes,
+      });
+      this.recordWrite(raw, result, options);
       return result;
     };
     const guarded = new Proxy(raw, {
@@ -353,75 +314,6 @@ export class RoostHistoryGeneration {
     return new NodeLodyHistory(guarded, this.owner);
   }
 
-  private async readEpoch(raw: RoostNodeStream, epoch: Uint8Array | null): Promise<void> {
-    if (epoch === null) return;
-    const proof = await raw.readTurn(epoch);
-    if (
-      proof.kind !== 'found' ||
-      !proof.turn.sealed ||
-      !Buffer.from(proof.turn.owner).equals(Buffer.from(this.owner))
-    )
-      throw new Error('Roost branch activation is unavailable');
-    const value = toApplicationJson(decodeJson(new TextEncoder().encode(proof.turn.contentJson)));
-    if (
-      !value ||
-      typeof value !== 'object' ||
-      Array.isArray(value) ||
-      !('version' in value) ||
-      value.version !== 1 ||
-      !('viewId' in value) ||
-      value.viewId !== this.viewId ||
-      !('operationId' in value) ||
-      typeof value.operationId !== 'string'
-    )
-      throw new Error('Invalid Roost branch activation');
-  }
-
-  private async activate<T>(
-    operationId: string,
-    cursor: bigint,
-    operation: (history: NodeLodyHistory) => Promise<T>
-  ): Promise<T> {
-    if (this.activation) throw new Error('Roost branch activation is already running');
-    const activation = {
-      raw: this.raw,
-      operationId,
-      cursor,
-      key: new TextEncoder().encode(`branch-epoch:${randomUUID()}`),
-    };
-    this.activation = activation;
-    const history = this.history;
-    const retire = this.retireBinding;
-    try {
-      return await operation(history);
-    } finally {
-      if (this.activation === activation) this.activation = undefined;
-      // The SDK may use this binding to finish publication after its atomic
-      // activation. Once it returns, retire even our own old references; only
-      // a fresh binding may author writes against the new branch epoch.
-      if (this.history === history) {
-        retire?.();
-        this.history = this.bind(this.raw);
-      }
-    }
-  }
-
-  fork(input: ForkAndActivateInput, cursor: bigint) {
-    return this.activate(input.operationId, cursor, (history) => history.forkAndActivate(input));
-  }
-
-  replaceMembers(input: ReplaceActiveBranchMembersInput, cursor: bigint) {
-    return this.activate(input.operationId, cursor, (history) =>
-      history.replaceActiveBranchMembers(input)
-    );
-  }
-
-  restore(input: RestoreActiveBranchInput, cursor: bigint) {
-    return this.activate(input.operationId, cursor, (history) =>
-      history.restoreActiveBranch(input)
-    );
-  }
-
   resolve(): Promise<boolean> {
     const next = this.resolveSerial.then(() => this.resolveCurrent());
     this.resolveSerial = next.then(
@@ -438,16 +330,8 @@ export class RoostHistoryGeneration {
       if (seen.has(this.streamId)) throw new Error('Roost history generation cycle');
       seen.add(this.streamId);
       await this.assertReceiptFormat(this.raw);
-      const [turnId, epoch] = await this.raw.readIndex([nextKey, epochKey]);
-      if (turnId === null || turnId === undefined) {
-        if (!sameEpoch(this.epoch, epoch ?? null)) {
-          await this.readEpoch(this.raw, epoch ?? null);
-          this.epoch = epoch?.slice() ?? null;
-          this.history = this.bind(this.raw);
-          changed = true;
-        }
-        return changed;
-      }
+      const [turnId] = await this.raw.readIndex([nextKey]);
+      if (turnId === null || turnId === undefined) return changed;
       const activation = await this.raw.readTurn(turnId);
       if (
         activation.kind !== 'found' ||
@@ -472,21 +356,19 @@ export class RoostHistoryGeneration {
         this.externalHistoryCursor =
           value.externalHistoryCursor as import('@lody/shared').SessionExternalHistoryCursorDocState;
       }
+      this.retireBinding?.();
       this.ancestors.push(this.history);
       this.streamId = value.next;
+      this.chain.push(this.streamId);
       this.raw = this.client.stream(this.streamId);
       await this.assertReceiptFormat(this.raw);
-      const [nextEpoch] = await this.raw.readIndex([epochKey]);
-      await this.readEpoch(this.raw, nextEpoch ?? null);
-      this.epoch = nextEpoch?.slice() ?? null;
       this.history = this.bind(this.raw);
       await this.history.catchUpIndex();
-      await this.history.recoverPendingBatches();
       changed = true;
     }
   }
 
-  async lookupOperation(identity: HistoryIdentity) {
+  async lookupOperation(identity: AgentReceiptIdentity) {
     for (const history of [this.history, ...[...this.ancestors].reverse()]) {
       await this.assertReceiptFormat(history.stream as RoostNodeStream);
       if (identity.kind === 'publication') {
@@ -494,23 +376,51 @@ export class RoostHistoryGeneration {
           { table: AGENT_RECEIPTS_TABLE, key: agentReceiptKey(identity) },
         ]);
         if (receipt) return decodeAgentReceipt(receipt);
+        continue;
       }
       const found = await history.lookup(identity);
       if (found?.kind === 'found') {
-        const inner = await history.read(found.turn.turnId);
-        if (inner.kind !== 'found') throw new Error('Roost operation receipt is incomplete');
-        return toApplicationJson(decodeJson(new TextEncoder().encode(inner.turn.contentJson)));
+        return toApplicationJson(decodeJson(new TextEncoder().encode(found.turn.contentJson)));
       }
     }
     return undefined;
   }
 
-  async lookupInputAcceptance(input: HistoryInputIdentity) {
-    for (const history of [this.history, ...[...this.ancestors].reverse()]) {
-      const found = await history.readInputAcceptance(input);
-      if (found) return found;
+  async isSyncedToCloud(): Promise<boolean> {
+    for (const stream of [this.raw, ...this.ancestors.map((h) => h.stream as RoostNodeStream)]) {
+      const [syncedRows, cursorRows] = await Promise.all([
+        stream.scanIndex('lody_streams_explicit_synced_v1', new Uint8Array(), 1n),
+        stream.scanIndex('lody_streams_explicit_cursor_v1', new Uint8Array(), 1n),
+      ]);
+      if (syncedRows.length > 0 || cursorRows.length > 0) return true;
     }
-    return undefined;
+    return false;
+  }
+
+  async findAcceptedInput(
+    businessId: string,
+    matchesContent: (content: unknown) => boolean
+  ): Promise<{ content: unknown; active: boolean } | 'conflict' | undefined> {
+    const generations = [this.history, ...[...this.ancestors].reverse()];
+    let hasAnyPrimary = false;
+    let fallbackMatch: { content: unknown; active: boolean } | undefined;
+    for (let genIndex = 0; genIndex < generations.length; genIndex += 1) {
+      const history = generations[genIndex]!;
+      const segments = await history.listSegments('message', businessId);
+      const primaries = segments.filter((segment) => isPrimarySegmentId(segment.segmentId));
+      if (primaries.length === 0) continue;
+      hasAnyPrimary = true;
+      for (let i = primaries.length - 1; i >= 0; i -= 1) {
+        const candidate = primaries[i]!;
+        const content = toApplicationJson(candidate.content);
+        if (!matchesContent(content)) continue;
+        const active = genIndex === 0 && !(await this.history.isSuperseded(candidate.turnId));
+        if (active) return { content, active: true };
+        fallbackMatch ??= { content, active: false };
+      }
+    }
+    if (fallbackMatch) return fallbackMatch;
+    return hasAnyPrimary ? 'conflict' : undefined;
   }
 
   /** Prepare privately; one CAS publishes all rows or none. The old stream survives. */
@@ -519,13 +429,12 @@ export class RoostHistoryGeneration {
     operationId: string,
     expectedCursor?: bigint,
     options: {
-      commands?: readonly HistoryBatchCommand[];
+      receipts?: readonly IndexPut[];
       externalHistoryCursor?: import('@lody/shared').SessionExternalHistoryCursorDocState;
     } = {}
   ): Promise<void> {
     const previous = this.raw;
     const previousId = this.streamId;
-    const previousEpoch = this.epoch?.slice() ?? null;
     const previousHistory = this.history;
     await this.assertReceiptFormat(previous);
     const cursor = expectedCursor ?? (await previousHistory.observedEventCursor());
@@ -534,38 +443,28 @@ export class RoostHistoryGeneration {
     if ((await previous.readIndex([nextKey]))[0] !== null) throw stale();
     const nextId = `${this.root}:generation:${randomUUID()}`;
     const staged = new NodeLodyHistory(this.client.stream(nextId), this.owner);
-    let head: Parameters<NodeLodyHistory['acceptToView']>[0]['expectedHead'] = null;
-    let parents: Parameters<NodeLodyHistory['acceptToView']>[0]['input']['parents'] = [];
+    let parents: ParentRef[] = [];
     for (const [position, entry] of next.entries()) {
-      const accepted = await staged.acceptToView({
-        viewId: this.viewId,
-        expectedRevision: BigInt(position),
-        expectedHead: head,
-        operationId: `stage:${position}`,
-        input: {
+      const seal = position < next.length - 1 || entry.role === 'user' || entry.finished === true;
+      const accepted = await staged.accept(
+        {
           kind: 'message',
           businessId: entry.id,
           segmentId: 'primary',
           parents,
           content: encodeRoostContent(entry),
         },
-      });
-      head = accepted.newHead;
-      if (position < next.length - 1 || entry.finished === true) {
-        await staged.finish(accepted.turnId, 1n);
-        const sealed = await staged.stream.readTurnHeader(accepted.turnId);
-        if (sealed.kind !== 'found' || !sealed.turn?.sealed)
+        { seal }
+      );
+      if (seal) {
+        const header = await staged.stream.readTurnHeader(accepted.turnId);
+        if (header.kind !== 'found' || !header.turn?.sealed)
           throw new Error('Roost staged history is incomplete');
-        parents = [{ id: accepted.turnId, hash: sealed.turn.sealed }];
+        parents = [{ id: accepted.turnId, hash: header.turn.sealed }];
       }
     }
-    const verified = await staged.readActiveBranch(this.viewId);
-    if (!verified.complete || verified.messages.length !== next.length)
+    if ((await staged.countVisiblePrimaries()) !== next.length)
       throw new Error('Roost staged history is incomplete');
-    if (options.commands?.length)
-      await staged.commitHistoryBatch(`stage:${operationId}`, [...options.commands], {
-        recovery: 'local',
-      });
     const stagedCursor = await staged.observedEventCursor();
     const stagedHead = encodeRoostHead({
       version: 1,
@@ -578,7 +477,7 @@ export class RoostHistoryGeneration {
     await staged.stream.writeBatch([], {
       expectedEventCursor: stagedCursor,
       expectedIndexes: [{ ...ROOST_HEAD_KEY, value: null }],
-      indexPuts: [{ ...ROOST_HEAD_KEY, value: stagedHead }],
+      indexPuts: [{ ...ROOST_HEAD_KEY, value: stagedHead }, ...(options.receipts ?? [])],
     });
     const key = new TextEncoder().encode(
       `generation:${createHash('sha256').update(nextId).digest('hex')}`
@@ -609,7 +508,6 @@ export class RoostHistoryGeneration {
         expectedIndexes: [
           { ...ROOST_HEAD_KEY, value: previousHeadRaw ?? null },
           { ...nextKey, value: null },
-          { ...epochKey, value: previousEpoch },
         ],
         indexPuts: [{ ...nextKey, value: new Uint8Array(), onceKey: key, emitEvent: true }],
       }

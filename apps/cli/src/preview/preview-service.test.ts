@@ -62,7 +62,11 @@ function fixture(
       expiresAt: Date.now() + 120_000,
     }),
   },
-  stopTargetProcess?: ConstructorParameters<typeof PreviewService>[0]['stopTargetProcess']
+  stopTargetProcess?: ConstructorParameters<typeof PreviewService>[0]['stopTargetProcess'],
+  options?: {
+    metaOverrides?: Partial<SessionMeta>;
+    verifySessionAccess?: ConstructorParameters<typeof PreviewService>[0]['verifySessionAccess'];
+  }
 ) {
   let preview: SessionPreviewDocState = {};
   let meta: SessionMeta = {
@@ -72,6 +76,7 @@ function fixture(
     createdAt: '2026-09-21',
     cliType: 'builtin',
     agentType: 'codex',
+    ...options?.metaOverrides,
   };
   const changes: SessionPreviewDocState[] = [];
   const sessionDoc = {
@@ -95,6 +100,7 @@ function fixture(
     now: () => Date.now(),
     runtimeBaseUrl: 'https://runtime.example.test',
     remotePreview,
+    verifySessionAccess: options?.verifySessionAccess,
     stopTargetProcess,
     workspaceDocument: {
       getOrCreateSessionDoc: async () => sessionDoc,
@@ -178,9 +184,10 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
   function setup(
     workspace = workspaceId,
     remotePreview?: Parameters<typeof fixture>[1],
-    stopTargetProcess?: Parameters<typeof fixture>[2]
+    stopTargetProcess?: Parameters<typeof fixture>[2],
+    options?: Parameters<typeof fixture>[3]
   ) {
-    const result = fixture(workspace, remotePreview, stopTargetProcess);
+    const result = fixture(workspace, remotePreview, stopTargetProcess, options);
     services.push(result.service);
     return result;
   }
@@ -723,5 +730,124 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
       expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
     );
     await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+  });
+
+  it('allows authorized team members to remotely view and manage previews while enforcing resolved localProjectId and denying unauthorized members', async () => {
+    const verifyControl = vi.fn(async ({ intent }) => ({
+      requesterUserId: intent.requesterUserId,
+      expiresAt: Date.now() + 120_000,
+    }));
+    const allowedMembers = new Set(['teammate-1', 'e2ee-member:aa']);
+    const verifySessionAccess = vi.fn(async ({ requesterUserId }) => ({
+      allowed: allowedMembers.has(requesterUserId),
+      ...(allowedMembers.has(requesterUserId) ? {} : { message: 'Project not shared.' }),
+    }));
+    const localProjectId = 'proj-shared' as import('@lody/shared').LocalProjectId;
+    const { service, state } = setup(workspaceId, { verifyControl }, undefined, {
+      metaOverrides: {
+        project: { kind: 'local', machineId, localProjectId },
+      },
+      verifySessionAccess,
+    });
+
+    const teammateRequest = createRequest({
+      requestedByUserId: 'teammate-1',
+      approval: {
+        source: 'browser_address',
+        targetClass: 'loopback',
+        target: { protocol: 'http', host: '127.0.0.1', port },
+        confirmedByUserId: 'teammate-1',
+        confirmedAt: Date.now(),
+      },
+    });
+
+    await service.authorizeRemoteControl(
+      sessionId,
+      'teammate-1',
+      { action: 'create', target: teammateRequest.target, restart: false },
+      {
+        runtimeNonce: service.controlAuthority.runtimeNonce,
+        requestId: '00000000-0000-4000-8000-000000000101',
+        requestToken: 'member-proof',
+      }
+    );
+    expect(verifyControl).toHaveBeenCalledWith(
+      expect.objectContaining({ localProjectId: 'proj-shared' })
+    );
+    expect(verifySessionAccess).toHaveBeenCalledWith({
+      sessionId,
+      requesterUserId: 'teammate-1',
+      localProjectId: 'proj-shared',
+    });
+
+    const created = await service.createPreview(teammateRequest);
+    expect(created.success).toBe(true);
+    expect(created.connection?.status).toBe('active');
+    expect(created.connection?.approvedByUserId).toBe('teammate-1');
+
+    const status = await service.getStatus({
+      type: 'session/preview-status',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'teammate-1',
+      renewEndpointId: created.connection?.endpointId,
+    });
+    expect(status.success).toBe(true);
+    expect(status.connection?.publicUrl).toBe(created.connection?.publicUrl);
+
+    const e2eeStatus = await service.getStatus(
+      {
+        type: 'session/preview-status',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: 'member-account',
+      },
+      { accessRequesterUserId: 'e2ee-member:aa' }
+    );
+    expect(e2eeStatus.success).toBe(true);
+    expect(e2eeStatus.connection?.publicUrl).toBe(created.connection?.publicUrl);
+
+    await expect(
+      service.authorizeRemoteControl(
+        sessionId,
+        'outsider',
+        { action: 'status' },
+        {
+          runtimeNonce: service.controlAuthority.runtimeNonce,
+          requestId: '00000000-0000-4000-8000-000000000102',
+          requestToken: 'outsider-proof',
+        }
+      )
+    ).rejects.toThrow('Project not shared.');
+    const deniedStatus = await service.getStatus({
+      type: 'session/preview-status',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'outsider',
+    });
+    expect(deniedStatus).toMatchObject({ success: false, error: 'grant_denied' });
+    expect(deniedStatus.connection).toBeUndefined();
+    const deniedRevoke = await service.revokePreview({
+      type: 'session/preview-revoke',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'outsider',
+    });
+    expect(deniedRevoke).toMatchObject({ success: false, error: 'grant_denied' });
+    expect(state().connection?.status).toBe('active');
+
+    const revoked = await service.revokePreview({
+      type: 'session/preview-revoke',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'teammate-1',
+    });
+    expect(revoked.success).toBe(true);
+    expect(state().connection?.status).toBe('closed');
   });
 });

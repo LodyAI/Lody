@@ -52,6 +52,7 @@ import {
   decodeE2eeIpcError,
   encodeE2eeIpcError
 } from '@lody/shared/e2ee-ipc-error'
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import {
   makeDesktopAccountPairingHost,
   type AccountPairingCloud,
@@ -452,10 +453,11 @@ export class E2eeIpc extends ProductWindowIpcService {
     status: (workspaceId) => this.status(workspaceId),
     retainInlineHistory: (workspaceId, page) => this.retainInlineHistory(workspaceId, page),
     refresh: (workspaceId, options) => this.refresh(workspaceId, options),
-    remoteMachineEndpoints: () => ({
-      deploymentUrl: new URL(import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '').origin,
-      ingressUrl: new URL(import.meta.env.VITE_SERVER_URL ?? '').origin
-    })
+    remoteMachineEndpoints: () => {
+      const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL)
+      const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL)
+      return deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : null
+    }
   })
   private trackKeyDelivery(
     accountId: string,

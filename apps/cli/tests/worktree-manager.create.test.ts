@@ -86,6 +86,41 @@ describe('WorktreeManager', () => {
     }
   });
 
+  it('cuts a fresh local-project worktree from its fetched remote and never refetches it', async () => {
+    const { sourceDir, remoteBareDir } = createRemoteRepo(testDir, 'main');
+    const teammateDir = path.join(testDir, 'teammate');
+    runGit(testDir, ['clone', '-b', 'main', remoteBareDir, teammateDir]);
+    fs.writeFileSync(path.join(teammateDir, 'teammate-1.txt'), 'one\n');
+    const pushed = gitCommit(teammateDir, 'teammate one');
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const sessionId = 'local-fetch-session' as SessionId;
+    vi.stubEnv('LODY_DATA_DIR', path.join(testDir, 'data'));
+    try {
+      const local = new WorktreeManager({
+        repoId: 'local-fetch-repo' as RepoId,
+        source: { kind: 'local-shared', originalRootPath: sourceDir },
+        logger: createLogger({ level: 'error', transports: 'console' }),
+      });
+      const created = await local.createWorktree(sessionId, 'refs/heads/main');
+      expect(runGit(created.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
+      expect(created.localBase).toMatchObject({
+        baseRef: 'refs/remotes/origin/main',
+        refresh: { kind: 'remote-ahead' },
+      });
+
+      // A retried start finds its worktree and neither fetches nor reports a new base.
+      fs.writeFileSync(path.join(teammateDir, 'teammate-2.txt'), 'two\n');
+      gitCommit(teammateDir, 'teammate two');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+      const retried = await local.createWorktree(sessionId, 'refs/heads/main');
+      expect(retried.localBase).toBeUndefined();
+      expect(runGit(retried.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
+      expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   effectIt.live(
     'checks out the gitlink revision and preserves a submodule task branch across deinit',
     () =>

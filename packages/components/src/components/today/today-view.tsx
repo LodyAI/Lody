@@ -2,6 +2,7 @@ import { duration, ease, radius, space, text } from '@lody/ui/tokens/scales.styl
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import {
+  CalendarArrowUp,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -349,6 +350,9 @@ export function TodayView(props: {
   const cache = runtime?.todayPages ?? null;
   const jotai = useStore();
   const [controller, setController] = useState<TodayEditorController | null>(null);
+  useEffect(() => {
+    if (controller) controller.today = today;
+  }, [controller, today]);
   useEffect(() => {
     if (!cache) return undefined;
     const created = new TodayEditorController(cache);
@@ -913,6 +917,18 @@ function TodayNodeMenu(props: {
         >
           {t('today.convertToTask', 'Convert to task')}
         </Menu.Item>
+        {controller.canMoveToToday(store) && controller.zoomRoot(store) !== nodeId ? (
+          <Menu.Item
+            icon={<CalendarArrowUp size={16} />}
+            onClick={() => {
+              props.onClose(false);
+              // After the menu's own close clears the selection, so the moved nodes stay selected.
+              queueMicrotask(() => void controller.moveToToday(store, [nodeId]));
+            }}
+          >
+            {t('today.moveToToday', 'Move to today')}
+          </Menu.Item>
+        ) : null}
         <Menu.Separator />
         <Menu.Item
           icon={<Copy size={16} />}
@@ -1222,6 +1238,10 @@ function TodayDragLayer() {
   const controller = useTodayEditor();
   const indicator = controller?.getDropIndicator() ?? null;
   const ghost = controller?.getDragGhost() ?? null;
+  const viewWidth = controller?.getSurface()?.ownerDocument.defaultView?.innerWidth ?? 0;
+  const touchWidth = viewWidth > 0 ? Math.min(280, viewWidth - 24) : 280;
+  const touchLeft = (x: number) =>
+    Math.max(12, Math.min(x - 100, viewWidth > 0 ? viewWidth - 12 - touchWidth : x - 100));
   return (
     <>
       {indicator?.kind === 'line' ? (
@@ -1237,7 +1257,7 @@ function TodayDragLayer() {
           {...stylex.props(dragStyles.blocked)}
           style={{ top: indicator.y + 16, left: indicator.x + 12 }}
         >
-          {t('today.cannotMoveToOtherDay', "Can't move to another date")}
+          {t('today.cannotDropHere', "Can't drop here")}
         </div>
       ) : null}
       {ghost ? (
@@ -1245,7 +1265,11 @@ function TodayDragLayer() {
           {...stylex.props(dragStyles.ghost, ghost.settling && dragStyles.ghostSettling)}
           style={
             ghost.touch
-              ? { top: Math.max(8, ghost.y - 44), left: Math.max(12, ghost.x - 100) }
+              ? {
+                  top: Math.max(8, ghost.y - 44),
+                  left: touchLeft(ghost.x),
+                  maxWidth: touchWidth,
+                }
               : { top: ghost.y + 8, left: ghost.x + 12 }
           }
         >
@@ -1279,6 +1303,7 @@ export type TodayConvertDialogComponent = ComponentType<{
   promptWithAncestors?: string | null;
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 }>;
 
 /**
@@ -1392,6 +1417,7 @@ export function TodayNodeActions(props: {
         open={converting !== null}
         prompt={converting?.prompt ?? ''}
         promptWithAncestors={converting?.promptWithAncestors ?? null}
+        onPresented={() => controller?.deactivate()}
         onOpenChange={(open) => {
           if (!open) {
             setConverting(null);

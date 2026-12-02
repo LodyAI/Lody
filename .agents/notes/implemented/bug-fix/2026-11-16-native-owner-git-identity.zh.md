@@ -5,6 +5,8 @@ Translation: current
 
 [English](2026-11-16-native-owner-git-identity.md)
 
+> **部分已被取代（优先级与「Act as you」）：** Git 提交身份现已与 GitHub「Act as you」解耦，改由 WorkspaceFlock 中的成员级偏好（`auto`、`github_noreply`、`account`、`custom` 及 `overrideMyMachine`）决定，详见 [specs/git-commit-identity.zh.md](../../../../specs/git-commit-identity.zh.md)。原生 Git 探测（`--show-scope`）、按需导出环境变量与不信任共享 `bare.git` 裸仓库的机制继续生效。
+
 ## 摘要
 
 此前 Lody 每轮都把选定身份导出为 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`。这些变量优先于所有

@@ -25,7 +25,10 @@ follow that sentence, or read action help as reliably as full schemas, is unmeas
   (create, update), `lody_operation` (get, batch, list) and `lody_catalog`
   (machines, projects, mcp_servers, agent_configs, agent_roles, schedules). Each
   action keeps its previous schema as the validator of `arguments`. High-frequency
-  tools keep full eager schemas.
+  tools keep full eager schemas. Since
+  [help on demand](2026-12-01-mcp-help-on-demand.md), the `action` phrase is generated
+  and names the fields of `session_manage.archive`, `catalog.machines` and
+  `operation.get`.
 - **Reads stay auto-approvable.** Clients may auto-approve tools marked
   `readOnlyHint`, and one tool's annotation covers every action. Merging Role and
   Schedule reads into their write families, or cancel into `lody_operation`, would
@@ -41,7 +44,9 @@ follow that sentence, or read action help as reliably as full schemas, is unmeas
   source `agent` ([explicit links](2026-11-21-session-explicit-pr-links.md)).
 - **Standing guidance, one sentence per surface (owner-approved 2026-11-21, only
   when the working directory has git).**
-  - Per-prompt Lody tools reminder, one sentence per Session. The owner approved
+  - Lody tools reminder, one sentence per Session. It was appended to every prompt;
+    since [help on demand](2026-12-01-mcp-help-on-demand.md) only the first prompt of an
+    ACP session carries it, with the owner's approval of 2026-12-01. The owner approved
     both variants on 2026-11-21:
     - With the managed `gh` shim on the Session's PATH, `gh pr create` already
       links its PR, so `LODY_PR_LINK_GUIDANCE` covers the other paths: "A pull or

@@ -10,6 +10,7 @@ import {
 import type { SessionConfigOption, SessionConfigSelectGroup } from '@agentclientprotocol/sdk';
 import { z } from 'zod';
 import { filterAcpConfigOptions } from '@/agent/acp-config-option-filter';
+import { getAntigravityQuotaCapability } from './antigravity-quota';
 
 export type AcpCapabilitiesResult = {
   modes: Array<{ id: string; name: string; description?: string }>;
@@ -197,7 +198,7 @@ export function readLodyModelReasoningEfforts(
 const usesCodexModelEffortIds = (agent?: { cliType: string; agentType: string }): boolean =>
   agent?.cliType === 'builtin' && agent.agentType === 'codex';
 
-/** Normalize probe and real-session capabilities. */
+/** Normalize probe and real-session capabilities, including Lody-owned compatibility readers. */
 export function normalizeAcpSessionCapabilities(
   sessionResponse: AcpSessionCapabilitiesResponse,
   lifecycleCapabilities: {
@@ -245,7 +246,9 @@ export function normalizeAcpSessionCapabilities(
     sessionFork: lifecycleCapabilities.sessionFork === true,
     acknowledgedSteer: lifecycleCapabilities.acknowledgedSteer === true,
     sessionTitle: lifecycleCapabilities.sessionTitle === true,
-    rateLimits: lifecycleCapabilities.rateLimits,
+    rateLimits:
+      lifecycleCapabilities.rateLimits ??
+      getAntigravityQuotaCapability(lifecycleCapabilities.agent),
     ...(lifecycleCapabilities.goalActions?.length
       ? { goalActions: lifecycleCapabilities.goalActions }
       : {}),

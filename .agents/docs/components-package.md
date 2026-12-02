@@ -591,7 +591,22 @@ then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` wh
 `authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
 otherwise) so different accounts never share a pooled connection.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
-receive no WS option. The pinned `loro-repo` 0.29.1, `@loro-dev/streams-crdt` 0.26.1,
-and `@loro-dev/streams-client` 0.17.0 packages implement URL override and Repo
-forwarding while keeping WS default off. Physical connection reuse is not proven by
-HTTP compatibility tests.
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
+and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
+liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
+WS default off. Physical connection reuse is not proven by HTTP compatibility
+tests.
+
+## Session metadata bootstrap and bucketed cache
+
+`docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
+preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).

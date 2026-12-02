@@ -297,6 +297,26 @@ describe('Status view row actions', () => {
     return row!;
   }
 
+  it('shows activity on folded Focus and keeps Later and Settled activity on the rows', () => {
+    const items = statusItems.map((item) => ({
+      ...item,
+      isWorking: item.id === 'later-row',
+      hasUnreadMessages: item.id === 'focus-row' || item.id === 'settled-row',
+    }));
+    renderList({ items, collapsedBuckets: { focus: true }, onToggleBucket: () => {} });
+
+    const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
+    expect(headers.map((header) => header.textContent)).toEqual(['Focus', 'Later1', 'Settled1']);
+    expect(headers[0]?.querySelector('[data-session-unread-dot]')).not.toBeNull();
+    for (const header of headers.slice(1)) {
+      expect(header.querySelector('[data-sidebar-group-activity]')).toBeNull();
+    }
+
+    renderList({ items });
+    expect(rowOf('later-row').querySelector('[data-working-grid]')).not.toBeNull();
+    expect(rowOf('settled-row').querySelector('[data-session-unread-dot]')).not.toBeNull();
+  });
+
   it('dismisses the session info card while the row menu is open', () => {
     vi.useFakeTimers();
     renderList({ onSnoozeItem: vi.fn() });

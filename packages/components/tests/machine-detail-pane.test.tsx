@@ -2,13 +2,17 @@
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { createStore, Provider } from 'jotai';
 import {
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
   type ProviderSetupTask,
+  type WorkspaceId,
 } from '@lody/shared';
+import { currentWorkspaceIdAtom } from '../src/atoms';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   MachineDetailPane,
   MachineProvidersSection,
@@ -477,4 +481,66 @@ describe('provider setup rows beside published configs', () => {
       expect(container.querySelectorAll('[data-agent-config-id="devin-setup"]')).toHaveLength(1);
     }
   );
+});
+
+describe('E2EE remote machine detail fallback', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('preserves onBack and renders accessContent when rpc is unavailable on a remote E2EE machine', async () => {
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-e2ee' as WorkspaceId);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'ws-e2ee',
+      workspaceSlug: 'e2ee',
+      descriptor: {
+        workspaceId: 'ws-e2ee',
+        contentMode: 'e2ee',
+        activation: 'control-only',
+        contentModeVersion: 1,
+        genesisHash: 'ef'.repeat(32),
+        cryptoOrgId: 'ef'.repeat(32),
+      },
+    });
+    const onBack = vi.fn();
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <MachineDetailPane
+              machine={machine}
+              mode="devices"
+              isLocal={false}
+              isOwn
+              isOnline={false}
+              configs={[]}
+              onAddConfig={vi.fn()}
+              onEditConfig={vi.fn()}
+              onBack={onBack}
+              accessContent={<div data-testid="e2ee-machine-sharing-slot">E2EE sharing</div>}
+            />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+    expect(container.querySelector('[data-testid="e2ee-machine-sharing-slot"]')).not.toBeNull();
+    const backButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Machines')
+    );
+    expect(backButton).toBeDefined();
+    await click(backButton!);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
 });

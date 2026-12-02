@@ -348,8 +348,8 @@ describe('PromptShortcutProvider lifecycle', () => {
     expect(container.textContent).toBe('workspace-a');
   });
 
-  it('passes independent workspace webSocketAuth that keeps refreshing after provider auth-session disposal', async () => {
-    const grantSpy = vi.fn(async (opts?: { forceRefresh?: boolean }) => ({
+  it('passes independent workspace webSocketAuth that keeps refreshing after provider auth-session disposal, forwards previousToken, and fences account switches', async () => {
+    const grantSpy = vi.fn(async (opts?: { forceRefresh?: boolean; previousToken?: string }) => ({
       token: opts?.forceRefresh ? 'ws-fresh-token' : 'ws-cached-token',
       gatewayBaseUrl: 'https://gateway.test',
     }));
@@ -374,8 +374,33 @@ describe('PromptShortcutProvider lifecycle', () => {
     await expect(webSocketAuth!({ reason: 'reauth' })).resolves.toBe('ws-fresh-token');
     expect(grantSpy).toHaveBeenNthCalledWith(1, { forceRefresh: false });
     expect(grantSpy).toHaveBeenNthCalledWith(2, { forceRefresh: false });
-    expect(grantSpy).toHaveBeenNthCalledWith(3, { forceRefresh: true });
-    expect(grantSpy).toHaveBeenNthCalledWith(4, { forceRefresh: true });
+    expect(grantSpy).toHaveBeenNthCalledWith(3, {
+      forceRefresh: true,
+      previousToken: 'ws-cached-token',
+    });
+    expect(grantSpy).toHaveBeenNthCalledWith(4, {
+      forceRefresh: true,
+      previousToken: 'ws-fresh-token',
+    });
+
+    fixture.userId = 'user-b';
+    fixture.platform.identity.session.get = () => ({
+      status: 'authenticated',
+      user: { id: 'user-b' },
+    });
+    await render();
+    await expect(webSocketAuth!({ reason: 'reauth' })).rejects.toThrow('Shortcut identity changed');
+  });
+
+  it('uses runtime.streamsWebSocketAuth directly when provided so all workspace WS leases share one auth callback', async () => {
+    const sharedWsAuth = vi.fn(async () => 'runtime-shared-jwt');
+    fixture.runtime = {
+      streamsWebSocketEnabled: true,
+      streamsWebSocketAuth: sharedWsAuth,
+    };
+
+    await render();
+    expect(fixture.syncOptions?.webSocketAuth).toBe(sharedWsAuth);
   });
 });
 

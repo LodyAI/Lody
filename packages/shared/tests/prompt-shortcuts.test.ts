@@ -372,12 +372,46 @@ describe('PromptShortcut phase-0 HTTP reduction', () => {
       };
       expect(isolatedOpts.webSocket?.enabled).toBe(true);
       expect(isolatedOpts.webSocket?.authPoolKey).not.toBe('ws-pool');
-      expect(isolatedOpts.webSocket?.authPoolKey).toMatch(/^ws-pool:shortcut:/);
+      expect(isolatedOpts.webSocket?.authPoolKey).toMatch(/^ws-pool:shortcut:\d+:r$/);
+
+      const isolatedWriteLease = await isolatedSync.acquire(resource, true);
+      const isolatedWriteOpts = capturedStreamsCrdtOptions.at(-1) as {
+        webSocket?: { enabled?: boolean; authPoolKey?: string; auth?: unknown };
+      };
+      expect(isolatedWriteOpts.webSocket?.authPoolKey).toMatch(/^ws-pool:shortcut:\d+:w$/);
+      expect(isolatedWriteOpts.webSocket?.authPoolKey).not.toBe(
+        isolatedOpts.webSocket?.authPoolKey
+      );
+
+      const crossWsSync = new PromptShortcutSync({
+        content: { mode: 'plaintext' },
+        repo,
+        authPoolKey: 'fixed-pool',
+        webSocketEnabled: true,
+        now: () => 0,
+        grant: async (res) => ({
+          token: 'shortcut-token',
+          expiresIn: 300,
+          gatewayBaseUrl: 'https://gateway.test',
+          streamId: getShortcutResourceStreamId(res),
+        }),
+      });
+      const crossWsLease = await crossWsSync.acquire(
+        { kind: 'workspace-index', workspaceId: 'ws-other' },
+        false
+      );
+      const crossWsOpts = capturedStreamsCrdtOptions.at(-1) as {
+        webSocket?: { enabled?: boolean; authPoolKey?: string; auth?: unknown };
+      };
+      expect(crossWsOpts.webSocket?.authPoolKey).toMatch(/^fixed-pool:shortcut:\d+:ws-other:r$/);
 
       await sharedLease.release();
       await isolatedLease.release();
+      await isolatedWriteLease.release();
+      await crossWsLease.release();
       await sharedSync.dispose();
       await isolatedSync.dispose();
+      await crossWsSync.dispose();
 
       const capturedAuth = sharedOpts.webSocket?.auth as (ctx: {
         reason: 'request' | 'renew' | 'reauth';

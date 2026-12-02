@@ -31,9 +31,13 @@ while runtime `LODY_LORO_STREAMS_WS_ENABLED` overrides that compiled default and
 explicit `webSocketEnabled` overrides the environment. The same resolved switch
 covers presence, machine monitor, prompt suggestions, Machine RPC, and the
 daemon's durable workspace transport (`lib/loro/streams-transport.ts`): live
-reads and appends of meta, Session, Flock, ephemeral, and RPC streams share one
-gateway WebSocket per workspace, while bootstrap, catch-up and snapshots stay on
-HTTP and each room falls back to HTTP on any WS failure. Short-lived CLI
+reads and appends of meta, Session, Flock, ephemeral, and ordinary RPC streams
+share one gateway WebSocket per workspace (`workspaceId`), while E2EE `rpcOnly`
+streams use a separate `${workspaceId}:e2ee-rpc:${devicePublicKey}` pool key so
+their narrowed `e2ee-rpc:` token never collides with workspace content, presence
+rooms, or an older device identity.
+Bootstrap, catch-up and snapshots stay on HTTP and each room falls back to HTTP
+on any WS failure. Short-lived CLI
 commands using `withMachineRpcClient` first try the running local daemon's
 `/machine-rpc-proxy` IPC route (verifying requester user/machine identity,
 handling local-machine RPCs in-process, and proxying remote-machine RPCs over
@@ -49,7 +53,9 @@ still equals `previousToken` (or the last issued token), other reasons map to
 actual token callback has no `status` parameter. Provider failures reject the
 callback and an absent token is an error, never an anonymous connection.
 
-The pinned `@loro-dev/streams-client` 0.14.0, `@loro-dev/streams-crdt` 0.22.1,
-and `loro-repo` 0.26.0 packages implement `webSocket.url` and Repo forwarding;
-enabling the flag remains a separate rollout step. Physical connection reuse
-still needs acceptance against a live WS gateway.
+The pinned `@loro-dev/streams-client` 0.17.1, `@loro-dev/streams-crdt` 0.26.2,
+and `loro-repo` 0.29.2 packages implement `webSocket.url`, Repo forwarding,
+per-lease WS pool auth failover, startup/outage WS recovery, wake liveness
+probing (`verifyLive`), and ephemeral error self-healing; enabling the flag
+remains a separate rollout step. Physical connection reuse still needs
+acceptance against a live WS gateway.

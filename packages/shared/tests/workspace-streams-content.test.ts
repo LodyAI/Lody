@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { getMachineFlockDocId } from '../src/machine-flock';
 import { getScheduleRegistryFlockDocId } from '../src/schedule-registry';
 import { getWorkspaceFlockDocId } from '../src/workspace-flock';
-import type { MachineId, WorkspaceId } from '../src/ids';
+import type { MachineId, SessionId, WorkspaceId } from '../src/ids';
+import { getLoroSessionHistoryStreamId } from '../src/loro-streams-routing';
 import {
+  encryptedRoostHistoryRoom,
+  encryptedRoostRoom,
   encryptedWorkspaceRoom,
   encryptedWorkspaceResolver,
   workspaceSupports,
@@ -39,6 +42,80 @@ describe('encrypted workspace room domains', () => {
       expect(() => encryptedWorkspaceRoom(workspace, { kind: 'flock', flockDocId })).toThrow(
         'Encrypted workspace room is unavailable'
       );
+  });
+
+  it('admits workspace-owned Roost session history rooms while keeping Stage 1 IPC closed and resisting prototype/getter tampering', () => {
+    const sessionId = 'session-abc-123' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(workspace, sessionId);
+    expect(streamId).toBe(`${workspace}:sh:${sessionId}`);
+    expect(() =>
+      encryptedWorkspaceRoom(workspace, { kind: 'roost', streamId } as unknown as { kind: 'meta' })
+    ).toThrow('Encrypted workspace room is unavailable');
+    expect(encryptedRoostRoom(workspace, { kind: 'roost', streamId })).toEqual({
+      resource: `roost:${workspace}:sh:${sessionId}`,
+      model: 'roost',
+    });
+    expect(encryptedRoostHistoryRoom(workspace, sessionId)).toEqual({
+      resource: `roost:${workspace}:sh:${sessionId}`,
+      model: 'roost',
+    });
+    const inheritedRoost = Object.create({ kind: 'roost', streamId });
+    expect(() => encryptedRoostRoom(workspace, inheritedRoost)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
+    const inheritedDoc = Object.create({ kind: 'doc', docId: 'session-1' });
+    expect(() => encryptedWorkspaceRoom(workspace, inheritedDoc)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
+    let streamReads = 0;
+    const statefulRoost = {
+      kind: 'roost' as const,
+      get streamId() {
+        streamReads += 1;
+        return streamReads === 1 ? streamId : `other:sh:${sessionId}`;
+      },
+    };
+    expect(encryptedRoostRoom(workspace, statefulRoost)).toEqual({
+      resource: `roost:${workspace}:sh:${sessionId}`,
+      model: 'roost',
+    });
+    expect(streamReads).toBe(1);
+    let flockReads = 0;
+    const validFlockId = getWorkspaceFlockDocId(workspace);
+    const statefulFlock = {
+      kind: 'flock' as const,
+      get flockDocId() {
+        flockReads += 1;
+        return flockReads === 1 ? validFlockId : getWorkspaceFlockDocId('other' as WorkspaceId);
+      },
+    };
+    expect(encryptedWorkspaceRoom(workspace, statefulFlock)).toEqual({
+      resource: `flock:${validFlockId}`,
+      model: 'flock',
+    });
+    expect(flockReads).toBe(1);
+    for (const invalidStreamId of [
+      `other:sh:${sessionId}`,
+      `${workspace}:s:${sessionId}`,
+      `${workspace}:sh:`,
+      `${workspace}:sh:a:b`,
+      `${workspace}:sh:bad space`,
+      `${workspace}:sh:bad/slash`,
+      `${workspace}:sh:bad..dot`,
+      `${workspace}:sh:非ASCII`,
+      `_leading:sh:${sessionId}`,
+      '',
+    ]) {
+      expect(() =>
+        encryptedRoostRoom(workspace, { kind: 'roost', streamId: invalidStreamId })
+      ).toThrow('Encrypted workspace room is unavailable');
+    }
+    expect(() =>
+      encryptedRoostHistoryRoom('_bad' as WorkspaceId, sessionId)
+    ).toThrow('Encrypted workspace room is unavailable');
+    expect(() =>
+      encryptedRoostHistoryRoom(workspace, 'bad:session' as SessionId)
+    ).toThrow('Encrypted workspace room is unavailable');
   });
 });
 

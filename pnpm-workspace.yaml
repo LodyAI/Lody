@@ -30,9 +30,9 @@ catalog:
   '@effect/vitest': 4.0.2
   '@loro-dev/flock-wasm': ^0.5.0
   '@loro-dev/loro-cli': 0.6.0
-  '@loro-dev/roost': 0.3.2
-  '@loro-dev/streams-client': 0.17.0
-  '@loro-dev/streams-crdt': 0.26.1
+  '@loro-dev/roost': 0.4.0
+  '@loro-dev/streams-client': 0.17.1
+  '@loro-dev/streams-crdt': 0.26.2
   '@tanstack/react-router': ^1.127.9
   '@tanstack/react-router-devtools': ^1.127.9
   '@tanstack/router-plugin': ^1.127.9
@@ -53,7 +53,7 @@ catalog:
   loro-mirror: 2.3.2
   loro-mirror-jotai: 2.3.2
   loro-mirror-react: 2.3.2
-  loro-repo: 0.29.1
+  loro-repo: 0.29.2
   loro-websocket: ^0.6.2
   lucide-react: ^0.523.0
   react: 19.2.0
@@ -133,14 +133,14 @@ minimumReleaseAgeExclude:
   - effect@4.0.2
   - '@effect/vitest@4.0.2'
   - '@effect/platform-node-shared@4.0.2'
-  - '@loro-dev/roost-node@0.3.2'
-  - '@loro-dev/roost-node-darwin-arm64@0.3.2'
-  - '@loro-dev/roost-node-darwin-x64@0.3.2'
-  - '@loro-dev/roost-node-linux-arm64-gnu@0.3.2'
-  - '@loro-dev/roost-node-linux-x64-gnu@0.3.2'
-  - '@loro-dev/roost-node-win32-arm64-msvc@0.3.2'
-  - '@loro-dev/roost-node-win32-x64-msvc@0.3.2'
-  - '@loro-dev/roost@0.3.2'
+  - '@loro-dev/roost-node@0.4.0'
+  - '@loro-dev/roost-node-darwin-arm64@0.4.0'
+  - '@loro-dev/roost-node-darwin-x64@0.4.0'
+  - '@loro-dev/roost-node-linux-arm64-gnu@0.4.0'
+  - '@loro-dev/roost-node-linux-x64-gnu@0.4.0'
+  - '@loro-dev/roost-node-win32-arm64-msvc@0.4.0'
+  - '@loro-dev/roost-node-win32-x64-msvc@0.4.0'
+  - '@loro-dev/roost@0.4.0'
   - '@openai/codex@0.172.0 || 0.172.0-darwin-arm64 || 0.172.0-darwin-x64 || 0.172.0-linux-arm64 || 0.172.0-linux-x64 || 0.172.0-win32-arm64 || 0.172.0-win32-x64 || 0.169.1 || 0.169.1-darwin-arm64 || 0.169.1-darwin-x64 || 0.169.1-linux-arm64 || 0.169.1-linux-x64 || 0.169.1-win32-arm64 || 0.169.1-win32-x64'
   - '@peculiar/asn1-x509@2.10.0'
   - '@peculiar/asn1-x509-attr@2.10.0'
@@ -181,9 +181,9 @@ minimumReleaseAgeExclude:
   - '@vitest/mocker@5.0.2 || 5.1.0'
   - '@vitest/spy@5.0.2 || 5.1.0'
   - loro-crdt@1.19.1
-  - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1'
-  - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0'
-  - loro-repo@0.26.0 || 0.28.0 || 0.29.0 || 0.29.1
+  - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1 || 0.26.2'
+  - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0 || 0.17.1'
+  - loro-repo@0.26.0 || 0.28.0 || 0.29.0 || 0.29.1 || 0.29.2
   - '@loro-dev/flock-wasm@0.5.0'
   - '@lobehub/streamdown@1.4.0'
   - virtua@0.52.7
@@ -207,7 +207,6 @@ minimumReleaseAgeExclude:
 
 onlyBuiltDependencies:
   - '@moonshot-ai/kimi-code'
-  - '@posthog/cli'
   - '@prisma/engines'
   - '@swc/core'
   - core-js
@@ -230,9 +229,10 @@ overrides:
   '@storybook/react-dom-shim@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
   '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
-  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.0
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.1
+  '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
   'loro-repo>@loro-dev/flock-wasm': ^0.5.0
-  'loro-repo>@loro-dev/streams-crdt': 0.26.1
+  'loro-repo>@loro-dev/streams-crdt': 0.26.2
   '@loro-dev/sqlite-riverrun>better-sqlite3': 13.0.3
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0

@@ -318,6 +318,14 @@ describe('recovery vault settings actions', () => {
         await settle();
         return [...document.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent);
       },
+      expandOtherMethods: async () => {
+        const trigger = container.querySelector<HTMLButtonElement>(
+          '[data-testid="e2ee-recovery-other-methods-trigger"]'
+        );
+        if (!trigger) throw new Error('no other-methods trigger');
+        await act(async () => trigger.click());
+        await settle();
+      },
       clickMenuItem: async (method: 'file' | 'passkey' | 'password', label: string) => {
         const trigger = container.querySelector<HTMLButtonElement>(
           `[data-testid="e2ee-recovery-more-${method}"]`
@@ -340,6 +348,17 @@ describe('recovery vault settings actions', () => {
     };
   };
   const workspace = (id: string, status: unknown) => ({ id, name: `Workspace ${id}`, status });
+  const typeInput = async (testId: string, value: string) => {
+    const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const dialogButton = (label: string) =>
+    [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent === label && b.closest('[role="alertdialog"]')
+    );
 
   it('recommends passkey creation when available and falls back to password otherwise', async () => {
     const withPasskey = await mount({
@@ -386,20 +405,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('creates with password, saves an offline recovery file later, and nudges removing password after passkey setup', async () => {
-    const typeInput = async (testId: string, value: string) => {
-      const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          value
-        );
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    };
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     let state = {
       hasVault: false,
       replaceable: false,
@@ -455,12 +460,16 @@ describe('recovery vault settings actions', () => {
         'create',
         { method: 'password', password: 'correct-horse-battery-staple' },
       ]);
-      // No recovery file saved yet: Save file leads instead of Check file.
-      expect(view.labels).toContain('e2ee.recovery.saveFile');
       expect(view.labels).not.toContain('e2ee.recovery.check');
-      expect(view.primary).toEqual(['e2ee.recovery.saveFile']);
+      expect(view.labels).not.toContain('e2ee.recovery.saveFile');
+      expect(view.primary).toEqual([]);
 
+      await view.expandOtherMethods();
+      expect(view.labels).toContain('e2ee.recovery.saveFile');
+      expect(view.primary).toEqual([]);
       await view.click('e2ee.recovery.saveFile');
+      await act(async () => dialogButton('e2ee.recovery.switchAddSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
       await typeInput('e2ee-recovery-unlock-password', 'correct-horse-battery-staple');
       await act(async () => dialogButton('e2ee.lostAll.continue')!.click());
       for (let tick = 0; tick < 10; tick++) await act(async () => {});
@@ -883,6 +892,7 @@ describe('recovery vault settings actions', () => {
     );
     const view = await mount(undefined, {}, port);
     try {
+      await view.expandOtherMethods();
       await view.clickMenuItem('passkey', 'e2ee.recovery.passkeyManage');
       expect(view.text).toContain('Kept passkey');
       await view.click('e2ee.recovery.passkeyRemoveRetry');
@@ -894,6 +904,197 @@ describe('recovery vault settings actions', () => {
       expect(await view.openMore('passkey')).toContain('e2ee.recovery.passkeyManage');
     } finally {
       view.done();
+    }
+  });
+
+  it('collapses inactive methods in ready mode and keeps drawer actions secondary', async () => {
+    const view = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [],
+    });
+    try {
+      expect(view.text).toContain('e2ee.recovery.activeMethodTitle');
+      expect(view.labels).toContain('e2ee.recovery.check');
+      expect(view.labels).not.toContain('e2ee.recovery.passwordSet');
+      expect(view.labels).not.toContain('e2ee.recovery.passkeyAdd');
+      await view.expandOtherMethods();
+      expect(view.labels).toContain('e2ee.recovery.passwordSet');
+      expect(view.labels).toContain('e2ee.recovery.passkeyAdd');
+      expect(view.primary).toEqual(['e2ee.recovery.check']);
+    } finally {
+      view.done();
+    }
+  });
+
+  it('defaults file-only switch/add to one-step replace and shows file notice when switching to add', async () => {
+    const replaceCalls: unknown[] = [];
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      },
+      {
+        'e2ee.replaceRecoveryVault': (input) => {
+          replaceCalls.push(input);
+          return { outcome: 'Committed' };
+        },
+      }
+    );
+    try {
+      await view.expandOtherMethods();
+      await view.click('e2ee.recovery.passwordSet');
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
+      ).toBeNull();
+      expect(dialogButton('e2ee.recovery.switchReplaceSubmit')).toBeDefined();
+
+      const addRadio = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-choice-add"]'
+      )!;
+      await act(async () => addRadio.click());
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
+      ).not.toBeNull();
+      expect(dialogButton('e2ee.recovery.switchAddContinueFile')).toBeDefined();
+
+      const replaceRadio = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-choice-replace"]'
+      )!;
+      await act(async () => replaceRadio.click());
+      await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+      await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+      await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+
+      expect(replaceCalls).toEqual([
+        {
+          method: 'password',
+          compromised: false,
+          password: 'correct-horse-battery-staple',
+        },
+      ]);
+    } finally {
+      view.done();
+    }
+  });
+
+  it('warns about uncovered workspaces and defaults switch/add to add when uncovered is non-empty', async () => {
+    const view = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [workspace('b', { kind: 'notSet' })],
+    });
+    try {
+      await view.expandOtherMethods();
+      await view.click('e2ee.recovery.passwordSet');
+      const warning = document.body.querySelector(
+        '[data-testid="e2ee-recovery-replace-uncovered-warning"]'
+      );
+      expect(warning).not.toBeNull();
+      expect(warning?.textContent).toContain('Workspace b');
+      expect(dialogButton('e2ee.recovery.switchAddContinueFile')).toBeDefined();
+    } finally {
+      view.done();
+    }
+  });
+
+  it('prompts for password when continuing a password replacement and shows abandon-only for a shell vault', async () => {
+    const continueCalls: unknown[] = [];
+    const passwordReplacing = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: true,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        replacingMethods: { hasFile: false, hasPassword: true, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      },
+      {
+        'e2ee.continueRecoveryReplacement': (input) => {
+          continueCalls.push(input);
+          return { outcome: 'Committed' };
+        },
+      }
+    );
+    try {
+      await passwordReplacing.click('e2ee.recovery.replaceContinue');
+      await act(async () => dialogButton('e2ee.recovery.replaceFinish')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      await typeInput('e2ee-recovery-unlock-password', 'replacement-passphrase-123');
+      await act(async () => dialogButton('e2ee.lostAll.continue')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(continueCalls).toEqual([
+        {
+          compromised: false,
+          method: 'password',
+          options: { password: 'replacement-passphrase-123' },
+        },
+      ]);
+    } finally {
+      passwordReplacing.done();
+    }
+
+    const shellReplacing = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: true,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      replacingMethods: { hasFile: false, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [],
+    });
+    try {
+      expect(shellReplacing.text).toContain('e2ee.recovery.replacingShell');
+      expect(shellReplacing.labels).toEqual(['e2ee.recovery.replaceAbandon']);
+    } finally {
+      shellReplacing.done();
+    }
+  });
+
+  it('keeps passkey restore directly visible on a fresh device with unknown passkey summary and hides it on non-PRF hosts', async () => {
+    const freshPasskey = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: null },
+      covered: [],
+      uncovered: [workspace('u1', { kind: 'notSet' })],
+    });
+    try {
+      expect(freshPasskey.text).toContain('e2ee.recovery.activeMethodTitle');
+      expect(freshPasskey.labels).toContain('e2ee.recovery.restorePasskey');
+      expect(freshPasskey.primary).toEqual(['e2ee.recovery.restorePasskey']);
+    } finally {
+      freshPasskey.done();
+    }
+
+    const nonPrf = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+        covered: [],
+        uncovered: [workspace('u1', { kind: 'notSet' })],
+      },
+      { 'e2ee.recoveryPasskeyAvailable': () => false }
+    );
+    try {
+      expect(nonPrf.labels).not.toContain('e2ee.recovery.restorePasskey');
+    } finally {
+      nonPrf.done();
     }
   });
 });

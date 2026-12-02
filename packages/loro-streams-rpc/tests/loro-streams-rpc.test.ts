@@ -3031,6 +3031,38 @@ describe('createLoroStreamsJsonStreamClient', () => {
     ]);
   });
 
+  it('forwards unauthorized auth context to options.auth so HTTP 401 evicts rejected tokens', async () => {
+    streamsClientMockFns.append.mockResolvedValue({
+      ok: true,
+      result: { nextOffset: '1' },
+    });
+    const calls: unknown[] = [];
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'fallback-token',
+      auth: async (context) => {
+        calls.push(context);
+        return context?.reason === 'unauthorized' ? 'refreshed-token' : 'initial-token';
+      },
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.appendJson('workspace-1:rpc:req:machine-1', { id: 'msg-1' });
+    const streamsAuth = getLastStreamsClientInstance().options.auth as (context?: {
+      reason: 'request' | 'unauthorized';
+      status?: 401 | 403;
+      previousToken?: string;
+    }) => Promise<string>;
+    expect(await streamsAuth({ reason: 'request' })).toBe('initial-token');
+    expect(
+      await streamsAuth({ reason: 'unauthorized', status: 401, previousToken: 'initial-token' })
+    ).toBe('refreshed-token');
+    expect(calls).toEqual([
+      { reason: 'request' },
+      { reason: 'unauthorized', status: 401, previousToken: 'initial-token' },
+    ]);
+  });
+
   it('keeps long-poll mode when pinned even with WebSocket enabled', async () => {
     const webSocket = {
       enabled: true as const,

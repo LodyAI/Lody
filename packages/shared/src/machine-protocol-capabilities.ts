@@ -106,7 +106,10 @@ export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
 export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
+/** v1: status/configure/authorize/cancel/signout. */
 export const MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION = 1;
+/** v2 adds `complete`: finish a waiting sign-in from a pasted callback URL. */
+export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
 export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 1;
 export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 1;
 /** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
@@ -140,7 +143,9 @@ export const PROVIDER_SETUP_PROTOCOL_VERSION = 1;
 const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 // v3 supports frozen full-message one-time schedules.
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+// v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
+const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
@@ -157,9 +162,9 @@ export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
-/** v4 adds purpose-bound member read/edit proofs; older strict payloads are incompatible. */
-export const SESSION_HISTORY_PROTOCOL_VERSION = 4;
-export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 1;
+/** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
+export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
+export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_SUBSCRIPTION_PROTOCOL_VERSION = 1;
 export const SESSION_HISTORY_INSPECTION_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_PATCHES_PROTOCOL_VERSION = 1;
@@ -271,7 +276,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
-  [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]: MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
+    MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectHistoryProvider]:
     LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentEvents]: SUBAGENT_EVENTS_PROTOCOL_VERSION,
@@ -783,6 +789,17 @@ export function machineSupportsScheduledMessagesProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULED_MESSAGES_PROTOCOL_VERSION
+  );
+}
+
+/** Older strict schedule schemas reject `definition.mcpServerIds`, so explicit selections require v4. */
+export function machineSupportsScheduleMcpProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_MCP_PROTOCOL_VERSION
   );
 }
 

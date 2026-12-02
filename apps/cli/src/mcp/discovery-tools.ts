@@ -27,21 +27,21 @@ export function discoveryCatalogActions(
   const summaries: Record<DiscoveryResource, string> = {
     machine: 'Machine ids, liveness, capabilities and quotas; optionally memory and disk.',
     project: 'Local projects and enabled GitHub repositories for explicit workspace selection.',
-    mcp: 'Workspace MCP configurations and current-turn selections, without connection values.',
+    mcp: 'Workspace MCP configurations and current-turn selections, or the official MCP catalog, without connection values.',
     agent_config: 'Agent configurations and their supported models and run options, or one by id.',
     agent_role:
       'Saved agent Roles, target machines/configurations and availability, or one Role by id.',
   };
   const descriptions: Record<DiscoveryResource, string> = {
     machine:
-      'List readable machines, including offline machines, with online/offline/unknown presence, protocol capabilities and synced agent quota windows (most used first, with reset times). Pass includeResources to also ask each listed online machine for memory and disk; a machine that cannot answer reports resources unavailable.',
+      'List readable machines, including offline machines, with online/offline/unknown presence and synced agent quota windows whose reset is still ahead (most used first, with reset times). Pass includeResources to also ask each listed online machine for memory and disk; a machine that cannot answer reports resources unavailable. Pass verbose for protocol capabilities.',
     project:
       'List readable local projects across machines and enabled GitHub repositories. kind and machineId restrict the catalog. Local project identity includes machineId.',
     agent_config:
       'List readable Agent configurations across machines, with model and run-config capabilities. Launch commands and credentials are omitted.',
     agent_role:
       'Discover readable Agent Roles and stable ids for session_create. Unavailable Roles remain listed with reasons. Reading one by id returns the prompt prefix.',
-    mcp: 'List workspace MCP server summaries without connection values. selectedForCurrentTurn describes selection, not successful runtime loading.',
+    mcp: 'List workspace MCP server summaries without connection values. selectedForCurrentTurn describes selection, not successful runtime loading. source: "official" lists Lody\'s maintained MCP catalog instead: each template\'s service, sign-in kind (none, oauth or token) and the workspace entries already made from it, also without connection values.',
   };
   const result = async (
     read: (discovery: ResourceDiscovery) => Promise<unknown>

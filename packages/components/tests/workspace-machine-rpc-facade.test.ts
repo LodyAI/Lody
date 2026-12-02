@@ -2422,4 +2422,22 @@ describe('requestSessionLiveStatus', () => {
       error: 'transport offline',
     });
   });
+
+  it('rejects remote automation control in encrypted workspaces', async () => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('must not acquire ordinary RPC client');
+      },
+    });
+    await expect(
+      facade.requestSessionAutomationControl(remoteMachineId, sessionId, 'user-1', { type: 'list' })
+    ).rejects.toThrow('encrypted workspaces');
+  });
 });

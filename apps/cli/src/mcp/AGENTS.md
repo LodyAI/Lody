@@ -92,7 +92,7 @@ Parent instructions apply. Background: [README.md](README.md).
   contain no canonical prompt or assistant output. See
   [discovery Spec](../../../../specs/resource-discovery.md).
 
-- Use stable machine/session/agent-config ids and strict, narrow input schemas.
+- Canonicalize entity selectors to stable IDs before accepting an Operation, failing closed with `Did you mean` candidates restricted to `canReadAgentRole` and authorized Sessions/Machines ([selector resolution](README.md#entity-selector-resolution)); keep strict, narrow input schemas.
   Create/chat require caller-chosen Operation ids. Create persists before availability checks;
   transient post-accept failure returns the active fixed target for daemon replay.
   `session_create({ operationId, resume: true })` recovers without a prompt. Deliver completion
@@ -133,6 +133,9 @@ Parent instructions apply. Background: [README.md](README.md).
   is a mode of its single tool and a low-frequency family is an action tool, each validated
   by its own unchanged schema. Never put a read in a mutating tool's family when that drops
   its `readOnlyHint`; a name or read-only change updates the guards in `lody-mcp-server.test.ts`.
+  Zod is the only schema for validation, catalog and help: mark legacy, batch and collapsed
+  fields with the `tool-signature.ts` keys, and keep every field description reachable
+  ([help](README.md#command-help)).
 
 - Single create/chat attachments require durable Operations and the calling daemon's
   `sessionInputAttachments` capability. Resolve paths inside the calling Session's

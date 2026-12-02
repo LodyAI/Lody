@@ -477,6 +477,7 @@ export function InlinePageReview({
   initialRole = false,
   fullRunConfig = false,
   manyBranches = false,
+  sheet,
 }: {
   longNames?: boolean;
   initialLocalWorktree?: boolean;
@@ -494,6 +495,7 @@ export function InlinePageReview({
   initialRole?: boolean;
   fullRunConfig?: boolean;
   manyBranches?: boolean;
+  sheet?: { title: string; accessory?: ReactNode; onClose: () => void };
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(true);
@@ -584,9 +586,10 @@ export function InlinePageReview({
   return (
     <MobileNewChatSheet
       open={open}
-      onOpenChange={setOpen}
-      labels={{ title: 'New chat' }}
-      targetNode="New chat"
+      onOpenChange={sheet ? () => sheet.onClose() : setOpen}
+      labels={{ title: sheet?.title ?? 'New chat' }}
+      targetNode={sheet?.title ?? 'New chat'}
+      presentation={sheet ? 'sheet' : undefined}
       coordinator={MobileInlinePickerCoordinator}
       summary={
         <div {...stylex.props(mergedStoryLayout.part5)}>
@@ -726,6 +729,7 @@ export function InlinePageReview({
               </div>
             </div>
           ) : null}
+          {sheet?.accessory}
         </div>
       }
       composer={

@@ -1139,15 +1139,25 @@ describe('machine E2EE local runtime', () => {
         deploymentUrl: 'https://cloud.synthetic.test',
       };
       await retainCliE2eeMachineBootstrapLegacy(routing, noKeyring);
-      expect(
-        (
-          await loadCliE2eeMachineBootstrapLegacy(
-            `${accountId}/${binding.workspaceId}`,
-            'machine',
-            noKeyring
-          )
-        ).credential
-      ).toBe(fixture.credential);
+      const legacyLoaded = await loadCliE2eeMachineBootstrapLegacy(
+        `${accountId}/${binding.workspaceId}`,
+        'machine',
+        noKeyring
+      );
+      expect(legacyLoaded.credential).toBe(fixture.credential);
+      expect(legacyLoaded.bootstrap.ingressUrl).toBeUndefined();
+      const routingWithIngress = {
+        ...routing,
+        ingressUrl: 'https://edge.synthetic.test',
+      };
+      await retainCliE2eeMachineBootstrapLegacy(routingWithIngress, noKeyring);
+      const loadedWithIngress = await loadCliE2eeMachineBootstrapLegacy(
+        `${accountId}/${binding.workspaceId}`,
+        'machine',
+        noKeyring
+      );
+      expect(loadedWithIngress.credential).toBe(fixture.credential);
+      expect(loadedWithIngress.bootstrap.ingressUrl).toBe('https://edge.synthetic.test');
       const { Scope: bootstrapScope, Exit: bootstrapExit } = await import('effect');
       const leaseScope = await Effect.runPromise(bootstrapScope.make());
       await Effect.runPromise(
@@ -3520,6 +3530,15 @@ describe('remote machine command', () => {
           const offer = yield* remote.offer(args);
           const encoded = Buffer.from(JSON.stringify(offer)).toString('base64url');
           expect(decodeRemoteMachineOffer(encoded)).toEqual(offer);
+          for (const malformed of [
+            Buffer.from('{"version":1', 'utf8').toString('base64url'),
+            Buffer.from(JSON.stringify({ version: 1 }), 'utf8').toString('base64url'),
+            encoded.slice(0, -10),
+          ]) {
+            expect(() => decodeRemoteMachineOffer(malformed)).toThrow(
+              'e2ee_pairing_invalid_command'
+            );
+          }
           for (const patch of [
             { workspaceId: 'other' },
             { frontendSigningPublicKey: '01'.repeat(32) },
@@ -3529,7 +3548,7 @@ describe('remote machine command', () => {
               decodeRemoteMachineOffer(
                 Buffer.from(JSON.stringify({ ...offer, ...patch })).toString('base64url')
               )
-            ).toThrow();
+            ).toThrow('e2ee_pairing_invalid_command');
           }
           const preparedMachine = yield* Effect.promise(() =>
             prepareCliE2eeMachineLegacy({ ...offer, machineId: 'machine', keyring: noKeyring })

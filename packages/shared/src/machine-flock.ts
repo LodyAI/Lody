@@ -28,7 +28,7 @@ import {
   type AcpModelConfigOptionsShape,
 } from './acp-model-config-options';
 import type { AcpConfigOptionSummary } from './ai';
-import type { AgentConfigId, MachineId, SessionId, WorkspaceId } from './ids';
+import type { AgentConfigId, MachineId, McpServerId, SessionId, WorkspaceId } from './ids';
 import type { LocalProjectWorktreeCleanupItem, LocalProjectWorktreeCleanupResult } from './message';
 import type {
   LocalProjectId,
@@ -42,7 +42,12 @@ import {
   type SessionLaunchConfig,
   type SessionMeta,
 } from './schema';
-import { isAntigravityQuotaDisabledEntryType } from './subscription-quota';
+import {
+  McpMachineReadinessSchema,
+  mcpConnectionFingerprint,
+  type McpMachineReadiness,
+} from './mcp-readiness';
+import type { WorkspaceMcpServerMeta } from './workspace-mcp';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -288,6 +293,8 @@ export type MachineFlockRateLimitKey =
   | MachineFlockLegacyRateLimitKey
   | MachineFlockProviderRateLimitKey;
 export type MachineFlockBuiltinAgentOptOutKey = ['builtinAgentOptOut', ManagedBuiltinAgentType];
+/** Credential-free MCP observation by this machine's owner; see `mcp-readiness.ts`. */
+export type MachineFlockMcpReadinessKey = ['mcpReadiness', McpServerId];
 /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
 export type MachineFlockSessionLaunchConfigKey = ['sessionLaunchConfig', SessionId];
 
@@ -309,6 +316,7 @@ export type MachineFlockKey =
   | MachineFlockAcpModelConfigOptionsShapeKey
   | MachineFlockRateLimitKey
   | MachineFlockBuiltinAgentOptOutKey
+  | MachineFlockMcpReadinessKey
   | MachineFlockSessionLaunchConfigKey;
 
 export type ParsedMachineFlockKey =
@@ -383,6 +391,7 @@ export type ParsedMachineFlockKey =
       key: MachineFlockBuiltinAgentOptOutKey;
       agentType: ManagedBuiltinAgentType;
     }
+  | { kind: 'mcpReadiness'; key: MachineFlockMcpReadinessKey; mcpServerId: McpServerId }
   | {
       kind: 'sessionLaunchConfig';
       key: MachineFlockSessionLaunchConfigKey;
@@ -461,6 +470,10 @@ export const machineFlockKeys = {
   builtinAgentOptOut: (agentType: ManagedBuiltinAgentType): MachineFlockBuiltinAgentOptOutKey => [
     'builtinAgentOptOut',
     agentType,
+  ],
+  mcpReadiness: (mcpServerId: McpServerId): MachineFlockMcpReadinessKey => [
+    'mcpReadiness',
+    mcpServerId,
   ],
   /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
   sessionLaunchConfig: (sessionId: SessionId): MachineFlockSessionLaunchConfigKey => [
@@ -677,6 +690,11 @@ export const parseMachineFlockKey = (
     };
   }
 
+  if (key.length === 2 && key[0] === 'mcpReadiness' && isNonEmptyString(key[1])) {
+    const mcpServerId = key[1] as McpServerId;
+    return { kind: 'mcpReadiness', key: machineFlockKeys.mcpReadiness(mcpServerId), mcpServerId };
+  }
+
   if (key.length === 2 && key[0] === 'sessionLaunchConfig' && isNonEmptyString(key[1])) {
     const sessionId = key[1] as SessionId;
     return {
@@ -715,6 +733,7 @@ export type MachineFlockRow =
   | { key: MachineFlockAcpModelConfigOptionsShapeKey; value: AcpModelConfigOptionsShape }
   | { key: MachineFlockRateLimitKey; value: RateLimit }
   | { key: MachineFlockBuiltinAgentOptOutKey; value: BuiltinAgentOptOut }
+  | { key: MachineFlockMcpReadinessKey; value: McpMachineReadiness }
   | { key: MachineFlockSessionLaunchConfigKey; value: SessionLaunchConfig };
 
 export type MachineFlockRowId = string & { __brand: 'MachineFlockRowId' };
@@ -762,6 +781,7 @@ export type MachineFlockRowFamily =
   | 'acpModelConfigOptionsShape'
   | 'rateLimit'
   | 'builtinAgentOptOut'
+  | 'mcpReadiness'
   | 'sessionLaunchConfig';
 
 const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly unknown[]> = {
@@ -782,6 +802,7 @@ const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly 
   acpModelConfigOptionsShape: ['acpModelConfigOptionsShape'],
   rateLimit: ['rateLimit'],
   builtinAgentOptOut: ['builtinAgentOptOut'],
+  mcpReadiness: ['mcpReadiness'],
   sessionLaunchConfig: ['sessionLaunchConfig'],
 };
 
@@ -1131,23 +1152,6 @@ export function applyProviderSetupCancellationToFlock(
   return true;
 }
 
-export function deleteProviderRateLimitRowsFromFlock(
-  flock: MachineFlockWritableFlock,
-  agentConfigId: AgentConfigId,
-  nowMs: number
-): boolean {
-  const rows = readMachineFlockRowsFromFlock(flock, { families: ['rateLimit'] });
-  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
-  if (rateLimitKeys.length === 0) {
-    return false;
-  }
-  for (const rateLimitKey of rateLimitKeys) {
-    flock.delete(rateLimitKey, nowMs);
-  }
-  flock.commit();
-  return true;
-}
-
 export function getMachineFlockRateLimits(rows: MachineFlockRowMap): Record<string, RateLimit> {
   const rateLimits: Record<string, RateLimit> = {};
   for (const row of Object.values(rows)) {
@@ -1156,7 +1160,6 @@ export function getMachineFlockRateLimits(rows: MachineFlockRowMap): Record<stri
     }
     const parsed = parseMachineFlockKey(row.key);
     if (!parsed || parsed.kind !== 'rateLimit') continue;
-    if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) continue;
     rateLimits[getRateLimitEntryKey(parsed.cliType, parsed.limitId, parsed.agentConfigId)] =
       row.value;
   }
@@ -1650,6 +1653,10 @@ export function parseMachineFlockRow(
     case 'sorbetStoreModels': {
       const mirror = normalizeSorbetMirrorModels(value);
       return mirror ? { key: parsedKey.key, value: mirror } : undefined;
+    }
+    case 'mcpReadiness': {
+      const result = McpMachineReadinessSchema.safeParse(value);
+      return result.success ? { key: parsedKey.key, value: result.data } : undefined;
     }
     case 'acpModelCapability':
       return isAcpModelCapabilities(value) ? { key: parsedKey.key, value } : undefined;
@@ -2255,9 +2262,7 @@ const isAcpCapabilityCacheEntry = (value: unknown): value is AcpCapabilityCacheE
   typeof value.fetchedAt === 'number';
 
 const isSorbetMirrorProtocol = (value: unknown): value is SorbetMirrorProviderProtocol =>
-  value === 'anthropic-messages' ||
-  value === 'openai-responses' ||
-  value === 'openai-completions';
+  value === 'anthropic-messages' || value === 'openai-responses' || value === 'openai-completions';
 
 /** A mirror row's shared half; every family carries the read it came from. */
 const isSorbetMirrorStamp = (value: Record<string, unknown>): boolean =>
@@ -2315,7 +2320,11 @@ const normalizeSorbetMirrorProviders = (value: unknown): SorbetMirrorProviders |
   }
   const providers = value.providers.map(normalizeSorbetMirrorProvider);
   if (providers.some((provider) => provider === undefined)) return undefined;
-  return { v: 1, mirroredAt: value.mirroredAt as number, providers: providers as SorbetMirrorProvider[] };
+  return {
+    v: 1,
+    mirroredAt: value.mirroredAt as number,
+    providers: providers as SorbetMirrorProvider[],
+  };
 };
 
 const normalizeSorbetMirrorModels = (value: unknown): SorbetMirrorModels | undefined => {
@@ -2400,7 +2409,11 @@ export function writeSorbetStoreMirrorToFlock(
   const rows = readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] });
   const stored = getMachineFlockSorbetStore(rows);
   let changed = false;
-  const write = <T extends SorbetMirrorStamp>(key: MachineFlockSorbetStoreKey, value: T, previous: T | undefined): void => {
+  const write = <T extends SorbetMirrorStamp>(
+    key: MachineFlockSorbetStoreKey,
+    value: T,
+    previous: T | undefined
+  ): void => {
     if (
       previous &&
       sorbetMirrorPayload(previous) === sorbetMirrorPayload(value) &&
@@ -2413,7 +2426,11 @@ export function writeSorbetStoreMirrorToFlock(
   };
   write(
     machineFlockKeys.sorbetStoreCredentials(),
-    { v: 1, mirroredAt: nowMs, credentials: [...mirror.credentials] } satisfies SorbetMirrorCredentials,
+    {
+      v: 1,
+      mirroredAt: nowMs,
+      credentials: [...mirror.credentials],
+    } satisfies SorbetMirrorCredentials,
     stored.credentials
   );
   write(
@@ -2441,4 +2458,60 @@ export function getMachineFlockMemories(
     const parsed = MemoryAssociationSchema.safeParse(row.value);
     return parsed.success && parsed.data.machineId === machineId ? [parsed.data] : [];
   });
+}
+
+const readMcpReadinessRow = (
+  rows: MachineFlockRowMap,
+  mcpServerId: McpServerId
+): McpMachineReadiness | undefined => {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpReadiness(mcpServerId))];
+  return row?.key[0] === 'mcpReadiness' ? (row.value as McpMachineReadiness) : undefined;
+};
+
+/**
+ * This machine's latest observation of `server`, or undefined when there is none
+ * or it was made for an earlier connection: an observation never outlives an edit.
+ */
+export function getMachineFlockMcpReadiness(
+  rows: MachineFlockRowMap,
+  server: Pick<WorkspaceMcpServerMeta, 'id' | 'connection'>
+): McpMachineReadiness | undefined {
+  const observed = readMcpReadinessRow(rows, server.id);
+  return observed?.fingerprint === mcpConnectionFingerprint(server.connection)
+    ? observed
+    : undefined;
+}
+
+/**
+ * Records one observation. An unchanged state, tool count and fingerprint keeps
+ * the stored row, so repeated checks do not grow the document; the stamp is
+ * renewed hourly like the Sorbet mirror. A "ready" row is never replaced by
+ * "authorized" for the same connection: a sign-in says less than a tool listing.
+ * Returns whether anything was written.
+ */
+export function writeMcpReadinessToFlock(
+  flock: MachineFlockWritableFlock,
+  mcpServerId: McpServerId,
+  readiness: McpMachineReadiness,
+  nowMs: number
+): boolean {
+  const value = McpMachineReadinessSchema.parse(readiness);
+  const previous = readMcpReadinessRow(
+    readMachineFlockRowsFromFlock(flock, {
+      prefixes: [machineFlockKeys.mcpReadiness(mcpServerId)],
+    }),
+    mcpServerId
+  );
+  const sameConnection = previous?.fingerprint === value.fingerprint;
+  if (
+    sameConnection &&
+    ((previous.state === value.state &&
+      previous.toolCount === value.toolCount &&
+      value.observedAt - previous.observedAt < SORBET_MIRROR_STAMP_RENEWAL_MS) ||
+      (previous.state === 'ready' && value.state === 'authorized'))
+  )
+    return false;
+  flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);
+  flock.commit();
+  return true;
 }

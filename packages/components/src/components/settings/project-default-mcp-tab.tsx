@@ -11,6 +11,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import {
   getEffectiveDefaultMcpIds,
+  describeMcpServer,
   getProjectMcpKey,
   type McpServerId,
   type WorkspaceMcpServerMeta,
@@ -54,7 +55,7 @@ export function ProjectDefaultMcpView({
   onToggle,
   onManageMcp,
 }: ProjectDefaultMcpViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const selected = new Set(selectedIds);
   const manageAction = onManageMcp ? (
     <Button type="button" size="small" variant="secondary" onClick={onManageMcp}>
@@ -143,7 +144,7 @@ export function ProjectDefaultMcpView({
               )}
             </span>
           ) : (
-            server.description
+            describeMcpServer(server, i18n.language)
           );
           return (
             <CompactRow

@@ -32,6 +32,11 @@ import {
   selectIosSimulatorTarget,
   startSmokeStubServer,
 } from './native-startup-smoke-lib.mjs';
+import {
+  captureCleanPodfileSnapshots,
+  restorePodfileSnapshots,
+  syncCapacitorIos,
+} from './cap-sync-ios.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -72,14 +77,6 @@ async function launchApp(udid) {
   process.stderr.write(stderr);
 }
 
-function isFileCleanInGit(repoDir, relPath) {
-  const res = spawnSync('git', ['status', '--porcelain', '--', relPath], {
-    cwd: repoDir,
-    encoding: 'utf8',
-  });
-  return res.status === 0 && res.stdout.trim().length === 0;
-}
-
 async function main() {
   if (process.platform !== 'darwin') {
     throw new Error('iOS Simulator startup smoke test requires macOS with Xcode.');
@@ -115,21 +112,14 @@ async function main() {
     }
 
     if (!options.skipSync) {
-      for (const rel of ['ios/App/Podfile', 'ios/App/Podfile.lock']) {
-        const abs = join(APP_DIR, rel);
-        if (existsSync(abs) && isFileCleanInGit(APP_DIR, rel)) {
-          podfileSnapshots.push({ abs, content: readFileSync(abs) });
-        }
-      }
+      podfileSnapshots.push(...captureCleanPodfileSnapshots(APP_DIR));
       console.log('[ios-simulator-smoke] Syncing Capacitor iOS project...');
-      runInherited(
-        process.execPath,
-        ['./node_modules/@capacitor/cli/bin/capacitor', 'sync', 'ios'],
-        {
-          cwd: APP_DIR,
-          env: buildEnv,
-        }
-      );
+      await syncCapacitorIos({
+        appDir: APP_DIR,
+        env: buildEnv,
+        podfileSnapshots,
+        logPrefix: '[ios-simulator-smoke]',
+      });
     }
 
     if (!existsSync(join(IOS_APP_DIR, 'App.xcworkspace'))) {
@@ -312,9 +302,7 @@ async function main() {
     if (stub) {
       await stub.close().catch(() => {});
     }
-    for (const snapshot of podfileSnapshots) {
-      writeFileSync(snapshot.abs, snapshot.content);
-    }
+    restorePodfileSnapshots(podfileSnapshots);
     rmSync(scratchDir, { recursive: true, force: true });
   }
 }
