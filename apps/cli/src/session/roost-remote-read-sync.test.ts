@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duration, Effect, Scope } from 'effect';
+import { Duration, Effect, Fiber, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
@@ -24,6 +24,7 @@ import type { SessionDocument } from '@/lib/loro/doc';
 import { buildSessionHistoryForReader } from '@/mcp/session-history-handler';
 import { getDefaultLogger } from '@/utils/logger';
 import {
+  ROOST_REMOTE_BACKWARD_STATE_TABLE,
   RoostRemoteReadSyncLegacy,
   acquireRoostRemoteReadClient,
   makeRoostRemoteReadSync,
@@ -468,7 +469,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       const doc = makeFakeSessionDoc(sessionId);
       const backend = await factory(doc, { historyBackend: 'roost' });
       try {
-        // 1. Latest directory page stops tail-join after 2 tail chunks (40 turns), leaving chunk 0 unfetched.
         const latest = await backend.history.readLatestDirectoryPage!(20);
         expect(latest.rows).toHaveLength(20);
         expect(latest.rows[0]?.turnId).toBe('t-25');
@@ -479,7 +479,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         ).length;
         expect(backwardAfterTailJoin).toBe(2);
 
-        // 2. MCP backward paging over partial replica reads newest first without touching RPC.
         const mcpBack1 = await buildSessionHistoryForReader({
           sessionId,
           history: backend.history,
@@ -492,7 +491,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         expect(mcpBack1.items.at(-1)?.id).toBe('t-44');
         expect(mcpBack1.nextCursor).toBeTruthy();
 
-        // 3. Paging older past the initial 40-turn window fetches the oldest 5-turn chunk on demand.
         const older1 = await backend.history.readOlderDirectoryPage!(latest.cursor!, 20);
         expect(older1.rows).toHaveLength(20);
         expect(older1.rows[0]?.turnId).toBe('t-05');
@@ -503,7 +501,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         expect(older2.hasMoreOlder).toBe(false);
         expect(server.requests.filter((r) => r.direction === 'backward').length).toBe(3);
 
-        // 4. Full-backfill reads & MCP forward paging return all 45 turns in exact order.
         expect(await backend.readHistoryCount()).toBe(45);
         const mcpForward = await buildSessionHistoryForReader({
           sessionId,
@@ -517,11 +514,9 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         expect(mcpForward.items.at(-1)?.id).toBe('t-09');
         expect(mcpForward.nextCursor).toBeTruthy();
 
-        // 5. No POSTs were ever issued (strictly read-only) and RPC was never touched for reads.
         expect(server.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
         expect(rpcWrites).toEqual([]);
 
-        // 6. Stage 1 writes lazily delegate to executing-machine RPC.
         await backend.appendHistoryTurn(makeTurn('u-new', 'user', 'hello', 45));
         await backend.respondPermission('req-1', { outcome: 'selected', optionId: 'allow' });
         expect(rpcWrites).toEqual(['append:u-new', 'permission:req-1']);
@@ -544,7 +539,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
     try {
       const writer = producer.openStream(workspaceId, sessionId);
-      // Chunk 0: create assistant turn (seq=0), unsealed
       const created = await writer.history.accept(
         {
           kind: 'message',
@@ -563,8 +557,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       );
       server.appendItems(workspaceId, sessionId, await writer.pullChunk());
 
-      // Chunk 1: append text (seq=1) + finish (seq=2), plus 40 more sealed turns so tail-join
-      // would stop after Chunk 1 UNLESS same-turn sequence gap detection forces Chunk 0 backfill!
       await writer.history.append(created.turnId, 1n, [
         {
           kind: 'appendText',
@@ -682,7 +674,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         const initPage = await obs.initialPage!;
         expect(initPage.rows.map((r) => r.turnId)).toEqual(['live-a1']);
 
-        // Live streaming edit emits `{ kind: 'changed', ids: ['live-a1'] }`.
         await writer.history.append(assistant.turnId, 1n, [
           {
             kind: 'appendText',
@@ -700,7 +691,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           turn: { id: 'live-a1', items: [{ type: 'text', text: 'hello world' }] },
         });
 
-        // Terminal HTTP 403 closes room, purges remote cache, and fails closed on subsequent reads.
         server.setRefuseStatus(403);
         server.closeAllSse();
         sync.nudgeOnline();
@@ -714,7 +704,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         await expect(backend.readHistoryCount()).rejects.toMatchObject({ status: 403 });
         expect(server.requests.length).toBe(requestsAfterRefusal);
 
-        // Verify local remote-cache stream was purged on 403.
         await vi.waitFor(async () => {
           const lease = await acquireRoostRemoteReadClient(cacheDbPath);
           try {
@@ -780,28 +769,23 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
             idleUnsubscribeMs: 1_000,
           });
 
-          // Open s1 (pinned via observe) and s2 (idle).
           const unsub1 = yield* sync.subscribe(s1, () => {});
           yield* sync.withRoom(s1, async (h) => h.history.countVisiblePrimaries(10));
           yield* TestClock.adjust(Duration.millis(200));
           yield* sync.withRoom(s2, async (h) => h.history.countVisiblePrimaries(10));
           expect(sync.activeRoomCount()).toBe(2);
 
-          // Opening s3 at capacity 2 evicts s2 (idle LRU), keeping pinned s1.
           yield* TestClock.adjust(Duration.millis(200));
           yield* sync.withRoom(s3, async (h) => h.history.countVisiblePrimaries(10));
           expect(sync.activeRoomCount()).toBe(2);
 
-          // Advancing TestClock past idleUnsubscribeMs sweeps s3 while pinned s1 stays resident.
           yield* TestClock.adjust(Duration.millis(1_600));
           expect(sync.activeRoomCount()).toBe(1);
 
-          // Unsubscribing s1 makes it eligible for idle sweep too.
           unsub1();
           yield* TestClock.adjust(Duration.millis(1_600));
           expect(sync.activeRoomCount()).toBe(0);
 
-          // timeoutMs = 0 returns immediately even when network is blocked.
           const headGate = Promise.withResolvers<void>();
           server.setHeadGate(headGate.promise);
           const nonBlockingCount = yield* sync.withRoom(
@@ -845,7 +829,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       );
       server.appendItems(workspaceId, sessionId, await writer.pullChunk());
 
-      // 1. Initial boot fails with HTTP 503; retry after server recovery succeeds on generation 2.
       server.setRefuseStatus(503);
       const sync = new RoostRemoteReadSyncLegacy({
         workspaceId,
@@ -873,7 +856,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           turn: { id: 'rec-1', items: [{ type: 'text', text: 'initial turn' }] },
         });
 
-        // 2. Post-boot disconnect/503 makes waitUntilSynced return false and bounds hung reconnect by timeoutMs.
         server.setRefuseStatus(503);
         server.closeAllSse();
         await vi.waitFor(async () => {
@@ -888,7 +870,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         server.setHeadGate(null);
         hangGate.resolve();
 
-        // 3. Server recovers with a new turn: next read reconnects, confirms sync, and observes the new turn.
         const parent = await writer.history.latestSealedTurn();
         await writer.history.accept(
           {
@@ -969,13 +950,10 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         }
       );
 
-      // 1. initialize({ skipAutoRead: false }) never triggers owner RPC for pending user turns.
       const backend = await factory(makeFakeSessionDoc(sessionId), { historyBackend: 'roost' });
       await backend.initialize({ skipAutoRead: false });
       expect(rpcCalls).toEqual([]);
 
-      // 2. Warm the room (40 of 45 turns), then verify resident timeoutMs=0 readLatestDirectoryPage(200)
-      //    returns cached rows immediately with ZERO backward HTTP fetches.
       const warmed = await backend.history.readLatestDirectoryPage!(20);
       expect(warmed.rows).toHaveLength(20);
       const backwardBeforeZero = server.requests.filter((r) => r.direction === 'backward').length;
@@ -989,7 +967,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       );
       await nonBlockingBackend.dispose?.();
 
-      // 3. subscribeHistory() while Streams is detached produces zero unhandled rejections.
       const unhandled: unknown[] = [];
       const onUnhandled = (reason: unknown) => {
         unhandled.push(reason);
@@ -1011,7 +988,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       await backend.dispose?.();
       await activeSync.close();
 
-      // 4. Cold purgeSession() on a fresh instance (uninitialized clientLease) purges cache on disk.
       const coldSync = new RoostRemoteReadSyncLegacy({
         workspaceId,
         streamsBaseUrl: server.baseUrl,
@@ -1039,7 +1015,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         await coldSync.close();
       }
 
-      // 5. Concurrent close() while joinRoomLocked is awaiting client open leaves zero leaked rooms.
       const clientGate = Promise.withResolvers<void>();
       const raceSync = new RoostRemoteReadSyncLegacy({
         workspaceId,
@@ -1060,7 +1035,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       await closing;
       expect(raceSync.activeRoomCount()).toBe(0);
 
-      // 6. Early 403 auth refusal during join never leaves a refused room open.
       const refusedSync = new RoostRemoteReadSyncLegacy({
         workspaceId,
         streamsBaseUrl: server.baseUrl,
@@ -1108,7 +1082,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       );
       server.appendItems(workspaceId, sessionId, await writer.pullChunk());
 
-      // Intercept one fetch with an abort-ignoring gate to deterministically trigger DurableReleaseFailure.
       let ignoreAbortGate: PromiseWithResolvers<void> | undefined;
       let hungRequestEntered: PromiseWithResolvers<void> | undefined;
       const wrappedFetch: typeof fetch = async (input, init) => {
@@ -1147,7 +1120,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       try {
         await obs.initial;
 
-        // 1. Hold an in-flight sync GET past releaseTimeoutMs so reconnect hits DurableReleaseFailure.
         const releaseGate = Promise.withResolvers<void>();
         ignoreAbortGate = releaseGate;
         hungRequestEntered = Promise.withResolvers<void>();
@@ -1155,8 +1127,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         await hungRequestEntered.promise;
         expect(await hungSync).toBe(false);
 
-        // Drop SSE with an error while the hung GET is still ignoring AbortSignal ->
-        // reconnect calls stopNetwork(g1) and hits DurableReleaseFailure after 60ms.
         server.setRefuseStatus(503);
         server.errorAllSse();
         await vi.waitFor(async () => {
@@ -1165,7 +1135,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
         });
 
-        // 2. Let the slow fetch settle, publish a new turn, and verify retryRelease recovers the same room.
         const parent = await writer.history.latestSealedTurn();
         await writer.history.accept(
           {
@@ -1188,7 +1157,6 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           });
         });
 
-        // 3. Drive room into stalledOnError on a reconnect fiber, then fire concurrent reads + nudgeOnline.
         server.setRefuseStatus(503);
         server.closeAllSse();
         expect(await backend.waitUntilSynced({ timeoutMs: 250 })).toBe(false);
@@ -1210,6 +1178,927 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         obs.unsubscribe();
         await backend.dispose?.();
         await sync.close();
+      }
+    } finally {
+      await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers from non-space-fenced HTTP 410 cursor compaction and bounded 403 refusal cooldown without restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-m6-410-403-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-refusal-recover' as WorkspaceId;
+    const sessionId = 'sess-m6-refusal-recover' as SessionId;
+    const producer = await createSeedProducer(dir, 48);
+    const cacheDbPath = join(dir, 'roost-remote-cache.sqlite3');
+
+    try {
+      const writer = producer.openStream(workspaceId, sessionId);
+      await writer.history.accept(
+        {
+          kind: 'message',
+          businessId: 'g-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeTurn('g-1', 'user', 'first turn', 0)),
+        },
+        { seal: true }
+      );
+      server.appendItems(workspaceId, sessionId, await writer.pullChunk());
+
+      const program = Effect.scoped(
+        Effect.gen(function* () {
+          const sync = yield* makeRoostRemoteReadSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-410'),
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            dbPath: cacheDbPath,
+            refusalCooldownMs: 1_000,
+          });
+
+          expect(
+            yield* sync.withRoom(sessionId, async (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(1);
+
+          server.setRefuseStatus(410);
+          server.errorAllSse();
+          const goneExit = yield* Effect.exit(
+            sync.withRoom(sessionId, async () => 'gone', { sync: true, timeoutMs: 500 })
+          );
+          expect(goneExit._tag).toBe('Failure');
+
+          const parent = yield* Effect.promise(() => writer.history.latestSealedTurn());
+          yield* Effect.promise(() =>
+            writer.history.accept(
+              {
+                kind: 'message',
+                businessId: 'g-2',
+                segmentId: 'primary',
+                parents: parent ? [parent] : [],
+                content: fromApplicationJson(makeTurn('g-2', 'assistant', 'after 410 reset', 1)),
+              },
+              { seal: true }
+            )
+          );
+          server.appendItems(
+            workspaceId,
+            sessionId,
+            yield* Effect.promise(() => writer.pullChunk())
+          );
+          server.setRefuseStatus(null);
+          expect(
+            yield* sync.withRoom(sessionId, async (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(2);
+
+          server.setRefuseStatus(403);
+          server.errorAllSse();
+          const refusedExit = yield* Effect.exit(
+            sync.withRoom(sessionId, async () => 'refused', { sync: true, timeoutMs: 500 })
+          );
+          expect(refusedExit._tag).toBe('Failure');
+          const reqCountAtRefusal = server.requests.length;
+          const cachedRefusalExit = yield* Effect.exit(
+            sync.withRoom(sessionId, async () => 'still-refused', { timeoutMs: 500 })
+          );
+          expect(cachedRefusalExit._tag).toBe('Failure');
+          expect(server.requests.length).toBe(reqCountAtRefusal);
+
+          server.setRefuseStatus(null);
+          yield* TestClock.adjust(Duration.millis(1_100));
+          expect(
+            yield* sync.withRoom(sessionId, async (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(2);
+
+          server.setRefuseStatus(403);
+          server.errorAllSse();
+          yield* Effect.exit(
+            sync.withRoom(sessionId, async () => 'refused-2', { sync: true, timeoutMs: 500 })
+          );
+          server.setRefuseStatus(null);
+          yield* sync.nudgeOnline;
+          expect(
+            yield* sync.withRoom(sessionId, async (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(2);
+
+          yield* sync.close;
+        })
+      ).pipe(Effect.provide(TestClock.layer()));
+
+      await Effect.runPromise(program);
+    } finally {
+      await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves read-your-writes for RPC retries & steer fallback, backfills readNewerDirectoryPage & id: cursors, and serializes 404 backward-state init', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-m6-ryw-forward-404-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-ryw' as WorkspaceId;
+    const forwardSessionId = 'sess-m6-forward' as SessionId;
+    const emptySessionId = 'sess-m6-empty-404' as SessionId;
+    const producer = await createSeedProducer(dir, 49);
+    const cacheDbPath = join(dir, 'roost-remote-cache.sqlite3');
+
+    try {
+      const writer = producer.openStream(workspaceId, forwardSessionId);
+      let idx = 0;
+      let t02PhysicalHex = '';
+      for (const chunkSize of [5, 20, 20]) {
+        for (let i = 0; i < chunkSize; i += 1) {
+          const id = `f-${String(idx).padStart(2, '0')}`;
+          const parent = await writer.history.latestSealedTurn();
+          const created = await writer.history.accept(
+            {
+              kind: 'message',
+              businessId: id,
+              segmentId: 'primary',
+              parents: parent ? [parent] : [],
+              content: fromApplicationJson(
+                makeTurn(id, idx % 2 === 0 ? 'user' : 'assistant', `Turn ${idx}`, idx)
+              ),
+            },
+            { seal: true }
+          );
+          if (id === 'f-02') t02PhysicalHex = Buffer.from(created.turnId).toString('hex');
+          idx += 1;
+        }
+        server.appendItems(workspaceId, forwardSessionId, await writer.pullChunk());
+      }
+
+      const sync1 = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-forward'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath: cacheDbPath,
+      });
+      const factory1 = createDaemonRemoteRoostSessionHistoryFactory(
+        () => sync1,
+        async () => {
+          throw new Error('Unexpected RPC');
+        }
+      );
+      const fwdBackend = await factory1(makeFakeSessionDoc(forwardSessionId), {
+        historyBackend: 'roost',
+      });
+      try {
+        const tailPage = await fwdBackend.history.readLatestDirectoryPage!(20);
+        expect(tailPage.rows[0]?.turnId).toBe('f-25');
+        const newerPage = await fwdBackend.history.readNewerDirectoryPage!(t02PhysicalHex, 10);
+        expect(newerPage.rows.map((r) => r.turnId)).toEqual([
+          'f-03',
+          'f-04',
+          'f-05',
+          'f-06',
+          'f-07',
+          'f-08',
+          'f-09',
+          'f-10',
+          'f-11',
+          'f-12',
+        ]);
+      } finally {
+        await fwdBackend.dispose?.();
+        await sync1.close();
+      }
+
+      const idCursorCachePath = join(dir, 'roost-remote-id-cursor.sqlite3');
+      const syncId = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-id-cursor'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath: idCursorCachePath,
+      });
+      const idBackend = await createDaemonRemoteRoostSessionHistoryFactory(
+        () => syncId,
+        async () => {
+          throw new Error('Unexpected RPC');
+        }
+      )(makeFakeSessionDoc(forwardSessionId), { historyBackend: 'roost' });
+      try {
+        await idBackend.history.readLatestDirectoryPage!(20);
+        const olderFromId = await idBackend.history.readOlderDirectoryPage!('id:f-04', 5);
+        expect(olderFromId.rows.map((r) => r.turnId)).toEqual(['f-00', 'f-01', 'f-02', 'f-03']);
+      } finally {
+        await idBackend.dispose?.();
+        await syncId.close();
+      }
+
+      const ownerTurns = new Map<string, SessionHistoryInput>();
+      let ownerOnline = true;
+      const syncRyw = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-ryw'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath: join(dir, 'roost-remote-ryw.sqlite3'),
+      });
+      const rywFactory = createDaemonRemoteRoostSessionHistoryFactory(
+        () => syncRyw,
+        async () =>
+          ({
+            kind: 'roost',
+            appendHistoryTurn: async (entry: SessionHistoryInput) => {
+              if (!ownerOnline) throw new Error('Owner offline');
+              ownerTurns.set(entry.id, structuredClone(entry));
+            },
+            applyHistoryAction: async (action: {
+              kind: string;
+              turnId?: string;
+              status?: string;
+            }) => {
+              if (!ownerOnline) throw new Error('Owner offline');
+              if (action.kind === 'user-status' && action.turnId) {
+                const existing = ownerTurns.get(action.turnId);
+                if (existing) {
+                  ownerTurns.set(action.turnId, {
+                    ...existing,
+                    status: action.status as SessionHistoryInput['status'],
+                  });
+                  return { matched: true };
+                }
+              }
+              return { matched: false };
+            },
+            readTurn: async (turnId: string) => {
+              if (!ownerOnline) throw new Error('Owner offline');
+              const turn = ownerTurns.get(turnId);
+              return turn
+                ? { state: 'ready' as const, turn: structuredClone(turn) }
+                : { state: 'missing' as const };
+            },
+            readTurnOutput: async (userTurnId: string) => {
+              if (!ownerOnline) throw new Error('Owner offline');
+              const turn = ownerTurns.get(userTurnId);
+              return turn ? [structuredClone(turn)] : [];
+            },
+            history: {
+              readMetadata: async () => {
+                if (!ownerOnline) throw new Error('Owner offline');
+                return [...ownerTurns.values()].map((turn) => ({
+                  id: turn.id,
+                  role: turn.role,
+                  timestamp: turn.timestamp,
+                  ...(turn.status !== undefined ? { status: turn.status } : {}),
+                }));
+              },
+            },
+            dispose: async () => {},
+          }) as unknown as SessionBackend
+      );
+
+      const rywBackend1 = await rywFactory(makeFakeSessionDoc(emptySessionId), {
+        historyBackend: 'roost',
+      });
+      const rywBackend2 = await rywFactory(makeFakeSessionDoc(emptySessionId), {
+        historyBackend: 'roost',
+      });
+      try {
+        const [p1, p2] = await Promise.all([
+          rywBackend1.history.readLatestDirectoryPage!(20),
+          rywBackend2.history.readLatestDirectoryPage!(20),
+        ]);
+        expect(p1.rows).toEqual([]);
+        expect(p2.rows).toEqual([]);
+
+        const steerTurn: SessionHistoryInput = {
+          ...makeTurn('u-ryw-1', 'user', 'queued steer', 0),
+          status: 'pending_apply',
+        };
+        await rywBackend1.appendHistoryTurn(steerTurn);
+        expect(await rywBackend2.readHistoryEntry?.('u-ryw-1')).toMatchObject({
+          id: 'u-ryw-1',
+          status: 'pending_apply',
+        });
+        expect(await rywBackend2.readTurnOutput('u-ryw-1')).toMatchObject([{ id: 'u-ryw-1' }]);
+        expect(await rywBackend2.history.readMetadata?.()).toMatchObject([
+          { id: 'u-ryw-1', role: 'user', status: 'pending_apply' },
+        ]);
+
+        await rywBackend1.applyHistoryAction({
+          kind: 'user-status',
+          turnId: 'u-ryw-1',
+          status: 'pending',
+          onlyPendingApply: true,
+        });
+        expect(await rywBackend1.readHistoryEntry?.('u-ryw-1')).toMatchObject({
+          id: 'u-ryw-1',
+          status: 'pending',
+        });
+
+        ownerOnline = false;
+        expect(await rywBackend1.readTurn('u-ryw-1')).toEqual({ state: 'missing' });
+      } finally {
+        await rywBackend1.dispose?.();
+        await rywBackend2.dispose?.();
+        await syncRyw.close();
+      }
+
+      const emptyRetrySessionId = 'sess-m6-empty-404-retry' as SessionId;
+      const retry404DbPath = join(dir, 'roost-remote-404-retry.sqlite3');
+      let failFirstBackwardWrite = true;
+      const sync404 = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-404-retry'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        acquireClient: async () => {
+          const lease = await acquireRoostRemoteReadClient(retry404DbPath);
+          const wrappedClient = new Proxy(lease.client, {
+            get(target, prop, receiver) {
+              if (prop === 'stream') {
+                return (streamId: string) => {
+                  const stream = target.stream(streamId);
+                  return new Proxy(stream, {
+                    get(sTarget, sProp, sReceiver) {
+                      if (sProp === 'compareAndWriteIndex') {
+                        return async (...args: Parameters<typeof sTarget.compareAndWriteIndex>) => {
+                          if (failFirstBackwardWrite) {
+                            failFirstBackwardWrite = false;
+                            throw new Error('Transient SQLite busy');
+                          }
+                          return await sTarget.compareAndWriteIndex(...args);
+                        };
+                      }
+                      const value = Reflect.get(sTarget, sProp, sReceiver);
+                      return typeof value === 'function' ? value.bind(sTarget) : value;
+                    },
+                  });
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
+          return { client: wrappedClient, release: () => lease.release() };
+        },
+      });
+      const backend404 = await createDaemonRemoteRoostSessionHistoryFactory(
+        () => sync404,
+        async () => {
+          throw new Error('Unexpected RPC');
+        }
+      )(makeFakeSessionDoc(emptyRetrySessionId), { historyBackend: 'roost' });
+      try {
+        await expect(backend404.history.readLatestDirectoryPage!(20)).rejects.toBeInstanceOf(
+          RoostCloudHistoryTransportError
+        );
+        const backwardAfterFailedInit = server.requests.filter(
+          (r) => r.direction === 'backward' && r.path.includes(emptyRetrySessionId)
+        ).length;
+        const page = await backend404.history.readLatestDirectoryPage!(20);
+        expect(page.rows).toEqual([]);
+        expect(
+          server.requests.filter(
+            (r) => r.direction === 'backward' && r.path.includes(emptyRetrySessionId)
+          )
+        ).toHaveLength(backwardAfterFailedInit);
+      } finally {
+        await backend404.dispose?.();
+        await sync404.close();
+      }
+    } finally {
+      await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards live replacement cache from stale room failures, bounds persistent 410 observer retries, and drains caller backward writes before purge', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-m6-fix2-hardening-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-fix2' as WorkspaceId;
+    const staleSessionId = 'sess-m6-stale-r1' as SessionId;
+    const cold410SessionId = 'sess-m6-cold-410' as SessionId;
+    const warm410SessionId = 'sess-m6-warm-410' as SessionId;
+    const drainSessionId = 'sess-m6-drain-bw' as SessionId;
+    const producer = await createSeedProducer(dir, 50);
+
+    try {
+      const seedChunked = async (sid: SessionId, chunkSizes: readonly number[]) => {
+        const w = producer.openStream(workspaceId, sid);
+        let idx = 0;
+        for (const size of chunkSizes) {
+          for (let i = 0; i < size; i += 1) {
+            const id = `${sid}-t-${String(idx).padStart(2, '0')}`;
+            const parent = await w.history.latestSealedTurn();
+            await w.history.accept(
+              {
+                kind: 'message',
+                businessId: id,
+                segmentId: 'primary',
+                parents: parent ? [parent] : [],
+                content: fromApplicationJson(makeTurn(id, 'user', `Turn ${idx}`, idx)),
+              },
+              { seal: true }
+            );
+            idx += 1;
+          }
+          server.appendItems(workspaceId, sid, await w.pullChunk());
+        }
+      };
+
+      await seedChunked(staleSessionId, [5, 20, 20]);
+      await seedChunked(warm410SessionId, [1]);
+      await seedChunked(drainSessionId, [5, 20, 20]);
+
+      const staleGate = Promise.withResolvers<void>();
+      let armStaleBackwardGate = false;
+      const staleBackwardEntered = Promise.withResolvers<void>();
+      const staleFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (
+          armStaleBackwardGate &&
+          url.pathname.includes(staleSessionId) &&
+          url.searchParams.get('direction') === 'backward' &&
+          url.searchParams.get('before') !== null
+        ) {
+          armStaleBackwardGate = false;
+          staleBackwardEntered.resolve();
+          await staleGate.promise;
+          return new Response(JSON.stringify({ error: 'gone' }), { status: 410 });
+        }
+        return await server.fetch(input, init);
+      };
+
+      const staleDbPath = join(dir, 'stale-r1.sqlite3');
+      const syncStale = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-stale'),
+        logger: getDefaultLogger(),
+        fetch: staleFetch,
+        dbPath: staleDbPath,
+        releaseTimeoutMs: 100,
+        syncTimeoutMs: 2_000,
+      });
+      try {
+        expect(
+          await syncStale.withRoom(staleSessionId, (h) => h.history.countVisiblePrimaries(50))
+        ).toBe(40);
+
+        armStaleBackwardGate = true;
+        const staleBackfillOutcome = syncStale
+          .withRoom(staleSessionId, (h) => h.ensureBackfilledToStart())
+          .then(
+            () => 'ok' as const,
+            (error) => error as Error
+          );
+        await staleBackwardEntered.promise;
+
+        server.setRefuseStatus(410);
+        server.errorAllSse();
+        await expect(
+          syncStale.withRoom(staleSessionId, async () => 'gone', { sync: true, timeoutMs: 500 })
+        ).rejects.toThrow();
+
+        server.setRefuseStatus(null);
+        expect(
+          await syncStale.withRoom(staleSessionId, (h) => h.history.countVisiblePrimaries(50))
+        ).toBe(40);
+
+        staleGate.resolve();
+        expect(await staleBackfillOutcome).toBeInstanceOf(Error);
+
+        expect(await syncStale.syncSession(staleSessionId, { timeoutMs: 1_000 })).toBe(true);
+        expect(syncStale.activeRoomCount()).toBe(1);
+        expect(
+          await syncStale.withRoom(staleSessionId, (h) => h.history.countVisiblePrimaries(50))
+        ).toBe(40);
+      } finally {
+        await syncStale.close();
+      }
+
+      const loopDbPath = join(dir, 'loop-410.sqlite3');
+      const loopProgram = Effect.scoped(
+        Effect.gen(function* () {
+          const sync = yield* makeRoostRemoteReadSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-410-loop'),
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            dbPath: loopDbPath,
+            refusalCooldownMs: 1_000,
+          });
+
+          let coldStructures = 0;
+          const unsubCold = yield* sync.subscribe(cold410SessionId, (change) => {
+            if (change.kind === 'structure') coldStructures += 1;
+          });
+          server.setRefuseStatus(410);
+          const coldExit = yield* Effect.exit(
+            sync.withRoom(cold410SessionId, async () => 'unreachable', { timeoutMs: 500 })
+          );
+          expect(coldExit._tag).toBe('Failure');
+          const reqsAfterCold410 = server.requests.filter((r) =>
+            r.path.includes(cold410SessionId)
+          ).length;
+          const coldSecondExit = yield* Effect.exit(
+            sync.withRoom(cold410SessionId, async () => 'still-refused', { timeoutMs: 500 })
+          );
+          expect(coldSecondExit._tag).toBe('Failure');
+          expect(server.requests.filter((r) => r.path.includes(cold410SessionId)).length).toBe(
+            reqsAfterCold410
+          );
+          expect(coldStructures).toBe(0);
+          unsubCold();
+
+          server.setRefuseStatus(null);
+          expect(
+            yield* sync.withRoom(warm410SessionId, (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(1);
+
+          let warmStructureEvents = 0;
+          let observerReads = 0;
+          const observerRetried = Promise.withResolvers<void>();
+          const unsubWarm = yield* sync.subscribe(warm410SessionId, (change) => {
+            if (change.kind === 'structure') {
+              warmStructureEvents += 1;
+              if (warmStructureEvents <= 5) {
+                observerReads += 1;
+                void Effect.runPromise(
+                  sync
+                    .withRoom(warm410SessionId, (h) => h.history.countVisiblePrimaries(10), {
+                      timeoutMs: 500,
+                    })
+                    .pipe(Effect.exit)
+                ).finally(() => {
+                  observerRetried.resolve();
+                });
+              }
+            }
+          });
+
+          server.setRefuseStatus(410);
+          server.errorAllSse();
+          const warmFirstExit = yield* Effect.exit(
+            sync.withRoom(warm410SessionId, async () => 'gone', { sync: true, timeoutMs: 500 })
+          );
+          expect(warmFirstExit._tag).toBe('Failure');
+          yield* Effect.promise(() => observerRetried.promise);
+
+          const warmReqsLatched = server.requests.filter((r) =>
+            r.path.includes(warm410SessionId)
+          ).length;
+          const warmThirdExit = yield* Effect.exit(
+            sync.withRoom(warm410SessionId, async () => 'refused-after-reset', { timeoutMs: 500 })
+          );
+          expect(warmThirdExit._tag).toBe('Failure');
+          expect(server.requests.filter((r) => r.path.includes(warm410SessionId)).length).toBe(
+            warmReqsLatched
+          );
+          expect(warmStructureEvents).toBe(1);
+          expect(observerReads).toBe(1);
+
+          server.setRefuseStatus(null);
+          yield* TestClock.adjust(Duration.millis(1_100));
+          expect(
+            yield* sync.withRoom(warm410SessionId, (h) => h.history.countVisiblePrimaries(10))
+          ).toBe(1);
+
+          unsubWarm();
+          yield* sync.close;
+        })
+      ).pipe(Effect.provide(TestClock.layer()));
+      await Effect.runPromise(loopProgram);
+
+      const drainDbPath = join(dir, 'drain-bw.sqlite3');
+      let gateNextImport = false;
+      const backwardImportEntered = Promise.withResolvers<void>();
+      const allowBackwardImportFinish = Promise.withResolvers<void>();
+      let purgeStreamInvoked = false;
+
+      const syncDrain = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-drain'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        acquireClient: async () => {
+          const lease = await acquireRoostRemoteReadClient(drainDbPath);
+          const wrappedClient = new Proxy(lease.client, {
+            get(target, prop, receiver) {
+              if (prop === 'purgeStream') {
+                return async (...args: Parameters<typeof target.purgeStream>) => {
+                  purgeStreamInvoked = true;
+                  return await target.purgeStream(...args);
+                };
+              }
+              if (prop === 'stream') {
+                return (streamId: string) => {
+                  const stream = target.stream(streamId);
+                  return new Proxy(stream, {
+                    get(sTarget, sProp, sReceiver) {
+                      if (sProp === 'importRemoteBatch') {
+                        return async (...args: Parameters<typeof sTarget.importRemoteBatch>) => {
+                          if (gateNextImport) {
+                            gateNextImport = false;
+                            backwardImportEntered.resolve();
+                            await allowBackwardImportFinish.promise;
+                            return await sTarget.importRemoteBatch(args[0], args[1]);
+                          }
+                          return await sTarget.importRemoteBatch(...args);
+                        };
+                      }
+                      const value = Reflect.get(sTarget, sProp, sReceiver);
+                      return typeof value === 'function' ? value.bind(sTarget) : value;
+                    },
+                  });
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
+          return { client: wrappedClient, release: () => lease.release() };
+        },
+      });
+      try {
+        expect(
+          await syncDrain.withRoom(drainSessionId, (h) => h.history.countVisiblePrimaries(50))
+        ).toBe(40);
+
+        gateNextImport = true;
+        const backfillOutcome = syncDrain
+          .withRoom(drainSessionId, (h) => h.ensureBackfilledToStart())
+          .then(
+            () => 'ok' as const,
+            (error) => error as Error
+          );
+        await backwardImportEntered.promise;
+
+        syncDrain.purgeSession(drainSessionId);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(purgeStreamInvoked).toBe(false);
+
+        allowBackwardImportFinish.resolve();
+        expect(await backfillOutcome).toBeInstanceOf(Error);
+
+        await vi.waitFor(() => {
+          expect(purgeStreamInvoked).toBe(true);
+        });
+
+        const inspectLease = await acquireRoostRemoteReadClient(drainDbPath);
+        try {
+          const localStream = inspectLease.client.stream(
+            roostRemoteLocalStreamId(workspaceId, drainSessionId)
+          );
+          const history = NodeLodyHistory.readOnly(localStream);
+          await history.catchUpIndex();
+          expect(await history.readVisiblePrimaries()).toEqual([]);
+          const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, drainSessionId);
+          const remoteId = roostStreamsSyncRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+          const [rawBack] = await localStream.readIndex([
+            { table: ROOST_REMOTE_BACKWARD_STATE_TABLE, key: remoteId },
+          ]);
+          expect(rawBack ?? null).toBeNull();
+        } finally {
+          await inspectLease.release();
+        }
+      } finally {
+        await syncDrain.close();
+      }
+
+      const stalledDbPath = join(dir, 'stalled-close.sqlite3');
+      const stalledImportEntered = Promise.withResolvers<void>();
+      const releaseStalledImport = Promise.withResolvers<void>();
+      let armStalledImport = false;
+      let stalledLeaseReleased = false;
+
+      const stalledProgram = Effect.scoped(
+        Effect.gen(function* () {
+          const sync = yield* makeRoostRemoteReadSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-stalled'),
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            releaseTimeoutMs: 60,
+            acquireClient: async () => {
+              const lease = await acquireRoostRemoteReadClient(stalledDbPath);
+              const wrappedClient = new Proxy(lease.client, {
+                get(target, prop, receiver) {
+                  if (prop === 'stream') {
+                    return (streamId: string) => {
+                      const stream = target.stream(streamId);
+                      return new Proxy(stream, {
+                        get(sTarget, sProp, sReceiver) {
+                          if (sProp === 'importRemoteBatch') {
+                            return async (
+                              ...args: Parameters<typeof sTarget.importRemoteBatch>
+                            ) => {
+                              if (armStalledImport) {
+                                armStalledImport = false;
+                                stalledImportEntered.resolve();
+                                await releaseStalledImport.promise;
+                                return await sTarget.importRemoteBatch(args[0], args[1]);
+                              }
+                              return await sTarget.importRemoteBatch(...args);
+                            };
+                          }
+                          const value = Reflect.get(sTarget, sProp, sReceiver);
+                          return typeof value === 'function' ? value.bind(sTarget) : value;
+                        },
+                      });
+                    };
+                  }
+                  const value = Reflect.get(target, prop, receiver);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              });
+              return {
+                client: wrappedClient,
+                release: async () => {
+                  stalledLeaseReleased = true;
+                  await lease.release();
+                },
+              };
+            },
+          });
+
+          expect(
+            yield* sync.withRoom(drainSessionId, (h) => h.history.countVisiblePrimaries(50))
+          ).toBe(40);
+
+          armStalledImport = true;
+          const backfillFiber = yield* sync
+            .withRoom(drainSessionId, (h) => h.ensureBackfilledToStart())
+            .pipe(Effect.exit, Effect.forkChild);
+          yield* Effect.promise(() => stalledImportEntered.promise);
+
+          const closeFiber = yield* sync.close.pipe(Effect.forkChild);
+          yield* TestClock.adjust(Duration.millis(200));
+          yield* Fiber.join(closeFiber);
+          expect(stalledLeaseReleased).toBe(true);
+
+          releaseStalledImport.resolve();
+          yield* Fiber.join(backfillFiber);
+        })
+      ).pipe(Effect.provide(TestClock.layer()));
+      try {
+        await Effect.runPromise(stalledProgram);
+      } finally {
+        releaseStalledImport.resolve();
+      }
+
+      const legacyStallDbPath = join(dir, 'legacy-stalled-save.sqlite3');
+      const legacyStallSessionId = 'sess-m6-legacy-stall-404' as SessionId;
+      const legacySaveEntered = Promise.withResolvers<void>();
+      const releaseLegacySave = Promise.withResolvers<void>();
+      let legacyLeaseReleased = false;
+      const extraPoolLease = await acquireRoostRemoteReadClient(legacyStallDbPath);
+      const syncLegacyStall = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-legacy-stall'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        releaseTimeoutMs: 60,
+        acquireClient: async () => {
+          const lease = await acquireRoostRemoteReadClient(legacyStallDbPath);
+          const wrappedClient = new Proxy(lease.client, {
+            get(target, prop, receiver) {
+              if (prop === 'stream') {
+                return (streamId: string) => {
+                  const stream = target.stream(streamId);
+                  return new Proxy(stream, {
+                    get(sTarget, sProp, sReceiver) {
+                      if (sProp === 'compareAndWriteIndex') {
+                        return async (...args: Parameters<typeof sTarget.compareAndWriteIndex>) => {
+                          legacySaveEntered.resolve();
+                          await releaseLegacySave.promise;
+                          return await sTarget.compareAndWriteIndex(args[0], args[1]);
+                        };
+                      }
+                      const value = Reflect.get(sTarget, sProp, sReceiver);
+                      return typeof value === 'function' ? value.bind(sTarget) : value;
+                    },
+                  });
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
+          return {
+            client: wrappedClient,
+            release: async () => {
+              legacyLeaseReleased = true;
+              await lease.release();
+            },
+          };
+        },
+      });
+      try {
+        const stalledReadOutcome = syncLegacyStall
+          .withRoom(legacyStallSessionId, async () => 'done')
+          .then(
+            () => 'ok' as const,
+            (error) => error as Error
+          );
+        await legacySaveEntered.promise;
+
+        await syncLegacyStall.close();
+        expect(legacyLeaseReleased).toBe(true);
+        expect(await stalledReadOutcome).toBeInstanceOf(Error);
+      } finally {
+        releaseLegacySave.resolve();
+        await syncLegacyStall.close();
+        await extraPoolLease.release();
+      }
+
+      const warmupStallDbPath = join(dir, 'warmup-stalled-save.sqlite3');
+      const warmupStallSessionId = 'sess-m6-warmup-stall-404' as SessionId;
+      const warmupSaveEntered = Promise.withResolvers<void>();
+      const releaseWarmupSave = Promise.withResolvers<void>();
+      let warmupLeaseReleased = false;
+      const warmupProgram = Effect.scoped(
+        Effect.gen(function* () {
+          const sync = yield* makeRoostRemoteReadSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-warmup-stall'),
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            releaseTimeoutMs: 60,
+            acquireClient: async () => {
+              const lease = await acquireRoostRemoteReadClient(warmupStallDbPath);
+              const wrappedClient = new Proxy(lease.client, {
+                get(target, prop, receiver) {
+                  if (prop === 'stream') {
+                    return (streamId: string) => {
+                      const stream = target.stream(streamId);
+                      return new Proxy(stream, {
+                        get(sTarget, sProp, sReceiver) {
+                          if (sProp === 'compareAndWriteIndex') {
+                            return async (
+                              ...args: Parameters<typeof sTarget.compareAndWriteIndex>
+                            ) => {
+                              warmupSaveEntered.resolve();
+                              await releaseWarmupSave.promise;
+                              return await sTarget.compareAndWriteIndex(args[0], args[1]);
+                            };
+                          }
+                          const value = Reflect.get(sTarget, sProp, sReceiver);
+                          return typeof value === 'function' ? value.bind(sTarget) : value;
+                        },
+                      });
+                    };
+                  }
+                  const value = Reflect.get(target, prop, receiver);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              });
+              return {
+                client: wrappedClient,
+                release: async () => {
+                  warmupLeaseReleased = true;
+                  await lease.release();
+                },
+              };
+            },
+          });
+
+          expect(
+            yield* sync.withRoom(warmupStallSessionId, (h) => h.history.countVisiblePrimaries(10), {
+              timeoutMs: 0,
+            })
+          ).toBe(0);
+          yield* Effect.promise(() => warmupSaveEntered.promise);
+
+          const closeFiber = yield* sync.close.pipe(Effect.forkChild);
+          yield* TestClock.adjust(Duration.millis(80));
+          yield* Fiber.join(closeFiber);
+          expect(warmupLeaseReleased).toBe(true);
+        })
+      ).pipe(Effect.provide(TestClock.layer()));
+      try {
+        await Effect.runPromise(warmupProgram);
+      } finally {
+        releaseWarmupSave.resolve();
       }
     } finally {
       await producer.close();

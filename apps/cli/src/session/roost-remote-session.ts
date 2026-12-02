@@ -19,6 +19,7 @@ import {
   readSessionHistoryMetadata,
   selectTranscriptHistoryPositions,
   selectTurnOutput,
+  type HistoryAction,
   type HistoryQueryRow,
   type RoostPermissionResponseRecord,
   type SessionDataChangeListener,
@@ -42,6 +43,8 @@ import {
 } from './roost-session-backend';
 import type { SessionBackend, SessionBackendFactory } from './session-backend';
 import type {
+  RecentRemoteWriteRecord,
+  RemoteWriteNote,
   RoostRemoteReadRoomHandle,
   RoostRemoteReadSyncLegacy,
 } from './roost-remote-read-sync';
@@ -138,17 +141,44 @@ async function projectVisibleEntries(
   return entries;
 }
 
-async function decodeCursor(history: NodeLodyHistory, cursor: string): Promise<Uint8Array> {
+async function decodeCursor(
+  handle: RoostRemoteReadRoomHandle,
+  cursor: string
+): Promise<Uint8Array> {
   if (HEX_32.test(cursor)) return unhex(cursor);
   if (cursor.startsWith('id:')) {
     const businessId = cursor.slice(3);
     if (businessId) {
-      const found = await history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
-      const turnId = found.get(businessId)?.at(-1);
+      await handle.history.catchUpIndex();
+      const lookup = async () =>
+        (await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]))
+          .get(businessId)
+          ?.at(-1);
+      let turnId = await lookup();
+      if (!turnId && handle.ready) {
+        await handle.ensureBackwardSatisfied(async () => (await lookup()) !== undefined);
+        await handle.history.catchUpIndex();
+        turnId = await lookup();
+        if (!turnId && !(await handle.readBackwardState()).reachedStart) {
+          await handle.ensureBackfilledToStart();
+          await handle.history.catchUpIndex();
+          turnId = await lookup();
+        }
+      }
       if (turnId) return turnId;
     }
   }
   throw new Error('Roost history page cursor is stale or unknown');
+}
+
+function noteForHistoryAction(action: HistoryAction): RemoteWriteNote {
+  if ('turnId' in action && typeof action.turnId === 'string' && action.turnId.length > 0) {
+    return { mutatedTurnId: action.turnId };
+  }
+  if ('turn' in action && action.turn && typeof action.turn.id === 'string') {
+    return { writtenTurnId: action.turn.id, mutatedTurnId: action.turn.id };
+  }
+  return { untargetedMutation: true };
 }
 
 async function toDirectoryPage(
@@ -211,10 +241,30 @@ export function createRoostRemoteReadSessionServices(
   const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
   const sessionId = doc.sessionId;
   const readTimeoutMs = doc.transientRemoteSyncTimeoutMs;
+  const allowWriteReadThrough = readTimeoutMs !== 0;
   let disposed = false;
   let writeBackendPromise: Promise<SessionBackend> | undefined;
   let resolvedWriteBackend: SessionBackend | undefined;
   const activeUnsubscribes = new Set<() => void>();
+
+  const noteWrite = (note: RemoteWriteNote): void => {
+    getSync()?.noteRemoteWrite(sessionId, note);
+  };
+
+  const readRecentWriteState = (): RecentRemoteWriteRecord | undefined =>
+    allowWriteReadThrough ? getSync()?.getRecentRemoteWrite(sessionId) : undefined;
+
+  const tryReadFromWriteBackend = async <T>(
+    fn: (writeBackend: SessionBackend) => Promise<T>
+  ): Promise<T | undefined> => {
+    if (disposed) return undefined;
+    try {
+      const writeBackend = await getWriteBackend();
+      return await fn(writeBackend);
+    } catch {
+      return undefined;
+    }
+  };
 
   const requireSync = (): RoostRemoteReadSyncLegacy => {
     if (disposed) throw new Error('Remote Roost history reader is disposed');
@@ -295,7 +345,7 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
-      const before = await decodeCursor(handle.history, cursor);
+      const before = await decodeCursor(handle, cursor);
       if (handle.ready) {
         await handle.ensureBackwardSatisfied(
           async () =>
@@ -325,14 +375,17 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
-      const after = await decodeCursor(handle.history, cursor);
+      if (handle.ready && !(await handle.readBackwardState()).reachedStart) {
+        await handle.ensureBackfilledToStart();
+      }
+      const after = await decodeCursor(handle, cursor);
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ after, limit: bounded });
       return await toDirectoryPage(handle, page, { hasPreviousCursor: true });
     });
   };
 
-  const readTurn = async (turnId: string): Promise<SessionTurnRead> =>
+  const readTurnFromStreams = async (turnId: string): Promise<SessionTurnRead> =>
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
       let visible = await handle.history.readVisibleByBusinessId(turnId);
@@ -355,6 +408,20 @@ export function createRoostRemoteReadSessionServices(
         ? { state: 'ready' as const, turn: clone(projected) as SessionTurn }
         : { state: 'missing' as const };
     });
+
+  const readTurn = async (turnId: string): Promise<SessionTurnRead> => {
+    const recent = readRecentWriteState();
+    if (recent && (recent.hasUntargetedMutation || recent.mutatedTurnIds.has(turnId))) {
+      const ownerRead = await tryReadFromWriteBackend((wb) => wb.readTurn(turnId));
+      if (ownerRead !== undefined) return ownerRead;
+    }
+    const streamsRead = await readTurnFromStreams(turnId);
+    if (streamsRead.state === 'missing' && recent?.writtenTurnIds.has(turnId)) {
+      const ownerRead = await tryReadFromWriteBackend((wb) => wb.readTurn(turnId));
+      if (ownerRead !== undefined) return ownerRead;
+    }
+    return streamsRead;
+  };
 
   const readTurns = async (turnIds: readonly string[]): Promise<readonly SessionTurnRead[]> => {
     if (turnIds.length === 0) return [];
@@ -461,9 +528,53 @@ export function createRoostRemoteReadSessionServices(
       return left.length - right.length;
     });
 
+  const readTurnOutputFromStreams = async (userTurnId: string): Promise<SessionEntry[]> =>
+    await withRoom(async (handle) => {
+      await handle.history.catchUpIndex();
+      let found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+      if (!found && handle.ready) {
+        await handle.ensureBackwardSatisfied(
+          async () => (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0
+        );
+        await handle.history.catchUpIndex();
+        found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+        if (!found && !(await handle.readBackwardState()).reachedStart) {
+          await handle.ensureBackfilledToStart();
+          await handle.history.catchUpIndex();
+        }
+      }
+      const visible = await filterLatestVisibleEntries(
+        handle.history,
+        await handle.history.readVisiblePrimaries()
+      );
+      const entries = await projectVisibleEntries(handle.history, visible);
+      const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
+      return selectTurnOutput(
+        entries.length,
+        userTurnId,
+        (index) => rows[index]?.scalars,
+        (index) => (entries[index] ? clone(entries[index]!) : undefined)
+      );
+    });
+
   const history: SessionHistoryReader = {
     readMetadata: async () => {
+      const recent = readRecentWriteState();
       const all = await readPublishedSnapshot();
+      if (recent) {
+        const needsOwnerMetadata =
+          recent.hasUntargetedMutation ||
+          recent.mutatedTurnIds.size > 0 ||
+          [...recent.writtenTurnIds].some((id) => !all.some((entry) => entry.id === id));
+        if (needsOwnerMetadata) {
+          const ownerMeta = await tryReadFromWriteBackend(async (wb) =>
+            wb.history.readMetadata
+              ? await wb.history.readMetadata()
+              : await readSessionHistoryMetadata(wb.history)
+          );
+          if (ownerMeta !== undefined) return ownerMeta;
+        }
+      }
       return readSessionHistoryMetadata({
         readDirectory: () => all.map((entry, idx) => createRoostDirectoryRow(idx, entry)),
       });
@@ -500,34 +611,22 @@ export function createRoostRemoteReadSessionServices(
     readNewerDirectoryPage,
     compareTurnOrder,
     readAll: readPublishedSnapshot,
-    readTurnOutput: async (userTurnId) =>
-      await withRoom(async (handle) => {
-        await handle.history.catchUpIndex();
-        let found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
-        if (!found && handle.ready) {
-          await handle.ensureBackwardSatisfied(
-            async () => (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0
-          );
-          await handle.history.catchUpIndex();
-          found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
-          if (!found && !(await handle.readBackwardState()).reachedStart) {
-            await handle.ensureBackfilledToStart();
-            await handle.history.catchUpIndex();
-          }
-        }
-        const visible = await filterLatestVisibleEntries(
-          handle.history,
-          await handle.history.readVisiblePrimaries()
-        );
-        const entries = await projectVisibleEntries(handle.history, visible);
-        const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
-        return selectTurnOutput(
-          entries.length,
-          userTurnId,
-          (index) => rows[index]?.scalars,
-          (index) => (entries[index] ? clone(entries[index]!) : undefined)
-        );
-      }),
+    readTurnOutput: async (userTurnId) => {
+      const recent = readRecentWriteState();
+      if (recent && (recent.hasUntargetedMutation || recent.mutatedTurnIds.has(userTurnId))) {
+        const ownerOutput = await tryReadFromWriteBackend((wb) => wb.readTurnOutput(userTurnId));
+        if (ownerOutput !== undefined) return ownerOutput as unknown as SessionEntry[];
+      }
+      const streamsOutput = await readTurnOutputFromStreams(userTurnId);
+      if (
+        recent?.writtenTurnIds.has(userTurnId) &&
+        !streamsOutput.some((entry) => entry.id === userTurnId)
+      ) {
+        const ownerOutput = await tryReadFromWriteBackend((wb) => wb.readTurnOutput(userTurnId));
+        if (ownerOutput !== undefined) return ownerOutput as unknown as SessionEntry[];
+      }
+      return streamsOutput;
+    },
     observe(listener) {
       if (disposed) {
         const initial = Promise.reject(new Error('Remote Roost history reader is disposed'));
@@ -633,19 +732,40 @@ export function createRoostRemoteReadSessionServices(
       sessionId,
       history,
       commands: {
-        applyHistoryAction: async (action) =>
-          await (await getWriteBackend()).applyHistoryAction(action),
-        appendTurn: async (entry) =>
+        applyHistoryAction: async (action) => {
+          const note = noteForHistoryAction(action);
+          noteWrite(note);
+          const result = await (await getWriteBackend()).applyHistoryAction(action);
+          noteWrite(note);
+          return result;
+        },
+        appendTurn: async (entry) => {
+          const note: RemoteWriteNote = { writtenTurnId: entry.id };
+          noteWrite(note);
           await (
             await getWriteBackend()
-          ).appendHistoryTurn(entry as unknown as SessionHistoryInput),
+          ).appendHistoryTurn(entry as unknown as SessionHistoryInput);
+          noteWrite(note);
+        },
         replaceTurn: async () => {
           throw new Error('Remote Roost turn replacement requires the session history owner');
         },
-        respondPermission: async (requestId, outcome, options) =>
-          await (await getWriteBackend()).respondPermission(requestId, outcome, options),
-        applyHistoryImport: async (input) =>
-          await (await getWriteBackend()).applyHistoryImport(input),
+        respondPermission: async (requestId, outcome, options) => {
+          const note: RemoteWriteNote = { untargetedMutation: true };
+          noteWrite(note);
+          const result = await (
+            await getWriteBackend()
+          ).respondPermission(requestId, outcome, options);
+          noteWrite(note);
+          return result;
+        },
+        applyHistoryImport: async (input) => {
+          const note: RemoteWriteNote = { untargetedMutation: true };
+          noteWrite(note);
+          const result = await (await getWriteBackend()).applyHistoryImport(input);
+          noteWrite(note);
+          return result;
+        },
         replaceEditableTail: async () => ({ status: 'rejected', reason: { code: 'unsupported' } }),
       },
       snapshots: {

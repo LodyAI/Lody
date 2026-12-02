@@ -75,6 +75,9 @@ const DEFAULT_MAX_RESIDENT_ROOMS = 64;
 const DEFAULT_IDLE_UNSUBSCRIBE_MS = 2 * 60_000;
 const DEFAULT_RELEASE_TIMEOUT_MS = 5_000;
 const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
+const DEFAULT_REFUSAL_COOLDOWN_MS = 30_000;
+const DEFAULT_REMOTE_WRITE_COHERENCE_MS = 60_000;
+const MAX_RECENT_REMOTE_WRITE_SESSIONS = 256;
 const READ_ONLY_CLIENT_SEED = new Uint8Array(32).fill(1);
 
 const textEncoder = new TextEncoder();
@@ -122,6 +125,20 @@ export type RoostRemoteReadSyncOptions = {
   readonly idleUnsubscribeMs?: number;
   readonly releaseTimeoutMs?: number;
   readonly syncTimeoutMs?: number;
+  readonly refusalCooldownMs?: number;
+  readonly remoteWriteCoherenceMs?: number;
+};
+
+export type RecentRemoteWriteRecord = {
+  readonly writtenTurnIds: ReadonlySet<string>;
+  readonly mutatedTurnIds: ReadonlySet<string>;
+  readonly hasUntargetedMutation: boolean;
+};
+
+export type RemoteWriteNote = {
+  readonly writtenTurnId?: string;
+  readonly mutatedTurnId?: string;
+  readonly untargetedMutation?: boolean;
 };
 
 type RemoteClientPoolEntry = {
@@ -247,26 +264,60 @@ function extractHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
-function isTerminalRefusalStatus(status: number | undefined): status is number {
-  return status === 401 || status === 403 || status === 410;
-}
-
-function terminalHealthRefusalStatus(health: ExplicitDurableHealth): number | undefined {
-  const err = health.lastError;
-  if (!err) return undefined;
-  const status = getTransportErrorStatus(err);
-  if (isTerminalRefusalStatus(status) || (status === 404 && health.status === 'error')) {
-    return status;
+function getTransportServerErrorCode(error: unknown): string | undefined {
+  if (error instanceof DurableFailure) return getTransportServerErrorCode(error.transport);
+  if (!error || typeof error !== 'object') return undefined;
+  if ('serverErrorCode' in error && typeof error.serverErrorCode === 'string') {
+    return error.serverErrorCode;
+  }
+  const ctx = 'context' in error ? error.context : undefined;
+  if (
+    ctx &&
+    typeof ctx === 'object' &&
+    'serverErrorCode' in ctx &&
+    typeof ctx.serverErrorCode === 'string'
+  ) {
+    return ctx.serverErrorCode;
   }
   return undefined;
 }
 
-function toRefusalError(error: unknown): RoostCloudHistoryRequestError | undefined {
+function isSpaceFencedServerErrorCode(code: string | undefined): boolean {
+  return (
+    code === 'space_deleted' || code === 'space_generation_fenced' || code === 'space_not_found'
+  );
+}
+
+function isAuthRefusalStatus(status: number | undefined): status is number {
+  return status === 401 || status === 403;
+}
+
+type TerminalFailureClassification =
+  | { readonly kind: 'refusal'; readonly error: RoostCloudHistoryRequestError }
+  | { readonly kind: 'stale-cache'; readonly error: RoostCloudHistoryRequestError };
+
+function classifyTerminalFailure(
+  error: unknown,
+  healthStatus?: ExplicitDurableHealth['status']
+): TerminalFailureClassification | undefined {
+  if (!error) return undefined;
   const status = extractHttpStatus(error);
-  if (!isTerminalRefusalStatus(status)) return undefined;
-  return error instanceof RoostCloudHistoryRequestError
-    ? error
-    : new RoostCloudHistoryRequestError(status);
+  const serverErrorCode = getTransportServerErrorCode(error);
+  if (isAuthRefusalStatus(status) || isSpaceFencedServerErrorCode(serverErrorCode)) {
+    const requestError =
+      error instanceof RoostCloudHistoryRequestError
+        ? error
+        : new RoostCloudHistoryRequestError(status ?? 410);
+    return { kind: 'refusal', error: requestError };
+  }
+  if (status === 410 || (status === 404 && healthStatus === 'error')) {
+    const requestError =
+      error instanceof RoostCloudHistoryRequestError
+        ? error
+        : new RoostCloudHistoryRequestError(status);
+    return { kind: 'stale-cache', error: requestError };
+  }
+  return undefined;
 }
 
 function normalizeReadFailure(error: unknown): Error {
@@ -509,6 +560,25 @@ function isRoomHealthy(health: ExplicitDurableHealth): boolean {
   );
 }
 
+function combineSignals(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (b.aborted) return b;
+  if (a.aborted) return a;
+  return AbortSignal.any([a, b]);
+}
+
+function awaitBounded(
+  effect: Effect.Effect<unknown, unknown>,
+  timeoutMs: number
+): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    const fiber = yield* Effect.forkDetach(effect.pipe(Effect.catchCause(() => Effect.void)), {
+      startImmediately: true,
+    });
+    if (timeoutMs <= 0 || fiber.pollUnsafe() !== undefined) return;
+    yield* Fiber.await(fiber).pipe(Effect.timeoutOption(Duration.millis(timeoutMs)));
+  });
+}
+
 async function fileExists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -528,11 +598,13 @@ type RemoteReadRoom = {
   readonly localStream: RoostNodeStream;
   readonly history: NodeLodyHistory;
   readonly roomScope: Scope.Closeable;
+  readonly closeAbortController: AbortController;
   readonly stream: ExplicitDurableStream;
   readonly subscription: ExplicitDurableSubscription;
   readonly backwardLock: Semaphore.Semaphore;
   readonly reconnectLock: Semaphore.Semaphore;
   readonly readyWaiters: Set<Deferred.Deferred<never, Error>>;
+  readonly backwardFibers: Set<Fiber.Fiber<void, Error>>;
   readyGeneration: number;
   healthFiber: Fiber.Fiber<void, never> | undefined;
   missingStreamProbeFiber: Fiber.Fiber<void, never> | undefined;
@@ -541,6 +613,8 @@ type RemoteReadRoom = {
   activeWaiters: number;
   lastActivityAtMs: number;
   tailJoinPages: number;
+  hadStoredCursorAtBoot: boolean;
+  everHealthy: boolean;
   initialReadySettled: boolean;
   closed: boolean;
   closeDeferred: Deferred.Deferred<void> | undefined;
@@ -560,6 +634,8 @@ export interface RoostRemoteReadSync {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number }
   ) => Effect.Effect<boolean>;
+  readonly noteRemoteWrite: (sessionId: SessionId, note: RemoteWriteNote) => void;
+  readonly getRecentRemoteWrite: (sessionId: SessionId) => RecentRemoteWriteRecord | undefined;
   readonly purgeSession: (sessionId: SessionId) => Effect.Effect<void>;
   readonly nudgeOnline: Effect.Effect<void>;
   readonly activeRoomCount: () => number;
@@ -580,6 +656,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   const idleUnsubscribeMs = options.idleUnsubscribeMs ?? DEFAULT_IDLE_UNSUBSCRIBE_MS;
   const releaseTimeoutMs = options.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
   const defaultSyncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
+  const refusalCooldownMs = options.refusalCooldownMs ?? DEFAULT_REFUSAL_COOLDOWN_MS;
+  const remoteWriteCoherenceMs =
+    options.remoteWriteCoherenceMs ?? DEFAULT_REMOTE_WRITE_COHERENCE_MS;
   const fetchImpl = options.fetch ?? getCliHttpFetch({ logger: options.logger });
   const resolvedDbPath = resolve(options.dbPath ?? defaultRoostRemoteCacheDbPath());
   const acquireClient =
@@ -598,8 +677,103 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   const closingRooms = new Set<RemoteReadRoom>();
   const roomLocks = new Map<SessionId, Semaphore.Semaphore>();
   const sessionListeners = new Map<SessionId, Set<SessionDataChangeListener>>();
-  const refusedSessions = new Map<SessionId, RoostCloudHistoryRequestError>();
+  const refusedSessions = new Map<
+    SessionId,
+    { readonly error: RoostCloudHistoryRequestError; readonly expiresAtMs: number }
+  >();
+  const staleCacheNeedsPurge = new Set<SessionId>();
+  const staleResetInProgress = new Set<SessionId>();
+  const recentRemoteWrites = new Map<
+    SessionId,
+    {
+      readonly writtenTurnIds: Set<string>;
+      readonly mutatedTurnIds: Set<string>;
+      hasUntargetedMutation: boolean;
+      expiresAtMs: number;
+    }
+  >();
   const backgroundFibers = new Set<Fiber.Fiber<void, never>>();
+
+  const recordStaleResetInProgress = (sessionId: SessionId): void => {
+    staleResetInProgress.delete(sessionId);
+    if (staleResetInProgress.size >= MAX_RECENT_REMOTE_WRITE_SESSIONS) {
+      const oldest = staleResetInProgress.values().next().value;
+      if (oldest !== undefined) staleResetInProgress.delete(oldest);
+    }
+    staleResetInProgress.add(sessionId);
+  };
+
+  const markRoomHealthy = (room: RemoteReadRoom): void => {
+    room.everHealthy = true;
+    staleResetInProgress.delete(room.sessionId);
+  };
+
+  const isStaleRoom = (sessionId: SessionId, roomOverride?: RemoteReadRoom): boolean =>
+    roomOverride !== undefined && (roomOverride.closed || rooms.get(sessionId) !== roomOverride);
+
+  const activeRefusal = (sessionId: SessionId): RoostCloudHistoryRequestError | undefined => {
+    const entry = refusedSessions.get(sessionId);
+    if (!entry) return undefined;
+    if (clock.currentTimeMillisUnsafe() >= entry.expiresAtMs) {
+      refusedSessions.delete(sessionId);
+      return undefined;
+    }
+    return entry.error;
+  };
+
+  const noteRemoteWrite = (sessionId: SessionId, note: RemoteWriteNote): void => {
+    if (closed) return;
+    const now = clock.currentTimeMillisUnsafe();
+    const expiresAtMs = now + remoteWriteCoherenceMs;
+    let entry = recentRemoteWrites.get(sessionId);
+    if (entry && now >= entry.expiresAtMs) {
+      recentRemoteWrites.delete(sessionId);
+      entry = undefined;
+    }
+    if (!entry) {
+      if (recentRemoteWrites.size >= MAX_RECENT_REMOTE_WRITE_SESSIONS) {
+        for (const [id, candidate] of recentRemoteWrites) {
+          if (now >= candidate.expiresAtMs) recentRemoteWrites.delete(id);
+        }
+        while (recentRemoteWrites.size >= MAX_RECENT_REMOTE_WRITE_SESSIONS) {
+          const oldest = recentRemoteWrites.keys().next().value;
+          if (oldest === undefined) break;
+          recentRemoteWrites.delete(oldest);
+        }
+      }
+      entry = {
+        writtenTurnIds: new Set(),
+        mutatedTurnIds: new Set(),
+        hasUntargetedMutation: false,
+        expiresAtMs,
+      };
+      recentRemoteWrites.set(sessionId, entry);
+    } else {
+      // Refresh LRU insertion order and TTL.
+      recentRemoteWrites.delete(sessionId);
+      entry.expiresAtMs = expiresAtMs;
+      recentRemoteWrites.set(sessionId, entry);
+    }
+    if (note.writtenTurnId) entry.writtenTurnIds.add(note.writtenTurnId);
+    if (note.mutatedTurnId) entry.mutatedTurnIds.add(note.mutatedTurnId);
+    if (note.untargetedMutation) entry.hasUntargetedMutation = true;
+
+    const room = rooms.get(sessionId);
+    if (room && !room.closed && !activeRefusal(sessionId)) {
+      runFork(room.subscription.nudgeRead.pipe(Effect.catchCause(() => Effect.void)));
+    }
+  };
+
+  const getRecentRemoteWrite = (sessionId: SessionId): RecentRemoteWriteRecord | undefined => {
+    if (closed) return undefined;
+    const entry = recentRemoteWrites.get(sessionId);
+    if (!entry) return undefined;
+    if (clock.currentTimeMillisUnsafe() >= entry.expiresAtMs) {
+      recentRemoteWrites.delete(sessionId);
+      return undefined;
+    }
+    return entry;
+  };
 
   const lockFor = (sessionId: SessionId): Semaphore.Semaphore => {
     let lock = roomLocks.get(sessionId);
@@ -692,12 +866,16 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         defaultWsAuth
       );
 
-  const makeAuthLayer = (sessionId: SessionId) =>
+  const makeAuthLayer = (
+    sessionId: SessionId,
+    isStale: () => boolean,
+    getRoom: () => RemoteReadRoom | undefined
+  ) =>
     Layer.succeed(StreamsAuth, {
       enabled: true,
       getToken: (context) => {
-        if (closed) return Effect.fail(new RoostCloudHistoryTransportError());
-        const existingRefusal = refusedSessions.get(sessionId);
+        if (closed || isStale()) return Effect.fail(new RoostCloudHistoryTransportError());
+        const existingRefusal = activeRefusal(sessionId);
         if (existingRefusal) return Effect.fail(existingRefusal);
         return options
           .auth({
@@ -714,28 +892,36 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           .pipe(
             Effect.tapError((error) =>
               Effect.sync(() => {
-                const refusal = toRefusalError(error);
-                if (refusal) latchRefusalSync(sessionId, refusal);
+                if (closed || isStale()) return;
+                const terminal = classifyTerminalFailure(error);
+                if (terminal?.kind === 'refusal') {
+                  latchRefusalSync(sessionId, terminal.error, getRoom());
+                }
               })
             )
           );
       },
     });
 
-  const closeScopeQuietly = (scope: Scope.Closeable, label: string): Effect.Effect<void> =>
-    Effect.exit(
-      Scope.close(scope, Exit.void).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-    ).pipe(
-      Effect.tap((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.sync(() => {
-              options.logger.debug(
-                `[${label}] Roost remote read scope close failed: ${formatErrorMessage(Cause.pretty(exit.cause))}`
-              );
-            })
-          : Effect.void
+  const closeScopeQuietly = (
+    scope: Scope.Closeable,
+    label: string,
+    timeoutMs = releaseTimeoutMs
+  ): Effect.Effect<void> =>
+    awaitBounded(
+      Effect.exit(Scope.close(scope, Exit.void)).pipe(
+        Effect.tap((exit) =>
+          Exit.isFailure(exit)
+            ? Effect.sync(() => {
+                options.logger.debug(
+                  `[${label}] Roost remote read scope close failed: ${formatErrorMessage(Cause.pretty(exit.cause))}`
+                );
+              })
+            : Effect.void
+        ),
+        Effect.asVoid
       ),
-      Effect.asVoid
+      timeoutMs
     );
 
   const failReadyWaiters = (room: RemoteReadRoom, error: Error): void => {
@@ -752,11 +938,12 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         const done = Deferred.makeUnsafe<void>();
         room.closeDeferred = done;
         room.closed = true;
+        room.closeAbortController.abort();
         if (rooms.get(room.sessionId) === room) rooms.delete(room.sessionId);
         closingRooms.add(room);
         failReadyWaiters(room, new RoostCloudHistoryTransportError());
         return Effect.gen(function* () {
-          const helperFibers: Fiber.Fiber<void, never>[] = [];
+          const helperFibers: Fiber.Fiber<unknown, unknown>[] = [];
           if (room.healthFiber) {
             helperFibers.push(room.healthFiber);
             room.healthFiber = undefined;
@@ -773,17 +960,28 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             helperFibers.push(room.reconnectFiber);
             room.reconnectFiber = undefined;
           }
-          if (helperFibers.length > 0) {
-            yield* Effect.exit(
-              Effect.forEach(helperFibers, (fiber) => Fiber.interrupt(fiber), {
-                concurrency: 'unbounded',
-              }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-            );
+          for (const fiber of room.backwardFibers) {
+            helperFibers.push(fiber);
           }
-          yield* Effect.exit(
-            room.stream.close.pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
+          room.backwardFibers.clear();
+          yield* awaitBounded(
+            Effect.all(
+              [
+                helperFibers.length > 0
+                  ? Effect.forEach(helperFibers, (fiber) => Fiber.interrupt(fiber), {
+                      concurrency: 'unbounded',
+                    }).pipe(Effect.asVoid)
+                  : Effect.void,
+                room.stream.close.pipe(
+                  Effect.catchCause(() => Effect.void),
+                  Effect.andThen(closeScopeQuietly(room.roomScope, room.sessionId))
+                ),
+                room.backwardLock.withPermit(Effect.void).pipe(Effect.asVoid),
+              ],
+              { concurrency: 'unbounded' }
+            ),
+            releaseTimeoutMs
           );
-          yield* closeScopeQuietly(room.roomScope, room.sessionId);
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -799,16 +997,22 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       if (closed) return;
       let selfFiber: Fiber.Fiber<void, never> | undefined;
+      let finished = false;
       const fiber = yield* effect.pipe(
         Effect.ensuring(
           Effect.sync(() => {
+            finished = true;
             if (selfFiber) backgroundFibers.delete(selfFiber);
           })
         ),
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
       selfFiber = fiber;
-      backgroundFibers.add(fiber);
+      if (closed) {
+        if (!finished) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
+      if (!finished) backgroundFibers.add(fiber);
     });
 
   const purgeLocalCacheStream = (sessionId: SessionId): Effect.Effect<void> =>
@@ -831,39 +1035,119 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       }).pipe(Effect.ignore);
     });
 
+  const detachAndPurgeRoomSync = (
+    sessionId: SessionId,
+    error: RoostCloudHistoryRequestError,
+    roomOverride?: RemoteReadRoom,
+    notifyObservers = false
+  ): void => {
+    if (closed || isStaleRoom(sessionId, roomOverride)) return;
+    staleCacheNeedsPurge.add(sessionId);
+    const room = roomOverride ?? rooms.get(sessionId);
+    if (room) {
+      room.closed = true;
+      room.closeAbortController.abort();
+      if (rooms.get(sessionId) === room) rooms.delete(sessionId);
+      if (!room.closeDeferred) closingRooms.add(room);
+      failReadyWaiters(room, error);
+    }
+    runFork(
+      trackBackground(
+        Effect.gen(function* () {
+          if (room) yield* closeRoom(room);
+          let didPurge = false;
+          yield* lockFor(sessionId).withPermit(
+            Effect.gen(function* () {
+              if (closed || rooms.has(sessionId)) return;
+              if (staleCacheNeedsPurge.has(sessionId)) {
+                yield* purgeLocalCacheStream(sessionId);
+                staleCacheNeedsPurge.delete(sessionId);
+                didPurge = true;
+              }
+            })
+          );
+          if (
+            notifyObservers &&
+            didPurge &&
+            !closed &&
+            !rooms.has(sessionId) &&
+            activeRefusal(sessionId) === undefined
+          ) {
+            notifySessionChange(sessionId, { kind: 'structure' });
+          }
+        }).pipe(Effect.catchCause(() => Effect.void))
+      )
+    );
+  };
+
   const latchRefusalSync = (
     sessionId: SessionId,
     error: RoostCloudHistoryRequestError,
     roomOverride?: RemoteReadRoom
   ): void => {
-    if (closed) return;
-    const existing = refusedSessions.get(sessionId);
+    if (closed || isStaleRoom(sessionId, roomOverride)) return;
+    const existing = activeRefusal(sessionId);
     if (existing) {
       const roomToClose = roomOverride ?? rooms.get(sessionId);
-      if (roomToClose) {
+      if (roomToClose && !roomToClose.closed) {
+        roomToClose.closed = true;
+        roomToClose.closeAbortController.abort();
+        if (rooms.get(sessionId) === roomToClose) rooms.delete(sessionId);
+        if (!roomToClose.closeDeferred) closingRooms.add(roomToClose);
         failReadyWaiters(roomToClose, existing);
-        if (!roomToClose.closed) {
-          runFork(
-            trackBackground(closeRoom(roomToClose).pipe(Effect.catchCause(() => Effect.void)))
-          );
-        }
+        runFork(trackBackground(closeRoom(roomToClose).pipe(Effect.catchCause(() => Effect.void))));
       }
       return;
     }
-    refusedSessions.set(sessionId, error);
-    const room = roomOverride ?? rooms.get(sessionId);
-    if (room) failReadyWaiters(room, error);
-    runFork(
-      trackBackground(
-        Effect.gen(function* () {
-          if (room) yield* closeRoom(room);
-          if (isTerminalRefusalStatus(error.status)) {
-            yield* purgeLocalCacheStream(sessionId);
-          }
-          notifySessionChange(sessionId, { kind: 'structure' });
-        }).pipe(Effect.catchCause(() => Effect.void))
-      )
-    );
+    staleResetInProgress.delete(sessionId);
+    refusedSessions.set(sessionId, {
+      error,
+      expiresAtMs: clock.currentTimeMillisUnsafe() + refusalCooldownMs,
+    });
+    detachAndPurgeRoomSync(sessionId, error, roomOverride, false);
+  };
+
+  const resetStaleRoomCacheSync = (
+    sessionId: SessionId,
+    error: RoostCloudHistoryRequestError,
+    roomOverride?: RemoteReadRoom
+  ): void => {
+    if (closed || isStaleRoom(sessionId, roomOverride)) return;
+    const targetRoom = roomOverride ?? rooms.get(sessionId);
+    const canResetOnce =
+      targetRoom !== undefined &&
+      (targetRoom.everHealthy || targetRoom.hadStoredCursorAtBoot) &&
+      !staleResetInProgress.has(sessionId);
+    if (!canResetOnce) {
+      latchRefusalSync(sessionId, error, roomOverride);
+      return;
+    }
+    recordStaleResetInProgress(sessionId);
+    detachAndPurgeRoomSync(sessionId, error, targetRoom, true);
+  };
+
+  const handleSessionFailure = (
+    sessionId: SessionId,
+    error: unknown,
+    roomOverride?: RemoteReadRoom,
+    healthStatus?: ExplicitDurableHealth['status']
+  ): Error => {
+    if (isStaleRoom(sessionId, roomOverride)) {
+      const terminal = classifyTerminalFailure(error, healthStatus);
+      return activeRefusal(sessionId) ?? terminal?.error ?? normalizeReadFailure(error);
+    }
+    const existingRefusal = activeRefusal(sessionId);
+    if (existingRefusal) return existingRefusal;
+    const terminal = classifyTerminalFailure(error, healthStatus);
+    if (terminal?.kind === 'refusal') {
+      latchRefusalSync(sessionId, terminal.error, roomOverride);
+      return terminal.error;
+    }
+    if (terminal?.kind === 'stale-cache') {
+      resetStaleRoomCacheSync(sessionId, terminal.error, roomOverride);
+      return terminal.error;
+    }
+    return normalizeReadFailure(error);
   };
 
   const ensureReconnect = (
@@ -873,7 +1157,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     room.reconnectLock.withPermit(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          if (closed || room.closed || refusedSessions.has(room.sessionId)) return undefined;
+          if (closed || room.closed || activeRefusal(room.sessionId) !== undefined)
+            return undefined;
           if (isTargetRoomHealthy(room, room.subscription.health)) return undefined;
           const existingFiber = room.reconnectFiber;
           if (existingFiber) {
@@ -893,7 +1178,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             if (
               closed ||
               room.closed ||
-              refusedSessions.has(room.sessionId) ||
+              activeRefusal(room.sessionId) !== undefined ||
               isTargetRoomHealthy(room, room.subscription.health)
             ) {
               return undefined;
@@ -910,13 +1195,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             Effect.catch((error) =>
               Effect.sync(() => {
                 if (closed || room.closed || room.reconnectFiber !== selfFiber) return;
-                const classified = normalizeReadFailure(error);
-                const refusal = toRefusalError(classified);
-                if (refusal) {
-                  latchRefusalSync(room.sessionId, refusal, room);
-                } else {
-                  failReadyWaiters(room, classified);
-                }
+                const handled = handleSessionFailure(room.sessionId, error, room);
+                if (!room.closed) failReadyWaiters(room, handled);
               })
             ),
             Effect.catchCause(() => Effect.void),
@@ -939,13 +1219,22 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     notifyObservers: boolean
   ): Effect.Effect<{ fetched: boolean; reachedStart: boolean }, Error> =>
     Effect.gen(function* () {
-      const refused = refusedSessions.get(room.sessionId);
+      const closedFailure = (): Error =>
+        activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError();
+      const refused = activeRefusal(room.sessionId);
       if (refused) return yield* Effect.fail(refused);
-      if (closed || room.closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
+      if (closed || room.closed) return yield* Effect.fail(closedFailure());
       const state = yield* Effect.tryPromise({
-        try: (signal) => readBackwardState(room.localStream, room.remoteId, room.streamUrl, signal),
-        catch: normalizeReadFailure,
+        try: (signal) =>
+          readBackwardState(
+            room.localStream,
+            room.remoteId,
+            room.streamUrl,
+            combineSignals(signal, room.closeAbortController.signal)
+          ),
+        catch: (error) => (closed || room.closed ? closedFailure() : normalizeReadFailure(error)),
       });
+      if (closed || room.closed) return yield* Effect.fail(closedFailure());
       if (state.reachedStart) return { fetched: false, reachedStart: true };
       const page = yield* room.stream
         .readBackwardMessages({
@@ -953,57 +1242,57 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           pageBytes: BACKWARD_PAGE_BYTES,
         })
         .pipe(
-          Effect.catch((error) => {
-            const existingRefusal = refusedSessions.get(room.sessionId);
-            if (existingRefusal) return Effect.fail(existingRefusal);
-            const classified = normalizeReadFailure(error);
-            const refusal = toRefusalError(classified);
-            if (refusal) {
-              latchRefusalSync(room.sessionId, refusal, room);
-              return Effect.fail(refusal);
-            }
-            return Effect.fail(classified);
+          Effect.catch((error) => Effect.fail(handleSessionFailure(room.sessionId, error, room)))
+        );
+      if (closed || room.closed) return yield* Effect.fail(closedFailure());
+      if (page.items.length > 0) {
+        yield* Effect.uninterruptible(
+          Effect.tryPromise({
+            try: async () => {
+              for (const chunk of chunkRemoteItems(page.items)) {
+                if (closed || room.closed) throw closedFailure();
+                await room.localStream.importRemoteBatch(
+                  room.scope,
+                  { items: chunk, partial: true },
+                  { signal: room.closeAbortController.signal }
+                );
+              }
+              if (closed || room.closed) throw closedFailure();
+              await room.history.catchUpIndex();
+            },
+            catch: (error) =>
+              closed || room.closed ? closedFailure() : normalizeReadFailure(error),
           })
         );
-      if (page.items.length > 0) {
-        yield* Effect.tryPromise({
-          try: async (signal) => {
-            for (const chunk of chunkRemoteItems(page.items)) {
-              signal.throwIfAborted();
-              await room.localStream.importRemoteBatch(
-                room.scope,
-                { items: chunk, partial: true },
-                { signal }
-              );
-            }
-            await room.history.catchUpIndex();
-          },
-          catch: normalizeReadFailure,
-        });
       }
+      if (closed || room.closed) return yield* Effect.fail(closedFailure());
       const madeNoProgress =
         state.beforeOffset !== undefined && page.startOffset === state.beforeOffset;
       const reachedStart = Boolean(
         page.atStart || page.atRetainedStart || !page.startOffset || madeNoProgress
       );
-      yield* Effect.tryPromise({
-        try: (signal) =>
-          saveBackwardState(
-            room.localStream,
-            room.remoteId,
-            {
-              version: 1,
-              streamUrl: room.streamUrl,
-              initialized: true,
-              reachedStart,
-              ...(!reachedStart && page.startOffset ? { beforeOffset: page.startOffset } : {}),
-            },
-            signal
-          ),
-        catch: normalizeReadFailure,
-      });
+      yield* Effect.uninterruptible(
+        Effect.tryPromise({
+          try: () => {
+            if (closed || room.closed) throw closedFailure();
+            return saveBackwardState(
+              room.localStream,
+              room.remoteId,
+              {
+                version: 1,
+                streamUrl: room.streamUrl,
+                initialized: true,
+                reachedStart,
+                ...(!reachedStart && page.startOffset ? { beforeOffset: page.startOffset } : {}),
+              },
+              room.closeAbortController.signal
+            );
+          },
+          catch: (error) => (closed || room.closed ? closedFailure() : normalizeReadFailure(error)),
+        })
+      );
       room.lastActivityAtMs = clock.currentTimeMillisUnsafe();
-      if (notifyObservers && page.items.length > 0) {
+      if (notifyObservers && page.items.length > 0 && !closed && !room.closed) {
         notifySessionChange(room.sessionId, { kind: 'structure' });
       }
       return { fetched: page.items.length > 0, reachedStart };
@@ -1014,17 +1303,34 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     notifyObservers: boolean
   ): Effect.Effect<void, Error> =>
     Effect.gen(function* () {
+      if (closed || room.closed) {
+        return yield* Effect.fail(
+          activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError()
+        );
+      }
       const hasGaps = yield* Effect.tryPromise({
-        try: (signal) => hasSameTurnSequenceGaps(room.localStream, signal),
+        try: (signal) =>
+          hasSameTurnSequenceGaps(
+            room.localStream,
+            combineSignals(signal, room.closeAbortController.signal)
+          ),
         catch: normalizeReadFailure,
       });
       if (!hasGaps) return;
       for (let step = 0; step < MAX_PREFIX_BACKFILL_PAGES; step += 1) {
-        if (closed || room.closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
+        if (closed || room.closed) {
+          return yield* Effect.fail(
+            activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError()
+          );
+        }
         const result = yield* fetchOneBackwardPage(room, notifyObservers);
         if (result.reachedStart) break;
         const stillHasGaps = yield* Effect.tryPromise({
-          try: (signal) => hasSameTurnSequenceGaps(room.localStream, signal),
+          try: (signal) =>
+            hasSameTurnSequenceGaps(
+              room.localStream,
+              combineSignals(signal, room.closeAbortController.signal)
+            ),
           catch: normalizeReadFailure,
         });
         if (!stillHasGaps) break;
@@ -1035,6 +1341,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       if (closed || room.closed || room.prefixGapFiber) return;
       let selfFiber: Fiber.Fiber<void, never> | undefined;
+      let finished = false;
       const fiber = yield* room.backwardLock.withPermit(drainSameTurnSequenceGaps(room, true)).pipe(
         Effect.catch((error) =>
           Effect.sync(() => {
@@ -1047,13 +1354,18 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         ),
         Effect.ensuring(
           Effect.sync(() => {
+            finished = true;
             if (room.prefixGapFiber === selfFiber) room.prefixGapFiber = undefined;
           })
         ),
-        Effect.forkIn(room.roomScope)
+        Effect.forkDetach
       );
       selfFiber = fiber;
-      room.prefixGapFiber = fiber;
+      if (closed || room.closed) {
+        if (!finished) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
+      if (!finished) room.prefixGapFiber = fiber;
     });
 
   const evictIfOverCapacity = (excludeSessionId: SessionId): Effect.Effect<void> =>
@@ -1084,7 +1396,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
-        const refused = refusedSessions.get(sessionId);
+        const refused = activeRefusal(sessionId);
         if (refused) return yield* Effect.fail(refused);
         const existing = rooms.get(sessionId);
         if (existing && !existing.closed) {
@@ -1097,8 +1409,20 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           yield* restore(evictIfOverCapacity(sessionId));
           const lease = yield* restore(getClient);
           if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
-          const refusedAfterClient = refusedSessions.get(sessionId);
+          const refusedAfterClient = activeRefusal(sessionId);
           if (refusedAfterClient) return yield* Effect.fail(refusedAfterClient);
+
+          for (const dying of [...closingRooms]) {
+            if (dying.sessionId === sessionId) yield* restore(closeRoom(dying));
+          }
+          if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
+          if (staleCacheNeedsPurge.has(sessionId)) {
+            yield* restore(purgeLocalCacheStream(sessionId));
+            staleCacheNeedsPurge.delete(sessionId);
+          }
+          if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
+          const refusedAfterPurge = activeRefusal(sessionId);
+          if (refusedAfterPurge) return yield* Effect.fail(refusedAfterPurge);
 
           const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
           const localStreamId = roostRemoteLocalStreamId(options.workspaceId, sessionId);
@@ -1111,27 +1435,41 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           const scope: ExplicitSyncScope = { remoteId };
           const localStream = lease.client.stream(localStreamId);
           const history = NodeLodyHistory.readOnly(localStream);
-          const roomScope = Scope.makeUnsafe();
+          const roomScope = Scope.makeUnsafe('parallel');
+          const closeAbortController = new AbortController();
           const readyWaiters = new Set<Deferred.Deferred<never, Error>>();
+          const backwardFibers = new Set<Fiber.Fiber<void, Error>>();
           const backwardLock = Semaphore.makeUnsafe(1);
           const reconnectLock = Semaphore.makeUnsafe(1);
           const now = clock.currentTimeMillisUnsafe();
 
           let roomRef: RemoteReadRoom | undefined;
+          let bootAborted = false;
+          let hadStoredCursorAtBoot = false;
           let pendingDependenciesDuringBoot = false;
           let tailJoinPages = 0;
+
+          const isStaleBootOrRoom = (): boolean =>
+            bootAborted ||
+            (roomRef !== undefined && (roomRef.closed || rooms.get(sessionId) !== roomRef));
 
           const persistence: ExplicitDurablePersistence = {
             load: (io) =>
               io.fromPromise(async (signal) => {
                 const [raw] = await localStream.readIndex(
                   [{ table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId }],
-                  { signal }
+                  { signal: combineSignals(signal, closeAbortController.signal) }
                 );
-                return decodeStoredCursor(raw ?? null, streamUrl);
+                const stored = decodeStoredCursor(raw ?? null, streamUrl);
+                if (stored) {
+                  hadStoredCursorAtBoot = true;
+                  if (roomRef) roomRef.hadStoredCursorAtBoot = true;
+                }
+                return stored;
               }),
             checkpoint: ({ cursor }, io) =>
               io.fromPromise(async (signal) => {
+                if (closed || isStaleBootOrRoom()) return;
                 await casWriteIndexValue(
                   localStream,
                   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
@@ -1144,7 +1482,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                       updatedAtMs: cursor.updatedAtMs,
                     })
                   ),
-                  signal
+                  combineSignals(signal, closeAbortController.signal)
                 );
               }),
           };
@@ -1154,25 +1492,30 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             ackPendingBatch: () => Effect.void,
             applyRemoteBatch: (items, context: ExplicitDurableApplyContext, io) =>
               io.fromPromise(async (signal) => {
+                if (closed || isStaleBootOrRoom()) return {};
+                const opSignal = combineSignals(signal, closeAbortController.signal);
                 let appliedUpdates: UpdateRef[] = [];
                 if (items.length > 0) {
                   for (const chunk of chunkRemoteItems(items)) {
-                    signal.throwIfAborted();
+                    if (closed || isStaleBootOrRoom()) return {};
+                    opSignal.throwIfAborted();
                     const imported = await localStream.importRemoteBatch(
                       scope,
                       { items: chunk, partial: true },
-                      { signal }
+                      { signal: opSignal }
                     );
                     appliedUpdates = appliedUpdates.concat(imported.report.applied);
                   }
+                  if (closed || isStaleBootOrRoom()) return {};
                   await history.catchUpIndex();
                 }
 
+                if (closed || isStaleBootOrRoom()) return {};
                 const prevBackward = await readBackwardState(
                   localStream,
                   remoteId,
                   streamUrl,
-                  signal
+                  opSignal
                 );
                 let stopBackward = false;
                 let hasPendingDependencies = false;
@@ -1183,6 +1526,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   const reachedStart = Boolean(
                     context.atStart || context.atRetainedStart || !context.startOffset
                   );
+                  if (closed || isStaleBootOrRoom()) return {};
                   await saveBackwardState(
                     localStream,
                     remoteId,
@@ -1195,9 +1539,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                         ? { beforeOffset: context.startOffset }
                         : {}),
                     },
-                    signal
+                    opSignal
                   );
-                  hasPendingDependencies = await hasSameTurnSequenceGaps(localStream, signal);
+                  hasPendingDependencies = await hasSameTurnSequenceGaps(localStream, opSignal);
                   if (reachedStart || tailJoinPages >= MAX_TAIL_JOIN_PAGES) {
                     stopBackward = true;
                   } else if (
@@ -1208,6 +1552,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   }
                 } else {
                   if (!prevBackward.initialized) {
+                    if (closed || isStaleBootOrRoom()) return {};
                     await saveBackwardState(
                       localStream,
                       remoteId,
@@ -1220,22 +1565,22 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                           ? { beforeOffset: prevBackward.beforeOffset }
                           : {}),
                       },
-                      signal
+                      opSignal
                     );
                   }
-                  hasPendingDependencies = await hasSameTurnSequenceGaps(localStream, signal);
+                  hasPendingDependencies = await hasSameTurnSequenceGaps(localStream, opSignal);
                 }
 
                 if (roomRef) roomRef.lastActivityAtMs = clock.currentTimeMillisUnsafe();
 
-                if (items.length > 0) {
+                if (items.length > 0 && !closed && !isStaleBootOrRoom()) {
                   if (context.source === 'tail-join') {
                     notifySessionChange(sessionId, { kind: 'structure' });
                   } else if (appliedUpdates.length > 0) {
                     const change = await classifyAppliedRemoteUpdates(
                       localStream,
                       appliedUpdates,
-                      signal
+                      opSignal
                     );
                     if (change) notifySessionChange(sessionId, change);
                   }
@@ -1247,7 +1592,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                 };
               }),
             onPendingDependencies: () => {
-              if (closed) return;
+              if (closed || bootAborted) return;
               if (roomRef && !roomRef.closed) {
                 runFork(triggerPrefixGapBackfill(roomRef));
               } else {
@@ -1260,10 +1605,10 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             streamToClose: ExplicitDurableStream | undefined
           ): Effect.Effect<void> =>
             Effect.gen(function* () {
+              bootAborted = true;
+              closeAbortController.abort();
               if (streamToClose) {
-                yield* Effect.exit(
-                  streamToClose.close.pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-                );
+                yield* awaitBounded(streamToClose.close, releaseTimeoutMs);
               }
               yield* closeScopeQuietly(roomScope, sessionId);
             });
@@ -1283,7 +1628,10 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                 backwardPageBytes: BACKWARD_PAGE_BYTES,
                 adapter,
                 persistence,
-              }).pipe(Effect.provide(makeAuthLayer(sessionId)), Scope.provide(roomScope))
+              }).pipe(
+                Effect.provide(makeAuthLayer(sessionId, isStaleBootOrRoom, () => roomRef)),
+                Scope.provide(roomScope)
+              )
             )
           );
           if (Exit.isFailure(durableStreamExit)) {
@@ -1291,7 +1639,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             return yield* Effect.failCause(durableStreamExit.cause);
           }
           const durableStream = durableStreamExit.value;
-          const refusedAfterStream = refusedSessions.get(sessionId);
+          const refusedAfterStream = activeRefusal(sessionId);
           if (closed || refusedAfterStream) {
             yield* abortJoin(durableStream);
             return yield* Effect.fail(refusedAfterStream ?? new RoostCloudHistoryTransportError());
@@ -1305,7 +1653,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             return yield* Effect.failCause(subscriptionExit.cause);
           }
           const subscription = subscriptionExit.value;
-          const refusedAfterJoin = refusedSessions.get(sessionId);
+          const refusedAfterJoin = activeRefusal(sessionId);
           if (closed || refusedAfterJoin) {
             yield* abortJoin(durableStream);
             return yield* Effect.fail(refusedAfterJoin ?? new RoostCloudHistoryTransportError());
@@ -1321,11 +1669,13 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             localStream,
             history,
             roomScope,
+            closeAbortController,
             stream: durableStream,
             subscription,
             backwardLock,
             reconnectLock,
             readyWaiters,
+            backwardFibers,
             readyGeneration: subscription.health.generation,
             healthFiber: undefined,
             missingStreamProbeFiber: undefined,
@@ -1334,6 +1684,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             activeWaiters: 0,
             lastActivityAtMs: now,
             tailJoinPages,
+            hadStoredCursorAtBoot,
+            everHealthy: false,
             initialReadySettled: false,
             closed: false,
             closeDeferred: undefined,
@@ -1341,12 +1693,19 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           roomRef = room;
           rooms.set(sessionId, room);
 
-          const handleHealth = (health: ExplicitDurableHealth): void => {
-            if (closed || room.closed) return;
-            const refusalStatus = terminalHealthRefusalStatus(health);
-            if (refusalStatus !== undefined) {
-              latchRefusalSync(sessionId, new RoostCloudHistoryRequestError(refusalStatus), room);
-              return;
+          const handleHealth = (health: ExplicitDurableHealth): Error | undefined => {
+            if (closed || room.closed) return undefined;
+            if (isRoomHealthy(health)) {
+              markRoomHealthy(room);
+            }
+            const terminal = classifyTerminalFailure(health.lastError, health.status);
+            if (terminal?.kind === 'refusal') {
+              latchRefusalSync(sessionId, terminal.error, room);
+              return terminal.error;
+            }
+            if (terminal?.kind === 'stale-cache') {
+              resetStaleRoomCacheSync(sessionId, terminal.error, room);
+              return terminal.error;
             }
             if (
               health.lastError &&
@@ -1360,10 +1719,13 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   : new RoostCloudHistoryTransportError();
               failReadyWaiters(room, failure);
             }
+            return undefined;
           };
 
           room.healthFiber = yield* EffectStream.runForEach(subscription.healthChanges, (health) =>
-            Effect.sync(() => handleHealth(health))
+            Effect.sync(() => {
+              handleHealth(health);
+            })
           ).pipe(
             Effect.catchCause(() => Effect.void),
             Effect.forkIn(roomScope)
@@ -1374,14 +1736,14 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             while (
               !closed &&
               !room.closed &&
-              !refusedSessions.has(sessionId) &&
+              activeRefusal(sessionId) === undefined &&
               !subscription.health.streamExists
             ) {
               yield* Effect.sleep(Duration.millis(delayMs));
               if (
                 closed ||
                 room.closed ||
-                refusedSessions.has(sessionId) ||
+                activeRefusal(sessionId) !== undefined ||
                 subscription.health.streamExists
               ) {
                 break;
@@ -1394,10 +1756,12 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             Effect.forkIn(roomScope)
           );
 
-          handleHealth(subscription.health);
-          const refusedNow = refusedSessions.get(sessionId);
+          const initialHealthFailure = handleHealth(subscription.health);
+          const refusedNow = activeRefusal(sessionId);
           if (closed || room.closed || refusedNow) {
-            return yield* Effect.fail(refusedNow ?? new RoostCloudHistoryTransportError());
+            return yield* Effect.fail(
+              refusedNow ?? initialHealthFailure ?? new RoostCloudHistoryTransportError()
+            );
           }
           if (pendingDependenciesDuringBoot || subscription.health.hasPendingDependencies) {
             pendingDependenciesDuringBoot = false;
@@ -1435,7 +1799,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
 
   const awaitHealthReady = (room: RemoteReadRoom): Effect.Effect<'ready', Error> =>
     Effect.suspend(() => {
-      const refused = refusedSessions.get(room.sessionId);
+      const refused = activeRefusal(room.sessionId);
       if (refused) return Effect.fail(refused);
       if (closed || room.closed) return Effect.fail(new RoostCloudHistoryTransportError());
       if (isTargetRoomHealthy(room, room.subscription.health)) {
@@ -1448,7 +1812,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         )
       ).pipe(
         Effect.flatMap(() => {
-          const postRefused = refusedSessions.get(room.sessionId);
+          const postRefused = activeRefusal(room.sessionId);
           if (postRefused) return Effect.fail(postRefused);
           if (closed || room.closed || !isTargetRoomHealthy(room, room.subscription.health)) {
             return Effect.fail(new RoostCloudHistoryTransportError());
@@ -1464,37 +1828,71 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     timeoutMs: number
   ): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
-      const refused = refusedSessions.get(room.sessionId);
+      const refused = activeRefusal(room.sessionId);
       if (refused) return yield* Effect.fail(refused);
       if (closed || room.closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
       if (timeoutMs <= 0) return yield* Effect.fail(new RoostCloudHistoryTransportError());
       const syncOutcome = yield* room.stream.sync.pipe(
         Effect.timeoutOption(Duration.millis(timeoutMs)),
-        Effect.catch((error) => {
-          const existingRefusal = refusedSessions.get(room.sessionId);
-          if (existingRefusal) return Effect.fail(existingRefusal);
-          const classified = normalizeReadFailure(error);
-          const refusal = toRefusalError(classified);
-          if (refusal) {
-            latchRefusalSync(room.sessionId, refusal, room);
-            return Effect.fail(refusal);
-          }
-          return Effect.fail(classified);
-        })
+        Effect.catch((error) => Effect.fail(handleSessionFailure(room.sessionId, error, room)))
       );
-      const postRefused = refusedSessions.get(room.sessionId);
+      const postRefused = activeRefusal(room.sessionId);
       if (postRefused) return yield* Effect.fail(postRefused);
       if (syncOutcome._tag === 'None' || syncOutcome.value.kind !== 'confirmed') {
         return yield* Effect.fail(new RoostCloudHistoryTransportError());
       }
     });
 
+  const runTrackedBackwardEffect = (
+    room: RemoteReadRoom,
+    effect: Effect.Effect<void, Error>
+  ): Effect.Effect<void, Error> =>
+    Effect.gen(function* () {
+      const refused = activeRefusal(room.sessionId);
+      if (refused) return yield* Effect.fail(refused);
+      if (closed || room.closed) {
+        return yield* Effect.fail(new RoostCloudHistoryTransportError());
+      }
+      let selfFiber: Fiber.Fiber<void, Error> | undefined;
+      let finished = false;
+      const fiber = yield* room.backwardLock.withPermit(effect).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            finished = true;
+            if (selfFiber) room.backwardFibers.delete(selfFiber);
+          })
+        ),
+        Effect.forkDetach
+      );
+      selfFiber = fiber;
+      if (closed || room.closed) {
+        if (!finished) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return yield* Effect.fail(
+          activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError()
+        );
+      }
+      if (!finished) room.backwardFibers.add(fiber);
+      const exit = yield* Fiber.await(fiber);
+      if (Exit.isSuccess(exit)) return;
+      if (Cause.hasInterruptsOnly(exit.cause)) {
+        return yield* Effect.fail(
+          activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError()
+        );
+      }
+      return yield* Effect.failCause(exit.cause);
+    });
+
+  const runTrackedBackward = (
+    room: RemoteReadRoom,
+    effect: Effect.Effect<void, Error>
+  ): Promise<void> => runPromise(runTrackedBackwardEffect(room, effect));
+
   const awaitRoomReady = (
     room: RemoteReadRoom,
     timeoutMs: number
   ): Effect.Effect<boolean, unknown> =>
     Effect.gen(function* () {
-      const refused = refusedSessions.get(room.sessionId);
+      const refused = activeRefusal(room.sessionId);
       if (refused) return yield* Effect.fail(refused);
       if (closed || room.closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
 
@@ -1521,7 +1919,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             if (kicked._tag === 'None') {
               return yield* Effect.fail(new RoostCloudHistoryTransportError());
             }
-          } else {
+          } else if (room.initialReadySettled) {
             yield* room.subscription.nudgeRead.pipe(Effect.catchCause(() => Effect.void));
           }
           const waitBudgetMs = remainingMs();
@@ -1540,19 +1938,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                 room.readyWaiters.delete(attemptFailure);
               })
             ),
-            Effect.catch((error) => {
-              const existingRefusal = refusedSessions.get(room.sessionId);
-              if (existingRefusal) return Effect.fail(existingRefusal);
-              const classified = normalizeReadFailure(error);
-              const refusal = toRefusalError(classified);
-              if (refusal) {
-                latchRefusalSync(room.sessionId, refusal, room);
-                return Effect.fail(refusal);
-              }
-              return Effect.fail(classified);
-            })
+            Effect.catch((error) => Effect.fail(handleSessionFailure(room.sessionId, error, room)))
           );
-          const postRefused = refusedSessions.get(room.sessionId);
+          const postRefused = activeRefusal(room.sessionId);
           if (postRefused) return yield* Effect.fail(postRefused);
           if (
             readyOutcome._tag === 'None' ||
@@ -1564,39 +1952,70 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
 
       if (!room.initialReadySettled) {
         yield* waitUntilHealthy();
-        room.initialReadySettled = true;
-        const backState = yield* Effect.tryPromise({
-          try: (signal) =>
-            readBackwardState(room.localStream, room.remoteId, room.streamUrl, signal),
-          catch: normalizeReadFailure,
-        });
-        if (!backState.initialized) {
-          yield* Effect.tryPromise({
-            try: (signal) =>
-              saveBackwardState(
-                room.localStream,
-                room.remoteId,
-                {
-                  version: 1,
-                  streamUrl: room.streamUrl,
-                  initialized: true,
-                  reachedStart: !room.subscription.health.streamExists,
-                  ...(backState.beforeOffset ? { beforeOffset: backState.beforeOffset } : {}),
-                },
-                signal
-              ),
-            catch: normalizeReadFailure,
-          });
-        }
+        markRoomHealthy(room);
+        yield* runTrackedBackwardEffect(
+          room,
+          Effect.gen(function* () {
+            if (room.initialReadySettled) return;
+            const closedFailure = (): Error =>
+              activeRefusal(room.sessionId) ?? new RoostCloudHistoryTransportError();
+            if (closed || room.closed) {
+              return yield* Effect.fail(closedFailure());
+            }
+            const backState = yield* Effect.tryPromise({
+              try: (signal) =>
+                readBackwardState(
+                  room.localStream,
+                  room.remoteId,
+                  room.streamUrl,
+                  combineSignals(signal, room.closeAbortController.signal)
+                ),
+              catch: (error) =>
+                closed || room.closed ? closedFailure() : normalizeReadFailure(error),
+            });
+            if (closed || room.closed) {
+              return yield* Effect.fail(closedFailure());
+            }
+            if (!backState.initialized) {
+              yield* Effect.uninterruptible(
+                Effect.tryPromise({
+                  try: () => {
+                    if (closed || room.closed) throw closedFailure();
+                    return saveBackwardState(
+                      room.localStream,
+                      room.remoteId,
+                      {
+                        version: 1,
+                        streamUrl: room.streamUrl,
+                        initialized: true,
+                        reachedStart: !room.subscription.health.streamExists,
+                        ...(backState.beforeOffset ? { beforeOffset: backState.beforeOffset } : {}),
+                      },
+                      room.closeAbortController.signal
+                    );
+                  },
+                  catch: (error) =>
+                    closed || room.closed ? closedFailure() : normalizeReadFailure(error),
+                })
+              );
+            }
+            if (closed || room.closed) {
+              return yield* Effect.fail(closedFailure());
+            }
+            room.initialReadySettled = true;
+          })
+        );
         return false;
       }
 
       if (!isTargetRoomHealthy(room, room.subscription.health)) {
         yield* waitUntilHealthy();
+        markRoomHealthy(room);
         yield* confirmRoomSynced(room, remainingMs());
         return true;
       }
 
+      markRoomHealthy(room);
       return false;
     });
 
@@ -1609,42 +2028,40 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     ready: room.initialReadySettled && isRoomHealthy(room.subscription.health),
     readBackwardState: () => readBackwardState(room.localStream, room.remoteId, room.streamUrl),
     ensureBackwardSatisfied: (isSatisfied) =>
-      runPromise(
-        room.backwardLock.withPermit(
-          Effect.gen(function* () {
-            for (let step = 0; step < MAX_TAIL_JOIN_PAGES; step += 1) {
-              const refused = refusedSessions.get(room.sessionId);
-              if (refused) return yield* Effect.fail(refused);
-              if (closed || room.closed) {
-                return yield* Effect.fail(new RoostCloudHistoryTransportError());
-              }
-              const done = yield* Effect.tryPromise({
-                try: () => isSatisfied(),
-                catch: normalizeReadFailure,
-              });
-              if (done) break;
-              const result = yield* fetchOneBackwardPage(room, false);
-              if (result.reachedStart) break;
+      runTrackedBackward(
+        room,
+        Effect.gen(function* () {
+          for (let step = 0; step < MAX_TAIL_JOIN_PAGES; step += 1) {
+            const refused = activeRefusal(room.sessionId);
+            if (refused) return yield* Effect.fail(refused);
+            if (closed || room.closed) {
+              return yield* Effect.fail(new RoostCloudHistoryTransportError());
             }
-            yield* drainSameTurnSequenceGaps(room, false);
-          })
-        )
+            const done = yield* Effect.tryPromise({
+              try: () => isSatisfied(),
+              catch: normalizeReadFailure,
+            });
+            if (done) break;
+            const result = yield* fetchOneBackwardPage(room, false);
+            if (result.reachedStart) break;
+          }
+          yield* drainSameTurnSequenceGaps(room, false);
+        })
       ),
     ensureBackfilledToStart: () =>
-      runPromise(
-        room.backwardLock.withPermit(
-          Effect.gen(function* () {
-            for (;;) {
-              const refused = refusedSessions.get(room.sessionId);
-              if (refused) return yield* Effect.fail(refused);
-              if (closed || room.closed) {
-                return yield* Effect.fail(new RoostCloudHistoryTransportError());
-              }
-              const result = yield* fetchOneBackwardPage(room, false);
-              if (result.reachedStart) break;
+      runTrackedBackward(
+        room,
+        Effect.gen(function* () {
+          for (;;) {
+            const refused = activeRefusal(room.sessionId);
+            if (refused) return yield* Effect.fail(refused);
+            if (closed || room.closed) {
+              return yield* Effect.fail(new RoostCloudHistoryTransportError());
             }
-          })
-        )
+            const result = yield* fetchOneBackwardPage(room, false);
+            if (result.reachedStart) break;
+          }
+        })
       ),
   });
 
@@ -1693,7 +2110,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     callOptions?: { readonly timeoutMs?: number; readonly sync?: boolean }
   ): Effect.Effect<A, unknown> =>
     Effect.gen(function* () {
-      const refused = refusedSessions.get(sessionId);
+      const refused = activeRefusal(sessionId);
       if (refused) return yield* Effect.fail(refused);
       if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
 
@@ -1791,7 +2208,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         sessionListeners.set(sessionId, set);
       }
       set.add(listener);
-      if (!refusedSessions.has(sessionId)) {
+      if (activeRefusal(sessionId) === undefined) {
         yield* trackBackground(ensureRoom(sessionId).pipe(Effect.catchCause(() => Effect.void)));
       }
       let active = true;
@@ -1821,8 +2238,13 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   const purgeSession = (sessionId: SessionId): Effect.Effect<void> =>
     Effect.gen(function* () {
       if (closed) return;
+      recentRemoteWrites.delete(sessionId);
       const hasInMemoryState =
-        rooms.has(sessionId) || refusedSessions.has(sessionId) || roomLocks.has(sessionId);
+        rooms.has(sessionId) ||
+        refusedSessions.has(sessionId) ||
+        staleCacheNeedsPurge.has(sessionId) ||
+        staleResetInProgress.has(sessionId) ||
+        roomLocks.has(sessionId);
       if (!hasInMemoryState && !clientLease && !clientAcquiring && !options.acquireClient) {
         const exists = yield* Effect.promise(() => fileExists(resolvedDbPath));
         if (!exists) return;
@@ -1831,17 +2253,24 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           if (closed) return;
           refusedSessions.delete(sessionId);
+          staleResetInProgress.delete(sessionId);
+          for (const dying of [...closingRooms]) {
+            if (dying.sessionId === sessionId) yield* closeRoom(dying);
+          }
           const room = rooms.get(sessionId);
           if (room) yield* closeRoom(room);
           yield* purgeLocalCacheStream(sessionId);
+          staleCacheNeedsPurge.delete(sessionId);
         })
       );
     });
 
   const nudgeOnline: Effect.Effect<void> = Effect.gen(function* () {
     if (closed) return;
+    refusedSessions.clear();
+    staleResetInProgress.clear();
     for (const room of [...rooms.values()]) {
-      if (room.closed || refusedSessions.has(room.sessionId)) continue;
+      if (room.closed) continue;
       const health = room.subscription.health;
       const needsReconnect =
         !health.online ||
@@ -1858,6 +2287,12 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         );
       } else {
         yield* room.subscription.nudgeRead.pipe(Effect.catchCause(() => Effect.void));
+      }
+    }
+    for (const sessionId of [...sessionListeners.keys()]) {
+      const room = rooms.get(sessionId);
+      if (!room || room.closed) {
+        yield* trackBackground(ensureRoom(sessionId).pipe(Effect.catchCause(() => Effect.void)));
       }
     }
   });
@@ -1899,52 +2334,58 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       closeDeferred = done;
       closed = true;
       return Effect.gen(function* () {
+        for (const room of new Set([...rooms.values(), ...closingRooms])) {
+          room.closed = true;
+          room.closeAbortController.abort();
+          failReadyWaiters(room, new RoostCloudHistoryTransportError());
+        }
         const backgrounds = [...backgroundFibers];
         backgroundFibers.clear();
         const sweep = idleSweepFiber;
         idleSweepFiber = undefined;
         sessionListeners.clear();
-        yield* Effect.exit(
-          Effect.forEach(
-            [...backgrounds, ...(sweep ? [sweep] : [])],
-            (fiber) => Fiber.interrupt(fiber),
-            { concurrency: 'unbounded' }
-          ).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-        );
-        if (activeJoinCount > 0) {
-          activeJoinIdle ??= Deferred.makeUnsafe<void>();
-          yield* Effect.exit(
-            Deferred.await(activeJoinIdle).pipe(
-              Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-            )
+        const trackedFibers = [...backgrounds, ...(sweep ? [sweep] : [])];
+        if (trackedFibers.length > 0) {
+          yield* awaitBounded(
+            Effect.forEach(trackedFibers, (fiber) => Fiber.interrupt(fiber), {
+              concurrency: 'unbounded',
+            }),
+            releaseTimeoutMs
           );
         }
+        if (activeJoinCount > 0) {
+          activeJoinIdle ??= Deferred.makeUnsafe<void>();
+          yield* awaitBounded(Deferred.await(activeJoinIdle), releaseTimeoutMs);
+        }
         const roomsToClose = [...new Set([...rooms.values(), ...closingRooms])];
-        yield* Effect.exit(
-          Effect.forEach(roomsToClose, (room) => closeRoom(room), {
-            concurrency: 'unbounded',
-          }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-        );
+        if (roomsToClose.length > 0) {
+          yield* awaitBounded(
+            Effect.forEach(roomsToClose, (room) => closeRoom(room), {
+              concurrency: 'unbounded',
+            }),
+            releaseTimeoutMs
+          );
+        }
         rooms.clear();
+        closingRooms.clear();
         roomLocks.clear();
         refusedSessions.clear();
+        staleCacheNeedsPurge.clear();
+        staleResetInProgress.clear();
+        recentRemoteWrites.clear();
 
         if (clientAcquiring) {
-          yield* Effect.exit(
-            Deferred.await(clientAcquiring).pipe(
-              Effect.exit,
-              Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-            )
-          );
+          yield* awaitBounded(Deferred.await(clientAcquiring).pipe(Effect.exit), releaseTimeoutMs);
         }
         const lease = clientLease;
         clientLease = undefined;
         if (lease) {
-          yield* Effect.exit(
+          yield* awaitBounded(
             Effect.tryPromise({
               try: () => lease.release(),
               catch: () => undefined,
-            }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
+            }),
+            releaseTimeoutMs
           );
         }
       }).pipe(
@@ -1963,6 +2404,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
     withRoom,
     subscribe,
     syncSession,
+    noteRemoteWrite,
+    getRecentRemoteWrite,
     purgeSession,
     nudgeOnline,
     activeRoomCount: () => rooms.size,
@@ -1973,11 +2416,13 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
 /** @deprecated Execution facade for Promise-based `LoroDocumentManager`. Remove once `doc.ts` composes Effect directly. */
 export class RoostRemoteReadSyncLegacy {
   private readonly runtime = ManagedRuntime.make(Layer.empty);
-  private readonly scope = Scope.makeUnsafe();
+  private readonly scope = Scope.makeUnsafe('parallel');
+  private readonly releaseTimeoutMs: number;
   private readonly service: RoostRemoteReadSync;
   private closing: Promise<void> | undefined;
 
   constructor(options: RoostRemoteReadSyncOptions) {
+    this.releaseTimeoutMs = options.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
     this.service = this.runtime.runSync(
       makeRoostRemoteReadSync(options).pipe(Scope.provide(this.scope))
     );
@@ -2012,6 +2457,14 @@ export class RoostRemoteReadSyncLegacy {
     return this.runtime.runPromise(this.service.syncSession(sessionId, options)).catch(() => false);
   }
 
+  noteRemoteWrite(sessionId: SessionId, note: RemoteWriteNote): void {
+    this.service.noteRemoteWrite(sessionId, note);
+  }
+
+  getRecentRemoteWrite(sessionId: SessionId): RecentRemoteWriteRecord | undefined {
+    return this.service.getRecentRemoteWrite(sessionId);
+  }
+
   purgeSession(sessionId: SessionId): void {
     void this.runtime.runPromise(this.service.purgeSession(sessionId)).catch(() => {});
   }
@@ -2030,8 +2483,12 @@ export class RoostRemoteReadSyncLegacy {
       try {
         await this.runtime.runPromise(this.service.close);
       } finally {
-        await this.runtime.runPromise(Scope.close(this.scope, Exit.void)).catch(() => {});
-        await this.runtime.dispose().catch(() => {});
+        await this.runtime
+          .runPromise(awaitBounded(Scope.close(this.scope, Exit.void), this.releaseTimeoutMs))
+          .catch(() => {});
+        await Effect.runPromise(
+          awaitBounded(this.runtime.disposeEffect, this.releaseTimeoutMs)
+        ).catch(() => {});
       }
     })());
   }

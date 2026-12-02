@@ -295,6 +295,13 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+class RoostHistoryPlaneMismatchError extends Error {
+  constructor() {
+    super('Plaintext remote Roost session history requires Loro Streams cloud replica');
+    this.name = 'RoostHistoryPlaneMismatchError';
+  }
+}
+
 function routeRoostHistory(
   owner: SessionHistoryReader,
   cloud: ReturnType<typeof createRoostHistoryReplica>,
@@ -395,10 +402,10 @@ function routeRoostHistory(
     }));
   };
   const refresh = () => {
-    if (disposed || !selection || !active()) return;
+    if (disposed || !selection) return;
     void checkPlane()
       .then((allowed) => {
-        if (allowed) cloud.refresh();
+        if (allowed && active()) cloud.refresh();
       })
       .catch(() => {});
   };
@@ -427,6 +434,7 @@ function routeRoostHistory(
   };
   const read = async <T>(work: (selected: SelectedReader) => T | Promise<T>): Promise<T> => {
     for (;;) {
+      if (selection) await checkPlane();
       const selected = await initialReader();
       try {
         const value = await whileSelected(selected, () => work(selected));
@@ -435,6 +443,10 @@ function routeRoostHistory(
       } catch (error) {
         assertOpen();
         if (selection !== selected) continue;
+        if (error instanceof RoostHistoryPlaneMismatchError) {
+          const allowed = await checkPlane();
+          if (allowed && selection !== selected) continue;
+        }
         throw error;
       }
     }
@@ -2053,9 +2065,7 @@ export function createRoostSessionDataFactoryForMachine(
       const localTransport = async () => {
         const plane = await options.resolvePlane(options.machineId);
         if (plane === 'local') return local;
-        throw new Error(
-          'Plaintext remote Roost session history requires Loro Streams cloud replica'
-        );
+        throw new RoostHistoryPlaneMismatchError();
       };
       return {
         subscribeHistory: async (...args) => {

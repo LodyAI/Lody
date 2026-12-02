@@ -1025,6 +1025,118 @@ describe('createConversationSession backend seam', () => {
     }
   );
 
+  it('reconciles local <-> cloud reads on plane switches even when inactive or before wake refresh runs', async () => {
+    const sessionId = 'plane-switch-inactive' as SessionId;
+    const machineId = 'machine-dual' as MachineId;
+    const workspaceId = 'workspace-dual' as WorkspaceId;
+    const localTurn: SessionEntry = {
+      id: 'local-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:00:00.000Z',
+      items: [{ type: 'text', text: 'from local IPC' }],
+      fileDiff: [],
+      finished: true,
+    };
+    const cloudTurn: SessionEntry = {
+      id: 'cloud-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:01:00.000Z',
+      items: [{ type: 'text', text: 'from cloud Streams' }],
+      fileDiff: [],
+      finished: true,
+    };
+    let plane: 'local' | 'cloud' = 'local';
+    let wake: (() => void) | undefined;
+    let cloudRefreshCount = 0;
+    const factory = createRoostSessionDataFactoryForMachine({
+      accountId: 'synthetic-account',
+      workspaceId,
+      machineId,
+      resolvePlane: async () => plane,
+      active: () => false,
+      subscribeWake: (listener) => {
+        wake = listener;
+        return () => {
+          wake = undefined;
+        };
+      },
+      cloudHistory: () => ({
+        history: {
+          count: async () => 1,
+          readAt: async () => ({ state: 'ready', turn: cloudTurn }),
+          readTurn: async (id) =>
+            id === cloudTurn.id ? { state: 'ready', turn: cloudTurn } : { state: 'missing' },
+          readRange: async () => [{ state: 'ready', turn: cloudTurn }],
+          readDirectory: async () => [],
+          readAll: async () => [cloudTurn],
+          readTurnOutput: async () => [],
+          observe: () => ({
+            initial: Promise.resolve([]),
+            initialPage: Promise.resolve({ rows: [], hasMoreOlder: false, cursor: null }),
+            unsubscribe: () => {},
+          }),
+        },
+        syncStatus: () => ({ phase: 'ready' }),
+        watchSyncStatus: () => () => {},
+        prepareLatestWindow: async () => {},
+        readPublishedSnapshot: async () => [cloudTurn],
+        acceptUserTurn: async () => ({ status: 'accepted', turnId: cloudTurn.id, active: false }),
+        lookupUserTurn: async () => ({ status: 'unobserved' }),
+        replaceTurn: async () => {},
+        respondPermission: async () => false,
+        suspendSync: async () => {},
+        refresh: () => {
+          cloudRefreshCount += 1;
+        },
+        dispose: () => {},
+      }),
+      sendControl: async (request) => {
+        if (request.type !== 'session/history-read') throw new Error('Unexpected local request');
+        return {
+          ok: true,
+          responses: [
+            {
+              type: 'session/history-read_response',
+              sessionId,
+              success: true,
+              result:
+                request.query.kind === 'readTurn'
+                  ? request.query.turnId === localTurn.id
+                    ? { state: 'ready', turn: localTurn }
+                    : { state: 'missing' }
+                  : [localTurn],
+              historyRevision: 1,
+              historyCount: 1,
+            },
+          ],
+        };
+      },
+    });
+    const session = factory({ doc: new LoroDoc(), sessionId, backendKind: 'roost' });
+    try {
+      expect(await session.history.readAll()).toMatchObject([{ id: localTurn.id }]);
+
+      plane = 'cloud';
+      wake?.();
+      expect(await session.history.readAll()).toMatchObject([{ id: cloudTurn.id }]);
+      expect(cloudRefreshCount).toBe(0);
+
+      plane = 'local';
+      expect(await session.history.readTurn(localTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: localTurn.id },
+      });
+
+      plane = 'cloud';
+      expect(await session.history.readTurn(cloudTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: cloudTurn.id },
+      });
+    } finally {
+      session.dispose?.();
+    }
+  });
+
   it.each(['reader', 'view'] as const)(
     'makes the initial %s readable without depending on another owner round trip',
     async (consumer) => {
