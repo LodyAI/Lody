@@ -106,6 +106,7 @@ export const OfficialOAuthAdd: Story = {
     initialEntry: official('linear'),
     access: 'oauth',
     hideDescription: true,
+    advancedCredentials: true,
     authentication: () => <SaveFirstHint />,
   },
 };
@@ -115,6 +116,7 @@ export const OfficialOAuthSaved: Story = {
     initialEntry: official('linear'),
     access: 'oauth',
     hideDescription: true,
+    advancedCredentials: true,
     authentication: () => (
       <McpAuthenticationView
         status={{
@@ -136,6 +138,7 @@ export const OfficialTokenAdd: Story = {
     initialEntry: official('github'),
     access: 'token',
     hideDescription: true,
+    advancedCredentials: true,
     tokenHint:
       'Enter a personal access token as the bearer token to keep it only on this machine, or enter ${GITHUB_PERSONAL_ACCESS_TOKEN} to read it from each machine’s environment.',
   },

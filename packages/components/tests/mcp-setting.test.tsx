@@ -601,6 +601,8 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(github.querySelectorAll('input[type="password"]')).toHaveLength(1);
     expect(githubText).toContain('Work with repositories, issues and pull requests on GitHub.');
     expect(github.querySelector('textarea')).toBeNull();
+    expect(githubText).toContain('Other request headers (advanced)');
+    expect(githubText).not.toContain('Manual credentials');
     await close(github);
 
     const linear = await open('linear');
@@ -609,6 +611,7 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(signIn).toBeGreaterThan(text.indexOf('Server name'));
     expect(signIn).toBeLessThan(text.indexOf('URL'));
     expect(text).not.toContain('Access token');
+    expect(text).toContain('Manual credentials (advanced)');
   } finally {
     await act(async () => root.unmount());
     container.remove();

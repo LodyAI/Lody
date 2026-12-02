@@ -4275,6 +4275,8 @@
   "settings.mcp.form.namePlaceholder": "Workspace files",
   "settings.mcp.form.saving": "Saving…",
   "settings.mcp.form.sectionConnection": "Connection",
+  "settings.mcp.form.advancedHeaders": "Other request headers (advanced)",
+  "settings.mcp.form.advancedCredentials": "Manual credentials (advanced)",
   "settings.mcp.form.sectionAccessToken": "Access token",
   "settings.mcp.form.sectionIdentity": "General",
   "settings.mcp.form.transport": "Transport",

@@ -521,6 +521,7 @@ export function McpSetting() {
               initialEntry={shownEditor.mode === 'edit' ? shownEditor.entry : shownEditor.draft}
               access={shownEditor.access}
               hideDescription={Boolean(shownOfficial)}
+              advancedCredentials={Boolean(shownOfficial)}
               tokenHint={
                 shownOfficial?.credential?.kind === 'bearer'
                   ? t('settings.mcp.official.hint.bearer', {

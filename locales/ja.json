@@ -4274,6 +4274,8 @@
   "settings.mcp.form.namePlaceholder": "ワークスペースファイル",
   "settings.mcp.form.saving": "保存中…",
   "settings.mcp.form.sectionConnection": "接続",
+  "settings.mcp.form.advancedHeaders": "その他のリクエストヘッダー（詳細）",
+  "settings.mcp.form.advancedCredentials": "手動の認証情報（詳細）",
   "settings.mcp.form.sectionAccessToken": "アクセストークン",
   "settings.mcp.form.sectionIdentity": "一般",
   "settings.mcp.form.transport": "トランスポート",

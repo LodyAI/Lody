@@ -189,6 +189,7 @@ export function McpConnectionForm({
   access,
   hideDescription = false,
   tokenHint,
+  advancedCredentials = false,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
   submitting?: boolean;
@@ -208,6 +209,8 @@ export function McpConnectionForm({
   hideDescription?: boolean;
   /** Where the token comes from, shown under the lifted token field. */
   tokenHint?: string;
+  /** The service needs nothing here, so the manual credentials read as optional. */
+  advancedCredentials?: boolean;
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
@@ -362,7 +365,15 @@ export function McpConnectionForm({
                   }
                 />
               </Field>
-              <CollapsibleSection title={t('settings.mcp.authentication.manual')}>
+              <CollapsibleSection
+                title={
+                  !advancedCredentials
+                    ? t('settings.mcp.authentication.manual')
+                    : tokenFirst
+                      ? t('settings.mcp.form.advancedHeaders')
+                      : t('settings.mcp.form.advancedCredentials')
+                }
+              >
                 {tokenFirst ? null : tokenField}
                 <KeyValueEditor
                   label={t('settings.mcp.form.headers')}
