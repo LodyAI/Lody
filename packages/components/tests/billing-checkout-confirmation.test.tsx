@@ -425,4 +425,68 @@ describe('billing checkout return confirmation', () => {
       }
     }
   );
+
+  it('opens Stripe customer_update portal flow for billing details and omits flow for payment method updates', async () => {
+    vi.useRealTimers();
+    const calls: Array<Record<string, unknown>> = [];
+    const portalAction = vi.fn(async (args: Record<string, unknown>) => {
+      calls.push(args);
+      return { url: 'https://billing.stripe.com/session/test' };
+    });
+    const assign = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: 'https://lody.ai',
+        href: 'https://lody.ai/acme/settings/billing',
+        assign,
+      },
+    });
+    try {
+      await renderBilling(
+        {
+          current: overview({
+            billingAccountId: 'ba_1',
+            effectivePlanTier: 'plus',
+            entitlementSource: 'stripe',
+            billingDetailsPortalSupported: true,
+          }),
+        },
+        async () => ({ status: 'none' }),
+        { 'billing:createBillingPortalSession': portalAction }
+      );
+      const billingDetailsButton = Array.from(container!.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Update billing details'
+      );
+      expect(billingDetailsButton).toBeTruthy();
+      await act(async () => {
+        billingDetailsButton!.click();
+      });
+      expect(calls[0]).toEqual({
+        workspaceId: 'workspace-1',
+        flow: 'customer_update',
+        returnUrl: 'https://lody.ai/acme/settings/billing',
+      });
+
+      const paymentMethodButton = Array.from(container!.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Change payment method'
+      );
+      expect(paymentMethodButton).toBeTruthy();
+      await act(async () => {
+        paymentMethodButton!.click();
+      });
+      expect(calls[1]).toEqual({
+        workspaceId: 'workspace-1',
+        returnUrl: 'https://lody.ai/acme/settings/billing',
+      });
+      expect(assign).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });
