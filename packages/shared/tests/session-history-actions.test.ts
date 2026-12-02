@@ -886,11 +886,12 @@ it('allows garbage collection of LoroDocs indexed by historyIdIndex', async () =
   reclaimGlobalMemory(0);
   const baselineLiveDocs = globalMemoryStats().liveDocCount;
   const refs = createIndexedDocs();
-  for (let i = 0; i < 30 && collected < count; i += 1) {
+  for (let i = 0; i < 30; i += 1) {
     gc();
     await new Promise<void>((resolve) => setImmediate(resolve));
+    reclaimGlobalMemory(0);
+    if (collected === count && globalMemoryStats().liveDocCount <= baselineLiveDocs) break;
   }
-  reclaimGlobalMemory(0);
   expect(collected).toBe(count);
   expect(refs.every((ref) => ref.deref() === undefined)).toBe(true);
   expect(globalMemoryStats().liveDocCount).toBeLessThanOrEqual(baselineLiveDocs);
