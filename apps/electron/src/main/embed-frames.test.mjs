@@ -12,7 +12,6 @@ void test('a Today window lets only embed frames load YouTube and X players', ()
     allowsTodayEmbedFrameNavigation(frame('https://platform.twitter.com/embed/Tweet.html?id=1')),
     true
   )
-  // The page itself never navigates there, and nothing else loads in a frame.
   assert.equal(
     allowsTodayEmbedFrameNavigation(frame('https://www.youtube-nocookie.com/embed/x', true)),
     false
@@ -35,7 +34,6 @@ void test('a YouTube player request from the app document names the app as its r
     'ai.lody.desktop'
   )
   assert.equal(sent.Referer, 'https://ai.lody.desktop/')
-  // A referrer the browser already sent (a dev server origin) is kept.
   assert.equal(
     withTodayEmbedReferrer(
       {
@@ -46,7 +44,6 @@ void test('a YouTube player request from the app document names the app as its r
     ).Referer,
     'http://localhost:5173/'
   )
-  // Other requests, including the player's own subresources, are untouched.
   assert.equal(
     withTodayEmbedReferrer(
       { url: 'https://www.youtube-nocookie.com/s/player/base.js', requestHeaders: {} },

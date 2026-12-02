@@ -71,7 +71,6 @@ export function TodayLinkedText(props: { text: string; offset: number; full: str
         onClick={(event) => {
           event.preventDefault();
           if (event.shiftKey || event.altKey) return;
-          // A tap opens the link instead of editing the row.
           event.stopPropagation();
           openTodayLink(link.href);
         }}

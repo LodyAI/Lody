@@ -248,7 +248,6 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   textDone: { color: colors.secondaryLabel, textDecorationLine: 'line-through' },
-  // The text column: the node's text (static or the editor), then any embed under it.
   body: { flex: 1, minWidth: 0 },
   text: {
     flex: 1,
@@ -795,7 +794,6 @@ const TodayRow = memo(function TodayRow(props: {
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
   const nodeText = node?.text;
-  // A node that is only a YouTube or X address shows the video or post under its text (desktop).
   const embed = useMemo(
     () => (mobile || title || !nodeText ? null : todayEmbedFor(nodeText)),
     [mobile, title, nodeText]
