@@ -94,6 +94,62 @@ describe('user message sender identity', () => {
     localStorage.clear();
   });
 
+  it('renders Markdown and clickable URLs in user message bubbles', async () => {
+    const text = [
+      'Read **bold text** and `src/file.ts`.',
+      '',
+      '- first item',
+      '- second item with [docs](https://docs.example.com) and https://example.org/path.',
+      'Issue #482 needs a fix.',
+    ].join(String.fromCharCode(10));
+    const mentionStart = text.indexOf('#482');
+    const markdownMessage = {
+      ...message,
+      items: [
+        {
+          type: 'text',
+          text,
+          spans: [
+            {
+              start: mentionStart,
+              end: mentionStart + '#482'.length,
+              kind: 'issue',
+              label: '#482',
+              target: '482',
+            },
+          ],
+        },
+      ],
+    } as unknown as SessionHistoryParsed;
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          JotaiProvider,
+          null,
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: markdownMessage,
+              sessionId,
+              user,
+              showSenderIdentity: true,
+            })
+          )
+        )
+      );
+    });
+
+    const bubble = container?.querySelector('[data-user-message-bubble]');
+    expect(bubble?.querySelector('strong')?.textContent).toBe('bold text');
+    expect(bubble?.querySelector('code')?.textContent).toBe('src/file.ts');
+    expect(bubble?.querySelectorAll('li')).toHaveLength(2);
+    expect(bubble?.querySelectorAll('a[href^="https://"]')).toHaveLength(2);
+    expect(bubble?.textContent).toContain('#482');
+    expect(bubble?.textContent).not.toContain(String.fromCharCode(0xe000));
+  });
+
   it('opens the desktop sender card from the avatar', async () => {
     const trigger = container?.querySelector<HTMLButtonElement>(
       'button[aria-label="View profile for Maya Chen"]'
