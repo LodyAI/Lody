@@ -763,10 +763,12 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           return {
             overflows: updatedBucketOverflowsPreview(bucket.items),
             nodes: EMPTY_TREE_NODES,
-            // A folded bucket still says whether anything inside needs the user.
-            collapsedActivity: summarizeSidebarGroupActivity(
-              withSessionSendStates(bucket.items, (item) => item.id, sendStates)
-            ),
+            collapsedActivity:
+              bucket.key === 'all' || bucket.key === 'focus'
+                ? summarizeSidebarGroupActivity(
+                    withSessionSendStates(bucket.items, (item) => item.id, sendStates)
+                  )
+                : null,
           };
         }
         return {

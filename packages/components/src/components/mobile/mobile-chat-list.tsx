@@ -1881,13 +1881,6 @@ export function MobileChatList({
         <>
           {heading}
           <span {...stylex.props(statusStyles.count)}>{items.length}</span>
-          {!expanded && items.some((item) => item.hasUnreadMessages) ? (
-            <span
-              role="img"
-              aria-label={t('sessions.unreadMessages', 'Unread messages')}
-              {...stylex.props(statusStyles.unreadDot)}
-            />
-          ) : null}
         </>
       ) : (
         heading
@@ -2107,15 +2100,6 @@ const statusStyles = stylex.create({
     marginInlineStart: space[1.5],
     fontWeight: 400,
     fontVariantNumeric: 'tabular-nums',
-  },
-  unreadDot: {
-    display: 'inline-block',
-    width: 6,
-    height: 6,
-    marginInlineStart: space[1.5],
-    borderRadius: radius.full,
-    backgroundColor: colors.accent,
-    verticalAlign: 'middle',
   },
   dropHeader: {
     backgroundColor: colors.selectedFill,
