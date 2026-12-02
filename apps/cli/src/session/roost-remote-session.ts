@@ -1,0 +1,694 @@
+import {
+  RoostCloudHistoryTransportError,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  buildReplayPromptFromHistory,
+  resolveLatestSessionGoalFromHistory,
+  type SessionHistoryInput,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import {
+  applyRoostPermissionResponses,
+  collectPendingPermissionRequestIds,
+  createRoostDirectoryRow,
+  createRoostSessionData,
+  historyQueryRow,
+  normalizeRoostSessionEntry,
+  parseRoostPermissionResponse,
+  projectRoostEntry,
+  readSessionHistoryMetadata,
+  selectTranscriptHistoryPositions,
+  selectTurnOutput,
+  type HistoryQueryRow,
+  type RoostPermissionResponseRecord,
+  type SessionDataChangeListener,
+  type SessionDirectoryRow,
+  type SessionEntry,
+  type SessionHistoryDirectoryPage,
+  type SessionHistoryReader,
+  type SessionTurn,
+  type SessionTurnRead,
+} from '@lody/shared/session-data';
+import {
+  toApplicationJson,
+  type NodeLodyHistory,
+  type VisibleMessageEntry,
+  type VisiblePrimaryPage,
+} from '@loro-dev/roost/lody-history';
+import type { SessionDocument } from '@/lib/loro/doc';
+import {
+  createRoostSessionBackendFactory,
+  type RoostSessionBackendServices,
+} from './roost-session-backend';
+import type { SessionBackend, SessionBackendFactory } from './session-backend';
+import type {
+  RoostRemoteReadRoomHandle,
+  RoostRemoteReadSyncLegacy,
+} from './roost-remote-read-sync';
+
+const PAGE_SIZE = 40;
+const HEX_32 = /^[0-9a-f]{32}$/;
+
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
+const unhex = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'hex'));
+const clone = <T>(value: T): T => structuredClone(value);
+
+const queryRow = (entry: SessionHistoryInput, visibility = false): HistoryQueryRow =>
+  historyQueryRow(
+    entry,
+    {
+      field: (value, key) =>
+        value && typeof value === 'object' ? Reflect.get(value, key) : undefined,
+      scalar: (value) => value,
+      length: (value) => (Array.isArray(value) ? value.length : 0),
+      at: (value, index) => (value as unknown[])[index],
+    },
+    visibility
+  );
+
+async function filterLatestVisibleEntries(
+  history: NodeLodyHistory,
+  items: readonly VisibleMessageEntry[]
+): Promise<VisibleMessageEntry[]> {
+  const businessIds = [...new Set(items.map((item) => item.primary.businessId))];
+  if (businessIds.length === 0) return [];
+  const latestByBusinessId = new Map<string, Uint8Array>();
+  for (let offset = 0; offset < businessIds.length; offset += 256) {
+    const batch = await history.readVisiblePrimaryTurnIdsByBusinessIds(
+      businessIds.slice(offset, offset + 256)
+    );
+    for (const [businessId, turnIds] of batch) {
+      const latest = turnIds.at(-1);
+      if (latest) latestByBusinessId.set(businessId, latest);
+    }
+  }
+  return items.filter((item) => {
+    const latest = latestByBusinessId.get(item.primary.businessId);
+    return latest !== undefined && hex(latest) === hex(item.primary.turnId);
+  });
+}
+
+async function projectVisibleEntries(
+  history: NodeLodyHistory,
+  visible: readonly VisibleMessageEntry[]
+): Promise<SessionEntry[]> {
+  const permissionCache = new Map<string, Promise<RoostPermissionResponseRecord[]>>();
+  const loadResponses = (requestId: string): Promise<RoostPermissionResponseRecord[]> => {
+    let pending = permissionCache.get(requestId);
+    if (!pending) {
+      pending = history.listPermissionResponses(requestId).then((messages) => {
+        const parsed: RoostPermissionResponseRecord[] = [];
+        for (const msg of messages) {
+          const recordItem = parseRoostPermissionResponse(
+            requestId,
+            toApplicationJson(msg.content),
+            msg.sealed
+          );
+          if (recordItem) parsed.push(recordItem);
+        }
+        return parsed;
+      });
+      permissionCache.set(requestId, pending);
+    }
+    return pending;
+  };
+
+  const entries: SessionEntry[] = [];
+  for (const item of visible) {
+    const primaryContent = toApplicationJson(item.primary.content);
+    const stateContents = item.states.map((state) => toApplicationJson(state.content));
+    let projected = projectRoostEntry(
+      primaryContent,
+      hex(item.primary.turnId),
+      stateContents,
+      undefined,
+      { businessId: item.primary.businessId, strictState: false }
+    );
+    const pendingRequestIds = collectPendingPermissionRequestIds(projected);
+    if (pendingRequestIds.length > 0) {
+      const responses = (
+        await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
+      ).flat();
+      if (responses.length > 0) {
+        projected = applyRoostPermissionResponses(projected, responses);
+      }
+    }
+    entries.push(normalizeRoostSessionEntry(item.primary.businessId, projected));
+  }
+  return entries;
+}
+
+async function decodeCursor(history: NodeLodyHistory, cursor: string): Promise<Uint8Array> {
+  if (HEX_32.test(cursor)) return unhex(cursor);
+  if (cursor.startsWith('id:')) {
+    const businessId = cursor.slice(3);
+    if (businessId) {
+      const found = await history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
+      const turnId = found.get(businessId)?.at(-1);
+      if (turnId) return turnId;
+    }
+  }
+  throw new Error('Roost history page cursor is stale or unknown');
+}
+
+async function toDirectoryPage(
+  handle: RoostRemoteReadRoomHandle,
+  page: VisiblePrimaryPage,
+  forward?: { readonly hasPreviousCursor: boolean }
+): Promise<SessionHistoryDirectoryPage> {
+  const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries);
+  const projected = await projectVisibleEntries(handle.history, latestEntries);
+  const rows: SessionDirectoryRow[] = projected.map((entry, idx) =>
+    createRoostDirectoryRow(
+      undefined,
+      entry,
+      latestEntries[idx] ? hex(latestEntries[idx]!.primary.turnId) : undefined
+    )
+  );
+  if (forward) {
+    const olderCursor =
+      forward.hasPreviousCursor && page.oldestTurnId ? hex(page.oldestTurnId) : null;
+    const forwardCursor = page.hasMore && page.newestTurnId ? hex(page.newestTurnId) : null;
+    return {
+      rows,
+      hasMoreOlder: olderCursor !== null,
+      cursor: olderCursor,
+      hasMoreNewer: forwardCursor !== null,
+      forwardCursor,
+    };
+  }
+  const back = await handle.readBackwardState();
+  const moreBehind = page.hasMore || !(back.reachedStart || !handle.ready);
+  const cursor = page.oldestTurnId && moreBehind ? hex(page.oldestTurnId) : null;
+  return {
+    rows,
+    hasMoreOlder: cursor !== null,
+    cursor,
+  };
+}
+
+export type RoostRemoteReadSyncSource =
+  | (() => RoostRemoteReadSyncLegacy | undefined)
+  | {
+      readonly getSync: () => RoostRemoteReadSyncLegacy | undefined;
+      readonly subscribe: (sessionId: SessionId, listener: SessionDataChangeListener) => () => void;
+    };
+
+/**
+ * Hybrid Stage 1 daemon services for remote-owned plaintext Roost sessions:
+ * - Reads + live `observe()` run against a local read-only `roost-node` partial
+ *   replica synced over Loro Streams (`RoostRemoteReadSyncLegacy`).
+ * - Writes lazily delegate to the executing machine over Machine RPC so offline
+ *   owners never block read-only inspection, MCP, automations, or export.
+ */
+export function createRoostRemoteReadSessionServices(
+  doc: SessionDocument,
+  syncSource: RoostRemoteReadSyncSource,
+  writeFallbackFactory: SessionBackendFactory,
+  meta?: Pick<SessionMeta, 'historyBackend'> | null
+): RoostSessionBackendServices {
+  const getSync = typeof syncSource === 'function' ? syncSource : syncSource.getSync;
+  const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
+  const sessionId = doc.sessionId;
+  const readTimeoutMs = doc.transientRemoteSyncTimeoutMs;
+  let disposed = false;
+  let writeBackendPromise: Promise<SessionBackend> | undefined;
+  let resolvedWriteBackend: SessionBackend | undefined;
+  const activeUnsubscribes = new Set<() => void>();
+
+  const requireSync = (): RoostRemoteReadSyncLegacy => {
+    if (disposed) throw new Error('Remote Roost history reader is disposed');
+    const sync = getSync();
+    if (!sync) throw new RoostCloudHistoryTransportError();
+    return sync;
+  };
+
+  const withRoom = <A>(
+    fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
+    options?: { readonly timeoutMs?: number; readonly sync?: boolean }
+  ): Promise<A> => {
+    const sync = requireSync();
+    const timeoutMs = options?.timeoutMs ?? readTimeoutMs;
+    return sync.withRoom(sessionId, fn, {
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(options?.sync !== undefined ? { sync: options.sync } : {}),
+    });
+  };
+
+  const getWriteBackend = async (): Promise<SessionBackend> => {
+    if (disposed) throw new Error('Remote Roost history writer is disposed');
+    if (resolvedWriteBackend) return resolvedWriteBackend;
+    if (!writeBackendPromise) {
+      writeBackendPromise = Promise.resolve()
+        .then(() => writeFallbackFactory(doc, meta))
+        .then((backend) => {
+          if (disposed) {
+            void Promise.resolve(backend.dispose?.()).catch(() => {});
+            throw new Error('Remote Roost history writer is disposed');
+          }
+          resolvedWriteBackend = backend;
+          return backend;
+        })
+        .catch((error) => {
+          writeBackendPromise = undefined;
+          throw error;
+        });
+    }
+    return await writeBackendPromise;
+  };
+
+  const readPublishedSnapshot = async (): Promise<SessionEntry[]> =>
+    await withRoom(async (handle) => {
+      await handle.ensureBackfilledToStart();
+      await handle.history.catchUpIndex();
+      const visible = await filterLatestVisibleEntries(
+        handle.history,
+        await handle.history.readVisiblePrimaries()
+      );
+      return await projectVisibleEntries(handle.history, visible);
+    });
+
+  const sliceSnapshot = async (from: number, to: number) => {
+    const all = await readPublishedSnapshot();
+    const lo = Math.max(0, Math.min(from, all.length));
+    const hi = Math.max(lo, Math.min(to, all.length));
+    return { lo, slice: all.slice(lo, hi) };
+  };
+
+  const readLatestDirectoryPage = async (limit: number): Promise<SessionHistoryDirectoryPage> => {
+    const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
+    return await withRoom(async (handle) => {
+      if (handle.ready) {
+        await handle.ensureBackwardSatisfied(
+          async () => (await handle.history.countVisiblePrimaries(bounded)) >= bounded
+        );
+      }
+      await handle.history.catchUpIndex();
+      const page = await handle.history.readVisiblePrimaryPage({ latest: true, limit: bounded });
+      return await toDirectoryPage(handle, page);
+    });
+  };
+
+  const readOlderDirectoryPage = async (
+    cursor: string,
+    limit: number
+  ): Promise<SessionHistoryDirectoryPage> => {
+    const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
+    return await withRoom(async (handle) => {
+      const before = await decodeCursor(handle.history, cursor);
+      if (handle.ready) {
+        await handle.ensureBackwardSatisfied(
+          async () =>
+            (await handle.history.readVisiblePrimaryPage({ before, limit: bounded })).entries
+              .length >= bounded
+        );
+      }
+      await handle.history.catchUpIndex();
+      const page = await handle.history.readVisiblePrimaryPage({ before, limit: bounded });
+      return await toDirectoryPage(handle, page);
+    });
+  };
+
+  const readOldestDirectoryPage = async (limit: number): Promise<SessionHistoryDirectoryPage> => {
+    const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
+    return await withRoom(async (handle) => {
+      await handle.ensureBackfilledToStart();
+      await handle.history.catchUpIndex();
+      const page = await handle.history.readVisiblePrimaryPage({ oldest: true, limit: bounded });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: false });
+    });
+  };
+
+  const readNewerDirectoryPage = async (
+    cursor: string,
+    limit: number
+  ): Promise<SessionHistoryDirectoryPage> => {
+    const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
+    return await withRoom(async (handle) => {
+      const after = await decodeCursor(handle.history, cursor);
+      await handle.history.catchUpIndex();
+      const page = await handle.history.readVisiblePrimaryPage({ after, limit: bounded });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: true });
+    });
+  };
+
+  const readTurn = async (turnId: string): Promise<SessionTurnRead> =>
+    await withRoom(async (handle) => {
+      await handle.history.catchUpIndex();
+      let visible = await handle.history.readVisibleByBusinessId(turnId);
+      if (visible.length === 0 && handle.ready) {
+        await handle.ensureBackwardSatisfied(
+          async () => (await handle.history.readVisibleByBusinessId(turnId)).length > 0
+        );
+        await handle.history.catchUpIndex();
+        visible = await handle.history.readVisibleByBusinessId(turnId);
+        if (visible.length === 0 && !(await handle.readBackwardState()).reachedStart) {
+          await handle.ensureBackfilledToStart();
+          await handle.history.catchUpIndex();
+          visible = await handle.history.readVisibleByBusinessId(turnId);
+        }
+      }
+      const entry = visible.at(-1);
+      if (!entry) return { state: 'missing' as const };
+      const [projected] = await projectVisibleEntries(handle.history, [entry]);
+      return projected
+        ? { state: 'ready' as const, turn: clone(projected) as SessionTurn }
+        : { state: 'missing' as const };
+    });
+
+  const readTurns = async (turnIds: readonly string[]): Promise<readonly SessionTurnRead[]> => {
+    if (turnIds.length === 0) return [];
+    return await withRoom(async (handle) => {
+      await handle.history.catchUpIndex();
+      const loadIdsMap = async (ids: readonly string[]) => {
+        const map = new Map<string, readonly Uint8Array[]>();
+        for (let offset = 0; offset < ids.length; offset += 256) {
+          const found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds(
+            ids.slice(offset, offset + 256)
+          );
+          for (const [businessId, list] of found) map.set(businessId, list);
+        }
+        return map;
+      };
+      const idsMap = await loadIdsMap(turnIds);
+      let missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+      if (missingIds.length > 0 && handle.ready) {
+        await handle.ensureBackwardSatisfied(async () => {
+          const found = await loadIdsMap(missingIds);
+          return missingIds.every((id) => (found.get(id)?.length ?? 0) > 0);
+        });
+        await handle.history.catchUpIndex();
+        for (const [businessId, list] of await loadIdsMap(missingIds)) {
+          idsMap.set(businessId, list);
+        }
+        missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+        if (missingIds.length > 0 && !(await handle.readBackwardState()).reachedStart) {
+          await handle.ensureBackfilledToStart();
+          await handle.history.catchUpIndex();
+          for (const [businessId, list] of await loadIdsMap(missingIds)) {
+            idsMap.set(businessId, list);
+          }
+        }
+      }
+      const physicalIds = turnIds
+        .map((id) => idsMap.get(id)?.at(-1))
+        .filter((id): id is Uint8Array => id !== undefined);
+      const primaries = physicalIds.length
+        ? await handle.history.readVisibleMessagesByTurnIds(physicalIds)
+        : [];
+      const visibleEntries: VisibleMessageEntry[] = await Promise.all(
+        primaries.map(async (primary) => ({
+          primary,
+          states: await handle.history.listStateSegments(primary.turnId),
+        }))
+      );
+      const byId = new Map(
+        (await projectVisibleEntries(handle.history, visibleEntries)).map((entry) => [
+          entry.id,
+          entry,
+        ])
+      );
+      return turnIds.map((id) => {
+        const entry = byId.get(id);
+        return entry
+          ? { state: 'ready' as const, turn: clone(entry) as SessionTurn }
+          : { state: 'missing' as const };
+      });
+    });
+  };
+
+  const compareTurnOrder = async (
+    leftTurnId: string,
+    rightTurnId: string
+  ): Promise<number | null> =>
+    await withRoom(async (handle) => {
+      await handle.history.catchUpIndex();
+      let found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+        leftTurnId,
+        rightTurnId,
+      ]);
+      const hasBoth = () =>
+        Boolean(found.get(leftTurnId)?.length && found.get(rightTurnId)?.length);
+      if (!hasBoth() && handle.ready) {
+        await handle.ensureBackwardSatisfied(async () => {
+          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+            leftTurnId,
+            rightTurnId,
+          ]);
+          return hasBoth();
+        });
+        await handle.history.catchUpIndex();
+        found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+          leftTurnId,
+          rightTurnId,
+        ]);
+        if (!hasBoth() && !(await handle.readBackwardState()).reachedStart) {
+          await handle.ensureBackfilledToStart();
+          await handle.history.catchUpIndex();
+          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+            leftTurnId,
+            rightTurnId,
+          ]);
+        }
+      }
+      const left = found.get(leftTurnId)?.at(-1);
+      const right = found.get(rightTurnId)?.at(-1);
+      if (!left || !right) return null;
+      const len = Math.min(left.length, right.length);
+      for (let i = 0; i < len; i += 1) {
+        if (left[i] !== right[i]) return left[i]! - right[i]!;
+      }
+      return left.length - right.length;
+    });
+
+  const history: SessionHistoryReader = {
+    readMetadata: async () => {
+      const all = await readPublishedSnapshot();
+      return readSessionHistoryMetadata({
+        readDirectory: () => all.map((entry, idx) => createRoostDirectoryRow(idx, entry)),
+      });
+    },
+    count: async () =>
+      await withRoom(async (handle) => {
+        await handle.ensureBackfilledToStart();
+        await handle.history.catchUpIndex();
+        return (
+          await filterLatestVisibleEntries(
+            handle.history,
+            await handle.history.readVisiblePrimaries()
+          )
+        ).length;
+      }),
+    readAt: async (position) => {
+      const entry = (await readPublishedSnapshot())[position];
+      return entry ? { state: 'ready', turn: clone(entry) as SessionTurn } : { state: 'missing' };
+    },
+    readTurn,
+    readTurns,
+    readRange: async (from, to) =>
+      (await sliceSnapshot(from, to)).slice.map((entry) => ({
+        state: 'ready' as const,
+        turn: clone(entry) as SessionTurn,
+      })),
+    readDirectory: async (from, to) => {
+      const { lo, slice } = await sliceSnapshot(from, to);
+      return slice.map((entry, offset) => createRoostDirectoryRow(lo + offset, entry));
+    },
+    readLatestDirectoryPage,
+    readOlderDirectoryPage,
+    readOldestDirectoryPage,
+    readNewerDirectoryPage,
+    compareTurnOrder,
+    readAll: readPublishedSnapshot,
+    readTurnOutput: async (userTurnId) =>
+      await withRoom(async (handle) => {
+        await handle.history.catchUpIndex();
+        let found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+        if (!found && handle.ready) {
+          await handle.ensureBackwardSatisfied(
+            async () => (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0
+          );
+          await handle.history.catchUpIndex();
+          found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+          if (!found && !(await handle.readBackwardState()).reachedStart) {
+            await handle.ensureBackfilledToStart();
+            await handle.history.catchUpIndex();
+          }
+        }
+        const visible = await filterLatestVisibleEntries(
+          handle.history,
+          await handle.history.readVisiblePrimaries()
+        );
+        const entries = await projectVisibleEntries(handle.history, visible);
+        const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
+        return selectTurnOutput(
+          entries.length,
+          userTurnId,
+          (index) => rows[index]?.scalars,
+          (index) => (entries[index] ? clone(entries[index]!) : undefined)
+        );
+      }),
+    observe(listener) {
+      if (disposed) {
+        const initial = Promise.reject(new Error('Remote Roost history reader is disposed'));
+        void initial.catch(() => {});
+        return {
+          initial,
+          unsubscribe: () => {},
+        };
+      }
+      let unsubscribeSync: (() => void) | undefined;
+      if (subscribeSource) {
+        unsubscribeSync = subscribeSource(sessionId, listener);
+      } else {
+        const sync = getSync();
+        if (!sync) {
+          const initial = Promise.reject(new RoostCloudHistoryTransportError());
+          void initial.catch(() => {});
+          return {
+            initial,
+            unsubscribe: () => {},
+          };
+        }
+        unsubscribeSync = sync.subscribe(sessionId, listener);
+      }
+      let active = true;
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        activeUnsubscribes.delete(cleanup);
+        unsubscribeSync?.();
+      };
+      activeUnsubscribes.add(cleanup);
+      const initialPage = readLatestDirectoryPage(PAGE_SIZE);
+      const initial = initialPage.then((page) => page.rows.map((row) => clone(row)));
+      void initialPage.catch(() => {});
+      void initial.catch(() => {});
+      return {
+        initial,
+        initialPage,
+        unsubscribe: cleanup,
+      };
+    },
+  };
+
+  const unsupported = async (): Promise<never> => {
+    throw new Error('Agent execution requires the session history owner');
+  };
+
+  const readAllInputs = async (): Promise<SessionHistoryInput[]> =>
+    (await readPublishedSnapshot()) as unknown as SessionHistoryInput[];
+
+  return {
+    disableAutoRead: true,
+    readHistoryEntry: async (turnId) => {
+      const read = await readTurn(turnId);
+      if (read.state === 'ready') return read.turn as unknown as SessionHistoryInput;
+      if (read.state === 'missing') return undefined;
+      throw new Error('Remote Roost history entry is unavailable');
+    },
+    readLatestGoal: async () => resolveLatestSessionGoalFromHistory(await readAllInputs()),
+    readHistoryTranscript: async ({ limit, reverse }) => {
+      const entries = await readAllInputs();
+      const rows = entries.map((entry) => queryRow(entry, true));
+      const selected = selectTranscriptHistoryPositions(rows, { limit, reverse });
+      return {
+        total: selected.total,
+        positions: selected.positions,
+        entries: selected.positions.map((position) => entries[position]!),
+      };
+    },
+    readHistoryQuery: async (options) =>
+      (await readAllInputs())
+        .slice(options?.from ?? 0, options?.to)
+        .map((entry) => queryRow(entry, options?.transcriptVisibility)),
+    readHistorySelection: async (select, options) => {
+      const entries = await readAllInputs();
+      return select(entries.map((entry) => queryRow(entry, options?.transcriptVisibility))).map(
+        (position) => {
+          const entry = entries[position];
+          if (!Number.isSafeInteger(position) || !entry) {
+            throw new Error('Invalid history selection');
+          }
+          return entry;
+        }
+      );
+    },
+    foldHistory: async <T>(
+      create: () => T,
+      visit: (state: T, entry: SessionHistoryInput) => void
+    ) => {
+      const state = create();
+      for (const entry of await readAllInputs()) visit(state, entry);
+      return state;
+    },
+    readHistoryReplay: async (excludeTurnId) =>
+      buildReplayPromptFromHistory({ history: await readAllInputs(), excludeTurnId }),
+    waitUntilSynced: async (options) => {
+      const sync = getSync();
+      if (!sync) return false;
+      return await sync.syncSession(sessionId, options);
+    },
+    sessionData: createRoostSessionData({
+      sessionId,
+      history,
+      commands: {
+        applyHistoryAction: async (action) =>
+          await (await getWriteBackend()).applyHistoryAction(action),
+        appendTurn: async (entry) =>
+          await (
+            await getWriteBackend()
+          ).appendHistoryTurn(entry as unknown as SessionHistoryInput),
+        replaceTurn: async () => {
+          throw new Error('Remote Roost turn replacement requires the session history owner');
+        },
+        respondPermission: async (requestId, outcome, options) =>
+          await (await getWriteBackend()).respondPermission(requestId, outcome, options),
+        applyHistoryImport: async (input) =>
+          await (await getWriteBackend()).applyHistoryImport(input),
+        replaceEditableTail: async () => ({ status: 'rejected', reason: { code: 'unsupported' } }),
+      },
+      snapshots: {
+        capture: async () => {
+          throw new Error('Fork snapshots require the session history owner');
+        },
+        copyFrom: async () => {
+          throw new Error('Fork history copy requires the session history owner');
+        },
+      },
+    }),
+    agentWrites: {
+      setTurnField: unsupported,
+      openAssistantTurn: unsupported,
+      applyAgentBatch: unsupported,
+      markTurnSeen: () => {
+        throw new Error('Auto-read belongs to the history owner');
+      },
+    },
+    setPlan: unsupported,
+    dispose: async () => {
+      disposed = true;
+      for (const unsub of [...activeUnsubscribes]) unsub();
+      activeUnsubscribes.clear();
+      const writeBackend =
+        resolvedWriteBackend ?? (await writeBackendPromise?.catch(() => undefined));
+      resolvedWriteBackend = undefined;
+      writeBackendPromise = undefined;
+      await writeBackend?.dispose?.();
+    },
+  };
+}
+
+/**
+ * Daemon composition factory for remote-owned plaintext Roost sessions:
+ * local read-only partial replica over Streams for reads + live `observe()`,
+ * lazy owner Machine RPC fallback for Stage 1 writes.
+ */
+export function createDaemonRemoteRoostSessionHistoryFactory(
+  syncSource: RoostRemoteReadSyncSource,
+  writeFallbackFactory: SessionBackendFactory
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory((doc, meta) =>
+    createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta)
+  );
+}

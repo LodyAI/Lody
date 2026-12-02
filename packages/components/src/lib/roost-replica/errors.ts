@@ -129,19 +129,6 @@ export function normalizeReplicaFailure(error: unknown): Error {
   return new RoostCloudHistoryTransportError();
 }
 
-export function canReadRoostHistoryFromOwnerAfter(error: unknown): boolean {
-  const status = extractHttpStatus(error);
-  if (status !== undefined) return !isTerminalRefusalStatus(status);
-  return (
-    error instanceof DurableFailure ||
-    error instanceof RoostCloudHistoryTransportError ||
-    (error instanceof StoreError && error.code === 'closed') ||
-    (error instanceof DOMException &&
-      (error.name === 'QuotaExceededError' || error.name === 'InvalidStateError')) ||
-    (error instanceof Error && error.name === 'TimeoutError')
-  );
-}
-
 export type ChannelErrorPayload = {
   readonly error?: string;
   readonly httpStatus?: number;

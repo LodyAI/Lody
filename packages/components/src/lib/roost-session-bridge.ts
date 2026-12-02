@@ -56,10 +56,7 @@ import { compareTurnOrderByScan } from './session-send-delivery';
 import type { ConversationSessionDataFactory } from './conversation-view/create-conversation-session';
 import type { SessionSnapshotService } from '@lody/shared/session-data';
 import { SessionHistoryChangesSchema } from '@lody/shared';
-import {
-  canReadRoostHistoryFromOwnerAfter,
-  type createRoostHistoryReplica,
-} from './roost-history-replica';
+import type { createRoostHistoryReplica } from './roost-history-replica';
 
 type HistoryReadResponse = Extract<
   LocalSessionControlResponse,
@@ -92,7 +89,6 @@ type RoostHistoryTransport = {
 
 type RoostHistoryObservationOptions = {
   readonly cloudHistory?: (sessionId: SessionId) => ReturnType<typeof createRoostHistoryReplica>;
-  readonly onCloudHistoryRoute?: (active: boolean) => void;
   readonly onHistorySync?: (state: RoostHistorySyncState) => void;
   readonly cacheNamespace?: string;
   readonly pollIntervalMs?: number;
@@ -121,11 +117,6 @@ export type RemoteRoostSessionBridgeOptions = RoostHistoryObservationOptions & {
     sessionId: SessionId,
     query: SessionHistoryReadQuery
   ) => Promise<SessionHistoryRpcReadResponse>;
-  readonly subscribeHistory?: (
-    machineId: MachineId,
-    sessionId: SessionId,
-    ...args: Parameters<SubscribeHistory>
-  ) => ReturnType<SubscribeHistory>;
   readonly requestHistoryWrite: (args: {
     readonly machineId: MachineId;
     readonly sessionId: SessionId;
@@ -308,8 +299,7 @@ function routeRoostHistory(
   owner: SessionHistoryReader,
   cloud: ReturnType<typeof createRoostHistoryReplica>,
   allowCloud: () => Promise<boolean>,
-  admitOwnerRead: () => Promise<unknown>,
-  { active = () => true, onCloudHistoryRoute, onHistorySync }: RoostHistoryObservationOptions
+  { active = () => true, onHistorySync }: RoostHistoryObservationOptions
 ) {
   type SelectedReader = {
     readonly reader: SessionHistoryReader;
@@ -321,26 +311,15 @@ function routeRoostHistory(
     selection?: SelectedReader;
     observation?: SessionObservation;
   };
-  type OwnerAdmission = {
-    readonly result: Promise<void>;
-    readonly resumeStreams: () => void;
-    readonly cancel: () => void;
-  };
 
   let selection: SelectedReader | undefined;
   let selectionNumber = 0;
   let opening: Promise<SelectedReader> | undefined;
   let planeCheck: Promise<boolean> | undefined;
-  let streamProbe: Promise<void> | undefined;
-  let ownerAdmission: OwnerAdmission | undefined;
-  let retry: ReturnType<typeof setTimeout> | undefined;
-  let failures = 0;
   let disposed = false;
   let cloudAllowed = false;
-  let pendingReads = 0;
   let lastStatus: RoostHistorySyncState | undefined;
   const observers = new Set<Observer>();
-  const hasReaders = () => observers.size > 0 || pendingReads > 0;
   const closeError = () => new DOMException('Roost session bridge is disposed', 'AbortError');
 
   const assertOpen = () => {
@@ -382,7 +361,6 @@ function routeRoostHistory(
     };
     selection = selected;
     previous?.invalidated.abort();
-    onCloudHistoryRoute?.(reader === cloud.history);
     emitStatus();
     if (previous) {
       for (const observer of observers) {
@@ -392,60 +370,19 @@ function routeRoostHistory(
       }
     }
   };
-  const clearRetry = () => {
-    if (retry) clearTimeout(retry);
-    retry = undefined;
-  };
-  const scheduleRetry = () => {
-    if (retry || disposed || !cloudAllowed || !hasReaders() || !active()) return;
-    failures++;
-    retry = setTimeout(
-      () => {
-        retry = undefined;
-        if (hasReaders() && active()) void probeStreams();
-      },
-      Math.min(30_000, 500 * 2 ** Math.min(failures, 6))
-    );
-  };
-  const settleStreams = () => {
-    clearRetry();
-    failures = 0;
-    const pending = ownerAdmission;
-    ownerAdmission = undefined;
-    select(cloud.history);
-    emitStatus();
-    pending?.resumeStreams();
-  };
   const checkPlane = () =>
     (planeCheck ??= (async () => {
       const allowed = await allowCloud();
       assertOpen();
       if (cloudAllowed !== allowed) {
         cloudAllowed = allowed;
-        clearRetry();
-        failures = 0;
-        const pending = ownerAdmission;
-        ownerAdmission = undefined;
         if (selection) select(allowed ? cloud.history : owner);
-        pending?.resumeStreams();
       }
       emitStatus();
       return allowed;
     })().finally(() => {
       planeCheck = undefined;
     }));
-  const probeStreams = () =>
-    (streamProbe ??= (async () => {
-      if (!(await checkPlane()) || cloud.syncStatus().phase === 'refused') return;
-      await cloud.prepareLatestWindow();
-      if (await checkPlane()) settleStreams();
-    })()
-      .catch(() => {
-        if (cloud.syncStatus().phase !== 'refused') scheduleRetry();
-      })
-      .finally(() => {
-        streamProbe = undefined;
-      }));
   const initialReader = () => {
     assertOpen();
     if (selection) return Promise.resolve(selection);
@@ -457,42 +394,8 @@ function routeRoostHistory(
       opening = undefined;
     }));
   };
-  const recoverOwner = () => {
-    if (ownerAdmission) return ownerAdmission.result;
-    if (disposed || selection?.reader !== cloud.history || !cloudAllowed) return Promise.resolve();
-    if (cloud.syncStatus().phase === 'refused') return Promise.resolve();
-
-    const selected = selection;
-    const result = createDeferred<void>();
-    const admission: OwnerAdmission = {
-      result: result.promise,
-      resumeStreams: () => result.resolve(),
-      cancel: () => result.reject(closeError()),
-    };
-    ownerAdmission = admission;
-    void admitOwnerRead().then(
-      () => {
-        if (ownerAdmission !== admission || selection !== selected) return;
-        ownerAdmission = undefined;
-        select(owner);
-        result.resolve();
-      },
-      (error) => {
-        if (ownerAdmission !== admission) return;
-        ownerAdmission = undefined;
-        result.reject(error);
-        scheduleRetry();
-      }
-    );
-    if (!retry) void probeStreams();
-    return result.promise;
-  };
   const refresh = () => {
     if (disposed || !selection || !active()) return;
-    if (selection.reader === owner || ownerAdmission) {
-      if (!retry) void probeStreams();
-      return;
-    }
     void checkPlane()
       .then((allowed) => {
         if (allowed) cloud.refresh();
@@ -501,22 +404,7 @@ function routeRoostHistory(
   };
   const unsubscribeStatus = cloud.watchSyncStatus(() => {
     if (disposed || !cloudAllowed) return;
-    const { phase } = cloud.syncStatus();
-    if (
-      phase === 'refused' ||
-      (phase === 'ready' && (selection?.reader === owner || ownerAdmission !== undefined))
-    ) {
-      settleStreams();
-    } else {
-      emitStatus();
-    }
-    if (
-      selection?.reader === cloud.history &&
-      observers.size &&
-      active() &&
-      cloud.ownerReadAllowed()
-    )
-      void recoverOwner().catch(() => {});
+    emitStatus();
   });
   const sourceChanged = Symbol('Roost history source changed');
   const whileSelected = async <T>(
@@ -537,10 +425,7 @@ function routeRoostHistory(
       signal.removeEventListener('abort', invalidate);
     }
   };
-  const readSelected = async <T>(
-    work: (selected: SelectedReader) => T | Promise<T>
-  ): Promise<T> => {
-    let retriedStreams = false;
+  const read = async <T>(work: (selected: SelectedReader) => T | Promise<T>): Promise<T> => {
     for (;;) {
       const selected = await initialReader();
       try {
@@ -550,33 +435,8 @@ function routeRoostHistory(
       } catch (error) {
         assertOpen();
         if (selection !== selected) continue;
-        if (selected.reader === cloud.history && canReadRoostHistoryFromOwnerAfter(error)) {
-          await whileSelected(selected, recoverOwner);
-          if (selection === selected && !retriedStreams) {
-            retriedStreams = true;
-            continue;
-          }
-        } else if (
-          selected.reader === owner &&
-          error instanceof SessionHistoryRequestError &&
-          error.failure.source === 'transport'
-        ) {
-          if (streamProbe) await whileSelected(selected, () => streamProbe!);
-          else if (cloudAllowed) await whileSelected(selected, probeStreams);
-        }
-        assertOpen();
-        if (selection === selected) throw error;
+        throw error;
       }
-    }
-  };
-  const read = async <T>(work: (selected: SelectedReader) => T | Promise<T>): Promise<T> => {
-    pendingReads++;
-    try {
-      if (selection?.reader === owner && cloudAllowed && !retry && active()) void probeStreams();
-      return await readSelected(work);
-    } finally {
-      pendingReads--;
-      if (!hasReaders()) clearRetry();
     }
   };
   const pageWithSource = (
@@ -668,7 +528,6 @@ function routeRoostHistory(
         unsubscribe() {
           observers.delete(observer);
           observer.observation?.unsubscribe();
-          if (!hasReaders()) clearRetry();
         },
       };
     },
@@ -680,19 +539,13 @@ function routeRoostHistory(
         reader === cloud.history ? cloud.readPublishedSnapshot() : readOwner()
       ),
     usingCloud: () => selection?.reader === cloud.history,
-    resolveCloudWrite: async (writeOptions?: { readonly allowWriteBlocked?: boolean }) => {
+    resolveCloudWrite: async () => {
       assertOpen();
       const allowed = await checkPlane();
       if (!allowed) return undefined;
       const syncStatus = cloud.syncStatus();
       if (syncStatus.phase === 'refused') {
         throw new RoostCloudHistoryRequestError(syncStatus.httpStatus ?? 403);
-      }
-      if (selection && selection.reader !== cloud.history) {
-        if (!writeOptions?.allowWriteBlocked && syncStatus.writeBlocked) {
-          throw new RoostCloudHistoryRequestError(syncStatus.httpStatus ?? 403);
-        }
-        return undefined;
       }
       if (!selection) select(cloud.history);
       return cloud;
@@ -701,10 +554,7 @@ function routeRoostHistory(
     dispose() {
       disposed = true;
       selection?.invalidated.abort();
-      ownerAdmission?.cancel();
-      ownerAdmission = undefined;
       unsubscribeStatus();
-      clearRetry();
       for (const observer of observers) observer.observation?.unsubscribe();
       observers.clear();
       cloud.dispose();
@@ -1873,15 +1723,7 @@ const createRoostSessionDataFactoryFromTransport =
         };
       },
     };
-    const routed =
-      cloudHistory &&
-      routeRoostHistory(
-        history,
-        cloudHistory,
-        allowCloud,
-        () => transport.readHistory({ kind: 'count' }),
-        options
-      );
+    const routed = cloudHistory && routeRoostHistory(history, cloudHistory, allowCloud, options);
     const unsubscribeWake = options.subscribeWake?.(() => {
       if (routed) routed.refresh();
       if (routed?.usingCloud()) return;
@@ -1914,6 +1756,11 @@ const createRoostSessionDataFactoryFromTransport =
         await write('append', { entry: turn });
       },
       replaceTurn: async (turnId: string, turn: SessionTurn): Promise<void> => {
+        const cloud = await routed?.resolveCloudWrite();
+        if (cloud) {
+          await cloud.replaceTurn(turnId, turn);
+          return;
+        }
         await write('replace', { turnId, entry: turn });
       },
       respondPermission: async (
@@ -1921,16 +1768,9 @@ const createRoostSessionDataFactoryFromTransport =
         outcome: PermissionOutcome,
         commandOptions?: { readonly turnId?: string }
       ): Promise<boolean> => {
-        if (routed) {
-          const cloud = await routed.resolveCloudWrite();
-          if (cloud) {
-            const handled = await cloud.respondPermission(requestId, outcome, commandOptions);
-            if (handled) return true;
-            if (commandOptions?.turnId) {
-              const present = await cloud.history.readTurn(commandOptions.turnId);
-              if (present.state === 'ready') return false;
-            }
-          }
+        const cloud = await routed?.resolveCloudWrite();
+        if (cloud) {
+          return await cloud.respondPermission(requestId, outcome, commandOptions);
         }
         return Boolean(
           await write('respond_permission', {
@@ -2002,7 +1842,7 @@ const createRoostSessionDataFactoryFromTransport =
         accept: (entry) => acceptOnCloudOrOwner(entry, 'accept_input'),
         acceptAndDispatch: (entry) => acceptOnCloudOrOwner(entry, 'accept_input_and_dispatch'),
         lookup: async (entry) => {
-          const cloud = await routed?.resolveCloudWrite({ allowWriteBlocked: true });
+          const cloud = await routed?.resolveCloudWrite();
           if (cloud) return cloud.lookupUserTurn(entry);
           return validateInputAcceptance(
             await readHistory({ kind: 'inputAcceptance', entry }),
@@ -2135,10 +1975,6 @@ function remoteHistoryTransport(
   sessionId: SessionId
 ): RoostHistoryTransport {
   return {
-    ...(options.subscribeHistory && {
-      subscribeHistory: (...args) =>
-        options.subscribeHistory!(options.machineId, sessionId, ...args),
-    }),
     readHistory: async (query) => {
       const response = await options.requestHistoryRead(options.machineId, sessionId, query);
       if (response.sessionId !== sessionId) {
@@ -2196,36 +2032,40 @@ export function createRemoteRoostSessionDataFactory(
     (sessionId) => remoteHistoryTransport(options, sessionId),
     (sessionId) => historyCacheScope(options, sessionId),
     options.machineId,
-    options
+    options,
+    async () => false
   );
 }
 
-/** Keep the owner fixed while resolving its current local/cloud transport per operation. */
+/**
+ * Keep the owner fixed while switching between Electron local IPC (`local`)
+ * and the browser Loro Streams Roost replica (`cloud`). Plaintext remote
+ * sessions never fall back to machine RPC.
+ */
 export function createRoostSessionDataFactoryForMachine(
-  options: LocalRoostSessionBridgeOptions &
-    RemoteRoostSessionBridgeOptions & {
-      readonly resolvePlane: (machineId: MachineId) => Promise<'local' | 'cloud'>;
-    }
+  options: LocalRoostSessionBridgeOptions & {
+    readonly resolvePlane: (machineId: MachineId) => Promise<'local' | 'cloud'>;
+  }
 ): ConversationSessionDataFactory {
   return createRoostSessionDataFactoryFromTransport(
     (sessionId) => {
       const local = localHistoryTransport(options, sessionId);
-      const remote = remoteHistoryTransport(options, sessionId);
-      const transport = async () => {
+      const localTransport = async () => {
         const plane = await options.resolvePlane(options.machineId);
         if (plane === 'local') return local;
-        if (plane === 'cloud') return remote;
-        throw new Error('Roost history target transport is unresolved');
+        throw new Error(
+          'Plaintext remote Roost session history requires Loro Streams cloud replica'
+        );
       };
       return {
         subscribeHistory: async (...args) => {
-          const subscribe = (await transport()).subscribeHistory;
+          const subscribe = (await localTransport()).subscribeHistory;
           if (!subscribe) throw new Error('History subscription unavailable for this transport');
           await subscribe(...args);
         },
-        readHistory: async (query) => (await transport()).readHistory(query),
+        readHistory: async (query) => (await localTransport()).readHistory(query),
         writeHistory: async (operation, payload) =>
-          (await transport()).writeHistory(operation, payload),
+          (await localTransport()).writeHistory(operation, payload),
       };
     },
     (sessionId) => historyCacheScope(options, sessionId),

@@ -108,6 +108,15 @@ A notification failure cannot replay Agent execution.
   `any-owner-v1`, `purge-stream-v1`) on `{workspaceId}:sh:{sessionId}` sharing the workspace
   Streams token and WebSocket multiplexer (`NO_ECHO`, `ACK.prev_offset`), with SQLite cursor
   persistence, idle room eviction, and bounded full-replica hole repair.
+- `roost-remote-read-sync.ts` — workspace-scoped Native Effect read-only partial replica sync
+  for remote-owned plaintext Roost sessions over `makeDurableStream` (`tail-join`,
+  `allowMissingStream: true`, on-demand backward paging, same-turn sequence-gap backfill, LRU
+  room cap, idle sweep, terminal 401/403/410 cache purge) in an isolated disposable SQLite cache
+  (`roost-remote-cache.sqlite3`, stream ID `lody-remote-session:{workspaceId}:{sessionId}`) so
+  remote partial cursors never collide with owned full replicas.
+- `roost-remote-session.ts` — hybrid Stage 1 daemon backend for remote-owned plaintext Roost
+  sessions: routes all reads and live `observe()` through `RoostRemoteReadSync` (working even
+  when the executing machine is offline) while lazily delegating writes to owner Machine RPC.
 - `roost-content-patches.ts` preserves an existing text node through a verified
   tail-item split; `roost-message-state.ts` preserves an unchanged large patch
   when its array position changes. Both stage and compare the exact final JSON
@@ -125,9 +134,9 @@ A notification failure cannot replay Agent execution.
 - `session-history-owner.ts` — native Effect readiness barrier for history RPC; waits
   for this session's owner/backend metadata and releases its observer on every exit.
 - `roost-rpc-session.ts` — Cloud CLI history services backed by owner RPC;
-  `lib/command-runtime.ts` supplies the same composition for standalone commands and,
-  through `routeRemoteOwnedSessionHistory`, for Sessions the cloud daemon touches on
-  other machines.
+  `lib/command-runtime.ts` supplies this composition for standalone commands, Stage 1
+  encrypted daemon remote sessions, and the lazy write fallback inside
+  `roost-remote-session.ts` for plaintext daemon remote sessions.
 - `turn-history-gate.ts` — ordering barrier for RPC fast-path turns. Created in
   message-handler's `beginConversationTurn`, stored/disposed via `SessionTransientStore` turn
   state; it creates the assistant entry when it opens.
