@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineId, WorkspaceId } from '@lody/shared';
+import { NativeEngineDiagnosticsSchema } from '@lody/cloud-api/native-engine-diagnostics';
 import {
   BUG_REPORT_CLIENT_LOG_FILE_NAME,
   collectBugReportLogs,
@@ -184,7 +185,9 @@ describe('submitBugReportFromMachine client log', () => {
       const body = await submitAndCaptureBody(undefined);
       expect(body.logFileNames).toContain('native-engine.json');
       const section = body.logContent!.split('===== native-engine.json =====\n')[1]!;
-      expect(JSON.parse(section.split('\n=====')[0]!)).toMatchObject({
+      const parsed = NativeEngineDiagnosticsSchema.parse(JSON.parse(section.split('\n=====')[0]!));
+      expect(parsed).toMatchObject({
+        version: 1,
         switch: { workspaceMeta: false, encrypted: false, source: 'remote' },
       });
     } finally {

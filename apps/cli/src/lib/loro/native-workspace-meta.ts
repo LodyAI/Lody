@@ -117,17 +117,18 @@ export async function usesNativeWorkspaceMetaFor(
 }
 
 /**
- * The bug report's native engine section: the switch this process runs with,
- * engine and namespace state from the connection it already holds (never a new
- * host), lifecycle counts and the host's hardening records. Counts, times,
- * states and opaque IDs only.
+ * The bug report's native engine section for `workspaceId`: the switch this
+ * process runs with, engine and workspace state from the connection it already
+ * holds (never a new host), lifecycle counts and the host's hardening records.
+ * The same v1 shape encrypted workspaces attach (`@lody/cloud-api`).
  */
-export async function nativeEngineBugReportPart() {
+export async function nativeEngineBugReportPart(workspaceId: string) {
   const dataDir = nativeRepoDataDir(getCliPlatformKind());
   const connection = await existingNativeRepoConnection(dataDir)?.catch(() => undefined);
   const diagnostics = await collectNativeEngineDiagnostics({
     switch: nativeEngineSwitchFromEnv(process.env),
     dataDir,
+    workspaceId,
     ...(connection ? { client: connection.client } : {}),
   });
   return {

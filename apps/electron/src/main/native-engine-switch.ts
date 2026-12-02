@@ -8,6 +8,8 @@ import {
   writeNativeEngineSetting,
   type NativeEngineSwitch
 } from '@lody/shared/node/native-engine-switch'
+import { collectNativeEngineDiagnostics } from '@lody/shared/node/native-diagnostics'
+import { existingNativeRepoConnection, nativeRepoDataDir } from '@lody/shared/node/native-repo'
 import type { NativeEngineSwitchView } from '@lody/shared/electron-ipc'
 import { isLocalPlatform, mainPlatformKind } from './platform'
 
@@ -69,4 +71,19 @@ export function recordNativeEngineRemote(disabled: boolean): NativeEngineSwitchV
   const cached = readNativeEngineSwitchState(statePath()).remote
   if (cached?.disabled !== disabled) writeNativeEngineRemote(statePath(), disabled)
   return nativeEngineSwitchView()
+}
+
+/**
+ * Native engine diagnostics for one workspace's bug report: counts, minutes ago
+ * and states from the connection main already holds; never starts a host.
+ */
+export async function collectDesktopNativeDiagnostics(workspaceId: string) {
+  const dataDir = nativeRepoDataDir(isLocalPlatform() ? 'local' : 'cloud')
+  const connection = await existingNativeRepoConnection(dataDir)?.catch(() => undefined)
+  return collectNativeEngineDiagnostics({
+    switch: initNativeEngineSwitch(),
+    dataDir,
+    workspaceId,
+    ...(connection ? { client: connection.client } : {})
+  })
 }

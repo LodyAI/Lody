@@ -4,10 +4,10 @@ import type { RepoClient } from '@loro-dev/loro-repo-client';
 import type { NativeEngineSwitch } from './native-engine-switch';
 
 /**
- * Native engine diagnostics for bug reports. Everything here is a count, a time,
- * a state or an opaque ID (a workspace ID names a namespace). Never add key
- * material, plaintext, tokens, URLs, paths, room or writer IDs, or free-text
- * errors, which can carry any of those.
+ * Native engine diagnostics for bug reports, including encrypted workspaces'.
+ * Everything here is a count, whole minutes ago, an enumerated state or a short
+ * code, for the reported workspace only. Never add IDs, absolute times, key
+ * material, plaintext, tokens, URLs, paths or free-text errors.
  */
 export type NativeEventKind =
   | 'hostLaunch'
@@ -38,15 +38,23 @@ export function recordNativeNamespace(
   namespaces.set(namespace, { liveTransport });
 }
 
+/** Whole minutes from `then` to `now`; absolute times never leave the device. */
+const minutesAgo = (now: number, then: number) => Math.max(0, Math.round((now - then) / 60_000));
+const CODE = /^[a-z0-9_.:-]+$/i;
+const code = (value: unknown, max: number) =>
+  typeof value === 'string' && value.length <= max && CODE.test(value) ? value : undefined;
+
+/** `@lody/cloud-api`'s `NativeEngineDiagnostics` v1, which the server validates strictly. */
 export interface NativeEngineDiagnostics {
-  readonly collectedAt: number;
+  readonly version: 1;
   readonly switch: NativeEngineSwitch;
   readonly engine?: { version: string; build: string; protocolVersion: number };
-  readonly connection?: string;
-  readonly events: Record<string, { count: number; recent: number[] }>;
-  readonly namespaces: Array<{
-    namespace: string;
-    liveTransport: string;
+  readonly connection?: 'connected' | 'reconnecting' | 'closed';
+  readonly events: Partial<Record<NativeEventKind, { count: number; minutesAgo: number[] }>>;
+  /** The reported workspace only, without its ID. */
+  readonly workspace: {
+    attached: boolean;
+    liveTransport?: 'sse' | 'engine-default' | 'none';
     remotes: Array<{
       health: string;
       pendingOutbox: number;
@@ -57,100 +65,137 @@ export interface NativeEngineDiagnostics {
       blockedSeal: number;
       openFailures: number;
     }>;
-    error?: string;
+    statusUnavailable?: true;
+  };
+  readonly hostLog: Array<{
+    minutesAgo: number | null;
+    event: string | null;
+    closedDescriptors: number | null;
+    hardening?: {
+      coreDumpsDisabled?: boolean;
+      dumpableCleared?: boolean;
+      platform?: string;
+      limitations?: string[];
+    };
   }>;
-  readonly hostLog: Array<Record<string, unknown>>;
 }
 
-const HARDENING_FIELDS = ['coreDumpsDisabled', 'dumpableCleared', 'platform', 'limitations'];
-
-/** The host's start records, reduced to the fields `runNativeRepoHost` documents as safe. */
-async function readHostLog(dataDir: string) {
+/** The host's start records, reduced to short codes, counts and minutes ago. */
+async function readHostLog(dataDir: string, now: number) {
   const raw = await readFile(join(dataDir, 'host.log'), 'utf8').catch(() => '');
   return raw
     .split('\n')
     .filter(Boolean)
     .slice(-HOST_LOG_LINES)
-    .flatMap((line) => {
+    .flatMap((line): NativeEngineDiagnostics['hostLog'] => {
+      let entry: Record<string, unknown>;
       try {
-        const entry = JSON.parse(line) as Record<string, unknown>;
-        const hardening = entry.hardening as Record<string, unknown> | undefined;
-        return [
-          {
-            at: typeof entry.at === 'string' || typeof entry.at === 'number' ? entry.at : null,
-            event: typeof entry.event === 'string' ? entry.event : null,
-            closedDescriptors:
-              typeof entry.closedDescriptors === 'number' ? entry.closedDescriptors : null,
-            ...(hardening && typeof hardening === 'object'
-              ? {
-                  hardening: Object.fromEntries(
-                    HARDENING_FIELDS.filter((key) => key in hardening).map((key) => [
-                      key,
-                      hardening[key],
-                    ])
-                  ),
-                }
-              : {}),
-          },
-        ];
+        entry = JSON.parse(line) as Record<string, unknown>;
       } catch {
         return [];
       }
+      const at = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+      const hardening = entry.hardening as Record<string, unknown> | undefined;
+      const platform = hardening && code(hardening.platform, 16);
+      return [
+        {
+          minutesAgo: Number.isFinite(at) ? minutesAgo(now, at) : null,
+          event: code(entry.event, 32) ?? null,
+          closedDescriptors:
+            Number.isSafeInteger(entry.closedDescriptors) &&
+            (entry.closedDescriptors as number) >= 0
+              ? (entry.closedDescriptors as number)
+              : null,
+          ...(hardening && typeof hardening === 'object'
+            ? {
+                hardening: {
+                  ...(typeof hardening.coreDumpsDisabled === 'boolean'
+                    ? { coreDumpsDisabled: hardening.coreDumpsDisabled }
+                    : {}),
+                  ...(typeof hardening.dumpableCleared === 'boolean'
+                    ? { dumpableCleared: hardening.dumpableCleared }
+                    : {}),
+                  ...(platform ? { platform } : {}),
+                  ...(Array.isArray(hardening.limitations)
+                    ? {
+                        limitations: hardening.limitations
+                          .flatMap((item) => code(item, 64) ?? [])
+                          .slice(0, 8),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        },
+      ];
     });
 }
 
 export async function collectNativeEngineDiagnostics(input: {
   switch: NativeEngineSwitch;
   dataDir: string;
+  /** The reported workspace; other namespaces on this device are left out. */
+  workspaceId: string;
   /** The connection this process already holds; diagnostics never start a host. */
   client?: RepoClient;
   now?: number;
 }): Promise<NativeEngineDiagnostics> {
-  const { client } = input;
-  const engine = client
-    ? await client.engineInfo().then(
-        (info) => ({
-          version: info.version,
-          build: info.build,
-          protocolVersion: info.protocolVersion,
-        }),
-        () => undefined
-      )
-    : undefined;
-  const opened = await Promise.all(
-    [...namespaces].map(async ([namespace, { liveTransport }]) => {
-      if (!client) return { namespace, liveTransport, remotes: [] };
-      try {
-        const statuses = await client.getRemoteStatus(namespace);
-        return {
-          namespace,
-          liveTransport,
-          remotes: statuses.map((status) => ({
-            health: status.health,
-            pendingOutbox: status.pendingOutbox,
-            unsealedOutbox: status.unsealedOutbox,
-            sealedOutbox: status.sealedOutbox,
-            blockedRooms: status.blockedRooms.length,
-            blockedOpen: status.blockedRooms.filter((room) => room.direction === 'open').length,
-            blockedSeal: status.blockedRooms.filter((room) => room.direction === 'seal').length,
-            openFailures: status.blockedRooms.reduce((sum, room) => sum + room.openFailures, 0),
-          })),
-        };
-      } catch {
-        return { namespace, liveTransport, remotes: [], error: 'status_unavailable' };
-      }
-    })
-  );
+  const { client, workspaceId } = input;
+  const now = input.now ?? Date.now();
+  const info = client ? await client.engineInfo().catch(() => undefined) : undefined;
+  const engineVersion = info && code(info.version, 64);
+  const engineBuild = info && code(info.build, 64);
+  const opened = namespaces.get(workspaceId);
+  let workspace: NativeEngineDiagnostics['workspace'] = {
+    attached: !!opened,
+    ...(opened ? { liveTransport: opened.liveTransport } : {}),
+    remotes: [],
+  };
+  if (opened && client) {
+    try {
+      const statuses = await client.getRemoteStatus(workspaceId);
+      workspace = {
+        ...workspace,
+        remotes: statuses.slice(0, 8).map((status) => ({
+          health: status.health,
+          pendingOutbox: status.pendingOutbox,
+          unsealedOutbox: status.unsealedOutbox,
+          sealedOutbox: status.sealedOutbox,
+          blockedRooms: status.blockedRooms.length,
+          blockedOpen: status.blockedRooms.filter((room) => room.direction === 'open').length,
+          blockedSeal: status.blockedRooms.filter((room) => room.direction === 'seal').length,
+          openFailures: status.blockedRooms.reduce((sum, room) => sum + room.openFailures, 0),
+        })),
+      };
+    } catch {
+      workspace = { ...workspace, statusUnavailable: true };
+    }
+  }
   return {
-    collectedAt: input.now ?? Date.now(),
-    switch: input.switch,
-    ...(engine ? { engine } : {}),
+    version: 1,
+    switch: {
+      workspaceMeta: input.switch.workspaceMeta,
+      encrypted: input.switch.encrypted,
+      source: input.switch.source,
+    },
+    ...(engineVersion && engineBuild && info
+      ? {
+          engine: {
+            version: engineVersion,
+            build: engineBuild,
+            protocolVersion: info.protocolVersion,
+          },
+        }
+      : {}),
     ...(client ? { connection: client.connectionState } : {}),
     events: Object.fromEntries(
-      [...events].map(([kind, entry]) => [kind, { count: entry.count, recent: [...entry.recent] }])
+      [...events].map(([kind, entry]) => [
+        kind,
+        { count: entry.count, minutesAgo: entry.recent.map((at) => minutesAgo(now, at)) },
+      ])
     ),
-    namespaces: opened,
-    hostLog: await readHostLog(input.dataDir),
+    workspace,
+    hostLog: await readHostLog(input.dataDir, now),
   };
 }
 
