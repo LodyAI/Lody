@@ -2483,7 +2483,10 @@ export class SessionExecutionService {
       return await rejectAndPromote('unsupported');
     }
     if (steerCapability.configPolicy === 'active') {
-      const mismatch = agentClient.findSteerConfigMismatch(options.inputConfig);
+      const mismatch = agentClient.findSteerConfigMismatch(
+        options.inputConfig,
+        runtime.invocation?.inputConfig
+      );
       if (mismatch) {
         return await rejectAndPromote(
           'unsupported',
@@ -2720,6 +2723,21 @@ export class SessionExecutionService {
 
         // The provider has accepted this steer and may execute tools before
         // history/finalization catches up. Switch causal identity first.
+        const previousInputConfig = runtime.invocation?.inputConfig;
+        const effectiveSteerInputConfig: SessionTurnInputConfig = {
+          ...options.inputConfig,
+          ...(options.inputConfig.modelId === undefined &&
+          previousInputConfig?.modelId !== undefined
+            ? { modelId: previousInputConfig.modelId }
+            : {}),
+          ...(options.inputConfig.modeId === undefined && previousInputConfig?.modeId !== undefined
+            ? { modeId: previousInputConfig.modeId }
+            : {}),
+          ...(options.inputConfig.configOptionValues === undefined &&
+          previousInputConfig?.configOptionValues !== undefined
+            ? { configOptionValues: previousInputConfig.configOptionValues }
+            : {}),
+        };
         const switchInvocation = () => {
           runtime.notificationOutcome = undefined;
           // A steered input carries no verified principal of its own here.
@@ -2728,7 +2746,7 @@ export class SessionExecutionService {
           runtime.invocation = {
             sourceTurnId: options.userTurnId,
             requesterUserId: options.userId,
-            inputConfig: options.inputConfig,
+            inputConfig: effectiveSteerInputConfig,
           };
         };
         if (runtime.inboxOwner?.input && this.operationInbox) {
@@ -2745,7 +2763,7 @@ export class SessionExecutionService {
                 },
                 options.userTurnId
               ) ?? 'task',
-            config: options.inputConfig,
+            config: effectiveSteerInputConfig,
           };
           try {
             await runtime.inboxOwner!.adopt(next, switchInvocation);

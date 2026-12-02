@@ -90,6 +90,8 @@ import {
   isAcpThoughtLevelConfigOption,
   isAcpPlanModeConfigOption,
   isSessionHistoryDelivered,
+  isSessionHistoryStatusAwaitingStart,
+  resolveSessionHistoryStatus,
   type AcpConfigOptionValue,
   type MessageContent,
   type SessionHistoryParsed,
@@ -166,6 +168,7 @@ import {
   Circle,
   Clock3,
   Copy,
+  CornerDownRight,
   CornerLeftUp,
   FileText,
   Globe,
@@ -883,6 +886,9 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[1],
     color: themeColors.mutedForeground,
+  },
+  queuedBubbleFrame: {
+    opacity: 0.78,
   },
   userRowEnd: {
     display: 'flex',
@@ -1919,6 +1925,44 @@ type LiveTurnContextValue = {
 };
 
 const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
+
+export function collectQueuedBehindActiveAssistantIds(
+  items: readonly ChatStreamItem[]
+): ReadonlySet<string> {
+  const queued = new Set<string>();
+  let hasUnfinishedAssistant = false;
+  for (const item of items) {
+    if (item.type === 'placeholder') {
+      if (item.row.role === 'assistant') {
+        hasUnfinishedAssistant = item.row.finished !== true && typeof item.row.endedAt !== 'number';
+      }
+      continue;
+    }
+    if (item.type !== 'message') continue;
+    const { message } = item;
+    if (message.role === 'assistant') {
+      hasUnfinishedAssistant = message.finished !== true && typeof message.endedAt !== 'number';
+      continue;
+    }
+    if (message.role !== 'user' || !hasUnfinishedAssistant) continue;
+    if (message.inputConfig?._lodyDeliveryKind === 'steer') continue;
+    if (isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(message))) {
+      queued.add(message.id);
+    }
+  }
+  return queued;
+}
+
+const isTrailingAwaitingUserRow = (row: ChatVirtualRow | undefined): boolean => {
+  if (row?.type !== 'standard' || row.item.type !== 'message') return false;
+  const { message } = row.item;
+  if (message.role !== 'user') return false;
+  if (message.inputConfig?._lodyDeliveryKind === 'steer') return false;
+  const status = resolveSessionHistoryStatus(message);
+  return status === 'pending_apply' || isSessionHistoryStatusAwaitingStart(status);
+};
 
 /** Callers that do not track live sync report no live window. */
 const NOT_LIVE: HistoryLiveWindow = { sync: 'syncing', since: null };
@@ -3157,12 +3201,30 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const queuedBehindActiveTurnKey = useMemo(() => {
+      const ids = collectQueuedBehindActiveAssistantIds(items);
+      return ids.size === 0 ? '' : [...ids].join('\n');
+    }, [items]);
+    const queuedBehindActiveTurnIds = useMemo<ReadonlySet<string>>(
+      () =>
+        queuedBehindActiveTurnKey
+          ? new Set(queuedBehindActiveTurnKey.split('\n'))
+          : EMPTY_STRING_SET,
+      [queuedBehindActiveTurnKey]
+    );
+    const lastLiveAnchorRowIndex = useMemo(() => {
+      let index = virtualRows.length - 1;
+      while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
+        index -= 1;
+      }
+      return index;
+    }, [virtualRows]);
     // While work is in progress, a live turn whose bottom (past its footer) is
     // a collapsed activity group carries the status itself: that label
     // shimmers and no separate status row is added below it.
     const liveGroupHeaderRowKey = useMemo(() => {
       if (!agentActivityLabel || !agentActivityShimmer) return null;
-      for (let index = virtualRows.length - 1; index >= 0; index -= 1) {
+      for (let index = lastLiveAnchorRowIndex; index >= 0; index -= 1) {
         const row = virtualRows[index];
         if (row?.type !== 'assistant') return null;
         if (row.content.kind === 'footer') continue;
@@ -3173,7 +3235,7 @@ export const SessionChatStreamView = forwardRef<
           : null;
       }
       return null;
-    }, [agentActivityLabel, agentActivityShimmer, virtualRows]);
+    }, [agentActivityLabel, agentActivityShimmer, lastLiveAnchorRowIndex, virtualRows]);
     // Keep the live status inside the final expanding assistant row's measurement
     // boundary. Streaming Markdown can grow between list commits; a separate
     // absolute status row would retain the previous offset until ResizeObserver
@@ -3183,7 +3245,7 @@ export const SessionChatStreamView = forwardRef<
     // label itself above.
     const liveStatusRowKey = useMemo(() => {
       if (!agentActivityLabel || liveGroupHeaderRowKey !== null) return null;
-      const lastIndex = virtualRows.length - 1;
+      const lastIndex = lastLiveAnchorRowIndex;
       const last = virtualRows[lastIndex];
       if (last?.type !== 'assistant' || last.item.message.finished === true) return null;
 
@@ -3205,7 +3267,7 @@ export const SessionChatStreamView = forwardRef<
         return beforeTrailingFooter.key;
       }
       return last.key;
-    }, [agentActivityLabel, liveGroupHeaderRowKey, virtualRows]);
+    }, [agentActivityLabel, lastLiveAnchorRowIndex, liveGroupHeaderRowKey, virtualRows]);
     const liveTurnStatus = useMemo<AgentActivityStatusProps | null>(
       () =>
         agentActivityLabel
@@ -4042,186 +4104,188 @@ export const SessionChatStreamView = forwardRef<
       <SessionChatActionContext.Provider value={chatActionContextValue}>
         <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
           <LiveTurnContext.Provider value={liveTurnContextValue}>
-            <ContainerQueryProvider
-              ref={scrollRootRef}
-              {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
-            >
-              <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
-                <EngineConversationScroller
-                  sessionId={sessionId}
-                  rows={listRows}
-                  rowMeta={engineRowMeta}
-                  item={ConversationVirtualRow}
-                  keepMounted={nativeTextSelection.keepMounted}
-                  initialWindowReady={initialWindowReady}
-                  hidden={!isVisible}
-                  suppressAutoScrollRef={autoScrollSuppressedRef}
-                  onAtBottomChange={onAtBottomChange}
-                  onScroll={handleStreamScroll}
-                  onStateChange={handleListStateChange}
-                  layoutKey={String(conversationFontSize)}
-                  // Keep x overflow explicit: overflow-y:auto otherwise computes
-                  // the untouched x axis to auto too, letting any wide row pan the
-                  // entire conversation instead of its own nested scroller.
-                  // Mobile session page floats a frosted header over the list;
-                  // `--conversation-top-inset` (set by session-detail's mobile
-                  // branch) pads the scroll content so the first message clears the
-                  // header at rest while later content scrolls under it and blurs.
-                  // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
-                  viewportClassName={cn(
-                    'chat-scrollbar',
-                    stylex.props(viewStyles.conversationViewport).className
-                  )}
-                  viewportStyle={CONVERSATION_VIEWPORT_STYLE}
-                  trailing={<MessageSelectionOverlay />}
-                  // Pre-render extra items outside the viewport to reduce blank areas
-                  // during fast scrolling (especially on mobile). This is 4x Virtua's
-                  // default (200px) — generous, but deliberately not the previous 2000px:
-                  // an oversized buffer keeps a huge set of still-resizing rows mounted,
-                  // which widens the window where Virtua's offsets are mid-recompute and
-                  // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
-                  bufferSize={CONVERSATION_OVERSCAN}
-                  handleRef={listRef}
-                />
-              </NativeSelectionRowsContext.Provider>
-              {/* Top fade into the bg-background canvas above (desktop only),
+            <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
+              <ContainerQueryProvider
+                ref={scrollRootRef}
+                {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
+              >
+                <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
+                  <EngineConversationScroller
+                    sessionId={sessionId}
+                    rows={listRows}
+                    rowMeta={engineRowMeta}
+                    item={ConversationVirtualRow}
+                    keepMounted={nativeTextSelection.keepMounted}
+                    initialWindowReady={initialWindowReady}
+                    hidden={!isVisible}
+                    suppressAutoScrollRef={autoScrollSuppressedRef}
+                    onAtBottomChange={onAtBottomChange}
+                    onScroll={handleStreamScroll}
+                    onStateChange={handleListStateChange}
+                    layoutKey={String(conversationFontSize)}
+                    // Keep x overflow explicit: overflow-y:auto otherwise computes
+                    // the untouched x axis to auto too, letting any wide row pan the
+                    // entire conversation instead of its own nested scroller.
+                    // Mobile session page floats a frosted header over the list;
+                    // `--conversation-top-inset` (set by session-detail's mobile
+                    // branch) pads the scroll content so the first message clears the
+                    // header at rest while later content scrolls under it and blurs.
+                    // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
+                    viewportClassName={cn(
+                      'chat-scrollbar',
+                      stylex.props(viewStyles.conversationViewport).className
+                    )}
+                    viewportStyle={CONVERSATION_VIEWPORT_STYLE}
+                    trailing={<MessageSelectionOverlay />}
+                    // Pre-render extra items outside the viewport to reduce blank areas
+                    // during fast scrolling (especially on mobile). This is 4x Virtua's
+                    // default (200px) — generous, but deliberately not the previous 2000px:
+                    // an oversized buffer keeps a huge set of still-resizing rows mounted,
+                    // which widens the window where Virtua's offsets are mid-recompute and
+                    // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
+                    bufferSize={CONVERSATION_OVERSCAN}
+                    handleRef={listRef}
+                  />
+                </NativeSelectionRowsContext.Provider>
+                {/* Top fade into the bg-background canvas above (desktop only),
                 hinting that the conversation continues past the top edge. */}
-              {!isMobile && isScrolledFromTop ? (
-                <div {...stylex.props(viewStyles.topFade)} />
-              ) : null}
-              {activeStickyEntry ? (
-                <div
-                  data-sticky-work-group-header=""
-                  data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
-                  data-sticky-work-group-key={activeStickyEntry.group.rowKey}
-                  {...stylex.props(viewStyles.stickyWorkGroupClip)}
-                  style={scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined}
-                >
-                  <div ref={stickyInnerRef} {...stylex.props(viewStyles.stickyWorkGroupInner)}>
-                    <div
-                      ref={stickySurfaceRef}
-                      {...stylex.props(viewStyles.stickyWorkGroupSurface)}
-                    >
-                      <ConversationColumn>
-                        <div {...stylex.props(viewStyles.turnShell)}>
-                          <div
-                            {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
-                            style={conversationTextFontSizeStyle(conversationFontSize)}
-                          >
-                            {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
-                              <WorkedGroupHeader
-                                id={activeStickyEntry.headerId}
-                                durationMs={activeStickyEntry.row.content.durationMs}
-                                expanded
-                                isLive={activeStickyEntry.row.content.isLive}
-                                sticky
-                                onExpandedChange={() =>
-                                  handleStickyCollapse(
-                                    activeStickyEntry.group,
-                                    activeStickyEntry.row,
-                                    activeStickyEntry.headerId
-                                  )
-                                }
-                              />
-                            ) : activeStickyEntry.row.content.kind === 'activity_group_header' ? (
-                              <ActivityGroupHeader
-                                id={activeStickyEntry.headerId}
-                                summary={activeStickyEntry.row.content.block.summary}
-                                expanded
-                                sticky
-                                onExpandedChange={() =>
-                                  handleStickyCollapse(
-                                    activeStickyEntry.group,
-                                    activeStickyEntry.row,
-                                    activeStickyEntry.headerId
-                                  )
-                                }
-                              />
-                            ) : null}
+                {!isMobile && isScrolledFromTop ? (
+                  <div {...stylex.props(viewStyles.topFade)} />
+                ) : null}
+                {activeStickyEntry ? (
+                  <div
+                    data-sticky-work-group-header=""
+                    data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
+                    data-sticky-work-group-key={activeStickyEntry.group.rowKey}
+                    {...stylex.props(viewStyles.stickyWorkGroupClip)}
+                    style={scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined}
+                  >
+                    <div ref={stickyInnerRef} {...stylex.props(viewStyles.stickyWorkGroupInner)}>
+                      <div
+                        ref={stickySurfaceRef}
+                        {...stylex.props(viewStyles.stickyWorkGroupSurface)}
+                      >
+                        <ConversationColumn>
+                          <div {...stylex.props(viewStyles.turnShell)}>
+                            <div
+                              {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
+                              style={conversationTextFontSizeStyle(conversationFontSize)}
+                            >
+                              {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
+                                <WorkedGroupHeader
+                                  id={activeStickyEntry.headerId}
+                                  durationMs={activeStickyEntry.row.content.durationMs}
+                                  expanded
+                                  isLive={activeStickyEntry.row.content.isLive}
+                                  sticky
+                                  onExpandedChange={() =>
+                                    handleStickyCollapse(
+                                      activeStickyEntry.group,
+                                      activeStickyEntry.row,
+                                      activeStickyEntry.headerId
+                                    )
+                                  }
+                                />
+                              ) : activeStickyEntry.row.content.kind === 'activity_group_header' ? (
+                                <ActivityGroupHeader
+                                  id={activeStickyEntry.headerId}
+                                  summary={activeStickyEntry.row.content.block.summary}
+                                  expanded
+                                  sticky
+                                  onExpandedChange={() =>
+                                    handleStickyCollapse(
+                                      activeStickyEntry.group,
+                                      activeStickyEntry.row,
+                                      activeStickyEntry.headerId
+                                    )
+                                  }
+                                />
+                              ) : null}
+                            </div>
                           </div>
-                        </div>
-                      </ConversationColumn>
+                        </ConversationColumn>
+                      </div>
+                      <div aria-hidden="true" {...stylex.props(viewStyles.stickyWorkGroupFade)} />
                     </div>
-                    <div aria-hidden="true" {...stylex.props(viewStyles.stickyWorkGroupFade)} />
                   </div>
-                </div>
-              ) : null}
-              {/* Bottom fade into the same canvas over the last 40px above the
+                ) : null}
+                {/* Bottom fade into the same canvas over the last 40px above the
                 info bar (desktop only): more conversation below. */}
-              {!isMobile && hasContentBelow ? (
-                <div data-conversation-bottom-fade="" {...stylex.props(viewStyles.bottomFade)} />
-              ) : null}
-              {/* Round outline. Its visual layer portals to the full-page overlay
+                {!isMobile && hasContentBelow ? (
+                  <div data-conversation-bottom-fade="" {...stylex.props(viewStyles.bottomFade)} />
+                ) : null}
+                {/* Round outline. Its visual layer portals to the full-page overlay
                 when supplied, so composer growth cannot move its centre. It is
                 never a Virtua row or a child of the viewport: sticky scroll
                 takes the content element from that div's `firstElementChild`.
                 Touch has no hover, so mobile is excluded rather than shipped
                 without its preview card. */}
-              {isMobile || !showOutlineRail ? null : (
-                <ConversationOutlineRail
-                  entries={outlineEntries}
-                  activeIndex={activeOutlineIndex}
-                  onJumpToRound={handleOutlineJump}
-                  onPreviewRound={handleOutlinePreview}
-                  overlayRoot={outlineOverlayRoot}
-                  enableArrivalIntent
-                />
-              )}
-              {showScrollToLatest && !isSticky && (
-                /* Full-bleed overlay; ConversationColumn carries the shared
+                {isMobile || !showOutlineRail ? null : (
+                  <ConversationOutlineRail
+                    entries={outlineEntries}
+                    activeIndex={activeOutlineIndex}
+                    onJumpToRound={handleOutlineJump}
+                    onPreviewRound={handleOutlinePreview}
+                    overlayRoot={outlineOverlayRoot}
+                    enableArrivalIntent
+                  />
+                )}
+                {showScrollToLatest && !isSticky && (
+                  /* Full-bleed overlay; ConversationColumn carries the shared
                  horizontal gutter so the button lines up with the composer. */
-                <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                  <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
-                    <Button
-                      variant="secondary"
-                      icon
-                      data-scroll-to-latest=""
-                      xstyle={[
-                        stylex.defaultMarker(),
-                        viewStyles.scrollLatest,
-                        resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                      ]}
-                      onClick={scrollToBottom}
-                      aria-label={t('sessions.scrollToLatest')}
-                    >
-                      {agentActivityLabel && agentActivityShimmer ? (
-                        <Spinner
+                  <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+                    <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
+                      <Button
+                        variant="secondary"
+                        icon
+                        data-scroll-to-latest=""
+                        xstyle={[
+                          stylex.defaultMarker(),
+                          viewStyles.scrollLatest,
+                          resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
+                        ]}
+                        onClick={scrollToBottom}
+                        aria-label={t('sessions.scrollToLatest')}
+                      >
+                        {agentActivityLabel && agentActivityShimmer ? (
+                          <Spinner
+                            {...stylex.props(
+                              scrollToLatestStyles.icon,
+                              scrollToLatestStyles.workingSpinner
+                            )}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                        <ArrowDown
                           {...stylex.props(
                             scrollToLatestStyles.icon,
-                            scrollToLatestStyles.workingSpinner
+                            !!agentActivityLabel &&
+                              agentActivityShimmer &&
+                              scrollToLatestStyles.workingArrow
                           )}
                           aria-hidden="true"
                         />
-                      ) : null}
-                      <ArrowDown
-                        {...stylex.props(
-                          scrollToLatestStyles.icon,
-                          !!agentActivityLabel &&
-                            agentActivityShimmer &&
-                            scrollToLatestStyles.workingArrow
-                        )}
-                        aria-hidden="true"
-                      />
-                    </Button>
-                  </ConversationColumn>
-                </div>
-              )}
-              <ImagePreviewDialog
-                open={
-                  findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
-                }
-                onOpenChange={(open) => {
-                  if (!open) {
-                    setActiveImageKey(null);
+                      </Button>
+                    </ConversationColumn>
+                  </div>
+                )}
+                <ImagePreviewDialog
+                  open={
+                    findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
                   }
-                }}
-                activeImageKey={activeImageKey}
-                onActiveImageKeyChange={setActiveImageKey}
-                entries={activeGalleryEntries}
-                onAnnotateImage={onAnnotateImage}
-                portalAnchorRef={scrollRootRef}
-              />
-            </ContainerQueryProvider>
+                  onOpenChange={(open) => {
+                    if (!open) {
+                      setActiveImageKey(null);
+                    }
+                  }}
+                  activeImageKey={activeImageKey}
+                  onActiveImageKeyChange={setActiveImageKey}
+                  entries={activeGalleryEntries}
+                  onAnnotateImage={onAnnotateImage}
+                  portalAnchorRef={scrollRootRef}
+                />
+              </ContainerQueryProvider>
+            </QueuedUserTurnIdsContext.Provider>
           </LiveTurnContext.Provider>
         </SessionImagePreviewContext.Provider>
       </SessionChatActionContext.Provider>
@@ -5628,6 +5692,7 @@ const UserMessageRowView = ({
   // entry to flip it).
   const rpcDeliveredTurns = useAtomValue(rpcDeliveredTurnsAtom);
   const rpcDelivered = rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
+  const queuedBehindActiveTurnIds = useContext(QueuedUserTurnIdsContext);
   const isPendingApply = message.status === 'pending_apply' && !rpcDelivered;
   const isDeliveryUnknown = message.status === 'delivery_unknown';
   // A forced machine update cancelled this turn; Continue resends it as a new
@@ -5639,7 +5704,6 @@ const UserMessageRowView = ({
     : isDeliveryUnknown
       ? t('sessions.messageStatus.deliveryUnknown', 'Application unknown')
       : t('sessions.messageStatus.notDelivered', 'Not delivered');
-  const isDelivered = !isPendingApply && (isSessionHistoryDelivered(message) || rpcDelivered);
   // Missing-history recovery negatively acknowledged this exact turn
   // (`SessionMeta.lastMissingHistoryUserMsgId`): the entry is visible but kept
   // out of every dispatch path permanently, so it renders as a terminal "not
@@ -5652,9 +5716,30 @@ const UserMessageRowView = ({
     message,
     sessionMeta?.missingHistoryUserMsgIds
   );
+  const isQueuedBehindActiveTurn =
+    !isPendingApply &&
+    !isDeliveryUnknown &&
+    !isUndelivered &&
+    !isUpdateInterrupted &&
+    queuedBehindActiveTurnIds.has(message.id);
+  const isSteered =
+    !isPendingApply &&
+    !isQueuedBehindActiveTurn &&
+    !isDeliveryUnknown &&
+    !isUndelivered &&
+    !isUpdateInterrupted &&
+    message.inputConfig?._lodyDeliveryKind === 'steer';
+  const isDelivered =
+    !isPendingApply &&
+    !isQueuedBehindActiveTurn &&
+    (isSessionHistoryDelivered(message) || rpcDelivered);
   const pinCtx = useSessionPin();
   const showSendingSpinner =
-    useIsMessageSendingVisible(message.id) && !isDelivered && !isUndelivered && !isDeliveryUnknown;
+    useIsMessageSendingVisible(message.id) &&
+    !isDelivered &&
+    !isQueuedBehindActiveTurn &&
+    !isUndelivered &&
+    !isDeliveryUnknown;
 
   const hasTextContent = hasTextContentFromMessageItems(message.items);
   const [didCopy, setDidCopy] = useState(false);
@@ -5795,6 +5880,27 @@ const UserMessageRowView = ({
               <Clock3 {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
               {!isMobile ? t('sessions.messageStatus.pendingApply', 'Steering') : null}
             </span>
+          ) : isQueuedBehindActiveTurn ? (
+            <span
+              {...stylex.props(viewStyles.pendingLabel)}
+              title={t(
+                'sessions.messageStatus.queuedHint',
+                'Waiting for the current response to finish'
+              )}
+              data-testid="user-message-queued-status"
+            >
+              <Clock3 {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
+              {!isMobile ? t('sessions.messageStatus.queued', 'Queued') : null}
+            </span>
+          ) : isSteered ? (
+            <span
+              {...stylex.props(viewStyles.pendingLabel)}
+              title={t('sessions.messageStatus.steeredHint', 'Redirected the active response')}
+              data-testid="user-message-steered-status"
+            >
+              <CornerDownRight {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
+              {!isMobile ? t('sessions.messageStatus.steered', 'Steered') : null}
+            </span>
           ) : (
             <span title={isDelivered ? 'Delivered' : 'Sending'}>
               {isDelivered ? (
@@ -5831,7 +5937,8 @@ const UserMessageRowView = ({
             <div
               {...stylex.props(
                 viewStyles.userBubbleFrame,
-                isEditing ? viewStyles.userBubbleFrameEditing : viewStyles.userBubbleFrameFitted
+                isEditing ? viewStyles.userBubbleFrameEditing : viewStyles.userBubbleFrameFitted,
+                isQueuedBehindActiveTurn && !isEditing && viewStyles.queuedBubbleFrame
               )}
             >
               {showSendingSpinner && (
