@@ -7145,6 +7145,8 @@
   "today.nav": "오늘",
   "today.title": "오늘",
   "today.empty": "내용을 입력하세요…",
+  "today.embed.x": "X 게시물",
+  "today.embed.youtube": "YouTube 동영상",
   "today.expand": "펼치기",
   "today.collapse": "접기",
   "today.memberTitle": "{{name}}님의 오늘",

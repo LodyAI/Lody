@@ -7145,6 +7145,8 @@
   "today.nav": "每日筆記",
   "today.title": "今天",
   "today.empty": "寫點什麼…",
+  "today.embed.x": "X 貼文",
+  "today.embed.youtube": "YouTube 影片",
   "today.expand": "展開",
   "today.collapse": "收合",
   "today.memberTitle": "{{name}} 的每日筆記",

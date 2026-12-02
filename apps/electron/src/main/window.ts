@@ -36,6 +36,8 @@ import { captureElectronMainException } from './posthog-error-reporting'
 import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
+import { installTodayEmbedReferrer } from './embed-frames'
+import { desktopInstallationProfile } from './platform'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
 import { E2EE_CLIENT_LOSS_PROBE, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
 import { clientLossProbeEnabled } from './services/e2ee-client-loss-gate'
@@ -464,6 +466,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   const trustedTargets = [standardTarget, devbarTarget, recoveryTarget]
   installNavigationGuard(window, trustedTargets)
   registerRendererHangDocument(window, (url) => isTrustedNavigation(url, trustedTargets))
+  installTodayEmbedReferrer(window.webContents.session, desktopInstallationProfile.desktopAppId)
   installContextMenu(window)
   setReloadTarget(window, mainTarget)
   attachMainWindowDiagnostics(window, recoveryTarget)

@@ -7145,6 +7145,8 @@
   "today.nav": "今日のノート",
   "today.title": "今日",
   "today.empty": "何か入力…",
+  "today.embed.x": "X のポスト",
+  "today.embed.youtube": "YouTube 動画",
   "today.expand": "展開",
   "today.collapse": "折りたたむ",
   "today.memberTitle": "{{name}} の今日のノート",
