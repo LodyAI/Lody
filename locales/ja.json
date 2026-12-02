@@ -5756,6 +5756,8 @@
   "settings.mcp.tools.label": "利用可能なツール",
   "settings.mcp.tools.discover": "ツールを読み込む",
   "settings.mcp.tools.empty": "ツールが見つかりません",
+  "settings.mcp.tools.refresh": "更新",
+  "settings.mcp.tools.unlisted": "更新するとこのマシンのツール一覧を表示します。",
   "sessions.githubReference.pullRequest": "PR",
   "sessions.githubReference.issue": "Issue",
   "archive.leave": "アーカイブを閉じる",

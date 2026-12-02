@@ -52,6 +52,15 @@ vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalogActions: () => ({ upsert: catalog.upsert, remove: vi.fn() }),
 }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
+
+/** Opens a row's tool popover from its "N tools" trigger. */
+function openTools(scope: ParentNode, label: string) {
+  const trigger = [...scope.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === label
+  );
+  if (!trigger) throw new Error(`Missing ${label}`);
+  trigger.click();
+}
 vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>();
   const shared = await import('@lody/shared');
@@ -167,7 +176,9 @@ it.each(['tools', 'empty', 'error'])(
       expect(probes.map((server) => server.connection)).toEqual([
         { transport: 'stdio', command: 'synthetic' },
       ]);
-      expect(container.textContent).toContain('existing_tool');
+      expect(container.textContent).not.toContain('existing_tool');
+      await act(async () => openTools(container, '1 tool'));
+      expect(document.body.textContent).toContain('existing_tool');
       probes.length = 0;
       catalog.servers = [
         ...catalog.servers,
@@ -209,14 +220,22 @@ it.each(['tools', 'empty', 'error'])(
       expect(probes.map((server) => server.connection)).toEqual([
         { transport: 'stdio', command: 'synthetic' },
       ]);
-      if (outcome === 'tools')
-        expect(container.querySelector('[title="Tool description"]')?.textContent).toBe(
-          'saved_tool'
-        );
-      else expect(container.querySelector('[aria-label="Available tools"]')).toBeNull();
-      if (outcome === 'empty') expect(container.textContent).toContain('No tools found');
+      if (outcome === 'tools') {
+        await act(async () => openTools(container, '1 tool'));
+        const list = document.querySelector('[aria-label="Available tools"]');
+        expect(list?.textContent).toContain('saved_tool');
+        expect(list?.textContent).toContain('Tool description');
+      }
+      if (outcome === 'empty') {
+        await act(async () => openTools(container, '0 tools'));
+        expect(document.body.textContent).toContain('No tools found');
+      }
       if (outcome === 'error') expect(container.textContent).toContain('Connection failed');
-      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(
+        [...document.querySelectorAll('[role="dialog"]')].some((dialog) =>
+          dialog.textContent?.includes('Save configuration')
+        )
+      ).toBe(false);
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -328,7 +347,8 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
         expect(button('Authorize').disabled).toBe(true);
         await act(async () => button('Save configuration').click());
         expect(privateToken).toBe('synthetic-private-token');
-        expect(container.textContent).toContain('private_tool');
+        await act(async () => openTools(container, '1 tool'));
+        expect(document.body.textContent).toContain('private_tool');
         expect(catalog.openExternal).not.toHaveBeenCalled();
         await act(async () => button('Settings').click());
         const url = document.querySelector<HTMLInputElement>('input[id$="-url"]');

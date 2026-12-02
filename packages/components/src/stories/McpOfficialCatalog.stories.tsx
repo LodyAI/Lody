@@ -78,8 +78,28 @@ const rows: Array<{
   },
   {
     id: 'linear',
-    local: { kind: 'ready', toolCount: 23 },
-    machines: [laptop('ready', 23), server('authorization_required')],
+    local: {
+      kind: 'ready',
+      toolCount: 6,
+      tools: [
+        {
+          name: 'list_issues',
+          description: 'List issues in the workspace, filtered by team, state or assignee.',
+        },
+        { name: 'get_issue', description: 'Read one issue with its comments and attachments.' },
+        {
+          name: 'create_issue',
+          description: 'Create an issue in a team, optionally with labels and a project.',
+        },
+        {
+          name: 'update_issue',
+          description: 'Change an issue’s state, assignee, priority or description.',
+        },
+        { name: 'list_projects', description: 'List projects and their progress.' },
+        { name: 'search_documentation', description: 'Search Linear’s product documentation.' },
+      ],
+    },
+    machines: [laptop('ready', 6), server('authorization_required')],
   },
   {
     id: 'notion',

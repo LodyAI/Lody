@@ -5758,6 +5758,8 @@
   "settings.mcp.tools.label": "Available tools",
   "settings.mcp.tools.discover": "Load tools",
   "settings.mcp.tools.empty": "No tools found",
+  "settings.mcp.tools.refresh": "Refresh",
+  "settings.mcp.tools.unlisted": "Refresh to see the tool list on this machine.",
   "sessions.githubReference.pullRequest": "PR",
   "sessions.githubReference.issue": "Issue",
   "archive.leave": "Leave Archive",

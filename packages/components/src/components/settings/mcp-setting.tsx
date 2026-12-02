@@ -50,6 +50,7 @@ import { McpAuthenticationPanel } from './mcp-authentication-panel';
 import {
   LocalAction,
   MachineStack,
+  McpToolsPopover,
   OfficialMcpGallery,
   type OfficialMcpLocalState,
   type OfficialMcpMachineState,
@@ -78,8 +79,6 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  toolList: { display: 'flex', minWidth: 0, flexWrap: 'wrap', gap: space[1.5] },
-  toolName: { overflowWrap: 'anywhere', whiteSpace: 'normal' },
   error: { color: colors.destructive },
   default: {
     display: 'flex',
@@ -375,7 +374,8 @@ export function McpSetting() {
       auth?.reason === 'client_required' ||
       (auth?.status === 'required' && !auth.hasCredentials);
     if (listed?.status === 'loading') return { kind: 'checking' };
-    if (listed?.status === 'success') return { kind: 'ready', toolCount: listed.tools.length };
+    if (listed?.status === 'success')
+      return { kind: 'ready', toolCount: listed.tools.length, tools: listed.tools };
     if (listed?.status === 'error')
       return needsSignIn ? { kind: 'authorization_required' } : { kind: 'failed' };
     if (needsSignIn) return { kind: 'authorization_required' };
@@ -790,7 +790,13 @@ export function McpServerRow({
             <Settings {...stylex.props(catalog.icon)} />
             {t('settings.mcp.authentication.settings')}
           </Button>
-          {server.connection && !official ? (
+          {server.connection && !official && toolList?.status === 'success' ? (
+            <McpToolsPopover
+              count={toolList.tools.length}
+              tools={toolList.tools}
+              onRefresh={onDiscoverTools}
+            />
+          ) : server.connection && !official ? (
             <Button
               type="button"
               size="small"
@@ -832,11 +838,8 @@ export function McpServerRow({
           </Button>
         </div>
       </div>
-      {server.connection && toolList ? (
+      {server.connection && !official && toolList?.status === 'error' ? (
         <div {...stylex.props(styles.tools)} aria-live="polite">
-          {toolList.status === 'loading' ? (
-            <Spinner size="small" aria-label={t('common.loading')} />
-          ) : null}
           {toolList.status === 'error' ? (
             authentication?.reason === 'oauth_required' ? (
               <div {...stylex.props(catalog.actions)}>
@@ -848,18 +851,6 @@ export function McpServerRow({
             ) : (
               <span {...stylex.props(styles.error)}>{t('settings.mcp.tools.failed')}</span>
             )
-          ) : null}
-          {toolList?.status === 'success' && toolList.tools.length > 0 ? (
-            <div {...stylex.props(styles.toolList)} aria-label={t('settings.mcp.tools.label')}>
-              {toolList.tools.map((tool) => (
-                <Badge key={tool.name} title={tool.description}>
-                  <span {...stylex.props(styles.toolName)}>{tool.name}</span>
-                </Badge>
-              ))}
-            </div>
-          ) : null}
-          {toolList?.status === 'success' && toolList.tools.length === 0 ? (
-            <span>{t('settings.mcp.tools.empty')}</span>
           ) : null}
         </div>
       ) : null}

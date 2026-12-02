@@ -5757,6 +5757,8 @@
   "settings.mcp.tools.label": "Herramientas disponibles",
   "settings.mcp.tools.discover": "Cargar herramientas",
   "settings.mcp.tools.empty": "No se encontraron herramientas",
+  "settings.mcp.tools.refresh": "Actualizar",
+  "settings.mcp.tools.unlisted": "Actualiza para ver la lista de herramientas en esta máquina.",
   "sessions.githubReference.pullRequest": "PR",
   "sessions.githubReference.issue": "Issue",
   "archive.leave": "Salir del archivo",

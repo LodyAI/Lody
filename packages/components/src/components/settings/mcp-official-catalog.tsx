@@ -8,6 +8,7 @@ import type {
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -20,10 +21,12 @@ export type OfficialMcpLocalState =
   | { kind: 'unavailable' }
   | { kind: 'unchecked' }
   | { kind: 'checking' }
-  | { kind: 'ready'; toolCount: number }
+  | { kind: 'ready'; toolCount: number; tools?: McpToolSummary[] }
   | { kind: 'authorization_required' }
   | { kind: 'waiting' }
   | { kind: 'failed' };
+
+export type McpToolSummary = { name: string; description?: string };
 
 export type OfficialMcpMachineState = {
   id: string;
@@ -102,6 +105,40 @@ const styles = stylex.create({
   status: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel, whiteSpace: 'nowrap' },
   statusError: { color: colors.destructive },
   tip: { display: 'flex', flexDirection: 'column', gap: '2px', maxWidth: '280px' },
+  toolsHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    marginBottom: space[1.5],
+  },
+  toolsTitle: { fontSize: uiText.footnoteSize, fontWeight: 600, color: colors.label },
+  toolsHint: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  toolsList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    maxHeight: '360px',
+    overflowY: 'auto',
+  },
+  tool: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+  toolName: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: uiText.footnoteSize,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  toolDescription: {
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+    display: '-webkit-box',
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: 'vertical',
+    overflow: 'hidden',
+  },
   tipHint: { opacity: 0.75 },
 });
 
@@ -298,18 +335,7 @@ export function LocalAction({
     case 'waiting':
       return <span {...stylex.props(styles.status)}>{t('settings.mcp.official.waiting')}</span>;
     case 'ready':
-      return (
-        <Button
-          type="button"
-          size="small"
-          variant="ghost"
-          title={t('settings.mcp.tools.discover')}
-          onClick={onCheck}
-        >
-          {t('settings.mcp.official.tools', { count: local.toolCount })}
-          <RefreshCw {...stylex.props(catalog.iconSmall)} />
-        </Button>
-      );
+      return <McpToolsPopover count={local.toolCount} tools={local.tools} onRefresh={onCheck} />;
     case 'authorization_required':
       return (
         <Button type="button" size="small" variant="secondary" onClick={onAuthorize}>
@@ -333,4 +359,71 @@ export function LocalAction({
         </Button>
       );
   }
+}
+
+/**
+ * "N tools" that opens, on hover or click, every tool's name and description
+ * with a refresh action, so a row never grows a tool list of its own.
+ */
+export function McpToolsPopover({
+  count,
+  tools,
+  refreshing = false,
+  onRefresh,
+}: {
+  count: number;
+  /** Absent when only the count is known, e.g. observed on another machine. */
+  tools?: McpToolSummary[];
+  refreshing?: boolean;
+  onRefresh: () => void;
+}) {
+  const { t } = useTranslation();
+  const label = t('settings.mcp.official.tools', { count });
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        openOnHover
+        delay={150}
+        render={<Button type="button" size="small" variant="ghost" />}
+      >
+        {refreshing ? <Spinner size="small" aria-hidden="true" /> : null}
+        {label}
+      </Popover.Trigger>
+      <Popover.Content align="end" width={440}>
+        <div {...stylex.props(styles.toolsHead)}>
+          <span {...stylex.props(styles.toolsTitle)}>{label}</span>
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            disabled={refreshing}
+            onClick={onRefresh}
+          >
+            {refreshing ? (
+              <Spinner size="small" aria-hidden="true" />
+            ) : (
+              <RefreshCw {...stylex.props(catalog.iconSmall)} />
+            )}
+            {t('settings.mcp.tools.refresh')}
+          </Button>
+        </div>
+        {tools === undefined ? (
+          <p {...stylex.props(styles.toolsHint)}>{t('settings.mcp.tools.unlisted')}</p>
+        ) : tools.length === 0 ? (
+          <p {...stylex.props(styles.toolsHint)}>{t('settings.mcp.tools.empty')}</p>
+        ) : (
+          <ul {...stylex.props(styles.toolsList)} aria-label={t('settings.mcp.tools.label')}>
+            {tools.map((tool) => (
+              <li key={tool.name} {...stylex.props(styles.tool)}>
+                <span {...stylex.props(styles.toolName)}>{tool.name}</span>
+                {tool.description ? (
+                  <span {...stylex.props(styles.toolDescription)}>{tool.description}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Popover.Content>
+    </Popover.Root>
+  );
 }

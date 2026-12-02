@@ -5756,6 +5756,8 @@
   "settings.mcp.tools.label": "可用工具",
   "settings.mcp.tools.discover": "載入工具",
   "settings.mcp.tools.empty": "找不到任何工具",
+  "settings.mcp.tools.refresh": "重新整理",
+  "settings.mcp.tools.unlisted": "重新整理後可查看本機的工具列表。",
   "sessions.githubReference.pullRequest": "PR",
   "sessions.githubReference.issue": "Issue",
   "archive.leave": "離開封存",

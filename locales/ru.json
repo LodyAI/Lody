@@ -5759,6 +5759,8 @@
   "settings.mcp.tools.label": "Доступные инструменты",
   "settings.mcp.tools.discover": "Загрузить инструменты",
   "settings.mcp.tools.empty": "Инструменты не найдены",
+  "settings.mcp.tools.refresh": "Обновить",
+  "settings.mcp.tools.unlisted": "Обновите, чтобы увидеть список инструментов на этой машине.",
   "sessions.githubReference.pullRequest": "PR",
   "sessions.githubReference.issue": "Issue",
   "archive.leave": "Выйти из архива",
