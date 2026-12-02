@@ -18,6 +18,7 @@ import {
 import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
 import { BotOnboardingView } from '../src/components/project-mode/bot-onboarding';
 import { BotSessionTopBar, BotSidebarAvatar } from '../src/components/project-mode/lody-bot-icon';
+import { BotSettingView } from '../src/components/settings/bot-setting';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 import { CoordinatorProactiveCard } from '../src/components/project-mode/coordinator-action-bar';
 import { COORDINATOR_CARD_DISMISSED_ACTION_ID } from '../src/components/project-mode/coordinator-action-engine';
@@ -1122,5 +1123,98 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     });
     expect(onLeftClick).toHaveBeenCalledTimes(1);
     expect(onRightClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('edits Bot name, custom circular avatar, and prompt in BotSettingView and opens settings from BotSessionTopBar', async () => {
+    await initI18n('zh_CN');
+    const saved: Array<{ name: string; customPrompt: string; avatarUrl: string | null }> = [];
+    const onIdentityClick = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(BotSessionTopBar, {
+            botName: '塞尔达',
+            machineName: 'Mac Studio',
+            onIdentityClick,
+            identityTitle: '个人助手',
+          }),
+          React.createElement(BotSettingView, {
+            hasBot: true,
+            initialName: '塞尔达',
+            initialCustomPrompt: '旧提示词',
+            initialAvatarUrl: null,
+            machineName: 'Mac Studio',
+            agentName: 'Lody Agent 主配置',
+            onSave: (next) => {
+              saved.push(next);
+            },
+          })
+        )
+      );
+    });
+
+    const topBarSettingsBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-bot-topbar-settings]'
+    );
+    expect(topBarSettingsBtn).not.toBeNull();
+    expect(topBarSettingsBtn?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    await act(async () => {
+      topBarSettingsBtn!.click();
+    });
+    expect(onIdentityClick).toHaveBeenCalledTimes(1);
+
+    const saveBtn = container!.querySelector<HTMLButtonElement>('[data-bot-settings-save]');
+    expect(saveBtn?.disabled).toBe(true);
+
+    const fileInput = container!.querySelector<HTMLInputElement>(
+      '[data-bot-settings-avatar-input]'
+    );
+    const avatarFile = new File(['new-avatar'], 'link.png', { type: 'image/png' });
+    await act(async () => {
+      Object.defineProperty(fileInput!, 'files', {
+        value: [avatarFile],
+        configurable: true,
+      });
+      fileInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(
+      container!.querySelector<HTMLImageElement>('[data-bot-settings-avatar-preview]')?.src
+    ).toMatch(/^data:image\/png;base64,/);
+
+    const nameInput = container!.querySelector<HTMLInputElement>('[data-bot-settings-name-input]');
+    const promptInput = container!.querySelector<HTMLTextAreaElement>(
+      '[data-bot-settings-prompt-input]'
+    );
+    await act(async () => {
+      const inputSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      inputSetter?.call(nameInput, '林克');
+      nameInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      nameInput!.dispatchEvent(new Event('change', { bubbles: true }));
+
+      const areaSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value'
+      )?.set;
+      areaSetter?.call(promptInput, '保持简洁，优先列出风险');
+      promptInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      promptInput!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    expect(saveBtn?.disabled).toBe(false);
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.name).toBe('林克');
+    expect(saved[0]?.customPrompt).toBe('保持简洁，优先列出风险');
+    expect(saved[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
   });
 });

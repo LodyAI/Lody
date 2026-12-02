@@ -34,7 +34,7 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
-import { LodyBotIcon, LodyBotMascot } from './lody-bot-icon';
+import { LodyBotIcon, LodyBotMascot, readLocalBotAvatarDataUrl } from './lody-bot-icon';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 10%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -451,65 +451,6 @@ const styles = stylex.create({
   },
 });
 
-const AVATAR_EXPORT_SIZE_PX = 160;
-
-/**
- * Reads a user-selected local image file into a compact square data URL so the
- * Bot's custom circular avatar persists across reloads without a cloud upload.
- */
-async function readLocalAvatarDataUrl(file: File): Promise<string> {
-  const rawDataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') resolve(reader.result);
-      else reject(new Error('Could not read image file'));
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('Could not read image file'));
-    reader.readAsDataURL(file);
-  });
-
-  if (typeof document === 'undefined' || typeof Image === 'undefined') {
-    return rawDataUrl;
-  }
-
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = AVATAR_EXPORT_SIZE_PX;
-    canvas.height = AVATAR_EXPORT_SIZE_PX;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return rawDataUrl;
-
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const element = new Image();
-      element.onload = () => resolve(element);
-      element.onerror = () => reject(new Error('Image decode failed'));
-      element.src = rawDataUrl;
-    });
-    const width = img.naturalWidth || img.width;
-    const height = img.naturalHeight || img.height;
-    if (!width || !height) return rawDataUrl;
-
-    const cropSize = Math.min(width, height);
-    const sx = (width - cropSize) / 2;
-    const sy = (height - cropSize) / 2;
-    ctx.drawImage(
-      img,
-      sx,
-      sy,
-      cropSize,
-      cropSize,
-      0,
-      0,
-      AVATAR_EXPORT_SIZE_PX,
-      AVATAR_EXPORT_SIZE_PX
-    );
-    const encoded = canvas.toDataURL('image/jpeg', 0.85);
-    return encoded.startsWith('data:image/') ? encoded : rawDataUrl;
-  } catch {
-    return rawDataUrl;
-  }
-}
-
 export type BotOnboardingMachineOption = {
   readonly id: MachineId;
   readonly name: string;
@@ -625,7 +566,7 @@ export function BotOnboardingView({
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    void readLocalAvatarDataUrl(file)
+    void readLocalBotAvatarDataUrl(file)
       .then((dataUrl) => {
         setAvatarUrl(dataUrl);
       })

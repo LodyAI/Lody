@@ -9,6 +9,65 @@ import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
 import { loadCoordinatorAvatarMoodData } from './coordinator-bubble-avatar';
 import { mountCoordinatorLottieOnce } from './coordinator-lottie-player';
 
+const AVATAR_EXPORT_SIZE_PX = 160;
+
+/**
+ * Reads a user-selected local image file into a compact square data URL so the
+ * Bot's custom circular avatar persists across reloads without a cloud upload.
+ */
+export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read image file'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read image file'));
+    reader.readAsDataURL(file);
+  });
+
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return rawDataUrl;
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = AVATAR_EXPORT_SIZE_PX;
+    canvas.height = AVATAR_EXPORT_SIZE_PX;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return rawDataUrl;
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error('Image decode failed'));
+      element.src = rawDataUrl;
+    });
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (!width || !height) return rawDataUrl;
+
+    const cropSize = Math.min(width, height);
+    const sx = (width - cropSize) / 2;
+    const sy = (height - cropSize) / 2;
+    ctx.drawImage(
+      img,
+      sx,
+      sy,
+      cropSize,
+      cropSize,
+      0,
+      0,
+      AVATAR_EXPORT_SIZE_PX,
+      AVATAR_EXPORT_SIZE_PX
+    );
+    const encoded = canvas.toDataURL('image/jpeg', 0.85);
+    return encoded.startsWith('data:image/') ? encoded : rawDataUrl;
+  } catch {
+    return rawDataUrl;
+  }
+}
+
 /**
  * Monochrome line-art icon traced from the official tilted Lody jellyfish logo,
  * styled to sit cleanly alongside Lucide `strokeWidth={1.5}` navigation icons.
@@ -172,6 +231,22 @@ const topBarStyles = stylex.create({
     gap: 7,
     minWidth: 0,
   },
+  identityButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 7,
+    minWidth: 0,
+    paddingBlock: 3,
+    paddingInline: 6,
+    marginInlineStart: -6,
+    borderWidth: 0,
+    borderRadius: radius.medium,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: '150ms',
+  },
   icon: {
     color: colors.secondaryLabel,
     flexShrink: 0,
@@ -286,6 +361,8 @@ export function BotSessionTopBar({
   botName,
   avatarUrl,
   machineName,
+  onIdentityClick,
+  identityTitle,
   leftSlot,
   rightSlot,
   xstyle,
@@ -293,6 +370,8 @@ export function BotSessionTopBar({
   botName: string;
   avatarUrl?: string | null;
   machineName?: string | null;
+  onIdentityClick?: () => void;
+  identityTitle?: string;
   leftSlot?: ReactNode;
   rightSlot?: ReactNode;
   xstyle?: stylex.StyleXStyles;
@@ -300,6 +379,24 @@ export function BotSessionTopBar({
   const windowDragStyle = useWindowDragRegionStyle();
   const barProps = stylex.props(topBarStyles.bar, windowDragStyle, xstyle);
   const customAvatarUrl = avatarUrl?.trim() || null;
+  const identityContent = (
+    <>
+      {customAvatarUrl ? (
+        <img
+          src={customAvatarUrl}
+          alt=""
+          width={20}
+          height={20}
+          draggable={false}
+          data-bot-topbar-avatar=""
+          {...stylex.props(topBarStyles.topBarAvatar)}
+        />
+      ) : (
+        <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
+      )}
+      <span {...stylex.props(topBarStyles.name)}>{botName}</span>
+    </>
+  );
 
   return (
     <div {...barProps} data-testid="bot-session-top-bar">
@@ -314,22 +411,23 @@ export function BotSessionTopBar({
             {leftSlot}
           </div>
         ) : null}
-        <div {...stylex.props(topBarStyles.identity)}>
-          {customAvatarUrl ? (
-            <img
-              src={customAvatarUrl}
-              alt=""
-              width={20}
-              height={20}
-              draggable={false}
-              data-bot-topbar-avatar=""
-              {...stylex.props(topBarStyles.topBarAvatar)}
-            />
-          ) : (
-            <LodyBotIcon size={16} strokeWidth={1.5} {...stylex.props(topBarStyles.icon)} />
-          )}
-          <span {...stylex.props(topBarStyles.name)}>{botName}</span>
-        </div>
+        {onIdentityClick ? (
+          <button
+            type="button"
+            onClick={onIdentityClick}
+            title={identityTitle}
+            aria-label={identityTitle ?? botName}
+            data-bot-topbar-settings=""
+            className={cn(
+              stylex.props(topBarStyles.identityButton).className,
+              WINDOW_DRAG_EXEMPT_CLASS
+            )}
+          >
+            {identityContent}
+          </button>
+        ) : (
+          <div {...stylex.props(topBarStyles.identity)}>{identityContent}</div>
+        )}
         {machineName ? (
           <span {...stylex.props(topBarStyles.machinePill)} title={machineName}>
             <Laptop size={11} aria-hidden="true" />

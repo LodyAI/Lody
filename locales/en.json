@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "Open as a full conversation",
   "bot.onboarding.uploadAvatar": "Click to upload avatar",
   "bot.onboarding.resetAvatar": "Default",
-  "bot.onboarding.avatarLoadFailed": "Could not load that image."
+  "bot.onboarding.avatarLoadFailed": "Could not load that image.",
+  "settings.tabs.bot": "Assistant",
+  "settings.bot.description": "Customize your personal assistant’s avatar, name, and instructions.",
+  "settings.bot.emptyTitle": "Set up your personal assistant",
+  "settings.bot.emptyBody": "Give your assistant a name, avatar, and instructions to start dispatching work across your machines and projects.",
+  "settings.bot.startSetup": "Set up assistant",
+  "settings.bot.openChat": "Open chat",
+  "settings.bot.profileSection": "Identity",
+  "settings.bot.avatarLabel": "Avatar",
+  "settings.bot.avatarHelper": "Shown in the sidebar, header, and conversation bubbles with a circular frame.",
+  "settings.bot.changeAvatar": "Change avatar",
+  "settings.bot.nameLabel": "Name",
+  "settings.bot.nameHelper": "Displayed in the sidebar and chat, and included in the system prompt.",
+  "settings.bot.runtimeSection": "Runtime",
+  "settings.bot.saved": "Assistant settings saved",
+  "settings.bot.saveFailed": "Could not save assistant settings."
 }

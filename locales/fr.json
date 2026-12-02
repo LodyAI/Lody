@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "Ouvrir en conversation complète",
   "bot.onboarding.uploadAvatar": "Cliquer pour importer un avatar",
   "bot.onboarding.resetAvatar": "Par défaut",
-  "bot.onboarding.avatarLoadFailed": "Impossible de charger cette image."
+  "bot.onboarding.avatarLoadFailed": "Impossible de charger cette image.",
+  "settings.tabs.bot": "Assistant",
+  "settings.bot.description": "Personnalisez l’avatar, le nom et les instructions de votre assistant personnel.",
+  "settings.bot.emptyTitle": "Configurer votre assistant personnel",
+  "settings.bot.emptyBody": "Donnez un nom, un avatar et des instructions à votre assistant pour déléguer des tâches sur vos machines et projets.",
+  "settings.bot.startSetup": "Configurer l’assistant",
+  "settings.bot.openChat": "Ouvrir le chat",
+  "settings.bot.profileSection": "Identité",
+  "settings.bot.avatarLabel": "Avatar",
+  "settings.bot.avatarHelper": "Affiché dans un cadre circulaire dans la barre latérale, l’en-tête et les bulles.",
+  "settings.bot.changeAvatar": "Changer d’avatar",
+  "settings.bot.nameLabel": "Nom",
+  "settings.bot.nameHelper": "Affiché dans la barre latérale et le chat, et inclus dans le prompt système.",
+  "settings.bot.runtimeSection": "Exécution",
+  "settings.bot.saved": "Paramètres de l’assistant enregistrés",
+  "settings.bot.saveFailed": "Impossible d’enregistrer les paramètres de l’assistant."
 }

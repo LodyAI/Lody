@@ -71,6 +71,9 @@ const WorkspaceNameAuthSettingsAppearanceLazyRouteImport = createFileRoute(
 const WorkspaceNameAuthSettingsBillingLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/billing'
 )();
+const WorkspaceNameAuthSettingsBotLazyRouteImport = createFileRoute(
+  '/$workspaceName/_auth/settings/bot'
+)();
 const WorkspaceNameAuthSettingsDataLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/data'
 )();
@@ -331,6 +334,13 @@ const WorkspaceNameAuthSettingsBillingLazyRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/billing.lazy').then((d) => d.Route)
   );
+const WorkspaceNameAuthSettingsBotLazyRoute = WorkspaceNameAuthSettingsBotLazyRouteImport.update({
+  id: '/bot',
+  path: '/bot',
+  getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+} as any).lazy(() =>
+  import('./routes/$workspaceName/_auth/settings/bot.lazy').then((d) => d.Route)
+);
 const WorkspaceNameAuthSettingsDataLazyRoute = WorkspaceNameAuthSettingsDataLazyRouteImport.update({
   id: '/data',
   path: '/data',
@@ -503,6 +513,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
@@ -559,6 +570,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
@@ -620,6 +632,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/_auth/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/_auth/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/_auth/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/_auth/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/_auth/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
@@ -681,6 +694,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
@@ -737,6 +751,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
@@ -797,6 +812,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/ai-usage'
     | '/$workspaceName/_auth/settings/appearance'
     | '/$workspaceName/_auth/settings/billing'
+    | '/$workspaceName/_auth/settings/bot'
     | '/$workspaceName/_auth/settings/data'
     | '/$workspaceName/_auth/settings/general'
     | '/$workspaceName/_auth/settings/github'
@@ -1119,6 +1135,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceNameAuthSettingsBillingLazyRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
+    '/$workspaceName/_auth/settings/bot': {
+      id: '/$workspaceName/_auth/settings/bot';
+      path: '/bot';
+      fullPath: '/$workspaceName/settings/bot';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsBotLazyRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
     '/$workspaceName/_auth/settings/data': {
       id: '/$workspaceName/_auth/settings/data';
       path: '/data';
@@ -1273,6 +1296,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsAiUsageLazyRoute: typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   WorkspaceNameAuthSettingsAppearanceLazyRoute: typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   WorkspaceNameAuthSettingsBillingLazyRoute: typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  WorkspaceNameAuthSettingsBotLazyRoute: typeof WorkspaceNameAuthSettingsBotLazyRoute;
   WorkspaceNameAuthSettingsDataLazyRoute: typeof WorkspaceNameAuthSettingsDataLazyRoute;
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   WorkspaceNameAuthSettingsGithubLazyRoute: typeof WorkspaceNameAuthSettingsGithubLazyRoute;
@@ -1302,6 +1326,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsAiUsageLazyRoute: WorkspaceNameAuthSettingsAiUsageLazyRoute,
   WorkspaceNameAuthSettingsAppearanceLazyRoute: WorkspaceNameAuthSettingsAppearanceLazyRoute,
   WorkspaceNameAuthSettingsBillingLazyRoute: WorkspaceNameAuthSettingsBillingLazyRoute,
+  WorkspaceNameAuthSettingsBotLazyRoute: WorkspaceNameAuthSettingsBotLazyRoute,
   WorkspaceNameAuthSettingsDataLazyRoute: WorkspaceNameAuthSettingsDataLazyRoute,
   WorkspaceNameAuthSettingsGeneralLazyRoute: WorkspaceNameAuthSettingsGeneralLazyRoute,
   WorkspaceNameAuthSettingsGithubLazyRoute: WorkspaceNameAuthSettingsGithubLazyRoute,

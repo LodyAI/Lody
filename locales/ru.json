@@ -7766,5 +7766,20 @@
   "projectMode.panelSession.openFull": "Открыть как полный диалог",
   "bot.onboarding.uploadAvatar": "Нажмите, чтобы загрузить аватар",
   "bot.onboarding.resetAvatar": "По умолчанию",
-  "bot.onboarding.avatarLoadFailed": "Не удалось загрузить изображение."
+  "bot.onboarding.avatarLoadFailed": "Не удалось загрузить изображение.",
+  "settings.tabs.bot": "Ассистент",
+  "settings.bot.description": "Настройте аватар, имя и инструкции вашего личного ассистента.",
+  "settings.bot.emptyTitle": "Настройте личного ассистента",
+  "settings.bot.emptyBody": "Задайте имя, аватар и инструкции, чтобы поручать задачи на любых машинах и в любых проектах.",
+  "settings.bot.startSetup": "Настроить ассистента",
+  "settings.bot.openChat": "Открыть чат",
+  "settings.bot.profileSection": "Профиль",
+  "settings.bot.avatarLabel": "Аватар",
+  "settings.bot.avatarHelper": "Отображается в круглой рамке в боковой панели, шапке и сообщениях.",
+  "settings.bot.changeAvatar": "Сменить аватар",
+  "settings.bot.nameLabel": "Имя",
+  "settings.bot.nameHelper": "Отображается в боковой панели и чате и добавляется в system prompt.",
+  "settings.bot.runtimeSection": "Среда запуска",
+  "settings.bot.saved": "Настройки ассистента сохранены",
+  "settings.bot.saveFailed": "Не удалось сохранить настройки ассистента."
 }

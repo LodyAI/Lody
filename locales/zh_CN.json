@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "在完整页面打开",
   "bot.onboarding.uploadAvatar": "点击上传头像",
   "bot.onboarding.resetAvatar": "恢复默认",
-  "bot.onboarding.avatarLoadFailed": "无法读取该图片，请重试。"
+  "bot.onboarding.avatarLoadFailed": "无法读取该图片，请重试。",
+  "settings.tabs.bot": "个人助手",
+  "settings.bot.description": "自定义个人助手的头像、名称和提示词。",
+  "settings.bot.emptyTitle": "配置你的个人助手",
+  "settings.bot.emptyBody": "为你的助手设置名字、头像和提示词，即可跨机器、跨项目派发与跟进任务。",
+  "settings.bot.startSetup": "开始配置助手",
+  "settings.bot.openChat": "打开对话",
+  "settings.bot.profileSection": "身份信息",
+  "settings.bot.avatarLabel": "头像",
+  "settings.bot.avatarHelper": "以圆形边界展示在侧边栏、顶栏与对话气泡中。",
+  "settings.bot.changeAvatar": "更换头像",
+  "settings.bot.nameLabel": "名称",
+  "settings.bot.nameHelper": "展示在侧边栏与对话中，并同步写入系统提示词。",
+  "settings.bot.runtimeSection": "运行环境",
+  "settings.bot.saved": "助手设置已保存",
+  "settings.bot.saveFailed": "保存助手设置失败，请重试。"
 }

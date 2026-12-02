@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "전체 대화로 열기",
   "bot.onboarding.uploadAvatar": "클릭하여 아바타 업로드",
   "bot.onboarding.resetAvatar": "기본값",
-  "bot.onboarding.avatarLoadFailed": "이미지를 불러올 수 없습니다."
+  "bot.onboarding.avatarLoadFailed": "이미지를 불러올 수 없습니다.",
+  "settings.tabs.bot": "개인 어시스턴트",
+  "settings.bot.description": "개인 어시스턴트의 아바타, 이름 및 지침을 설정합니다.",
+  "settings.bot.emptyTitle": "개인 어시스턴트 설정",
+  "settings.bot.emptyBody": "이름, 아바타, 지침을 설정해 여러 머신과 프로젝트에 작업을 맡겨보세요.",
+  "settings.bot.startSetup": "어시스턴트 설정하기",
+  "settings.bot.openChat": "대화 열기",
+  "settings.bot.profileSection": "프로필",
+  "settings.bot.avatarLabel": "아바타",
+  "settings.bot.avatarHelper": "사이드바, 상단 바 및 대화 말풍선에 원형으로 표시됩니다.",
+  "settings.bot.changeAvatar": "아바타 변경",
+  "settings.bot.nameLabel": "이름",
+  "settings.bot.nameHelper": "사이드바와 대화에 표시되며 시스템 프롬프트에 포함됩니다.",
+  "settings.bot.runtimeSection": "실행 환경",
+  "settings.bot.saved": "어시스턴트 설정을 저장했습니다",
+  "settings.bot.saveFailed": "어시스턴트 설정을 저장하지 못했습니다."
 }

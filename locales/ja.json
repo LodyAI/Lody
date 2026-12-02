@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "会話ページで開く",
   "bot.onboarding.uploadAvatar": "クリックしてアバターをアップロード",
   "bot.onboarding.resetAvatar": "デフォルトに戻す",
-  "bot.onboarding.avatarLoadFailed": "画像を読み込めませんでした。"
+  "bot.onboarding.avatarLoadFailed": "画像を読み込めませんでした。",
+  "settings.tabs.bot": "アシスタント",
+  "settings.bot.description": "パーソナルアシスタントのアバター、名前、指示をカスタマイズします。",
+  "settings.bot.emptyTitle": "パーソナルアシスタントを設定",
+  "settings.bot.emptyBody": "名前・アバター・指示を設定して、各マシンやプロジェクトへタスクを振り分けましょう。",
+  "settings.bot.startSetup": "アシスタントを設定",
+  "settings.bot.openChat": "チャットを開く",
+  "settings.bot.profileSection": "プロフィール",
+  "settings.bot.avatarLabel": "アバター",
+  "settings.bot.avatarHelper": "サイドバー、ヘッダー、メッセージに丸形フレームで表示されます。",
+  "settings.bot.changeAvatar": "アバターを変更",
+  "settings.bot.nameLabel": "名前",
+  "settings.bot.nameHelper": "サイドバーとチャットに表示され、システムプロンプトに含まれます。",
+  "settings.bot.runtimeSection": "実行環境",
+  "settings.bot.saved": "アシスタント設定を保存しました",
+  "settings.bot.saveFailed": "アシスタント設定を保存できませんでした。"
 }

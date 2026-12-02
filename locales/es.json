@@ -7626,5 +7626,20 @@
   "projectMode.panelSession.openFull": "Abrir como conversación completa",
   "bot.onboarding.uploadAvatar": "Haz clic para subir un avatar",
   "bot.onboarding.resetAvatar": "Predeterminado",
-  "bot.onboarding.avatarLoadFailed": "No se pudo cargar esa imagen."
+  "bot.onboarding.avatarLoadFailed": "No se pudo cargar esa imagen.",
+  "settings.tabs.bot": "Asistente",
+  "settings.bot.description": "Personaliza el avatar, el nombre y las instrucciones de tu asistente personal.",
+  "settings.bot.emptyTitle": "Configura tu asistente personal",
+  "settings.bot.emptyBody": "Asigna un nombre, avatar e instrucciones para empezar a delegar tareas entre tus máquinas y proyectos.",
+  "settings.bot.startSetup": "Configurar asistente",
+  "settings.bot.openChat": "Abrir chat",
+  "settings.bot.profileSection": "Identidad",
+  "settings.bot.avatarLabel": "Avatar",
+  "settings.bot.avatarHelper": "Se muestra con borde circular en la barra lateral, cabecera y burbujas de chat.",
+  "settings.bot.changeAvatar": "Cambiar avatar",
+  "settings.bot.nameLabel": "Nombre",
+  "settings.bot.nameHelper": "Se muestra en la barra lateral y el chat, y se incluye en el system prompt.",
+  "settings.bot.runtimeSection": "Entorno",
+  "settings.bot.saved": "Ajustes del asistente guardados",
+  "settings.bot.saveFailed": "No se pudieron guardar los ajustes del asistente."
 }

@@ -8003,6 +8003,8 @@ const SessionDetail = ({
       botName={botProfile?.name ?? DEFAULT_BOT_NAME}
       avatarUrl={botProfile?.avatarUrl ?? null}
       machineName={sessionMachine?.name ?? null}
+      onIdentityClick={() => openSettings('bot')}
+      identityTitle={t('settings.tabs.bot', 'Assistant')}
       leftSlot={leftSidebarExpandButton}
       rightSlot={desktopHeaderToolbar}
       xstyle={[

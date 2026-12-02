@@ -9,6 +9,7 @@ import {
   loadProjectSettingsComponent,
   loadMachineAgentSettings,
   loadHarness,
+  loadBotSetting,
   loadIntegrationsSettingsComponent,
   loadKeyboardShortcutsSetting,
   loadAboutSettingsComponent,
@@ -70,6 +71,7 @@ const StatsSettingsComponent = lazy(loadStatsSettingsComponent);
 const ProjectSettingsComponent = lazy(loadProjectSettingsComponent);
 const MachineAgentSettings = lazy(loadMachineAgentSettings);
 const Harness = lazy(loadHarness);
+const BotSetting = lazy(loadBotSetting);
 const IntegrationsSettingsComponent = lazy(loadIntegrationsSettingsComponent);
 const KeyboardShortcutsSetting = lazy(loadKeyboardShortcutsSetting);
 const AboutSettingsComponent = lazy(loadAboutSettingsComponent);
@@ -668,6 +670,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       );
     case 'lody-agent':
       return <Harness />;
+    case 'bot':
+      return <BotSetting />;
     case 'memory':
       return <MemorySetting />;
     case 'agent-roles':
