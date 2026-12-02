@@ -24,7 +24,11 @@ import { AGENT_RECEIPTS_TABLE, agentReceiptKey, decodeAgentReceipt } from './roo
 import { roostCommitMetadata } from './roost-history-changes';
 import { ROOST_HEAD_KEY, decodeRoostHead, encodeRoostHead } from './roost-history-head';
 
-const nextKey = { table: 'lody_history_generation_v1', key: new TextEncoder().encode('next') };
+export const ROOST_HISTORY_GENERATION_NEXT_KEY = {
+  table: 'lody_history_generation_v1',
+  key: new TextEncoder().encode('next'),
+} as const;
+const nextKey = ROOST_HISTORY_GENERATION_NEXT_KEY;
 const epochKey = { table: 'lody_history_epoch_v1', key: new TextEncoder().encode('current') };
 const sameEpoch = (left: Uint8Array | null, right: Uint8Array | null) =>
   left === null || right === null ? left === right : Buffer.from(left).equals(Buffer.from(right));
@@ -46,6 +50,7 @@ const addEvidence = (counts: Map<string, number>, key: string) =>
 export class RoostHistoryGeneration {
   private readonly root: string;
   private streamId: string;
+  private readonly chain: string[];
   private raw: RoostNodeStream;
   private readonly ancestors: NodeLodyHistory[] = [];
   private readonly checkedReceiptFormats = new WeakSet<RoostNodeStream>();
@@ -66,6 +71,7 @@ export class RoostHistoryGeneration {
   ) {
     this.root = `lody-session:${viewId}`;
     this.streamId = this.root;
+    this.chain = [this.root];
     this.raw = client.stream(this.streamId);
     this.history = this.bind(this.raw);
   }
@@ -76,6 +82,10 @@ export class RoostHistoryGeneration {
 
   get observationStream(): string {
     return this.streamId;
+  }
+
+  get generationStreams(): readonly string[] {
+    return [...this.chain];
   }
 
   get observationIndexKeys() {
@@ -474,6 +484,7 @@ export class RoostHistoryGeneration {
       }
       this.ancestors.push(this.history);
       this.streamId = value.next;
+      this.chain.push(this.streamId);
       this.raw = this.client.stream(this.streamId);
       await this.assertReceiptFormat(this.raw);
       const [nextEpoch] = await this.raw.readIndex([epochKey]);

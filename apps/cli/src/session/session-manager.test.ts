@@ -1210,8 +1210,18 @@ describe('SessionManager worktree setup', () => {
     expect(withScript.stages).toEqual(['workdir', 'worktree', 'worktree-setup']);
   });
 
-  it('does not rerun setup or switch branches when restoring an existing local worktree', async () => {
+  it('cuts a local worktree from the fetched remote once and restores it without fetching', async () => {
     const sourceDir = createLocalRepo(tempHome);
+    const remoteDir = path.join(tempHome, 'remote.git');
+    const teammateDir = path.join(tempHome, 'teammate');
+    runGit(tempHome, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(sourceDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(sourceDir, ['push', '-u', 'origin', 'main']);
+    runGit(tempHome, ['clone', remoteDir, teammateDir]);
+    const commit = ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit'];
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const pushed = runGit(teammateDir, ['rev-parse', 'HEAD']);
     const sessionId = 'setup-resume-session' as SessionId;
     const localProjectId = 'local-project-1' as LocalProjectId;
     const docs = new Map<SessionId, FakeSessionDoc>();
@@ -1239,9 +1249,20 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
+    const warnings: string[] = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning.message));
+
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     const workdir = createdSession.getWorkdir();
+    expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
+    expect(warnings).toEqual([
+      'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+    ]);
+    docs.get(sessionId)!.setBaseBranch.mockClear();
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
     runGit(workdir, ['switch', '-c', 'user/switched-worktree']);
     writeFileSync(path.join(workdir, 'dirty.txt'), 'keep me\n', 'utf8');
 
@@ -1252,6 +1273,9 @@ describe('SessionManager worktree setup', () => {
 
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     expect(resumedSession.getWorkdir()).toBe(workdir);
+    expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).not.toHaveBeenCalled();
+    expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
   });

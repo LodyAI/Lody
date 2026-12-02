@@ -2,6 +2,18 @@ import { z } from 'zod';
 import { LocalE2eePrepareResponseSchema } from './e2ee-local-pairing';
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
+/** Normalize a configured deployment or ingress endpoint to a canonical HTTPS origin. */
+export function normalizeHttpsOrigin(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'https:' || url.username || url.password) return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
 const endpoint = z
   .string()
   .url()

@@ -2,8 +2,10 @@ import { LoroDoc } from 'loro-crdt';
 import { describe, expect, it } from 'vitest';
 import {
   TODAY_MENTION_CHAR,
+  createTodayLinkedHistory,
   createTodayPageUndo,
   insertTodayRich,
+  moveTodayNodesBetweenPages,
   openTodayOutline,
   readTodayText,
   parseTodayPasteText,
@@ -716,5 +718,113 @@ describe('Today page undo', () => {
 
     ctx.undo.undo();
     expect(ctx.outline.getNode(created.nodeId as never)?.text).toBe('from-peer');
+  });
+});
+
+describe('Today move between days', () => {
+  function page(lines: string) {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    if (lines) outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+    const undo = createTodayPageUndo(doc, { setTimer: () => () => {} });
+    undo.clear();
+    const restores: unknown[] = [];
+    undo.onRestore((intent) => restores.push(intent));
+    const id = (text: string) => {
+      const node = outline.getAllNodes().find((candidate) => candidate.text === text);
+      if (!node) throw new Error(`no node ${text}`);
+      return node.id;
+    };
+    return { doc, outline, undo, restores, id };
+  }
+
+  it('moves a subtree with its folds, to-dos and mentions, and the source loses it', () => {
+    const yesterday = page('keep\nwish\n  step one\n  step two');
+    const wish = yesterday.id('wish');
+    yesterday.outline.setCollapsed(wish, true);
+    yesterday.outline.setTodo([yesterday.id('step one')], 'done');
+    yesterday.outline.insertMention(yesterday.id('step two'), 0, 0, session('s1'));
+    const today = page('first\nlast');
+
+    const moved = moveTodayNodesBetweenPages(yesterday, [wish], today, {
+      parentId: null,
+      index: 1,
+    });
+
+    expect(render(yesterday.outline)).toBe('keep');
+    expect(render(today.outline)).toBe('first\nwish [x]\n  step one\n  @s1step two\nlast');
+    expect(moved).toEqual([today.id('wish')]);
+    const stepOne = today.outline.getAllNodes().find((node) => node.text === 'step one');
+    expect(stepOne?.todo).toBe('done');
+  });
+
+  it('lands as the first child of a node, and moves several roots in order', () => {
+    const yesterday = page('a\nb\nc');
+    const today = page('parent');
+    moveTodayNodesBetweenPages(
+      yesterday,
+      [yesterday.id('a'), yesterday.id('c')],
+      today,
+      { parentId: today.id('parent'), index: 0 }
+    );
+    expect(render(yesterday.outline)).toBe('b');
+    expect(render(today.outline)).toBe('parent\n  a\n  c');
+  });
+
+  it('one undo on either day puts both days back, and one redo moves it again', () => {
+    const yesterday = page('keep\nwish\n  detail');
+    const today = page('first');
+    const wish = yesterday.id('wish');
+    const history = createTodayLinkedHistory<ReturnType<typeof page>>();
+    yesterday.undo.setSelection({ blockSelect: [wish] });
+    moveTodayNodesBetweenPages(yesterday, [wish], today, { parentId: null, index: 1 });
+    history.record(yesterday, today);
+
+    expect(history.step(today, 'undo')).toBe(yesterday);
+    expect(render(yesterday.outline)).toBe('keep\nwish\n  detail');
+    expect(render(today.outline)).toBe('first');
+    expect(yesterday.restores.at(-1)).toEqual({ blockSelect: [wish] });
+
+    expect(history.step(yesterday, 'redo')).toBe(today);
+    expect(render(yesterday.outline)).toBe('keep');
+    expect(render(today.outline)).toBe('first\nwish\n  detail');
+
+    expect(history.step(yesterday, 'undo')).toBe(yesterday);
+    expect(render(yesterday.outline)).toBe('keep\nwish\n  detail');
+    expect(render(today.outline)).toBe('first');
+  });
+
+  it('once either day changes after the move, undo goes back to each day on its own', () => {
+    const yesterday = page('wish');
+    const today = page('first');
+    const history = createTodayLinkedHistory<ReturnType<typeof page>>();
+    moveTodayNodesBetweenPages(yesterday, [yesterday.id('wish')], today, {
+      parentId: null,
+      index: 1,
+    });
+    history.record(yesterday, today);
+    today.undo.structural(() => today.outline.setTodo([today.id('first')], 'todo'));
+
+    expect(history.step(today, 'undo')).toBeNull();
+    expect(history.step(yesterday, 'undo')).toBeNull();
+    // Each day's own undo still works, one step at a time.
+    today.undo.undo();
+    expect(today.outline.getNode(today.id('first'))?.todo).toBeUndefined();
+    yesterday.undo.undo();
+    expect(render(yesterday.outline)).toBe('wish');
+  });
+
+  it('leaves a day the move did not touch to its own undo', () => {
+    const yesterday = page('wish');
+    const today = page('first');
+    const other = page('x');
+    const history = createTodayLinkedHistory<ReturnType<typeof page>>();
+    moveTodayNodesBetweenPages(yesterday, [yesterday.id('wish')], today, {
+      parentId: null,
+      index: 0,
+    });
+    history.record(yesterday, today);
+    expect(history.step(other, 'undo')).toBeNull();
+    expect(history.step(today, 'redo')).toBeNull();
   });
 });

@@ -58,6 +58,14 @@ for (const file of testFiles) {
 
 export default defineConfig({
   define: {},
+  server: {
+    fs: {
+      allow: [
+        fileURLToPath(new URL('../..', import.meta.url)),
+        fileURLToPath(new URL('../../../node_modules', import.meta.url)),
+      ],
+    },
+  },
   plugins: [
     stylex.rollup({ ...stylexOptions, dev: false }),
     loroCrdtWasmUrlWorkaround(),

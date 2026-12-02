@@ -4,6 +4,7 @@ import {
   BATCH_SWITCH_TIMEOUT_MS,
   batchUpgradeOptions,
   deriveBatchRowStatus,
+  newerReleaseForMachine,
   planMachineBatchUpdate,
   type BatchMachineInput,
 } from '../src/lib/machine-batch-update';
@@ -165,5 +166,27 @@ describe('one-click update never moves a machine across channels or backwards', 
       confirmChannelChange: false,
       confirmDowngrade: false,
     });
+  });
+});
+
+describe('a machine is marked updatable only when its own channel has a newer release', () => {
+  const latest = { stable: '0.118.1', nightly: '0.119.0-nightly.20261130' };
+
+  it('does not mark a machine already on its channel’s latest release', () => {
+    expect(newerReleaseForMachine('0.118.1', latest)).toBeUndefined();
+    expect(newerReleaseForMachine('0.119.0-nightly.20261130', latest)).toBeUndefined();
+  });
+
+  it('marks an older machine with the latest release of its own channel', () => {
+    expect(newerReleaseForMachine('0.113.1', latest)).toBe('0.118.1');
+    expect(newerReleaseForMachine('0.118.0-nightly.20261101', latest)).toBe(
+      '0.119.0-nightly.20261130'
+    );
+  });
+
+  it('does not mark a machine whose channel latest is unknown or older', () => {
+    expect(newerReleaseForMachine('0.118.1-next.1', latest)).toBeUndefined();
+    expect(newerReleaseForMachine('0.120.0', latest)).toBeUndefined();
+    expect(newerReleaseForMachine('0.113.1', null)).toBeUndefined();
   });
 });

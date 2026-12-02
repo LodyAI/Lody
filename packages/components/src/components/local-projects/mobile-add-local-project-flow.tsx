@@ -397,6 +397,14 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
       {/* Footer — the creation form appears only after invoking the path-bar action. */}
       <div {...stylex.props(surface.footer)}>
         <RemoteDirectoryNewFolderControl controller={c} />
+        {c.homeFolderConfirmPending ? (
+          <p role="alert" {...stylex.props(surface.footerWarning)}>
+            {t(
+              'localProjects.add.homeFolderWarning',
+              'This is your home folder. An agent working here can reach all of your files. Open the folder you want to work in, or press again to use the home folder anyway.'
+            )}
+          </p>
+        ) : null}
         {c.addError ? <p {...stylex.props(surface.footerError)}>{c.addError}</p> : null}
         <Button
           type="button"
@@ -406,7 +414,9 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
           onClick={() => void c.addCurrentFolder()}
         >
           {c.adding ? <Spinner {...stylex.props(surface.glyphMd)} /> : null}
-          {t('localProjects.add.useThisFolder', 'Add')}
+          {c.homeFolderConfirmPending
+            ? t('localProjects.add.addHomeFolderAnyway', 'Add home folder anyway')
+            : t('localProjects.add.useThisFolder', 'Add')}
         </Button>
       </div>
     </>

@@ -934,7 +934,7 @@ async function openWorkspaceOwned(
   let refresh: Promise<void> | undefined;
   let pending = false;
   let closeReceipt: Promise<void> | undefined;
-  let bucket: (() => string | undefined) | undefined;
+  let resolvedBucket: string | undefined;
   const bindings = new Map<
     string,
     Promise<Effect.Success<ReturnType<typeof opened.runtime.binding>>>
@@ -1147,11 +1147,16 @@ async function openWorkspaceOwned(
         credential: opened.credential,
         ...(rpcOnly ? { rpcOnly } : {}),
       });
-      bucket = provider.getBucketId;
+      const latchBucket = () => {
+        const next = provider.getBucketId();
+        if (next) resolvedBucket = next;
+      };
+      latchBucket();
       const observe =
         (auth: LoroStreamsTokenAuth): LoroStreamsTokenAuth =>
         (context) =>
           auth(context).pipe(
+            Effect.tap(() => Effect.sync(latchBucket)),
             Effect.tapCause((cause) =>
               Effect.sync(() => {
                 for (const reason of cause.reasons) {
@@ -1177,7 +1182,8 @@ async function openWorkspaceOwned(
   const openRpcStreamsClient = (signal?: AbortSignal) =>
     Effect.gen(function* () {
       const provider = yield* createTokenProvider(true);
-      yield* provider.getToken();
+      const authCallback = provider.createAuthCallback();
+      yield* authCallback();
       const bucketId = provider.getBucketId();
       const gatewayBaseUrl = provider.getGatewayBaseUrl();
       if (!bucketId || bucketId === 'lody' || !gatewayBaseUrl)
@@ -1190,19 +1196,29 @@ async function openWorkspaceOwned(
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
         getToken: () => Effect.runPromise(provider.getToken()),
+        auth: (context) => Effect.runPromise(authCallback(context)),
         ...loroStreamsWebSocketOptions(
           webSocketEnabled,
           gatewayBaseUrl,
-          options.workspaceId,
-          createPresenceWebSocketAuthLegacy(provider.createAuthCallback())
+          `${options.workspaceId}:e2ee-rpc:${opened.signingPublicKey}`,
+          createPresenceWebSocketAuthLegacy(authCallback)
         ),
         ...(signal
           ? {
-              fetchImpl: (url: string, init?: RequestInit) =>
-                fetch(url, {
+              fetchImpl: (url: string, init?: RequestInit) => {
+                let isWsProbe = false;
+                try {
+                  isWsProbe = /\/ds\/ws$/u.test(new URL(url).pathname);
+                } catch {
+                  isWsProbe = false;
+                }
+                return fetch(url, {
                   ...init,
-                  signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-                }),
+                  ...(isWsProbe
+                    ? {}
+                    : { signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }),
+                });
+              },
             }
           : {}),
       });
@@ -2136,7 +2152,14 @@ async function openWorkspaceOwned(
       ) ?? Promise.resolve(),
     content,
     tokens,
-    bucketId: () => bucket?.(),
+    bucketId: () => {
+      if (resolvedBucket) return resolvedBucket;
+      for (const provider of tokensInUse) {
+        const next = provider.getBucketId();
+        if (next) return (resolvedBucket = next);
+      }
+      return undefined;
+    },
     status: () =>
       closed
         ? Promise.reject(
@@ -2168,6 +2191,7 @@ const RemoteBootstrapData = z
     signingPublicKey: z.string().regex(/^[0-9a-f]{64}$/),
     machineId: z.string().min(1).max(128),
     deploymentUrl: z.string().url(),
+    ingressUrl: z.string().url().optional(),
   })
   .strict();
 const RemoteBootstrap = RemoteBootstrapData.extend({
@@ -2183,6 +2207,7 @@ const remoteBootstrapBytes = (value: z.infer<typeof RemoteBootstrapData>) =>
       value.signingPublicKey,
       value.machineId,
       value.deploymentUrl,
+      ...(value.ingressUrl !== undefined ? [value.ingressUrl] : []),
     ])
   );
 function withMachineBootstrapLease<A>(

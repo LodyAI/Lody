@@ -231,6 +231,24 @@ A failed download leaves the old daemon running. Unconfirmed termination blocks
 replacement; a clean candidate failure restores the compatible retained release
 once. Remote disconnection does not roll back a locally healthy daemon.
 
+`lody upgrade` is the local one-step upgrade (`src/commands/upgrade.ts`). It classifies
+the running entry (`lib/cli-self-upgrade.ts`). A global npm/pnpm/Yarn/Bun/Volta install
+resolves the channel's dist-tag to an exact version (an explicit `--target-version` is
+compared locally, so downgrade confirmation never depends on the registry), installs that
+version, then runs `daemon restart` with the running daemon's recorded start arguments
+through the upgraded `lody` on PATH. Windows stops the daemon first because open files
+cannot be replaced. The runner records credential-free start arguments in `daemon.pid`
+(`startArgs`), and a bare `daemon restart` reuses them; a daemon from an older runner has
+no record and is never restarted automatically. A PATH that still resolves an old `lody`
+leaves the daemon running. A managed installation, or an npm CLI whose launcher forwards
+to a published managed service, sends a running POSIX daemon the `daemon upgrade` request
+above and polls its durable outcome, reporting `blocked` as possibly stopped; without a
+Host it downloads the verified release and runs that release's own `daemon install`.
+Managed channel switches and Windows managed upgrades go through the official installer,
+because each channel is a separate distribution and the Windows `lody` command runs the
+fixed entry it would replace. Desktop builds, npx caches and project-local dependencies are
+refused with instructions, and foreground or desktop Hosts are never stopped.
+
 Windows automatic updates and encrypted remote lifecycle control are unavailable
 until their ownership/authorization contracts are implemented. Containers and
 external package managers retain update ownership. Fixed-entry upgrades remain

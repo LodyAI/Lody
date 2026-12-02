@@ -58,6 +58,8 @@ export function scheduleDefinitionFingerprint(
   if (definition.messageVersion === 1 && !document.message)
     throw new Error('Scheduled message payload is missing');
   if (document.message) {
+    if (definition.mcpServerIds !== undefined)
+      throw new Error('Scheduled messages store MCP selection in the message payload');
     ScheduledMessageSchema.parse(document.message);
     const text = scheduledMessagePrompt(document.message);
     if (text !== document.prompt)

@@ -65,6 +65,7 @@ export async function runDiscoveryList(
         ...(machineId ? { machineId } : {}),
         ...(options.kind ? { kind: options.kind } : {}),
         ...(options.onlineStatus ? { onlineStatus: options.onlineStatus } : {}),
+        ...(resource === 'machine' ? { verbose: true } : {}),
       };
       let page = await discovery.list(resource, query);
       const items: DiscoveryRow[] = [...page.items];

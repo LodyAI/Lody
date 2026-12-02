@@ -262,6 +262,11 @@ const styles = stylex.create({
   editable: { outline: 'none', cursor: 'text' },
   handle: { cursor: 'pointer', touchAction: 'none' },
   blockSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 14%, transparent)` },
+  blockSelectedMobile: {
+    boxShadow: `-8px 0 0 0 color-mix(in srgb, ${colors.accent} 14%, transparent), 8px 0 0 0 color-mix(in srgb, ${colors.accent} 14%, transparent)`,
+  },
+  selectMarkOn: { color: colors.onAccent, fill: colors.accent, flexShrink: 0 },
+  selectMarkOff: { color: colors.tertiaryLabel, flexShrink: 0 },
   joinTop: { borderTopLeftRadius: 0, borderTopRightRadius: 0 },
   joinBottom: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
   sectionMobile: { gap: 0, paddingBlock: 0, paddingTop: '20px', paddingBottom: space[1] },
@@ -587,6 +592,7 @@ function TodayZoomedOutline(props: { store: TodayPageStore; root: TodayNodeId })
         title
         active={!!controller?.isActive(store, root)}
         selected={rootSelected}
+        selecting={!!controller?.isMultiSelecting()}
       />
       {subtree.visible.length === 0 ? (
         <TodayAddChild store={store} parentId={root} />
@@ -649,6 +655,7 @@ function rowState(
     node,
     active: !!controller?.isActive(store, node.id),
     selected,
+    selecting: !!controller?.isMultiSelecting(),
     // A run of selected rows reads as one block: only its ends are rounded.
     joinsPrevious: selected && isSelected(index - 1),
     joinsNext: selected && isSelected(index + 1),
@@ -767,6 +774,7 @@ const TodayRow = memo(function TodayRow(props: {
   selected: boolean;
   joinsPrevious?: boolean;
   joinsNext?: boolean;
+  selecting?: boolean;
   /** The zoomed node's own row: its text as the view's title, without fold or bullet. */
   title?: boolean;
 }) {
@@ -777,7 +785,7 @@ const TodayRow = memo(function TodayRow(props: {
   const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
-  const selectionMode = mobile && !!controller?.getBlockSelection();
+  const selectionMode = mobile && !!props.selecting;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
 
@@ -832,6 +840,7 @@ const TodayRow = memo(function TodayRow(props: {
           styles.rowMobile,
           title && styles.rowTitle,
           selected && styles.blockSelected,
+          selected && styles.blockSelectedMobile,
           selected && props.joinsPrevious && styles.joinTop,
           selected && props.joinsNext && styles.joinBottom
         )}
@@ -932,9 +941,9 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {selected ? (
-              <CheckCircle2 size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              <CheckCircle2 size={18} {...stylex.props(styles.selectMarkOn)} />
             ) : (
-              <Circle size={16} style={{ color: 'var(--muted-foreground)', flexShrink: 0 }} />
+              <Circle size={18} strokeWidth={1.5} {...stylex.props(styles.selectMarkOff)} />
             )}
           </button>
         ) : parent && node ? (

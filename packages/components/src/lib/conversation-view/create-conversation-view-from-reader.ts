@@ -1,5 +1,10 @@
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
-import type { MessageContent, SessionHistory, SessionId } from '@lody/shared';
+import {
+  SESSION_HISTORY_READ_MAX_PAGE,
+  type MessageContent,
+  type SessionHistory,
+  type SessionId,
+} from '@lody/shared';
 import type {
   SessionDataChange,
   SessionDirectoryRow,
@@ -75,6 +80,15 @@ export type CreateConversationViewFromReaderOptions = {
 /** Item budget for deferred tail hydration. */
 const IDLE_CHUNK_ITEMS = 1_200;
 const DIRECTORY_PAGE_SIZE = 40;
+/**
+ * Older pages a whole-directory lease reads, doubling per page up to the cap.
+ * Each applied page is a structural change every whole-conversation consumer
+ * re-renders in full, so a lease walking a long history in fixed small pages
+ * costs quadratic work; doubling keeps it to a logarithmic number of changes.
+ * The reader bounds bytes on its own side.
+ */
+const DIRECTORY_LEASE_FIRST_PAGE = 500;
+const DIRECTORY_LEASE_MAX_PAGE = 8_000;
 const unloadedTurnId = (position: number): string => `${UNLOADED_TURN_PREFIX}${position}`;
 
 /** Sentinel: the change carried no `to`, so the whole directory is re-read. */
@@ -99,22 +113,47 @@ const phantomRow = (position: number): TurnIndexRow => ({
   planCount: 0,
 });
 
+/** The id a directory entry's row will carry, without building the row. */
+const idOfEntry = (entry: SessionDirectoryRow, fallbackPosition = 0): string =>
+  entry.state === 'ready' && entry.scalars
+    ? entry.scalars.id
+    : `invalid-turn:${entry.position ?? fallbackPosition}`;
+
 const unloadedRow = (position: number): TurnIndexRow => ({
   ...phantomRow(position),
   id: unloadedTurnId(position),
 });
 
+const isPositionalPage = (
+  page: SessionHistoryDirectoryPage
+): page is SessionHistoryDirectoryPage & {
+  readonly startPosition: number;
+  readonly totalCount: number;
+} => page.startPosition !== undefined && page.totalCount !== undefined;
+
 const validatePage = (page: SessionHistoryDirectoryPage, latest = false): void => {
+  if (isPositionalPage(page)) {
+    if (
+      !Number.isSafeInteger(page.startPosition) ||
+      !Number.isSafeInteger(page.totalCount) ||
+      page.startPosition < 0 ||
+      page.totalCount < page.startPosition + page.rows.length ||
+      page.rows.some((row, index) => row.position !== page.startPosition + index) ||
+      page.hasMoreOlder !== page.startPosition > 0 ||
+      page.hasMoreOlder !== (typeof page.cursor === 'string' && page.cursor.length > 0) ||
+      (page.rows.length === 0 && page.totalCount !== 0) ||
+      (latest && page.startPosition + page.rows.length !== page.totalCount)
+    ) {
+      throw new Error('History directory page is incomplete or inconsistent');
+    }
+    return;
+  }
   if (
-    !Number.isSafeInteger(page.startPosition) ||
-    !Number.isSafeInteger(page.totalCount) ||
-    page.startPosition < 0 ||
-    page.totalCount < page.startPosition + page.rows.length ||
-    page.rows.some((row, index) => row.position !== page.startPosition + index) ||
-    page.hasMoreOlder !== page.startPosition > 0 ||
-    page.hasMoreOlder !== (typeof page.cursor === 'string' && page.cursor.length > 0) ||
-    (page.rows.length === 0 && page.totalCount !== 0) ||
-    (latest && page.startPosition + page.rows.length !== page.totalCount)
+    page.startPosition !== undefined ||
+    page.totalCount !== undefined ||
+    typeof page.hasMoreOlder !== 'boolean' ||
+    (page.hasMoreOlder && !(typeof page.cursor === 'string' && page.cursor.length > 0)) ||
+    page.rows.some((row) => row.state === 'ready' && !row.scalars?.id)
   ) {
     throw new Error('History directory page is incomplete or inconsistent');
   }
@@ -155,9 +194,29 @@ export function createConversationViewFromReader(
   const now = options.now ?? Date.now;
   let lastUpdateAt: number | null = null;
 
-  /** Position-aligned with the raw directory; every row owns an id. */
+  /**
+   * Position-aligned with the raw directory. A paged view leaves unloaded
+   * positions as holes: only loaded rows are allocated, and `rowAt`/`idAt`
+   * answer a hole with its sentinel. Nothing proportional to the whole
+   * conversation is built per page.
+   */
   let rows: TurnIndexRow[] = [];
   let ids: string[] = [];
+  /** Sentinel rows handed out for holes, so a position keeps one identity. */
+  const sentinels = new Map<number, TurnIndexRow>();
+  const rowAt = (position: number): TurnIndexRow | undefined => {
+    if (position < 0 || position >= ids.length) return undefined;
+    const row = rows[position];
+    if (row) return row;
+    let sentinel = sentinels.get(position);
+    if (!sentinel) sentinels.set(position, (sentinel = unloadedRow(position)));
+    return sentinel;
+  };
+  /** Loaded positions of a paged view, ascending; every position otherwise. */
+  const loadedPositions = (): number[] =>
+    pagedReader && !cursorAddressed
+      ? [...pagedDirectoryRows.keys()].sort((a, b) => a - b)
+      : Array.from({ length: ids.length }, (_, index) => index);
   const pagedReader =
     reader.readLatestDirectoryPage && reader.readOlderDirectoryPage
       ? {
@@ -165,13 +224,33 @@ export function createConversationViewFromReader(
           readOlder: reader.readOlderDirectoryPage.bind(reader),
         }
       : undefined;
+  let cursorAddressed = false;
+  let rebasePending = false;
+  let rebaseEpoch = 0;
   let absoluteStart = 0;
   let pageTotalCount = 0;
   let olderCursor: string | null = null;
   let hasMoreOlder = false;
   let olderPageRequest: Promise<boolean> | undefined;
   let directoryInitialized = false;
-  const directoryLeases = new Set<() => void>();
+  let structuralFlushing = false;
+  const directoryLeases = new Set<{
+    release: () => void;
+    wakeParked: () => void;
+    wakeWaitingForReady: () => void;
+  }>();
+  const isDirectoryReady = () =>
+    directoryInitialized &&
+    !structuralFlushing &&
+    dirtyFrom > dirtyTo &&
+    !pendingChanges.some((change) => change.kind === 'structure');
+  const wakeDirectoryLeases = () => {
+    if (!isDirectoryReady()) return;
+    for (const lease of directoryLeases) {
+      lease.wakeWaitingForReady();
+      if (hasMoreOlder) lease.wakeParked();
+    }
+  };
   const indexById = new Map<string, number>();
   /** Insertion order is LRU order: `touch` moves a turn to the end. */
   const hydrated = new Map<string, SessionHistory>();
@@ -231,6 +310,8 @@ export function createConversationViewFromReader(
   const acceptsToken = (id: string, token: { structure: number; turn: number }) =>
     !disposed && structureEpoch === token.structure && (turnEpoch.get(id) ?? 0) === token.turn;
   let idleCancel: (() => void) | null = null;
+  let idleRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleRetryDelayMs = 50;
   let resolveReady: () => void = () => {};
   let readyResolved = false;
   const ready = new Promise<void>((resolve) => {
@@ -255,7 +336,7 @@ export function createConversationViewFromReader(
    * re-materialized every hydrated body between the two.
    */
   const dirtyIds = new Set<string>();
-  let flushRunning = false;
+  let activeFlushPromise: Promise<void> | undefined;
   let flushRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let flushRetryPending = false;
   let flushRetryDelayMs = 50;
@@ -287,8 +368,9 @@ export function createConversationViewFromReader(
     }
   };
 
-  const rowFromDirectory = (entry: SessionDirectoryRow): TurnIndexRow => {
-    if (entry.state !== 'ready' || !entry.scalars) return phantomRow(entry.position);
+  const rowFromDirectory = (entry: SessionDirectoryRow, fallbackPosition = 0): TurnIndexRow => {
+    if (entry.state !== 'ready' || !entry.scalars)
+      return phantomRow(entry.position ?? fallbackPosition);
     const row = pickIndexScalars(entry.scalars as unknown as Record<string, unknown>);
     // Send-critical metadata comes from the directory row itself, before any
     // body hydration; the shared projection already kept explicit empty
@@ -345,9 +427,10 @@ export function createConversationViewFromReader(
     for (const [id, index] of indexById) {
       if (index >= from) indexById.delete(id);
     }
-    for (let i = from; i < ids.length; i += 1) {
-      const id = ids[i]!;
-      if (!indexById.has(id)) indexById.set(id, i);
+    for (const i of loadedPositions()) {
+      if (i < from) continue;
+      const id = ids[i];
+      if (id !== undefined && !indexById.has(id)) indexById.set(id, i);
     }
   };
 
@@ -488,8 +571,8 @@ export function createConversationViewFromReader(
     let deferred = false;
     const targets: string[] = [];
     for (let i = ids.length - 1; i >= tailStart(); i -= 1) {
-      const id = ids[i]!;
-      if (isUnloadedTurnId(id)) continue;
+      const id = ids[i];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
       if (hydrated.has(id)) continue;
       const weight = Math.max(1, rows[i]?.itemCount ?? 0);
       // The newest turn is always admitted; a turn that alone exceeds what is
@@ -507,16 +590,38 @@ export function createConversationViewFromReader(
 
   // Idle work only fills the retained tail. Offscreen summaries are produced
   // by explicit window/outline leases, never by scanning the entire history.
+  const scheduleIdleRetry = () => {
+    if (disposed || idleRetryTimer) return;
+    const delay = idleRetryDelayMs;
+    idleRetryDelayMs = Math.min(2_000, idleRetryDelayMs * 2);
+    idleRetryTimer = setTimeout(() => {
+      idleRetryTimer = undefined;
+      scheduleIdlePass();
+    }, delay);
+  };
+
   const runIdleChunk = async () => {
     if (disposed) return;
-    const deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    let deferred: boolean;
+    try {
+      deferred = await ensureTailHydrated(IDLE_CHUNK_ITEMS, true);
+    } catch {
+      resolveReady();
+      scheduleIdleRetry();
+      return;
+    }
     if (disposed) return;
+    idleRetryDelayMs = 50;
     if (deferred) scheduleIdlePass();
     else resolveReady();
   };
 
   const scheduleIdlePass = () => {
     if (disposed || idleCancel) return;
+    if (idleRetryTimer) {
+      clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
+    }
     idleCancel = scheduleIdle(() => {
       idleCancel = null;
       void runIdleChunk();
@@ -608,10 +713,11 @@ export function createConversationViewFromReader(
     reportedIds?: ReadonlySet<string>
   ): Promise<void> => {
     let structuralFrom = Infinity;
-    for (const entry of entries) {
-      const id = rowFromDirectory(entry).id;
-      if (entry.position >= ids.length || ids[entry.position] !== id) {
-        structuralFrom = Math.min(structuralFrom, entry.position);
+    for (const [offset, entry] of entries.entries()) {
+      const pos = entry.position ?? from + offset;
+      const id = rowFromDirectory(entry, pos).id;
+      if (pos >= ids.length || ids[pos] !== id) {
+        structuralFrom = Math.min(structuralFrom, pos);
       }
     }
     // `to` is the range endpoint the adapter reported, never the authoritative
@@ -622,26 +728,41 @@ export function createConversationViewFromReader(
     // with the directory by `flushDirty`, so a later append cannot pair a new
     // length with an old row set.
     if (authoritativeCount !== ids.length) {
-      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length));
+      structuralFrom = Math.min(structuralFrom, Math.min(from, ids.length, authoritativeCount));
     }
     const structural = Number.isFinite(structuralFrom);
-    if (structural && pagedReader) {
+    if (structural && reportedIds === undefined) {
+      structuralFrom = Math.min(structuralFrom, from, ids.length, authoritativeCount);
+    }
+    const expectedLength = Math.max(0, authoritativeCount - structuralFrom);
+    const completeSlice =
+      entries.length === expectedLength &&
+      entries.every((entry, offset) => entry.position === structuralFrom + offset);
+    if (structural && (pagedReader || reportedIds !== undefined || !completeSlice)) {
       structureEpoch += 1;
-      mergeDirty(structuralFrom, Math.max(authoritativeCount, ids.length));
+      mergeDirty(
+        Math.min(structuralFrom, ids.length, authoritativeCount),
+        Math.max(authoritativeCount, ids.length)
+      );
       return;
     }
 
     if (!structural) {
+      const becameReady = !directoryInitialized;
+      if (becameReady) {
+        directoryInitialized = true;
+        structureEpoch += 1;
+      }
       const toReRead: string[] = [];
       const evictedChanges: number[] = [];
       const indexIds: string[] = [];
       let touched = false;
-      for (const entry of entries) {
-        const pos = entry.position;
+      for (const [offset, entry] of entries.entries()) {
+        const pos = entry.position ?? from + offset;
         if (pagedReader && pos >= 0 && pos < pageTotalCount) {
           pagedDirectoryRows.set(pos, entry);
         }
-        const row = carryBodyFacts(rows[pos], rowFromDirectory(entry));
+        const row = carryBodyFacts(rows[pos], rowFromDirectory(entry, pos));
         const old = rows[pos];
         // A turn the notification did not name kept its body: re-reading it
         // would cost a full materialization and hand the renderer a new object
@@ -672,7 +793,18 @@ export function createConversationViewFromReader(
         touched = true;
         indexIds.push(row.id);
       }
-      if (!touched) return;
+      if (!touched) {
+        if (reportedIds === undefined) structuralFlushing = false;
+        if (becameReady) {
+          bump();
+          emit({ kind: 'structure', from: 0, to: ids.length });
+          wakeDirectoryLeases();
+        } else if (reportedIds === undefined && isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
+          wakeDirectoryLeases();
+        }
+        return;
+      }
       bump();
       emit({ kind: 'changed', ids: [], indexIds });
       // Index notifications also occur for summary maintenance. A storage
@@ -682,6 +814,16 @@ export function createConversationViewFromReader(
       if (evictedChanges.length > 0)
         emit({ kind: 'changed', ids: evictedChanges.map((pos) => ids[pos]!) });
       if (toReRead.length > 0) await applyHydratedReplacement(toReRead);
+      if (disposed) return;
+      if (reportedIds === undefined) {
+        structuralFlushing = false;
+        if (isDirectoryReady()) {
+          emit({ kind: 'structure', from: 0, to: 0 });
+          wakeDirectoryLeases();
+        }
+      } else if (becameReady) {
+        wakeDirectoryLeases();
+      }
       return;
     }
 
@@ -704,28 +846,38 @@ export function createConversationViewFromReader(
     rows.length = fromIndex;
     ids.length = fromIndex;
     const touchedSurvivors = new Set<string>();
-    for (const entry of entries) {
-      const row = rowFromDirectory(entry);
+    for (const [offset, entry] of entries.entries()) {
+      const pos = entry.position ?? fromIndex + offset;
+      const row = rowFromDirectory(entry, pos);
       // A mixed batch (content edit + structural edit) carries content changes
       // to turns that survive the structural edit; their bodies must refresh.
       if (rowChanged(oldById.get(row.id), row)) bumpTurn(row.id);
-      rows[entry.position] = row;
-      ids[entry.position] = row.id;
+      rows[pos] = row;
+      ids[pos] = row.id;
       if (hydrated.has(row.id)) touchedSurvivors.add(row.id);
     }
+    directoryInitialized = true;
     rebuildLookups(fromIndex);
     evict();
     // Re-read the hydrated/pinned turns whose membership is still present but
     // whose position may have changed, plus the fresh tail.
-    await ensureTailHydrated(hydrateItemBudget, false);
+    let tailHydrationFailed = false;
+    try {
+      await ensureTailHydrated(hydrateItemBudget, false);
+    } catch {
+      tailHydrationFailed = true;
+      scheduleIdleRetry();
+    }
     if (disposed) return;
     if (touchedSurvivors.size > 0) {
       await applyHydratedReplacement([...touchedSurvivors]);
       if (disposed) return;
     }
+    structuralFlushing = false;
     bump();
     emit({ kind: 'structure', from: fromIndex, to: ids.length });
-    scheduleIdlePass();
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
   };
 
   const mergeDirty = (from: number, to: number) => {
@@ -780,7 +932,11 @@ export function createConversationViewFromReader(
     if (!pagedReader) throw new Error('History reader does not support older pages');
     const first = await pagedReader.readLatest(Math.min(500, Math.max(1, targetCount)));
     validatePage(first, true);
-    const pages: SessionHistoryDirectoryPage[] = [first];
+    if (!isPositionalPage(first)) return first;
+    const pages: (SessionHistoryDirectoryPage & {
+      readonly startPosition: number;
+      readonly totalCount: number;
+    })[] = [first];
     const desiredStart = Math.max(
       0,
       throughPosition === undefined
@@ -796,6 +952,7 @@ export function createConversationViewFromReader(
       validatePage(older);
       const newer = pages[0]!;
       if (
+        !isPositionalPage(older) ||
         older.totalCount !== first.totalCount ||
         older.startPosition + older.rows.length !== newer.startPosition
       ) {
@@ -814,6 +971,196 @@ export function createConversationViewFromReader(
     };
   };
 
+  const applyCursorOlderPage = (
+    page: SessionHistoryDirectoryPage,
+    expectedStructureEpoch?: number
+  ): boolean => {
+    if (expectedStructureEpoch !== undefined && structureEpoch !== expectedStructureEpoch) {
+      return false;
+    }
+    const previousCursor = olderCursor;
+    const previousHasMore = hasMoreOlder;
+    const seen = new Set(indexById.keys());
+    const prependedRows: TurnIndexRow[] = [];
+    const prependedIds: string[] = [];
+    for (const [offset, entry] of page.rows.entries()) {
+      const row = rowFromDirectory(entry, offset);
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      prependedRows.push(row);
+      prependedIds.push(row.id);
+    }
+    const nextCursor = page.hasMoreOlder ? page.cursor : null;
+    const nextHasMore = page.hasMoreOlder && nextCursor !== null;
+    if (prependedRows.length === 0) {
+      if (nextHasMore && nextCursor === previousCursor) {
+        hasMoreOlder = false;
+        olderCursor = null;
+        structureEpoch += 1;
+        bump();
+        emit({ kind: 'structure', from: 0, to: ids.length });
+        wakeDirectoryLeases();
+        return false;
+      }
+      hasMoreOlder = nextHasMore;
+      olderCursor = nextCursor;
+      if (previousHasMore !== nextHasMore) {
+        structureEpoch += 1;
+        bump();
+        emit({ kind: 'structure', from: 0, to: ids.length });
+        wakeDirectoryLeases();
+        return true;
+      }
+      return nextCursor !== previousCursor;
+    }
+    rows = [...prependedRows, ...rows];
+    ids = [...prependedIds, ...ids];
+    absoluteStart = 0;
+    olderCursor = nextCursor;
+    hasMoreOlder = nextHasMore;
+    rebuildLookups(0);
+    structureEpoch += 1;
+    bump();
+    emit({ kind: 'structure', from: 0, to: ids.length });
+    wakeDirectoryLeases();
+    return true;
+  };
+
+  const applyCursorWindow = async (
+    nextEntries: readonly SessionDirectoryRow[],
+    nextHasMoreOlder: boolean,
+    nextOlderCursor: string | null,
+    pageOptions: {
+      readonly refreshSurvivors?: boolean;
+      readonly expectedStructureEpoch?: number;
+      readonly rebasing?: boolean;
+      readonly rebaseEpochAtStart?: number;
+    } = {}
+  ): Promise<boolean> => {
+    if (
+      pageOptions.expectedStructureEpoch !== undefined &&
+      structureEpoch !== pageOptions.expectedStructureEpoch
+    ) {
+      return false;
+    }
+    const previousById = new Map<string, TurnIndexRow>();
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id !== undefined) previousById.set(id, rows[i]!);
+    }
+    const previousIds = [...ids];
+    const nextRows: TurnIndexRow[] = [];
+    const nextIds: string[] = [];
+    const nextIdSet = new Set<string>();
+    for (const [index, entry] of nextEntries.entries()) {
+      const built = rowFromDirectory(entry, index);
+      if (nextIdSet.has(built.id)) continue;
+      nextIdSet.add(built.id);
+      const old = previousById.get(built.id);
+      const row = carryBodyFacts(old, built);
+      nextRows.push(old && !pageOptions.refreshSurvivors && !rowChanged(old, row) ? old : row);
+      nextIds.push(row.id);
+    }
+
+    const resolvedNextCursor = nextHasMoreOlder ? nextOlderCursor : null;
+    const structureChanged =
+      previousIds.length !== nextIds.length ||
+      previousIds.some((id, index) => id !== nextIds[index]) ||
+      hasMoreOlder !== (nextHasMoreOlder && resolvedNextCursor !== null) ||
+      olderCursor !== resolvedNextCursor;
+    const structuralSignal =
+      structureChanged || !directoryInitialized || pageOptions.rebasing === true || rebasePending;
+
+    const minLen = Math.min(previousIds.length, nextIds.length);
+    let structureFrom = minLen;
+    for (let i = 0; i < minLen; i += 1) {
+      if (previousIds[i] !== nextIds[i]) {
+        structureFrom = i;
+        break;
+      }
+    }
+    if (structureFrom === nextIds.length && previousIds.length === nextIds.length) {
+      structureFrom = 0;
+    }
+
+    const touchedSurvivors: string[] = [];
+    const changedIds: string[] = [];
+    for (let index = 0; index < nextRows.length; index += 1) {
+      const row = nextRows[index]!;
+      const old = previousById.get(row.id);
+      const refresh = pageOptions.refreshSurvivors === true && old !== undefined;
+      if (rowChanged(old, row) || refresh) {
+        bumpTurn(row.id);
+        changedIds.push(row.id);
+        if (hydrated.has(row.id)) touchedSurvivors.push(row.id);
+        else row.summary = undefined;
+      }
+    }
+    for (const id of previousById.keys()) {
+      if (nextIdSet.has(id)) continue;
+      hydrated.delete(id);
+      pins.delete(id);
+      bumpTurn(id);
+    }
+
+    rows = nextRows;
+    ids = nextIds;
+    directoryInitialized = true;
+    absoluteStart = 0;
+    olderCursor = resolvedNextCursor;
+    hasMoreOlder = nextHasMoreOlder && olderCursor !== null;
+    if (
+      pageOptions.rebaseEpochAtStart === undefined ||
+      rebaseEpoch === pageOptions.rebaseEpochAtStart
+    ) {
+      rebasePending = false;
+    }
+    rebuildLookups(0);
+    evict();
+    if (structuralSignal) structureEpoch += 1;
+    let tailHydrationFailed = false;
+    if (structuralSignal) {
+      try {
+        await ensureTailHydrated(hydrateItemBudget, false);
+      } catch {
+        tailHydrationFailed = true;
+        scheduleIdleRetry();
+      }
+    }
+    if (disposed) return false;
+    if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
+    if (disposed) return false;
+    const touchedSet = new Set(touchedSurvivors);
+    const preStructureEvictedChanges =
+      structuralSignal && structureFrom > 0
+        ? changedIds.filter((id) => {
+            const pos = indexById.get(id);
+            return pos !== undefined && pos < structureFrom && !touchedSet.has(id);
+          })
+        : [];
+    if (structuralSignal || pageOptions.refreshSurvivors === true) structuralFlushing = false;
+    bump();
+    if (preStructureEvictedChanges.length > 0) {
+      emit({
+        kind: 'changed',
+        ids: preStructureEvictedChanges,
+        indexIds: nextIds,
+      });
+    }
+    emit(
+      structuralSignal
+        ? { kind: 'structure', from: structureFrom, to: ids.length }
+        : {
+            kind: 'changed',
+            ids: changedIds,
+            indexIds: nextIds,
+          }
+    );
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
+    return true;
+  };
+
   const applyPagedWindow = async (
     page: SessionHistoryDirectoryPage,
     pageOptions: {
@@ -823,6 +1170,13 @@ export function createConversationViewFromReader(
       readonly expectedStructureEpoch?: number;
     } = {}
   ): Promise<boolean> => {
+    if (!isPositionalPage(page)) {
+      cursorAddressed = true;
+      return applyCursorWindow(page.rows, page.hasMoreOlder, page.cursor, {
+        refreshSurvivors: pageOptions.refreshSurvivors,
+        expectedStructureEpoch: pageOptions.expectedStructureEpoch,
+      });
+    }
     if (
       pageOptions.expectedStructureEpoch !== undefined &&
       structureEpoch !== pageOptions.expectedStructureEpoch
@@ -840,11 +1194,11 @@ export function createConversationViewFromReader(
       pageOptions.refreshSurvivors !== true
     ) {
       const previousStart = absoluteStart;
-      for (const entry of page.rows) {
-        const position = entry.position;
+      for (const [offset, entry] of page.rows.entries()) {
+        const position = entry.position ?? page.startPosition + offset;
         const oldId = ids[position];
         if (oldId && indexById.get(oldId) === position) indexById.delete(oldId);
-        const row = rowFromDirectory(entry);
+        const row = rowFromDirectory(entry, position);
         pagedDirectoryRows.set(position, entry);
         rows[position] = row;
         ids[position] = row.id;
@@ -860,8 +1214,13 @@ export function createConversationViewFromReader(
       return true;
     }
     const previousOlderCursor = olderCursor;
-    const previousById = new Map(ids.map((id, index) => [id, rows[index]! as TurnIndexRow]));
-    const previousIds = new Set(ids);
+    const previousLoaded = loadedPositions();
+    const previousById = new Map<string, TurnIndexRow>();
+    for (const position of previousLoaded) {
+      const id = ids[position];
+      if (id !== undefined) previousById.set(id, rows[position]!);
+    }
+    const previousIds = new Set(previousById.keys());
     if (pageOptions.clearFrom !== undefined) {
       for (const position of [...pagedDirectoryRows.keys()]) {
         if (position >= pageOptions.clearFrom) pagedDirectoryRows.delete(position);
@@ -870,7 +1229,9 @@ export function createConversationViewFromReader(
     for (const position of [...pagedDirectoryRows.keys()]) {
       if (position >= page.totalCount) pagedDirectoryRows.delete(position);
     }
-    for (const entry of page.rows) pagedDirectoryRows.set(entry.position, entry);
+    for (const [offset, entry] of page.rows.entries()) {
+      pagedDirectoryRows.set(entry.position ?? page.startPosition + offset, entry);
+    }
     let nextAbsoluteStart = page.startPosition;
     for (const position of pagedDirectoryRows.keys()) {
       nextAbsoluteStart = Math.min(nextAbsoluteStart, position);
@@ -883,24 +1244,51 @@ export function createConversationViewFromReader(
     // if that boundary was loaded from position zero, the old null cursor wins.
     const retainedOlderPrefix = nextAbsoluteStart < page.startPosition;
     const nextOlderCursor = retainedOlderPrefix ? previousOlderCursor : page.cursor;
-    const nextRows = Array.from({ length: page.totalCount }, (_, position) => {
-      const entry = pagedDirectoryRows.get(position);
-      if (!entry) return unloadedRow(position);
-      const row = rowFromDirectory(entry);
-      return carryBodyFacts(previousById.get(row.id), row);
-    });
-    const nextIds = nextRows.map((row) => row.id);
-    const nextIdSet = new Set(nextIds);
+    const nextLoaded = [...pagedDirectoryRows.keys()].sort((a, b) => a - b);
+    const nextRows: TurnIndexRow[] = new Array<TurnIndexRow>(page.totalCount);
+    const nextIds: string[] = new Array<string>(page.totalCount);
+    const reportedFrom = pageOptions.clearFrom ?? 0;
+    for (const position of nextLoaded) {
+      const storedEntry = pagedDirectoryRows.get(position)!;
+      const old = previousById.get(idOfEntry(storedEntry, position));
+      const row = carryBodyFacts(old, rowFromDirectory(storedEntry, position));
+      nextRows[position] =
+        old && position < reportedFrom && ids[position] === row.id && !rowChanged(old, row)
+          ? old
+          : row;
+      nextIds[position] = row.id;
+    }
+    const nextIdSet = new Set<string>();
+    for (const position of nextLoaded) nextIdSet.add(nextIds[position]!);
     const structureChanged =
       absoluteStart !== nextAbsoluteStart ||
       ids.length !== nextIds.length ||
-      ids.some((id, index) => id !== nextIds[index]);
-    const structuralSignal = structureChanged || pageOptions.refreshSurvivors === true;
+      previousLoaded.length !== nextLoaded.length ||
+      previousLoaded.some(
+        (position, index) => position !== nextLoaded[index] || ids[position] !== nextIds[position]
+      );
+    const structuralSignal =
+      structureChanged || !directoryInitialized || pageOptions.refreshSurvivors === true;
+    let structureFrom = pageOptions.clearFrom ?? 0;
+    if (absoluteStart !== nextAbsoluteStart)
+      structureFrom = Math.min(structureFrom, absoluteStart, nextAbsoluteStart);
+    for (const position of previousLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
+    for (const position of nextLoaded) {
+      if (position >= structureFrom) break;
+      if (ids[position] !== nextIds[position]) structureFrom = position;
+    }
     const touchedSurvivors: string[] = [];
-    for (let index = 0; index < nextRows.length; index += 1) {
+    for (const index of nextLoaded) {
       const row = nextRows[index]!;
       const old = previousById.get(row.id);
-      if (rowChanged(old, row) || (pageOptions.refreshSurvivors === true && old !== undefined)) {
+      const refresh =
+        pageOptions.refreshSurvivors === true &&
+        old !== undefined &&
+        index >= (pageOptions.clearFrom ?? 0);
+      if (rowChanged(old, row) || refresh) {
         bumpTurn(row.id);
         if (hydrated.has(row.id)) touchedSurvivors.push(row.id);
         else row.summary = undefined;
@@ -923,22 +1311,33 @@ export function createConversationViewFromReader(
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
-    const appliedStructureEpoch = structureEpoch;
-    if (structuralSignal) await ensureTailHydrated(hydrateItemBudget, false);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    let tailHydrationFailed = false;
+    if (structuralSignal) {
+      try {
+        await ensureTailHydrated(hydrateItemBudget, false);
+      } catch {
+        tailHydrationFailed = true;
+        scheduleIdleRetry();
+      }
+    }
+    if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
-    if (disposed || structureEpoch !== appliedStructureEpoch) return false;
+    if (disposed) return false;
+    if (structuralSignal) structuralFlushing = false;
     bump();
     emit(
       structuralSignal
-        ? { kind: 'structure', from: 0, to: ids.length }
+        ? { kind: 'structure', from: structureFrom, to: ids.length }
         : {
             kind: 'changed',
             ids: touchedSurvivors,
-            indexIds: page.rows.map((row) => rowFromDirectory(row).id),
+            indexIds: page.rows.map((row, index) =>
+              rowFromDirectory(row, page.startPosition + index).id
+            ),
           }
     );
-    scheduleIdlePass();
+    wakeDirectoryLeases();
+    if (!tailHydrationFailed) scheduleIdlePass();
     return true;
   };
 
@@ -946,6 +1345,73 @@ export function createConversationViewFromReader(
     if (pagedReader) {
       const structureBefore = structureEpoch;
       try {
+        if (cursorAddressed) {
+          const rebasing = rebasePending;
+          const rebaseEpochAtStart = rebaseEpoch;
+          const retainedCount = ids.length;
+          const targetCount = rebasing
+            ? DIRECTORY_PAGE_SIZE
+            : Math.max(DIRECTORY_PAGE_SIZE, retainedCount);
+          const firstLimit = Math.min(targetCount, SESSION_HISTORY_READ_MAX_PAGE);
+          const latest = await pagedReader.readLatest(firstLimit);
+          validatePage(latest, true);
+          if (disposed) return;
+          if (structureEpoch !== structureBefore) {
+            mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+            return;
+          }
+          if (isPositionalPage(latest)) {
+            cursorAddressed = false;
+            if (rebaseEpoch === rebaseEpochAtStart) rebasePending = false;
+            const applied = await applyPagedWindow(latest, {
+              refreshSurvivors: true,
+              clearFrom: Math.max(0, from),
+              expectedStructureEpoch: structureBefore,
+            });
+            if (applied) noteFlushSuccess();
+            return;
+          }
+          const pageStack: (readonly SessionDirectoryRow[])[] = [latest.rows];
+          let collectedCount = latest.rows.length;
+          let nextHasMore = latest.hasMoreOlder;
+          let nextCursor = latest.cursor;
+          let desiredCount = targetCount;
+          if (!rebasing && ids.length > 0 && latest.rows.length > 0) {
+            const latestFirstId = rowFromDirectory(latest.rows[0]!, 0).id;
+            const overlapIndex = ids.indexOf(latestFirstId);
+            if (overlapIndex > 0) {
+              desiredCount = Math.max(desiredCount, latest.rows.length + overlapIndex);
+            }
+          }
+          while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
+            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount);
+            const older = await pagedReader.readOlder(nextCursor, remaining);
+            validatePage(older);
+            if (disposed) return;
+            if (structureEpoch !== structureBefore) {
+              mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+              return;
+            }
+            if (older.rows.length > 0) {
+              pageStack.push(older.rows);
+              collectedCount += older.rows.length;
+            }
+            const progressed = older.rows.length > 0 || older.cursor !== nextCursor;
+            nextHasMore = older.hasMoreOlder && older.cursor !== null && progressed;
+            nextCursor = nextHasMore ? older.cursor : null;
+            if (!progressed) break;
+          }
+          const mergedEntries =
+            pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
+          const applied = await applyCursorWindow(mergedEntries, nextHasMore, nextCursor, {
+            refreshSurvivors: true,
+            expectedStructureEpoch: structureBefore,
+            rebasing,
+            rebaseEpochAtStart,
+          });
+          if (applied) noteFlushSuccess();
+          return;
+        }
         // A missed notification or branch rewrite invalidates loaded rows, not
         // the unloaded prefix. Rebuild only as far back as the retained window.
         const page = await readPagedWindow(
@@ -983,8 +1449,8 @@ export function createConversationViewFromReader(
     let entries: readonly SessionDirectoryRow[];
     let count: number;
     try {
-      entries = await reader.readDirectory(from, to);
       count = await reader.count();
+      entries = await reader.readDirectory(from, Math.max(to, count));
     } catch {
       mergeDirty(from, to);
       scheduleFlushRetry();
@@ -1002,6 +1468,57 @@ export function createConversationViewFromReader(
   const flushContent = async (): Promise<void> => {
     const reported = new Set(dirtyIds);
     dirtyIds.clear();
+    if (pagedReader && cursorAddressed) {
+      const targets = [...reported].filter((id) => indexById.has(id));
+      if (targets.length === 0) return;
+      const tokens = targets.map((id) => turnToken(id));
+      let reads: readonly SessionTurnRead[];
+      try {
+        reads =
+          !displayReader && reader.readTurns
+            ? await reader.readTurns(targets)
+            : await Promise.all(targets.map((id) => readBody(id)));
+      } catch {
+        for (const id of reported) dirtyIds.add(id);
+        scheduleFlushRetry();
+        return;
+      }
+      if (disposed) return;
+      const updatedIds: string[] = [];
+      let needsStructure = false;
+      for (let i = 0; i < targets.length; i += 1) {
+        const id = targets[i]!;
+        const read = reads[i];
+        if (!acceptsToken(id, tokens[i]!)) {
+          dirtyIds.add(id);
+          continue;
+        }
+        if (!read || read.state !== 'ready') {
+          needsStructure = true;
+          continue;
+        }
+        const pos = indexById.get(id);
+        if (pos === undefined) continue;
+        const turn = displayBody(read);
+        rows[pos] = withBodyFacts(rows[pos]!, turn);
+        if (hydrated.has(id) || pos >= tailStart()) {
+          touch(id, turn);
+        }
+        updatedIds.push(id);
+      }
+      if (needsStructure) {
+        structureEpoch += 1;
+        mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+        return;
+      }
+      if (updatedIds.length > 0) {
+        evict();
+        bump();
+        emit({ kind: 'changed', ids: updatedIds, indexIds: updatedIds });
+      }
+      noteFlushSuccess();
+      return;
+    }
     const positions: number[] = [];
     let lowest = ids.length;
     for (const id of reported) {
@@ -1024,7 +1541,11 @@ export function createConversationViewFromReader(
     // A content notification must not move membership. If the length changed
     // anyway, re-key structurally rather than splicing rows from a sparse read.
     if (count !== (pagedReader ? pageTotalCount : ids.length)) {
-      mergeDirty(pagedReader ? 0 : lowest, pagedReader ? ids.length : Math.max(count, ids.length));
+      structureEpoch += 1;
+      mergeDirty(
+        count < ids.length ? 0 : lowest,
+        pagedReader ? ids.length : Math.max(count, ids.length)
+      );
       return;
     }
     for (const [lo, hi] of runsOf(positions)) {
@@ -1047,26 +1568,34 @@ export function createConversationViewFromReader(
     noteFlushSuccess();
   };
 
-  const flushDirty = async () => {
-    if (flushRunning) return;
-    flushRunning = true;
-    try {
-      while (dirtyFrom <= dirtyTo || dirtyIds.size > 0) {
-        if (disposed) break;
-        if (flushRetryPending) return;
-        if (dirtyFrom <= dirtyTo) {
-          const from = dirtyFrom;
-          const to = dirtyTo;
-          dirtyFrom = Infinity;
-          dirtyTo = -1;
-          await flushStructural(from, to);
-          continue;
+  const flushDirty = (): Promise<void> => {
+    if (activeFlushPromise) return activeFlushPromise;
+    const run = (async () => {
+      try {
+        while (dirtyFrom <= dirtyTo || dirtyIds.size > 0) {
+          if (disposed) break;
+          if (flushRetryPending) return;
+          if (dirtyFrom <= dirtyTo) {
+            const from = dirtyFrom;
+            const to = dirtyTo;
+            structuralFlushing = true;
+            dirtyFrom = Infinity;
+            dirtyTo = -1;
+            try {
+              await flushStructural(from, to);
+            } finally {
+              structuralFlushing = false;
+            }
+            continue;
+          }
+          await flushContent();
         }
-        await flushContent();
+      } finally {
+        activeFlushPromise = undefined;
       }
-    } finally {
-      flushRunning = false;
-    }
+    })();
+    activeFlushPromise = run;
+    return run;
   };
 
   const onDataChange = (change: SessionDataChange) => {
@@ -1079,7 +1608,7 @@ export function createConversationViewFromReader(
     if (change.kind === 'structure') {
       // Fence pending membership/body reads before the directory refresh starts.
       structureEpoch++;
-      mergeDirty(change.from, change.to);
+      mergeDirty(change.from ?? 0, change.to ?? Math.max(ids.length, DIRECTORY_PAGE_SIZE));
     } else {
       // Positions are resolved at flush time, not here: an id's position can
       // move between the notification and the refresh.
@@ -1092,17 +1621,32 @@ export function createConversationViewFromReader(
   };
 
   const buildInitial = (entries: readonly SessionDirectoryRow[]) => {
-    if (pagedReader) {
-      pagedDirectoryRows.clear();
-      for (const entry of entries) pagedDirectoryRows.set(entry.position, entry);
-      rows = Array.from({ length: pageTotalCount }, (_, position) => unloadedRow(position));
+    if (pagedReader && cursorAddressed) {
+      rows = entries.map((entry, idx) => rowFromDirectory(entry, idx));
       ids = rows.map((row) => row.id);
+      absoluteStart = 0;
+    } else if (pagedReader) {
+      pagedDirectoryRows.clear();
+      for (const [offset, entry] of entries.entries()) {
+        const pos = entry.position ?? absoluteStart + offset;
+        pagedDirectoryRows.set(pos, entry);
+      }
+      rows = new Array<TurnIndexRow>(pageTotalCount);
+      ids = new Array<string>(pageTotalCount);
       absoluteStart = entries[0]?.position ?? pageTotalCount;
-    }
-    for (const entry of entries) {
-      const row = rowFromDirectory(entry);
-      rows[entry.position] = row;
-      ids[entry.position] = row.id;
+      for (const [offset, entry] of entries.entries()) {
+        const pos = entry.position ?? absoluteStart + offset;
+        const row = rowFromDirectory(entry, pos);
+        rows[pos] = row;
+        ids[pos] = row.id;
+      }
+    } else {
+      for (const [offset, entry] of entries.entries()) {
+        const pos = entry.position ?? offset;
+        const row = rowFromDirectory(entry, pos);
+        rows[pos] = row;
+        ids[pos] = row.id;
+      }
     }
     rebuildLookups(0);
     bump();
@@ -1129,19 +1673,27 @@ export function createConversationViewFromReader(
       if (disposed) return;
       if (initialPage) {
         validatePage(initialPage, true);
-        absoluteStart = initialPage.startPosition;
-        pageTotalCount = initialPage.totalCount;
-        hasMoreOlder = initialPage.hasMoreOlder;
-        olderCursor = initialPage.cursor;
+        if (isPositionalPage(initialPage)) {
+          cursorAddressed = false;
+          absoluteStart = initialPage.startPosition;
+          pageTotalCount = initialPage.totalCount;
+        } else {
+          cursorAddressed = true;
+          absoluteStart = 0;
+          pageTotalCount = 0;
+        }
+        hasMoreOlder = initialPage.hasMoreOlder && initialPage.cursor !== null;
+        olderCursor = initialPage.hasMoreOlder ? initialPage.cursor : null;
       }
-      buildInitial(entries);
       directoryInitialized = true;
-      initialApplied = true;
+      buildInitial(entries);
+      wakeDirectoryLeases();
       // Queue the background pass before the eager tail hydration, so a
       // scheduled-idle consumer can drain everything from one queue.
       scheduleIdlePass();
-      await ensureTailHydrated(hydrateItemBudget, false);
+      await ensureTailHydrated(hydrateItemBudget, true);
       if (disposed) return;
+      initialApplied = true;
       const queued = pendingChanges.splice(0);
       for (const change of queued) onDataChange(change);
     } catch {
@@ -1165,25 +1717,68 @@ export function createConversationViewFromReader(
     }
   };
 
-  const loadOlder = (): Promise<boolean> => {
-    if (!pagedReader || !hasMoreOlder || !olderCursor || disposed) return Promise.resolve(false);
+  const loadOlder = (limit = DIRECTORY_PAGE_SIZE): Promise<boolean> => {
+    if (!pagedReader || disposed) return Promise.resolve(false);
     if (olderPageRequest) return olderPageRequest;
-    const cursor = olderCursor;
-    const structureBefore = structureEpoch;
     const request = (async () => {
-      let page: SessionHistoryDirectoryPage;
-      try {
-        page = await pagedReader.readOlder(cursor, DIRECTORY_PAGE_SIZE);
-        validatePage(page);
-      } catch (error) {
-        if (disposed || structureEpoch !== structureBefore) return false;
-        // Rebase the loaded window and its cursor after a fork, expired cursor,
-        // or recoverable read failure. Never recover by fetching the full prefix.
-        mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
-        scheduleFlushRetry();
-        throw error;
+      if (cursorAddressed) {
+        if (rebasePending && flushRetryPending) {
+          if (flushRetryTimer) clearTimeout(flushRetryTimer);
+          flushRetryTimer = undefined;
+          flushRetryPending = false;
+        }
+        while (!disposed && (structuralFlushing || dirtyFrom <= dirtyTo)) {
+          if (flushRetryPending) break;
+          await flushDirty();
+        }
+        if (rebasePending) return false;
       }
-      if (disposed || structureEpoch !== structureBefore) return false;
+      if (!hasMoreOlder || !olderCursor || disposed) return false;
+      const readOlderWithRebase = async (
+        targetCursor: string,
+        expectedEpoch: number
+      ): Promise<SessionHistoryDirectoryPage | undefined> => {
+        try {
+          const next = await pagedReader.readOlder(targetCursor, limit);
+          validatePage(next);
+          return disposed || structureEpoch !== expectedEpoch ? undefined : next;
+        } catch (error) {
+          if (disposed || structureEpoch !== expectedEpoch) return undefined;
+          rebasePending = true;
+          rebaseEpoch += 1;
+          mergeDirty(0, Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+          scheduleFlushRetry();
+          throw error;
+        }
+      };
+      const cursor = olderCursor;
+      const structureBefore = structureEpoch;
+      const page = await readOlderWithRebase(cursor, structureBefore);
+      if (!page) return false;
+      if (cursorAddressed || !isPositionalPage(page)) {
+        cursorAddressed = true;
+        const beforeCount = ids.length;
+        let currentCursor = cursor;
+        let applied = applyCursorOlderPage(page, structureBefore);
+        for (
+          let step = 0;
+          step < 7 &&
+          applied &&
+          ids.length === beforeCount &&
+          !disposed &&
+          hasMoreOlder &&
+          olderCursor &&
+          olderCursor !== currentCursor;
+          step += 1
+        ) {
+          currentCursor = olderCursor;
+          const nextEpoch = structureEpoch;
+          const nextPage = await readOlderWithRebase(currentCursor, nextEpoch);
+          if (!nextPage) return ids.length > beforeCount;
+          applied = applyCursorOlderPage(nextPage, nextEpoch) || applied;
+        }
+        return ids.length > beforeCount || !hasMoreOlder;
+      }
       if (
         page.totalCount !== pageTotalCount ||
         page.startPosition + page.rows.length !== absoluteStart
@@ -1202,54 +1797,170 @@ export function createConversationViewFromReader(
     return wrapped;
   };
 
+  const readDetached = async (
+    positions: readonly number[],
+    options: {
+      readonly itemTypes?: readonly string[];
+      readonly isCancelled?: () => boolean;
+    } = {}
+  ) => {
+    const itemTypes = options.itemTypes;
+    const isCancelled = options.isCancelled;
+    const selectItems = reader.readTurnSelectingItems?.bind(reader);
+    const read = (id: string) =>
+      itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id);
+    await ready;
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const heldEntries: {
+      id: string;
+      token: { structure: number; turn: number };
+      turn: SessionHistory;
+    }[] = [];
+    const pending: { id: string; token: { structure: number; turn: number } }[] = [];
+    for (const position of positions) {
+      const id = ids[position];
+      if (id === undefined || isUnloadedTurnId(id)) continue;
+      const token = turnToken(id);
+      const held = hydrated.get(id);
+      if (held) heldEntries.push({ id, token, turn: held });
+      else pending.push({ id, token });
+    }
+    const started: {
+      id: string;
+      token: { structure: number; turn: number };
+      promise: Promise<SessionTurnRead>;
+    }[] = [];
+    let sliceStarted = workNow();
+    for (const entry of pending) {
+      if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+        await yieldToEventLoop();
+        if (disposed || isCancelled?.())
+          return { bodies: new Map<string, SessionHistory>(), stale: false };
+        sliceStarted = workNow();
+      }
+      const promise = Promise.resolve(read(entry.id));
+      // Observe rejections during yields; Promise.all still propagates them.
+      void promise.catch(() => {});
+      started.push({ ...entry, promise });
+    }
+    const reads = await Promise.all(started.map((entry) => entry.promise));
+    if (disposed || isCancelled?.())
+      return { bodies: new Map<string, SessionHistory>(), stale: false };
+    const bodies = new Map<string, SessionHistory>();
+    let stale = false;
+    for (const { id, token, turn } of heldEntries) {
+      if (!acceptsToken(id, token)) stale = true;
+      else bodies.set(id, turn);
+    }
+    reads.forEach((result, index) => {
+      const { id, token } = started[index]!;
+      if (!acceptsToken(id, token)) stale = true;
+      else if (result.state === 'ready')
+        bodies.set(
+          id,
+          itemTypes && selectItems
+            ? (result.turn as unknown as SessionHistory)
+            : displayBody(result)
+        );
+    });
+    return { bodies, stale };
+  };
+
   const acquireDirectory = (throughTurnId?: string) => {
+    if (disposed) return { ready: Promise.resolve(), release: () => {} };
     let released = false;
-    let wake: (() => void) | undefined;
-    const release = () => {
-      released = true;
-      wake?.();
-      directoryLeases.delete(release);
+    let retryWake: (() => void) | undefined;
+    let readyWake: (() => void) | undefined;
+    let parkWake: (() => void) | undefined;
+    let resolveLeaseReady: () => void = () => {};
+    let leaseReadyResolved = false;
+    const leaseReady = new Promise<void>((resolve) => {
+      resolveLeaseReady = () => {
+        if (leaseReadyResolved) return;
+        leaseReadyResolved = true;
+        resolve();
+      };
+    });
+    const entry = {
+      release: () => {
+        released = true;
+        retryWake?.();
+        readyWake?.();
+        parkWake?.();
+        resolveLeaseReady();
+        directoryLeases.delete(entry);
+      },
+      wakeParked: () => {
+        parkWake?.();
+      },
+      wakeWaitingForReady: () => {
+        readyWake?.();
+      },
     };
-    directoryLeases.add(release);
-    const pause = (delay: number) =>
+    directoryLeases.add(entry);
+    const pause = (delay: number, waitForReady: boolean) =>
       new Promise<void>((resolve) => {
         const timer = setTimeout(done, delay);
         function done() {
           clearTimeout(timer);
-          wake = undefined;
+          retryWake = undefined;
+          readyWake = undefined;
           resolve();
         }
-        wake = done;
+        retryWake = done;
+        if (waitForReady) readyWake = done;
       });
-    const loading = (async () => {
-      await ready;
-      let retryDelay = 50;
-      for (;;) {
-        if (released || disposed) return;
-        if (
-          directoryInitialized &&
-          (!hasMoreOlder || (throughTurnId !== undefined && indexById.has(throughTurnId)))
-        )
-          return;
-        try {
-          const progressed = directoryInitialized && (await loadOlder());
+    const park = () =>
+      new Promise<void>((resolve) => {
+        parkWake = () => {
+          parkWake = undefined;
+          resolve();
+        };
+      });
+    void (async () => {
+      try {
+        await ready;
+        let retryDelay = 50;
+        let pageSize = DIRECTORY_LEASE_FIRST_PAGE;
+        for (;;) {
           if (released || disposed) return;
-          if (progressed) {
+          const readyNow = isDirectoryReady();
+          if (
+            readyNow &&
+            (!hasMoreOlder || (throughTurnId !== undefined && indexById.has(throughTurnId)))
+          ) {
+            resolveLeaseReady();
+            if (throughTurnId !== undefined || released || disposed) return;
+            await park();
             retryDelay = 50;
-            await yieldToEventLoop();
+            pageSize = DIRECTORY_LEASE_FIRST_PAGE;
             continue;
           }
-        } catch {
-          // The page loader rebases a stale cursor. Keep an active directory
-          // request alive through reconnects, without treating partial coverage
-          // as a completed search or a missing saved anchor.
+          try {
+            const progressed = readyNow && (await loadOlder(pageSize));
+            if (released || disposed) return;
+            if (progressed) {
+              retryDelay = 50;
+              pageSize = Math.min(DIRECTORY_LEASE_MAX_PAGE, pageSize * 2);
+              await yieldToEventLoop();
+              continue;
+            }
+          } catch {
+            // The page loader rebases a stale cursor. Keep an active directory
+            // request alive through reconnects, without treating partial coverage
+            // as a completed search or a missing saved anchor.
+          }
+          if (released || disposed) return;
+          await pause(retryDelay, !readyNow);
+          retryDelay = Math.min(2_000, retryDelay * 2);
         }
-        if (released || disposed) return;
-        await pause(retryDelay);
-        retryDelay = Math.min(2_000, retryDelay * 2);
+      } finally {
+        resolveLeaseReady();
+        directoryLeases.delete(entry);
       }
-    })().finally(() => directoryLeases.delete(release));
-    return { ready: loading, release };
+    })();
+    return { ready: leaseReady, release: entry.release };
   };
 
   const view: ConversationView = {
@@ -1269,9 +1980,21 @@ export function createConversationViewFromReader(
     get hasMoreOlder() {
       return hasMoreOlder;
     },
+    get directoryReady() {
+      return isDirectoryReady();
+    },
     ready,
-    index: (i) => rows[i],
-    indexOf: (turnId) => indexById.get(turnId) ?? -1,
+    get loadedFrom() {
+      return pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+    },
+    index: rowAt,
+    indexOf: (turnId) => {
+      const position = indexById.get(turnId);
+      if (position !== undefined) return position;
+      if (!isUnloadedTurnId(turnId)) return -1;
+      const hole = Number(turnId.slice(UNLOADED_TURN_PREFIX.length));
+      return Number.isSafeInteger(hole) && hole < ids.length && ids[hole] === undefined ? hole : -1;
+    },
     // One consistent port read for export/replay/hash, instead of stitching the
     // windowed cache across a changing source.
     readAll: async () => (await reader.readAll()) as unknown as SessionHistory[],
@@ -1289,7 +2012,8 @@ export function createConversationViewFromReader(
     },
     acquireRange: (from, to) => {
       if (disposed) return { ready: Promise.resolve(), release: () => {} };
-      const a = Math.max(0, Math.min(from, ids.length));
+      const floor = pagedReader ? Math.min(absoluteStart, ids.length) : 0;
+      const a = Math.max(floor, Math.min(from, ids.length));
       const b = Math.max(a, Math.min(to, ids.length));
       const capturedIds = ids.slice(a, b).filter((id) => !isUnloadedTurnId(id));
       let released = false;
@@ -1305,8 +2029,8 @@ export function createConversationViewFromReader(
       let chunk: string[] = [];
       let weight = 0;
       for (let i = a; i < b; i += 1) {
-        const id = ids[i]!;
-        if (isUnloadedTurnId(id)) continue;
+        const id = ids[i];
+        if (id === undefined || isUnloadedTurnId(id)) continue;
         if (hydrated.has(id)) continue;
         const turnWeight = Math.max(1, rows[i]?.itemCount ?? 0);
         if (
@@ -1336,7 +2060,8 @@ export function createConversationViewFromReader(
       })();
       return { ready: hydrationReady, release };
     },
-    loadOlder,
+    loadOlder: () => loadOlder(),
+    readDetached,
     acquireDirectory,
     subscribe: (listener: ConversationViewListener) => {
       listeners.add(listener);
@@ -1348,16 +2073,20 @@ export function createConversationViewFromReader(
       if (disposed) return;
       disposed = true;
       if (displayReader) displayReader.active = false;
-      for (const release of directoryLeases) release();
+      for (const lease of [...directoryLeases]) lease.release();
       structureEpoch += 1;
       observation.unsubscribe();
       idleCancel?.();
       idleCancel = null;
+      if (idleRetryTimer) clearTimeout(idleRetryTimer);
+      idleRetryTimer = undefined;
       if (flushRetryTimer) clearTimeout(flushRetryTimer);
       flushRetryTimer = undefined;
       flushRetryPending = false;
       rows.length = 0;
       ids.length = 0;
+      pendingChanges.length = 0;
+      sentinels.clear();
       indexById.clear();
       pagedDirectoryRows.clear();
       turnEpoch.clear();

@@ -49,6 +49,7 @@ import {
   buildScheduleRunTarget,
   mapSchedulePrepareError,
   resolveScheduleAgentRunConfig,
+  resolveScheduleRunMcpServerIds,
   buildScheduleSessionCreateOptions,
 } from './schedule-run-preparation';
 import {
@@ -56,6 +57,7 @@ import {
   SessionRunConfigValidationError,
 } from '@/commands/session-catalog-read';
 import { ScheduleConfigurationError } from './schedule-engine';
+import { WorkspaceSyncUnavailableError } from '../command-runtime';
 
 /**
  * The PRODUCTION `prepareSessionInput`, not a stand-in for it.
@@ -994,5 +996,219 @@ describe('createScheduleSyncGate', () => {
     finish();
     await Promise.resolve();
     expect(gate.isReady()).toBe(false);
+  });
+});
+
+describe('Schedule MCP resolution at run preparation', () => {
+  const workspaceMcpRows = [
+    {
+      key: ['mcpServer', 'mcp-default'],
+      value: {
+        id: 'mcp-default',
+        name: 'Default Server',
+        transport: 'stdio',
+        enabledByDefault: true,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    },
+    {
+      key: ['mcpServer', 'mcp-custom'],
+      value: {
+        id: 'mcp-custom',
+        name: 'Custom Server',
+        transport: 'stdio',
+        enabledByDefault: false,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    },
+    {
+      key: ['projectMcpDefault', JSON.stringify(['v1', 'github', 'loro-dev/lody'])],
+      value: { ids: ['mcp-custom'] },
+    },
+  ];
+
+  const makeManager = (
+    options: {
+      sessionHistory?: SessionHistoryInput[];
+      sessionExists?: boolean;
+      catalogBaselineReady?: boolean;
+      hasPersistedWorkspaceCatalog?: boolean;
+    } = {}
+  ) => {
+    const {
+      sessionHistory = [],
+      sessionExists = false,
+      catalogBaselineReady = true,
+      hasPersistedWorkspaceCatalog = false,
+    } = options;
+    return {
+      hasWorkspaceCatalogReader: () => true,
+      catalogBaselineReady: async () => catalogBaselineReady,
+      hasPersistedWorkspaceCatalog: () => hasPersistedWorkspaceCatalog,
+      syncFlockDocOrThrow: async () => {
+        if (!catalogBaselineReady) {
+          throw new WorkspaceSyncUnavailableError({ message: 'still syncing' });
+        }
+      },
+      repo: {
+        getDocMeta: async (roomId: string) =>
+          sessionExists && roomId.startsWith('session-')
+            ? {
+                meta: {
+                  id: roomId.slice('session-'.length),
+                  userId: 'owner',
+                  machineId: 'machine',
+                  agentConfigId: 'agent',
+                } as SessionMeta,
+              }
+            : undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({
+          flock: { scan: () => workspaceMcpRows },
+        }),
+      },
+      getOrCreateSessionDoc: async () =>
+        withHistoryPort({
+          getHistory: () => sessionHistory,
+          getMessageQueue: () => [],
+          updateHistory: async () => {},
+        }),
+    } as unknown as LoroDocumentManager;
+  };
+
+  it('honors explicit [] and explicit ids over workspace and project defaults without requiring catalog sync', async () => {
+    const coldManager = makeManager({ catalogBaselineReady: false });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+          mcpServerIds: [],
+        },
+        localOnly: false,
+      })
+    ).resolves.toEqual([]);
+
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          mcpServerIds: ['mcp-custom' as never],
+        },
+        localOnly: false,
+      })
+    ).resolves.toEqual(['mcp-custom']);
+  });
+
+  it('resolves project defaults for new_session and inherits chat history selection for existing chats when mcpServerIds is omitted', async () => {
+    const managerWithCatalog = makeManager();
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: managerWithCatalog,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual(['mcp-custom']);
+
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: managerWithCatalog,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual(['mcp-default']);
+
+    // Existing chat explicitly had [] in its latest turn; inherited default must preserve [] instead of re-enabling workspace defaults.
+    const existingChatManager = makeManager({
+      sessionExists: true,
+      sessionHistory: [
+        {
+          id: 'prev-turn',
+          role: 'user',
+          timestamp: '2026-01-01T00:00:00Z',
+          items: [{ type: 'text', text: 'prior' }],
+          inputConfig: { mcpServerIds: [] },
+          fileDiff: [],
+          finished: true,
+        },
+      ],
+    });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: existingChatManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'existing_session', sessionId: 'chat-1' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual([]);
+  });
+
+  it('blocks recoverably with MCP_CATALOG_UNAVAILABLE instead of silently defaulting to empty when cloud catalog is cold', async () => {
+    const coldManager = makeManager({
+      catalogBaselineReady: false,
+      hasPersistedWorkspaceCatalog: false,
+    });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+        },
+        localOnly: false,
+      })
+    ).rejects.toMatchObject({
+      name: ScheduleConfigurationError.name,
+      code: 'MCP_CATALOG_UNAVAILABLE',
+    });
+  });
+
+  it('freezes explicit schedule mcpServerIds into preparedSessionInput without re-applying defaults', async () => {
+    const prepared = await prepareSessionInput(
+      auth,
+      workspace,
+      makeManager(),
+      'Run with explicit MCP',
+      buildScheduleSessionCreateOptions({
+        sessionId: 'session-mcp' as SessionId,
+        userTurnId: 'turn-mcp',
+        agentConfigId: 'agent',
+        title: 'MCP task',
+      }),
+      {
+        ...resolveTurnDispatchConfig({}),
+        inheritSessionDefaults: false,
+        mcpServerIds: ['mcp-custom'],
+      },
+      buildScheduleRunTarget({ targetMachine, agentConfig })
+    );
+    expect(prepared.userTurn.inputConfig?.mcpServerIds).toEqual(['mcp-custom']);
   });
 });

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { InboxSqlite } from './inbox/sqlite';
 import type { InboxBatch, InboxScope } from './inbox/model';
 import { cancelManuallyStoppedTargets } from './inbox/rules';
+import { reboundOutputPreview } from './output-preview';
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -256,6 +257,15 @@ const boundCompletionFreeText = (
         };
       }
       if (item.status === 'succeeded' && item.output) {
+        const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
+          sessionId: item.target.sessionId,
+          turnId: item.assistantTurnId,
+        });
+        if (rebounded) {
+          omittedBytes +=
+            Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
+          return { ...item, ...(label !== undefined ? { label } : {}), output: rebounded };
+        }
         const boundedOutput = truncateUtf8(item.output.text, maxBytesPerText);
         omittedBytes += boundedOutput.omittedBytes;
         const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOutput.omittedBytes;

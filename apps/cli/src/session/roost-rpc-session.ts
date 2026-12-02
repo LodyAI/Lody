@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  SESSION_HISTORY_READ_MAX_PAGE,
   SessionHistoryChangesSchema,
   ResumeFromExternalChatHistoryMetaSchema,
   buildReplayPromptFromHistory,
@@ -273,8 +274,17 @@ export function createRoostRpcSessionServices(
     readTurn: (turnId) => readResult<SessionTurnRead>({ kind: 'readTurn', turnId }),
     readRange: (from, to) => readRange('readRange', from, to),
     readDirectory: (from, to) => readRange('readDirectory', from, to),
-    readLatestDirectoryPage: (limit) => readResult({ kind: 'readLatestPage', limit }),
-    readOlderDirectoryPage: (cursor, limit) => readResult({ kind: 'readOlderPage', cursor, limit }),
+    readLatestDirectoryPage: (limit) =>
+      readResult({
+        kind: 'readLatestPage',
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+      }),
+    readOlderDirectoryPage: (cursor, limit) =>
+      readResult({
+        kind: 'readOlderPage',
+        cursor,
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+      }),
     readAll: () => readResult({ kind: 'readAll' }),
     readTurnOutput: (userTurnId) => readResult({ kind: 'readTurnOutput', userTurnId }),
     observe(listener) {

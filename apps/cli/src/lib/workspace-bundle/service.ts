@@ -20,6 +20,7 @@ export type BundleWorkspace = {
   id: string;
   repo: LoroRepo<JsonObject>;
   syncRoom?: (roomId: string, model: 'meta' | 'loro' | 'flock') => Promise<void>;
+  releaseRoom?: (roomId: string, model: 'loro' | 'flock') => Promise<void>;
   /** Visible turns of a Roost conversation, read through the session backend. */
   readRoostHistory?: (sessionId: string) => Promise<readonly unknown[]>;
 };
@@ -127,6 +128,7 @@ export async function runWorkspaceImport(input: {
       repo: workspace.repo,
       journalPath: path.join(input.journalDir, `${workspace.id}-${plan.digest}.json`),
       actor: { userId: input.actor.userId },
+      ...(workspace.releaseRoom ? { releaseRoom: workspace.releaseRoom } : {}),
       ...(input.now ? { now: input.now } : {}),
     });
     await restoreSessionFileBlobs({ bundle, plan });

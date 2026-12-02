@@ -595,6 +595,7 @@ export function AccountSettingsPure({
         {securitySlot}
         <MobileAccountSettings
           surface={surface}
+          encryptedWorkspace={encryptedWorkspace}
           currentUser={currentUser}
           organization={organization}
           role={role}
@@ -1183,18 +1184,20 @@ export function AccountSettingsPure({
               label={t('workspace.danger.leaveWorkspace.title')}
               helper={t(
                 encryptedWorkspace
-                  ? 'workspace.danger.leaveWorkspace.encryptedDescription'
+                  ? 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
                   : 'workspace.danger.leaveWorkspace.description'
               )}
             >
-              <Button
-                variant="secondary"
-                size="small"
-                tone="destructive"
-                onClick={() => setLeaveDialogOpen(true)}
-              >
-                {t('workspace.danger.leaveWorkspace.button')}
-              </Button>
+              {encryptedWorkspace ? null : (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  tone="destructive"
+                  onClick={() => setLeaveDialogOpen(true)}
+                >
+                  {t('workspace.danger.leaveWorkspace.button')}
+                </Button>
+              )}
             </CompactRow>
           )}
           {role === 'owner' && (

@@ -387,6 +387,9 @@ export async function boot() {
           throw error;
         }
       },
+      revokeOtherRecoveryDevices: (...args) =>
+        personalEntryRecovery(runtime)!.revokeOtherRecoveryDevices(...args),
+      abandonRecovery: (...args) => personalEntryRecovery(runtime)!.abandonRecovery(...args),
     },
   });
   stage = 'create';

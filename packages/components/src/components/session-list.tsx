@@ -2450,7 +2450,10 @@ const SessionGroupSection = memo(function SessionGroupSection({
                       icon={Folders}
                       onClick={() => onEditRepoProject(repoFullName)}
                     >
-                      {t('sidebar.localProjects.editProject', 'Edit project…')}
+                      {t(
+                        'sidebar.localProjects.editProject',
+                        'Combine with other folders or repositories…'
+                      )}
                     </ContextMenu.Item>
                   ) : null}
                   {onArchiveRepoChats ? (

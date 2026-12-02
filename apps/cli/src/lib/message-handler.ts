@@ -3,6 +3,7 @@ import { readManagedOperation } from './managed-daemon-release';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   sessionHistoryWriteIntentDigest,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
@@ -199,6 +200,8 @@ import {
   SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+  MACHINE_PROTOCOL_CAPABILITIES,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalMachineRpcResult,
@@ -3523,6 +3526,7 @@ export class MessageHandler {
       };
       if (typeof command.machineId === 'string') options.machine = command.machineId;
       if (typeof command.agentConfigId === 'string') options.agentConfig = command.agentConfigId;
+      if (typeof command.title === 'string') options.title = command.title;
       if (typeof command.agentRoleId === 'string') options.agentRoleId = command.agentRoleId;
       if (typeof command.agentRoleRevision === 'number') {
         options.agentRoleRevision = command.agentRoleRevision;
@@ -3976,6 +3980,38 @@ export class MessageHandler {
       userId: this.userId,
       runtimeBaseUrl: this.cloudPort.runtimeArtifacts.baseUrl,
       remotePreview: this.cloudPort.remotePreview,
+      verifySessionAccess: async ({ sessionId, requesterUserId, localProjectId }) => {
+        let scope: readonly string[] = [];
+        try {
+          scope = await this.resolveSessionExecutionScope(sessionId);
+        } catch {
+          return {
+            allowed: false,
+            message: 'Unable to verify session access for preview.',
+          };
+        }
+        const targets: readonly (string | undefined)[] =
+          scope.length > 0 || localProjectId
+            ? [...new Set([...scope, ...(localProjectId ? [localProjectId] : [])])]
+            : [undefined];
+        for (const targetProjectId of targets) {
+          const access = await this.verifyMachineAccess({
+            sessionId,
+            requesterUserId,
+            ...(targetProjectId ? { localProjectId: targetProjectId } : {}),
+          });
+          if (access.outcome !== 'allowed') {
+            return {
+              allowed: false,
+              message:
+                access.outcome === 'denied'
+                  ? 'You do not have access to this machine or project preview.'
+                  : 'Unable to verify session access for preview.',
+            };
+          }
+        }
+        return { allowed: true };
+      },
     });
     const devicePreviewOptions = {
       iceServers: this.cloudPort.remotePreview?.simulatorIceServers
@@ -4073,14 +4109,12 @@ export class MessageHandler {
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
-      const wsAuthCallback =
-        streamsWebSocketEnabled && streamsTokenProvider
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+      const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
+            ...(authCallback ? { auth: authCallback } : {}),
             getBaseUrl: () =>
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
@@ -4090,18 +4124,7 @@ export class MessageHandler {
                   webSocket: {
                     enabled: true,
                     authPoolKey: this.workspaceId,
-                    ...(wsAuthCallback
-                      ? {
-                          auth: async ({
-                            reason,
-                            previousToken,
-                          }: import('@lody/shared').LoroStreamsWebSocketAuthContext) =>
-                            await wsAuthCallback({
-                              reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                              previousToken,
-                            }),
-                        }
-                      : {}),
+                    ...(authCallback ? { auth: createLoroStreamsWebSocketAuth(authCallback) } : {}),
                   },
                 }
               : {}),
@@ -4142,6 +4165,19 @@ export class MessageHandler {
               )
             ),
         },
+        controlSorbet:
+          this.encryptedAttachments || !this.sorbetCredentials
+            ? undefined
+            : async (operation) => {
+                const response = await this.handleLocalMachineRpc({
+                  ...operation,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                  timeoutMs: 35_000,
+                } as LocalMachineRpcRequestValidated);
+                if (!response.ok) throw new Error('Sorbet remote operation failed.');
+                return response.result;
+              },
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -4743,7 +4779,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -7169,6 +7208,13 @@ export class MessageHandler {
         );
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
+      ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
+        ? {
+            triggerCatchUp: async (signal: AbortSignal) => {
+              await sessionDoc.syncRoostHistory?.({ timeoutMs: 2_000, signal });
+            },
+          }
+        : {}),
       onBeforeOpen: async (_reason, signal) => {
         await this.writeAssistantEntryForTurn(
           sessionId,
@@ -7308,7 +7354,10 @@ export class MessageHandler {
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
                       sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -9260,6 +9309,36 @@ export class MessageHandler {
             },
             as
           );
+        case 'session/preview-create':
+          return await this.previewService.createPreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-revoke':
+          return await this.previewService.revokePreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-status':
+          return await this.previewService.getStatus(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
         case 'local-project/list-branches':
           return await this.listLocalProjectBranchesForRpc(
             { ...request.params, localProjectId: request.params.localProjectId as LocalProjectId },
@@ -9517,8 +9596,9 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
+              const startPosition = page.startPosition ?? 0;
               pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
+                await history.readRange(startPosition, startPosition + page.rows.length)
               ).map((read) => {
                 if (read.state !== 'ready') throw new Error('History page body is unavailable');
                 return read.turn as SessionHistoryInput;
@@ -9537,8 +9617,9 @@ export class MessageHandler {
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
+              const startPosition = page.startPosition ?? 0;
               pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
+                await history.readRange(startPosition, startPosition + page.rows.length)
               ).map((read) => {
                 if (read.state !== 'ready') throw new Error('History page body is unavailable');
                 return read.turn as SessionHistoryInput;
@@ -9551,6 +9632,10 @@ export class MessageHandler {
           case 'readTurnOutput':
             result = await history.readTurnOutput(query.userTurnId);
             break;
+          default:
+            throw new Error(
+              `Unsupported session history read query: ${String((query as { kind?: unknown }).kind)}`
+            );
         }
         await backend.flushLocalWrites();
         const after = await history.getPublication();

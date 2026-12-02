@@ -1817,6 +1817,69 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(store.get(sessionRunConfigDraftsAtom)).toEqual(before);
   });
 
+  it('prefetches E2EE contentStreamsToken only after native.open registers a reader with a usable key', async () => {
+    ordinaryCloud();
+    environment.cachedWorkspaceId = 'workspace-e2ee-1';
+    store.set(currentWorkspaceIdAtom, 'workspace-e2ee-1');
+    store.set(authTokenAtom, 'synthetic-token');
+    environment.workspaces.set({
+      status: 'ready',
+      activeWorkspaceId: 'workspace-e2ee-1',
+      workspaces: [
+        {
+          id: 'workspace-e2ee-1',
+          slug: 'local',
+          name: 'Local',
+          role: 'owner',
+          e2ee: true,
+        },
+      ],
+    });
+    const order: string[] = [];
+    let opened = false;
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 1,
+      writeEpoch: 1,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('workspace-e2ee-1');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => {
+        order.push('open:start');
+        await Promise.resolve();
+        opened = true;
+        order.push('open:done');
+        return status;
+      },
+      status: async () => status,
+      close: async () => {},
+      refresh: async () => status,
+      contentStreamsToken: async () => {
+        order.push(opened ? 'token:after-open' : 'token:before-open');
+        if (!opened) throw new Error('e2ee_host_operation_failed');
+        return {
+          token: 'prefetched-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 480,
+          expiresAt: Date.now() + 480_000,
+        };
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await render();
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    const passedE2ee = vi.mocked(createWorkspaceRuntime).mock.calls.at(-1)?.[0].e2ee;
+    expect(passedE2ee).toBeDefined();
+    const tokenProvider = passedE2ee!.createTokenProvider(new AbortController().signal);
+    await expect(tokenProvider.getToken()).resolves.toBe('prefetched-jwt');
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    await tokenProvider.close();
+  });
+
   it('opens an ordinary workspace before authentication, verifies it in the background and keeps it through auth refresh', async () => {
     ordinaryCloud();
     environment.session.set({ status: 'loading' });

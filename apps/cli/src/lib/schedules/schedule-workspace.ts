@@ -35,6 +35,7 @@ import {
   buildScheduleRunTarget,
   withScheduledMessageInput,
   resolveScheduleAgentRunConfig,
+  resolveScheduleRunMcpServerIds,
   buildScheduleSessionCreateOptions,
   destinationSessionProblem,
   mapSchedulePrepareError,
@@ -195,6 +196,14 @@ export async function createScheduleWorkspace(args: {
         auth.machineId,
         run.definition.agent
       );
+      const mcpServerIds = await resolveScheduleRunMcpServerIds({
+        manager,
+        workspaceId,
+        machineId: auth.machineId,
+        definition: run.definition,
+        message: run.message,
+        localOnly: args.localOnly,
+      });
       let prepared: PreparedSessionInput;
       try {
         prepared = await prepareSessionInput(
@@ -223,7 +232,7 @@ export async function createScheduleWorkspace(args: {
             ...resolveTurnDispatchConfig({}),
             ...agent,
             inheritSessionDefaults: false,
-            ...(run.message?.mcpServerIds ? { mcpServerIds: run.message.mcpServerIds } : {}),
+            mcpServerIds,
           },
           target
         );

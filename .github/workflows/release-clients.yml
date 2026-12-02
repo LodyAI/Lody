@@ -146,6 +146,8 @@ jobs:
       - name: Run independent validation
         env:
           CHECK: ${{ matrix.check }}
+          TARGET_ENVIRONMENT: ${{ needs.release.outputs.target_environment }}
+          CHECK_ELECTRON_CHANGELOG: ${{ needs.release.outputs.target_environment == 'production' && (github.event_name != 'workflow_dispatch' || inputs.component == 'electron') }}
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
         shell: bash
@@ -153,7 +155,12 @@ jobs:
           set -euo pipefail
 
           case "$CHECK" in
-            lint) corepack pnpm check:quick ;;
+            lint)
+              corepack pnpm check:quick
+              if [[ "$CHECK_ELECTRON_CHANGELOG" == "true" ]]; then
+                node --input-type=module -e "import { readFileSync } from 'node:fs'; import { loadElectronUpdateReleaseInfo } from './apps/electron/update-changelog.mjs'; const { version } = JSON.parse(readFileSync('apps/electron/package.json', 'utf8')); const info = loadElectronUpdateReleaseInfo({ repoRoot: '.', version }); console.log('Validated Stable changelog:', version, info.releaseDate, Object.keys(info.vendor.lodyChangelog.locales).join(','));"
+              fi
+              ;;
             typecheck-desktop-cli)
               corepack pnpm --dir apps/cli prepare:acp-adapters
               corepack pnpm -r --no-sort --workspace-concurrency=2 --filter '!{**/acp-extension-*}' --filter '!./apps/mobile-capacitor' run typecheck
@@ -184,6 +191,7 @@ jobs:
       - e2e-gate
     if: >-
       ${{ !cancelled() && needs.release.result == 'success' &&
+      needs.e2e-gate.outputs.preempted != 'true' &&
       ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
       (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
       needs.release.outputs.publish_requested == 'true' }}
@@ -254,6 +262,7 @@ jobs:
       id-token: write
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.e2e-gate.outputs.preempted != 'true' &&
         ((needs.validate-app-redirects.result == 'success' && needs.e2e-gate.result == 'success') ||
         (needs.validate-app-redirects.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.release.outputs.skip_validate == 'true')) &&
         needs.verify-daemon-installation.result == 'success' &&
@@ -1322,6 +1331,15 @@ jobs:
         run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
         env:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+      - name: Cache CocoaPods
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos/trunk
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
       - name: Reject existing or uncertain iOS uploads before build
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -1537,7 +1555,7 @@ jobs:
         run: |
           set -euo pipefail
           node apps/mobile-capacitor/scripts/set-app-icon.mjs ios stable
-          pnpm --filter @lody/mobile-capacitor exec cap sync ios
+          node apps/mobile-capacitor/scripts/cap-sync-ios.mjs
       - name: Run iOS Simulator startup smoke test
         shell: bash
         run: |
@@ -1770,5 +1788,6 @@ jobs:
           RELEASE_CHANNEL: stable
           RELEASE_MODE: ${{ needs.release.outputs.skip_validate == 'true' && 'emergency' || 'verified' }}
           SOURCE_SHA: ${{ needs.release.outputs.checkout_sha || github.sha }}
+          GATE_PREEMPTED: ${{ needs.e2e-gate.outputs.preempted || '' }}
           JOB_RESULTS_JSON: ${{ toJSON(needs) }}
         run: node .github/scripts/feishu-alert.mjs

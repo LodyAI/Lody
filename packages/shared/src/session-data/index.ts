@@ -35,6 +35,21 @@ export {
   type RoostSessionData,
   type RoostSessionDataOptions,
 } from './roost';
+export {
+  ROOST_MESSAGE_STATE_FORMAT,
+  RoostMessageStatePatchSchema,
+  RoostMessageStateDeltaSchema,
+  applyRoostMessageState,
+  parseRoostPermissionResponse,
+  collectPendingPermissionRequestIds,
+  applyRoostPermissionResponses,
+  projectRoostEntry,
+  normalizeRoostSessionEntry,
+  stripMutableUserTurnFields,
+  type RoostMessageStatePatch,
+  type RoostMessageStateDelta,
+  type RoostPermissionResponseRecord,
+} from './roost-message-state';
 
 export * from './history-import';
 

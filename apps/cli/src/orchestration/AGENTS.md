@@ -22,6 +22,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 - Successful item completion copies only visible assistant text into an 8 KiB
   `output` preview. The store may further head/tail-bound it to keep the whole
   completion at 64 KiB; preserve both per-output and aggregate omission metadata.
+  Previews name the omitted code-point range and the history read that returns it;
+  the Session history copy keeps the older strict preview shape ([previews](README.md#output-previews)).
 - Operation files hold prompts and assistant output; keep them account-private
   (0700/0600 on Unix).
 - Create Operations freeze each target's effective dispatch config at

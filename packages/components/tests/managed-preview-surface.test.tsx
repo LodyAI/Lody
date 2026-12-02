@@ -27,6 +27,7 @@ import {
 import { userAtom } from '../src/atoms';
 import { ManagedPreviewSurface } from '../src/components/sessions/managed-preview-surface';
 import {
+  MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
   acquireManagedPreviewFrame,
   clearManagedPreviewFrame,
   getExecutableHtmlPreviewSupport,
@@ -745,4 +746,44 @@ describe('ManagedPreviewSurface', () => {
     });
     return { firstIframe, remountedIframe: container?.querySelector('iframe') ?? null };
   };
+
+  it('parks managed preview frames offscreen without display:none and evicts them after the background cache TTL unless reacquired', async () => {
+    vi.useFakeTimers();
+    const onLoadingChange = vi.fn();
+    const { firstIframe, remountedIframe } = await mountRemountCycle(onLoadingChange);
+    expect(remountedIframe).toBe(firstIframe);
+
+    await act(async () => {
+      root?.render(null);
+    });
+    const parkingLot = document.querySelector<HTMLDivElement>(
+      '[data-lody-managed-preview-parking="true"]'
+    );
+    expect(parkingLot).not.toBeNull();
+    expect(parkingLot?.hidden).toBe(false);
+    expect(parkingLot?.inert).toBe(true);
+    expect(parkingLot?.getAttribute('aria-hidden')).toBe('true');
+    expect(parkingLot?.contains(firstIframe)).toBe(true);
+
+    vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS / 2);
+    const reacquiredHost = document.createElement('div');
+    document.body.appendChild(reacquiredHost);
+    const reacquired = acquireManagedPreviewFrame({
+      sessionId: session.id,
+      viewerUrl: 'http://127.0.0.1:61234/',
+      title: 'Managed preview',
+      host: reacquiredHost,
+    });
+    expect(reacquired.iframe).toBe(firstIframe);
+    expect(reacquired.loaded).toBe(true);
+    vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
+    expect(firstIframe.isConnected).toBe(true);
+
+    releaseManagedPreviewFrame(session.id, firstIframe);
+    vi.advanceTimersByTime(MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS - 1);
+    expect(firstIframe.isConnected).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(firstIframe.isConnected).toBe(false);
+    reacquiredHost.remove();
+  });
 });

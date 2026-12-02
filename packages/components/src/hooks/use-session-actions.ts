@@ -638,8 +638,7 @@ export function useSessionActions(): SessionActions {
         MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
       );
       const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
-      // A durable interrupt needs an explicit policy. Older daemons receive the
-      // immediate RPC, but must not turn a raw fallback marker into Stop.
+      // A durable interrupt needs explicit policy; older daemons get only the immediate RPC.
       const persistCancelRequest = Boolean(cancelId && (!interrupt || supportsCancelPolicy));
       if (machineId) {
         // RPC and the durable control request share an identity, even if either arrives late.
@@ -659,8 +658,7 @@ export function useSessionActions(): SessionActions {
           });
       }
       if (!interrupt || persistCancelRequest) {
-        // Keep Stop drafts paused before publishing its durable marker. Interrupt
-        // writes only the policy payload and leaves queued input eligible.
+        // Stop pauses drafts; interrupt writes only its policy payload and leaves queued input eligible.
         await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
           sessionStore.setState((draft: SessionDocDraft) => {
             if (!interrupt) for (const item of draft.mq ?? []) item.paused = true;
@@ -668,8 +666,7 @@ export function useSessionActions(): SessionActions {
               draft.cancelRequest = {
                 id: cancelId,
                 turnId,
-                // Mirror input types keep optional schema keys present as `undefined`;
-                // undefined is diffed as absent, preserving legacy Stop semantics.
+                // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
                 pauseInbox: interrupt ? false : undefined,
               };
             }

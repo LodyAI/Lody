@@ -14,7 +14,7 @@ Translation: current
 - **对齐 iOS 与 Android 的角色列表恢复生命周期（`CreateSessionController.swift`、`CreateSessionHostController.swift`、`SessionComposerModel.swift`、`CreateSessionRepository.kt`、`CreateSessionScreen.kt`、`ChatScreen.kt`）**：
   - *触发条件*：在 WebView 运行时仍处于 `starting`、从后台切回重连或正在同步工作区流时打开新建对话、已有会话或草稿子标签页。
   - *影响范围*：此前单次 `agentRoles` 失败会让 `roles` 在当前页面永久停留在 `nil`/`null`，而 `options` 随后通过 `live` / `READY` 事件自动恢复，导致运行配置面板只缺少角色行。
-  - *恢复与依赖边界*：未完成在线加载的角色列表会在运行时进入 `live` / `RuntimePhase.READY`、`creationOptionsChanged` / `Synced`、`agentRolesChanged` 以及用户手动点击重试时自动重拉（150 ms 防抖，无后台轮询定时器），任务归属页面或输入框并在视图/作用域销毁时取消。新建对话与已有会话输入框（`CreateSessionHostController.swift`、`SessionController+Send.swift` / `SessionComposerModel.swift` 及 Android 的 `observeAgentRoles`）在收到 `creationOptionsChanged` 时即使此前已加载过角色也会重新读取，并在 150 ms 防抖窗口内锁存待刷新标记，避免机器流追平前读到的 `machineUnavailable` 长期滞留。
+  - *恢复与依赖边界*：未完成在线加载的角色列表会在运行时进入 `live` / `RuntimePhase.READY`、`creationOptionsChanged` / `Synced`、`agentRolesChanged` 以及新建页有界自动重试（`1 s`、`2 s`、`4 s`、`8 s`，事件驱动 150 ms 防抖，就绪后无持续轮询定时器）时自动重拉，任务归属页面或输入框并在视图/作用域销毁时取消。新建对话与已有会话输入框（`CreateSessionHostController.swift`、`SessionController+Send.swift` / `SessionComposerModel.swift` 及 Android 的 `observeAgentRoles`）在收到 `creationOptionsChanged` 时即使此前已加载过角色也会重新读取，并在 150 ms 防抖窗口内锁存待刷新标记，避免机器流追平前读到的 `machineUnavailable` 长期滞留。
   - *结果与风险边界*：刷新偶发失败时保留缓存或已加载的角色列表而不重置为空；角色加载状态绝不阻塞 `canSend`，确保工作区设置流异常时仍可正常发起普通对话，且发送时仍由 `cloud-runtime` 重新校验最新 Role 记录与 `revision`。
 - **补齐明文工作区隔离的角色本地展示缓存（`CreateSessionService.swift`、`AtomicCatalogStore.kt`）**：
   - 按账号与工作区维度恢复最近一次可读角色列表（iOS `LocalStore` 的 `creation-roles:v1:` 受登出代数围栏保护；Android `AtomicCatalogStore` 的 `roles-` 限制最多 16 份快照并在账号切换或登出时清理），写入与读取均以明文工作区准入为前提，禁止加密工作区落盘明文角色数据。

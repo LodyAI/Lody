@@ -119,24 +119,35 @@ export const sessionTurnReadIsReady = (
   read: SessionTurnRead
 ): read is { state: 'ready'; turn: SessionTurn } => read.state === 'ready';
 
-/** Membership changes carry the shifted range; content edits carry identities,
- * including turns whose bodies are not cached by any reader. */
+/** Membership changes carry either a shifted range or changed/affected identities;
+ * content edits carry identities, including turns whose bodies are not cached. */
 export type SessionDataChange =
-  | { readonly kind: 'structure'; readonly from: number; readonly to: number }
+  | {
+      readonly kind: 'structure';
+      readonly from?: number;
+      readonly to?: number;
+      readonly ids?: readonly string[];
+    }
   | { readonly kind: 'changed'; readonly ids: readonly string[] };
 
 export type SessionDataChangeListener = (change: SessionDataChange) => void;
 
-/** One bounded directory window from a backend with reverse pagination. */
+/** One bounded directory window from a backend with pagination. */
 export type SessionHistoryDirectoryPage = {
   /** Optional owner-scoped checkpoint, negotiated separately from paging. */
   readonly checkpoint?: string;
-  readonly startPosition: number;
-  readonly totalCount: number;
+  /** Present for position-addressed backends (Loro); omitted by ID-keyed backends (Roost). */
+  readonly startPosition?: number;
+  /** Present for position-addressed backends (Loro); omitted by ID-keyed backends (Roost). */
+  readonly totalCount?: number;
   readonly rows: readonly SessionDirectoryRow[];
   readonly hasMoreOlder: boolean;
   /** Opaque backend cursor for the next page toward the beginning. */
   readonly cursor: string | null;
+  /** Present on forward pages when more newer turns exist after this window. */
+  readonly hasMoreNewer?: boolean;
+  /** Opaque backend cursor for the next page toward the end. */
+  readonly forwardCursor?: string | null;
 };
 
 /**
@@ -180,11 +191,24 @@ export interface SessionHistoryReader {
   readAt(position: number): SessionTurnRead | Promise<SessionTurnRead>;
   /** Authoritative read of one business turn id. */
   readTurn(turnId: string): SessionTurnRead | Promise<SessionTurnRead>;
+  /** Authoritative batch read of business turn ids, preserving input order. */
+  readTurns?(
+    turnIds: readonly string[]
+  ): readonly SessionTurnRead[] | Promise<readonly SessionTurnRead[]>;
   /** Display-only turn: run.items contains at most the latest step's small
    * summary, not a transcript. Never use this for export, copy, hashes or writes.
    * Returned values may be structurally shared; treat them as read-only.
    * Advertise only together with readSubagentRun. */
   readTurnForDisplay?(turnId: string): SessionTurnRead | Promise<SessionTurnRead>;
+  /**
+   * The turn with only its items of `itemTypes`, in order: for a business-fact
+   * derivation that reads nothing else of the body. Never use this for export,
+   * copy, hashes, writes or display.
+   */
+  readTurnSelectingItems?(
+    turnId: string,
+    itemTypes: readonly string[]
+  ): SessionTurnRead | Promise<SessionTurnRead>;
   /** Read exactly one run from its owning turn, preserving root ACP identity. */
   readSubagentRun?(
     turnId: string,
@@ -206,7 +230,7 @@ export interface SessionHistoryReader {
   getPublication?(): Promise<{
     readonly checkpoint: string;
     readonly historyRevision: number;
-    readonly historyCount: number;
+    readonly historyCount?: number;
     readonly historyChange: SessionHistoryChange | null;
   }>;
   readChanges?(
@@ -219,6 +243,16 @@ export interface SessionHistoryReader {
   readLatestDirectoryPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
   /** Bounded page immediately older than `cursor`. */
   readOlderDirectoryPage?(cursor: string, limit: number): Promise<SessionHistoryDirectoryPage>;
+  /** Oldest bounded directory page for forward pagination. */
+  readOldestDirectoryPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
+  /** Bounded page immediately newer than `cursor`. */
+  readNewerDirectoryPage?(cursor: string, limit: number): Promise<SessionHistoryDirectoryPage>;
+  /**
+   * Compare physical ordering of two business turn ids. Returns `< 0` if `left`
+   * precedes `right`, `0` if equal, `> 0` if `left` follows `right`, or `null`
+   * when either turn is not present in the local replica.
+   */
+  compareTurnOrder?(leftTurnId: string, rightTurnId: string): Promise<number | null>;
   /**
    * One consistent full read of the stored history, detached. Export/replay/hash
    * use this instead of stitching `count()` plus `readRange()` across a changing
@@ -263,7 +297,19 @@ export interface SessionHistoryCommands {
 }
 
 export type SessionInputAcceptanceResult =
-  | { readonly status: 'accepted'; readonly turnId: string; readonly active: boolean }
+  | {
+      readonly status: 'accepted';
+      readonly turnId: string;
+      readonly active: boolean;
+      /**
+       * True when accepted directly into the local browser Roost replica.
+       * Callers gate fast-path dispatch RPC on `waitForUploadAck` and update
+       * `latestUserMsgId` locally.
+       */
+      readonly localReplica?: boolean;
+      /** Resolves true once the local replica's upload has been ACKed by Streams. */
+      readonly waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    }
   | { readonly status: 'unobserved' };
 
 /** Owner receipt for immutable user input, independent of mutable history state. */

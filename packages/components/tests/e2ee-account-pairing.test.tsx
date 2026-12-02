@@ -801,7 +801,7 @@ describe('automatic pairing product flow', () => {
     expect(removed).toBe(1);
   });
 
-  it('offers a non-owner leave instead of delete, and shows a server refusal of an owner hint as refused', async () => {
+  it('omits broken non-owner leave in E2EE lost-access and shows a server refusal of an owner hint as refused', async () => {
     const memberPort = removalPort(async () => true);
     await renderWaiting(waitingRuntime([]), {
       workspaceName: 'Alpha',
@@ -813,7 +813,10 @@ describe('automatic pairing product flow', () => {
     await click('e2ee.lostAccess.entry');
     expect(document.body.querySelector('[data-lost-access-role="member"]')).not.toBeNull();
     expect(testId('e2ee-lost-access-delete')).toBeNull();
-    expect(testId('e2ee-lost-access-leave')).not.toBeNull();
+    expect(testId('e2ee-lost-access-leave')).toBeNull();
+    expect(testId('e2ee-lost-access-lost')?.textContent).toContain(
+      'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+    );
     await act(async () => root.unmount());
     root = createRoot(container);
 
