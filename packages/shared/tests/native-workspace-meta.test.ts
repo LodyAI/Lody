@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
 import {
   connectEngine,
@@ -180,8 +180,18 @@ describe('native Workspace Meta', () => {
   it('the host process writes no core file and logs its hardening before it serves', async () => {
     const { dataDir } = await setup();
     const pid = await hostPid(dataDir);
-    const lines = (await readFile(join(dataDir, 'host.log'), 'utf8')).trim().split('\n');
-    const started = JSON.parse(lines.at(-1)!);
+    const own = async () =>
+      (await readFile(join(dataDir, 'host.log'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { event: string; pid: number })
+        .filter((line) => line.pid === pid);
+    await vi.waitFor(async () =>
+      expect((await own()).map((line) => line.event)).toEqual(['start', 'serving'])
+    );
+    const started = (await own())[0] as unknown as {
+      hardening: { platform: string; dumpableCleared: boolean };
+    };
     expect(started).toMatchObject({ event: 'start', pid, hardening: { coreDumpsDisabled: true } });
     expect(started.hardening.platform).toBe(process.platform);
     if (process.platform === 'linux') {

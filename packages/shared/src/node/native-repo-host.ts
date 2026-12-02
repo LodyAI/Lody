@@ -14,15 +14,19 @@ export interface NativeHostHardening {
   readonly limitations: readonly string[];
 }
 
-/** The host's own log: one JSON line per start, kept beside the engine files. */
+/**
+ * The host's own log, kept beside the engine files: one JSON line per lifecycle
+ * step (start, serving or attached as a client, stop signal, exit), so a host
+ * that holds `files.lock` without serving shows where it stopped.
+ */
 const HOST_LOG = 'host.log';
 const HOST_LOG_MAX_BYTES = 256 * 1024;
 
 /**
- * Records one start: process id, descriptors closed and hardening. The values are
- * booleans, counts and platform names only, never key material or paths.
+ * Records one step: process id and, at start, descriptors closed and hardening.
+ * The values are booleans, counts and platform names only, never key material or paths.
  */
-async function logHostStart(dataDir: string, entry: Record<string, unknown>) {
+async function logHost(dataDir: string, entry: Record<string, unknown>) {
   const file = join(dataDir, HOST_LOG);
   const size = await stat(file).then(
     (info) => info.size,
@@ -48,7 +52,11 @@ export async function runNativeRepoHost(
   /** Before any key reaches this process: no core file, and on Linux no ptrace or memory reads. */
   const hardening = addon.hardenHostProcess();
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  await logHostStart(dataDir, {
+  const log = (event: string, extra: Record<string, unknown> = {}) =>
+    logHost(dataDir, { at: new Date().toISOString(), event, pid: process.pid, ...extra }).catch(
+      () => {}
+    );
+  await logHost(dataDir, {
     at: new Date().toISOString(),
     event: 'start',
     pid: process.pid,
@@ -63,8 +71,15 @@ export async function runNativeRepoHost(
   });
   const engine = host.engine;
   await host.client.close();
-  if (!engine) return;
-  const stop = () => engine.stop();
+  if (!engine) {
+    await log('attached');
+    return;
+  }
+  await log('serving');
+  const stop = (signal: NodeJS.Signals) => {
+    void log('signal', { signal });
+    engine.stop();
+  };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   await new Promise<void>((resolve) => {
@@ -74,4 +89,5 @@ export async function runNativeRepoHost(
       resolve();
     }, EXIT_POLL_MS);
   });
+  await log('exit');
 }
