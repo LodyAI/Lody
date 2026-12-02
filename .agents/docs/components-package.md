@@ -598,19 +598,15 @@ liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
 tests.
 
-## Session metadata bootstrap and archive paging
+## Session metadata bootstrap and bucketed cache
 
 `docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
 preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
-document together) and hydrates machines, agent configs, active sessions, and archived
-child tabs into 128 hash buckets (`atoms/session-meta-cache.ts`, preserving insertion order
-separately), while deferring archived root sessions into the disjoint
-`unhydratedArchivedRoomsAtom` map so billable quota counts stay exact and deep-linked
-archived routes hydrate on demand. Sidebar startup previews at most 20 validated root
-sessions from local plaintext hints or Stage 1 Flock scalar reads (including cold and
-verified E2EE runtimes, without writing E2EE IDs to `localStorage`), and `/archive` pages
-archived root sessions 50 at a time with `validate-then-count` ACL checks. While
-`docMetaRequired` is `false` during early preview, `useVisibleMachineMetas` uses
-authenticated access rows alone so a previous runtime's machine cache cannot grant
-visibility. Rationale, rejected shared-Meta index alternatives, and 1×/5×/10× measurements:
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
 [Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).

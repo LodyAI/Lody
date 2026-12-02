@@ -43,7 +43,6 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   findFreshSessionPresenceState,
-  getSessionRoomId,
   machineSupportsLocalProjectRemovalProtocol,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
@@ -403,7 +402,7 @@ import {
   currentWorkspaceSlugAtom,
   setWorkspaceContextAtom,
 } from '@/atoms';
-import { docMetaCacheScopeAtom, pendingSendSessionMetasAtom } from '@/atoms/doc-meta';
+import { docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -446,7 +445,6 @@ import {
   type SidebarOrganizeMode,
 } from '@/atoms/sidebar-state';
 import {
-  SidebarUpdatedSessionList,
   UPDATED_BUCKET_PREVIEW_MAX,
   sortUpdatedItems,
   toStatusViewSession,
@@ -462,12 +460,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { canManageWorkspaceProject, useWorkspaceProjects } from '@/hooks/use-workspace-projects';
 import { useOrganization } from '@/hooks/useOrganization';
-import { useVisibleSessionMetas, useVisibleSessionRows } from '@/hooks/use-visible-session-metas';
-import { useSidebarSessionPreview } from '@/hooks/use-sidebar-session-preview';
-import { saveSidebarSessionIndex } from '@/lib/sidebar-session-index';
-import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
-import { usePlatform } from '@lody/platform/react';
+import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useReportVisibleSessionsForEagerSync } from '@/hooks/use-report-visible-sessions-for-eager-sync';
 import { SidebarVisibilityGate } from './sidebar-visibility-gate';
 import {
@@ -1915,8 +1908,6 @@ function SidebarKeyboardNavReporter(opts: Parameters<typeof useSidebarKeyboardNa
   return null;
 }
 
-const EMPTY_SIDEBAR_PREVIEW: SessionMeta[] = [];
-
 export function LoroAppSidebar({
   className,
   xstyle,
@@ -2038,60 +2029,11 @@ export function LoroAppSidebar({
   );
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
-  const {
-    sessions,
-    allActiveSessions,
-    workspaceHistoryReadable,
-    historyOnlySessionIds,
-    isLoading: sessionVisibilityLoading,
-  } = useVisibleSessionMetas({
-    workspaceId: scopedWorkspaceId,
-    enabled: workspaceDataReady,
-  });
-  const platform = usePlatform();
-  const localAccountId = useWorkspaceLocalAccountId();
-  const admission = useAtomValue(workspaceContentModeAtom);
-  const isLocalSyncMode = platform.sync.mode === 'local';
-  const admittedPlaintext =
-    runtime?.contentMode === 'plaintext' &&
-    !!localAccountId &&
-    runtime.accountId === localAccountId &&
-    (isLocalSyncMode ||
-      (admission?.accountId === localAccountId &&
-        admission.workspaceId === runtime.workspaceId &&
-        admission.workspaceSlug === runtime.workspaceSlug &&
-        !!admission.descriptor &&
-        'contentMode' in admission.descriptor &&
-        admission.descriptor.contentMode === 'plaintext'));
-  const admittedProtected =
-    runtime?.contentMode === 'e2ee' &&
-    !!localAccountId &&
-    runtime.accountId === localAccountId &&
-    admission?.accountId === localAccountId &&
-    admission.workspaceId === runtime.workspaceId &&
-    admission.workspaceSlug === runtime.workspaceSlug &&
-    !!admission.descriptor &&
-    'contentMode' in admission.descriptor &&
-    admission.descriptor.contentMode === 'e2ee';
-  const previewRuntime =
-    workspaceDataScope?.status === 'switching' &&
-    workspaceDataScope.blocker === 'doc_meta_scan_pending' &&
-    (admittedPlaintext || admittedProtected) &&
-    docMetaScope?.runtime === runtime &&
-    (!organizationsReady || expectedWorkspaceId === runtime.workspaceId)
-      ? runtime
-      : null;
-  const preview = useSidebarSessionPreview(previewRuntime);
-  const previewRows = preview?.sessions ?? EMPTY_SIDEBAR_PREVIEW;
-  const { sessions: visiblePreviewRows, isLoading: previewAccessLoading } = useVisibleSessionRows(
-    previewRows,
-    previewRows,
-    {
-      workspaceId: previewRuntime?.workspaceId ?? null,
-      enabled: preview !== null,
-      docMetaRequired: false,
-    }
-  );
+  const { sessions, allActiveSessions, workspaceHistoryReadable, historyOnlySessionIds } =
+    useVisibleSessionMetas({
+      workspaceId: scopedWorkspaceId,
+      enabled: workspaceDataReady,
+    });
   const {
     members: sharingMembers,
     isLoading: sharingMembersLoading,
@@ -2771,39 +2713,6 @@ export function LoroAppSidebar({
     () => buildChildSessionsByParent(allActiveSessions),
     [allActiveSessions]
   );
-  const pendingSessionMetas = useAtomValue(pendingSendSessionMetasAtom);
-  const lastSessionIndexSave = useRef<{ runtime: typeof runtime; at: number } | null>(null);
-  useEffect(() => {
-    if (!workspaceDataReady || sessionVisibilityLoading || !admittedPlaintext || !runtime) {
-      return;
-    }
-    const lastSave = lastSessionIndexSave.current;
-    const nextSave = lastSave?.runtime === runtime ? lastSave.at + 30_000 : 0;
-    const persist = () => {
-      saveSidebarSessionIndex(
-        runtime,
-        Object.keys(pendingSessionMetas).length
-          ? sessions.filter((row) => !Object.hasOwn(pendingSessionMetas, getSessionRoomId(row.id)))
-          : sessions,
-        (session) => getEffectiveLatestMessageAt(session, childSessionsByParent)
-      );
-      lastSessionIndexSave.current = { runtime, at: Date.now() };
-    };
-    const timer = setTimeout(persist, Math.max(200, nextSave - Date.now()));
-    window.addEventListener('pagehide', persist);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener('pagehide', persist);
-    };
-  }, [
-    childSessionsByParent,
-    admittedPlaintext,
-    pendingSessionMetas,
-    runtime,
-    sessionVisibilityLoading,
-    sessions,
-    workspaceDataReady,
-  ]);
   const localProjectSessionsByKey = useMemo(() => {
     const map = new Map<string, SessionMeta[]>();
     const sourceSessions = sessionsListLoading ? [] : sessions;
@@ -4881,27 +4790,6 @@ export function LoroAppSidebar({
   }, [closeMobileDrawer, openSettings]);
 
   const scopeProps = stylex.props(appStyles.focusScope, xstyle);
-  const previewItems = useMemo(() => {
-    const items = visiblePreviewRows
-      .filter((session) => isSessionInTaskOwnerFilter(session, taskOwnerFilter))
-      .map<SidebarUpdatedItem>((session) => ({
-        id: session.id,
-        title: (typeof session.title === 'string' && session.title.trim()) || defaultSessionTitle,
-        kind: 'chat',
-        latestMessageAt: getEffectiveLatestMessageAt(session),
-        isPinned: session.isPinned,
-        sectionLabel: t('sessions.chats', 'Chats'),
-      }));
-    return items.length > UPDATED_BUCKET_PREVIEW_MAX
-      ? sortUpdatedItems(items).slice(0, UPDATED_BUCKET_PREVIEW_MAX)
-      : items;
-  }, [defaultSessionTitle, t, taskOwnerFilter, visiblePreviewRows]);
-  useEffect(() => {
-    if (preview?.hasMore && !preview.loading && !previewAccessLoading && !previewItems.length) {
-      preview.loadMore();
-    }
-  }, [preview, previewAccessLoading, previewItems.length]);
-
   return (
     <FocusScope
       id={WORKSPACE_FOCUS_SCOPES.sidebar}
@@ -4960,20 +4848,6 @@ export function LoroAppSidebar({
         }
         labels={labels}
         sessionListProps={sidebarSessionListProps}
-        sessionListPreview={
-          preview && previewItems.length > 0 ? (
-            <SidebarUpdatedSessionList
-              items={previewItems}
-              now={new Date()}
-              isMobile={isMobile}
-              selectedItemId={selectedSessionId}
-              onSelectItem={handleNavigateToSession}
-              getItemHref={getSessionHref}
-              labels={labels.updated}
-              headerAction={sidebarFilterPopover ?? undefined}
-            />
-          ) : undefined
-        }
         organizeMode={organizeMode}
         chatScope={chatScope}
         chatScopeNarrowed={selectedTaskOwnerIds.length > 0}

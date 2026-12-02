@@ -25,11 +25,7 @@ import {
   sessionRunConfigDraftsAtom,
 } from './session-run-config-drafts';
 import { mergeBootstrapMetaCache } from '@/lib/doc-meta-bootstrap';
-import {
-  scanActiveDocMetaBootstrap,
-  type DocMetaCacheSnapshot,
-} from '@/lib/doc-meta-batch';
-import { collectDocMetadataPatchesFromEntries } from '@/lib/flock-existence';
+import { listDocMetaEntries, type DocMetaCacheSnapshot } from '@/lib/doc-meta-batch';
 import { jsonValueEqual } from '@/lib/json-value-equal';
 import { getDocMetaRoomKind, withDerivedDocMetaId } from '@/lib/doc-meta-room';
 import { describeErrorType } from '@/lib/workspace-data-scope';
@@ -38,20 +34,13 @@ import {
   getCachedSessionMeta,
   getVisibleSessionMeta,
   listRelatedSessionMetas,
-  ownUnhydratedArchivedCountAtomFamily,
   pendingSendSessionMetasAtom,
   sessionMetaCacheAtom,
-  unhydratedArchivedRoomsAtom,
   updateSessionMetasAtom,
   visibleSessionCountAtom,
 } from './session-meta-cache';
 
-export {
-  ownUnhydratedArchivedCountAtomFamily,
-  pendingSendSessionMetasAtom,
-  sessionMetaCacheAtom,
-  unhydratedArchivedRoomsAtom,
-};
+export { pendingSendSessionMetasAtom, sessionMetaCacheAtom };
 
 // Runtime guard for metadata entering the cache.
 //
@@ -265,28 +254,12 @@ export const machineMetaCacheAtom = atom<Record<string, MachineMeta>>({});
 export const agentConfigMetaCacheAtom = atom<Record<string, AgentConfigMeta>>({});
 export const docMetaCacheReadyAtom = atom(false);
 const docMetaProjectionPendingAtomFamily = atomFamily((_docId: string) => atom(false));
-const docMetaDemandHydrateAtom = atom<{ requestRoom: (roomId: string) => void } | null>(null);
-
-export const hydrateDocMetaRoomsAtom = atom(null, (get, _set, roomIds: readonly string[]) => {
-  const demand = get(docMetaDemandHydrateAtom);
-  if (!demand) return;
-  for (const roomId of roomIds) demand.requestRoom(roomId);
-});
-
-const sessionDemandHydrateEffectFamily = atomFamily((roomId: string) =>
-  atomEffect((get) => {
-    if (!isSessionDocRoomId(roomId)) return;
-    if (getCachedSessionMeta(get, roomId)) return;
-    get(docMetaDemandHydrateAtom)?.requestRoom(roomId);
-  })
-);
 
 // Absence waits only for this session's projection, never unrelated metadata reads.
 export const sessionMetaCacheSettledAtomFamily = atomFamily((sessionId: SessionId) =>
   atom((get) => {
     const roomId = getSessionRoomId(sessionId);
     if (getCachedSessionMeta(get, roomId)) return true;
-    if (get(unhydratedArchivedRoomsAtom).has(roomId)) return false;
     return get(docMetaCacheReadyAtom) && !get(docMetaProjectionPendingAtomFamily(roomId));
   })
 );
@@ -426,10 +399,7 @@ export const sessionMetaCountAtom = atom((get) =>
 
 export const sessionMetaAtomFamily = atomFamily((roomId: string) =>
   selectAtom(
-    atom((get) => {
-      get(sessionDemandHydrateEffectFamily(roomId));
-      return getVisibleSessionMeta(get, roomId);
-    }),
+    atom((get) => getVisibleSessionMeta(get, roomId)),
     (meta) => meta,
     (a, b) => a === b || (!!a && !!b && sessionMetaEqual(a, b))
   )
@@ -584,7 +554,6 @@ export const patchDocMetaByRoomIdAtom = atom(null, (_get, set, roomId: string, p
 
 export const clearDocMetaCacheAtom = atom(null, (_get, set) => {
   set(sessionMetaCacheAtom, {});
-  set(unhydratedArchivedRoomsAtom, new Map());
   set(machineMetaCacheAtom, {});
   set(agentConfigMetaCacheAtom, {});
 });
@@ -595,7 +564,7 @@ async function buildDocMetaCache(repo: LoroRepo, signal: AbortSignal) {
   const machines: Record<string, MachineMeta> = {};
   const agents: Record<string, AgentConfigMeta> = {};
 
-  const { entries, unhydratedArchivedRooms } = await scanActiveDocMetaBootstrap(repo, signal);
+  const entries = await listDocMetaEntries(repo, signal);
   let sliceStarted = performance.now();
   for (let i = 0; i < entries.length; i++) {
     if (i > 0 && i % 1024 === 0 && performance.now() - sliceStarted >= 8) {
@@ -616,7 +585,7 @@ async function buildDocMetaCache(repo: LoroRepo, signal: AbortSignal) {
     else if (isAgentConfigDocRoomId(docId)) agents[docId] = normalizedMeta as AgentConfigMeta;
   }
 
-  return { sessions, machines, agents, unhydratedArchivedRooms };
+  return { sessions, machines, agents };
 }
 
 // Helper to fetch metadata for a single doc through loro-repo's public API.
@@ -642,7 +611,6 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     set(clearDocMetaCacheAtom);
     set(docMetaCacheReadyAtom, false);
     set(docMetaCacheScopeAtom, null);
-    set(docMetaDemandHydrateAtom, null);
     return undefined;
   }
 
@@ -1004,39 +972,6 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
           updateProjectionPending(event.docId);
           return;
         }
-        if (
-          event.by === 'local' &&
-          isSessionDocRoomId(event.docId) &&
-          get.peek(unhydratedArchivedRoomsAtom).has(event.docId)
-        ) {
-          const metaFlock = (
-            runtime.repo as {
-              getMeta?: () => {
-                get?: (key: unknown[]) => unknown;
-                scanValues?: (opts: { prefix: string[] }) => Array<{ key: unknown[]; value?: unknown }>;
-              } | null;
-            }
-          ).getMeta?.();
-          if (
-            metaFlock?.scanValues &&
-            typeof metaFlock.get === 'function' &&
-            metaFlock.get(['e', event.docId]) === true
-          ) {
-            const full = collectDocMetadataPatchesFromEntries(
-              metaFlock.scanValues({ prefix: ['m', event.docId] })
-            ).get(event.docId);
-            if (full && isMetaObject(full) && Object.keys(full).length > 0) {
-              pendingPatches.delete(event.docId);
-              set(
-                updateSessionMetasAtom,
-                [[event.docId, normalizeDocMetaForCache(event.docId, full)]],
-                keepEqualSessionMeta
-              );
-              updateProjectionPending(event.docId);
-              return;
-            }
-          }
-        }
 
         // Merge remote/live patches for the same docId within the same batch.
         const existing = pendingPatches.get(event.docId);
@@ -1092,24 +1027,6 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     );
   }
 
-  const demandHydrate = {
-    requestRoom: (roomId: string) => {
-      if (
-        cancelled ||
-        !isSessionDocRoomId(roomId) ||
-        hasCachedDocMeta(roomId) ||
-        pendingReadEpochByDocId.has(roomId) ||
-        existenceStateByDocId.get(roomId) === 'deleted'
-      ) {
-        return;
-      }
-      const epoch = existenceEpochByDocId.get(roomId) ?? 0;
-      const state = existenceStateByDocId.get(roomId);
-      fetchAndSetCachedDocMeta(roomId, state ? { state, epoch } : undefined);
-    },
-  };
-  set(docMetaDemandHydrateAtom, demandHydrate);
-
   // Started after the watch above so the live subscription covers the whole scan
   // window. The scan and live events overlap regardless, so merge per field: a
   // later partial live patch must not clobber complete metadata already present in
@@ -1120,22 +1037,9 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     void buildDocMetaCache(runtime.repo, initialScan.signal).then(
       (cache) => {
         if (cancelled) return;
-        let mergedSessions: Record<string, SessionMeta> = {};
-        set(sessionMetaCacheAtom, (prev) => {
-          mergedSessions = mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId);
-          return mergedSessions;
-        });
-        if (cache.unhydratedArchivedRooms.size > 0) {
-          const remainingArchived = new Map<string, string | null>();
-          for (const [docId, owner] of cache.unhydratedArchivedRooms) {
-            if (!(docId in mergedSessions) && existenceStateByDocId.get(docId) !== 'deleted') {
-              remainingArchived.set(docId, owner);
-            }
-          }
-          set(unhydratedArchivedRoomsAtom, remainingArchived);
-        } else {
-          set(unhydratedArchivedRoomsAtom, new Map());
-        }
+        set(sessionMetaCacheAtom, (prev) =>
+          mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId)
+        );
         set(machineMetaCacheAtom, (prev) =>
           mergeBootstrapMetaCache(cache.machines, prev, existenceStateByDocId)
         );
@@ -1185,9 +1089,6 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
 
   return () => {
     cancelled = true;
-    if (get.peek(docMetaDemandHydrateAtom) === demandHydrate) {
-      set(docMetaDemandHydrateAtom, null);
-    }
     initialScan.abort();
     if (scanRetryTimer) {
       clearTimeout(scanRetryTimer);

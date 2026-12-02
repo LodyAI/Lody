@@ -20,13 +20,11 @@ import {
   readReadyDocMetaCache,
   waitForDocMetaCache,
   machineMetaCacheAtom,
-  ownUnhydratedArchivedCountAtomFamily,
   sessionListAtom,
   sessionMetaAtomFamily,
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
   triggerDocMetaRescanAtom,
-  unhydratedArchivedRoomsAtom,
 } from '../src/atoms/doc-meta';
 import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
@@ -923,12 +921,11 @@ describe('session metadata identity projection', () => {
     }
   });
 
-  it('keeps pre-archived root sessions unhydrated with exact quota counts, hydrates on demand, and tracks live restore/delete', async () => {
+  it('hydrates both active and archived sessions into bucketed cache while isolating per-session live patches', async () => {
     const repo = await LoroRepo.create({});
     const activeId = 'active-root' as SessionId;
     const archivedA = 'archived-a' as SessionId;
     const archivedB = 'archived-b' as SessionId;
-    const archivedC = 'archived-c' as SessionId;
     await repo.upsertDocMeta(getSessionRoomId(activeId), {
       id: activeId,
       title: 'Active Root',
@@ -944,12 +941,6 @@ describe('session metadata identity projection', () => {
     await repo.upsertDocMeta(getSessionRoomId(archivedB), {
       id: archivedB,
       title: 'Archived B',
-      userId: 'user-1',
-      isArchived: true,
-    });
-    await repo.upsertDocMeta(getSessionRoomId(archivedC), {
-      id: archivedC,
-      title: 'Archived C',
       userId: 'user-2',
       isArchived: true,
     });
@@ -962,36 +953,29 @@ describe('session metadata identity projection', () => {
         expect(store.get(docMetaCacheReadyAtom)).toBe(true);
       });
 
-      expect(Object.keys(store.get(sessionMetaCacheAtom))).toEqual([getSessionRoomId(activeId)]);
-      expect(store.get(unhydratedArchivedRoomsAtom).size).toBe(3);
-      expect(store.get(sessionMetaCountAtom)).toBe(4);
-      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(2);
-      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-2'))).toBe(1);
-      expect(store.get(sessionMetaCacheSettledAtomFamily(archivedA))).toBe(false);
+      expect(store.get(sessionListAtom).map((s) => s.id)).toEqual([activeId]);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).toEqual([archivedA, archivedB]);
+      expect(store.get(sessionMetaCountAtom)).toBe(3);
 
-      const unsubA = store.sub(sessionMetaAtomFamily(getSessionRoomId(archivedA)), () => {});
-      await vi.waitFor(() => {
-        expect(store.get(sessionMetaAtomFamily(getSessionRoomId(archivedA)))?.title).toBe(
-          'Archived A'
-        );
+      let archivedANotifications = 0;
+      const unsubA = store.sub(sessionMetaAtomFamily(getSessionRoomId(archivedA)), () => {
+        archivedANotifications += 1;
       });
+      await repo.upsertDocMeta(getSessionRoomId(activeId), { title: 'Active Renamed' });
+      await flush();
+      expect(archivedANotifications).toBe(0);
       unsubA();
-      expect(store.get(sessionMetaCacheSettledAtomFamily(archivedA))).toBe(true);
-      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedA))).toBe(false);
-      expect(store.get(sessionMetaCountAtom)).toBe(4);
-      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(1);
 
       await repo.upsertDocMeta(getSessionRoomId(archivedB), { isArchived: false });
-      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(archivedB);
-      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedB))).toBe(false);
-      expect(store.get(sessionMetaCountAtom)).toBe(4);
-      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-1'))).toBe(0);
-
-      await repo.deleteDoc(getSessionRoomId(archivedC));
       await flush();
-      expect(store.get(unhydratedArchivedRoomsAtom).has(getSessionRoomId(archivedC))).toBe(false);
+      expect(store.get(sessionListAtom).map((s) => s.id)).toEqual([activeId, archivedB]);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).toEqual([archivedA]);
       expect(store.get(sessionMetaCountAtom)).toBe(3);
-      expect(store.get(ownUnhydratedArchivedCountAtomFamily('user-2'))).toBe(0);
+
+      await repo.deleteDoc(getSessionRoomId(archivedA));
+      await flush();
+      expect(store.get(archivedSessionListAtom)).toEqual([]);
+      expect(store.get(sessionMetaCountAtom)).toBe(2);
     } finally {
       unmount();
       await repo.destroy();

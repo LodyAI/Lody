@@ -1,11 +1,9 @@
 import type { LoroRepo } from 'loro-repo';
 import {
-  getSessionIdFromRoomId,
   isLoroRepoDocDeleted,
   isMachineDocRoomId,
   isSessionDocRoomId,
   SESSION_DOC_PREFIX,
-  type SessionId,
 } from '@lody/shared';
 import {
   collectDocExistenceValues,
@@ -25,8 +23,6 @@ type FlockScanOptions = {
 };
 
 type FlockScanner = {
-  get?(key: unknown[]): unknown;
-  getEntry?(key: unknown[]): { data?: unknown } | undefined;
   scan(options: FlockScanOptions): Iterable<FlockScanRow> | Promise<Iterable<FlockScanRow>>;
   scanValues?(options: FlockScanOptions): FlockScanRow[];
 };
@@ -43,7 +39,6 @@ export type DocMetaEntry = {
 
 const META_DOCS_PER_SCAN = 128;
 const MAX_TIME_BETWEEN_TIMER_YIELDS_MS = 32;
-const COLD_PREVIEW_MAX_CANDIDATES = 200;
 
 /**
  * Browser timers clamp nested zero-delay callbacks, which adds seconds when
@@ -173,272 +168,6 @@ export async function listDocMetaEntries(
     ...entry,
     meta: entry.meta as Record<string, unknown>,
   }));
-}
-
-export type ActiveDocMetaBootstrapResult = {
-  entries: DocMetaEntry[];
-  unhydratedArchivedRooms: Map<string, string | null>;
-};
-
-const inFlightColdCandidates = new WeakMap<object, Promise<SessionId[]>>();
-
-export function parseDocMetaActivityMs(lastMessageAt: unknown, createdAt: unknown): number {
-  if (typeof lastMessageAt === 'number' && Number.isFinite(lastMessageAt)) return lastMessageAt;
-  if (typeof createdAt === 'number' && Number.isFinite(createdAt)) return createdAt;
-  if (typeof createdAt === 'string' && createdAt.length > 0) {
-    const parsed = Date.parse(createdAt);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
-}
-
-type ColdIndexPassResult = {
-  existence: Map<string, DocExistenceState>;
-  nonSessionActiveDocIds: string[];
-  hydrateSessionDocIds: string[];
-  unhydratedArchivedRooms: Map<string, string | null>;
-  coldCandidates: SessionId[];
-};
-
-async function scanColdSessionIndexFromFlock(
-  scanner: Required<Pick<FlockScanner, 'get' | 'scanValues'>>,
-  yielder: ReturnType<typeof createScanYielder>,
-  signal?: AbortSignal,
-  collectArchivedRooms = true
-): Promise<ColdIndexPassResult> {
-  const existence = new Map<string, DocExistenceState>();
-  let lastYield = performance.now();
-  for (let i = 0; i <= EXISTENCE_BOUNDARIES.length; i++) {
-    signal?.throwIfAborted();
-    const range = scanRange('e', EXISTENCE_BOUNDARIES[i - 1], EXISTENCE_BOUNDARIES[i]);
-    for (const [docId, state] of collectDocExistenceValues({
-      events: scanner.scanValues(range),
-    })) {
-      existence.set(docId, state);
-    }
-    if (performance.now() - lastYield >= 8) {
-      await yielder.yield();
-      lastYield = performance.now();
-    }
-  }
-
-  const nonSessionActiveDocIds: string[] = [];
-  const hydrateSessionDocIds: string[] = [];
-  const unhydratedArchivedRooms = new Map<string, string | null>();
-  const activeRootIds: SessionId[] = [];
-  const activeRootPinned: number[] = [];
-  const activeRootTs: number[] = [];
-  const childMaxTs = new Map<string, number>();
-
-  for (const [docId, state] of existence) {
-    if (state !== 'active') continue;
-    if (!isSessionDocRoomId(docId)) {
-      nonSessionActiveDocIds.push(docId);
-      continue;
-    }
-    signal?.throwIfAborted();
-    if (scanner.get(['m', docId, 'isArchived']) === true) {
-      if (collectArchivedRooms) {
-        let parent = scanner.get(['m', docId, 'parentSessionId']);
-        let userId = scanner.get(['m', docId, 'userId']);
-        if (parent === undefined || userId === undefined) {
-          const legacy = scanner.get(['m', docId]);
-          if (typeof legacy === 'object' && legacy !== null && !Array.isArray(legacy)) {
-            const record = legacy as Record<string, unknown>;
-            if (parent === undefined) parent = record.parentSessionId;
-            if (userId === undefined) userId = record.userId;
-          }
-        }
-        if (typeof parent === 'string' && parent.length > 0) {
-          hydrateSessionDocIds.push(docId);
-        } else {
-          unhydratedArchivedRooms.set(docId, typeof userId === 'string' ? userId : null);
-        }
-      }
-    } else {
-      hydrateSessionDocIds.push(docId);
-      const parent = scanner.get(['m', docId, 'parentSessionId']);
-      const ts = parseDocMetaActivityMs(
-        scanner.get(['m', docId, 'lastMessageAt']),
-        scanner.get(['m', docId, 'createdAt'])
-      );
-      if (typeof parent === 'string' && parent.length > 0) {
-        const prev = childMaxTs.get(parent) ?? 0;
-        if (ts > prev) childMaxTs.set(parent, ts);
-      } else {
-        const sessionId = getSessionIdFromRoomId(docId);
-        if (sessionId) {
-          activeRootIds.push(sessionId);
-          activeRootPinned.push(scanner.get(['m', docId, 'isPinned']) === true ? 1 : 0);
-          activeRootTs.push(ts);
-        }
-      }
-    }
-    if (performance.now() - lastYield >= 8) {
-      await yielder.yield();
-      lastYield = performance.now();
-    }
-  }
-
-  for (let i = 0; i < activeRootIds.length; i++) {
-    const childTs = childMaxTs.get(activeRootIds[i]!);
-    if (childTs !== undefined && childTs > activeRootTs[i]!) activeRootTs[i] = childTs;
-  }
-  const order = Int32Array.from({ length: activeRootIds.length }, (_, i) => i);
-  order.sort(
-    (a, b) =>
-      activeRootPinned[b]! - activeRootPinned[a]! ||
-      activeRootTs[b]! - activeRootTs[a]! ||
-      activeRootIds[a]!.localeCompare(activeRootIds[b]!)
-  );
-  const count = Math.min(order.length, COLD_PREVIEW_MAX_CANDIDATES);
-  const coldCandidates: SessionId[] = new Array(count);
-  for (let i = 0; i < count; i++) coldCandidates[i] = activeRootIds[order[i]!]!;
-
-  return {
-    existence,
-    nonSessionActiveDocIds,
-    hydrateSessionDocIds,
-    unhydratedArchivedRooms,
-    coldCandidates,
-  };
-}
-
-function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      }
-    );
-  });
-}
-
-/**
- * Discovers pinned and most-recently-active root session IDs directly from Flock
- * without hydrating full session metadata or writing to plaintext localStorage.
- * Shares in-flight discovery with `scanActiveDocMetaBootstrap` when both run on `repo`.
- */
-export async function readColdSidebarSessionCandidates(
-  repo: LoroRepo,
-  signal?: AbortSignal
-): Promise<SessionId[]> {
-  signal?.throwIfAborted();
-  const shared = inFlightColdCandidates.get(repo);
-  if (shared) {
-    return withAbort(shared, signal).catch((error) => {
-      signal?.throwIfAborted();
-      throw error;
-    });
-  }
-  const scanner = (repo as RepoWithMetaScanner).getMeta?.();
-  if (!scanner?.scanValues || typeof scanner.get !== 'function') return [];
-
-  const yielder = createScanYielder();
-  const run = scanColdSessionIndexFromFlock(
-    scanner as Required<Pick<FlockScanner, 'get' | 'scanValues'>>,
-    yielder,
-    signal,
-    false
-  )
-    .then(({ coldCandidates }) => coldCandidates)
-    .finally(() => {
-      yielder.close();
-      if (inFlightColdCandidates.get(repo) === run) inFlightColdCandidates.delete(repo);
-    });
-  inFlightColdCandidates.set(repo, run);
-  return run;
-}
-
-/**
- * Hydrates active sessions, archived child tabs, machines and agent configs while
- * keeping archived root sessions in a lightweight room->owner map for paged loading.
- */
-export async function scanActiveDocMetaBootstrap(
-  repo: LoroRepo,
-  signal?: AbortSignal
-): Promise<ActiveDocMetaBootstrapResult> {
-  signal?.throwIfAborted();
-  const scanner = (repo as RepoWithMetaScanner).getMeta?.();
-  if (scanner?.scanValues && typeof scanner.get === 'function') {
-    const yielder = createScanYielder();
-    let resolveCandidates!: (ids: SessionId[]) => void;
-    let rejectCandidates!: (error: unknown) => void;
-    const candidatePromise = new Promise<SessionId[]>((resolve, reject) => {
-      resolveCandidates = resolve;
-      rejectCandidates = reject;
-    });
-    void candidatePromise.catch(() => {});
-    inFlightColdCandidates.set(repo, candidatePromise);
-
-    try {
-      const indexPass = await scanColdSessionIndexFromFlock(
-        scanner as Required<Pick<FlockScanner, 'get' | 'scanValues'>>,
-        yielder,
-        signal,
-        true
-      );
-      resolveCandidates(indexPass.coldCandidates);
-
-      const entries: DocMetaEntry[] = [];
-      const { nonSessionActiveDocIds, hydrateSessionDocIds, unhydratedArchivedRooms } = indexPass;
-      let lastYield = performance.now();
-
-      for (const docId of nonSessionActiveDocIds) {
-        signal?.throwIfAborted();
-        const rows = scanner.scanValues({ prefix: ['m', docId] });
-        const meta = collectDocMetadataPatchesFromEntries(rows).get(docId);
-        if (meta) entries.push({ docId, meta, exists: true });
-        if (performance.now() - lastYield >= 8) {
-          await yielder.yield();
-          lastYield = performance.now();
-        }
-      }
-
-      for (const docId of hydrateSessionDocIds) {
-        signal?.throwIfAborted();
-        const rows = scanner.scanValues({ prefix: ['m', docId] });
-        const meta = collectDocMetadataPatchesFromEntries(rows).get(docId);
-        if (meta) {
-          const parent = meta.parentSessionId;
-          if (meta.isArchived === true && !(typeof parent === 'string' && parent.length > 0)) {
-            unhydratedArchivedRooms.set(
-              docId,
-              typeof meta.userId === 'string' ? meta.userId : null
-            );
-          } else {
-            entries.push({ docId, meta, exists: true });
-          }
-        }
-        if (performance.now() - lastYield >= 8) {
-          await yielder.yield();
-          lastYield = performance.now();
-        }
-      }
-
-      return { entries, unhydratedArchivedRooms };
-    } catch (error) {
-      rejectCandidates(error);
-      if (inFlightColdCandidates.get(repo) === candidatePromise) {
-        inFlightColdCandidates.delete(repo);
-      }
-      signal?.throwIfAborted();
-    } finally {
-      yielder.close();
-    }
-  }
-
-  const entries = await listDocMetaEntries(repo, signal);
-  return { entries, unhydratedArchivedRooms: new Map() };
 }
 
 /**

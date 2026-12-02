@@ -26,7 +26,6 @@ import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
   getServerNow,
-  getSessionRoomId,
   machineSupportsSchedulesProtocol,
   machineSupportsScheduledMessagesProtocol,
   scheduleOwnSessionId,
@@ -44,7 +43,6 @@ import {
   type ScheduleRegistryRow,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { hydrateDocMetaRoomsAtom } from '@/atoms/doc-meta';
 import {
   currentWorkspaceSlugAtom,
   sessionListAtom,
@@ -655,20 +653,6 @@ function SupportedSchedulesWorkspace({
     });
   const sessions = useAtomValue(sessionListAtom);
   const archivedSessions = useAtomValue(archivedSessionListAtom);
-  const hydrateDocMetaRooms = useSetAtom(hydrateDocMetaRoomsAtom);
-  useEffect(() => {
-    const boundRoomIds: string[] = [];
-    for (const item of registry.rows) {
-      const id =
-        item.destination.kind === 'existing_session'
-          ? item.destination.sessionId
-          : item.destination.kind === 'own_session'
-            ? scheduleOwnSessionId(item.scheduleId, item.destination.epoch)
-            : undefined;
-      if (id) boundRoomIds.push(getSessionRoomId(id as SessionId));
-    }
-    if (boundRoomIds.length > 0) hydrateDocMetaRooms(boundRoomIds);
-  }, [hydrateDocMetaRooms, registry.rows]);
   // Every row looks up its chat; index once rather than scanning per row.
   const sessionsById = useMemo(
     () => new Map([...sessions, ...archivedSessions].map((meta) => [meta.id as string, meta])),

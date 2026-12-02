@@ -1,5 +1,5 @@
 import { atom, type Getter, type Setter, type WritableAtom } from 'jotai';
-import { atomFamily, selectAtom } from 'jotai/utils';
+import { selectAtom } from 'jotai/utils';
 import type { SessionMeta } from '@lody/shared';
 
 type SessionMetas = Record<string, SessionMeta>;
@@ -7,17 +7,6 @@ type SessionRow = { roomId: string; order: number; meta: SessionMeta };
 type SessionBucket = ReadonlyMap<string, SessionRow>;
 type UpdateValue = Record<string, unknown> | undefined;
 type ReplaceSessionMetas = SessionMetas | ((previous: SessionMetas) => SessionMetas);
-export type UnhydratedArchivedRooms = ReadonlyMap<string, string | null>;
-
-const EMPTY_UNHYDRATED_ARCHIVED_ROOMS: UnhydratedArchivedRooms = new Map();
-
-/**
- * Archived root sessions that have not yet been hydrated into full SessionMeta
- * objects. Kept strictly disjoint from `buckets` so counts stay exact.
- */
-export const unhydratedArchivedRoomsAtom = atom<UnhydratedArchivedRooms>(
-  EMPTY_UNHYDRATED_ARCHIVED_ROOMS
-);
 
 const buckets = Array.from({ length: 128 }, () => atom<SessionBucket>(new Map()));
 const nextOrderAtom = atom(0);
@@ -48,27 +37,15 @@ export const sessionMetaCacheAtom: WritableAtom<SessionMetas, [ReplaceSessionMet
     const metas = typeof update === 'function' ? update(get(sessionMetaCacheAtom)) : update;
     const byBucket = new Map<(typeof buckets)[number], Map<string, SessionRow>>();
     let order = 0;
-    const unhydrated = get(unhydratedArchivedRoomsAtom);
-    let nextUnhydrated: Map<string, string | null> | null = null;
     for (const [roomId, meta] of Object.entries(metas)) {
       const bucket = getBucket(roomId);
       let rows = byBucket.get(bucket);
       if (!rows) byBucket.set(bucket, (rows = new Map()));
       rows.set(roomId, { roomId, order: order++, meta });
-      if (unhydrated.has(roomId)) {
-        nextUnhydrated ??= new Map(unhydrated);
-        nextUnhydrated.delete(roomId);
-      }
     }
     for (const bucket of buckets) {
       const rows = byBucket.get(bucket);
       if (rows || get(bucket).size) set(bucket, rows ?? new Map());
-    }
-    if (nextUnhydrated) {
-      set(
-        unhydratedArchivedRoomsAtom,
-        nextUnhydrated.size > 0 ? nextUnhydrated : EMPTY_UNHYDRATED_ARCHIVED_ROOMS
-      );
     }
     set(nextOrderAtom, order);
   }
@@ -89,13 +66,7 @@ export const updateSessionMetasAtom = atom(
     const changed = new Map<(typeof buckets)[number], Map<string, SessionRow>>();
     const initialOrder = get(nextOrderAtom);
     let nextOrder = initialOrder;
-    const unhydrated = get(unhydratedArchivedRoomsAtom);
-    let nextUnhydrated: Map<string, string | null> | null = null;
     for (const [roomId, value] of updates) {
-      if (unhydrated.has(roomId)) {
-        nextUnhydrated ??= new Map(unhydrated);
-        nextUnhydrated.delete(roomId);
-      }
       const bucket = getBucket(roomId);
       const rows = changed.get(bucket) ?? get(bucket);
       const previous = rows.get(roomId);
@@ -108,12 +79,6 @@ export const updateSessionMetasAtom = atom(
       else nextRows.delete(roomId);
     }
     for (const [bucket, rows] of changed) set(bucket, rows);
-    if (nextUnhydrated) {
-      set(
-        unhydratedArchivedRoomsAtom,
-        nextUnhydrated.size > 0 ? nextUnhydrated : EMPTY_UNHYDRATED_ARCHIVED_ROOMS
-      );
-    }
     if (nextOrder !== initialOrder) set(nextOrderAtom, nextOrder);
   }
 );
@@ -126,27 +91,13 @@ export function getVisibleSessionMeta(get: Getter, roomId: string): SessionMeta 
 }
 
 export const visibleSessionCountAtom = atom((get) => {
-  const unhydrated = get(unhydratedArchivedRoomsAtom);
-  let count = unhydrated.size;
+  let count = 0;
   for (const bucket of buckets) count += get(bucket).size;
   for (const roomId of Object.keys(get(pendingSendSessionMetasAtom))) {
-    if (!getCachedSessionMeta(get, roomId) && !unhydrated.has(roomId)) count++;
+    if (!getCachedSessionMeta(get, roomId)) count++;
   }
   return count;
 });
-
-export const ownUnhydratedArchivedCountAtomFamily = atomFamily((userId: string) =>
-  atom((get) => {
-    if (!userId) return 0;
-    const unhydrated = get(unhydratedArchivedRoomsAtom);
-    if (unhydrated.size === 0) return 0;
-    let count = 0;
-    for (const owner of unhydrated.values()) {
-      if (owner === userId) count++;
-    }
-    return count;
-  })
-);
 
 function collectVisibleRows(
   get: Getter,

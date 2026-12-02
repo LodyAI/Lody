@@ -28,7 +28,6 @@ type UseVisibleLocalProjectsOptions = {
   syncMachineFlock?: boolean;
   workspaceId?: WorkspaceId | null;
   enabled?: boolean;
-  docMetaRequired?: boolean;
 };
 
 export function useVisibleLocalProjects(
@@ -39,12 +38,10 @@ export function useVisibleLocalProjects(
     syncMachineFlock: options.syncMachineFlock,
     workspaceId: options.workspaceId,
     enabled: options.enabled,
-    docMetaRequired: options.docMetaRequired,
   });
   return useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex, {
     workspaceId: options.workspaceId,
     enabled: options.enabled,
-    docMetaRequired: options.docMetaRequired,
     includeMemberOnly: options.includeMemberOnly,
   });
 }
@@ -54,12 +51,7 @@ export function useVisibleLocalProjectsFromMachineIndex(
     VisibleMachineIndex,
     'machines' | 'accessByMachineId' | 'isLoading' | 'sharedProjectIdsByMachineId'
   >,
-  options: {
-    enabled?: boolean;
-    workspaceId?: WorkspaceId | null;
-    includeMemberOnly?: boolean;
-    docMetaRequired?: boolean;
-  } = {}
+  options: { enabled?: boolean; workspaceId?: WorkspaceId | null; includeMemberOnly?: boolean } = {}
 ): VisibleLocalProjectIndex {
   const { workspaceId, enabled } = useResolvedWorkspaceScope(options);
   const { isAuthenticated, isLoading: isConvexAuthLoading } = useAuthenticatedConvex();

@@ -684,8 +684,6 @@ export interface LoroSidebarProps {
   repoSections?: LoroSidebarRepoSection[];
   chats?: LoroSidebarChatItem[];
   sessionListProps?: SessionListProps;
-  /** Navigable rows while the full, workspace-scoped metadata projection loads. */
-  sessionListPreview?: ReactNode;
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
@@ -1307,7 +1305,6 @@ export const LoroSidebar = memo(function LoroSidebar({
   desktopFilterBar,
   onFilterShortcut,
   afterSessionListContent,
-  sessionListPreview,
   bottomFloatingContent,
   repoSections = defaultRepoSections,
   chats = defaultChats,
@@ -2162,9 +2159,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 />
               </div>
             ) : null}
-            {sessionListPreview ? (
-              sessionListPreview
-            ) : organizeMode !== 'workspace' ? (
+            {organizeMode !== 'workspace' ? (
               // Design intent: 'updated' mode is a flat firehose of recent
               // sessions. It deliberately drops Workspace-mode structure
               // (per-repo groups with collapse/reorder, per-project headers
@@ -2248,10 +2243,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 {afterSessionListContent}
               </>
             )}
-            {!sessionListPreview &&
-            organizeMode === 'workspace' &&
-            !topContent &&
-            !sessionListProps ? (
+            {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
               <div {...stylex.props(shellStyles.repoStack)}>
                 {repoSections.map((section, sectionIndex) => (
                   <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
