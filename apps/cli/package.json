@@ -62,7 +62,7 @@
     "@lody/shared": "workspace:*",
     "@lody/turn-diff-store": "workspace:*",
     "@loro-dev/flock-wasm": "catalog:",
-    "@loro-dev/roost": "catalog:",
+    "@loro-dev/roost": "0.4.0",
     "@loro-dev/streams-client": "catalog:",
     "@loro-dev/streams-crdt": "catalog:",
     "@modelcontextprotocol/client": "2.0.0",

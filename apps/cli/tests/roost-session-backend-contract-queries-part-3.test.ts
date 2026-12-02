@@ -48,7 +48,7 @@ it('keeps rooted directory cursors, metadata selection and bounded replay equiva
   await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'rooted-17' });
   const expected = await fixture.backend.readHistory();
   const full = vi
-    .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+    .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
     .mockRejectedValue(new Error('whole history forbidden'));
   const all = vi
     .spyOn(fixture.backend.history, 'readAll')
@@ -62,13 +62,13 @@ it('keeps rooted directory cursors, metadata selection and bounded replay equiva
       page = await fixture.backend.history.readOlderDirectoryPage!(page.cursor, 7);
     }
     expect(ids).toEqual(expected.map((row) => row.id));
-    const body = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const body = NodeLodyHistory.prototype.readVisiblePrimaryTurnIdsByBusinessIds;
     const selected = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
-      .mockImplementation(function (viewId, requested) {
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryTurnIdsByBusinessIds')
+      .mockImplementation(function (requested) {
         if (requested.some((id) => !['rooted-45', 'rooted-46', 'rooted-47'].includes(id)))
           throw new Error('unrelated body forbidden');
-        return body.call(this, viewId, requested);
+        return body.call(this, requested);
       });
     try {
       const transcript = toSessionTranscriptEntries(expected);

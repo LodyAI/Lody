@@ -67,6 +67,7 @@ const KNOWN_INDEXEDDB_NAMES = [
   SESSION_INPUT_DATABASE,
   CLIENT_LOG_DATABASE,
   ROOST_HISTORY_CACHE_DB,
+  'lody:roost-history-v3',
   // Durable session-send journal of earlier builds; no longer written, but an
   // upgraded install may still hold it, and a cache clear should remove it.
   'lody-session-send-v1',
@@ -89,6 +90,7 @@ const REBUILDABLE_DATABASE_PREFIXES = [
   'lody-loro-repo-db-',
   'lody-loro-stream-cursors-',
   `${ROOST_HISTORY_CACHE_DB}:`,
+  'lody:roost-history-v3:',
 ];
 function isRecoverableDatabase(name: string): boolean {
   return (
