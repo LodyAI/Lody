@@ -20,6 +20,7 @@ import {
   nativeWriteOptions,
   observeFlock,
   syncNativeColdRooms,
+  nativeLocalImportOptions,
   withNativeWriter,
   type FlockObservation,
 } from './native-repo';
@@ -232,6 +233,10 @@ export type NotCommitted = (reason: string) => Error;
 export interface NativeWorkspaceMeta extends IncrementalExternalMetadataAdapter<JsonObject> {
   /** One document's current row from the live projection (main's per-request read checks). */
   readDoc(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
+  /** The whole Meta room as a Flock file, tombstones and clocks included (workspace bundles). */
+  exportFile(): Promise<Uint8Array>;
+  /** Merges a complete Meta Flock file by clock; resolves once this projection shows it. */
+  importFile(file: Uint8Array): Promise<void>;
   /** Releases the shared observation once every listener has unsubscribed. */
   close(): Promise<void>;
 }
@@ -392,6 +397,20 @@ export function createNativeWorkspaceMeta(
       await start();
       await observation!.ready;
       return projection.docRow(docId);
+    },
+    async exportFile() {
+      await start();
+      return (await client.exportFlockRaw(namespace, META_ROOM)).bytes;
+    },
+    async importFile(file) {
+      await beforeWrite(start);
+      const { txId } = await withNativeWriter(client, namespace, () =>
+        client.importRoomState(namespace, META_ROOM, {
+          snapshot: file,
+          ...nativeLocalImportOptions(client, namespace),
+        })
+      );
+      await whenCommitVisible(txId);
     },
     commit,
     flush: async () => ({ outcome: 'committed' as const, revision }),
