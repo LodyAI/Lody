@@ -41,6 +41,12 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
   或者没能更新 Lody 设置的断开，选择都保持原样。
   DeepSeek Harness 没有对应的行：`setup dsh` 面向 DSH 的 `web`
   和 `desktop` profile，而 Lody 用自己的 `DSH_HOME` 和 `lody-acp` profile 运行 DSH。
+  OpenCode 的行只覆盖 OpenCode 1.x。PowerContext 要求 1.x 系列中 1.18.21 或更新的 OpenCode，
+  它的 setup 和 doctor 都检查 PATH 上的 `opencode`，Lody 的 `opencode` Agent 运行的也是它，
+  尽管 Lody 的注册表列出的是 OpenCode 2.4.1。PATH 上是 OpenCode 2.x 时，
+  doctor 把 `opencode` 检查报告为失败，所以这一行显示为本机不可用，“连接”按钮保持禁用。
+  与 EverMe 不同，这个 provider 不映射旧的 `opencode-v2` Agent（它运行 Lody 下载的 OpenCode 2.4.1），
+  所以面板把这个 Agent 显示为无法通过 PowerContext 使用。
 
 - **Kimi 保留已保存的 Scope。** 没有已保存的选择时，缺少 `--scope-id` 或 `--workspace-scope`
   的 Kimi setup 会拒绝运行，而传入参数会替换已保存的选择。没有有效的已保存选择时，doctor 把 Kimi 的
@@ -76,7 +82,15 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
 ## 影响
 
 连接和 EverMe 一样是全局的；Lody 每个会话的 worktree 没有绑定，所以 Lody 会话进入 PowerContext
-的默认 Scope。Lody 的标题生成 Agent 在临时目录中运行同一种 Agent。
+的默认 Scope。对 Codex 来说，连接位于 PowerContext 的 setup 和 doctor
+在 Lody 环境中看到的 Codex home：`CODEX_HOME`，未设置时是 `~/.codex`。
+使用 Codex 账号配置的会话以该配置私有的 `CODEX_HOME` 运行，
+所以它不会加载 PowerContext，而 Codex 行仍显示为已连接，这一点和 EverMe 的连接相同；
+未设置 `CODEX_HOME` 时，Lody 内置 Codex 的标题 Agent 也以其工作目录下的 home 运行。
+每个 Agent 都在进程启动时读取 hooks、插件、扩展和 MCP 配置，
+所以正在运行的会话要等 Agent 进程重启后才会用上新的连接。
+这是由 Agent 加载配置的方式推出的，没有在 Lody 下实际测试。
+Lody 的标题生成 Agent 在临时目录中运行同一种 Agent。
 在开发构建运行中，Claude Code 的标题生成没有产生 Source；
 Pi 的标题 Agent 是单独的 Pi 进程，会加载已选中的扩展，并把它的标题提示词采集为 Source。
 Lody 会在每条用户提示词后附加它的 MCP 工具说明，

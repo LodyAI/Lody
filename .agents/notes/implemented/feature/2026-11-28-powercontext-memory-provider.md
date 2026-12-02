@@ -45,6 +45,13 @@ PowerContext does not yet report a stable per-agent "set up" field.
   Disconnect that could not update Lody's settings keeps its selection.
   DeepSeek Harness has no row: `setup dsh` targets DSH's `web` and `desktop` profiles, while
   Lody runs DSH with its own `DSH_HOME` and the `lody-acp` profile.
+  OpenCode's row covers OpenCode 1.x only. PowerContext requires OpenCode 1.18.21 or newer in
+  the 1.x line, and its setup and doctor both check the `opencode` on PATH, which is also what
+  Lody's `opencode` agent runs, although Lody's registry lists OpenCode 2.4.1. With OpenCode 2.x
+  there, doctor reports the `opencode` check as failed, so the row reads as not available on
+  this machine and its Connect stays disabled. Unlike EverMe, this provider does not map the
+  legacy `opencode-v2` agent, which runs the OpenCode 2.4.1 that Lody downloads, so the panel
+  shows that agent as not available through PowerContext.
 
 - **Kimi keeps a saved Scope.** Kimi setup refuses to run without `--scope-id` or
   `--workspace-scope` unless a choice is saved, and the flag replaces a saved one. Doctor reports
@@ -90,7 +97,15 @@ contract. Codex stays `mcp` because its hooks do nothing under Lody until truste
 ## Consequences
 
 The connection is global, as EverMe's is, and Lody sessions land in PowerContext's default
-Scope because Lody's per-session worktrees carry no binding. Lody's title-generation agent runs
+Scope because Lody's per-session worktrees carry no binding. For Codex, it lives in the Codex home that
+PowerContext's setup and doctor see in Lody's environment: `CODEX_HOME`, or `~/.codex` when that
+is unset. A session under a Codex account profile runs with the profile's private `CODEX_HOME`,
+so it does not load PowerContext while the Codex row reads as connected, as with EverMe's
+connections; Lody's builtin Codex title agent, when `CODEX_HOME` is unset, also runs with a home
+under its working directory. Each agent reads its hooks, plugins, extensions and MCP
+configuration when its process starts, so a running session picks up a new connection only
+after its agent process restarts. That follows from how the agents load their configuration;
+no run under Lody tested it. Lody's title-generation agent runs
 the same agent type in a temporary directory. In dev-build runs, Claude Code's title generation
 added no Source, while Pi's title agent, a separate Pi process, loaded the selected extensions
 and captured its title prompt as a Source. Lody appends its MCP-tool instruction to every user prompt, so a
