@@ -79,7 +79,11 @@ also applies.
   every bounded WebM to an independently retryable Daily failure Issue comment.
   Only a successful full Daily may close that Issue; smoke success never clears
   failure state that can include P1 coverage.
-- Pull-request regression also records scenarios and retains failed videos. Its
+- Pull-request regression runs on Linux when the PR body has an `E2E:` line naming
+  features or the PR carries `e2e` / `e2e-full`; named features run with every P0
+  feature ([selection](README.md#pr-journey-selection)). Keep the feature table
+  there current when adding, renaming or re-prioritising a feature. It also records
+  scenarios and retains failed videos. Its
   read-only runner uploads evidence; a trusted default-branch reconciler may
   validate that artifact and attach it only to the current matching PR head.
 - Acceptance is a separate immutable round. It captures successful user-visible
