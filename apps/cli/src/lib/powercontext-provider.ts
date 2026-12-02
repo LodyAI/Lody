@@ -249,19 +249,18 @@ export function createPowerContextMemoryProvider(
           ? ['setup', entry.host, '--json', ...(unsaved ? (entry.unsaved?.args ?? []) : [])]
           : ['setup', entry.host, '--remove', '--json']
       );
-      if (result.code === undefined) {
-        const removed = selected.filter((path) => !extensionExists(path));
-        if (removed.length && host) {
-          try {
-            await host.unselectPiExtensions(removed);
-          } catch (error) {
-            /** The host changed; the cached rows must not outlive the failed job. */
-            cached = undefined;
-            throw error;
-          }
+      /** A removal can fail after deleting the extension, and Pi refuses to start with a path that is gone. */
+      const removed = selected.filter((path) => !extensionExists(path));
+      if (removed.length && host) {
+        try {
+          await host.unselectPiExtensions(removed);
+        } catch (error) {
+          /** The host changed; the cached rows must not outlive the failed job. */
+          cached = undefined;
+          throw error;
         }
-        continue;
       }
+      if (result.code === undefined) continue;
       const outdated =
         mode === 'disconnect' &&
         result.code === 2 &&

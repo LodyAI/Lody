@@ -20,6 +20,7 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
   每次调用只处理一个宿主。所有命令都在 Lody 数据目录下的一个空目录中运行，因为 setup 会从工作目录
   读取 `.env`，Kimi 的 doctor 也从工作目录解析工作区。Lody 不增加记忆流水线，也不注入 ACP 环境变量。
 - **集成级别以在 Lody 下的实际运行为准，而不是 setup 安装了什么。**
+  `hook` 表示在 Lody 下的每一轮，都由 PowerContext 的 hook 准备上下文并采集提示词。
 
   | Lody Agent           | 宿主          | 级别 | 原因                                                                                         |
   | -------------------- | ------------- | ---- | -------------------------------------------------------------------------------------------- |
@@ -32,10 +33,12 @@ ACP 启动时也不注入任何内容。PowerContext 目前还没有稳定的“
   已连接的 Pi 行带有 `select_extension` 提醒：Lody 的 Pi 只加载在该 Agent 设置中选中的扩展。
   连接不替用户选中：Lody 的 Pi 设置要求逐个勾选扩展，并提示选中的扩展以用户权限运行；
   一台机器也可能有多个 Pi provider，各自有自己的选择。断开则会改动这项选择。Lody 用 `-e`
-  把每个选中的路径传给 Pi，路径不存在时 Pi 拒绝启动。所以 `setup pi --remove` 成功后，
+  把每个选中的路径传给 Pi，路径不存在时 Pi 拒绝启动。所以只要 `setup pi --remove` 删掉了扩展，
+  即使这次移除随后失败，
   守护进程在发起请求的工作区里，从这台机器的每个 Pi provider 中取消选中那些移除前存在、
   移除后消失的路径；其他选择保持不变。
-  在终端里执行的移除，或其他工作区里的 Pi provider，选择保持原样。
+  在终端里执行的移除、其他工作区里的 Pi provider，
+  或者没能更新 Lody 设置的断开，选择都保持原样。
   DeepSeek Harness 没有对应的行：`setup dsh` 面向 DSH 的 `web`
   和 `desktop` profile，而 Lody 用自己的 `DSH_HOME` 和 `lody-acp` profile 运行 DSH。
 
@@ -105,7 +108,8 @@ Agent 显示为未连接，只提供“连接”，它会再次运行 setup；Lo
 `apps/cli/src/lib/memory-providers.test.ts` 覆盖按检查项名称读取状态、区分 CLI 缺失与 Server
 不可达、每次一个宿主地连接、只在没有已保存选择时传入 Kimi 参数、任务后和普通读取时的
 `check_failed`、Pi 提醒、共用和过期的 doctor 读取、按请求的新读取、不缓存的 CLI 缺失、重新读取失败
-或找不到 CLI 的任务、与其他用法错误区分的旧版断开提示、只取消选中移除所删除的 Pi 扩展，
+或找不到 CLI 的任务、与其他用法错误区分的旧版断开提示、
+只取消选中移除所删除的 Pi 扩展（移除随后失败时也一样），
 以及中转请求被拒绝。`apps/cli/tests/agent-config-machine-flock.test.ts` 覆盖从每个 Pi provider
 中去掉一个路径，同时各自保留其他选择。
 `packages/components/tests/memory-setting.test.tsx` 覆盖 PowerContext 的文案、PowerContext 每次点击都

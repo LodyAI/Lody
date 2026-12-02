@@ -861,6 +861,39 @@ describe('PowerContext agent connections', () => {
     rmSync(directory, { recursive: true });
   });
 
+  it('unselects the Pi extension a failed removal already deleted', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'powercontext-pi-'));
+    const ours = join(directory, 'powercontext.ts');
+    writeFileSync(ours, '');
+    /** PowerContext deletes the package before it drops the connection, which can still fail. */
+    const { provider, registered } = harness({
+      setup: (args) => {
+        if (args.join(' ') !== 'setup pi --remove --json') return undefined;
+        rmSync(ours);
+        registered.delete('pi');
+        return { stdout: '', stderr: 'Could not remove pi', code: 1 };
+      },
+    });
+    registered.add('pi');
+    const unselected: string[][] = [];
+    const host: MemoryProviderHost = {
+      piExtensionSelections: async () => [ours],
+      unselectPiExtensions: async (paths) => {
+        unselected.push([...paths]);
+      },
+    };
+    await handleMemoryProviderRequest(
+      { action: 'disconnect', providerId: 'powercontext', targets: ['pi'] },
+      [provider],
+      host
+    );
+    const done = await finished(provider);
+    /** Doctor's `package` check already fails, so the row reads as disconnected. */
+    expect(done.agents?.find((agent) => agent.id === 'pi')).toMatchObject({ connected: false });
+    expect(unselected).toEqual([[ours]]);
+    rmSync(directory, { recursive: true });
+  });
+
   it('flags a connected agent whose checks failed, after setup and on every read', async () => {
     const { provider, registered } = harness({
       failing: ['claude-code', 'kimi-code'],

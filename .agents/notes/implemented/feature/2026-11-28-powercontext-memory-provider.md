@@ -22,7 +22,8 @@ PowerContext does not yet report a stable per-agent "set up" field.
   empty directory under Lody's data directory, because setup reads `.env` from its working
   directory and Kimi's doctor resolves its workspace from it. Lody adds no memory pipeline and
   no ACP environment.
-- **Integration level follows a run under Lody, not what setup installs.**
+- **Integration level follows a run under Lody, not what setup installs.** `hook` means
+  PowerContext's hooks prepare context and capture the prompt on every turn under Lody.
 
   | Lody agent           | Host          | Level | Why                                                                                                                            |
   | -------------------- | ------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -37,10 +38,11 @@ PowerContext does not yet report a stable per-agent "set up" field.
   settings ask for each extension under a notice that selected extensions run with the user's
   permissions, and a machine may have several Pi providers, each with its own selection.
   Disconnect does change it. Lody passes each selected path to Pi with `-e`, and Pi refuses to
-  start with a path that no longer exists. So once `setup pi --remove` succeeds, the daemon
-  unselects, in every Pi provider on the machine in the workspace that asked, the selected paths
-  that existed before the removal and are gone after it; other selections stay. A removal run in
-  a terminal, or a Pi provider in another workspace, keeps its selection.
+  start with a path that no longer exists. So once `setup pi --remove` has deleted it, even in a
+  removal that then fails, the daemon unselects, in every Pi provider on the machine in the
+  workspace that asked, the selected paths that existed before the removal and are gone after it;
+  other selections stay. A removal run in a terminal, a Pi provider in another workspace, or a
+  Disconnect that could not update Lody's settings keeps its selection.
   DeepSeek Harness has no row: `setup dsh` targets DSH's `web` and `desktop` profiles, while
   Lody runs DSH with its own `DSH_HOME` and the `lody-acp` profile.
 
@@ -127,7 +129,7 @@ an unreachable Server, connecting one host per call, Kimi's flag only without a 
 `check_failed` after a job and on a plain read, the Pi reminder, the shared and expiring
 doctor read, a fresh read on request, an uncached missing CLI, a job whose re-read failed or
 found no CLI, the outdated-removal notice against another usage error, unselecting only the Pi
-extension a removal deleted, and the relay refusal.
+extension a removal deleted, also when the removal then failed, and the relay refusal.
 `apps/cli/tests/agent-config-machine-flock.test.ts` covers dropping a path from every Pi provider
 while each keeps its other selections.
 `packages/components/tests/memory-setting.test.tsx` covers the PowerContext copy, the connect
