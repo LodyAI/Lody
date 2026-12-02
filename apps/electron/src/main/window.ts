@@ -499,24 +499,9 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
 
   window.webContents.setWindowOpenHandler((details) => {
-    const companionBaseOptions = {
-      show: false,
-      backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-      autoHideMenuBar: true,
-      ...(process.platform === 'darwin'
-        ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
-        : {}),
-      ...(process.platform === 'win32'
-        ? {
-            titleBarStyle: 'hidden' as const,
-            titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme)
-          }
-        : {}),
-      webPreferences: { sandbox: false, nodeIntegration: false, contextIsolation: true }
-    }
-    const today = allowTodayCompanion(window, details, companionBaseOptions)
+    const today = allowTodayCompanion(window, details)
     if (today) return today
-    const detachedPanel = allowDetachedPanelWindow(window, details, companionBaseOptions)
+    const detachedPanel = allowDetachedPanelWindow(window, details)
     if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
       window.webContents.send('app.deepLink', details.url)

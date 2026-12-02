@@ -75,6 +75,7 @@ const IPC_PUSH_SCHEMAS: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[
   'app.deepLink': z.string(),
   'app.menuAction': z.string(),
   'app.fullscreen': z.boolean(),
+  'app.companionFullscreen': z.object({ name: z.string().min(1), fullscreen: z.boolean() }).strict(),
   'loro.status': z.boolean(),
   'app.nativeTheme': z.enum(['light', 'dark']),
   'app.windowTarget': ElectronWindowTargetSchema,

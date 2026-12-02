@@ -1,30 +1,6 @@
-export type SidePanelKind =
-  | 'files'
-  | 'changes'
-  | 'pr'
-  | 'browser'
-  | 'ios-simulator'
-  | 'android-emulator'
-  | 'session'
-  | 'file'
-  | 'diff'
-  | 'attachment';
+import type { SessionId } from '@lody/shared';
 
-export type PersistablePanelInstanceKind =
-  | 'files'
-  | 'changes'
-  | 'pr'
-  | 'browser'
-  | 'ios-simulator'
-  | 'android-emulator';
-
-export type SidePanelCardinality =
-  /** At most one tab per session; re-opening focuses the existing tab. */
-  | 'singleton'
-  /** At most one tab per target key (e.g. file path, diff turn, side session id). */
-  | 'keyed'
-  /** Unlimited independent instances; the `+` menu always lets users create another. */
-  | 'multi';
+export type SidePanelCardinality = 'singleton' | 'keyed' | 'multi';
 
 export type DetachedPanelWindowBoundsDefaults = {
   readonly width: number;
@@ -33,20 +9,13 @@ export type DetachedPanelWindowBoundsDefaults = {
   readonly minHeight: number;
 };
 
-export type SidePanelDefinition<TKind extends SidePanelKind = SidePanelKind> = {
-  readonly kind: TKind;
+export type SidePanelDefinition = {
   readonly cardinality: SidePanelCardinality;
-  /** Two tabs of splittable kinds can be dragged together to render side by side. */
   readonly splittable: boolean;
-  /** Tab can be dragged out of the main window into an independent floating window. */
   readonly detachable: boolean;
-  /** Keep the mounted surface alive while hidden so live streams/views survive tab switches. */
   readonly keepMounted: boolean;
-  /** Persisted in per-session local storage across reloads. */
   readonly persistable: boolean;
-  /** Whether closing a detached floating window should re-dock instead of closing the tab. */
   readonly redockOnDetachedClose: boolean;
-  /** Default dimensions when popped out into an independent window. */
   readonly detachedWindowDefaults: DetachedPanelWindowBoundsDefaults;
 };
 
@@ -71,16 +40,8 @@ const DEFAULT_DEVICE_WINDOW: DetachedPanelWindowBoundsDefaults = {
   minHeight: 520,
 };
 
-/**
- * Single declarative registry for every side-panel tab kind.
- *
- * Adding a new tab type starts here: cardinality, split eligibility,
- * pop-out window sizing, persistence, and close behavior are all driven
- * from this table rather than scattered kind checks.
- */
-export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefinition>> = {
+export const SIDE_PANEL_REGISTRY = {
   files: {
-    kind: 'files',
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
@@ -90,7 +51,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   changes: {
-    kind: 'changes',
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
@@ -100,7 +60,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   pr: {
-    kind: 'pr',
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
@@ -110,7 +69,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   browser: {
-    kind: 'browser',
     cardinality: 'multi',
     splittable: false,
     detachable: true,
@@ -120,7 +78,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   'ios-simulator': {
-    kind: 'ios-simulator',
     cardinality: 'multi',
     splittable: true,
     detachable: true,
@@ -130,7 +87,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_DEVICE_WINDOW,
   },
   'android-emulator': {
-    kind: 'android-emulator',
     cardinality: 'multi',
     splittable: true,
     detachable: true,
@@ -140,19 +96,15 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_DEVICE_WINDOW,
   },
   session: {
-    kind: 'session',
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
     keepMounted: true,
     persistable: false,
-    // Closing a Side Chat tab permanently deletes the durable child session,
-    // so closing its floating OS window re-docks it safely instead.
     redockOnDetachedClose: true,
     detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
   file: {
-    kind: 'file',
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
@@ -162,7 +114,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   diff: {
-    kind: 'diff',
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
@@ -172,7 +123,6 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
   attachment: {
-    kind: 'attachment',
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
@@ -181,50 +131,168 @@ export const SIDE_PANEL_REGISTRY: Readonly<Record<SidePanelKind, SidePanelDefini
     redockOnDetachedClose: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
-} as const;
+} as const satisfies Record<string, SidePanelDefinition>;
 
-export const PERSISTABLE_PANEL_INSTANCE_KINDS: readonly PersistablePanelInstanceKind[] = [
-  'files',
-  'changes',
-  'pr',
-  'browser',
-  'ios-simulator',
-  'android-emulator',
-] as const;
+export type SidePanelKind = keyof typeof SIDE_PANEL_REGISTRY;
+
+type KindsMatching<Predicate> = {
+  [K in SidePanelKind]: (typeof SIDE_PANEL_REGISTRY)[K] extends Predicate ? K : never;
+}[SidePanelKind];
+
+export type SingletonSidePanelKind = KindsMatching<{ cardinality: 'singleton' }>;
+export type MultiInstanceSidePanelKind = KindsMatching<{ cardinality: 'multi' }>;
+export type KeyedSidePanelKind = KindsMatching<{ cardinality: 'keyed' }>;
+export type SplittableSidePanelKind = KindsMatching<{ splittable: true }>;
+export type PersistablePanelInstanceKind = SingletonSidePanelKind | MultiInstanceSidePanelKind;
+
+export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstanceSidePanelKind> =
+  | K
+  | `${K}:${string}`;
+
+export type SplittableSidePanelTabId = MultiPanelTabId<SplittableSidePanelKind>;
+export type SideSessionTabId = `side-session:${SessionId}`;
+export type ViewerTabKind = 'file' | 'diff' | 'attachment';
+export type ViewerTabId = `${ViewerTabKind}:${string}`;
+
+export type SidePanelInstance =
+  | { [K in SingletonSidePanelKind]: { readonly kind: K; readonly id: K } }[SingletonSidePanelKind]
+  | {
+      [K in MultiInstanceSidePanelKind]: { readonly kind: K; readonly id: MultiPanelTabId<K> };
+    }[MultiInstanceSidePanelKind];
+
+export type SidePanelTabId =
+  | SingletonSidePanelKind
+  | MultiPanelTabId
+  | SideSessionTabId
+  | ViewerTabId;
+
+export type ParsedSidePanelTabId =
+  | {
+      readonly category: 'singleton';
+      readonly kind: SingletonSidePanelKind;
+      readonly id: SingletonSidePanelKind;
+    }
+  | {
+      readonly category: 'multi';
+      readonly kind: MultiInstanceSidePanelKind;
+      readonly id: MultiPanelTabId;
+      readonly instanceToken: string | null;
+    }
+  | {
+      readonly category: 'side-session';
+      readonly kind: 'session';
+      readonly sessionId: SessionId;
+    }
+  | {
+      readonly category: 'viewer';
+      readonly kind: ViewerTabKind;
+      readonly target: string;
+    };
+
+export const PERSISTABLE_PANEL_INSTANCE_KINDS = (
+  Object.keys(SIDE_PANEL_REGISTRY) as SidePanelKind[]
+).filter(
+  (kind): kind is PersistablePanelInstanceKind =>
+    SIDE_PANEL_REGISTRY[kind].cardinality === 'singleton' ||
+    SIDE_PANEL_REGISTRY[kind].cardinality === 'multi'
+) as readonly PersistablePanelInstanceKind[];
 
 const PERSISTABLE_PANEL_INSTANCE_KIND_SET = new Set<string>(PERSISTABLE_PANEL_INSTANCE_KINDS);
-
-export const getSidePanelDefinition = (kind: SidePanelKind): SidePanelDefinition =>
-  SIDE_PANEL_REGISTRY[kind];
 
 export const isPersistablePanelInstanceKind = (
   value: string
 ): value is PersistablePanelInstanceKind => PERSISTABLE_PANEL_INSTANCE_KIND_SET.has(value);
 
-export const isMultiInstanceSidePanelKind = (kind: SidePanelKind): boolean =>
-  SIDE_PANEL_REGISTRY[kind].cardinality === 'multi';
-
-export const isSingletonSidePanelKind = (kind: SidePanelKind): boolean =>
+export const isSingletonSidePanelKind = (kind: SidePanelKind): kind is SingletonSidePanelKind =>
   SIDE_PANEL_REGISTRY[kind].cardinality === 'singleton';
 
-export const isSplittableSidePanelKind = (kind: SidePanelKind): boolean =>
+export const isMultiInstanceSidePanelKind = (
+  kind: SidePanelKind
+): kind is MultiInstanceSidePanelKind => SIDE_PANEL_REGISTRY[kind].cardinality === 'multi';
+
+export const isSplittableSidePanelKind = (kind: SidePanelKind): kind is SplittableSidePanelKind =>
   SIDE_PANEL_REGISTRY[kind].splittable;
 
 export const isDetachableSidePanelKind = (kind: SidePanelKind): boolean =>
   SIDE_PANEL_REGISTRY[kind].detachable;
 
-export const SIDE_SESSION_PANEL_PREFIX = 'side-session:';
+export const SIDE_SESSION_PANEL_PREFIX = 'side-session:' as const;
 
-export const getSideSessionPanelTabId = (sessionId: string): string =>
+export const getSideSessionPanelTabId = (sessionId: SessionId): SideSessionTabId =>
   `${SIDE_SESSION_PANEL_PREFIX}${sessionId}`;
 
-export const parseSideSessionPanelTabId = (tabId: string): string | null =>
+export const parseSideSessionPanelTabId = (tabId: string): SessionId | null =>
   tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)
-    ? tabId.slice(SIDE_SESSION_PANEL_PREFIX.length)
+    ? (tabId.slice(SIDE_SESSION_PANEL_PREFIX.length) as SessionId)
     : null;
 
-export const isViewerTabId = (tabId: string): boolean =>
+export const isViewerTabId = (tabId: string): tabId is ViewerTabId =>
   tabId.startsWith('file:') || tabId.startsWith('diff:') || tabId.startsWith('attachment:');
+
+export const parseSidePanelTabId = (tabId: string): ParsedSidePanelTabId | null => {
+  if (tabId.startsWith('file:')) {
+    return { category: 'viewer', kind: 'file', target: tabId.slice(5) };
+  }
+  if (tabId.startsWith('diff:')) {
+    return { category: 'viewer', kind: 'diff', target: tabId.slice(5) };
+  }
+  if (tabId.startsWith('attachment:')) {
+    return { category: 'viewer', kind: 'attachment', target: tabId.slice(11) };
+  }
+  if (tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)) {
+    const sessionId = tabId.slice(SIDE_SESSION_PANEL_PREFIX.length);
+    return sessionId
+      ? { category: 'side-session', kind: 'session', sessionId: sessionId as SessionId }
+      : null;
+  }
+  if (isPersistablePanelInstanceKind(tabId)) {
+    if (isSingletonSidePanelKind(tabId)) {
+      return { category: 'singleton', kind: tabId, id: tabId };
+    }
+    return { category: 'multi', kind: tabId, id: tabId, instanceToken: null };
+  }
+  const separatorIndex = tabId.indexOf(':');
+  if (separatorIndex > 0) {
+    const prefix = tabId.slice(0, separatorIndex);
+    const token = tabId.slice(separatorIndex + 1);
+    if (token && isPersistablePanelInstanceKind(prefix) && isMultiInstanceSidePanelKind(prefix)) {
+      return {
+        category: 'multi',
+        kind: prefix,
+        id: tabId as MultiPanelTabId,
+        instanceToken: token,
+      };
+    }
+  }
+  return null;
+};
+
+export const parseSidePanelKindFromId = (tabId: string): SidePanelKind | null =>
+  parseSidePanelTabId(tabId)?.kind ?? null;
+
+export const isSplittableSidePanelTabId = (tabId: string): tabId is SplittableSidePanelTabId => {
+  const parsed = parseSidePanelTabId(tabId);
+  return parsed !== null && isSplittableSidePanelKind(parsed.kind);
+};
+
+export const isPanelInstanceTabId = (tabId: string): boolean => {
+  const parsed = parseSidePanelTabId(tabId);
+  return parsed?.category === 'singleton' || parsed?.category === 'multi';
+};
+
+export const normalizeSidePanelInstance = (
+  kind: PersistablePanelInstanceKind,
+  rawId?: string
+): SidePanelInstance => {
+  if (isSingletonSidePanelKind(kind)) {
+    return { kind, id: kind } as SidePanelInstance;
+  }
+  const id =
+    rawId && (rawId === kind || rawId.startsWith(`${kind}:`))
+      ? (rawId as MultiPanelTabId<typeof kind>)
+      : kind;
+  return { kind, id } as SidePanelInstance;
+};
 
 const createInstanceToken = (): string => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -233,50 +301,22 @@ const createInstanceToken = (): string => {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 };
 
-/**
- * Generates a tab ID for a launchable panel kind.
- *
- * Singleton kinds always return their canonical kind ID (`'files'`, `'changes'`, `'pr'`).
- * Multi-instance kinds generate a fresh unique ID (`'browser:<token>'`, etc.) unless
- * `useLegacyId` is requested for compatibility with an already-existing primary instance.
- */
-export const createSidePanelInstanceId = (
+export const createSidePanelInstance = (
   kind: PersistablePanelInstanceKind,
   existingIds: ReadonlySet<string> = new Set()
-): string => {
+): SidePanelInstance => {
   if (isSingletonSidePanelKind(kind)) {
-    return kind;
+    return { kind, id: kind } as SidePanelInstance;
   }
   for (let attempt = 0; attempt < 16; attempt += 1) {
-    const candidate = `${kind}:${createInstanceToken()}`;
+    const candidate = `${kind}:${createInstanceToken()}` as MultiPanelTabId<typeof kind>;
     if (!existingIds.has(candidate)) {
-      return candidate;
+      return { kind, id: candidate } as SidePanelInstance;
     }
   }
-  return `${kind}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-};
-
-/**
- * Resolves the `SidePanelKind` of any tab ID, including legacy bare IDs (`'browser'`,
- * `'ios-simulator'`, `'android-emulator'`) and multi-instance IDs (`'browser:abc123'`).
- */
-export const parseSidePanelKindFromId = (tabId: string): SidePanelKind | null => {
-  if (tabId.startsWith('file:')) return 'file';
-  if (tabId.startsWith('diff:')) return 'diff';
-  if (tabId.startsWith('attachment:')) return 'attachment';
-  if (tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)) return 'session';
-  if (isPersistablePanelInstanceKind(tabId)) return tabId;
-  const separatorIndex = tabId.indexOf(':');
-  if (separatorIndex > 0) {
-    const prefix = tabId.slice(0, separatorIndex);
-    if (isPersistablePanelInstanceKind(prefix) && isMultiInstanceSidePanelKind(prefix)) {
-      return prefix;
-    }
-  }
-  return null;
-};
-
-export const isPanelInstanceTabId = (tabId: string): boolean => {
-  const kind = parseSidePanelKindFromId(tabId);
-  return kind !== null && isPersistablePanelInstanceKind(kind);
+  const fallback =
+    `${kind}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` as MultiPanelTabId<
+      typeof kind
+    >;
+  return { kind, id: fallback } as SidePanelInstance;
 };

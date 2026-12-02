@@ -2,16 +2,17 @@ import type { SessionId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 
 import { LRUCache } from '@/lib/lru-cache';
+import {
+  createOffscreenParkingLot,
+  moveNodePreservingState,
+  supportsStatePreservingMove,
+} from '@/lib/state-preserving-iframe-host';
 
 type ManagedPreviewFrameEntry = {
   iframe: HTMLIFrameElement;
   viewerUrl: string;
   loaded: boolean;
   parkedTimer?: ReturnType<typeof setTimeout>;
-};
-
-type StatePreservingParent = HTMLElement & {
-  moveBefore?: (node: Node, child: Node | null) => void;
 };
 
 export const MAX_MANAGED_PREVIEW_FRAMES = 10;
@@ -46,15 +47,6 @@ let preload:
       dispose: () => void;
     }
   | undefined;
-
-/**
- * Only an atomic move preserves an iframe's browsing context while reparenting.
- * Without it, parking and re-hosting a frame each reload the page, so caching
- * would cost more loads than mounting a fresh iframe every time.
- */
-const supportsStatePreservingMove = (): boolean =>
-  typeof HTMLElement !== 'undefined' &&
-  typeof (HTMLElement.prototype as StatePreservingParent).moveBefore === 'function';
 
 export const supportsCredentiallessManagedPreviewFrames = (): boolean =>
   typeof HTMLIFrameElement !== 'undefined' && 'credentialless' in HTMLIFrameElement.prototype;
@@ -111,38 +103,15 @@ export const getCachedManagedPreviewFrameUrl = (sessionId: string): string | nul
   return null;
 };
 
-let parkingLot: HTMLDivElement | null = null;
-
-const getParkingLot = (): HTMLDivElement => {
-  if (parkingLot?.isConnected) return parkingLot;
-  parkingLot = document.createElement('div');
-  parkingLot.className = stylex.props(styles.preload).className ?? '';
-  parkingLot.inert = true;
-  parkingLot.setAttribute('aria-hidden', 'true');
-  parkingLot.setAttribute('data-lody-managed-preview-parking', 'true');
-  document.body.appendChild(parkingLot);
-  return parkingLot;
-};
+const getParkingLot = createOffscreenParkingLot({
+  attribute: 'data-lody-managed-preview-parking',
+  className: stylex.props(styles.preload).className ?? '',
+});
 
 const moveFrame = (parent: HTMLElement, entry: ManagedPreviewFrameEntry): void => {
-  const statePreservingParent = parent as StatePreservingParent;
-  if (
-    entry.iframe.isConnected &&
-    parent.isConnected &&
-    typeof statePreservingParent.moveBefore === 'function'
-  ) {
-    try {
-      statePreservingParent.moveBefore(entry.iframe, null);
-      return;
-    } catch {
-      // Fall through for browser implementations with stricter move constraints.
-    }
+  if (!moveNodePreservingState(parent, entry.iframe)) {
+    entry.loaded = false;
   }
-
-  // A detach/attach pair rebuilds the nested browsing context, so the page is
-  // reloading and whatever it had loaded before no longer counts.
-  parent.appendChild(entry.iframe);
-  entry.loaded = false;
 };
 
 const createEntry = (
@@ -262,6 +231,9 @@ export const acquireManagedPreviewFrame = ({
   // (detached floating windows) also skip the main-document parking lot because
   // `moveBefore` cannot cross Document boundaries.
   if (documentHtml !== undefined || inForeignDocument || !supportsStatePreservingMove()) {
+    if (inForeignDocument && sessionId !== null) {
+      clearManagedPreviewFrame(sessionId);
+    }
     const entry = createEntry(viewerUrl, title, documentHtml, hostDocument);
     host.appendChild(entry.iframe);
     return { iframe: entry.iframe, loaded: false };

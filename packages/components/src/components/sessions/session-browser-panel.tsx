@@ -92,8 +92,11 @@ const formatBrowserTabLabel = (
   }
 };
 
-const toBrowserInstanceKey = (sessionId: SessionId, instanceId?: string): string =>
+export const toBrowserInstanceKey = (sessionId: SessionId, instanceId?: string): string =>
   instanceId && instanceId !== 'browser' ? `${sessionId}:${instanceId}` : sessionId;
+
+export const toPublicBrowserId = (sessionId: SessionId, instanceId?: string): string =>
+  `session-browser-${toBrowserInstanceKey(sessionId, instanceId)}`;
 
 type EffectivePreviewState = {
   connection?: PreviewConnection;
@@ -320,7 +323,7 @@ function SessionBrowserPanelController({
   onToggleVisualAnnotationInChat,
 }: SessionBrowserPanelProps) {
   const browserKey = toBrowserInstanceKey(session.id, instanceId);
-  const publicBrowserId = `session-browser-${browserKey}`;
+  const publicBrowserId = toPublicBrowserId(session.id, instanceId);
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const protectedRoleSource =

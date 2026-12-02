@@ -12,7 +12,7 @@ import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useAtomValue } from 'jotai';
 import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { reportSemanticActionInteraction } from '@/lib/commands/semantic-action-router';
-import { useDetachedWindow } from './side-panel/detached-window-context';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeFontSize,
@@ -135,12 +135,12 @@ export function PublicBrowserSurface({
     () => (typeof window === 'undefined' ? undefined : (getPublicBrowserBridge() ?? undefined)),
     []
   );
-  const detachedWindow = useDetachedWindow();
-  const targetWindowName = detachedWindow?.windowName;
+  const popupWindow = usePopupWindow();
+  const targetWindowName = popupWindow?.host === 'electron' ? popupWindow.windowName : undefined;
   const ownerWindow =
-    detachedWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const ownerDocument =
-    detachedWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const electron = isElectronRenderer();
   const nativeViewVisible = active && !blockingOverlayOpen;
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);

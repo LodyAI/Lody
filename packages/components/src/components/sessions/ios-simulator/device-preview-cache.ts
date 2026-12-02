@@ -1,6 +1,11 @@
 import type { IosSimulatorExterior } from '@lody/shared';
 
 import { LRUCache } from '@/lib/lru-cache';
+import {
+  createOffscreenParkingLot,
+  moveNodePreservingState,
+  supportsStatePreservingMove,
+} from '@/lib/state-preserving-iframe-host';
 import type { IosSimulatorQuarterTurns } from '@/lib/ios-simulator/ios-simulator-hardware';
 import type {
   IosSimulatorPanelStatus,
@@ -37,12 +42,13 @@ export type DevicePreviewFrameEntry = {
   exterior?: DevicePreviewExterior;
 };
 
-type StatePreservingParent = HTMLElement & {
-  moveBefore?: (node: Node, child: Node | null) => void;
-};
-
 const MAX_CACHED_DEVICE_SNAPSHOTS = 32;
 const MAX_CACHED_DEVICE_FRAMES = 8;
+
+export const toDeviceInstanceScopeId = (sessionId: string, instanceId?: string): string =>
+  instanceId && instanceId !== 'ios-simulator' && instanceId !== 'android-emulator'
+    ? `${sessionId}:${instanceId}`
+    : sessionId;
 
 export const devicePreviewCacheKey = ({
   platform,
@@ -58,21 +64,10 @@ export const devicePreviewCacheKey = ({
   sessionId: string;
   machineId: string;
   instanceId?: string;
-}): string => {
-  const base = `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${sessionId}:${machineId}`;
-  return instanceId && instanceId !== 'ios-simulator' && instanceId !== 'android-emulator'
-    ? `${base}:${instanceId}`
-    : base;
-};
+}): string =>
+  `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${toDeviceInstanceScopeId(sessionId, instanceId)}:${machineId}`;
 
-/**
- * Only an atomic `moveBefore` preserves an iframe's browsing context, live
- * WebSocket/WebRTC stream and transferred `MessagePort` across reparenting.
- * Never fake frame caching with `appendChild`, which reloads the document.
- */
-export const supportsDevicePreviewFrameCache = (): boolean =>
-  typeof HTMLElement !== 'undefined' &&
-  typeof (HTMLElement.prototype as StatePreservingParent).moveBefore === 'function';
+export const supportsDevicePreviewFrameCache = supportsStatePreservingMove;
 
 const destroyFrameEntry = (entry: DevicePreviewFrameEntry): void => {
   entry.parentPort?.close();
@@ -89,14 +84,9 @@ const frames = new LRUCache<string, DevicePreviewFrameEntry>(MAX_CACHED_DEVICE_F
   onEvict: (_key, entry) => destroyFrameEntry(entry),
 });
 
-let parkingLot: HTMLDivElement | null = null;
-
-const getDevicePreviewParkingLot = (): HTMLDivElement => {
-  if (parkingLot?.isConnected) return parkingLot;
-  parkingLot = document.createElement('div');
-  // Keep non-zero off-screen dimensions rather than `hidden` (`display: none`)
-  // so the parked viewer does not emit a 0x0 resize / 1x1 stream-config.
-  Object.assign(parkingLot.style, {
+const getDevicePreviewParkingLot = createOffscreenParkingLot({
+  attribute: 'data-lody-device-preview-parking',
+  style: {
     position: 'fixed',
     left: '-10000px',
     top: '0',
@@ -104,29 +94,11 @@ const getDevicePreviewParkingLot = (): HTMLDivElement => {
     height: '844px',
     visibility: 'hidden',
     pointerEvents: 'none',
-  });
-  parkingLot.inert = true;
-  parkingLot.setAttribute('aria-hidden', 'true');
-  parkingLot.setAttribute('data-lody-device-preview-parking', 'true');
-  document.body.appendChild(parkingLot);
-  return parkingLot;
-};
+  },
+});
 
 const moveFrame = (parent: HTMLElement, entry: DevicePreviewFrameEntry): boolean => {
-  const statePreservingParent = parent as StatePreservingParent;
-  if (
-    entry.iframe.isConnected &&
-    parent.isConnected &&
-    typeof statePreservingParent.moveBefore === 'function'
-  ) {
-    try {
-      statePreservingParent.moveBefore(entry.iframe, null);
-      return true;
-    } catch {
-      // Fall through if the engine rejects the atomic move.
-    }
-  }
-  parent.appendChild(entry.iframe);
+  if (moveNodePreservingState(parent, entry.iframe)) return true;
   entry.loaded = false;
   entry.parentPort?.close();
   entry.parentPort = null;
@@ -197,8 +169,11 @@ export const acquireDevicePreviewFrame = ({
 }): { entry: DevicePreviewFrameEntry; reused: boolean } => {
   const hostDocument = host.ownerDocument;
   if (hostDocument !== document) {
-    // Foreign-document hosts (detached floating windows) cannot use `moveBefore`
-    // across Documents; create an owned iframe directly in the detached window.
+    const parked = frames.get(cacheKey);
+    if (parked) {
+      frames.delete(cacheKey);
+      destroyFrameEntry(parked);
+    }
     const entry = createFrameEntry({
       viewerUrl,
       viewerOrigin,

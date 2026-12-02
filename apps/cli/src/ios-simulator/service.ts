@@ -28,7 +28,7 @@ type Dependencies = {
   binary?: (signal: AbortSignal) => Promise<string>;
   process?: typeof startBaguetteProcess;
   gateway?: typeof createSimulatorGateway;
-  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
+  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
   tunnel?: (
     options: ConstructorParameters<typeof QuickTunnelSession>[0]
   ) => Pick<QuickTunnelSession, 'ready' | 'closed' | 'cancel' | 'activity'>;

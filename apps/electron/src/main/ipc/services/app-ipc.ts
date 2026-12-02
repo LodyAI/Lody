@@ -260,24 +260,18 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
+    const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     if (!owner) throw new Error('Missing detached panel owner')
-    const options = DetachedPanelWindowOptionsSchema.parse(raw)
-    return prepareDetachedPanelWindow(owner, options)
+    return prepareDetachedPanelWindow(owner, DetachedPanelWindowOptionsSchema.parse(raw))
   }
 
   @IpcMethod()
   async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
+    const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     if (!owner || typeof name !== 'string' || !name) {
       throw new Error('Invalid detached panel action')
     }
-    const action = DetachedPanelWindowActionSchema.parse(rawAction)
-    return updateDetachedPanelWindow(owner, name, action)
+    return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */

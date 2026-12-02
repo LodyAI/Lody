@@ -132,21 +132,33 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   `useGitHubPrDetails`, where it gates the same pause path as a hidden tab). Adding a poller to that
   subtree without such a prop silently keeps it running for collapsed sidebars.
   Panel mount is not preview ownership: never release a local endpoint or revoke a remote tunnel
-  from component cleanup. The CLI owns local endpoints by session until explicit release/session
-  cleanup, while active remote connections live in the session doc until revoke/expiry. The renderer
-  retains logical Browser address/history for up to 50 sessions and keeps at most five Managed
-  Preview iframes alive (`managed-preview-frame-cache.ts`: one LRU frame per session, destroyed
-  after 30min parked) so route/session switches preserve the page's browsing context. That cache
-  ONLY engages where an atomic `moveBefore` exists — a detach/attach pair rebuilds the browsing
-  context, so on other engines parking + re-hosting costs two reloads and the module deliberately
-  falls back to a fresh iframe per mount. Do not "fix" that with an appendChild path. A parked frame
-  keeps its viewer URL and capability token live in this renderer, so it must die once that
-  capability is no longer the session's current one; derive that from panel state (an open address
-  with no managed `viewerUrl`) plus explicit revoke, and do not scatter new imperative
-  `clearManagedPreviewFrame` calls at each release site — the local-endpoint one used to sit behind
-  an early return and missed remote tunnels entirely. On a cache miss, reacquire the idempotent
+  from component cleanup. The CLI owns local endpoints per `(sessionId, targetOrigin)` (LRU cap 8
+  per session, serialized per origin with session/global close generations) and device previews per
+  `(ownerSessionId, deviceKey)` (releasing local proxy endpoints by `(sessionId, endpointId)`),
+  while active remote connections live in the session doc until revoke/expiry. The renderer
+  retains logical Browser address/history for up to 80 `browserKey` entries and keeps at most ten
+  Managed Preview iframes alive (`managed-preview-frame-cache.ts`: one LRU frame per `browserKey`,
+  destroyed after 10min parked) so route/session switches preserve the page's browsing context.
+  Shared `state-preserving-iframe-host.ts` drives `moveBefore` parking for both Managed Preview and
+  device previews — a detach/attach pair rebuilds the browsing context, so on other engines parking
+  + re-hosting costs two reloads and the module deliberately falls back to a fresh iframe per mount.
+  Foreign-document hosts (`host.ownerDocument !== document`, i.e. detached floating windows) bypass
+  the main-document parking lot (because `moveBefore` cannot cross `Document` boundaries), evict any
+  parked main-document frame for that key, and mount an owned iframe directly in the detached window.
+  A parked frame keeps its viewer URL and capability token live in this renderer, so it must die
+  once that capability is no longer the session's current one; derive that from panel state (an open
+  address with no managed `viewerUrl`) plus explicit revoke, and do not scatter new imperative
+  `clearManagedPreviewFrame` calls at each release site. On a cache miss, reacquire the idempotent
   local endpoint or reuse a still-usable session connection without creating a new tunnel.
-  `SessionBrowserPanel` keys its internal controller by session ID so state, effects, and
-  `useSessionDoc` never survive an in-place session switch.
+  `SessionBrowserPanel` keys its internal controller by `browserKey = toBrowserInstanceKey(session.id, instanceId)`
+  (`publicBrowserId = toPublicBrowserId(session.id, instanceId)`) so state, effects, and
+  `useSessionDoc` stay isolated per instance and never survive an in-place session switch.
   Electron public-browser restoration only reattaches the existing `WebContentsView`; it must not
   issue another navigation to the cached URL, which would silently reload and lose page state.
+  In Electron main, `companion-windows.ts` unifies Today and detached panel companion windows with
+  per-owner loss fanout, lazy fresh theme options, navigation/redirect/nested-popup lockdown, a
+  unified `app.companionFullscreen` push channel, quit-unload exclusion for owned companions, and
+  reload suppression. `PublicBrowserService` tracks one service across windows with explicit
+  `ownerWindow` vs `hostWindow`, rejects unknown `targetWindowName`s instead of falling back to
+  `ownerWindow`, re-homes views on companion `close` before native teardown, and preserves existing
+  healthy views if transient bounds normalization fails.

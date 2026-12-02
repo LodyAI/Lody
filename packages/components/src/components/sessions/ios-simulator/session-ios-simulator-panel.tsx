@@ -64,6 +64,7 @@ import {
   devicePreviewCacheKey,
   readDevicePreviewSnapshot,
   rememberDevicePreviewSnapshot,
+  toDeviceInstanceScopeId,
 } from './device-preview-cache';
 import type { IosSimulatorViewerHandle } from './ios-simulator-viewer';
 import {
@@ -121,16 +122,11 @@ const appOrigin = (): string => (typeof window === 'undefined' ? '' : window.loc
 export function SessionDevicePreviewPanel(props: SessionIosSimulatorPanelProps) {
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const instanceSuffix =
-    props.instanceId &&
-    props.instanceId !== 'ios-simulator' &&
-    props.instanceId !== 'android-emulator'
-      ? `:${props.instanceId}`
-      : '';
+  const scopeId = toDeviceInstanceScopeId(props.session.id, props.instanceId);
   return (
     <DevicePreviewPlatformContext.Provider value={props.platform ?? 'ios'}>
       <SessionIosSimulatorPanelController
-        key={`${props.platform ?? 'ios'}:${user?.id}:${runtime?.workspaceId}:${props.session.id}:${props.session.machineId}${instanceSuffix}`}
+        key={`${props.platform ?? 'ios'}:${user?.id}:${runtime?.workspaceId}:${scopeId}:${props.session.machineId}`}
         {...props}
       />
     </DevicePreviewPlatformContext.Provider>
@@ -170,23 +166,16 @@ function SessionIosSimulatorPanelController({
         ? 'offline'
         : null;
 
-  const preferenceScope = useMemo<IosSimulatorPreferenceScope | null>(
-    () =>
-      runtime
-        ? {
-            accountId: user?.id,
-            workspaceId: runtime.workspaceId,
-            machineId: session.machineId,
-            sessionId:
-              instanceId && instanceId !== 'ios-simulator' && instanceId !== 'android-emulator'
-                ? `${platform}:${session.id}:${instanceId}`
-                : platform === 'android'
-                  ? `android:${session.id}`
-                  : session.id,
-          }
-        : null,
-    [instanceId, platform, runtime, session.id, session.machineId, user?.id]
-  );
+  const preferenceScope = useMemo<IosSimulatorPreferenceScope | null>(() => {
+    if (!runtime) return null;
+    const scopeId = toDeviceInstanceScopeId(session.id, instanceId);
+    return {
+      accountId: user?.id,
+      workspaceId: runtime.workspaceId,
+      machineId: session.machineId,
+      sessionId: platform === 'android' || scopeId !== session.id ? `${platform}:${scopeId}` : scopeId,
+    };
+  }, [instanceId, platform, runtime, session.id, session.machineId, user?.id]);
 
   const cacheKey = useMemo(
     () =>

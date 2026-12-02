@@ -18,7 +18,7 @@ import {
   acquireManagedPreviewFrame,
   releaseManagedPreviewFrame,
 } from './managed-preview-frame-cache';
-import { useDetachedWindow } from './side-panel/detached-window-context';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;
@@ -92,8 +92,8 @@ export function useManagedPreviewFrame({
   onNavigationRequest,
   onRuntimeMessage,
 }: ManagedPreviewFrameOptions) {
-  const detachedWindow = useDetachedWindow();
-  const ownerWindow = detachedWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const popupWindow = usePopupWindow();
+  const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const handledCommandIdRef = useRef(0);

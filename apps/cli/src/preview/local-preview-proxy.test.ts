@@ -669,6 +669,27 @@ describe('LocalPreviewProxyManager', () => {
     await expect(fetch(second.viewerUrl)).rejects.toThrow();
   });
 
+  it('serializes concurrent same-origin acquires without leaking duplicate listeners', async () => {
+    const upstream = await listenHtmlServer();
+    servers.push(upstream.server);
+    const manager = new LocalPreviewProxyManager({ logger: createLogger() });
+    managers.push(manager);
+    const sessionId = 'session-concurrent-origin' as SessionId;
+
+    const [first, second] = await Promise.all([
+      manager.acquire({ sessionId, target: { ...upstream.target, path: '/one' } }),
+      manager.acquire({ sessionId, target: { ...upstream.target, path: '/two' } }),
+    ]);
+
+    expect(first.endpointId).toBe(second.endpointId);
+    expect((await fetch(first.viewerUrl)).status).toBe(200);
+    expect((await fetch(second.viewerUrl)).status).toBe(200);
+
+    await manager.release(sessionId, first.endpointId);
+    await expect(fetch(first.viewerUrl)).rejects.toThrow();
+    await expect(fetch(second.viewerUrl)).rejects.toThrow();
+  });
+
   it('isolates application cookies across endpoints and forwards them over HTTP and WebSocket', async () => {
     const observed: string[] = [];
     const server = http.createServer((request, response) => {

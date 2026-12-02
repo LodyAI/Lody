@@ -50,7 +50,7 @@ it.each(['idle', 'idle-stop', 'idle-occupied', 'stop', 'switch', 'exit'] as cons
             createdAt: 0,
           };
         },
-        closeSession: async () => {},
+        release: async () => {},
       },
       adapter: {
         platform: 'android',
@@ -195,7 +195,7 @@ it('expires an agent start with no first viewer after boot, without opening capt
       acquire: async () => {
         throw Error('unexpected viewer');
       },
-      closeSession: async () => {},
+      release: async () => {},
     },
     adapter: {
       platform: 'android',
@@ -291,7 +291,7 @@ it.each(['ios', 'android'] as const)(
         acquire: async () => {
           throw new Error('unexpected local endpoint');
         },
-        closeSession: async () => {},
+        release: async () => {},
       },
       adapter: {
         platform,

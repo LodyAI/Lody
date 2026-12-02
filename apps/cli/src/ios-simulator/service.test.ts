@@ -126,7 +126,7 @@ function fixture(
           createdAt: 0,
         };
       },
-      closeSession: async () => {
+      release: async () => {
         localClosed++;
       },
     },
@@ -748,8 +748,9 @@ it('streams multiple distinct iOS simulators concurrently for one session withou
     { ...device, udid: secondUdid, name: 'Phone 17', runtime: 'iOS 17' },
   ];
   const leases = new SimulatorControlLeases();
-  const readyByDevice = new Map<string, ReturnType<typeof deferred<void>>>();
-  const closedProxyKeys: string[] = [];
+  let endpointSeq = 0;
+  const bothAcquired = deferred<void>();
+  const releasedEndpoints: string[] = [];
   const service = new IosSimulatorService({
     workspaceId: 'w',
     leases,
@@ -769,25 +770,27 @@ it('streams multiple distinct iOS simulators concurrently for one session withou
       };
     },
     gateway: async ({ operationId }) => ({
-      port: 2,
+      port: 2 + endpointSeq,
       path: `/simulator/${operationId}/`,
       remotePath: `/simulator/${operationId}/remote/`,
       close: async () => {},
     }),
     localProxy: {
       acquire: async ({ sessionId, target }) => {
-        const key = String(sessionId);
-        readyByDevice.get(key)?.resolve();
+        expect(sessionId).toBe('s');
+        const endpointId = `ep-${++endpointSeq}`;
+        if (endpointSeq === 2) bothAcquired.resolve();
         return {
-          endpointId: `ep-${key}`,
+          endpointId,
           kind: 'local-proxy',
-          viewerUrl: `http://127.0.0.1:2${target.path}?token=${key}`,
+          viewerUrl: `http://127.0.0.1:2${target.path}?token=${endpointId}`,
           capabilities: { visualAnnotation: false, shareable: false },
           createdAt: 0,
         };
       },
-      closeSession: async (sessionId) => {
-        closedProxyKeys.push(String(sessionId));
+      release: async (sessionId, endpointId) => {
+        expect(sessionId).toBe('s');
+        releasedEndpoints.push(endpointId);
       },
     },
   });
@@ -805,49 +808,33 @@ it('streams multiple distinct iOS simulators concurrently for one session withou
   expect(second.success).toBe(true);
   expect(first.preview?.operationId).not.toBe(second.preview?.operationId);
 
-  // Wait briefly for both async local-proxy setups to reach ready.
-  await vi.waitFor(async () => {
-    const s1 = await service.control(
-      {
-        sessionId: 's',
-        requestedByUserId: 'u',
-        command: { action: 'status', operationId: first.preview!.operationId },
-      },
-      false
-    );
-    const s2 = await service.control(
-      {
-        sessionId: 's',
-        requestedByUserId: 'u',
-        command: { action: 'status', operationId: second.preview!.operationId },
-      },
-      false
-    );
-    expect(s1.preview?.phase).toBe('ready');
-    expect(s2.preview?.phase).toBe('ready');
-  });
+  await bothAcquired.promise;
 
-  // Stopping the first simulator leaves the second streaming undisturbed.
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('other-session');
+  expect(leases.occupancy('ios:' + secondUdid, 'other')).toBe('other-session');
+
+  // Stopping the second (most recent) simulator leaves the first streaming AND
+  // discoverable by operation-less status reads.
   await service.control(
     {
       sessionId: 's',
       requestedByUserId: 'u',
-      command: { action: 'stop', operationId: first.preview!.operationId },
+      command: { action: 'stop', operationId: second.preview!.operationId },
     },
     false
   );
-  const afterStopFirst = await service.control(
-    {
-      sessionId: 's',
-      requestedByUserId: 'u',
-      command: { action: 'status', operationId: second.preview!.operationId },
-    },
+  expect(leases.occupancy('ios:' + secondUdid, 'other')).toBe('available');
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('other-session');
+  expect(releasedEndpoints).toHaveLength(1);
+
+  const defaultStatus = await service.control(
+    { sessionId: 's', requestedByUserId: 'u', command: { action: 'status' } },
     false
   );
-  expect(afterStopFirst.preview?.phase).toBe('ready');
-  expect(closedProxyKeys).toContain(`s:${first.preview!.operationId}`);
-  expect(closedProxyKeys).not.toContain(`s:${second.preview!.operationId}`);
+  expect(defaultStatus.preview?.operationId).toBe(first.preview!.operationId);
+  expect(defaultStatus.preview?.phase).toBe('ready');
 
   await service.closeSession('s');
-  expect(closedProxyKeys).toContain(`s:${second.preview!.operationId}`);
+  expect(leases.occupancy('ios:' + udid, 'other')).toBe('available');
+  expect(releasedEndpoints).toHaveLength(2);
 });

@@ -49,7 +49,7 @@ import {
   type DevicePreviewFrameEntry,
 } from './device-preview-cache';
 import { IosSimulatorDeviceFrame } from './ios-simulator-device-frame';
-import { useDetachedWindow } from '../side-panel/detached-window-context';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 
 const styles = stylex.create({
   frameHost: {
@@ -151,11 +151,11 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
     },
     ref
   ) {
-    const detachedWindow = useDetachedWindow();
+    const popupWindow = usePopupWindow();
     const ownerWindow =
-      detachedWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+      popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
     const ownerDocument =
-      detachedWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+      popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
     const useCachedFrame = Boolean(cacheKey) && supportsDevicePreviewFrameCache();
     const stageRef = useRef<HTMLDivElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
@@ -411,14 +411,16 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
     }, [documentVisible, loaded, operationId, viewerOrigin]);
 
     useEffect(() => {
+      if (!ownerDocument) return undefined;
       const update = () => {
-        const next = Boolean(stageRef.current) && document.fullscreenElement === stageRef.current;
+        const next =
+          Boolean(stageRef.current) && ownerDocument.fullscreenElement === stageRef.current;
         setFullscreen(next);
         onFullscreenChangeRef.current?.(next);
       };
-      document.addEventListener('fullscreenchange', update);
-      return () => document.removeEventListener('fullscreenchange', update);
-    }, []);
+      ownerDocument.addEventListener('fullscreenchange', update);
+      return () => ownerDocument.removeEventListener('fullscreenchange', update);
+    }, [ownerDocument]);
 
     useEffect(
       () => () => {
@@ -465,7 +467,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
             settled = true;
             clearTimeout(timer);
             if (port) port.removeEventListener('message', receive);
-            else window.removeEventListener('message', receive);
+            else ownerWindow?.removeEventListener('message', receive);
             pendingReplies.current.delete(cancel);
             resolve(result);
           };
@@ -473,7 +475,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
           pendingReplies.current.add(cancel);
           timer = setTimeout(() => finish(timeoutResult), timeoutMs);
           if (port) port.addEventListener('message', receive);
-          else window.addEventListener('message', receive);
+          else ownerWindow?.addEventListener('message', receive);
           try {
             const message = { type, operationId, requestId, ...payload };
             if (port) port.postMessage(message);
@@ -482,7 +484,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
             finish(unavailable);
           }
         }),
-      [operationId, viewerOrigin]
+      [operationId, ownerWindow, viewerOrigin]
     );
 
     const capture = useCallback(
@@ -524,12 +526,12 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
         control,
         toggleFullscreen: () => {
           const stage = stageRef.current;
-          if (!stage) return;
-          if (document.fullscreenElement === stage) void document.exitFullscreen();
+          if (!stage || !ownerDocument) return;
+          if (ownerDocument.fullscreenElement === stage) void ownerDocument.exitFullscreen();
           else void stage.requestFullscreen?.();
         },
       }),
-      [capture, control]
+      [capture, control, ownerDocument]
     );
 
     return (

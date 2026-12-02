@@ -9,6 +9,7 @@ import {
 import type { Logger } from '@/utils/logger';
 import { QuickTunnelSession } from '@/preview/quick-tunnel-session';
 import { LocalPreviewProxyManager } from '@/preview/local-preview-proxy';
+import { KeyedSerializer } from '@/preview/keyed-serializer';
 import { deviceControlLeases, type DeviceControlLeases } from './control-leases';
 import type { DeviceEntry, DeviceRequest, DeviceResponse, DevicePreview } from './types';
 type ViewerEndpoint = {
@@ -81,20 +82,19 @@ export type DevicePreviewDependencies = {
   onAgentPreviewStarted?: (sessionId: string, operationId: string) => Promise<void>;
   leases?: DeviceControlLeases;
   now?: () => number;
-  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
+  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
   tunnel?: (
     options: ConstructorParameters<typeof QuickTunnelSession>[0]
   ) => Pick<QuickTunnelSession, 'ready' | 'closed' | 'cancel' | 'activity'>;
 };
 /** Simulator state is ephemeral, never Browser metadata or a second durable owner. */
 export class DevicePreviewService {
-  // Keyed by ownerSessionId -> deviceKey so one session can stream multiple
-  // distinct devices concurrently (e.g. two iOS Simulators on different runtimes).
+  // Keyed by ownerSessionId -> deviceKey (insertion order = recency) so one session
+  // can stream multiple distinct devices concurrently without aborting siblings.
   private readonly operations = new Map<string, Map<string, Operation>>();
-  private readonly latestOperationIds = new Map<string, string>();
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly serializer = new KeyedSerializer();
   private readonly leases: DeviceControlLeases;
-  private readonly local: Pick<LocalPreviewProxyManager, 'acquire' | 'closeSession'>;
+  private readonly local: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
   private readonly now: () => number;
   private disposed = false;
   private readonly exteriorAbort = new AbortController();
@@ -111,6 +111,15 @@ export class DevicePreviewService {
   private deviceKey(id: string): string {
     return `${this.deps.adapter.platform}:${this.deps.adapter.normalize(id)}`;
   }
+  private touchOperation(ownerSessionId: string, deviceKey: string, op: Operation): void {
+    let sessionOps = this.operations.get(ownerSessionId);
+    if (!sessionOps) {
+      sessionOps = new Map();
+      this.operations.set(ownerSessionId, sessionOps);
+    }
+    sessionOps.delete(deviceKey);
+    sessionOps.set(deviceKey, op);
+  }
   private findOperation(ownerSessionId: string, operationId?: string): Operation | undefined {
     const sessionOps = this.operations.get(ownerSessionId);
     if (!sessionOps || sessionOps.size === 0) return undefined;
@@ -120,17 +129,20 @@ export class DevicePreviewService {
       }
       return undefined;
     }
-    const latestId = this.latestOperationIds.get(ownerSessionId);
-    if (latestId) {
-      for (const op of sessionOps.values()) {
-        if (op.state.operationId === latestId) return op;
+    // Without an explicit operationId, prefer the most recent active stream so
+    // stopping one device never masks a still-running sibling device.
+    let active: Operation | undefined;
+    let idleResumable: Operation | undefined;
+    let latest: Operation | undefined;
+    for (const op of sessionOps.values()) {
+      latest = op;
+      if (!op.abort.signal.aborted && op.state.phase !== 'closed' && op.state.phase !== 'failed') {
+        active = op;
+      } else if (op.resumeAfterIdle) {
+        idleResumable = op;
       }
     }
-    let last: Operation | undefined;
-    for (const op of sessionOps.values()) {
-      last = op;
-    }
-    return last;
+    return active ?? idleResumable ?? latest;
   }
   private allOperations(): Operation[] {
     const all: Operation[] = [];
@@ -300,7 +312,7 @@ export class DevicePreviewService {
           this.deviceKey(existing.state.id) === targetDeviceKey &&
           existing.quality === (startCommand.quality ?? existing.quality)
         ) {
-          this.latestOperationIds.set(ownerSessionId, existing.state.operationId);
+          this.touchOperation(ownerSessionId, targetDeviceKey, existing);
           if (!fromAgent) this.attachViewer(existing, remote, true);
           else await this.reportAgentPreview(ownerSessionId, existing.state.operationId);
           return {
@@ -357,13 +369,7 @@ export class DevicePreviewService {
           op.timer.unref?.();
         }
         if (!fromAgent) this.attachViewer(op, remote);
-        sessionOps = this.operations.get(ownerSessionId);
-        if (!sessionOps) {
-          sessionOps = new Map();
-          this.operations.set(ownerSessionId, sessionOps);
-        }
-        sessionOps.set(targetDeviceKey, op);
-        this.latestOperationIds.set(ownerSessionId, operationId);
+        this.touchOperation(ownerSessionId, targetDeviceKey, op);
         op.done = this.run(ownerSessionId, op);
         if (fromAgent) await this.reportAgentPreview(ownerSessionId, operationId);
         return {
@@ -420,15 +426,8 @@ export class DevicePreviewService {
       viewerUrl: terminal ? undefined : endpoint?.viewerUrl,
     };
   }
-  private serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T> {
-    const pending = (this.queues.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(action);
-    this.queues.set(sessionId, pending);
-    void pending
-      .finally(() => {
-        if (this.queues.get(sessionId) === pending) this.queues.delete(sessionId);
-      })
-      .catch(() => {});
-    return pending;
+  private serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
+    return this.serializer.run(key, action);
   }
   private async run(sessionId: string, op: Operation): Promise<void> {
     const signal = op.abort.signal;
@@ -520,6 +519,7 @@ export class DevicePreviewService {
           path: remote ? boundGateway.remotePath : boundGateway.path,
         };
         let tunnel: ReturnType<NonNullable<DevicePreviewDependencies['tunnel']>> | undefined;
+        let localEndpointId: string | undefined;
         const cancel = () => tunnel?.cancel('revoked');
         try {
           signal.throwIfAborted();
@@ -540,15 +540,14 @@ export class DevicePreviewService {
             };
             endpoint.viewerUrl = (await tunnel.ready).viewerUrl;
           } else {
-            const localProxyKey = `${sessionId}:${op.state.operationId}` as SessionId;
-            endpoint.viewerUrl = (
-              await this.local.acquire({
-                sessionId: localProxyKey,
-                target,
-                visualAnnotation: false,
-                onActivity: () => active(),
-              })
-            ).viewerUrl;
+            const acquired = await this.local.acquire({
+              sessionId: sessionId as SessionId,
+              target,
+              visualAnnotation: false,
+              onActivity: () => active(),
+            });
+            localEndpointId = acquired.endpointId;
+            endpoint.viewerUrl = acquired.viewerUrl;
           }
           signal.throwIfAborted();
           endpoint.phase = 'ready';
@@ -573,11 +572,9 @@ export class DevicePreviewService {
           const closed = await tunnel.closed;
           if (closed.cleanupFailed)
             throw closed.error ?? new Error('Simulator tunnel cleanup failed.');
-        } else if (!remote)
-          await this.local.closeSession(
-            `${sessionId}:${op.state.operationId}` as SessionId,
-            'Simulator stopped'
-          );
+        } else if (!remote && localEndpointId) {
+          await this.local.release(sessionId as SessionId, localEndpointId);
+        }
       };
       for (const [remote, endpoint] of op.endpoints) {
         endpoint.done = op.connect(remote, endpoint);
@@ -649,7 +646,6 @@ export class DevicePreviewService {
         }
         if (currentSessionOps.size === 0) {
           this.operations.delete(sessionId);
-          this.latestOperationIds.delete(sessionId);
         }
       }
     }
@@ -674,8 +670,7 @@ export class DevicePreviewService {
     const ops = this.allOperations();
     for (const op of ops) op.abort.abort();
     await Promise.all(ops.map((op) => op.done));
-    await Promise.allSettled(this.queues.values());
+    await this.serializer.drain();
     this.operations.clear();
-    this.latestOperationIds.clear();
   }
 }

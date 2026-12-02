@@ -79,14 +79,17 @@ export const ElectronPublicBrowserBoundsSchema = z
 
 export type ElectronPublicBrowserBounds = z.infer<typeof ElectronPublicBrowserBoundsSchema>;
 
-export const ElectronPublicBrowserCreateInputSchema = z
-  .object({
-    browserId: z.string().trim().min(1).max(200),
-    bounds: ElectronPublicBrowserBoundsSchema,
-    /** Optional detached companion window name; defaults to the caller window. */
-    targetWindowName: z.string().trim().min(1).max(200).optional(),
-  })
+export const ElectronPublicBrowserIdInputSchema = z
+  .object({ browserId: z.string().trim().min(1).max(200) })
   .strict();
+
+export const ElectronPublicBrowserBoundsInputSchema = ElectronPublicBrowserIdInputSchema.extend({
+  bounds: ElectronPublicBrowserBoundsSchema,
+  /** Optional detached companion window name; defaults to the caller window. */
+  targetWindowName: z.string().trim().min(1).max(200).optional(),
+}).strict();
+
+export const ElectronPublicBrowserCreateInputSchema = ElectronPublicBrowserBoundsInputSchema;
 
 export const ElectronPublicBrowserNavigateInputSchema = z
   .object({
@@ -94,15 +97,6 @@ export const ElectronPublicBrowserNavigateInputSchema = z
     url: z.string().trim().min(1).max(16_384),
   })
   .strict();
-
-export const ElectronPublicBrowserIdInputSchema = z
-  .object({ browserId: z.string().trim().min(1).max(200) })
-  .strict();
-
-export const ElectronPublicBrowserBoundsInputSchema = ElectronPublicBrowserIdInputSchema.extend({
-  bounds: ElectronPublicBrowserBoundsSchema,
-  targetWindowName: z.string().trim().min(1).max(200).optional(),
-}).strict();
 
 export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserIdInputSchema.extend(
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
@@ -152,15 +146,19 @@ export const DetachedPanelWindowOptionsSchema = z
     screenX: z.number().finite().optional(),
     screenY: z.number().finite().optional(),
   })
-  .strict();
+  .strict()
+  .refine((value) => value.minWidth === undefined || value.minWidth <= value.width, {
+    message: 'minWidth must not exceed width',
+  })
+  .refine((value) => value.minHeight === undefined || value.minHeight <= value.height, {
+    message: 'minHeight must not exceed height',
+  });
 
 export type DetachedPanelWindowOptions = z.infer<typeof DetachedPanelWindowOptionsSchema>;
 
 export const DetachedPanelWindowActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('show') }).strict(),
-  z.object({ type: z.literal('focus') }).strict(),
   z.object({ type: z.literal('pin'), pinned: z.boolean() }).strict(),
-  z.object({ type: z.literal('close') }).strict(),
 ]);
 
 export type DetachedPanelWindowAction = z.infer<typeof DetachedPanelWindowActionSchema>;

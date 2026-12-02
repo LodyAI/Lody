@@ -1,7 +1,4 @@
-import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { BrowserWindow } from 'electron'
-import { assertProductWindowSender } from '../assert-sender'
-import { PublicBrowserService } from '../../services/public-browser-service'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
   ElectronPublicBrowserBoundsInputSchema,
@@ -13,94 +10,101 @@ import {
   type ElectronPublicBrowserCreateInput,
   type ElectronPublicBrowserIdInput,
   type ElectronPublicBrowserNavigateInput,
+  type ElectronPublicBrowserResult,
   type ElectronPublicBrowserVisibilityInput
 } from '@lody/shared/electron-ipc'
-import { getIpcServiceDeps } from '../ipc-service-deps'
 import { getDetachedPanelWindow } from '../../detached-panel-windows'
+import { getIpcServiceDeps } from '../ipc-service-deps'
+import { ProductWindowIpcService } from '../product-window-ipc-service'
 
-const services = new WeakMap<BrowserWindow, PublicBrowserService>()
-function getWindowBrowser(): { window: BrowserWindow; service: PublicBrowserService } {
-  const { event } = getIpcContext()
-  assertProductWindowSender(event)
-  const window = BrowserWindow.fromWebContents(event.sender)!
-  let service = services.get(window)
-  if (!service) {
-    service =
-      window === getIpcServiceDeps().getMainWindow()
-        ? getIpcServiceDeps().publicBrowserService
-        : new PublicBrowserService(() => window)
-    services.set(window, service)
-  }
-  return { window, service }
+function getCallerWindow(): BrowserWindow {
+  const window = BrowserWindow.fromWebContents(getIpcContext().event.sender)
+  if (!window) throw new Error('Missing public browser owner window')
+  return window
 }
 
 function resolveHostWindow(
   owner: BrowserWindow,
   targetWindowName?: string
-): BrowserWindow | undefined {
-  if (!targetWindowName) return owner
-  return getDetachedPanelWindow(owner, targetWindowName) ?? owner
+): { ok: true; window: BrowserWindow } | { ok: false; error: string } {
+  if (!targetWindowName) return { ok: true, window: owner }
+  const detached = getDetachedPanelWindow(owner, targetWindowName)
+  if (!detached) {
+    return { ok: false, error: 'Detached host window is not available.' }
+  }
+  return { ok: true, window: detached }
 }
 
 export class PublicBrowserIpc extends ProductWindowIpcService {
   static override readonly groupName = 'publicBrowser'
 
   @IpcMethod()
-  async create(raw: ElectronPublicBrowserCreateInput) {
+  async create(raw: ElectronPublicBrowserCreateInput): Promise<ElectronPublicBrowserResult> {
     const input = ElectronPublicBrowserCreateInputSchema.parse(raw)
-    const { window, service } = getWindowBrowser()
-    return service.create(
+    const owner = getCallerWindow()
+    const host = resolveHostWindow(owner, input.targetWindowName)
+    if (!host.ok) return host
+    return getIpcServiceDeps().publicBrowserService.create(
+      owner,
       input.browserId,
       input.bounds,
-      resolveHostWindow(window, input.targetWindowName)
+      host.window
     )
   }
 
   @IpcMethod()
   async navigate(raw: ElectronPublicBrowserNavigateInput) {
     const input = ElectronPublicBrowserNavigateInputSchema.parse(raw)
-    return await getWindowBrowser().service.navigate(input.browserId, input.url)
+    return await getIpcServiceDeps().publicBrowserService.navigate(
+      getCallerWindow(),
+      input.browserId,
+      input.url
+    )
   }
 
   @IpcMethod()
   async back(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
-    return getWindowBrowser().service.goBack(input.browserId)
+    return getIpcServiceDeps().publicBrowserService.goBack(getCallerWindow(), input.browserId)
   }
 
   @IpcMethod()
   async forward(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
-    return getWindowBrowser().service.goForward(input.browserId)
+    return getIpcServiceDeps().publicBrowserService.goForward(getCallerWindow(), input.browserId)
   }
 
   @IpcMethod()
   async reload(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
-    return getWindowBrowser().service.reload(input.browserId)
+    return getIpcServiceDeps().publicBrowserService.reload(getCallerWindow(), input.browserId)
   }
 
   @IpcMethod()
   async stop(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
-    return getWindowBrowser().service.stop(input.browserId)
+    return getIpcServiceDeps().publicBrowserService.stop(getCallerWindow(), input.browserId)
   }
 
   @IpcMethod()
-  async setBounds(raw: ElectronPublicBrowserBoundsInput) {
+  async setBounds(raw: ElectronPublicBrowserBoundsInput): Promise<ElectronPublicBrowserResult> {
     const input = ElectronPublicBrowserBoundsInputSchema.parse(raw)
-    const { window, service } = getWindowBrowser()
-    return service.setBounds(
+    const owner = getCallerWindow()
+    const host = resolveHostWindow(owner, input.targetWindowName)
+    if (!host.ok) return host
+    return getIpcServiceDeps().publicBrowserService.setBounds(
+      owner,
       input.browserId,
       input.bounds,
-      resolveHostWindow(window, input.targetWindowName)
+      host.window
     )
   }
 
   @IpcMethod()
   async setVisible(raw: ElectronPublicBrowserVisibilityInput) {
     const input = ElectronPublicBrowserVisibilityInputSchema.parse(raw)
-    return getWindowBrowser().service.setVisible(
+    return getIpcServiceDeps().publicBrowserService.setVisible(
+      getCallerWindow(),
       input.browserId,
       input.visible,
       input.trackInteraction
@@ -110,6 +114,6 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
   @IpcMethod()
   async destroy(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
-    return getWindowBrowser().service.destroy(input.browserId)
+    return getIpcServiceDeps().publicBrowserService.destroy(getCallerWindow(), input.browserId)
   }
 }

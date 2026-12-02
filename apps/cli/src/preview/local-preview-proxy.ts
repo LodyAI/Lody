@@ -22,6 +22,7 @@ import { WebSocket as LocalWebSocket, WebSocketServer, type RawData } from 'ws';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { PREVIEW_PROBE_HEADER } from './preview-tunnel-readiness';
+import { KeyedSerializer } from './keyed-serializer';
 import { createPreviewTargetTransport, fetchPreviewTarget } from './preview-target-transport';
 import {
   buildInjectedHtmlHeaders,
@@ -126,9 +127,10 @@ const combinePortAndCleanupErrors = (error: unknown, cleanupError: unknown): Agg
   new AggregateError([error, cleanupError], 'Preview port retry cleanup failed', { cause: error });
 
 const throwCleanupFailures = (results: PromiseSettledResult<unknown>[]): void => {
-  const failures = results.flatMap((result) =>
-    result.status === 'rejected' ? [result.reason] : []
-  );
+  const failures = results.flatMap((result) => {
+    if (result.status !== 'rejected') return [];
+    return result.reason instanceof AggregateError ? result.reason.errors : [result.reason];
+  });
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, 'Preview cleanup failed');
 };
@@ -248,6 +250,13 @@ export class LocalPreviewProxyManager {
   // Keyed by sessionId -> target origin so one session can preview multiple
   // loopback servers simultaneously (e.g. multiple Browser tabs on different ports).
   private readonly records = new Map<SessionId, Map<string, LocalPreviewProxyRecord>>();
+  private readonly endpointIndex = new Map<
+    string,
+    { sessionId: SessionId; originKey: string; record: LocalPreviewProxyRecord }
+  >();
+  private readonly serializer = new KeyedSerializer();
+  private readonly sessionGenerations = new Map<SessionId, number>();
+  private globalGeneration = 0;
 
   constructor(private readonly deps: LocalPreviewProxyManagerDeps) {}
 
@@ -263,10 +272,9 @@ export class LocalPreviewProxyManager {
 
   bindViewerOrigin(sessionId: SessionId, origin: string): SessionPreviewEndpoint {
     const sessionRecords = this.records.get(sessionId);
-    const record =
-      (sessionRecords
-        ? [...sessionRecords.values()].reverse().find((candidate) => candidate.remote)
-        : undefined) ?? this.getLatestRecord(sessionId);
+    const record = sessionRecords
+      ? [...sessionRecords.values()].reverse().find((candidate) => candidate.remote)
+      : undefined;
     if (!record || !record.active || !record.remote) {
       throw new Error('Remote preview endpoint is not active.');
     }
@@ -294,62 +302,102 @@ export class LocalPreviewProxyManager {
 
   async acquire(options: AcquireLocalPreviewEndpointOptions): Promise<SessionPreviewEndpoint> {
     const originKey = buildLocalOrigin(options.target).origin;
-    let sessionRecords = this.records.get(options.sessionId);
-    const existing = sessionRecords?.get(originKey);
-    if (
-      existing &&
-      existing.endpoint.target &&
-      sameTargetOrigin(existing.endpoint.target, options.target) &&
-      existing.remote === Boolean(options.remote)
-    ) {
-      // Refresh LRU position.
-      sessionRecords!.delete(originKey);
-      sessionRecords!.set(originKey, existing);
-      existing.endpoint = {
-        ...existing.endpoint,
-        viewerUrl: buildLocalViewerUrl(options.target.path, existing.proxyOrigin, existing.token),
-        target: options.target,
-        shareUrl: options.shareUrl ?? existing.endpoint.shareUrl,
-        capabilities: {
-          ...existing.endpoint.capabilities,
-          shareable: Boolean(options.shareUrl ?? existing.endpoint.shareUrl),
-        },
-      };
-      return existing.endpoint;
-    }
-    if (existing) {
-      await this.closeRecord(options.sessionId, originKey, existing, 'Preview target changed');
-    }
+    const startSessionGen = this.sessionGenerations.get(options.sessionId) ?? 0;
+    const startGlobalGen = this.globalGeneration;
+    return await this.serializer.run(`${options.sessionId}:${originKey}`, async () => {
+      if (
+        (this.sessionGenerations.get(options.sessionId) ?? 0) !== startSessionGen ||
+        this.globalGeneration !== startGlobalGen
+      ) {
+        throw new Error('Preview session closed');
+      }
+      let sessionRecords = this.records.get(options.sessionId);
+      const existing = sessionRecords?.get(originKey);
+      if (
+        existing &&
+        existing.active &&
+        existing.endpoint.target &&
+        sameTargetOrigin(existing.endpoint.target, options.target) &&
+        existing.remote === Boolean(options.remote)
+      ) {
+        sessionRecords!.delete(originKey);
+        sessionRecords!.set(originKey, existing);
+        existing.endpoint = {
+          ...existing.endpoint,
+          viewerUrl: buildLocalViewerUrl(options.target.path, existing.proxyOrigin, existing.token),
+          target: options.target,
+          shareUrl: options.shareUrl ?? existing.endpoint.shareUrl,
+          capabilities: {
+            ...existing.endpoint.capabilities,
+            shareable: Boolean(options.shareUrl ?? existing.endpoint.shareUrl),
+          },
+        };
+        return existing.endpoint;
+      }
+      if (existing) {
+        await this.closeRecord(options.sessionId, originKey, existing, 'Preview target changed');
+      }
 
-    const record = await this.createRecord(options);
-    sessionRecords = this.records.get(options.sessionId);
-    if (!sessionRecords) {
-      sessionRecords = new Map();
-      this.records.set(options.sessionId, sessionRecords);
-    }
-    sessionRecords.set(originKey, record);
-    while (sessionRecords.size > MAX_ORIGINS_PER_SESSION) {
-      const oldest = sessionRecords.entries().next().value;
-      if (!oldest) break;
-      await this.closeRecord(
-        options.sessionId,
-        oldest[0],
-        oldest[1],
-        'Preview session origin limit reached'
-      );
-    }
-    return record.endpoint;
+      const record = await this.createRecord(options);
+      if (
+        (this.sessionGenerations.get(options.sessionId) ?? 0) !== startSessionGen ||
+        this.globalGeneration !== startGlobalGen
+      ) {
+        await this.closeRecord(options.sessionId, originKey, record, 'Preview session closed');
+        throw new Error('Preview session closed');
+      }
+      sessionRecords = this.records.get(options.sessionId);
+      if (!sessionRecords) {
+        sessionRecords = new Map();
+        this.records.set(options.sessionId, sessionRecords);
+      }
+      sessionRecords.set(originKey, record);
+      this.endpointIndex.set(record.endpoint.endpointId, {
+        sessionId: options.sessionId,
+        originKey,
+        record,
+      });
+
+      const excess: Array<[string, LocalPreviewProxyRecord]> = [];
+      for (const entry of sessionRecords.entries()) {
+        if (sessionRecords.size - excess.length <= MAX_ORIGINS_PER_SESSION) break;
+        if (entry[0] === originKey) continue;
+        excess.push(entry);
+      }
+      if (excess.length > 0) {
+        const evicted = await Promise.allSettled(
+          excess.map(([evictKey, evictRecord]) =>
+            this.closeRecord(
+              options.sessionId,
+              evictKey,
+              evictRecord,
+              'Preview session origin limit reached'
+            )
+          )
+        );
+        for (const result of evicted) {
+          if (result.status === 'rejected') {
+            this.deps.logger.warn(
+              `[LocalPreviewProxy] Failed to close evicted preview origin: ${
+                result.reason instanceof Error ? result.reason.message : String(result.reason)
+              }`
+            );
+          }
+        }
+      }
+      return record.endpoint;
+    });
   }
 
   async release(sessionId: SessionId, endpointId: string): Promise<void> {
-    const sessionRecords = this.records.get(sessionId);
-    if (!sessionRecords) return;
-    for (const [originKey, record] of sessionRecords.entries()) {
-      if (record.endpoint.endpointId === endpointId) {
-        await this.closeRecord(sessionId, originKey, record, 'Preview endpoint released');
-        return;
-      }
-    }
+    const indexed = this.endpointIndex.get(endpointId);
+    if (!indexed || indexed.sessionId !== sessionId) return;
+    await this.closeRecord(
+      sessionId,
+      indexed.originKey,
+      indexed.record,
+      'Preview endpoint released'
+    );
   }
 
   getSessionTarget(sessionId: SessionId): PreviewTarget | undefined {
@@ -357,6 +405,7 @@ export class LocalPreviewProxyManager {
   }
 
   async closeSession(sessionId: SessionId, reason: string): Promise<void> {
+    this.sessionGenerations.set(sessionId, (this.sessionGenerations.get(sessionId) ?? 0) + 1);
     const sessionRecords = this.records.get(sessionId);
     if (!sessionRecords) return;
     const entries = [...sessionRecords.entries()];
@@ -367,6 +416,7 @@ export class LocalPreviewProxyManager {
   }
 
   async closeAll(reason: string): Promise<void> {
+    this.globalGeneration += 1;
     const entries: Array<[SessionId, string, LocalPreviewProxyRecord]> = [];
     for (const [sessionId, sessionRecords] of this.records.entries()) {
       for (const [originKey, record] of sessionRecords.entries()) {
@@ -378,12 +428,8 @@ export class LocalPreviewProxyManager {
         await this.closeRecord(sessionId, originKey, record, reason);
       })
     );
-    const failures = results.filter((result) => result.status === 'rejected');
-    if (failures.length)
-      throw new AggregateError(
-        failures.map((result) => result.reason),
-        'Preview cleanup failed'
-      );
+    await this.serializer.drain();
+    throwCleanupFailures(results);
   }
 
   private async createRecord(
@@ -910,6 +956,9 @@ export class LocalPreviewProxyManager {
       if (sessionRecords.size === 0) {
         this.records.delete(sessionId);
       }
+    }
+    if (this.endpointIndex.get(record.endpoint.endpointId)?.record === record) {
+      this.endpointIndex.delete(record.endpoint.endpointId);
     }
     record.active = false;
     for (const controller of record.requests)

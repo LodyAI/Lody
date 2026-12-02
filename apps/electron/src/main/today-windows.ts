@@ -1,11 +1,7 @@
-import {
-  BrowserWindow,
-  type BrowserWindowConstructorOptions,
-  type HandlerDetails,
-  type WindowOpenHandlerResponse
-} from 'electron'
+import { BrowserWindow, type HandlerDetails, type WindowOpenHandlerResponse } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
+import { createCompanionWindowResponse, type CompanionWindowHandle } from './companion-windows'
 import { adoptAuxiliaryReloadPath, createMainWindow, focusMainWindow } from './window'
 import { getTodayWindowPath, type TodayWindowTarget } from './today-window-target'
 import { isLocalPlatform } from './platform'
@@ -15,9 +11,7 @@ import {
   getMainWindow,
   isAppQuitting,
   isWarmWindow,
-  markCompanionWindow,
   markWarmWindow,
-  registerProductWindow,
   productWindows,
   unmarkWarmWindow
 } from './window-state'
@@ -62,14 +56,8 @@ const lifecycle = createTodayWindowLifecycle<BrowserWindow>({
   }
 })
 
-type Companion = {
-  owner: BrowserWindow
-  window: BrowserWindow
-  name: string
+type Companion = CompanionWindowHandle & {
   target: TodayWindowTarget
-  ready: boolean
-  cancelReveal: () => void
-  openedAt: number
 }
 
 const preparations = new WeakMap<
@@ -121,8 +109,7 @@ export function prepareTodayCompanion(
 
 export function allowTodayCompanion(
   owner: BrowserWindow,
-  details: HandlerDetails,
-  options: BrowserWindowConstructorOptions
+  details: HandlerDetails
 ): WindowOpenHandlerResponse | undefined {
   const preparation = preparations.get(owner)
   if (!preparation || details.url !== 'about:blank' || details.frameName !== preparation.name)
@@ -139,73 +126,42 @@ export function allowTodayCompanion(
   if (companions.has(target.workspace) || lifecycle.hasWorkspace(target.workspace)) {
     return { action: 'deny' }
   }
-  return {
-    action: 'allow',
-    outlivesOpener: true,
-    overrideBrowserWindowOptions: { ...options, ...getTodayWindowConstructorOptions() },
-    createWindow: (browserOptions) => {
-      const window = new BrowserWindow(browserOptions)
-      trackTodayWindowBounds(window)
-      const companion: Companion = {
-        owner,
-        window,
-        name,
-        target,
-        ready: false,
-        openedAt: preparation.openedAt,
-        cancelReveal: () => {}
-      }
-      setActiveTodayWorkspace(target.workspace)
-      companions.set(target.workspace, companion)
-      registerProductWindow(window, false)
-      markCompanionWindow(window, owner)
-      const blockNavigation = (event: { preventDefault(): void }) => event.preventDefault()
-      window.webContents.on('will-navigate', blockNavigation)
-      window.webContents.on('will-frame-navigate', blockNavigation)
-      window.webContents.on('will-redirect', blockNavigation)
-      window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-
-      const ownerContents = owner.webContents
-      const fallback = () => {
-        if (window.isDestroyed()) return
-        const pin = window.isAlwaysOnTop()
-        window.hide()
-        companions.delete(target.workspace)
-        try {
-          if (!isAppQuitting()) lifecycle.open(companion.target).setAlwaysOnTop(pin)
-        } catch (error) {
-          console.error('[today-window] Standalone handoff failed', error)
-        } finally {
-          if (!window.isDestroyed()) window.destroy()
-        }
-      }
-      const sendFullscreen = () => {
-        if (!ownerContents.isDestroyed()) {
-          ownerContents.send(IPC_PUSH_CHANNELS.appTodayCompanionFullscreen, {
-            name,
-            fullscreen: window.isFullScreen()
-          })
-        }
-      }
-      window.on('enter-full-screen', sendFullscreen)
-      window.on('leave-full-screen', sendFullscreen)
-      const deadline = setTimeout(fallback, 1_500)
-      companion.cancelReveal = () => clearTimeout(deadline)
-      owner.once('closed', fallback)
-      ownerContents.once('render-process-gone', fallback)
-      ownerContents.once('did-navigate', fallback)
-      window.once('closed', () => {
-        clearTimeout(deadline)
-        owner.removeListener('closed', fallback)
-        if (!ownerContents.isDestroyed()) {
-          ownerContents.removeListener('render-process-gone', fallback)
-          ownerContents.removeListener('did-navigate', fallback)
-        }
-        if (companions.get(target.workspace) === companion) companions.delete(target.workspace)
-      })
-      return window.webContents
+  let companion: Companion | null = null
+  const fallback = (handle: CompanionWindowHandle) => {
+    const { window } = handle
+    if (window.isDestroyed()) return
+    const pin = window.isAlwaysOnTop()
+    window.hide()
+    companions.delete(target.workspace)
+    try {
+      if (!isAppQuitting() && companion) lifecycle.open(companion.target).setAlwaysOnTop(pin)
+    } catch (error) {
+      console.error('[today-window] Standalone handoff failed', error)
+    } finally {
+      if (!window.isDestroyed()) window.destroy()
     }
   }
+  return createCompanionWindowResponse({
+    owner,
+    name,
+    openedAt: preparation.openedAt,
+    outlivesOpener: true,
+    revealDeadlineMs: 1_500,
+    overrideBrowserWindowOptions: getTodayWindowConstructorOptions(),
+    onCreated: (handle) => {
+      trackTodayWindowBounds(handle.window)
+      companion = Object.assign(handle, { target })
+      setActiveTodayWorkspace(target.workspace)
+      companions.set(target.workspace, companion)
+    },
+    onRevealTimeout: fallback,
+    onOwnerLoss: fallback,
+    onClosed: () => {
+      if (companion && companions.get(target.workspace) === companion) {
+        companions.delete(target.workspace)
+      }
+    }
+  })
 }
 
 export function updateTodayCompanion(

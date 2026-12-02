@@ -35,9 +35,6 @@ import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
   getEffectiveSidePanelTabSplit,
-  getSidePanelTabCloseFallback,
-  getSidePanelTabStateAfterClose,
-  getSideSessionPanelTabId,
   isDetachableSidePanelKind,
   isMultiInstanceSidePanelKind,
   isSameDropIntent,
@@ -52,30 +49,10 @@ import {
   type SidePanelTabSplit,
 } from './side-panel';
 
-export {
-  getEffectiveSidePanelTabSplit,
-  getSidePanelTabCloseFallback,
-  getSidePanelTabStateAfterClose,
-  getSideSessionPanelTabId,
-  isViewerTabId,
-  parseSideSessionPanelTabId,
-  type SidePanelTabDropIntent,
-  type SidePanelTabSplit,
-};
-
 export type SessionSidePanelTabItem = {
   id: string;
   label: string;
-  kind:
-    | 'files'
-    | 'changes'
-    | 'pr'
-    | 'browser'
-    | 'ios-simulator'
-    | 'android-emulator'
-    | 'session'
-    | 'file'
-    | 'diff';
+  kind: SidePanelKind;
   filePath?: string;
   closeable?: boolean;
   dirty?: boolean;
@@ -87,7 +64,7 @@ export type SessionSidePanelTabItem = {
 
 export type SessionSidePanelOption = Omit<SessionSidePanelTabItem, 'id' | 'kind'> & {
   id: PersistablePanelInstanceKind | 'side-session';
-  kind: 'files' | 'changes' | 'pr' | 'browser' | 'ios-simulator' | 'android-emulator' | 'session';
+  kind: PersistablePanelInstanceKind | 'session';
 };
 
 export type SidePanelTabSelection = {
@@ -96,11 +73,6 @@ export type SidePanelTabSelection = {
   activeViewerTabId: string | null;
 };
 
-/**
- * Resolves the complete right-panel selection in one step. Panel instances,
- * side chats, and viewers share one surface, so activating one clears the
- * other two even when the activation came from content rather than the strip.
- */
 export function getSidePanelTabSelection(tabId: string | null): SidePanelTabSelection {
   if (tabId !== null && isViewerTabId(tabId)) {
     return {
@@ -133,42 +105,6 @@ export function getSideChatLauncherState(args: {
   if (!args.providerSupportsFork) return 'hidden';
   if (args.machineOffline) return 'disabled';
   return 'enabled';
-}
-
-export const isSplittableSidePanelTabKind = (kind: SessionSidePanelTabItem['kind']): boolean =>
-  isSplittableSidePanelKind(kind);
-
-/**
- * Backwards-compatible wrapper for split-only drop resolution (also covered by
- * `resolveSidePanelDropIntent` for reorder + split + detach).
- */
-export function resolveSidePanelTabDropIntent(args: {
-  draggedTabId: string;
-  pointerX: number;
-  split: SidePanelTabSplit | null;
-  targets: readonly { id: string; left: number; right: number }[];
-  group: { left: number; right: number } | null;
-}): SidePanelTabDropIntent {
-  return resolveSidePanelDropIntent({
-    draggedTabId: args.draggedTabId,
-    draggedKind: 'ios-simulator',
-    pointerX: args.pointerX,
-    pointerY: 20,
-    barRect: { top: 0, bottom: 40 },
-    viewport: { width: 100_000, height: 100_000 },
-    detachable: false,
-    detachArmed: false,
-    splitEnabled: true,
-    reorderEnabled: false,
-    split: args.split,
-    slots: args.targets.map((target) => ({
-      id: target.id,
-      kind: 'ios-simulator' as SidePanelKind,
-      left: target.left,
-      right: target.right,
-    })),
-    group: args.group,
-  });
 }
 
 type SessionSidePanelTabBarProps = {
@@ -669,14 +605,13 @@ export function SidePanelTabIcon({
     case 'session':
       return <MessageSquare {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
+    case 'attachment':
       return tab.filePath ? (
         <FileIcon filePath={tab.filePath} {...stylex.props(styles.tabGlyph)} />
       ) : (
         <Files {...stylex.props(styles.tabGlyphDimmed)} />
       );
   }
-
-  return null;
 }
 
 const TAB_LAYOUT_TRANSITION = {
@@ -962,7 +897,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     split,
     tabs.map((tab) => tab.id)
   );
-  const splittableTabCount = tabs.filter((tab) => isSplittableSidePanelTabKind(tab.kind)).length;
+  const splittableTabCount = tabs.filter((tab) => isSplittableSidePanelKind(tab.kind)).length;
   const splitEnabled = Boolean(onTabsSplit && onTabUnsplit) && splittableTabCount >= 2;
   const reorderEnabled = Boolean(onTabReorder) && tabs.length > 1;
   const detachEnabled = Boolean(onTabDetach);
@@ -976,7 +911,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     > = [];
     let emittedGroup = false;
     for (const tab of tabs) {
-      if (effectiveSplit?.includes(tab.id)) {
+      if (effectiveSplit && (effectiveSplit[0] === tab.id || effectiveSplit[1] === tab.id)) {
         if (emittedGroup) continue;
         emittedGroup = true;
         const members = effectiveSplit
@@ -999,21 +934,22 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const measureSlots = (): SidePanelTabSlotSpan[] => {
     const spans: SidePanelTabSlotSpan[] = [];
     for (const slot of visualSlots) {
-      if (slot.kind === 'group') {
+      if (slot.kind === 'group' && effectiveSplit) {
         const rect = groupRef.current?.getBoundingClientRect();
         if (rect) {
           spans.push({
-            id: slot.members[0]!.id,
-            kind: slot.members[0]!.kind,
+            slotKind: 'split-group',
+            id: effectiveSplit[0],
+            split: effectiveSplit,
             left: rect.left,
             right: rect.right,
-            isSplitGroup: true,
           });
         }
-      } else {
+      } else if (slot.kind === 'single') {
         const rect = tabElementsRef.current.get(slot.tab.id)?.getBoundingClientRect();
         if (rect) {
           spans.push({
+            slotKind: 'single',
             id: slot.tab.id,
             kind: slot.tab.kind,
             left: rect.left,
@@ -1097,26 +1033,41 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     setDrag(null);
   };
 
-  // Global pointer & keyboard listeners while a drag/press session is active.
+  const dragHandlersRef = useRef({
+    resolveIntentAt,
+    clearDragState,
+    onTabDetach,
+    onTabsSplit,
+    onTabUnsplit,
+    onTabReorder,
+  });
+  dragHandlersRef.current = {
+    resolveIntentAt,
+    clearDragState,
+    onTabDetach,
+    onTabsSplit,
+    onTabUnsplit,
+    onTabReorder,
+  };
+
+  const activeDragPointerId = drag?.pointerId ?? null;
+
   useEffect(() => {
-    if (!drag) return undefined;
-    const activeDrag = drag;
+    if (activeDragPointerId === null) return undefined;
 
     const handlePointerMove = (event: PointerEvent) => {
-      if (event.pointerId !== activeDrag.pointerId) return;
+      if (event.pointerId !== activeDragPointerId) return;
       const current = dragRef.current;
       if (!current) return;
       const dx = event.clientX - current.startX;
       const dy = event.clientY - current.startY;
       const distance = Math.hypot(dx, dy);
-      if (!current.dragging && distance < DRAG_ACTIVATION_DISTANCE_PX) {
-        return;
-      }
+      if (!current.dragging && distance < DRAG_ACTIVATION_DISTANCE_PX) return;
       if (!current.dragging && longPressTimerRef.current !== null) {
         clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
-      const { intent, indicatorRect } = resolveIntentAt(
+      const { intent, indicatorRect } = dragHandlersRef.current.resolveIntentAt(
         current.tab,
         event.clientX,
         event.clientY,
@@ -1144,9 +1095,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
 
     const handlePointerUp = (event: PointerEvent) => {
-      if (event.pointerId !== activeDrag.pointerId) return;
+      if (event.pointerId !== activeDragPointerId) return;
       const current = dragRef.current;
-      clearDragState();
+      const handlers = dragHandlersRef.current;
+      handlers.clearDragState();
       if (!current || !current.dragging) return;
 
       suppressClickRef.current = true;
@@ -1154,33 +1106,36 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
         suppressClickRef.current = false;
       });
 
-      const { intent } = resolveIntentAt(
+      const { intent } = handlers.resolveIntentAt(
         current.tab,
         event.clientX,
         event.clientY,
         current.detachArmed
       );
       if (!intent) return;
-      if (intent.kind === 'detach') {
-        onTabDetach?.(intent.tabId, { screenX: event.screenX, screenY: event.screenY });
-      } else if (intent.kind === 'split') {
-        onTabsSplit?.(intent.split, current.tabId);
-      } else if (intent.kind === 'unsplit') {
-        onTabUnsplit?.(intent.tabId, intent.targetSlotIndex);
-      } else if (intent.kind === 'reorder') {
-        onTabReorder?.(intent.tabId, intent.targetSlotIndex);
+      switch (intent.kind) {
+        case 'detach':
+          handlers.onTabDetach?.(intent.tabId, { screenX: event.screenX, screenY: event.screenY });
+          break;
+        case 'split':
+          handlers.onTabsSplit?.(intent.split, current.tabId);
+          break;
+        case 'unsplit':
+          handlers.onTabUnsplit?.(intent.tabId, intent.targetSlotIndex);
+          break;
+        case 'reorder':
+          handlers.onTabReorder?.(intent.tabId, intent.targetSlotIndex);
+          break;
       }
     };
 
     const handlePointerCancel = (event: PointerEvent) => {
-      if (event.pointerId !== activeDrag.pointerId) return;
-      clearDragState();
+      if (event.pointerId !== activeDragPointerId) return;
+      dragHandlersRef.current.clearDragState();
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        clearDragState();
-      }
+      if (event.key === 'Escape') dragHandlersRef.current.clearDragState();
     };
 
     window.addEventListener('pointermove', handlePointerMove, true);
@@ -1193,7 +1148,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       window.removeEventListener('pointercancel', handlePointerCancel, true);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  });
+  }, [activeDragPointerId]);
 
   useEffect(
     () => () => {
@@ -1246,7 +1201,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
 
   const dropIntent = drag?.dragging ? drag.intent : null;
   const dropTargetId =
-    drag?.dragging && dropIntent?.kind === 'split' && !effectiveSplit?.includes(drag.tabId)
+    drag?.dragging &&
+    dropIntent?.kind === 'split' &&
+    (!effectiveSplit ||
+      (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
       ? dropIntent.split.find((id) => id !== drag.tabId)
       : undefined;
 
@@ -1255,7 +1213,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     const isDraggable =
       !tab.pending &&
       !tab.disabled &&
-      (canDragAnyTab || (splitEnabled && isSplittableSidePanelTabKind(tab.kind)));
+      (canDragAnyTab || (splitEnabled && isSplittableSidePanelKind(tab.kind)));
     const isThisDragging = Boolean(drag?.dragging && drag.tabId === tab.id);
     const isThisDetaching = isThisDragging && dropIntent?.kind === 'detach';
     const isThisArmed = Boolean(drag?.detachArmed && drag.tabId === tab.id);
