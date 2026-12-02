@@ -73,6 +73,16 @@ EverMe 一个账号只有一份记忆，因此没有可创建、导入或选择�
 和前缀，并保留该账号的记忆、登录状态和 EverMe 配置。同一台机器上一次只运行一个安装或卸载，
 且两者都不与 Agent 连接任务重叠。
 
+## PowerContext
+
+PowerContext 把记忆保存在用户自己的 Server 上，因此同样没有可选择的身份，而是按 Agent 逐个连接，
+并走与 EverMe 相同的仅限本机路径。Lody 不为它登录或安装：设置页链接到安装指南，每一步都交给
+本机的 `powercontext` CLI，由它把集成写入 Agent 自己的全局配置。ACP 启动时不注入任何内容，
+所以 Lody 会话使用 PowerContext 为其目录解析出的 Scope。在 Lody 下每一轮都会运行 Provider 的
+Agent 标注为 `hook`。每次连接和断开前都会先确认，因为连接可能早于 Lody 建立，而断开也会移除
+在 Lody 之外建立的连接及其保存的凭据。连接前的确认会说明提示词采集已开启、连接在 Lody 之外同样
+生效，以及在共享会话中已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext 中。
+
 ## 证据
 
 - [Provider 契约](../packages/shared/src/memory-provider.ts)
@@ -81,6 +91,8 @@ EverMe 一个账号只有一份记忆，因此没有可创建、导入或选择�
 - [进程边界](../apps/cli/src/session/session.ts)
 - [EverMe 适配器](../apps/cli/src/lib/everme-provider.ts)
 - [EverMe 决策记录](../.agents/notes/implemented/feature/2026-11-03-everme-memory-provider.zh.md)
+- [PowerContext 适配器](../apps/cli/src/lib/powercontext-provider.ts)
+- [PowerContext 决策记录](../.agents/notes/implemented/feature/2026-11-28-powercontext-memory-provider.zh.md)
 
 记忆编辑器在整个窗口居中，为单栏布局，桌面尺寸为紧凑的 620 × 600 px，并限制在 96dvw × 92dvh 内。
 创建表单要求名称非空，并将名称和 Agent ID 按顺序放在同一行，未手动修改 ID 时随名称转为全小写。

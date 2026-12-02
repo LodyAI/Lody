@@ -388,6 +388,178 @@ it('keeps a connect pending until the job on the machine reports back', async ()
   expect(codex().getAttribute('aria-busy')).toBe('false');
 });
 
+it('words a PowerContext connection in its own terms, including the first-connection notice', async () => {
+  const claude = {
+    id: 'claude',
+    displayName: 'Claude Code',
+    integration: 'hook' as const,
+    supported: true,
+    connectable: true,
+    connected: false,
+    notice: 'connect_failed' as const,
+  };
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+    connect: vi.fn(async () => undefined),
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'deepseek', name: 'DeepSeek Harness' },
+        ]}
+        agents={[claude]}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  expect(container.textContent).toContain('Not available through PowerContext yet');
+  expect(container.querySelector('[title]')?.getAttribute('title')).toContain(
+    'powercontext doctor'
+  );
+  await click('Connect Claude Code');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  expect(dialog?.textContent).toContain('prompt capture is on by default');
+  expect(dialog?.textContent).toContain('outside Lody');
+  expect(dialog?.textContent).toContain('every participant’s prompts');
+  expect(`${container.textContent}${dialog?.textContent}`).not.toContain('EverMe');
+});
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])(
+  'asks before a %s disconnect only when it removes more than Lody added',
+  async (name, key, asks) => {
+    const claude = {
+      id: 'claude',
+      displayName: 'Claude Code',
+      integration: 'hook' as const,
+      supported: true,
+      connectable: true,
+      connected: true,
+    };
+    const disconnect = vi.fn(async () => undefined);
+    const state = {
+      ...mocks.provider,
+      result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+      disconnect,
+    } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+    await act(async () =>
+      root.render(
+        <MemoryAgentConnectList
+          name={name}
+          providerKey={key}
+          configs={[{ agentType: 'claude', name: 'Claude Code' }]}
+          agents={[claude]}
+          state={state}
+          disabled={false}
+        />
+      )
+    );
+    await click('Disconnect Claude Code');
+    const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+    if (!asks) {
+      expect(dialog).toBeNull();
+      expect(disconnect).toHaveBeenCalledWith(['claude']);
+      return;
+    }
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(dialog?.textContent).toContain('outside Lody');
+    expect(dialog?.textContent).toContain('deletes the credential');
+    expect(dialog?.textContent).toContain('login shell');
+    const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (node) => node.textContent?.trim() === 'Disconnect'
+    );
+    await act(async () => confirm?.click());
+    expect(disconnect).toHaveBeenCalledWith(['claude']);
+  }
+);
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])('asks before a %s connect while another agent is connected: %s', async (name, key, asks) => {
+  const agent = (id: string, displayName: string, connected: boolean) => ({
+    ...{ id, displayName, integration: 'hook' as const },
+    ...{ supported: true, connectable: true, connected },
+  });
+  const agents = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', false)];
+  const connect = vi.fn(async () => undefined);
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+    connect,
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name={name}
+        providerKey={key}
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'codex', name: 'Codex' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  await click('Connect Codex');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  if (asks) {
+    expect(dialog?.textContent).toContain('every participant’s prompts');
+    expect(connect).not.toHaveBeenCalled();
+  } else {
+    expect(dialog).toBeNull();
+    expect(connect).toHaveBeenCalledWith(['codex']);
+  }
+});
+
+it('shows a reminder in the plain style and a failed check as a warning', async () => {
+  const agent = (id: string, displayName: string, notice: 'check_failed' | 'select_extension') => ({
+    ...{ id, displayName, integration: 'hook' as const, supported: true },
+    ...{ connectable: true, connected: true, notice },
+  });
+  const agents = [
+    agent('pi', 'Pi', 'select_extension'),
+    agent('kimi', 'Kimi Code', 'check_failed'),
+  ];
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'pi', name: 'Pi' },
+          { agentType: 'kimi', name: 'Kimi Code' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  const noticeClass = (short: string) =>
+    [...container.querySelectorAll('span[title]')].find((node) => node.textContent?.includes(short))
+      ?.className;
+  const reminder = noticeClass('select it in Pi settings');
+  const warning = noticeClass('check failed');
+  expect(reminder).toBeDefined();
+  expect(warning).toBeTruthy();
+  expect(reminder).not.toBe(warning);
+});
+
 it('uninstalls an installed EverMe after confirming, keeps a failure retryable, then offers the install again', async () => {
   vi.useFakeTimers();
   mocks.machines.set(localId, {

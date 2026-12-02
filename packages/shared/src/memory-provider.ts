@@ -25,7 +25,14 @@ export type MemoryCreateInput = z.infer<typeof MemoryCreateInputSchema>;
  */
 export const MemoryAgentTargetsSchema = z.array(z.string().trim().min(1).max(100)).min(1).max(50);
 export const MemoryProviderRequestSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list'), providerId: z.string().min(1).max(100) }).strict(),
+  z
+    .object({
+      action: z.literal('list'),
+      providerId: z.string().min(1).max(100),
+      /** An explicit refresh: a provider that caches its probe reads again. */
+      fresh: z.literal(true).optional(),
+    })
+    .strict(),
   z
     .object({
       action: z.enum(['create', 'update']),
@@ -83,11 +90,20 @@ export type MemoryAgentIntegration = z.infer<typeof MemoryAgentIntegrationSchema
  */
 export const MemoryAgentNoticeSchema = z.enum([
   'absent_on_machine',
+  /** Connected, but the provider's own check of this agent reports a failure. */
+  'check_failed',
   'cloud_disconnected',
   'connect_failed',
   'disconnect_failed',
+  /** The provider's CLI is too old for the step, e.g. one without a removal command. */
+  'provider_outdated',
+  /** Connected; the agent also needs the provider selected in its Lody settings. */
+  'select_extension',
 ]);
 export type MemoryAgentNotice = z.infer<typeof MemoryAgentNoticeSchema>;
+/** Notices that remind rather than warn; the panel shows them in its plain style. */
+export const isMemoryAgentReminder = (notice: MemoryAgentNotice): boolean =>
+  notice === 'select_extension';
 
 /** A local agent a provider can attach itself to. Still no memory contents. */
 export const MemoryAgentSchema = z
@@ -226,6 +242,12 @@ type MemoryProviderCapabilities = {
   readonly signsIn: boolean;
   /** Lody can fetch it onto the machine, and remove it again, rather than only link to it. */
   readonly installs: boolean;
+  /**
+   * Every connect and disconnect asks first. A connection may predate Lody, so
+   * "already connected" says nothing about what the user agreed to here, and
+   * disconnecting removes it, with its stored credential, outside Lody too.
+   */
+  readonly confirmsEveryChange: boolean;
 };
 
 /** UI metadata only. Commands and environment mapping belong to the daemon adapter. */
@@ -238,6 +260,7 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: false,
     signsIn: false,
     installs: false,
+    confirmsEveryChange: false,
   },
   {
     id: 'everme',
@@ -247,6 +270,17 @@ export const MEMORY_PROVIDERS = [
     connectsAgents: true,
     signsIn: true,
     installs: true,
+    confirmsEveryChange: false,
+  },
+  {
+    id: 'powercontext',
+    name: 'PowerContext',
+    installUrl: 'https://powercontext.oceanbase.io/en/docs/get-started/install-and-run/',
+    createFields: [],
+    connectsAgents: true,
+    signsIn: false,
+    installs: false,
+    confirmsEveryChange: true,
   },
 ] as const;
 
@@ -265,6 +299,8 @@ export const providerSignsIn = (providerId: string): boolean =>
   hasCapability(providerId, 'signsIn');
 export const providerInstalls = (providerId: string): boolean =>
   hasCapability(providerId, 'installs');
+export const providerConfirmsEveryChange = (providerId: string): boolean =>
+  hasCapability(providerId, 'confirmsEveryChange');
 
 /**
  * Providers set up only from the machine itself. Each reaches one person's

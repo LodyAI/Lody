@@ -12,6 +12,8 @@ import {
   findSoleMachineAgentConfig,
   readMachineAgentConfigs,
   readMachineBuiltinAgentOptOuts,
+  readPiExtensionSelections,
+  unselectPiExtensions,
   upsertMachineAgentConfig,
 } from '../src/lib/agent-config-machine-flock';
 
@@ -149,5 +151,38 @@ describe('findSoleMachineAgentConfig', () => {
       id: 'agent-config-kimi-2',
     } as AgentConfigMeta);
     expect(await find(repo)).toBeUndefined();
+  });
+});
+
+describe('Pi extension selections', () => {
+  const pi = (id: string, piExtensions: string[]) =>
+    ({
+      id,
+      machineId,
+      name: id,
+      cliType: 'builtin',
+      agentType: 'pi',
+      env: {},
+      runtimeOverrides: { piExtensions },
+    }) as AgentConfigMeta;
+
+  it('drops only the named paths, from every Pi provider on the machine', async () => {
+    const { repo } = createFakeRepo();
+    await upsertMachineAgentConfig(repo, workspaceId, pi('pi-a', ['/pc/ext.ts', '/other.ts']));
+    await upsertMachineAgentConfig(repo, workspaceId, pi('pi-b', ['/pc/ext.ts']));
+    await upsertMachineAgentConfig(repo, workspaceId, kimiConfig);
+    expect(await readPiExtensionSelections(repo, workspaceId, machineId)).toEqual([
+      '/pc/ext.ts',
+      '/other.ts',
+    ]);
+
+    await unselectPiExtensions(repo, workspaceId, machineId, ['/pc/ext.ts']);
+
+    const configs = await readMachineAgentConfigs(repo, workspaceId, machineId);
+    expect(configs['pi-a' as AgentConfigMeta['id']]?.runtimeOverrides).toEqual({
+      piExtensions: ['/other.ts'],
+    });
+    expect(configs['pi-b' as AgentConfigMeta['id']]?.runtimeOverrides).toBeUndefined();
+    expect(configs[kimiConfig.id]).toEqual(kimiConfig);
   });
 });
