@@ -123,6 +123,10 @@ tuning shortcut are in [`README.md`](README.md).
   imports, and fully rendered in the prerendered HTML. Register the component in
   `components/mdx.tsx`; rationale:
   [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
+- Interactive explainers in `components/docs-explainers/` follow the same boundary.
+  Their prerendered HTML must hold a complete, readable state; JavaScript only adds
+  stepping and controls. MDX `Callout` resolves to the site-owned
+  `components/docs-callout.tsx`, not the Fumadocs component.
 
 ## Recovery passkey association exception
 

@@ -1,5 +1,4 @@
 import * as AccordionComponents from 'fumadocs-ui/components/accordion';
-import { Callout } from 'fumadocs-ui/components/callout';
 import * as FilesComponents from 'fumadocs-ui/components/files';
 import * as InlineTocComponents from 'fumadocs-ui/components/inline-toc';
 import * as StepsComponents from 'fumadocs-ui/components/steps';
@@ -8,6 +7,11 @@ import * as TypeTableComponents from 'fumadocs-ui/components/type-table';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps } from 'react';
+import { Callout } from './docs-callout';
+import {
+  PairingAttackLab,
+  PairingExchangeDiagram,
+} from './docs-explainers/pairing-code-explainers';
 import { MentionPreview, SlashCommandsPreview } from './docs-replica/command-reference-previews';
 import {
   BrowserPreview,
@@ -96,6 +100,9 @@ export function getMDXComponents(components?: MDXComponents) {
     SessionListPreview,
     SlashCommandsPreview,
     UsagePreview,
+    // Interactive explainers; see `components/docs-explainers/`.
+    PairingAttackLab,
+    PairingExchangeDiagram,
     // Page shells already render the document title as H1.
     h1: () => null,
     img: ({ ref: _ref, src, ...props }) => {

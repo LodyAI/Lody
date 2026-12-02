@@ -9,6 +9,7 @@
     "worktrees",
     "encrypted-workspaces",
     "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "encrypted-workspaces-security-code",
+    "encrypted-workspaces-pairing-code"
   ]
 }
