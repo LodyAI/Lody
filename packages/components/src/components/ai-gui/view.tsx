@@ -1925,7 +1925,8 @@ type LiveTurnContextValue = {
 };
 
 const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
-const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(new Set());
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
 export function collectQueuedBehindActiveAssistantIds(
   items: readonly ChatStreamItem[]
@@ -3200,9 +3201,16 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
-    const queuedBehindActiveTurnIds = useMemo(
-      () => collectQueuedBehindActiveAssistantIds(items),
-      [items]
+    const queuedBehindActiveTurnKey = useMemo(() => {
+      const ids = collectQueuedBehindActiveAssistantIds(items);
+      return ids.size === 0 ? '' : [...ids].join('\n');
+    }, [items]);
+    const queuedBehindActiveTurnIds = useMemo<ReadonlySet<string>>(
+      () =>
+        queuedBehindActiveTurnKey
+          ? new Set(queuedBehindActiveTurnKey.split('\n'))
+          : EMPTY_STRING_SET,
+      [queuedBehindActiveTurnKey]
     );
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
