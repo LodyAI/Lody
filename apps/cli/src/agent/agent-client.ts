@@ -659,7 +659,7 @@ export class AgentClient {
     // Anything else (and a daemon whose host is down or gave up) keeps the
     // stdio entry below.
     if (this.supportsHttpMcp) {
-      const endpoint = getLodyMcpHttpEndpoint();
+      const endpoint = (this.options.mcpHttpEndpointOverride ?? getLodyMcpHttpEndpoint)();
       if (endpoint) {
         return [
           {
@@ -2786,6 +2786,7 @@ export class AgentClient {
 
     const resolveEndpoint = this.options.mcpHttpEndpointOverride ?? getLodyMcpHttpEndpoint;
     if (
+      !this.supportsHttpMcp &&
       capabilities.mcpTransports.acpChannel &&
       this.options.workspaceId &&
       this.options.machineId &&
