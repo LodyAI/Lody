@@ -270,10 +270,11 @@ lody project delete --help
 
 ### MCP servers and sign-in
 
-**Settings → MCP** shows Lody's official MCP servers as cards above your custom servers.
-Adding one creates an ordinary workspace server, and you choose whether new sessions select
-it by default. Each card shows whether this machine is ready (with its tool count), whether a
-sign-in or token is still needed, and on how many of your machines it is ready. Sign-ins and
+In **Settings → MCP**, **Add server** opens two tabs: **Integrations** lists Lody's official MCP
+servers, and **Custom** takes any stdio or Streamable HTTP server. Adding an official server creates
+an ordinary workspace server, and you choose whether new sessions select it by default. Every
+added server appears in one list; an official one shows this machine's state (its tool count, or
+the sign-in or token it still needs) and on which of your machines it is ready. Sign-ins and
 tokens are stored only in each machine's system credential store; machines share a
 credential-free readiness summary, never a token.
 

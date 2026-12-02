@@ -466,7 +466,7 @@ it('adds an official sign-in service from its card and finishes a remote browser
     return found;
   };
   const card = () => {
-    const found = container.querySelector('[data-testid="mcp-official-linear"]');
+    const found = document.querySelector('[data-testid="mcp-official-linear"]');
     if (!found) throw new Error('Missing Linear card');
     return found;
   };
@@ -480,7 +480,9 @@ it('adds an official sign-in service from its card and finishes a remote browser
         </Provider>
       )
     );
-    expect(container.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
+    expect(container.querySelector('[data-testid="mcp-official-catalog"]')).toBeNull();
+    await act(async () => button('Add server', container).click());
+    expect(document.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
       OFFICIAL_MCP_TEMPLATES.length
     );
     await act(async () => button('Add', card()).click());
@@ -504,7 +506,7 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(catalog.openExternal).not.toHaveBeenCalled();
     await act(async () => button('Authorize', dialog).click());
     expect(catalog.openExternal).toHaveBeenCalledWith('https://issuer.example/authorize?state=s1');
-    expect(card().textContent).toContain('Waiting for sign-in');
+    expect(container.textContent).toContain('Waiting for sign-in');
 
     const pasted = document.querySelector<HTMLInputElement>('input[id$="-callback"]');
     if (!pasted) throw new Error('Missing callback field');
@@ -524,10 +526,9 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(requests.filter((action) => action === 'complete')).toHaveLength(2);
     await act(async () => button('Close').click());
 
-    expect(card().getAttribute('data-added')).toBe('true');
-    expect(card().textContent).toContain('1 tool');
+    expect(container.textContent).toContain('1 tool');
     expect(
-      [...card().querySelectorAll('[data-machine-state]')].map((face) => [
+      [...container.querySelectorAll('[data-machine-state]')].map((face) => [
         face.getAttribute('aria-label'),
         face.getAttribute('data-machine-state'),
       ])
@@ -568,7 +569,11 @@ it('puts what an official service needs first: the token, or sign-in', async () 
   document.body.append(container);
   const root = createRoot(container);
   const open = async (templateId: string) => {
-    const card = container.querySelector(`[data-testid="mcp-official-${templateId}"]`);
+    const addServer = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Add server'
+    );
+    await act(async () => addServer?.click());
+    const card = document.querySelector(`[data-testid="mcp-official-${templateId}"]`);
     const add = [...(card?.querySelectorAll('button') ?? [])].find(
       (button) => button.textContent === 'Add'
     );
@@ -594,6 +599,21 @@ it('puts what an official service needs first: the token, or sign-in', async () 
         </Provider>
       )
     );
+    const addServer = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Add server'
+    );
+    await act(async () => addServer?.click());
+    const customTab = [...document.querySelectorAll('[role="tab"]')].find(
+      (tab) => tab.textContent === 'Custom'
+    ) as HTMLElement | undefined;
+    if (!customTab) throw new Error('Missing Custom tab');
+    await act(async () => customTab.click());
+    const picker = document.querySelector('[role="dialog"]');
+    expect(picker?.querySelector('[data-testid="mcp-official-catalog"]')).toBeNull();
+    expect(picker?.textContent).toContain('Server name');
+    expect(picker?.querySelector('textarea')).not.toBeNull();
+    if (picker) await close(picker);
+
     const github = await open('github');
     const githubText = github.textContent ?? '';
     expect(githubText.indexOf('Server name')).toBeLessThan(githubText.indexOf('Access token'));

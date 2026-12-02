@@ -4,39 +4,54 @@ import {
   OFFICIAL_MCP_TEMPLATES,
   createMcpServerFromOfficialTemplate,
   type McpServerId,
-  type OfficialMcpTemplateId,
+  type WorkspaceMcpServerMeta,
 } from '@lody/shared';
+import { Tooltip } from '@lody/ui/tooltip';
 import {
-  OfficialMcpCatalog,
-  type OfficialMcpCardModel,
+  OfficialMcpGallery,
   type OfficialMcpLocalState,
   type OfficialMcpMachineState,
 } from '@/components/settings/mcp-official-catalog';
+import { McpServerRow } from '@/components/settings/mcp-setting';
+import { settingsRecordsCard } from '@/components/settings/compact-layout';
+import { settingsSurface as surface } from '@/components/settings/surface';
 
 const storyLayout = stylex.create({
-  frame: { marginInline: 'auto', maxWidth: '880px', padding: '16px' },
+  dialog: { marginInline: 'auto', maxWidth: '812px', padding: '16px' },
+  page: { marginInline: 'auto', maxWidth: '728px', padding: '16px' },
 });
 
-const template = (id: OfficialMcpTemplateId) => {
+const template = (id: string) => {
   const found = OFFICIAL_MCP_TEMPLATES.find((candidate) => candidate.id === id);
   if (!found) throw new Error(`Unknown template ${id}`);
   return found;
 };
-const added = (
-  id: OfficialMcpTemplateId,
-  local: OfficialMcpLocalState,
-  machines: OfficialMcpMachineState[],
-  enabledByDefault = false
-): OfficialMcpCardModel => ({
-  template: template(id),
-  entry: createMcpServerFromOfficialTemplate(template(id), {
+const entry = (id: string, enabledByDefault = false): WorkspaceMcpServerMeta =>
+  createMcpServerFromOfficialTemplate(template(id), {
     id: `story-${id}` as McpServerId,
     now: 1,
     enabledByDefault,
-  }),
-  local,
-  machines,
-});
+  });
+
+/** The add dialog's Integrations tab: three services per row, two already added. */
+export const Gallery: StoryObj = {
+  render: () => (
+    <div {...stylex.props(storyLayout.dialog)}>
+      <OfficialMcpGallery
+        templates={OFFICIAL_MCP_TEMPLATES}
+        added={
+          new Map([
+            ['context7', entry('context7')],
+            ['linear', entry('linear')],
+          ])
+        }
+        onAdd={() => undefined}
+        onOpen={() => undefined}
+      />
+    </div>
+  ),
+};
+
 const laptop = (state: OfficialMcpMachineState['state'], toolCount?: number) => ({
   id: 'laptop',
   name: 'Laptop',
@@ -49,74 +64,77 @@ const server = (state: OfficialMcpMachineState['state']) => ({
   name: 'Build server',
   state,
 });
-
-const cards: OfficialMcpCardModel[] = OFFICIAL_MCP_TEMPLATES.map((entry) => {
-  switch (entry.id) {
-    case 'context7':
-      return added(
-        'context7',
-        { kind: 'ready', toolCount: 2 },
-        [laptop('ready', 2), server('ready')],
-        true
-      );
-    case 'linear':
-      return added('linear', { kind: 'ready', toolCount: 23 }, [
-        laptop('ready', 23),
-        server('authorization_required'),
-        { id: 'studio', name: 'Studio Mac', state: 'ready', toolCount: 23 },
-        { id: 'devbox', name: 'Devbox', state: 'unknown' },
-        { id: 'ci', name: 'CI runner', state: 'unavailable' },
-      ]);
-    case 'notion':
-      return added('notion', { kind: 'authorization_required' }, [
-        laptop('authorization_required'),
-        server('unknown'),
-      ]);
-    case 'github':
-      return added('github', { kind: 'authorization_required' }, [laptop('unknown')]);
-    case 'playwright':
-      return added('playwright', { kind: 'failed' }, [laptop('unavailable')]);
-    case 'sentry':
-      return added('sentry', { kind: 'waiting' }, [laptop('unknown')]);
-    case 'deepwiki':
-      return added('deepwiki', { kind: 'unchecked' }, []);
-    default:
-      return { template: entry, local: { kind: 'unchecked' }, machines: [] };
-  }
-});
-
-const meta = {
-  title: 'Settings/McpOfficialCatalog',
-  component: OfficialMcpCatalog,
-  args: {
-    cards,
-    onAdd: () => undefined,
-    onConfigure: () => undefined,
-    onAuthorize: () => undefined,
-    onCheck: () => undefined,
-    onToggleDefault: () => undefined,
-    onRemove: () => undefined,
+const rows: Array<{
+  id: string;
+  local: OfficialMcpLocalState;
+  machines: OfficialMcpMachineState[];
+  enabledByDefault?: boolean;
+}> = [
+  {
+    id: 'context7',
+    local: { kind: 'ready', toolCount: 2 },
+    machines: [laptop('ready', 2), server('ready')],
+    enabledByDefault: true,
   },
-  decorators: [
-    (Story) => (
-      <div {...stylex.props(storyLayout.frame)}>
-        <Story />
-      </div>
-    ),
-  ],
-} satisfies Meta<typeof OfficialMcpCatalog>;
-
-export default meta;
-type Story = StoryObj<typeof meta>;
-
-/** Every state a card can show: not added, ready, partly ready, sign-in, token, failed, waiting. */
-export const AllStates: Story = {};
-export const NothingAdded: Story = {
-  args: {
-    cards: OFFICIAL_MCP_TEMPLATES.map((entry) => ({
-      template: entry,
-      local: { kind: 'unchecked' as const },
-      machines: [],
-    })),
+  {
+    id: 'linear',
+    local: { kind: 'ready', toolCount: 23 },
+    machines: [laptop('ready', 23), server('authorization_required')],
   },
+  {
+    id: 'notion',
+    local: { kind: 'authorization_required' },
+    machines: [laptop('authorization_required'), server('unknown')],
+  },
+  { id: 'github', local: { kind: 'authorization_required' }, machines: [laptop('unknown')] },
+  { id: 'sentry', local: { kind: 'waiting' }, machines: [laptop('unknown')] },
+  { id: 'playwright', local: { kind: 'failed' }, machines: [laptop('unavailable')] },
+  { id: 'deepwiki', local: { kind: 'unchecked' }, machines: [] },
+];
+const custom: WorkspaceMcpServerMeta = {
+  id: 'files' as McpServerId,
+  name: 'Workspace files',
+  description: 'Expose project files to the agent.',
+  transport: 'stdio',
+  connection: { transport: 'stdio', command: '/usr/local/bin/mcp-files' },
+  createdAt: 1,
+  updatedAt: 1,
 };
+
+/** Settings → MCP: one list; official entries carry their logo, state and machines. */
+export const SettingsList: StoryObj = {
+  render: () => (
+    <Tooltip.Provider delay={200}>
+      <div {...stylex.props(storyLayout.page)}>
+        <div {...stylex.props(settingsRecordsCard)}>
+          {rows.map((row, index) => (
+            <div key={row.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
+              <McpServerRow
+                server={entry(row.id, row.enabledByDefault)}
+                official={{ template: template(row.id), local: row.local, machines: row.machines }}
+                onDiscoverTools={() => undefined}
+                canDiscoverTools
+                onEdit={() => undefined}
+                onToggleDefault={() => undefined}
+                onRemove={() => undefined}
+              />
+            </div>
+          ))}
+          <div {...stylex.props(surface.line, surface.lineRuled)}>
+            <McpServerRow
+              server={custom}
+              onDiscoverTools={() => undefined}
+              canDiscoverTools
+              onEdit={() => undefined}
+              onToggleDefault={() => undefined}
+              onRemove={() => undefined}
+            />
+          </div>
+        </div>
+      </div>
+    </Tooltip.Provider>
+  ),
+};
+
+const meta = { title: 'Settings/McpOfficialCatalog' } satisfies Meta;
+export default meta;

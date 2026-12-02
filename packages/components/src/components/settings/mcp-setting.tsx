@@ -15,6 +15,7 @@ import {
   createMcpServerFromOfficialTemplate,
   currentMcpMachineReadiness,
   describeMcpConnection,
+  describeMcpServer,
   findOfficialMcpTemplate,
   getMachineFlockMcpReadiness,
   getServerNow,
@@ -46,11 +47,15 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { McpConnectionForm, type McpConnectionFormValue } from './mcp-connection-form';
 import { McpAuthenticationPanel } from './mcp-authentication-panel';
 import {
-  OfficialMcpCatalog,
-  type OfficialMcpCardModel,
+  LocalAction,
+  MachineStack,
+  OfficialMcpGallery,
   type OfficialMcpLocalState,
   type OfficialMcpMachineState,
 } from './mcp-official-catalog';
+import { OfficialMcpIcon } from './mcp-official-icons';
+import { Tabs } from '@lody/ui/tabs';
+import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import {
@@ -62,6 +67,7 @@ import {
 
 const styles = stylex.create({
   actions: { gap: space[2] },
+  gallery: { overflowY: 'auto', minHeight: 0, paddingBottom: space[1] },
   tools: {
     borderTopWidth: 1,
     borderTopStyle: 'solid',
@@ -91,12 +97,17 @@ const styles = stylex.create({
  * sign-in section while an authorization is running would remount and cancel it.
  */
 type EditorAccess = 'oauth' | 'token' | undefined;
+type AddTab = 'integrations' | 'custom';
+/** Wide enough for three official services per row. */
+const MCP_ADD_DIALOG_WIDTH = '860px';
 type EditorState =
   | {
       mode: 'add';
       template?: OfficialMcpTemplate;
       draft?: WorkspaceMcpServerMeta;
       access?: EditorAccess;
+      /** Adding without a template starts on the picker: official services or a custom server. */
+      tab?: AddTab;
     }
   | { mode: 'edit'; entry: WorkspaceMcpServerMeta; access?: EditorAccess };
 
@@ -110,6 +121,10 @@ export function McpSetting() {
   const { upsert, remove } = useWorkspaceMcpCatalogActions();
   const [editor, setEditor] = useState<EditorState | null>(null);
   const { shown: shownEditor, onOpenChangeComplete } = useDialogExitSnapshot(editor);
+  const picker: AddTab | undefined =
+    shownEditor?.mode === 'add' && !shownEditor.template
+      ? (shownEditor.tab ?? 'integrations')
+      : undefined;
   const shownOfficial = !shownEditor
     ? undefined
     : shownEditor.mode === 'add'
@@ -123,13 +138,13 @@ export function McpSetting() {
   const draftId = useRef<McpServerId | undefined>(undefined);
   const [authentication, setAuthentication] = useState<Record<string, McpAuthenticationResult>>({});
 
-  const { cardEntries, customServers } = useMemo(() => {
+  const { cardEntries, officialEntryIds } = useMemo(() => {
     const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
     const cardEntries = new Map<string, WorkspaceMcpServerMeta>();
     for (const [templateId, entries] of groups)
       if (entries[0]) cardEntries.set(templateId, entries[0]);
     const onCards = new Set([...cardEntries.values()].map((entry) => entry.id));
-    return { cardEntries, customServers: servers.filter((server) => !onCards.has(server.id)) };
+    return { cardEntries, officialEntryIds: onCards };
   }, [servers]);
 
   const machines = useAtomValue(getMachineMetaMapAtom);
@@ -371,16 +386,6 @@ export function McpSetting() {
         ...(isLocal ? { local: true } : {}),
       };
     });
-  const cards: OfficialMcpCardModel[] = OFFICIAL_MCP_TEMPLATES.map((template) => {
-    const entry = cardEntries.get(template.id);
-    const local: OfficialMcpLocalState = entry ? localState(entry) : { kind: 'unchecked' };
-    return {
-      template,
-      ...(entry ? { entry } : {}),
-      local,
-      machines: entry ? machineStates(entry, local) : [],
-    };
-  });
   const addFromTemplate = (template: OfficialMcpTemplate) => {
     const id = crypto.randomUUID() as McpServerId;
     const taken = new Set(servers.map((server) => server.name.toLocaleLowerCase()));
@@ -404,7 +409,11 @@ export function McpSetting() {
 
   const addLabel = t('settings.mcp.add');
   const addButton = (
-    <Button size="small" variant="secondary" onClick={() => openEditor({ mode: 'add' })}>
+    <Button
+      size="small"
+      variant="secondary"
+      onClick={() => openEditor({ mode: 'add', tab: 'integrations' })}
+    >
       <Plus {...stylex.props(catalog.icon)} />
       {addLabel}
     </Button>
@@ -424,62 +433,55 @@ export function McpSetting() {
         {addButton}
       </SettingsPageActions>
 
-      <section {...stylex.props(surface.section)}>
-        <header {...stylex.props(surface.sectionHeader)}>
-          <div {...stylex.props(surface.sectionHeading)}>
-            <p {...stylex.props(surface.sectionTitle)}>{t('settings.mcp.official.title')}</p>
-            <p {...stylex.props(surface.sectionDescription)}>
-              {t('settings.mcp.official.description')}
-            </p>
-          </div>
-        </header>
-        <OfficialMcpCatalog
-          cards={cards}
-          onAdd={addFromTemplate}
-          onConfigure={(entry) => openEditor({ mode: 'edit', entry })}
-          onAuthorize={(entry) => openEditor({ mode: 'edit', entry })}
-          onCheck={(entry) => void discoverTools(entry)}
-          onToggleDefault={(entry, enabled) => void toggleDefault(entry, enabled)}
-          onRemove={(entry) => setPendingRemoval(entry)}
+      {servers.length === 0 ? (
+        <SettingsEmptyState
+          title={t('settings.mcp.empty')}
+          description={t('settings.mcp.emptyHint')}
+          action={addButton}
         />
-      </section>
-
-      <section {...stylex.props(surface.section, surface.sectionTitled)}>
-        <header {...stylex.props(surface.sectionHeader)}>
-          <div {...stylex.props(surface.sectionHeading)}>
-            <p {...stylex.props(surface.sectionTitle)}>{t('settings.mcp.custom.title')}</p>
-          </div>
-        </header>
-        {customServers.length === 0 ? (
-          <SettingsEmptyState
-            title={t('settings.mcp.empty')}
-            description={t('settings.mcp.emptyHint')}
-            action={addButton}
-          />
-        ) : (
+      ) : (
+        <Tooltip.Provider delay={200}>
           <div {...stylex.props(settingsRecordsCard)}>
-            {customServers.map((server, index) => (
-              <div key={server.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
-                <McpServerRow
-                  toolList={
-                    JSON.stringify(toolLists[server.id]?.connection) ===
-                    JSON.stringify(server.connection)
-                      ? toolLists[server.id]?.state
-                      : undefined
-                  }
-                  server={server}
-                  authentication={authentication[server.id]}
-                  onDiscoverTools={() => void discoverTools(server)}
-                  canDiscoverTools={Boolean(runtime && localMachineId && server.connection)}
-                  onEdit={() => openEditor({ mode: 'edit', entry: server })}
-                  onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
-                  onRemove={() => setPendingRemoval(server)}
-                />
-              </div>
-            ))}
+            {servers.map((server, index) => {
+              const template = officialEntryIds.has(server.id)
+                ? findOfficialMcpTemplate(server.connection)
+                : undefined;
+              const local = template ? localState(server) : undefined;
+              return (
+                <div
+                  key={server.id}
+                  {...stylex.props(surface.line, index > 0 && surface.lineRuled)}
+                >
+                  <McpServerRow
+                    toolList={
+                      JSON.stringify(toolLists[server.id]?.connection) ===
+                      JSON.stringify(server.connection)
+                        ? toolLists[server.id]?.state
+                        : undefined
+                    }
+                    server={server}
+                    authentication={authentication[server.id]}
+                    onDiscoverTools={() => void discoverTools(server)}
+                    canDiscoverTools={Boolean(runtime && localMachineId && server.connection)}
+                    onEdit={() => openEditor({ mode: 'edit', entry: server })}
+                    onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
+                    onRemove={() => setPendingRemoval(server)}
+                    {...(template && local
+                      ? {
+                          official: {
+                            template,
+                            local,
+                            machines: machineStates(server, local),
+                          },
+                        }
+                      : {})}
+                  />
+                </div>
+              );
+            })}
           </div>
-        )}
-      </section>
+        </Tooltip.Provider>
+      )}
 
       <Dialog.Root
         open={editor !== null}
@@ -491,7 +493,7 @@ export function McpSetting() {
         onOpenChangeComplete={onOpenChangeComplete}
       >
         <Dialog.Content
-          width={SETTINGS_EDITOR_DIALOG_WIDTH}
+          width={picker ? MCP_ADD_DIALOG_WIDTH : SETTINGS_EDITOR_DIALOG_WIDTH}
           centerOn={settingsPane}
           xstyle={settingsEditorDialogStyles.panel}
         >
@@ -505,8 +507,23 @@ export function McpSetting() {
                   ? t('settings.mcp.editTitle')
                   : t('settings.mcp.addTitle')}
             </Dialog.Title>
+            {picker ? (
+              <Tabs.Root
+                value={picker}
+                onValueChange={(tab) =>
+                  setEditor((current) =>
+                    current?.mode === 'add' ? { ...current, tab: tab as AddTab } : current
+                  )
+                }
+              >
+                <Tabs.List aria-label={t('settings.mcp.addTitle')}>
+                  <Tabs.Tab value="integrations">{t('settings.mcp.addTabs.integrations')}</Tabs.Tab>
+                  <Tabs.Tab value="custom">{t('settings.mcp.addTabs.custom')}</Tabs.Tab>
+                </Tabs.List>
+              </Tabs.Root>
+            ) : null}
             <Dialog.Description>
-              {shownOfficial ? (
+              {picker === 'integrations' ? null : shownOfficial ? (
                 <>
                   {shownOfficial.description[i18n.language as OfficialMcpLocale] ??
                     shownOfficial.description.en}{' '}
@@ -525,7 +542,16 @@ export function McpSetting() {
               )}
             </Dialog.Description>
           </Dialog.Header>
-          {shownEditor ? (
+          {picker === 'integrations' ? (
+            <div {...stylex.props(styles.gallery)}>
+              <OfficialMcpGallery
+                templates={OFFICIAL_MCP_TEMPLATES}
+                added={cardEntries}
+                onAdd={addFromTemplate}
+                onOpen={(entry) => openEditor({ mode: 'edit', entry })}
+              />
+            </div>
+          ) : shownEditor ? (
             <McpConnectionForm
               key={
                 shownEditor.mode === 'edit'
@@ -648,7 +674,14 @@ export function McpServerRow({
   canDiscoverTools,
   toolList,
   authentication,
+  official,
 }: {
+  /** An entry made from an official template: its logo, local state and machines. */
+  official?: {
+    template: OfficialMcpTemplate;
+    local: OfficialMcpLocalState;
+    machines: OfficialMcpMachineState[];
+  };
   toolList?: McpToolListState;
   authentication?: McpAuthenticationResult;
   onDiscoverTools: () => void;
@@ -658,8 +691,10 @@ export function McpServerRow({
   onToggleDefault: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const defaultLabel = t('settings.mcp.defaultToggle', { name: server.name });
+  const description = describeMcpServer(server, i18n.language);
+  const signIn = official?.template.authentication;
   return (
     <div>
       <div {...stylex.props(catalog.row, surface.pressableLine)}>
@@ -669,32 +704,56 @@ export function McpServerRow({
           aria-label={t('common.edit')}
           {...stylex.props(catalog.rowMain)}
         >
-          <span {...stylex.props(catalog.glyph)}>
-            <McpTransportIcon transport={server.transport} />
-          </span>
+          {official ? (
+            <OfficialMcpIcon template={official.template} size={24} />
+          ) : (
+            <span {...stylex.props(catalog.glyph)}>
+              <McpTransportIcon transport={server.transport} />
+            </span>
+          )}
           <span {...stylex.props(catalog.body)}>
             <span {...stylex.props(catalog.titleLine)}>
               <span {...stylex.props(catalog.name)}>{server.name}</span>
-              <Badge>{MCP_TRANSPORT_LABELS[server.transport]}</Badge>
+              {official ? null : <Badge>{MCP_TRANSPORT_LABELS[server.transport]}</Badge>}
             </span>
-            <span {...stylex.props(catalog.meta)}>
-              <span {...stylex.props(catalog.truncate, catalog.mono)}>
-                {describeMcpConnection(server.connection) ?? '—'}
+            {official ? null : (
+              <span {...stylex.props(catalog.meta)}>
+                <span {...stylex.props(catalog.truncate, catalog.mono)}>
+                  {describeMcpConnection(server.connection) ?? '—'}
+                </span>
               </span>
-            </span>
-            {server.description ? (
+            )}
+            {description ? (
               <span {...stylex.props(catalog.meta, catalog.metaHint)}>
-                <span {...stylex.props(catalog.truncate)}>{server.description}</span>
+                <span {...stylex.props(catalog.truncate)}>{description}</span>
               </span>
             ) : null}
           </span>
         </button>
         <div {...stylex.props(catalog.actions, styles.actions)}>
+          {official ? (
+            <>
+              <MachineStack
+                machines={official.machines}
+                command={
+                  signIn === 'none' || !signIn
+                    ? undefined
+                    : `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${server.id}`
+                }
+              />
+              <LocalAction
+                local={official.local}
+                tokenTemplate={signIn === 'token'}
+                onAuthorize={onEdit}
+                onCheck={onDiscoverTools}
+              />
+            </>
+          ) : null}
           <Button type="button" size="small" variant="ghost" onClick={onEdit}>
             <Settings {...stylex.props(catalog.icon)} />
             {t('settings.mcp.authentication.settings')}
           </Button>
-          {server.connection ? (
+          {server.connection && !official ? (
             <Button
               type="button"
               size="small"

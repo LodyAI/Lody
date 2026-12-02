@@ -1,22 +1,20 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { Monitor, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { Monitor, Plus, RefreshCw } from 'lucide-react';
 import type {
   McpMachineReadinessState,
   OfficialMcpLocale,
   OfficialMcpTemplate,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
-import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { OfficialMcpIcon } from './mcp-official-icons';
 import { settingsMaterial as material } from './material.stylex';
-import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { settingsCatalog as catalog } from './surface';
 
 export type OfficialMcpLocalState =
   | { kind: 'unavailable' }
@@ -36,27 +34,26 @@ export type OfficialMcpMachineState = {
   local?: boolean;
 };
 
-export type OfficialMcpCardModel = {
-  template: OfficialMcpTemplate;
-  entry?: WorkspaceMcpServerMeta;
-  local: OfficialMcpLocalState;
-  machines: OfficialMcpMachineState[];
-};
-
 const MAX_MACHINES = 3;
 
 const styles = stylex.create({
   grid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
-    gap: space[3],
+    gridTemplateColumns: {
+      default: 'repeat(3, minmax(0, 1fr))',
+      '@media (max-width: 760px)': 'repeat(2, minmax(0, 1fr))',
+      '@media (max-width: 520px)': 'minmax(0, 1fr)',
+    },
+    gap: space[2],
   },
   card: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
-    padding: space[3],
-    marginInline: 0,
+    gap: space[1.5],
+    paddingBlock: space[2],
+    paddingInline: space[3],
+    borderRadius: '10px',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
   },
   head: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   identity: { display: 'flex', flexDirection: 'column', gap: '1px', flexGrow: 1, minWidth: 0 },
@@ -69,23 +66,6 @@ const styles = stylex.create({
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
-  },
-  footer: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1],
-    marginTop: 'auto',
-    minHeight: '28px',
-  },
-  spacer: { flexGrow: 1 },
-  defaultLabel: {
-    display: 'flex',
-    flexShrink: 0,
-    alignItems: 'center',
-    gap: space[1.5],
-    fontSize: uiText.footnoteSize,
-    color: colors.tertiaryLabel,
-    cursor: 'pointer',
   },
   machines: { display: 'flex', alignItems: 'center', gap: '2px' },
   machine: {
@@ -126,149 +106,72 @@ const styles = stylex.create({
   tipHint: { opacity: 0.75 },
 });
 
-export function OfficialMcpCatalog({
-  cards,
+/**
+ * The official services as compact cards for the add dialog. A service already
+ * in the workspace offers its editor instead of a second copy.
+ */
+export function OfficialMcpGallery({
+  templates,
+  added,
   onAdd,
-  onConfigure,
-  onAuthorize,
-  onCheck,
-  onToggleDefault,
-  onRemove,
+  onOpen,
 }: {
-  cards: OfficialMcpCardModel[];
+  templates: readonly OfficialMcpTemplate[];
+  /** The workspace entry made from each template, by template id. */
+  added: ReadonlyMap<string, WorkspaceMcpServerMeta>;
   onAdd: (template: OfficialMcpTemplate) => void;
-  onConfigure: (entry: WorkspaceMcpServerMeta) => void;
-  onAuthorize: (entry: WorkspaceMcpServerMeta) => void;
-  onCheck: (entry: WorkspaceMcpServerMeta) => void;
-  onToggleDefault: (entry: WorkspaceMcpServerMeta, enabled: boolean) => void;
-  onRemove: (entry: WorkspaceMcpServerMeta) => void;
-}) {
-  return (
-    <Tooltip.Provider delay={200}>
-      <div {...stylex.props(styles.grid)} data-testid="mcp-official-catalog">
-        {cards.map((card) => (
-          <OfficialMcpCard
-            key={card.template.id}
-            card={card}
-            onAdd={() => onAdd(card.template)}
-            onConfigure={() => card.entry && onConfigure(card.entry)}
-            onAuthorize={() => card.entry && onAuthorize(card.entry)}
-            onCheck={() => card.entry && onCheck(card.entry)}
-            onToggleDefault={(enabled) => card.entry && onToggleDefault(card.entry, enabled)}
-            onRemove={() => card.entry && onRemove(card.entry)}
-          />
-        ))}
-      </div>
-    </Tooltip.Provider>
-  );
-}
-
-export function OfficialMcpCard({
-  card,
-  onAdd,
-  onConfigure,
-  onAuthorize,
-  onCheck,
-  onToggleDefault,
-  onRemove,
-}: {
-  card: OfficialMcpCardModel;
-  onAdd: () => void;
-  onConfigure: () => void;
-  onAuthorize: () => void;
-  onCheck: () => void;
-  onToggleDefault: (enabled: boolean) => void;
-  onRemove: () => void;
+  onOpen: (entry: WorkspaceMcpServerMeta) => void;
 }) {
   const { t, i18n } = useTranslation();
-  const { template, entry, local, machines } = card;
-  const description =
-    template.description[i18n.language as OfficialMcpLocale] ?? template.description.en;
-
   return (
-    <article
-      {...stylex.props(surface.card, styles.card)}
-      data-testid={`mcp-official-${template.id}`}
-      data-added={entry ? 'true' : 'false'}
-    >
-      <div {...stylex.props(styles.head)}>
-        <OfficialMcpIcon template={template} />
-        <div {...stylex.props(styles.identity)}>
-          <span {...stylex.props(catalog.titleLine)}>
-            <span {...stylex.props(catalog.name)}>{entry?.name ?? template.name}</span>
-            {template.authentication === 'none' ? null : (
-              <Badge>{t(`settings.mcp.official.auth.${template.authentication}`)}</Badge>
-            )}
-          </span>
-          <span {...stylex.props(styles.publisher)}>{template.publisher}</span>
-        </div>
-        {entry ? (
-          <label
-            {...stylex.props(styles.defaultLabel)}
-            title={t('settings.mcp.form.defaultEnabledHint')}
+    <div {...stylex.props(styles.grid)} data-testid="mcp-official-catalog">
+      {templates.map((template) => {
+        const entry = added.get(template.id);
+        return (
+          <article
+            key={template.id}
+            {...stylex.props(styles.card)}
+            data-testid={`mcp-official-${template.id}`}
+            data-added={entry ? 'true' : 'false'}
           >
-            {t('settings.mcp.default')}
-            <Switch
-              checked={entry.enabledByDefault === true}
-              aria-label={t('settings.mcp.defaultToggle', { name: entry.name })}
-              onCheckedChange={onToggleDefault}
-            />
-          </label>
-        ) : (
-          <Button type="button" size="small" variant="secondary" onClick={onAdd}>
-            <Plus {...stylex.props(catalog.icon)} />
-            {t('settings.mcp.official.add')}
-          </Button>
-        )}
-      </div>
-      <p {...stylex.props(styles.description)}>{description}</p>
-
-      {entry ? (
-        <div {...stylex.props(styles.footer)}>
-          <MachineStack
-            machines={machines}
-            command={
-              template.authentication === 'none'
-                ? undefined
-                : `lody mcp auth ${template.authentication === 'token' ? 'token' : 'login'} ${entry.id}`
-            }
-          />
-          <span {...stylex.props(styles.spacer)} />
-          <LocalAction
-            local={local}
-            tokenTemplate={template.authentication === 'token'}
-            onAuthorize={onAuthorize}
-            onCheck={onCheck}
-          />
-          <Button
-            type="button"
-            size="small"
-            variant="ghost"
-            icon
-            aria-label={t('settings.mcp.authentication.settings')}
-            onClick={onConfigure}
-          >
-            <Settings {...stylex.props(catalog.icon)} />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            aria-label={t('common.remove')}
-            size="small"
-            icon
-            tone="destructive"
-            onClick={onRemove}
-          >
-            <Trash2 {...stylex.props(catalog.icon)} />
-          </Button>
-        </div>
-      ) : null}
-    </article>
+            <div {...stylex.props(styles.head)}>
+              <OfficialMcpIcon template={template} size={28} />
+              <div {...stylex.props(styles.identity)}>
+                <span {...stylex.props(catalog.name)}>{template.name}</span>
+                {template.authentication === 'none' ? null : (
+                  <span {...stylex.props(styles.publisher)}>
+                    {t(`settings.mcp.official.auth.${template.authentication}`)}
+                  </span>
+                )}
+              </div>
+              {entry ? (
+                <Button type="button" size="small" variant="ghost" onClick={() => onOpen(entry)}>
+                  {t('settings.mcp.official.added')}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="small"
+                  variant="secondary"
+                  onClick={() => onAdd(template)}
+                >
+                  <Plus {...stylex.props(catalog.icon)} />
+                  {t('settings.mcp.official.add')}
+                </Button>
+              )}
+            </div>
+            <p {...stylex.props(styles.description)}>
+              {template.description[i18n.language as OfficialMcpLocale] ?? template.description.en}
+            </p>
+          </article>
+        );
+      })}
+    </div>
   );
 }
 
 /** The viewer's machines side by side; each names itself and its state on hover or focus. */
-function MachineStack({
+export function MachineStack({
   machines,
   command,
 }: {
@@ -380,7 +283,7 @@ function MachineTip({ machine, command }: { machine: OfficialMcpMachineState; co
 }
 
 /** One short word or one action for this machine: what the user would do next. */
-function LocalAction({
+export function LocalAction({
   local,
   tokenTemplate,
   onAuthorize,
