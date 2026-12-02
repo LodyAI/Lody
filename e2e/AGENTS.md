@@ -16,6 +16,10 @@ also applies.
   random TCP port on POSIX or unique named pipe on Windows must travel together
   to Electron and all CLI descendants. Never kill or attach to a user's
   existing Lody process.
+- The scenario artifact directory is keyed by stable id, so every retry and
+  every local run shares it. Name a fixture event log or control file there only
+  through `freshScenarioFile`, which removes the previous attempt's copy;
+  otherwise a retry reads stale ACP events and reports a misleading failure.
 - Unpackaged smoke sets the existing dev-only plaintext-auth storage flag in
   that disposable profile to avoid shared macOS Keychain approval dialogs.
   These runs do not establish native Keychain acceptance or packaged auth behavior.
