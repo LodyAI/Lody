@@ -25,7 +25,7 @@ Translation: current
 ## 决定
 
 - Darwin 产品覆盖（含 iroh 原生模块）在 `macos-product-tests.yml` 中每天对最新 main 跑一次，比 Nightly 门禁早 8 小时。PR 和 main 推送都不再启动 macOS 任务。约束规则见 [workflow security](../../../../.github/workflow-security.md#darwin-coverage)。
-- `release-runner-retry.yml` 只在失败的任务全部没分到 runner、一步没跑时，重跑失败的发布运行，最多到第 3 次尝试。
+- `release-runner-retry.yml` 只在失败的任务要么没分到 runner、一步没跑，要么是 Stable 发布任务且唯一失败的步骤是在等同一次运行的门禁时，重跑失败的发布运行，最多到第 3 次尝试。
 - 自托管 iOS smoke 只在 App 启动前失败时，在同一任务内再跑一次。重试后通过会往飞书发夹具提醒，夹具不稳仍然可见，而不是被悄悄吸收。
 - 门禁每次运行只解析一次私有测试脚本的提交；所有门禁任务、Tonbo 机器和重跑都用它。Nightly 的 `mode=gate-only` 配合 `harness_ref` 可以在不发布的情况下试跑未合入的夹具分支。
 - Nightly 打 tag 因缺少 `workflows` 权限被拒时，以警告结束：tag 只用于让定时运行跳过未变化的 main，而被拒本身说明 main 已经变了。

@@ -25,7 +25,7 @@ Every main push started three macOS jobs (`macos-product-tests` on `macos-15` an
 ## Decision
 
 - Darwin product coverage, including the iroh native module, runs once a day on the latest main in `macos-product-tests.yml`, eight hours before the Nightly gate. Neither pull requests nor main pushes start macOS jobs. The binding rule is in [workflow security](../../../../.github/workflow-security.md#darwin-coverage).
-- `release-runner-retry.yml` reruns a failed release run, up to attempt 3, only when every failed job never reached a runner and ran no step.
+- `release-runner-retry.yml` reruns a failed release run, up to attempt 3, only when every failed job either never reached a runner and ran no step, or is a Stable publisher whose only failed step waited for that gate.
 - The self-host iOS smoke runs once more in its job only when it failed before the app launched. A pass after that retry posts a fixture notice to Feishu, so fixture instability stays visible instead of being absorbed.
 - The gate resolves the private harness commit once per run; all gate jobs, the Tonbo machine and reruns use it. Nightly `mode=gate-only` with `harness_ref` tries an unmerged fixture branch without publishing.
 - A Nightly tag refused for lack of the `workflows` permission ends the run with a warning: the tag only lets a scheduled run skip an unchanged main, and the refusal implies main changed.
