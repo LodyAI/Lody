@@ -909,6 +909,19 @@ pre {
     background: hsl(var(--primary) / 0.25);
   }
 
+  /* Links in the Today node being edited (`today/editor/link-highlights.ts`), drawn like
+     static rows' links (`today-links-view.tsx`): the product palette's secondary and
+     tertiary labels. */
+  ::highlight(today-link) {
+    color: hsl(var(--muted-foreground));
+    text-decoration-line: underline;
+    text-decoration-color: color-mix(
+      in oklab,
+      hsl(var(--muted-foreground)),
+      hsl(var(--background)) 30%
+    );
+  }
+
   body.native-mobile-shell,
   body.native-mobile-shell * {
     -webkit-touch-callout: none;

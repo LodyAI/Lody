@@ -7154,6 +7154,8 @@
   "today.nav": "Today",
   "today.title": "Today",
   "today.empty": "Write something…",
+  "today.embed.x": "Post on X",
+  "today.embed.youtube": "YouTube video",
   "today.expand": "Expand",
   "today.collapse": "Collapse",
   "today.memberTitle": "{{name}}’s Today",

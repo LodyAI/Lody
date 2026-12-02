@@ -7126,6 +7126,8 @@
   "today.nav": "Сегодня",
   "today.title": "Сегодня",
   "today.empty": "Напишите что-нибудь…",
+  "today.embed.x": "Пост в X",
+  "today.embed.youtube": "Видео YouTube",
   "today.expand": "Развернуть",
   "today.collapse": "Свернуть",
   "today.memberTitle": "«Сегодня» · {{name}}",
