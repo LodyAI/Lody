@@ -110,7 +110,7 @@ export type ReplicaCore = {
   ): Promise<void>;
   ensureBackfilledToStart(local: OpenedLocalReplica): Promise<void>;
   readTurnById(turnId: string): Promise<SessionTurnRead>;
-  report(next: RoostCloudSyncState, failure?: unknown): void;
+  report(next: RoostCloudSyncState): void;
   latchRefusal(error: RoostCloudHistoryRequestError): void;
   onFollowerRefused(httpStatus: number): RoostCloudHistoryRequestError;
   notifyLocalChange(change: Parameters<SessionDataChangeListener>[0]): void;
@@ -205,23 +205,17 @@ export function createLeaderOperations(core: ReplicaCore) {
       core.writeBlockedError = new RoostCloudHistoryRequestError(httpStatus ?? 403);
       if (health.ready && health.online) {
         core.hasAuthorizedWindow = true;
-        core.report(
-          {
-            phase: 'ready',
-            writeBlocked: true,
-            ...(httpStatus !== undefined ? { httpStatus } : {}),
-          },
-          undefined
-        );
+        core.report({
+          phase: 'ready',
+          writeBlocked: true,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        });
       } else {
-        core.report(
-          {
-            phase: 'retrying',
-            writeBlocked: true,
-            ...(httpStatus !== undefined ? { httpStatus } : {}),
-          },
-          new RoostCloudHistoryTransportError()
-        );
+        core.report({
+          phase: 'retrying',
+          writeBlocked: true,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        });
       }
       return;
     }
@@ -237,18 +231,15 @@ export function createLeaderOperations(core: ReplicaCore) {
         core.writeBlockedError = undefined;
       }
       core.hasAuthorizedWindow = true;
-      core.report(
-        {
-          phase: health.writeBlocked || health.pendingLocalCount === 0 ? 'ready' : 'syncing',
-          ...(health.writeBlocked
-            ? {
-                writeBlocked: true,
-                ...(core.writeBlockedError ? { httpStatus: core.writeBlockedError.status } : {}),
-              }
-            : {}),
-        },
-        undefined
-      );
+      core.report({
+        phase: health.writeBlocked || health.pendingLocalCount === 0 ? 'ready' : 'syncing',
+        ...(health.writeBlocked
+          ? {
+              writeBlocked: true,
+              ...(core.writeBlockedError ? { httpStatus: core.writeBlockedError.status } : {}),
+            }
+          : {}),
+      });
       return;
     }
     if (
@@ -258,11 +249,11 @@ export function createLeaderOperations(core: ReplicaCore) {
       (health.status === 'reconnecting' && err !== undefined) ||
       (!health.ready && err !== undefined)
     ) {
-      const { retryStatus, failure } = toRetryFailure(httpStatus);
-      core.report(
-        { phase: 'retrying', ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}) },
-        failure
-      );
+      const { retryStatus } = toRetryFailure(httpStatus);
+      core.report({
+        phase: 'retrying',
+        ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+      });
       return;
     }
     if (core.status.phase !== 'retrying') core.report({ phase: 'syncing' });
@@ -287,10 +278,11 @@ export function createLeaderOperations(core: ReplicaCore) {
     mapHealthToSyncState(health);
     if (!core.status.writeBlocked && !core.refusedError) {
       const readable = health.ready && health.online;
-      core.report(
-        { phase: readable ? 'ready' : 'retrying', writeBlocked: true, httpStatus: blocked.status },
-        readable ? undefined : new RoostCloudHistoryTransportError()
-      );
+      core.report({
+        phase: readable ? 'ready' : 'retrying',
+        writeBlocked: true,
+        httpStatus: blocked.status,
+      });
     }
     core.channel.broadcastSyncStatus(core.status, health.ready);
     return blocked;
@@ -872,8 +864,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       core.report(
         writeBlockedStatus !== undefined
           ? { phase: 'ready', writeBlocked: true, httpStatus: writeBlockedStatus }
-          : { phase: 'ready' },
-        undefined
+          : { phase: 'ready' }
       );
     }
     if (core.status.phase !== 'retrying') {
@@ -914,14 +905,11 @@ export function createLeaderOperations(core: ReplicaCore) {
         }
         const retryFailure = new RoostCloudHistoryTransportError();
         const { retryStatus } = toRetryFailure(st);
-        core.report(
-          {
-            phase: 'retrying',
-            writeBlocked: true,
-            ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
-          },
-          retryFailure
-        );
+        core.report({
+          phase: 'retrying',
+          writeBlocked: true,
+          ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+        });
         throw retryFailure;
       }
       if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
@@ -932,7 +920,7 @@ export function createLeaderOperations(core: ReplicaCore) {
         throw refusal;
       }
       if (classified instanceof RoostCloudHistoryRequestError) {
-        core.report({ phase: 'retrying', httpStatus: classified.status }, classified);
+        core.report({ phase: 'retrying', httpStatus: classified.status });
       }
       throw classified;
     }
