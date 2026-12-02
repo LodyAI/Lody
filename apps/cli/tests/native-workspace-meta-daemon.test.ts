@@ -1,3 +1,4 @@
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +17,12 @@ import {
 } from '@lody/shared';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import {
+  attachNativeEncryptedWorkspace,
+  nativeLocalIdentities,
+} from '@lody/shared/node/native-encrypted-workspace';
+import { LoroRepo, type JsonObject } from 'loro-repo';
+import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
+import {
   connectNativeRepo,
   importLegacyRoom,
   isLegacyRoomPublished,
@@ -32,6 +39,11 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import {
+  openNativeWorkspaceMeta,
+  usesNativeWorkspaceMetaFor,
+  writeBackNativeWorkspaceMeta,
+} from '../src/lib/loro/native-workspace-meta';
 import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
 import { getLoroRepoSqliteDbPath } from '../src/lib/loro/sqlite-repo-store';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
@@ -508,6 +520,136 @@ describe('native Workspace Meta in the CLI daemon', () => {
     } finally {
       await copy.close();
       await daemon.close();
+    }
+  });
+
+  it('an encrypted workspace keeps its legacy replica on the native engine and writes the backlog back when switched off', async () => {
+    process.env.LODY_PLATFORM = 'cloud';
+    const ws = 'ws-e2ee-upgrade';
+    const sessionDoc = getSessionRoomId('legacy-session' as SessionId);
+    const dataDir = nativeRepoDataDir('cloud');
+    const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
+    const dbPath = path.join(storeDir, 'repo.sqlite3');
+    /** Each phase opens the replica as its process would; destroying a repo closes its store. */
+    const openStore = () => new SqliteRepoStore({ path: dbPath });
+    const appendTurn = async (repo: LoroRepo<JsonObject>, id: string) => {
+      const { doc } = await repo.openPersistedDoc(sessionDoc);
+      createHistoryWriter(doc).append({
+        id,
+        role: 'user',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: id }],
+        fileDiff: [],
+      } as SessionHistory);
+      await repo.persistDocNow(sessionDoc, doc);
+    };
+    const turns = async (repo: LoroRepo<JsonObject>) =>
+      (await repo.openDetachedDoc(sessionDoc))
+        .getList('history')
+        .toJSON()
+        .map((turn: { id: string }) => turn.id);
+    const legacyRepo = (store: SqliteRepoStore) =>
+      LoroRepo.create<JsonObject>({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
+
+    // The released version left a session in this machine's replica (it never
+    // reached the content bucket: the remote here is unreachable throughout).
+    const released = await legacyRepo(openStore());
+    await released.upsertDocMeta(sessionDoc, { title: 'legacy' });
+    await appendTurn(released, 'legacy-turn');
+    await released.flush();
+    await released.destroy();
+
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
+    const { client } = await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir,
+    });
+    const genesis = new Uint8Array(32).fill(0x42);
+    const seed = new Uint8Array(32).fill(0x11);
+    const signer = new Uint8Array(
+      createPublicKey(
+        createPrivateKey({
+          key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+          format: 'der',
+          type: 'pkcs8',
+        })
+      )
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-32)
+    );
+    let attached: { close(): void } | undefined;
+    const encrypted = {
+      attachNativeEngine: async () => {
+        let wipe = false;
+        attached = await attachNativeEncryptedWorkspace({
+          client,
+          workspaceId: ws,
+          genesisHash: Buffer.from(genesis).toString('hex'),
+          writer: 'machine-test',
+          contentToken: async () => ({
+            token: 'token',
+            bucketId: 'lody-e2ee-test',
+            gatewayBaseUrl: 'http://127.0.0.1:9',
+            expiresIn: 480,
+          }),
+          syncKeyring: async () => {
+            await client.keyringConfigure(ws, genesis);
+            await client.keyringAdmit(ws, [signer]);
+            await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
+            await client.keyringSetSigner(ws, 'machine-test', seed);
+            await client.keyringSetSealEpoch(ws, 0);
+            return { mayWrite: true };
+          },
+          pendingWipe: {
+            read: async () => wipe,
+            write: async () => void (wipe = true),
+            clear: async () => void (wipe = false),
+          },
+          identities: nativeLocalIdentities(dataDir, ws),
+          scheduleRetry: () => () => {},
+        });
+      },
+    };
+
+    // Native on: the session is listed and readable, and a new turn is written.
+    const nativeStore = openStore();
+    const native = await openNativeWorkspaceMeta(
+      ws,
+      nativeStore.storage,
+      dbPath,
+      logger(),
+      encrypted
+    );
+    const onNative = await LoroRepo.createWithExternalMetadata<JsonObject>(
+      {
+        storageAdapter: nativeStore.storage,
+        externalFlockDocs: native.flockDocs,
+        externalDocs: native.docs,
+      },
+      native.meta
+    );
+    try {
+      expect((await onNative.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
+      expect(await turns(onNative)).toEqual(['legacy-turn']);
+      await appendTurn(onNative, 'native-turn');
+    } finally {
+      await onNative.destroy();
+      await native.meta.close();
+      attached?.close();
+    }
+
+    // Switched off with that turn never uploaded: the workspace runs legacy and the
+    // replica holds every write.
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '0';
+    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+    const backStore = openStore();
+    const back = await legacyRepo(backStore);
+    try {
+      await writeBackNativeWorkspaceMeta(ws, back, backStore.storage, dbPath, logger(), true);
+      expect((await back.getDocMeta(sessionDoc))?.meta.title).toBe('legacy');
+      expect(await turns(back)).toEqual(['legacy-turn', 'native-turn']);
+    } finally {
+      await back.destroy();
     }
   });
 });

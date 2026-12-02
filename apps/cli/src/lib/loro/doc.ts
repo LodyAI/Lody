@@ -1408,13 +1408,14 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
-      if (!externalMeta && !options.encryptedWorkspace)
+      if (!externalMeta)
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,
           cliSqliteRepoStore.storageAdapter,
           cliSqliteRepoStore.dbPath,
-          logger
+          logger,
+          !!options.encryptedWorkspace
         ).catch((error: unknown) => {
           recordNativeEvent('writeBackFailure');
           logger.warn(

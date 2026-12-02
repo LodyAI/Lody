@@ -424,13 +424,17 @@ clear before opening its legacy replica. Missing engine storage or a write-back
 error retains the marker and refuses the stale workspace, so the next start can
 retry.
 
-An encrypted workspace is not written back: its legacy store re-syncs from the
-cloud. What the cloud lacks is the engine's outbox. Neither the daemon nor main
-can upload another process's rows, because only the connection that installed a
-writer's key may seal for it, so switching off does not take effect while the
-namespace still holds rows not yet uploaded (`nativeEncryptedPendingUpload`). That
-process keeps the workspace native, logs why, and uploads; a later start honors
-the switch. Nothing is started where the engine was never used.
+An encrypted workspace switched off runs legacy at once. If its namespace still
+holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
+its replica (the marker file), the daemon writes the engine's state back into
+its legacy replica: Meta and owned Flocks merge by clock, and a document is
+written only when the engine holds operations the replica lacks. The legacy
+client then uploads them. The rows also stay in the namespace, so a later start
+repeats the check without growing the replica. The start-up log names the
+backlog per remote (counts, health, last error with URL queries removed, and
+blocked rooms as a hash of their id). Limit: the backlog may hold rows the
+desktop's writer wrote, which the daemon's legacy client then uploads under the
+machine's signature. Nothing is started where the engine was never used.
 
 ## Encrypted workspaces
 
@@ -593,11 +597,13 @@ priority. That only matters when two different members share one host and one is
 downgraded: the personal device and machine identity of one installation
 normally belong to the same member and change role together.
 
-Limits: an encrypted namespace does not import the legacy local store. It
-bootstraps from the cloud, because re-uploading imported state would sign
-other authors' ops as this device. Content tokens are per remote, not per writer;
-the gateway checks only the token's scope today, and per-writer tokens become an
-SDK gap if the host ever enforces submitter = signer.
+Limits: the daemon imports its legacy encrypted replica as synced state (the
+renderer's is refused in main). What the replica never uploaded is then visible
+on this installation but is not uploaded by the engine, because re-uploading
+imported state would sign other authors' ops as this device; switching the
+engine off writes it back, and the legacy client uploads it. Content tokens are
+per remote, not per writer; the gateway checks only the token's scope today, and
+per-writer tokens become an SDK gap if the host ever enforces submitter = signer.
 
 ## Slices and budgets
 
