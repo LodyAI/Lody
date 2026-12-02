@@ -11,6 +11,11 @@ on:
         description: GitHub Environment providing optional read-only private self-host E2E credentials
         required: true
         type: string
+      harness-ref:
+        description: Branch, tag or full SHA of the private self-host E2E harness to test with
+        required: false
+        default: main
+        type: string
     outputs:
       preempted:
         description: True when a lower-priority Tonbo gate run was preempted by a Stable release
@@ -20,6 +25,34 @@ permissions:
   contents: read
 
 jobs:
+  # Resolves the private harness once, so every job and every rerun of this run tests
+  # the candidate with the same fixtures.
+  harness:
+    name: Resolve self-host E2E harness
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.target-environment }}
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Checkout self-host E2E harness (read-only deploy key)
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: loro-dev/lody
+          ref: ${{ inputs.harness-ref }}
+          path: .selfhost-e2e
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Record harness commit
+        id: resolve
+        if: vars.SELFHOST_E2E_ENABLED == 'true'
+        shell: bash
+        run: echo "sha=$(git -C .selfhost-e2e rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   oss-e2e:
     name: OSS desktop E2E (shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
@@ -188,6 +221,7 @@ jobs:
   mobile-ios-smoke:
     name: Mobile iOS Simulator startup smoke
     needs:
+      - harness
       - mobile-smoke-web
       - selfhost-mobile-smoke-web
     runs-on: xcode-27
@@ -315,7 +349,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: loro-dev/lody
-          ref: main
+          ref: ${{ needs.harness.outputs.sha }}
           path: .selfhost-e2e
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
@@ -338,26 +372,42 @@ jobs:
         run: |
           set -euo pipefail
           OSS_WORKTREE="$(pwd)"
+          run_suite() {
+            (
+              set -euo pipefail
+              rm -rf "${SELFHOST_DIR}/lody-oss"
+              git clone --no-checkout "${OSS_WORKTREE}" "${SELFHOST_DIR}/lody-oss"
+              git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
+              git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
+              cd "${SELFHOST_DIR}"
+              node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}"
+              corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
+              corepack pnpm verify:release -- --only mobile-ios-smoke
+            ) >"${SELFHOST_LOG}" 2>&1
+          }
           set +e
-          (
-            set -euo pipefail
-            rm -rf "${SELFHOST_DIR}/lody-oss"
-            git clone --no-checkout "${OSS_WORKTREE}" "${SELFHOST_DIR}/lody-oss"
-            git -C "${SELFHOST_DIR}/lody-oss" checkout --detach "${CANDIDATE_SHA}"
-            git -C "${SELFHOST_DIR}/lody-oss" submodule update --init --depth 1 -- packages
-            cd "${SELFHOST_DIR}"
-            node "${OSS_WORKTREE}/.github/scripts/selfhost-pnpm-install.mjs" "${SELFHOST_DIR}"
-            corepack pnpm --filter acp-extension-core --filter acp-extension-dsh build
-            corepack pnpm verify:release -- --only mobile-ios-smoke
-          ) >"${SELFHOST_LOG}" 2>&1
+          run_suite
           EXIT_CODE=$?
           set -e
+          # A failure before the app launches is fixture setup, not a verdict on the
+          # candidate: run the suite once more and report the retry.
+          if [[ "${EXIT_CODE}" -ne 0 ]] &&
+            SETUP_PHASE="$(node .github/scripts/selfhost-e2e-report.mjs --retryable-setup-phase "${SELFHOST_LOG}")"; then
+            echo "[selfhost-e2e] fixture-retry phase=${SETUP_PHASE}"
+            export SELFHOST_FIXTURE_RETRY_PHASE="${SETUP_PHASE}"
+            export SELFHOST_FIRST_ATTEMPT_LOG="${SELFHOST_LOG}.first"
+            mv "${SELFHOST_LOG}" "${SELFHOST_FIRST_ATTEMPT_LOG}"
+            set +e
+            run_suite
+            EXIT_CODE=$?
+            set -e
+          fi
           node .github/scripts/selfhost-e2e-report.mjs "${SELFHOST_DIR}" "${EXIT_CODE}" "${SELFHOST_LOG}"
 
       - name: Cleanup iOS smoke artifacts and self-host checkout
         if: always()
         shell: bash
-        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web-archive" "${{ runner.temp }}/ios-derived-data"
+        run: rm -rf "${{ github.workspace }}/.selfhost-e2e" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log" "${{ runner.temp }}/selfhost-mobile-ios-smoke.log.first" "${{ runner.temp }}/selfhost-mobile-web" "${{ runner.temp }}/selfhost-mobile-web-archive" "${{ runner.temp }}/ios-derived-data"
 
   mobile-android-smoke:
     name: Mobile Android Emulator startup smoke
@@ -456,6 +506,7 @@ jobs:
 
   selfhost-tonbo-gate:
     name: Self-host E2EE & Cloud E2E (Tonbo)
+    needs: harness
     if: vars.TONBO_SELFHOST_E2E_ENABLED == 'true'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
@@ -482,6 +533,7 @@ jobs:
           TONBO_SLOT_WAIT_SECONDS: '1800'
           TONBO_EXEC_TIMEOUT_SECONDS: '3600'
           CANDIDATE_SHA: ${{ inputs.source-sha }}
+          HARNESS_SHA: ${{ needs.harness.outputs.sha }}
           SELFHOST_MODE: all
           LODY_E2E_RETRY: '1'
           FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
@@ -490,6 +542,7 @@ jobs:
 
   selfhost-cloud:
     name: Self-host Cloud Electron E2E
+    needs: harness
     if: vars.TONBO_SELFHOST_E2E_ENABLED != 'true'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
@@ -545,7 +598,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: loro-dev/lody
-          ref: main
+          ref: ${{ needs.harness.outputs.sha }}
           path: .selfhost-e2e
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
@@ -589,6 +642,7 @@ jobs:
 
   selfhost-e2e:
     name: Self-host E2EE & sync E2E (shard ${{ matrix.shard }}/3)
+    needs: harness
     if: vars.TONBO_SELFHOST_E2E_ENABLED != 'true'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
@@ -648,7 +702,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: loro-dev/lody
-          ref: main
+          ref: ${{ needs.harness.outputs.sha }}
           path: .selfhost-e2e
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
@@ -692,6 +746,7 @@ jobs:
 
   selfhost-mobile-smoke-web:
     name: Self-host Mobile iOS smoke web bundle
+    needs: harness
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
     timeout-minutes: 20
@@ -722,7 +777,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: loro-dev/lody
-          ref: main
+          ref: ${{ needs.harness.outputs.sha }}
           path: .selfhost-e2e
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false

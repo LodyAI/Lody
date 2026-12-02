@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import {
   formatPublicStatusLine,
   readLogTail,
   readNativeStartupLogTail,
+  readRetryableMobileIosSetupPhase,
 } from './selfhost-e2e-report.mjs';
 
 await test('public status line exposes only suite statuses and never private paths or reasons', () => {
@@ -123,6 +124,64 @@ await test('readLogTail extracts ANSI-stripped trailing lines for private Feishu
       `[local-stack] Native startup failed; see ${harnessLog}`
     );
     assert.equal(startupTail, 'attachment-worker exit code=1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('only iOS failures before the app launches are retryable fixture setup failures', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-report-'));
+  try {
+    const logPath = join(dir, 'private.log');
+    const write = (...lines) => writeFileSync(logPath, lines.join('\n'), 'utf8');
+    // A dependency download failing before the harness logs anything.
+    write('ERR_PNPM_FETCH_618 https://release-assets.example/private.tgz');
+    assert.equal(readRetryableMobileIosSetupPhase(logPath), 'prepare-run');
+    write(
+      '[mobile-ios-auth-smoke] Ensuring selfhost stack (instance=internal)...',
+      '[mobile-ios-auth-smoke] Booting simulator 1234 and installing run CA...',
+      '[mobile-ios-auth-smoke] FAIL: Error: simctl boot exited with code 149'
+    );
+    assert.equal(readRetryableMobileIosSetupPhase(logPath), 'prepare-simulator');
+    write(
+      '[mobile-ios-auth-smoke] Launching ai.lody.mobile on simulator...',
+      '[mobile-ios-auth-smoke] FAIL: Error: Seeded authenticated session was not accepted'
+    );
+    assert.equal(readRetryableMobileIosSetupPhase(logPath), null);
+    assert.equal(readRetryableMobileIosSetupPhase(join(dir, 'missing.log')), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('a suite that passes after a fixture retry says so publicly without private detail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-report-'));
+  try {
+    const summaryDir = join(dir, 'local-stack', '.state', 'verify-release', 'run-2');
+    mkdirSync(summaryDir, { recursive: true });
+    writeFileSync(
+      join(summaryDir, 'summary.json'),
+      JSON.stringify({ status: 'passed', suites: { 'mobile-ios-smoke': { status: 'passed' } } })
+    );
+    const reporterPath = fileURLToPath(new URL('./selfhost-e2e-report.mjs', import.meta.url));
+    const run = (phase) =>
+      spawnSync(process.execPath, [reporterPath, dir, '0', join(dir, 'second.log')], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          FEISHU_ALERT_WEBHOOK_URL: '',
+          SELFHOST_SUITE_LABEL: 'selfhost-mobile-ios-smoke',
+          SELFHOST_FIXTURE_RETRY_PHASE: phase,
+        },
+      });
+    const retried = run('start-selfhost');
+    assert.equal(retried.status, 0);
+    assert.deepEqual(retried.stdout.trim().split('\n'), [
+      '[selfhost-e2e] status=passed exitCode=0 suites=mobile-ios-smoke:passed',
+      '[selfhost-e2e] fixture-retry phase=start-selfhost outcome=passed',
+    ]);
+    // The phase is echoed publicly, so only known phase names are accepted.
+    assert.doesNotMatch(run('/private/path').stdout, /fixture-retry|private/u);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

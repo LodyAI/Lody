@@ -44,6 +44,15 @@ test('buildProcessRequest validates SHA, mode, and tier and targets bootstrapper
   assert.equal(body.timeout_seconds, 3600);
   assert.equal(body.env.SELFHOST_MODE, 'all');
   assert.equal(body.env.LODY_E2E_RETRY, '1');
+  assert.equal('HARNESS_SHA' in body.env, false);
+
+  // The machine checks out exactly the harness commit the rest of the run uses.
+  const pinned = buildProcessRequest({ candidateSha: 'a'.repeat(40), harnessSha: 'b'.repeat(40) });
+  assert.equal(pinned.env.HARNESS_SHA, 'b'.repeat(40));
+  assert.throws(
+    () => buildProcessRequest({ candidateSha: 'a'.repeat(40), harnessSha: 'main; rm -rf /' }),
+    /HARNESS_SHA/
+  );
 });
 
 test('runTonboSelfhostE2e starts process, streams sanitized output, and returns exit status', async () => {

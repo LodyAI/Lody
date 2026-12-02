@@ -36,9 +36,11 @@ flowchart TD
   I --> T
 ```
 
-`nightly-cloud.yml` runs at 18:00 UTC. Scheduled runs skip when the latest
+`nightly-cloud.yml` runs at 02:00 UTC. Scheduled runs skip when the latest
 `nightly-*` version tag already points to the admitted main SHA; manual main runs
-may try the same source again. Candidate timestamps come from the original Actions
+may try the same source again. When main changes workflow files during a run,
+Actions' token cannot create the tag; the published run then ends with a warning
+instead of a failure, because the changed main is a new candidate anyway. Candidate timestamps come from the original Actions
 run creation time. A retry requires its original immutable candidate artifact.
 `_nightly-version.json`, immutable build artifacts, installer checks, and the feed
 transaction journal retain the existing recovery behavior.
@@ -52,6 +54,17 @@ runner. Stable keeps the historical `validate-app-redirects` job id, now expande
 into those matrix jobs. Recovery requires complete, terminal validation results,
 at least one failed lane, and untouched publishers. Private website redirect
 validation stays with private deployment.
+
+Both workflows run `release-e2e-gate.yml`. Its `harness` job resolves the private
+self-host harness once and every gate job, the Tonbo machine and every rerun of the
+run test with that commit. A Nightly dispatch with `mode=gate-only` runs validation
+and the gate without publishing, under its own concurrency group; `harness_ref`
+selects an unmerged private harness branch so fixture changes are tried before
+they reach every channel. The self-host iOS smoke runs once more, inside its job,
+only when it failed before the app launched (stack, account, simulator, build or
+install); a pass after that retry posts a yellow fixture notice to Feishu.
+`release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
+when every failed job never reached a hosted runner and therefore ran no step.
 
 The five `publish-*.yml` entry points are independent, commit-pinned dispatches.
 Production dispatches run from `release`, so the environment's release-only branch

@@ -262,6 +262,31 @@ export function injectSmokeProbeHtml(html, probeScript) {
   );
 }
 
+// Emulator QEMU children inherit the job's stdout; the CI step ends only once all exit.
+export async function stopProcessGroup(child, { graceMs = 10_000 } = {}) {
+  if (!child?.pid) return;
+  const exited =
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise((resolveExit) => child.once('exit', resolveExit));
+  const signalGroup = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if (error?.code !== 'ESRCH') throw error;
+    }
+  };
+  signalGroup('SIGTERM');
+  let timer;
+  const graceElapsed = new Promise((resolveGrace) => {
+    timer = setTimeout(resolveGrace, graceMs);
+  });
+  await Promise.race([exited, graceElapsed]);
+  clearTimeout(timer);
+  signalGroup('SIGKILL');
+  await exited;
+}
+
 export function findFatalStartupMarker(bodyText) {
   if (typeof bodyText !== 'string' || bodyText.length === 0) return null;
   for (const marker of FATAL_STARTUP_MARKERS) {
@@ -688,6 +713,7 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
     },
     async close() {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      server.closeAllConnections();
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };

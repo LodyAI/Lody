@@ -15,6 +15,16 @@ const MOBILE_IOS_PHASES = [
   ['PASS (', 'cleanup'],
 ];
 const MOBILE_IOS_LOG_PREFIX = '[mobile-ios-auth-smoke] ';
+// Phases before the app is launched only build the fixture; failing there says
+// nothing about the candidate, so the gate may run the suite once more.
+const MOBILE_IOS_SETUP_PHASES = new Set([
+  'prepare-run',
+  'start-selfhost',
+  'provision-account',
+  'prepare-simulator',
+  'build-app',
+  'install-app',
+]);
 
 function readMobileIosPhase(logPath) {
   let log;
@@ -31,6 +41,11 @@ function readMobileIosPhase(logPath) {
     if (match) phase = match[1];
   }
   return phase;
+}
+
+export function readRetryableMobileIosSetupPhase(logPath) {
+  const phase = readMobileIosPhase(logPath);
+  return MOBILE_IOS_SETUP_PHASES.has(phase) ? phase : null;
 }
 
 const MOBILE_IOS_FAILURE_REASONS = [
@@ -219,17 +234,76 @@ export function readNativeStartupLogTail(mainLogTail, { maxLines = 40, maxChars 
   return readLogTail(harnessLog, { maxLines, maxChars });
 }
 
+function feishuContext() {
+  const webhookUrl = process.env.FEISHU_ALERT_WEBHOOK_URL;
+  if (!webhookUrl) return null;
+  const runUrl =
+    process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+      : '';
+  const sha = process.env.CANDIDATE_SHA || process.env.GITHUB_SHA || '';
+  const suiteLabel = process.env.SELFHOST_SUITE_LABEL || '';
+  return {
+    webhookUrl,
+    secret: process.env.FEISHU_ALERT_WEBHOOK_SECRET || undefined,
+    baseFields: [
+      { label: '候选 SHA', value: sha ? `\`${sha.slice(0, 9)}\`` : 'unknown' },
+      ...(suiteLabel ? [{ label: '套件', value: `\`${suiteLabel}\`` }] : []),
+      ...(runUrl ? [{ label: 'Actions Run', value: `[查看详情](${runUrl})` }] : []),
+    ],
+    suiteLabel,
+  };
+}
+
+async function deliver(feishu, payload, delivered) {
+  try {
+    await sendFeishuAlert({ webhookUrl: feishu.webhookUrl, secret: feishu.secret, payload });
+    console.log(delivered);
+  } catch {
+    console.log('[selfhost-e2e] warning: failed to deliver Feishu details');
+  }
+}
+
+async function reportFixtureRetryPassed(retryPhase) {
+  console.log(`[selfhost-e2e] fixture-retry phase=${retryPhase} outcome=passed`);
+  const feishu = feishuContext();
+  if (!feishu) return;
+  const firstLogTail = readLogTail(process.env.SELFHOST_FIRST_ATTEMPT_LOG);
+  const payload = buildFeishuCardPayload({
+    title: `⚠️ Lody 发布门禁：夹具不稳，重试后通过${feishu.suiteLabel ? ` (${feishu.suiteLabel})` : ''}`,
+    template: 'yellow',
+    fields: [...feishu.baseFields, { label: '首次失败阶段', value: `\`${retryPhase}\`` }],
+    details: firstLogTail
+      ? [`**首次失败日志末尾（仅内部群可见）**：\n\`\`\`\n${firstLogTail}\n\`\`\``]
+      : [],
+    secret: feishu.secret,
+  });
+  await deliver(feishu, payload, '[selfhost-e2e] fixture retry notice delivered to Feishu');
+}
+
 async function main() {
+  if (process.argv[2] === '--retryable-setup-phase') {
+    const phase = readRetryableMobileIosSetupPhase(process.argv[3]);
+    if (!phase) process.exit(1);
+    console.log(phase);
+    return;
+  }
   const [selfhostDir, exitCodeRaw, logPath] = process.argv.slice(2);
   const exitCode = Number(exitCodeRaw ?? 1);
   const summaryPath = selfhostDir ? findLatestVerifySummary(selfhostDir) : null;
   const report = summaryPath ? JSON.parse(readFileSync(summaryPath, 'utf8')) : null;
   const passed = exitCode === 0 && report?.status === 'passed';
+  const retryPhase = MOBILE_IOS_SETUP_PHASES.has(process.env.SELFHOST_FIXTURE_RETRY_PHASE)
+    ? process.env.SELFHOST_FIXTURE_RETRY_PHASE
+    : '';
 
   // Public log: sanitized status only.
   console.log(formatPublicStatusLine(report, exitCode));
 
-  if (passed) return;
+  if (passed) {
+    if (retryPhase) await reportFixtureRetryPassed(retryPhase);
+    return;
+  }
 
   if (process.env.SELFHOST_SUITE_LABEL === 'selfhost-mobile-ios-smoke') {
     console.log(`[selfhost-e2e] mobile-ios-phase=${readMobileIosPhase(logPath)}`);
@@ -237,15 +311,8 @@ async function main() {
     console.log(`[selfhost-e2e] mobile-ios-auth=${readMobileIosAuthSummary(logPath)}`);
   }
 
-  const webhookUrl = process.env.FEISHU_ALERT_WEBHOOK_URL;
-  if (webhookUrl) {
-    const secret = process.env.FEISHU_ALERT_WEBHOOK_SECRET || undefined;
-    const runUrl =
-      process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
-        ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
-        : '';
-    const sha = process.env.CANDIDATE_SHA || process.env.GITHUB_SHA || '';
-    const suiteLabel = process.env.SELFHOST_SUITE_LABEL || '';
+  const feishu = feishuContext();
+  if (feishu) {
     const details = extractPrivateFailureDetails(report);
     const logTail = readLogTail(logPath);
     const startupLogTail = readNativeStartupLogTail(logTail);
@@ -259,25 +326,20 @@ async function main() {
       detailBlocks.push(`**日志末尾（仅内部群可见）**：\n\`\`\`\n${logTail}\n\`\`\``);
     }
     const payload = buildFeishuCardPayload({
-      title: suiteLabel
-        ? `🚨 Lody 发布门禁：Self-Host E2E 失败 (${suiteLabel})`
+      title: feishu.suiteLabel
+        ? `🚨 Lody 发布门禁：Self-Host E2E 失败 (${feishu.suiteLabel})`
         : '🚨 Lody 发布门禁：Self-Host E2E 失败详情',
       template: 'red',
       fields: [
-        { label: '候选 SHA', value: sha ? `\`${sha.slice(0, 9)}\`` : 'unknown' },
+        ...feishu.baseFields.slice(0, 1),
         { label: '退出码', value: String(exitCode) },
-        ...(suiteLabel ? [{ label: '套件', value: `\`${suiteLabel}\`` }] : []),
-        ...(runUrl ? [{ label: 'Actions Run', value: `[查看详情](${runUrl})` }] : []),
+        ...feishu.baseFields.slice(1),
+        ...(retryPhase ? [{ label: '首次失败阶段（已重试）', value: `\`${retryPhase}\`` }] : []),
       ],
       details: detailBlocks,
-      secret,
+      secret: feishu.secret,
     });
-    try {
-      await sendFeishuAlert({ webhookUrl, secret, payload });
-      console.log('[selfhost-e2e] detailed failure summary delivered to Feishu');
-    } catch {
-      console.log('[selfhost-e2e] warning: failed to deliver Feishu failure details');
-    }
+    await deliver(feishu, payload, '[selfhost-e2e] detailed failure summary delivered to Feishu');
   }
 
   process.exit(1);
