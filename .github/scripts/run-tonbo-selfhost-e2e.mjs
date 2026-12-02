@@ -34,6 +34,7 @@ export function getProcessTier(proc) {
 
 export function buildProcessRequest({
   candidateSha,
+  harnessSha = '',
   mode = 'all',
   tier = 'nightly',
   shardIndex = '',
@@ -50,6 +51,9 @@ export function buildProcessRequest({
   if (!/^[0-9a-f]{40}$/iu.test(candidateSha || '')) {
     throw new Error('CANDIDATE_SHA must be a 40-char git commit SHA');
   }
+  if (harnessSha && !/^[0-9a-f]{40}$/iu.test(harnessSha)) {
+    throw new Error('HARNESS_SHA must be empty or a 40-char git commit SHA');
+  }
   if (mode !== 'all' && mode !== 'e2e' && mode !== 'cloud') {
     throw new Error(`SELFHOST_MODE must be "all", "e2e", or "cloud" (got ${mode})`);
   }
@@ -58,6 +62,7 @@ export function buildProcessRequest({
   }
   const env = {
     CANDIDATE_SHA: candidateSha,
+    ...(harnessSha ? { HARNESS_SHA: harnessSha } : {}),
     SELFHOST_MODE: mode,
     SELFHOST_SUITE_LABEL:
       suiteLabel ||
@@ -426,6 +431,7 @@ async function main() {
 
   const requestBody = buildProcessRequest({
     candidateSha,
+    harnessSha: process.env.HARNESS_SHA?.trim() || '',
     mode,
     tier,
     shardIndex,
