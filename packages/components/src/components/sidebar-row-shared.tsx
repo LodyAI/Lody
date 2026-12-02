@@ -986,7 +986,18 @@ export function SessionRowAuthorAvatar({
  * just be noise — the GitHub row surface (`task-list.tsx`) never renders it, and the
  * mixed Updated list gates it on the local row kind. Renders nothing otherwise.
  */
-export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boolean }) {
+export function SessionRowWorktreeIndicator({
+  isWorktree,
+  atEnd = false,
+}: {
+  isWorktree?: boolean;
+  /**
+   * The glyph is the cluster's last mark (no PR icon after it). It then takes the
+   * PR icon's centred 20px column, so its centre lines up with the PR icons and
+   * status marks of the rows around it instead of sitting flush right.
+   */
+  atEnd?: boolean;
+}) {
   const { t } = useTranslation();
   if (!isWorktree) return null;
   const label = t('sessions.infoCard.worktree', 'Worktree');
@@ -994,7 +1005,7 @@ export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boole
     <Tooltip.Root>
       <Tooltip.Trigger
         render={
-          <span {...stylex.props(rowParts.trailingMeta)}>
+          <span {...stylex.props(rowParts.trailingMeta, atEnd && rowParts.prAnchor)}>
             <WorktreeIcon {...stylex.props(rowParts.smallGlyph)} aria-label={label} />
           </span>
         }
