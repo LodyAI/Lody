@@ -420,6 +420,7 @@ export function MobileAccountSettings({
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
   const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
@@ -889,7 +890,7 @@ export function MobileAccountSettings({
             </>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {isMembersSurface ? (
             <MobileSettingsSection
               title={t('workspace.members.title')}
               actions={
@@ -983,7 +984,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+          {isMembersSurface && pendingInvitations.length > 0 ? (
             <MobileSettingsSection title={t('workspace.invitations.title')}>
               {pendingInvitations.map((invitation, index) => (
                 <div
@@ -1067,7 +1068,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && workspaceJoinRequestsSlot ? (
+          {isMembersSurface && workspaceJoinRequestsSlot ? (
             <MobileSettingsSection noCard>
               <div {...stylex.props(styles.workspaceInset)}>{workspaceJoinRequestsSlot}</div>
             </MobileSettingsSection>

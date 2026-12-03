@@ -7853,7 +7853,7 @@ function WorkspaceChatLanding({
               }}
               onInviteMembers={() => {
                 void navigate({
-                  to: '/$workspaceName/settings/workspace',
+                  to: '/$workspaceName/settings/people',
                   params: { workspaceName: workspaceSlug },
                 });
               }}

@@ -4665,6 +4665,7 @@
   "workspace.members.roleUpdated": "Роль обновлена",
   "workspace.members.roleUpdatedSuccess": "Роль участника успешно обновлена",
   "workspace.members.title": "Участники",
+  "workspace.members.manageInConsole": "Управлять участниками в консоли шифрования",
   "workspace.members.you": "вы",
   "workspace.members.removeFromWorkspace": "Удалить из рабочего пространства",
   "workspace.newWorkspace": "Новое рабочее пространство",

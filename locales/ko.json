@@ -4662,6 +4662,7 @@
   "workspace.members.roleUpdated": "역할 업데이트됨",
   "workspace.members.roleUpdatedSuccess": "멤버 역할이 성공적으로 업데이트되었습니다.",
   "workspace.members.title": "멤버",
+  "workspace.members.manageInConsole": "암호화 콘솔에서 멤버 관리",
   "workspace.members.you": "나",
   "workspace.members.removeFromWorkspace": "워크스페이스에서 제거",
   "workspace.newWorkspace": "새 워크스페이스",

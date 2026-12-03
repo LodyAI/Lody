@@ -80,7 +80,7 @@ const panels = {
   preferences: loadGeneralSettingsComponent,
   appearance: loadAppearanceSettingsComponent,
   account: loadAccountSettingsComponent,
-  people: loadAccountSettingsComponent,
+  people: loadWorkspaceSettings,
   workspace: loadWorkspaceSettings,
   billing: loadBillingSettingsComponent,
   'ai-usage': loadStatsSettingsComponent,

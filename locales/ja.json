@@ -4662,6 +4662,7 @@
   "workspace.members.roleUpdated": "ロールを更新しました",
   "workspace.members.roleUpdatedSuccess": "メンバーのロールが正常に更新されました",
   "workspace.members.title": "メンバー",
+  "workspace.members.manageInConsole": "暗号化コンソールでメンバーを管理",
   "workspace.members.you": "あなた",
   "workspace.members.removeFromWorkspace": "ワークスペースから削除",
   "workspace.newWorkspace": "新しいワークスペース",

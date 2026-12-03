@@ -698,7 +698,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
     case 'workspace':
       return <WorkspaceSettings />;
     case 'people':
-      return <WorkspaceSettings />;
+      return <WorkspaceSettings surface="members" />;
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':

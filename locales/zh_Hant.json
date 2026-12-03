@@ -4662,6 +4662,7 @@
   "workspace.members.roleUpdated": "角色已更新",
   "workspace.members.roleUpdatedSuccess": "已成功更新成員角色",
   "workspace.members.title": "成員",
+  "workspace.members.manageInConsole": "在加密控制台中管理成員",
   "workspace.members.you": "您",
   "workspace.members.removeFromWorkspace": "移出工作區",
   "workspace.newWorkspace": "新增工作區",

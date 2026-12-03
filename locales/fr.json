@@ -4663,6 +4663,7 @@
   "workspace.members.roleUpdated": "Rôle mis à jour",
   "workspace.members.roleUpdatedSuccess": "Le rôle du membre a bien été mis à jour",
   "workspace.members.title": "Membres",
+  "workspace.members.manageInConsole": "Gérer les membres dans la console de chiffrement",
   "workspace.members.you": "vous",
   "workspace.members.removeFromWorkspace": "Retirer de l'espace de travail",
   "workspace.newWorkspace": "Nouvel espace de travail",

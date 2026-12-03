@@ -4664,6 +4664,7 @@
   "workspace.members.roleUpdated": "Role Updated",
   "workspace.members.roleUpdatedSuccess": "Member role has been successfully updated",
   "workspace.members.title": "Members",
+  "workspace.members.manageInConsole": "Manage members in the encryption console",
   "workspace.members.you": "you",
   "workspace.members.removeFromWorkspace": "Remove from workspace",
   "workspace.newWorkspace": "New workspace",

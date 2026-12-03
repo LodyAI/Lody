@@ -145,7 +145,7 @@ export function deriveWorkspaceDeleteBillingGuard(
   };
 }
 
-export type AccountSettingsSurface = 'account' | 'workspace';
+export type AccountSettingsSurface = 'account' | 'workspace' | 'members';
 
 export interface AccountSettingsPureProps {
   surface?: AccountSettingsSurface;
@@ -166,6 +166,8 @@ export interface AccountSettingsPureProps {
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
+  /** Encrypted workspaces: the row that opens member management in the encryption console. */
+  encryptedMembersSlot?: ReactNode;
   workspaceOwnershipSlot?: ReactNode;
   /**
    * The encrypted workspace's security entry. It opens the workspace page inside
@@ -239,6 +241,7 @@ export function AccountSettingsPure({
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
+  encryptedMembersSlot,
   workspaceOwnershipSlot,
   workspaceSecuritySlot,
   encryptedWorkspace = false,
@@ -289,6 +292,7 @@ export function AccountSettingsPure({
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
   const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [deleteUserDialogOpen, setDeleteUserDialogOpen] = useState(false);
@@ -910,7 +914,7 @@ export function AccountSettingsPure({
       ) : null}
 
       {/* Members: each a row answered by their role; the role menu also removes them. */}
-      {isWorkspaceSurface ? (
+      {isMembersSurface ? (
         <CompactSection
           title={t('workspace.members.title')}
           actions={
@@ -981,11 +985,12 @@ export function AccountSettingsPure({
               </CompactRow>
             );
           })}
+          {encryptedMembersSlot}
         </CompactSection>
       ) : null}
 
       {/* Pending invitations: each answered by its status; the menu copies or withdraws it. */}
-      {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+      {isMembersSurface && pendingInvitations.length > 0 ? (
         <CompactSection title={t('workspace.invitations.title')}>
           {pendingInvitations.map((invitation) => {
             const status = t(`workspace.invitations.${invitation.status.toLowerCase()}`);
@@ -1036,7 +1041,7 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
-      {isWorkspaceSurface ? workspaceJoinRequestsSlot : null}
+      {isMembersSurface ? workspaceJoinRequestsSlot : null}
 
       {/* CLI tokens: each a row saying what it is and when it was used, answered by Revoke. */}
       {surface === 'account' && canGenerateCliApiKey ? (
