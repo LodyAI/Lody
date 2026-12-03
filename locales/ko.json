@@ -6501,6 +6501,7 @@
   "storageGuard.relaunch": "다시 확인 및 재시작",
   "storageGuard.checking": "확인 중…",
   "storageGuard.quit": "Lody 종료",
+  "storageGuard.ignore": "지금은 무시",
   "settings.projectGroups.selectFolder": "이 폴더 선택",
   "settings.projectGroups.selectHomeFolderAnyway": "그래도 홈 폴더 선택",
   "settings.projectGroups.selectFolders": "로컬 폴더 선택",

@@ -6504,6 +6504,7 @@
   "storageGuard.relaunch": "Проверить снова и перезапустить",
   "storageGuard.checking": "Проверка…",
   "storageGuard.quit": "Выйти из Lody",
+  "storageGuard.ignore": "Пока игнорировать",
   "settings.projectGroups.selectFolder": "Выбрать эту папку",
   "settings.projectGroups.selectHomeFolderAnyway": "Всё равно выбрать домашнюю папку",
   "settings.projectGroups.selectFolders": "Выбрать локальные папки",
