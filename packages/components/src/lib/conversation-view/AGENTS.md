@@ -97,6 +97,10 @@
 - Control-plane Mirror ignores history and does not enumerate its containers.
   Queue identity must retain non-enumerable `$cid` through Immer, not a
   `structuredClone` that drops it.
+- `createForkPreviewConversationView` is a read-only prefix slice appending a synthetic
+  `session-fork-origin:<targetId>` turn; callers hold a ref-counted source store handle,
+  suppress post-boundary updates, and hand off only once the real target view contains
+  `session-fork-origin:<targetId>`.
 - Regressions and the benchmark run the shipped reader. Exercise evicted
   goal/file-diff edits, mixed structure/content batches, stale async reads and
   lease release with explicit signals. Library measurements are not device

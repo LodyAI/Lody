@@ -127,6 +127,7 @@ never pushed to renderers as local room health.
   `session-transient-store.ts`, and the `awaitTurnHistoryGate` requirement for
   turn-scoped history LIST writes. Read it before changing any of them. The
   `replay-prompt-builder` resume fallback is in `context/hotspots.md`.
+- External host delivery obeys [Ryugi delivery](../../../../specs/ryugi-feedback-delivery.md): read-only host merge, conflict yield, and unchanged text.
 
 ## Projects, providers, tasks
 

@@ -14,7 +14,7 @@ Translation: current
 
 ## 决策
 
-`SidebarFilterPopover` 本来就暴露 `side`/`align`，改动只涉及三个桌面端渲染
+`SidebarFilterMenu` 本来就暴露 `side`/`align`，改动只涉及三个桌面端渲染
 点：`loro-app-sidebar` 持有的实例、`LoroSidebar` 留给直接使用方（stories）
 的非受控兜底实例、以及镜像生产组合的 `LoroSidebar` story。`align="start"`
 让菜单顶边对齐触发器顶边，表现为贴着 header 向右展开的浮出菜单，而不是以

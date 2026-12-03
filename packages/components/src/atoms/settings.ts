@@ -244,7 +244,7 @@ export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer
 // Mobile composer keyboard return key behavior.
 export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.

@@ -31,6 +31,7 @@ import {
   normalizeMcpServerIdSelection,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  readMessageAuthor,
   resolveSessionHistoryStatus,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -2412,6 +2413,8 @@ export class SessionDispatchWatcher {
     const automation = normalizeSessionTurnInputConfig(
       queuedItem.acpSessionConfig
     )?._lodyAutomation;
+    /** Preserve queued external author on promotion; automation turns stay system-authored. */
+    const queuedAuthor = readMessageAuthor(queuedItem.author);
     const pendingEntry = buildPendingUserHistoryEntry({
       userId: queuedItem.userId ?? meta.userId,
       userName: queuedItem.userId ? queuedItem.userName : undefined,
@@ -2423,7 +2426,11 @@ export class SessionDispatchWatcher {
       ? {
           ...pendingEntry,
           id: queuedTurnId,
-          ...(automation ? { author: { v: 1 as const, kind: 'system' as const } } : {}),
+          ...(automation
+            ? { author: { v: 1 as const, kind: 'system' as const } }
+            : queuedAuthor
+              ? { author: queuedAuthor }
+              : {}),
           ...(this.deps.encryptedWorkspace ? { queuedInput: true as const } : {}),
           // The author's signed intent covers this content without the `resume` added above.
           ...(this.deps.encryptedWorkspace && queuedItem.e2eeIntent

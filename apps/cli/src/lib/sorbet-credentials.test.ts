@@ -11,6 +11,7 @@ const machine = 'machine' as MachineId;
 
 function control(overrides: Record<string, unknown> = {}) {
   return {
+    authentication: { methods: vi.fn(async () => []) },
     credentials: {
       list: vi.fn(async () => []),
       logout: vi.fn(async () => {}),
@@ -34,6 +35,51 @@ function control(overrides: Record<string, unknown> = {}) {
 
 describe('daemon Sorbet credentials', () => {
   beforeEach(() => openSorbetControl.mockReset());
+
+  it('discovers actual authentication methods before any config or credentials exist', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const owner = control({
+      authentication: {
+        methods: async () => [
+          {
+            providerId: 'new-provider',
+            providerName: 'New Provider',
+            type: 'oauth',
+            name: 'Subscription',
+          },
+          {
+            providerId: 'custom-endpoint',
+            providerName: 'Gateway',
+            type: 'api_key',
+            name: 'API key',
+          },
+        ],
+      },
+      providers: { listCustom: async () => [{ id: 'custom-endpoint' }] },
+    });
+    openSorbetControl.mockResolvedValue(owner);
+    const result = await createSorbetCredentialsHandler(document, machine).catalog();
+    expect(result.credentials).toEqual([]);
+    expect(result.authenticationMethods).toEqual([
+      {
+        id: 'sorbet:new-provider:oauth',
+        providerId: 'new-provider',
+        providerName: 'New Provider',
+        type: 'oauth',
+        name: 'Subscription',
+        isCustom: false,
+      },
+      {
+        id: 'sorbet:custom-endpoint:api_key',
+        providerId: 'custom-endpoint',
+        providerName: 'Gateway',
+        type: 'api_key',
+        name: 'API key',
+        isCustom: true,
+      },
+    ]);
+    expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
+  });
 
   it('uses only the selected local builtin identity and calls Sorbet control directly', async () => {
     const config = {

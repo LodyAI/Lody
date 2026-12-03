@@ -133,6 +133,8 @@ export * from './file-download';
 export * from './machine-flock';
 export * from './workspace-mcp';
 export * from './mcp-authentication';
+export * from './mcp-readiness';
+export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
 export * from './workspace-flock';
@@ -201,6 +203,7 @@ export interface Attachment {
 }
 
 export * from './schedule-control';
+export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
 export * from './ios-simulator';

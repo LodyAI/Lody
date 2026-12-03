@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { themeColors } from '../style/theme-colors.stylex';
+import { sidebar } from './sidebar.tokens.stylex';
 import {
   themeDuration,
   themeEasing,
@@ -109,6 +110,8 @@ import {
   SIDEBAR_MENU_TRIGGER_OPEN_CLASS,
   SIDEBAR_ROW_LIST_CLASS,
   SIDEBAR_GROUP_LABEL_CLASS,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SIDEBAR_ROW_TEXT_CLASS,
   SIDEBAR_CAPTION_TEXT_CLASS,
   SidebarSessionMetaLine,
@@ -382,7 +385,7 @@ const rowStyles = stylex.create({
   groupStack: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
   groupStackTop: { marginTop: { default: themeSpace[1], ':first-child': 0 } },
   groupRow: { display: 'flex', alignItems: 'center' },
-  groupRowLabel: { height: '26px' },
+  groupRowLabel: { height: sidebar.sectionHeaderHeight },
   groupRowSection: { height: themeSpace[7] },
   groupHeader: {
     position: 'relative',
@@ -403,7 +406,7 @@ const rowStyles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  groupHeaderLabel: { height: '26px', gap: themeSpace[1.5] },
+  groupHeaderLabel: { height: sidebar.sectionHeaderHeight, gap: themeSpace[1.5] },
   groupHeaderSectionMobile: { height: themeSpace[7], gap: themeSpace[1] },
   groupHeaderSectionDesktop: { height: themeSpace[7], gap: themeSpace[0.5] },
   /** The active group: the pointer's cursor and the ring's edge. */
@@ -738,6 +741,12 @@ export type SessionListProps = {
   headerAction?: ReactNode;
   /** Content rendered below the standalone header action when no groups remain. */
   emptyState?: ReactNode;
+  /**
+   * Header of the top-level section this list forms (GitHub Worktrees). The
+   * list renders it first in every state, inside its own root, so it pins while
+   * the groups scroll beneath it and leaves with the list's last row.
+   */
+  sectionHeader?: ReactNode;
 };
 
 export type SessionRowGroup = {
@@ -2247,7 +2256,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   // regular in the sidebar row color with a 16px avatar and a hover fill.
   // "Chats" is a top-level group label like a machine or GitHub Worktrees:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
-  // and it scrolls with its conversations.
+  // and it sticks over its conversations while they scroll.
   const isGroupLabel = group.kind === 'chat';
   // A repo row takes its ink from `sidebarSurface.row`.
   const headerBaseColorClass = isGroupLabel ? SIDEBAR_GROUP_LABEL_COLOR_CLASS : undefined;
@@ -2270,6 +2279,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
       }
     >
       {isProjectGroup ? (
+        <div className={SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS}>
         <ProjectGroupHeaderRow
           group={group}
           selected={showActiveGroupState}
@@ -2295,6 +2305,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
           }
           headerAction={headerAction}
         />
+        </div>
       ) : (
         <div
           data-session-list-group
@@ -2304,7 +2315,10 @@ const SessionGroupSection = memo(function SessionGroupSection({
               stylex.defaultMarker(),
               rowStyles.groupRow,
               isGroupLabel ? rowStyles.groupRowLabel : rowStyles.groupRowSection
-            ).className
+            ).className,
+            isGroupLabel
+              ? SIDEBAR_STICKY_SECTION_HEADER_CLASS
+              : SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS
           )}
         >
           {(() => {
@@ -2725,6 +2739,7 @@ export const SessionList = memo(function SessionList({
   getSessionHref,
   headerAction,
   emptyState,
+  sectionHeader,
 }: SessionListProps) {
   const { t } = useTranslation();
   const archiveTooltipLabel = t('sessions.archive', 'Archive session');
@@ -2819,9 +2834,14 @@ export const SessionList = memo(function SessionList({
     });
   }, [groups, setRevealedRowsByGroup]);
 
+  const pinnedSectionHeader = sectionHeader ? (
+    <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>{sectionHeader}</div>
+  ) : null;
+
   if (isLoading && sessions.length === 0) {
     return (
       <div {...stylex.props(rowStyles.listStack)}>
+        {pinnedSectionHeader}
         {headerAction ? <div {...stylex.props(rowStyles.listHeader)}>{headerAction}</div> : null}
         <SidebarListSkeleton className={className} />
       </div>
@@ -2867,9 +2887,10 @@ export const SessionList = memo(function SessionList({
 
   if (!groups.length) {
     // Keep the header action reachable even when every group filtered out.
-    if (headerAction || emptyState) {
+    if (pinnedSectionHeader || headerAction || emptyState) {
       return (
         <div {...stylex.props(rowStyles.listStack)}>
+          {pinnedSectionHeader}
           {headerAction ? <div {...stylex.props(rowStyles.listHeader)}>{headerAction}</div> : null}
           {emptyState}
         </div>
@@ -2883,6 +2904,7 @@ export const SessionList = memo(function SessionList({
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
         <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
           <div className={cn(stylex.props(rowStyles.listStack).className, className)}>
+            {pinnedSectionHeader}
             {groups.map((group, groupIndex) => {
               const revealedRows = resolvedRevealedRowsByGroup[group.key] ?? 0;
               const groupHeaderAction = groupIndex === 0 ? headerAction : undefined;

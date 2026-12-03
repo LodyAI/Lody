@@ -60,7 +60,7 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/at
 import {
   clearDocMetaCacheAtom,
   docMetaSubscriptionAtom,
-  readReadyDocMetaCache,
+  waitForDocMetaCache,
 } from '@/atoms/doc-meta';
 import {
   clearLodyPresenceStatesAtom,
@@ -1409,7 +1409,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             const snapshot = authorizedMachineIdsRef.current;
             return snapshot?.workspaceId === effectiveWorkspaceId ? snapshot.machineIds : null;
           },
-          readDocMetaCache: (repo) => readReadyDocMetaCache(store, repo),
+          readDocMetaCache: (repo, signal) => waitForDocMetaCache(store, repo, signal),
           ...(telemetryEnabled
             ? {
                 onAnalyticsEvent: (event: {

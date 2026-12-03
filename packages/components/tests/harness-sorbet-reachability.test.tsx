@@ -5,6 +5,12 @@
  * workspace therefore sees a current daemon that serves nobody but itself, which
  * is neither an old daemon nor an empty machine.
  */
+import { Provider, createStore } from 'jotai';
+import type { MachineAcpAuthenticationArgs } from '../src/hooks/use-machine-acp-authentication';
+import { Harness } from '../src/components/harness';
+import { getAllProviderSetupsAtom } from '../src/atoms/agents';
+import type { PrimitiveAtom } from 'jotai';
+import type { ProviderSetupTask } from '@lody/shared';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,18 +21,26 @@ import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
 import { ModelsPanel, ProvidersPanel } from '../src/components/harness/panels';
-import { SorbetBridge, sorbetStoreAccess } from '../src/components/harness/sorbet';
+import {
+  SorbetBridge,
+  sorbetStoreAccess,
+  supportsSorbetEndpointEdit,
+  supportsSorbetHostSettings,
+} from '../src/components/harness/sorbet';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { getMachineRoomId } from '@lody/shared';
+import { initI18n } from '../src/i18n';
 import { getHarness, harness } from '../src/components/harness/store';
 
 const machineId = 'e20474f8-cbe8-4541-836c-0dd97332bd46' as MachineId;
 const otherMachineId = 'other-machine' as MachineId;
 
 /** Local-only store capabilities: what a current daemon publishes in a plaintext workspace. */
-const PLAINTEXT_DAEMON = { sorbetCredentials: 1, sorbetProviders: 3, sorbetHostSettings: 1 };
+const PLAINTEXT_DAEMON = { sorbetCredentials: 2, sorbetProviders: 3, sorbetHostSettings: 1 };
 /** The same daemon in an encrypted workspace. */
 const ENCRYPTED_DAEMON = {
   ...PLAINTEXT_DAEMON,
-  sorbetCredentialsRemote: 1,
+  sorbetCredentialsRemote: 2,
   sorbetProvidersRemote: 3,
   sorbetHostSettingsRemote: 1,
 };
@@ -62,11 +76,53 @@ const lodyAgent = {
  */
 const mounted = vi.hoisted(() => ({
   machine: null as unknown,
+  emptyRows: {},
   calls: [] as string[],
   configs: [] as unknown[],
+  setups: [] as unknown[],
+  showDevices: false,
+  selected: '',
+  create: async (_config: unknown) => {},
+  retry: async (_id: string) => {},
+  authTargets: [] as MachineAcpAuthenticationArgs[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
 }));
+
+const authenticationMethods = [
+  {
+    id: 'sorbet:anthropic:oauth',
+    providerId: 'anthropic',
+    providerName: 'Anthropic',
+    type: 'oauth' as const,
+    name: 'Claude subscription',
+    isCustom: false,
+  },
+  {
+    id: 'sorbet:anthropic:api_key',
+    providerId: 'anthropic',
+    providerName: 'Anthropic',
+    type: 'api_key' as const,
+    name: 'API key',
+    isCustom: false,
+  },
+  {
+    id: 'sorbet:openai:oauth',
+    providerId: 'openai',
+    providerName: 'OpenAI',
+    type: 'oauth' as const,
+    name: 'ChatGPT',
+    isCustom: false,
+  },
+  ...['xiaomi', 'xiaomi-token-plan-cn', 'zai', 'new-provider'].map((providerId) => ({
+    id: providerId === 'new-provider' ? 'opaque-key-method' : `sorbet:${providerId}:api_key`,
+    providerId,
+    providerName: providerId,
+    type: 'api_key' as const,
+    name: 'API key',
+    isCustom: false,
+  })),
+];
 
 const runtime = {
   requestLocalSorbetCredentials: async (_machineId: string, request: { method: string }) => {
@@ -74,6 +130,7 @@ const runtime = {
     return {
       type: 'sorbet/credentials-list',
       credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+      authenticationMethods,
     };
   },
   requestLocalSorbetProviders: async (_machineId: string, request: { method: string }) => {
@@ -119,9 +176,11 @@ vi.mock('@/atoms/local-probe', async (importOriginal) => {
 vi.mock('@/components/harness/machines', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/harness/machines')>()),
   useHarnessDevices: () => ({
-    devices: [],
-    machines: new Map([[machineId, mounted.machine]]),
-    activeDevice: machineId,
+    devices: mounted.showDevices
+      ? [{ id: mounted.selected || machineId, name: 'MyMac', kind: 'laptop', status: 'online' }]
+      : [],
+    machines: new Map([[mounted.selected || machineId, mounted.machine]]),
+    activeDevice: mounted.selected || machineId,
     select: () => {},
     isLoading: false,
   }),
@@ -142,7 +201,7 @@ vi.mock('@/hooks/use-machine-flock-agent-configs', () => ({
 vi.mock('@/hooks/use-machine-flock-rows', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>()),
   useMachineFlockRows: (machineId: string | null | undefined) =>
-    (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? {},
+    (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? mounted.emptyRows,
 }));
 
 /** One stable atom per read: a fresh atom would resubscribe on every render. */
@@ -153,6 +212,10 @@ vi.mock('@/atoms/agents', async () => {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
     cmdUpdateAgentConfigAtom: atom(null),
+    getAllProviderSetupsAtom: atom([]),
+    cmdCreateProviderSetupAtom: atom(null, (_get, _set, config) => mounted.create(config)),
+    cmdRetryProviderSetupAtom: atom(null, (_get, _set, id) => mounted.retry(id)),
+    deleteProviderSetupAtom: atom(null),
   };
 });
 
@@ -175,8 +238,16 @@ vi.mock('@/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalogActions: () => ({ upsert: async () => {}, remove: async () => {} }),
 }));
 
-vi.mock('@/components/settings/acp-authentication-panel', () => ({
-  AcpAuthenticationPanel: () => <div data-auth-panel="true" />,
+vi.mock('@/hooks/use-machine-acp-authentication', () => ({
+  useMachineAcpAuthentication: () => ({
+    startAuthentication: (args: MachineAcpAuthenticationArgs) => {
+      mounted.authTargets.push(args);
+      return { requestId: 'pending-auth', promise: new Promise(() => {}) };
+    },
+    cancelAuthentication: async () => {},
+    submitAuthorizationCode: async () => {},
+    submitAuthenticationInput: async () => {},
+  }),
 }));
 
 class ResizeObserverStub {
@@ -314,7 +385,7 @@ describe('an unreadable machine store', () => {
     expect(text).not.toContain('Connect a provider first');
   });
 
-  it('lets setup continue past providers it cannot read', async () => {
+  it('blocks setup when provider readiness cannot be read', async () => {
     await render(
       <SorbetBridge>
         <Setup />
@@ -325,7 +396,39 @@ describe('an unreadable machine store', () => {
     const next = [...container.querySelectorAll('button')].find((button) =>
       button.textContent?.trim().startsWith('Continue')
     );
-    expect(next?.hasAttribute('disabled')).toBe(false);
+    expect(next?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('keeps review blocked after the presentation timer when required readiness is unreadable', async () => {
+    vi.useFakeTimers();
+    try {
+      harness.step(4);
+      await render(
+        <SorbetBridge>
+          <Setup />
+        </SorbetBridge>
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      const finish = [...container.querySelectorAll('button')].find((button) =>
+        button.textContent?.includes('Start building')
+      );
+      expect(finish?.disabled).toBe(true);
+      expect(container.textContent).toContain('Workspace MCP servers read');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers an invalid persisted wizard step', async () => {
+    harness.step(-3);
+    await render(
+      <SorbetBridge>
+        <Setup />
+      </SorbetBridge>
+    );
+    expect(container.textContent).toContain('Connect a model provider');
   });
 
   it('reviews the provider row as unreadable rather than as none', async () => {
@@ -361,7 +464,10 @@ describe('a machine that mirrors its Sorbet store', () => {
       [JSON.stringify(['sorbetStore', 'credentials'])]: row(['sorbetStore', 'credentials'], {
         v: 1,
         mirroredAt: stamp,
-        credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+        credentials: [
+          { providerId: 'anthropic', type: 'oauth' },
+          { providerId: 'gateway', type: 'api-key' },
+        ],
       }),
       [JSON.stringify(['sorbetStore', 'providers'])]: row(['sorbetStore', 'providers'], {
         v: 1,
@@ -434,13 +540,19 @@ describe('a machine that mirrors its Sorbet store', () => {
     const state = getHarness();
     expect(state.status).toBe('mirrored');
     expect(state.mirroredAt).toBe(mirroredAt);
-    expect(Object.keys(state.credentials)).toEqual(['anthropic']);
+    expect(Object.keys(state.credentials)).toEqual(['anthropic', 'gateway']);
     expect(state.customs.map((custom) => custom.name)).toEqual(['Acme Gateway']);
     expect(state.models.map((model) => model.selector)).toEqual(['gateway/meridian']);
     expect(mounted.calls).toEqual([]);
 
     const text = container.textContent ?? '';
+    expect(text).toContain('anthropic');
     expect(text).toContain('Acme Gateway');
+    const labels = Array.from(container.querySelectorAll('*')).filter(
+      (node) => node.childElementCount === 0
+    );
+    expect(text.split('Acme Gateway')).toHaveLength(2);
+    expect(labels.some((node) => node.textContent === 'gateway')).toBe(false);
     expect(text).toContain('Meridian');
     expect(text).not.toContain('cannot be read from this app');
   });
@@ -463,8 +575,8 @@ describe('a machine that mirrors its Sorbet store', () => {
     );
 
     expect(add?.hasAttribute('disabled')).toBe(true);
-    expect(signIn.length).toBeGreaterThan(0);
-    expect(signIn.every((button) => button.hasAttribute('disabled'))).toBe(true);
+    // A mirrored store has no live authentication inventory; it cannot invent sign-in choices.
+    expect(signIn).toHaveLength(0);
     expect(refresh?.hasAttribute('disabled')).toBe(true);
     expect(remove?.hasAttribute('disabled')).toBe(true);
     expect(add?.getAttribute('title')).toContain('change it on the machine');
@@ -491,7 +603,7 @@ describe('a machine that mirrors its Sorbet store', () => {
     );
 
     const footer = [...container.querySelectorAll('span')].map((span) => span.textContent ?? '');
-    expect(footer).toContain('1 connected');
+    expect(footer).toContain('2 connected');
   });
 
   it('still asks the machine itself when this client can reach its store', async () => {
@@ -519,6 +631,364 @@ describe('a machine that mirrors its Sorbet store', () => {
     );
 
     expect(getHarness().status).toBe('unsupported');
-    expect(container.textContent).toContain('Endpoints on this machine cannot be read from this app.');
+    expect(container.textContent).toContain(
+      'Endpoints on this machine cannot be read from this app.'
+    );
+  });
+});
+
+it('admits remote endpoint edits and host settings only at their operation versions', () => {
+  const encrypted = machine({ protocolCapabilities: ENCRYPTED_DAEMON });
+  expect(supportsSorbetEndpointEdit(encrypted, null)).toBe(true);
+  expect(supportsSorbetHostSettings(encrypted, null)).toBe(true);
+  const ordinary = machine({ protocolCapabilities: { ...PLAINTEXT_DAEMON, sorbetRemoteRpc: 1 } });
+  expect(supportsSorbetEndpointEdit(ordinary, null)).toBe(true);
+  expect(supportsSorbetHostSettings(ordinary, null)).toBe(true);
+  const outdated = machine({ protocolCapabilities: { sorbetRemoteRpc: 1, sorbetProviders: 1 } });
+  expect(supportsSorbetEndpointEdit(outdated, null)).toBe(false);
+  expect(supportsSorbetHostSettings(outdated, null)).toBe(false);
+});
+
+describe('original provider onboarding', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let store: ReturnType<typeof createStore>;
+  const setupsAtom = getAllProviderSetupsAtom as PrimitiveAtom<ProviderSetupTask[]>;
+  beforeEach(async () => {
+    await initI18n('en');
+    mounted.showDevices = true;
+    mounted.selected = machineId;
+    mounted.machine = machine({
+      protocolCapabilities: {
+        ...PLAINTEXT_DAEMON,
+        providerSetup: 1,
+        acpAuthenticationInteractions: 2,
+        acpAuthenticationMethodSelection: 1,
+      },
+    });
+    mounted.configs = [];
+    mounted.authTargets = [];
+    harness.reset();
+    harness.select(machineId);
+    harness.finish();
+    store = createStore();
+    store.set(activeWorkspaceRuntimeAtom, runtime as never);
+    store.set(localMachineIdAtom, machineId);
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: mounted.machine } as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    mounted.showDevices = false;
+    mounted.selected = '';
+    vi.restoreAllMocks();
+  });
+  it('keeps the wizard and continues its original sign-in click on the pending config', async () => {
+    let created: AgentConfigMeta | undefined;
+    let resolveCreate!: () => void;
+    mounted.create = async (config) => {
+      created = config as AgentConfigMeta;
+      await new Promise<void>((resolve) => {
+        resolveCreate = resolve;
+      });
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('API key');
+    const signIn = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Sign in'
+    );
+    expect(
+      signIn?.disabled,
+      Array.from(container.querySelectorAll('button'))
+        .map((b) => b.textContent)
+        .join('|')
+    ).toBe(false);
+    await act(async () => signIn?.click());
+    expect(created?.machineId).toBe(machineId);
+    expect(mounted.authTargets).toEqual([]);
+    await act(async () => {
+      store.set(setupsAtom, [
+        {
+          v: 1,
+          id: created!.id,
+          machineId,
+          config: created!,
+          status: 'awaiting-auth',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      resolveCreate();
+    });
+    expect(mounted.authTargets.map(({ machineId, configId }) => ({ machineId, configId }))).toEqual(
+      [{ machineId, configId: created!.id }]
+    );
+    await act(async () => harness.applyAuthentication([], 'loading'));
+    await act(async () => harness.applyAuthentication(authenticationMethods, 'ready'));
+    expect(mounted.authTargets).toHaveLength(1);
+    await act(async () =>
+      harness.applyRemote({ credentials: {}, customs: [], models: [], status: 'ready' })
+    );
+    await act(async () => harness.applyAuthentication([], 'loading'));
+    await act(async () => harness.applyAuthentication(authenticationMethods, 'ready'));
+    expect(mounted.authTargets).toHaveLength(1);
+  });
+  it('keeps a failed retry on the original row and retries the same pending config', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.set(setupsAtom, [pending]);
+    mounted.create = async () => {
+      throw new Error('Unexpected new config');
+    };
+    const retried: string[] = [];
+    mounted.retry = async (id) => {
+      retried.push(id);
+      throw new Error('Synthetic retry failure');
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    const signIn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      );
+    await act(async () => signIn()?.click());
+    expect(container.textContent).toContain('Try again');
+    expect(signIn()?.disabled).toBe(false);
+    mounted.retry = async (id) => {
+      retried.push(id);
+      store.set(setupsAtom, [{ ...pending, status: 'awaiting-auth', attempt: 2 }]);
+    };
+    await act(async () => signIn()?.click());
+    expect(retried).toEqual([pending.id, pending.id]);
+    expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
+  });
+
+  it('does not continue the old sign-in when preparation settles after a machine switch', async () => {
+    let created: AgentConfigMeta | undefined;
+    let finish!: () => void;
+    mounted.create = async (config) => {
+      created = config as AgentConfigMeta;
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    await act(async () =>
+      Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent?.trim() === 'Sign in')
+        ?.click()
+    );
+    expect(created?.machineId).toBe(machineId);
+    mounted.selected = otherMachineId;
+    mounted.machine = machine({
+      id: otherMachineId,
+      protocolCapabilities: { ...ENCRYPTED_DAEMON, providerSetup: 1 },
+    });
+    await act(async () => {
+      harness.select(otherMachineId);
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+    await act(async () => {
+      store.set(setupsAtom, [
+        {
+          v: 1,
+          id: created!.id,
+          machineId,
+          config: created!,
+          status: 'awaiting-auth',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      finish();
+    });
+    expect(mounted.authTargets).toEqual([]);
+    expect(
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      )?.disabled
+    ).toBe(false);
+  });
+  it.each([false, true])(
+    'joins preparation across remount and recovers rejection=%s on the current row',
+    async (rejectFirst) => {
+      store.set(activeWorkspaceRuntimeAtom, { ...runtime } as never);
+      const created: AgentConfigMeta[] = [];
+      let finish!: () => void;
+      let reject!: () => void;
+      mounted.create = async (config) => {
+        created.push(config as AgentConfigMeta);
+        await new Promise<void>((resolve, rejectPromise) => {
+          finish = resolve;
+          reject = () => rejectPromise(new Error('Synthetic preparation failure'));
+        });
+      };
+      const mount = () =>
+        root.render(
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        );
+      const signIn = () =>
+        Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Sign in'
+        );
+      await act(async () => mount());
+      await act(async () => signIn()?.click());
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => mount());
+      await act(async () => signIn()?.click());
+      expect(created).toHaveLength(1);
+      if (rejectFirst) {
+        await act(async () => reject());
+        expect(container.textContent).toContain('Try again');
+        expect(signIn()?.disabled).toBe(false);
+        expect(mounted.authTargets).toEqual([]);
+        await act(async () => signIn()?.click());
+        expect(created).toHaveLength(2);
+      }
+      await act(async () => finish());
+      const accepted = created.at(-1)!;
+      await act(async () =>
+        store.set(setupsAtom, [
+          {
+            v: 1,
+            id: accepted.id,
+            machineId,
+            config: accepted,
+            status: 'awaiting-auth',
+            attempt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ])
+      );
+      expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([accepted.id]);
+    }
+  );
+  it.each(['xiaomi', 'xiaomi-token-plan-cn', 'zai', 'new-provider'])(
+    'lists %s without credentials and authenticates its exact runtime method',
+    async (providerId) => {
+      const reads: Array<{ method: string; params?: { configId?: string } }> = [];
+      const unauthenticatedRuntime = {
+        ...runtime,
+        requestLocalSorbetCredentials: async (
+          _machineId: string,
+          request: { method: string; params?: { configId?: string } }
+        ) => {
+          reads.push(request);
+          return { type: 'sorbet/credentials-list', credentials: [], authenticationMethods };
+        },
+      };
+      store.set(activeWorkspaceRuntimeAtom, unauthenticatedRuntime as never);
+      store.set(setupsAtom, [
+        {
+          v: 1,
+          id: lodyAgent.id,
+          machineId,
+          config: lodyAgent,
+          status: 'awaiting-auth',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      harness.rerunSetup();
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        )
+      );
+      expect(container.textContent).toContain('Connect a model provider');
+      expect(container.textContent).not.toContain('DeepSeek');
+      expect(reads.some((request) => !request.params?.configId)).toBe(true);
+      expect(getHarness().credentials).toEqual({});
+      const label = Array.from(container.querySelectorAll('*')).find(
+        (node) => node.childElementCount === 0 && node.textContent === providerId
+      );
+      expect(label).toBeDefined();
+      let row = label?.parentElement;
+      while (row && !row.querySelector('button')) row = row.parentElement;
+      const button = row?.querySelector('button');
+      expect(button?.textContent).toContain('Add API key');
+      if (providerId === 'new-provider') {
+        expect(
+          Array.from(row?.querySelectorAll('span') ?? []).some((mark) => mark.textContent === 'N')
+        ).toBe(true);
+      }
+      await act(async () => button?.click());
+      expect(mounted.authTargets.at(-1)?.methodId).toBe(
+        providerId === 'new-provider' ? 'opaque-key-method' : `sorbet:${providerId}:api_key`
+      );
+      expect(document.body.textContent).toContain(providerId);
+      expect(container.textContent).toContain('Connect a model provider');
+    }
+  );
+  it('retries a failed credential-free catalog read without publishing a config', async () => {
+    let unavailable = true;
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async () => {
+        if (unavailable) throw new Error('Synthetic transport unavailable');
+        return { type: 'sorbet/credentials-list', credentials: [], authenticationMethods };
+      },
+    } as never);
+    harness.rerunSetup();
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('Connect a model provider');
+    expect(container.textContent).not.toContain('xiaomi-token-plan-cn');
+    const retry = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Retry'
+    );
+    expect(retry).toBeDefined();
+    unavailable = false;
+    await act(async () => retry?.click());
+    expect(container.textContent).toContain('xiaomi-token-plan-cn');
+    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(getHarness().credentials).toEqual({});
+    expect(mounted.configs).toEqual([]);
   });
 });

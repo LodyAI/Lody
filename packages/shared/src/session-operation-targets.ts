@@ -8,16 +8,168 @@ import type { SessionMeta } from './schema';
 /** `archive-tree` also archives opened Sessions; only an explicit user choice selects it. */
 export type SessionOperation = 'archive' | 'archive-tree' | 'restore' | 'delete' | 'collaboration';
 
+type MetaFlockTargetScanner = {
+  get: (key: unknown[]) => unknown;
+  getEntry?: (key: unknown[]) => { data?: unknown } | undefined;
+  scanValues: (options: {
+    prefix?: unknown[];
+    start?: { kind: 'inclusive'; key: unknown[] };
+    end?: { kind: 'exclusive'; key: unknown[] };
+  }) => Array<{ key: unknown[]; value?: unknown }>;
+};
+
+type OperationTargetRepo = Pick<LoroRepo, 'listDoc'> & {
+  getMeta?: () => unknown;
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readMetaStringField(
+  scanner: MetaFlockTargetScanner,
+  docId: string,
+  field: string,
+  legacy: Record<string, unknown> | null | undefined
+): SessionId | undefined {
+  const direct = scanner.get(['m', docId, field]);
+  if (typeof direct === 'string' && direct.length > 0) return direct as SessionId;
+  if (direct !== undefined) return undefined;
+  if (!legacy || !(field in legacy)) return undefined;
+  const entry = scanner.getEntry?.(['m', docId, field]);
+  if (entry && entry.data === undefined) return undefined;
+  const fallback = legacy[field];
+  return typeof fallback === 'string' && fallback.length > 0 ? (fallback as SessionId) : undefined;
+}
+
+function readFullSessionMetaFromFlock(
+  scanner: MetaFlockTargetScanner,
+  id: SessionId
+): SessionMeta | undefined {
+  const docId = `${SESSION_DOC_PREFIX}${id}`;
+  if (scanner.get(['e', docId]) !== true) return undefined;
+  const rows = scanner.scanValues({ prefix: ['m', docId] });
+  const meta: Record<string, unknown> = {};
+  let sawRow = false;
+  for (const row of rows) {
+    if (!Array.isArray(row.key) || row.key.length < 2) continue;
+    sawRow = true;
+    if (row.key.length === 2) {
+      if (!isPlainRecord(row.value)) continue;
+      for (const [field, value] of Object.entries(row.value)) {
+        if (value !== undefined) meta[field] = structuredClone(value);
+      }
+      continue;
+    }
+    const field = row.key[2];
+    if (typeof field !== 'string') continue;
+    if (row.value === undefined) delete meta[field];
+    else meta[field] = structuredClone(row.value);
+  }
+  if (!sawRow) return { id } as SessionMeta;
+  return { ...meta, id } as SessionMeta;
+}
+
+async function tryReadSessionOperationTargetsFromFlock(
+  repo: OperationTargetRepo,
+  sessionId: SessionId,
+  operation: SessionOperation
+): Promise<[SessionMeta, ...SessionMeta[]] | null> {
+  const rawMeta = repo.getMeta?.() as Partial<MetaFlockTargetScanner> | null | undefined;
+  if (!rawMeta || typeof rawMeta.get !== 'function' || typeof rawMeta.scanValues !== 'function') {
+    return null;
+  }
+  const scanner = rawMeta as MetaFlockTargetScanner;
+  const selected = readFullSessionMetaFromFlock(scanner, sessionId);
+  if (!selected) throw new Error(`Session metadata missing for ${sessionId}`);
+
+  const needsOpenedBy = operation === 'archive-tree' || operation === 'collaboration';
+  const existenceRows = scanner.scanValues({
+    prefix: ['e'],
+    start: { kind: 'inclusive', key: ['e', SESSION_DOC_PREFIX] },
+    end: { kind: 'exclusive', key: ['e', 'session.'] },
+  });
+
+  const relationStubs: SessionMeta[] = [];
+  for (const row of existenceRows) {
+    if (row.value !== true || !Array.isArray(row.key) || typeof row.key[1] !== 'string') continue;
+    const docId = row.key[1];
+    const id = getSessionIdFromRoomId(docId);
+    if (id === null) continue;
+    const rawLegacy = scanner.get(['m', docId]);
+    const legacy = isPlainRecord(rawLegacy) ? rawLegacy : null;
+    const parentSessionId = readMetaStringField(scanner, docId, 'parentSessionId', legacy);
+    const openedBySessionId = needsOpenedBy
+      ? readMetaStringField(scanner, docId, 'openedBySessionId', legacy)
+      : undefined;
+    let isArchived: boolean | undefined;
+    if (operation === 'collaboration' && (parentSessionId || openedBySessionId || id === sessionId)) {
+      const directArchived = scanner.get(['m', docId, 'isArchived']);
+      isArchived =
+        typeof directArchived === 'boolean'
+          ? directArchived
+          : legacy && typeof legacy.isArchived === 'boolean'
+            ? legacy.isArchived
+            : undefined;
+    }
+    relationStubs.push({
+      id,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(openedBySessionId ? { openedBySessionId } : {}),
+      ...(isArchived !== undefined ? { isArchived } : {}),
+    } as SessionMeta);
+  }
+
+  let rootId: SessionId = sessionId;
+  if (operation === 'collaboration') {
+    const byId = new Map(relationStubs.map((stub) => [stub.id, stub]));
+    let current = byId.get(sessionId) ?? selected;
+    const visited = new Set<SessionId>();
+    while (!visited.has(current.id)) {
+      visited.add(current.id);
+      const parentId: SessionId | undefined = current.parentSessionId ?? current.openedBySessionId;
+      const parent = parentId ? byId.get(parentId) : undefined;
+      if (!parent) break;
+      const archived =
+        parent.isArchived ?? (scanner.get(['m', `${SESSION_DOC_PREFIX}${parent.id}`, 'isArchived']) === true);
+      if (archived || visited.has(parent.id)) break;
+      current = parent;
+    }
+    rootId = current.id;
+  }
+
+  const descendantStubs =
+    operation === 'collaboration' || operation === 'archive-tree'
+      ? collectSessionTreeTargets(rootId, relationStubs)
+      : operation === 'archive'
+        ? collectSessionArchiveTargets(rootId, relationStubs)
+        : relationStubs.filter((stub) => stub.id !== rootId && stub.parentSessionId === rootId);
+
+  const hydrate = (id: SessionId): SessionMeta | undefined =>
+    id === sessionId ? selected : readFullSessionMetaFromFlock(scanner, id);
+
+  const root = hydrate(rootId);
+  if (!root) throw new Error(`Session metadata missing for ${rootId}`);
+  const descendants: SessionMeta[] = [];
+  for (const stub of descendantStubs) {
+    const hydrated = hydrate(stub.id);
+    if (hydrated) descendants.push(hydrated);
+  }
+  return [root, ...descendants];
+}
+
 /**
  * Caller establishes source readiness before this read. Root and descendants
  * come from one Repo snapshot; later creations and UI projections are excluded.
  * A missing/deleted root or failed query rejects before the caller can mutate.
  */
 export async function readSessionOperationTargets(
-  repo: Pick<LoroRepo, 'listDoc'>,
+  repo: OperationTargetRepo,
   sessionId: SessionId,
   operation: SessionOperation
 ): Promise<[SessionMeta, ...SessionMeta[]]> {
+  const flockTargets = await tryReadSessionOperationTargetsFromFlock(repo, sessionId, operation);
+  if (flockTargets) return flockTargets;
   const entries = await repo.listDoc({ prefix: SESSION_DOC_PREFIX });
   const sessions: SessionMeta[] = [];
   for (const entry of entries) {

@@ -207,17 +207,30 @@ export function createRoostRpcSessionServices(
             publication.checkpoint === checkpoint
           )
             return;
-          const response = await readResponse({ kind: 'readChanges', checkpoint: checkpoint! });
+          const response = await readResponse({
+            kind: 'readChanges',
+            checkpoint: checkpoint!,
+            includeBodies: false,
+          });
           if (controller.signal.aborted || disposed || !listeners.size) return;
           const change = SessionHistoryChangesSchema.parse(response.result);
           if (change.state === 'reset') {
             checkpoint = change.checkpoint;
             observedRevision = response.historyRevision ?? -1;
-            notify({ kind: 'structure', from: 0, to: response.historyCount ?? 0 });
+            notify(
+              response.historyCount !== undefined
+                ? { kind: 'structure', from: 0, to: response.historyCount }
+                : { kind: 'structure' }
+            );
           } else {
             observeHead(response, change.checkpoint);
-            if (change.from !== undefined)
-              notify({ kind: 'structure', from: change.from, to: response.historyCount ?? 0 });
+            if (change.structure || change.from !== undefined) {
+              notify(
+                change.from !== undefined && response.historyCount !== undefined
+                  ? { kind: 'structure', from: change.from, to: response.historyCount }
+                  : { kind: 'structure' }
+              );
+            }
             if (change.ids.length) notify({ kind: 'changed', ids: change.ids });
           }
         })
@@ -272,16 +285,40 @@ export function createRoostRpcSessionServices(
     count: () => readResult<number>({ kind: 'count' }),
     readAt: (position) => readResult<SessionTurnRead>({ kind: 'readAt', position }),
     readTurn: (turnId) => readResult<SessionTurnRead>({ kind: 'readTurn', turnId }),
+    readTurns: async (turnIds) => {
+      if (!turnIds.length) return [];
+      const results: SessionTurnRead[] = [];
+      for (let start = 0; start < turnIds.length; start += 500) {
+        const chunk = turnIds.slice(start, start + 500);
+        results.push(
+          ...(await readResult<readonly SessionTurnRead[]>({ kind: 'readTurns', turnIds: chunk }))
+        );
+      }
+      return results;
+    },
     readRange: (from, to) => readRange('readRange', from, to),
     readDirectory: (from, to) => readRange('readDirectory', from, to),
     readLatestDirectoryPage: (limit) =>
       readResult({
         kind: 'readLatestPage',
         limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
       }),
     readOlderDirectoryPage: (cursor, limit) =>
       readResult({
         kind: 'readOlderPage',
+        cursor,
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
+      }),
+    readOldestDirectoryPage: (limit) =>
+      readResult({
+        kind: 'readOldestPage',
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+      }),
+    readNewerDirectoryPage: (cursor, limit) =>
+      readResult({
+        kind: 'readNewerPage',
         cursor,
         limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
       }),
@@ -293,6 +330,7 @@ export function createRoostRpcSessionServices(
         kind: 'readLatestPage',
         limit: 40,
         withCheckpoint: true,
+        cursorAddressed: true,
       }).then((response) => {
         const page = response.result as SessionHistoryDirectoryPage;
         if (!page.checkpoint) throw new Error('Owner history checkpoint is unavailable');

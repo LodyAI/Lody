@@ -262,6 +262,11 @@ describe('Lody MCP tool catalog', () => {
               frontmatter: { name: 'genui' },
               resources: expect.any(Array),
             },
+            {
+              uri: 'skill://lody/SKILL.md',
+              frontmatter: { name: 'lody' },
+              resources: expect.any(Array),
+            },
           ],
         },
       });
@@ -271,6 +276,12 @@ describe('Lody MCP tool catalog', () => {
         result: {
           resultType: 'complete',
           skill: { uri: 'skill://lody-automations/SKILL.md' },
+        },
+      });
+      expect(await request('skills/get', { uri: 'skill://lody/SKILL.md' })).toMatchObject({
+        result: {
+          resultType: 'complete',
+          skill: { uri: 'skill://lody/SKILL.md', frontmatter: { name: 'lody' } },
         },
       });
       expect(
@@ -285,6 +296,24 @@ describe('Lody MCP tool catalog', () => {
       expect(
         await request('resources/read', {
           uri: 'skill://lody-automations/SKILL.md',
+        })
+      ).toMatchObject({
+        result: {
+          contents: [{ mimeType: 'text/markdown', text: expect.any(String) }],
+        },
+      });
+      expect(
+        await request('resources/read', {
+          uri: 'skill://lody/SKILL.md',
+        })
+      ).toMatchObject({
+        result: {
+          contents: [{ mimeType: 'text/markdown', text: expect.any(String) }],
+        },
+      });
+      expect(
+        await request('resources/read', {
+          uri: 'skill://lody/references/source-and-troubleshooting.md',
         })
       ).toMatchObject({
         result: {

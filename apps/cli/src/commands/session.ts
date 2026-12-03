@@ -32,6 +32,7 @@ export {
   MachineFlockReadUnavailableError,
   SessionRunConfigValidationError,
 } from './session-catalog-read';
+import { sessionInboxCommand } from './session-inbox';
 import {
   formatDidYouMeanSuffix,
   resolveMcpAgentConfigSelection,
@@ -4832,15 +4833,17 @@ export async function sendSessionChatResult(
     dispatchConfig.mcpServerIds !== undefined
       ? [...dispatchConfig.mcpServerIds]
       : (resolveSessionConversationConfig(historyForDefaults).mcpServerIds ?? []);
+  const hasExplicitRunConfigOverride = Boolean(
+    dispatchConfig.modeId ||
+    dispatchConfig.modelId ||
+    dispatchConfig.configOptionValues ||
+    dispatchConfig.runConfig
+  );
   // An unconfigured follow-up retains the target's selected Role, never the sender's.
   // Explicit execution changes clear it rather than claiming an unchanged preset.
-  const roleSelection =
-    !dispatchConfig.modeId &&
-    !dispatchConfig.modelId &&
-    !dispatchConfig.configOptionValues &&
-    !dispatchConfig.runConfig
-      ? resolveSessionConversationConfig(historyForDefaults)
-      : undefined;
+  const roleSelection = !hasExplicitRunConfigOverride
+    ? resolveSessionConversationConfig(historyForDefaults)
+    : undefined;
   const attachments =
     input?.attachments ??
     (await prepareSessionInputAttachments({
@@ -4931,11 +4934,23 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const steerInputConfig =
+    userTurn.inputConfig && !hasExplicitRunConfigOverride
+      ? (() => {
+          const {
+            modelId: _inheritedModelId,
+            modeId: _inheritedModeId,
+            configOptionValues: _inheritedConfigOptionValues,
+            ...rest
+          } = userTurn.inputConfig;
+          return rest;
+        })()
+      : userTurn.inputConfig;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
     userTurn.existingStatus === undefined &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4943,7 +4958,7 @@ export async function sendSessionChatResult(
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const inputConfig = userTurn.inputConfig;
+    const inputConfig = steerInputConfig;
     const setupTimeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
         accepting = false;
@@ -5009,7 +5024,7 @@ export async function sendSessionChatResult(
     userTurn.existingStatus === undefined &&
     !remoteMachine &&
     localHost &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -5019,7 +5034,7 @@ export async function sendSessionChatResult(
       userTurnId,
       userId: requesterUserId,
       timestamp: userTurn.timestamp,
-      inputConfig: userTurn.inputConfig,
+      inputConfig: steerInputConfig,
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
@@ -6593,6 +6608,7 @@ export const sessionCommand = new Command('session')
   .description('Manage sessions without the web UI')
   .addCommand(sessionCreateCommand)
   .addCommand(sessionChatCommand)
+  .addCommand(sessionInboxCommand)
   .addCommand(sessionCancelCommand)
   .addCommand(sessionListCommand)
   .addCommand(sessionHistoryCommand)

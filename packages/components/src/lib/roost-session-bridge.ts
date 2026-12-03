@@ -1,4 +1,5 @@
 import {
+  RoostCloudHistoryRequestError,
   SESSION_HISTORY_READ_MAX_PAGE,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
@@ -48,17 +49,14 @@ import type {
 import {
   createRoostHistoryCache,
   parseRoostCacheCursor,
-  roostCacheCursor,
   roostCachedChangesSince,
   type RoostCachedHead,
 } from './roost-history-cache';
+import { compareTurnOrderByScan } from './session-send-delivery';
 import type { ConversationSessionDataFactory } from './conversation-view/create-conversation-session';
 import type { SessionSnapshotService } from '@lody/shared/session-data';
 import { SessionHistoryChangesSchema } from '@lody/shared';
-import {
-  canReadRoostHistoryFromOwnerAfter,
-  type createRoostHistoryReplica,
-} from './roost-history-replica';
+import type { createRoostHistoryReplica } from './roost-history-replica';
 
 type HistoryReadResponse = Extract<
   LocalSessionControlResponse,
@@ -91,11 +89,11 @@ type RoostHistoryTransport = {
 
 type RoostHistoryObservationOptions = {
   readonly cloudHistory?: (sessionId: SessionId) => ReturnType<typeof createRoostHistoryReplica>;
-  readonly onCloudHistoryRoute?: (active: boolean) => void;
   readonly onHistorySync?: (state: RoostHistorySyncState) => void;
   readonly cacheNamespace?: string;
   readonly pollIntervalMs?: number;
   readonly coherentInspection?: boolean | (() => boolean);
+  readonly cursorPaging?: boolean | (() => boolean);
   readonly incremental?: boolean | (() => boolean);
   readonly live?: boolean | (() => boolean);
   readonly patches?: boolean | (() => boolean);
@@ -119,11 +117,6 @@ export type RemoteRoostSessionBridgeOptions = RoostHistoryObservationOptions & {
     sessionId: SessionId,
     query: SessionHistoryReadQuery
   ) => Promise<SessionHistoryRpcReadResponse>;
-  readonly subscribeHistory?: (
-    machineId: MachineId,
-    sessionId: SessionId,
-    ...args: Parameters<SubscribeHistory>
-  ) => ReturnType<SubscribeHistory>;
   readonly requestHistoryWrite: (args: {
     readonly machineId: MachineId;
     readonly sessionId: SessionId;
@@ -188,11 +181,12 @@ const validateDirectory = (value: unknown, source: string): readonly SessionDire
   return value.map((row, index) => {
     if (
       !isRecord(row) ||
-      !Number.isSafeInteger(row.position) ||
+      (row.position !== undefined && !Number.isSafeInteger(row.position)) ||
       (row.state !== 'ready' &&
         row.state !== 'invalid' &&
         row.state !== 'missing' &&
-        row.state !== 'unavailable')
+        row.state !== 'unavailable') ||
+      (row.state === 'ready' && typeof row.turnId !== 'string')
     ) {
       throw new Error(`${source} returned a malformed directory row at index ${index}`);
     }
@@ -203,20 +197,35 @@ const validateDirectory = (value: unknown, source: string): readonly SessionDire
 const validateDirectoryPage = (value: unknown, source: string): SessionHistoryDirectoryPage => {
   if (
     !isRecord(value) ||
-    !Number.isSafeInteger(value.startPosition) ||
-    !Number.isSafeInteger(value.totalCount) ||
+    (value.startPosition !== undefined && !Number.isSafeInteger(value.startPosition)) ||
+    (value.totalCount !== undefined && !Number.isSafeInteger(value.totalCount)) ||
     typeof value.hasMoreOlder !== 'boolean' ||
-    (value.cursor !== null && typeof value.cursor !== 'string')
+    (value.cursor !== null && typeof value.cursor !== 'string') ||
+    (value.hasMoreNewer !== undefined && typeof value.hasMoreNewer !== 'boolean') ||
+    (value.forwardCursor !== undefined &&
+      value.forwardCursor !== null &&
+      typeof value.forwardCursor !== 'string')
   ) {
     throw new Error(`${source} returned malformed page metadata`);
   }
   const rows = validateDirectory(value.rows, source);
-  if (
-    (value.startPosition as number) < 0 ||
-    (value.totalCount as number) < (value.startPosition as number) + rows.length ||
-    rows.some((row, index) => row.position !== (value.startPosition as number) + index)
-  ) {
-    throw new Error(`${source} returned inconsistent page positions`);
+  const hasStart = value.startPosition !== undefined;
+  const hasTotal = value.totalCount !== undefined;
+  if (hasStart !== hasTotal) {
+    throw new Error(`${source} returned incomplete positional page metadata`);
+  }
+  if (hasStart && hasTotal) {
+    const startPosition = value.startPosition as number;
+    const totalCount = value.totalCount as number;
+    if (
+      startPosition < 0 ||
+      totalCount < startPosition + rows.length ||
+      rows.some((row, index) => row.position !== undefined && row.position !== startPosition + index)
+    ) {
+      throw new Error(`${source} returned inconsistent page positions`);
+    }
+  } else if (value.hasMoreOlder && !(typeof value.cursor === 'string' && value.cursor.length > 0)) {
+    throw new Error(`${source} returned older page flag without a cursor`);
   }
   return { ...value, rows } as SessionHistoryDirectoryPage;
 };
@@ -228,6 +237,13 @@ class HistoryRefreshSupersededError extends Error {
   constructor() {
     super('Roost history observation was superseded');
     this.name = 'HistoryRefreshSupersededError';
+  }
+}
+
+class HistoryIncrementalRebuildRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HistoryIncrementalRebuildRequiredError';
   }
 }
 
@@ -279,12 +295,18 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+class RoostHistoryPlaneMismatchError extends Error {
+  constructor() {
+    super('Plaintext remote Roost session history requires Loro Streams cloud replica');
+    this.name = 'RoostHistoryPlaneMismatchError';
+  }
+}
+
 function routeRoostHistory(
   owner: SessionHistoryReader,
   cloud: ReturnType<typeof createRoostHistoryReplica>,
   allowCloud: () => Promise<boolean>,
-  admitOwnerRead: () => Promise<unknown>,
-  { active = () => true, onCloudHistoryRoute, onHistorySync }: RoostHistoryObservationOptions
+  { active = () => true, onHistorySync }: RoostHistoryObservationOptions
 ) {
   type SelectedReader = {
     readonly reader: SessionHistoryReader;
@@ -296,26 +318,15 @@ function routeRoostHistory(
     selection?: SelectedReader;
     observation?: SessionObservation;
   };
-  type OwnerAdmission = {
-    readonly result: Promise<void>;
-    readonly resumeStreams: () => void;
-    readonly cancel: () => void;
-  };
 
   let selection: SelectedReader | undefined;
   let selectionNumber = 0;
   let opening: Promise<SelectedReader> | undefined;
   let planeCheck: Promise<boolean> | undefined;
-  let streamProbe: Promise<void> | undefined;
-  let ownerAdmission: OwnerAdmission | undefined;
-  let retry: ReturnType<typeof setTimeout> | undefined;
-  let failures = 0;
   let disposed = false;
   let cloudAllowed = false;
-  let pendingReads = 0;
   let lastStatus: RoostHistorySyncState | undefined;
   const observers = new Set<Observer>();
-  const hasReaders = () => observers.size > 0 || pendingReads > 0;
   const closeError = () => new DOMException('Roost session bridge is disposed', 'AbortError');
 
   const assertOpen = () => {
@@ -329,7 +340,8 @@ function routeRoostHistory(
       source === lastStatus?.source &&
       status.phase === lastStatus.phase &&
       status.httpStatus === lastStatus.httpStatus &&
-      status.newerVersionPending === lastStatus.newerVersionPending
+      status.newerVersionPending === lastStatus.newerVersionPending &&
+      status.writeBlocked === lastStatus.writeBlocked
     )
       return;
     lastStatus = { ...status, source };
@@ -356,39 +368,14 @@ function routeRoostHistory(
     };
     selection = selected;
     previous?.invalidated.abort();
-    onCloudHistoryRoute?.(reader === cloud.history);
     emitStatus();
     if (previous) {
       for (const observer of observers) {
         if (!observer.observation) continue;
         attach(observer, selected);
-        observer.listener({ kind: 'structure', from: 0, to: Number.MAX_SAFE_INTEGER });
+        observer.listener({ kind: 'structure' });
       }
     }
-  };
-  const clearRetry = () => {
-    if (retry) clearTimeout(retry);
-    retry = undefined;
-  };
-  const scheduleRetry = () => {
-    if (retry || disposed || !cloudAllowed || !hasReaders() || !active()) return;
-    failures++;
-    retry = setTimeout(
-      () => {
-        retry = undefined;
-        if (hasReaders() && active()) void probeStreams();
-      },
-      Math.min(30_000, 500 * 2 ** Math.min(failures, 6))
-    );
-  };
-  const settleStreams = () => {
-    clearRetry();
-    failures = 0;
-    const pending = ownerAdmission;
-    ownerAdmission = undefined;
-    select(cloud.history);
-    emitStatus();
-    pending?.resumeStreams();
   };
   const checkPlane = () =>
     (planeCheck ??= (async () => {
@@ -396,30 +383,13 @@ function routeRoostHistory(
       assertOpen();
       if (cloudAllowed !== allowed) {
         cloudAllowed = allowed;
-        clearRetry();
-        failures = 0;
-        const pending = ownerAdmission;
-        ownerAdmission = undefined;
         if (selection) select(allowed ? cloud.history : owner);
-        pending?.resumeStreams();
       }
       emitStatus();
       return allowed;
     })().finally(() => {
       planeCheck = undefined;
     }));
-  const probeStreams = () =>
-    (streamProbe ??= (async () => {
-      if (!(await checkPlane()) || cloud.syncStatus().phase === 'refused') return;
-      await cloud.prepareLatestWindow();
-      if (await checkPlane()) settleStreams();
-    })()
-      .catch(() => {
-        if (cloud.syncStatus().phase !== 'refused') scheduleRetry();
-      })
-      .finally(() => {
-        streamProbe = undefined;
-      }));
   const initialReader = () => {
     assertOpen();
     if (selection) return Promise.resolve(selection);
@@ -431,64 +401,17 @@ function routeRoostHistory(
       opening = undefined;
     }));
   };
-  const recoverOwner = () => {
-    if (ownerAdmission) return ownerAdmission.result;
-    if (disposed || selection?.reader !== cloud.history || !cloudAllowed) return Promise.resolve();
-    if (cloud.syncStatus().phase === 'refused') return Promise.resolve();
-
-    const selected = selection;
-    const result = createDeferred<void>();
-    const admission: OwnerAdmission = {
-      result: result.promise,
-      resumeStreams: () => result.resolve(),
-      cancel: () => result.reject(closeError()),
-    };
-    ownerAdmission = admission;
-    void admitOwnerRead().then(
-      () => {
-        if (ownerAdmission !== admission || selection !== selected) return;
-        ownerAdmission = undefined;
-        select(owner);
-        result.resolve();
-      },
-      (error) => {
-        if (ownerAdmission !== admission) return;
-        ownerAdmission = undefined;
-        result.reject(error);
-        scheduleRetry();
-      }
-    );
-    if (!retry) void probeStreams();
-    return result.promise;
-  };
   const refresh = () => {
-    if (disposed || !selection || !active()) return;
-    if (selection.reader === owner || ownerAdmission) {
-      if (!retry) void probeStreams();
-      return;
-    }
+    if (disposed || !selection) return;
     void checkPlane()
       .then((allowed) => {
-        if (allowed) cloud.refresh();
+        if (allowed && active()) cloud.refresh();
       })
       .catch(() => {});
   };
-  const unsubscribePublication = cloud.watchPublication(() => {
-    clearRetry();
-    refresh();
-  });
   const unsubscribeStatus = cloud.watchSyncStatus(() => {
     if (disposed || !cloudAllowed) return;
-    const { phase } = cloud.syncStatus();
-    if (phase === 'refused') settleStreams();
-    else emitStatus();
-    if (
-      selection?.reader === cloud.history &&
-      observers.size &&
-      active() &&
-      cloud.ownerReadAllowed()
-    )
-      void recoverOwner().catch(() => {});
+    emitStatus();
   });
   const sourceChanged = Symbol('Roost history source changed');
   const whileSelected = async <T>(
@@ -509,11 +432,9 @@ function routeRoostHistory(
       signal.removeEventListener('abort', invalidate);
     }
   };
-  const readSelected = async <T>(
-    work: (selected: SelectedReader) => T | Promise<T>
-  ): Promise<T> => {
-    let retriedStreams = false;
+  const read = async <T>(work: (selected: SelectedReader) => T | Promise<T>): Promise<T> => {
     for (;;) {
+      if (selection) await checkPlane();
       const selected = await initialReader();
       try {
         const value = await whileSelected(selected, () => work(selected));
@@ -522,41 +443,38 @@ function routeRoostHistory(
       } catch (error) {
         assertOpen();
         if (selection !== selected) continue;
-        if (selected.reader === cloud.history && canReadRoostHistoryFromOwnerAfter(error)) {
-          await whileSelected(selected, recoverOwner);
-          if (selection === selected && !retriedStreams) {
-            retriedStreams = true;
-            continue;
-          }
-        } else if (
-          selected.reader === owner &&
-          error instanceof SessionHistoryRequestError &&
-          error.failure.source === 'transport'
-        ) {
-          if (streamProbe) await whileSelected(selected, () => streamProbe!);
-          else if (cloudAllowed) await whileSelected(selected, probeStreams);
+        if (error instanceof RoostHistoryPlaneMismatchError) {
+          const allowed = await checkPlane();
+          if (allowed && selection !== selected) continue;
         }
-        assertOpen();
-        if (selection === selected) throw error;
+        throw error;
       }
     }
   };
-  const read = async <T>(work: (selected: SelectedReader) => T | Promise<T>): Promise<T> => {
-    pendingReads++;
-    try {
-      if (selection?.reader === owner && cloudAllowed && !retry && active()) void probeStreams();
-      return await readSelected(work);
-    } finally {
-      pendingReads--;
-      if (!hasReaders()) clearRetry();
-    }
-  };
-  const pageWithSource = (selected: SelectedReader, page: SessionHistoryDirectoryPage) =>
-    page.cursor ? { ...page, cursor: selected.cursorPrefix + page.cursor } : page;
+  const pageWithSource = (
+    selected: SelectedReader,
+    page: SessionHistoryDirectoryPage
+  ): SessionHistoryDirectoryPage => ({
+    ...page,
+    cursor: page.cursor ? selected.cursorPrefix + page.cursor : page.cursor,
+    ...(page.forwardCursor !== undefined
+      ? {
+          forwardCursor: page.forwardCursor
+            ? selected.cursorPrefix + page.forwardCursor
+            : page.forwardCursor,
+        }
+      : {}),
+  });
   const history: SessionHistoryReader = {
     count: () => read(({ reader }) => reader.count()),
     readAt: (position) => read(({ reader }) => reader.readAt(position)),
     readTurn: (turnId) => read(({ reader }) => reader.readTurn(turnId)),
+    readTurns: (turnIds) =>
+      read(async ({ reader }) =>
+        reader.readTurns
+          ? await reader.readTurns(turnIds)
+          : await Promise.all(turnIds.map((id) => reader.readTurn(id)))
+      ),
     readRange: (from, to) => read(({ reader }) => reader.readRange(from, to)),
     readDirectory: (from, to) => read(({ reader }) => reader.readDirectory(from, to)),
     readMetadata: () => read(({ reader }) => reader.readMetadata!()),
@@ -575,6 +493,31 @@ function routeRoostHistory(
           await reader.readOlderDirectoryPage!(cursor.slice(cursorPrefix.length), limit)
         );
       }),
+    readOldestDirectoryPage: (limit) =>
+      read(async (selected) => {
+        if (!selected.reader.readOldestDirectoryPage) {
+          throw new Error('Roost history source does not support forward directory paging');
+        }
+        return pageWithSource(selected, await selected.reader.readOldestDirectoryPage(limit));
+      }),
+    readNewerDirectoryPage: (cursor, limit) =>
+      read(async (selected) => {
+        const { reader, cursorPrefix } = selected;
+        if (!cursor.startsWith(cursorPrefix)) throw new Error('Roost history source changed');
+        if (!reader.readNewerDirectoryPage) {
+          throw new Error('Roost history source does not support forward directory paging');
+        }
+        return pageWithSource(
+          selected,
+          await reader.readNewerDirectoryPage(cursor.slice(cursorPrefix.length), limit)
+        );
+      }),
+    compareTurnOrder: (leftTurnId, rightTurnId) =>
+      read(async ({ reader }) =>
+        reader.compareTurnOrder
+          ? await reader.compareTurnOrder(leftTurnId, rightTurnId)
+          : await compareTurnOrderByScan(reader, leftTurnId, rightTurnId)
+      ),
     observe(listener) {
       const observer: Observer = { listener };
       observers.add(observer);
@@ -597,7 +540,6 @@ function routeRoostHistory(
         unsubscribe() {
           observers.delete(observer);
           observer.observation?.unsubscribe();
-          if (!hasReaders()) clearRetry();
         },
       };
     },
@@ -609,15 +551,22 @@ function routeRoostHistory(
         reader === cloud.history ? cloud.readPublishedSnapshot() : readOwner()
       ),
     usingCloud: () => selection?.reader === cloud.history,
+    resolveCloudWrite: async () => {
+      assertOpen();
+      const allowed = await checkPlane();
+      if (!allowed) return undefined;
+      const syncStatus = cloud.syncStatus();
+      if (syncStatus.phase === 'refused') {
+        throw new RoostCloudHistoryRequestError(syncStatus.httpStatus ?? 403);
+      }
+      if (!selection) select(cloud.history);
+      return cloud;
+    },
     refresh,
     dispose() {
       disposed = true;
       selection?.invalidated.abort();
-      ownerAdmission?.cancel();
-      ownerAdmission = undefined;
-      unsubscribePublication();
       unsubscribeStatus();
-      clearRetry();
       for (const observer of observers) observer.observation?.unsubscribe();
       observers.clear();
       cloud.dispose();
@@ -640,6 +589,10 @@ const createRoostSessionDataFactoryFromTransport =
       typeof options.incremental === 'function'
         ? options.incremental()
         : options.incremental === true;
+    const cursorPagingEnabled = () =>
+      typeof options.cursorPaging === 'function'
+        ? options.cursorPaging()
+        : (options.cursorPaging ?? incrementalEnabled());
     const coherentInspectionEnabled = () =>
       typeof options.coherentInspection === 'function'
         ? options.coherentInspection()
@@ -665,16 +618,17 @@ const createRoostSessionDataFactoryFromTransport =
         return undefined;
       }
     };
-    const bodies = new Map<string, { turn: SessionHistoryInput; position?: number }>();
-    const rememberBody = (turn: SessionHistoryInput, position?: number) => {
+    const bodies = new Map<string, SessionHistoryInput>();
+    const rememberBody = (turn: SessionHistoryInput) => {
       bodies.delete(turn.id);
-      bodies.set(turn.id, { turn: structuredClone(turn), position });
+      bodies.set(turn.id, structuredClone(turn));
       while (bodies.size > 200) bodies.delete(bodies.keys().next().value!);
     };
     let ownerRevision: number | undefined;
     let historyEpoch = 0;
     let hasIncrementalCheckpoint = false;
     let replacingSnapshot = false;
+    let replacingOwnerReset = false;
     let displayedCacheRevision: number | undefined;
     let appliedCheckpoint: string | undefined;
     let seenCacheRevision: number | undefined;
@@ -692,6 +646,8 @@ const createRoostSessionDataFactoryFromTransport =
         !head ||
         !delta ||
         delta.baseCheckpoint !== query.checkpoint ||
+        delta.includeBodies !== query.includeBodies ||
+        delta.latestLimit !== query.latestLimit ||
         delta.includeBodiesFrom !== query.includeBodiesFrom ||
         delta.withPatches !== query.withPatches ||
         delta.response.sessionId !== sessionId ||
@@ -711,11 +667,25 @@ const createRoostSessionDataFactoryFromTransport =
       return delta.response;
     };
 
-    const readOwner = (query: SessionHistoryReadQuery): Promise<SessionHistoryReadResponse> => {
+    const readOwner = (
+      query: SessionHistoryReadQuery,
+      readOptions?: { readonly skipCacheCommit?: boolean }
+    ): Promise<SessionHistoryReadResponse> => {
       const incremental = incrementalEnabled();
-      if (incremental && (query.kind === 'readLatestPage' || query.kind === 'readOlderPage'))
+      const cursorPaging = cursorPagingEnabled();
+      if (query.kind === 'readLatestPage' || query.kind === 'readOlderPage') {
+        query = {
+          ...query,
+          ...(cursorPaging ? { cursorAddressed: true as const } : {}),
+          ...(incremental ? { withCheckpoint: true } : {}),
+        };
+      } else if (
+        incremental &&
+        (query.kind === 'readOldestPage' || query.kind === 'readNewerPage')
+      )
         query = { ...query, withCheckpoint: true };
-      const key = JSON.stringify(query);
+      const skipCacheCommit = readOptions?.skipCacheCommit === true;
+      const key = skipCacheCommit ? `no-commit:${JSON.stringify(query)}` : JSON.stringify(query);
       const pending = pendingReads.get(key);
       if (pending) return pending;
       const next = (async () => {
@@ -734,17 +704,24 @@ const createRoostSessionDataFactoryFromTransport =
         const coherentProgress =
           incremental &&
           (query.kind === 'readChanges' ||
-            ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+            ((query.kind === 'readLatestPage' ||
+              query.kind === 'readOlderPage' ||
+              query.kind === 'readOldestPage' ||
+              query.kind === 'readNewerPage') &&
               query.withCheckpoint));
         if (
           revision === undefined ||
-          count === undefined ||
           !Number.isSafeInteger(revision) ||
-          !Number.isSafeInteger(count)
+          (count !== undefined && !Number.isSafeInteger(count))
         ) {
           throw new Error('Roost history read has no durable observation');
         }
-        if ((query.kind === 'readTurn' || query.kind === 'readRange') && query.atCheckpoint)
+        if (
+          (query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
+            query.kind === 'readRange') &&
+          query.atCheckpoint
+        )
           return response;
         if (!coherentProgress && ownerRevision !== undefined && revision < ownerRevision) {
           throw new HistoryRefreshSupersededError();
@@ -758,7 +735,7 @@ const createRoostSessionDataFactoryFromTransport =
             query.withCheckpoint &&
             subscriptionEnabled() &&
             transport.subscribeHistory !== undefined);
-        await notifyChanged(response.historyChange, revision, count, !checkpointCoversThisRead);
+        await notifyChanged(response.historyChange, revision, !checkpointCoversThisRead);
         if (
           disposed ||
           epoch !== historyEpoch ||
@@ -769,31 +746,47 @@ const createRoostSessionDataFactoryFromTransport =
         if (firstOwnerObservation && !(incrementalEnabled() && hasIncrementalCheckpoint)) {
           // Cached bootstrap can overlap this first authoritative reply.
           observedDirectoryEpoch += 1;
-          for (const listener of listeners) listener({ kind: 'structure', from: 0, to: count });
+          for (const listener of listeners) listener({ kind: 'structure' });
         }
-        if (query.kind === 'readLatestPage' || query.kind === 'readOlderPage') {
+        if (
+          query.kind === 'readLatestPage' ||
+          query.kind === 'readOlderPage' ||
+          query.kind === 'readOldestPage' ||
+          query.kind === 'readNewerPage'
+        ) {
           const page = validateDirectoryPage(response.result, 'Roost history page');
           if (page.checkpoint !== undefined && typeof page.checkpoint !== 'string')
             throw new Error('Roost history page checkpoint is malformed');
           if (incrementalEnabled() && page.checkpoint) hasIncrementalCheckpoint = true;
           const turns = validateHistory(response.pageTurns, 'Roost history page bodies');
           if (
-            page.totalCount !== count ||
+            (page.totalCount !== undefined && count !== undefined && page.totalCount !== count) ||
             turns.length !== page.rows.length ||
             turns.some((turn, index) => turn.id !== page.rows[index]?.turnId)
           ) {
             throw new Error('Roost page bodies and directory disagree');
           }
-          turns.forEach((turn, index) => rememberBody(turn, (page.startPosition ?? 0) + index));
-          if (!replacingSnapshot)
-            await cached(() => cache.acceptPage(page, turns, revision, response.historyChange));
+          if (
+            query.kind !== 'readOlderPage' ||
+            revision >= Math.max(ownerRevision ?? 0, observedHistoryRevision)
+          ) {
+            turns.forEach((turn) => rememberBody(turn));
+          }
+          if (!skipCacheCommit && !replacingSnapshot && query.kind === 'readLatestPage')
+            await cached(() =>
+              cache.acceptPage(page, turns, revision, response.historyChange, undefined, false)
+            );
         } else if (query.kind === 'readTurn' || query.kind === 'readAt') {
           const read = validateTurnRead(response.result, 'Roost turn read');
-          if (read.state === 'ready')
-            rememberBody(
-              read.turn as SessionHistoryInput,
-              query.kind === 'readAt' ? query.position : undefined
-            );
+          if (read.state === 'ready') rememberBody(read.turn as SessionHistoryInput);
+        } else if (query.kind === 'readTurns') {
+          if (!Array.isArray(response.result)) {
+            throw new Error('Roost history readTurns returned malformed result');
+          }
+          for (const item of response.result) {
+            const read = validateTurnRead(item, 'Roost turn batch read');
+            if (read.state === 'ready') rememberBody(read.turn as SessionHistoryInput);
+          }
         }
         if (
           disposed ||
@@ -827,14 +820,12 @@ const createRoostSessionDataFactoryFromTransport =
           await notifyChanged(
             undefined,
             head.revision,
-            head.count,
             !subscriptionEnabled() || transport.subscribeHistory === undefined
           );
         } else if (changedOfflineSnapshot) {
           bodies.clear();
           observedDirectoryEpoch += 1;
-          for (const listener of listeners)
-            listener({ kind: 'structure', from: 0, to: head.count });
+          for (const listener of listeners) listener({ kind: 'structure' });
         }
       }
       return head &&
@@ -848,7 +839,7 @@ const createRoostSessionDataFactoryFromTransport =
 
     const readCount = async (): Promise<number> => {
       const head = await canReadCache();
-      if (head) return head.count;
+      if (head && !head.hasMoreOlder) return head.turnIds.length;
       const result = await readHistory({ kind: 'count' });
       if (!Number.isSafeInteger(result) || (result as number) < 0) {
         throw new Error('Roost history count returned a malformed result');
@@ -863,9 +854,10 @@ const createRoostSessionDataFactoryFromTransport =
       const count = await readCount();
       from = Math.max(0, Math.min(from, count));
       to = Math.max(from, Math.min(to, count));
-      if (await canReadCache()) {
-        const stored = await cached(() => cache.readRows(from, to));
-        if (stored) return stored.map((entry) => entry.row);
+      const head = await canReadCache();
+      if (head && !head.hasMoreOlder) {
+        const all = await cached(() => cache.readCompleteDirectory(head));
+        if (all) return all.slice(from, to);
       }
       const rows: SessionDirectoryRow[] = [];
       for (let start = from; start < to; start += READ_PAGE_SIZE) {
@@ -879,7 +871,7 @@ const createRoostSessionDataFactoryFromTransport =
             `Roost history directory returned ${page.length} rows for [${start}, ${end})`
           );
         }
-        if (page.some((row, index) => row.position !== start + index)) {
+        if (page.some((row, index) => row.position !== undefined && row.position !== start + index)) {
           throw new HistoryDirectoryChangedDuringReadError(
             `Roost history directory positions changed while reading [${start}, ${end})`
           );
@@ -897,10 +889,14 @@ const createRoostSessionDataFactoryFromTransport =
     ) => validateHistory(await readHistory(query), 'Roost history read');
 
     const readRange = async (from: number, to: number): Promise<readonly SessionTurnRead[]> => {
-      if (await canReadCache()) {
-        const stored = await cached(() => cache.readRows(from, to));
-        if (stored)
-          return stored.map((entry) => ({ state: 'ready', turn: entry.turn as SessionTurn }));
+      const head = await canReadCache();
+      if (head && !head.hasMoreOlder) {
+        const all = await cached(() => cache.readAllTurns());
+        if (all) {
+          return all
+            .slice(Math.max(0, from), Math.max(0, to))
+            .map((turn) => ({ state: 'ready', turn: turn as SessionTurn }));
+        }
       }
       const reads: SessionTurnRead[] = [];
       for (let start = from; start < to; start += READ_PAGE_SIZE) {
@@ -915,15 +911,14 @@ const createRoostSessionDataFactoryFromTransport =
     };
 
     let observedHistoryRevision = 0;
-    let observedHistoryCount: number | undefined;
     let latestChange: SessionHistoryChange | null | undefined;
     let observedDirectoryEpoch = 0;
     let notificationQueue: Promise<void> = Promise.resolve();
-    const notifyAppliedChanges = (from: number | undefined, to: number, ids: readonly string[]) => {
-      if (from !== undefined) observedDirectoryEpoch++;
+    const notifyAppliedChanges = (structure: boolean, ids: readonly string[]) => {
+      if (structure) observedDirectoryEpoch++;
       for (const listener of listeners) {
         try {
-          if (from !== undefined) listener({ kind: 'structure', from, to });
+          if (structure) listener({ kind: 'structure' });
           if (ids.length) listener({ kind: 'changed', ids: [...ids] });
         } catch (error) {
           console.error('Roost history observer failed', error);
@@ -932,7 +927,6 @@ const createRoostSessionDataFactoryFromTransport =
     };
     const adoptCachedHead = (head: RoostCachedHead) => {
       if (!head.checkpoint || head.checkpoint === appliedCheckpoint) return;
-      const previousCount = observedHistoryCount ?? 0;
       const changes = appliedCheckpoint
         ? roostCachedChangesSince(head, appliedCheckpoint)
         : undefined;
@@ -942,38 +936,33 @@ const createRoostSessionDataFactoryFromTransport =
       historyEpoch++;
       ownerRevision = head.revision;
       observedHistoryRevision = head.revision;
-      observedHistoryCount = head.count;
       latestChange = undefined;
       replacingSnapshot = false;
+      replacingOwnerReset = false;
       hasIncrementalCheckpoint = true;
       displayedCacheRevision = head.revision;
       seenCacheRevision = head.revision;
       if (!changes) {
         bodies.clear();
-        notifyAppliedChanges(0, Math.max(previousCount, head.count), []);
+        notifyAppliedChanges(true, []);
         return;
       }
       const ids = new Set<string>();
-      let from = Infinity;
-      let count = head.count;
+      let structure = false;
       for (const change of changes) {
-        from = Math.min(from, change.from ?? Infinity);
-        count = Math.max(count, change.previousCount);
+        if (change.structure || change.removedIds.length > 0) structure = true;
+        for (const id of change.removedIds) bodies.delete(id);
         for (const id of change.ids) {
           ids.add(id);
           bodies.delete(id);
         }
       }
-      if (from < Infinity) {
-        for (const [id, entry] of bodies)
-          if (entry.position === undefined || entry.position >= from) bodies.delete(id);
-      }
-      notifyAppliedChanges(from < Infinity ? from : undefined, count, [...ids]);
+      if (structure) bodies.clear();
+      notifyAppliedChanges(structure, [...ids]);
     };
     const notifyChanged = (
       change?: SessionHistoryChange | null,
       revision?: number,
-      count?: number,
       requestRefresh = true
     ): Promise<void> => {
       const epoch = historyEpoch;
@@ -988,7 +977,6 @@ const createRoostSessionDataFactoryFromTransport =
           revision !== undefined
         ) {
           observedHistoryRevision = revision;
-          if (count !== undefined) observedHistoryCount = count;
           latestChange = change;
           bodies.clear();
           if (requestRefresh) scheduleRefresh();
@@ -996,22 +984,15 @@ const createRoostSessionDataFactoryFromTransport =
         }
         const hasRevisionGap = revision !== undefined && revision !== observedHistoryRevision + 1;
         latestChange = change;
-        if (hasRevisionGap || change === undefined) bodies.clear();
+        if (hasRevisionGap || change === undefined || change?.kind === 'structure') bodies.clear();
         else if (change?.kind === 'changed') for (const id of change.ids) bodies.delete(id);
-        else if (change?.kind === 'structure') {
-          for (const [id, entry] of bodies) {
-            if (entry.position === undefined || entry.position >= (change.from ?? 0))
-              bodies.delete(id);
-          }
-        }
         if (requestRefresh) scheduleRefresh();
         if (revision === undefined || change === undefined || hasRevisionGap) {
           if (revision !== undefined) observedHistoryRevision = revision;
-          observedHistoryCount = count ?? observedHistoryCount ?? 0;
           observedDirectoryEpoch += 1;
           for (const listener of listeners) {
             try {
-              listener({ kind: 'structure', from: 0, to: observedHistoryCount });
+              listener({ kind: 'structure' });
             } catch (error) {
               console.error('Roost history observer failed', error);
             }
@@ -1020,7 +1001,6 @@ const createRoostSessionDataFactoryFromTransport =
         }
 
         observedHistoryRevision = revision;
-        if (count !== undefined) observedHistoryCount = count;
         if (change === null) return;
         if (change.kind === 'structure') {
           observedDirectoryEpoch += 1;
@@ -1061,8 +1041,7 @@ const createRoostSessionDataFactoryFromTransport =
           before.revision < (localHead.directoryRevision ?? localHead.revision))
       ) {
         observedDirectoryEpoch += 1;
-        for (const listener of listeners)
-          listener({ kind: 'structure', from: 0, to: localHead.count });
+        for (const listener of listeners) listener({ kind: 'structure' });
         throw new Error('Roost cached page cursor needs rebasing');
       }
       if ((query.kind === 'readLatestPage' || before) && localHead) {
@@ -1073,88 +1052,67 @@ const createRoostSessionDataFactoryFromTransport =
             (incrementalEnabled() && stored.head.checkpoint !== undefined) ||
             stored.head.revision >= Math.max(ownerRevision, observedHistoryRevision))
         ) {
-          stored.turns.forEach((turn, index) =>
-            rememberBody(turn, (stored.page.startPosition ?? 0) + index)
-          );
+          stored.turns.forEach((turn) => rememberBody(turn));
           if (ownerRevision === undefined) displayedCacheRevision = stored.head.revision;
           return { page: stored.page, directoryEpoch };
         }
       }
       if (before) {
-        if (incrementalEnabled() && localHead?.checkpoint && !replacingSnapshot) {
-          // Reconcile an exact page against the cache transaction that will
-          // install it. A tail publication alone does not invalidate its rows.
-          const from = Math.max(0, before.end - query.limit);
-          const response = await transport.readHistory({
-            kind: 'readRange',
-            from,
-            to: before.end,
-            atCheckpoint: localHead.checkpoint,
-          });
-          if (
-            disposed ||
-            replacingSnapshot ||
-            response.historyRevision !== localHead.revision ||
-            response.historyCount !== localHead.count ||
-            !Array.isArray(response.result) ||
-            response.result.length !== before.end - from
-          )
-            throw new HistoryRefreshSupersededError();
-          const turns = response.result.map((value) => {
-            const read = validateTurnRead(value, 'Roost cached page recovery');
-            if (read.state !== 'ready') throw new Error('Roost cached page body is unavailable');
-            return read.turn as SessionHistoryInput;
-          });
-          const page = await cached(() => cache.retainOlderPage(localHead, from, turns));
-          if (!page || disposed || replacingSnapshot) throw new HistoryRefreshSupersededError();
-          return { page, directoryEpoch };
-        }
-        // A durable cursor survives owner restarts. Resolve its absolute edge
-        // through the existing reverse API if this replica lacks that page.
-        let response = await readOwner({ kind: 'readLatestPage', limit: 40 });
-        let page = validateDirectoryPage(response.result, 'Roost history page');
-        if (response.historyRevision !== before.revision) {
-          for (const listener of listeners)
-            listener({ kind: 'structure', from: 0, to: page.totalCount });
-          throw new Error('Roost cached page cursor needs rebasing');
-        }
-        const from = Math.max(0, before.end - query.limit);
-        const rows = page.rows.filter(
-          (row) => row.position !== undefined && row.position >= from && row.position < before.end
-        );
-        while ((page.startPosition ?? 0) > from && page.cursor) {
-          response = await readOwner({
-            kind: 'readOlderPage',
-            cursor: page.cursor,
-            limit: Math.min(500, (page.startPosition ?? 0) - from),
-          });
-          page = validateDirectoryPage(response.result, 'Roost history page');
-          if (response.historyRevision !== before.revision) {
-            throw new Error('Roost cached page cursor needs rebasing');
-          }
-          rows.unshift(
-            ...page.rows.filter(
-              (row) =>
-                row.position !== undefined && row.position >= from && row.position < before.end
-            )
-          );
-        }
         if (
-          rows.length !== before.end - from ||
-          rows.some((row, index) => row.position !== from + index)
+          localHead &&
+          !replacingSnapshot &&
+          localHead.hasMoreOlder &&
+          localHead.olderCursor &&
+          localHead.turnIds[0] === before.beforeTurnId
         ) {
-          throw new Error('Roost cached page edge is stale');
+          // Reconcile an exact older page against the cache transaction that installs it.
+          // A tail-only edit in another tab does not invalidate this older page.
+          const cursorPaging = cursorPagingEnabled();
+          const response = await transport.readHistory({
+            kind: 'readOlderPage',
+            cursor: localHead.olderCursor,
+            limit: query.limit,
+            ...(cursorPaging ? { cursorAddressed: true as const } : {}),
+            ...(incrementalEnabled() ? { withCheckpoint: true as const } : {}),
+          });
+          if (disposed || replacingSnapshot) throw new HistoryRefreshSupersededError();
+          const olderPage = validateDirectoryPage(response.result, 'Roost older page');
+          const turns = validateHistory(response.pageTurns, 'Roost older page bodies');
+          let retained = await cached(() => cache.retainOlderPage(localHead, olderPage, turns));
+          if (
+            retained === null &&
+            olderPage.checkpoint &&
+            olderPage.checkpoint !== localHead.checkpoint &&
+            !disposed &&
+            !replacingSnapshot
+          ) {
+            for (let attempt = 0; attempt < 2 && retained === null; attempt += 1) {
+              if (activeRefreshPromise) await activeRefreshPromise;
+              else await refresh(true);
+              if (disposed || replacingSnapshot) break;
+              const freshHead = await cached(() => cache.getHead());
+              if (!freshHead || freshHead.turnIds[0] !== localHead.turnIds[0]) break;
+              retained = await cached(() =>
+                cache.retainOlderPage(localHead, olderPage, turns, {
+                  allowMonotonicNonStructuralBridge: true,
+                })
+              );
+              if (retained !== null) break;
+              if (freshHead.checkpoint === olderPage.checkpoint) break;
+            }
+          }
+          if (retained === null) throw new HistoryRefreshSupersededError();
+          if (retained && !disposed && !replacingSnapshot) {
+            turns.forEach((turn) => rememberBody(turn));
+            return { page: retained, directoryEpoch };
+          }
+          if (disposed || replacingSnapshot) throw new HistoryRefreshSupersededError();
+          turns.forEach((turn) => rememberBody(turn));
+          return { page: olderPage, directoryEpoch };
         }
-        return {
-          page: {
-            startPosition: from,
-            totalCount: page.totalCount,
-            rows,
-            hasMoreOlder: from > 0,
-            cursor: from > 0 ? roostCacheCursor(before.revision, from) : null,
-          },
-          directoryEpoch,
-        };
+        observedDirectoryEpoch += 1;
+        for (const listener of listeners) listener({ kind: 'structure' });
+        throw new Error('Roost cached page cursor needs rebasing');
       }
       const response = await readOwner(query);
       const page = validateDirectoryPage(response.result, 'Roost history page');
@@ -1173,16 +1131,23 @@ const createRoostSessionDataFactoryFromTransport =
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let refreshTimerDelay = 0;
     let refreshing = false;
+    let activeRefreshPromise: Promise<void> | undefined;
     let refreshRequested = false;
     let retryDelay = 250;
     let consecutiveSupersessions = 0;
-    const refresh = async () => {
+    const refresh = async (allowWithoutListeners = false): Promise<void> => {
       if (!active()) return;
-      if (disposed || refreshing || listeners.size === 0) return;
+      if (disposed || (!allowWithoutListeners && listeners.size === 0)) return;
+      if (refreshing) {
+        if (activeRefreshPromise) await activeRefreshPromise;
+        return;
+      }
       refreshing = true;
       refreshRequested = false;
       let epoch = historyEpoch;
-      try {
+      let run: Promise<void> | undefined;
+      run = (async () => {
+        try {
         const prior = await cached(() => cache.getHead());
         if (epoch !== historyEpoch) return;
         if (appliedCheckpoint && prior?.checkpoint && prior.checkpoint !== appliedCheckpoint) {
@@ -1195,36 +1160,35 @@ const createRoostSessionDataFactoryFromTransport =
           replacingSnapshot = true;
           bodies.clear();
         }
-        if (incrementalEnabled() && prior && checkpoint) {
+        if (!replacingSnapshot && incrementalEnabled() && prior && checkpoint) {
           const withPatches = patchesEnabled() && prior.checkpoint !== undefined;
           const response = await readOwner({
             kind: 'readChanges',
             checkpoint,
-            includeBodiesFrom: prior.start,
+            includeBodies: true,
+            latestLimit: 40,
             ...(withPatches ? { withPatches: true as const } : {}),
           });
           const revision = response.historyRevision!;
-          const count = response.historyCount!;
           const change = SessionHistoryChangesSchema.parse(response.result);
-          if (
-            change.state === 'ready' &&
-            change.checkpoint === prior.checkpoint &&
-            change.ids.length === 0 &&
-            change.from === undefined &&
-            response.historyRevision === prior.revision &&
-            response.historyCount === prior.count
-          ) {
-            adoptCachedHead(prior);
-            retryDelay = 0;
-            consecutiveSupersessions = 0;
-            return;
-          }
           if (change.state === 'ready') {
-            const from = change.from === undefined ? undefined : Math.min(change.from, count);
-            const readBody = async (
-              query: Extract<SessionHistoryReadQuery, { kind: 'readTurn' | 'readRange' }>
-            ) => {
-              const read = () => readOwner({ ...query, atCheckpoint: change.checkpoint });
+            const hasStructure = Boolean(change.structure || change.from !== undefined);
+            const removedIds = change.removedIds ?? [];
+            if (
+              change.checkpoint === prior.checkpoint &&
+              change.ids.length === 0 &&
+              !hasStructure &&
+              removedIds.length === 0 &&
+              response.historyRevision === prior.revision
+            ) {
+              adoptCachedHead(prior);
+              retryDelay = 0;
+              consecutiveSupersessions = 0;
+              return;
+            }
+            const readTurnAtCheckpoint = async (turnId: string) => {
+              const read = () =>
+                readOwner({ kind: 'readTurn', turnId, atCheckpoint: change.checkpoint });
               try {
                 return await read();
               } catch (error) {
@@ -1233,7 +1197,8 @@ const createRoostSessionDataFactoryFromTransport =
               }
             };
             const affected = (await cached(() => cache.readAffected(change.ids))) ?? [];
-            const replacements: { position: number; turn: SessionHistoryInput }[] = [];
+            const changedTurns: SessionHistoryInput[] = [];
+            const removedSet = new Set(removedIds);
             const patches = new Map(
               withPatches && change.patches && change.patches.baseCheckpoint === prior.checkpoint
                 ? change.patches.turns.map((patch) => [patch.turnId, patch.operations])
@@ -1248,7 +1213,7 @@ const createRoostSessionDataFactoryFromTransport =
                     )
                   );
             for (const row of affected) {
-              if (from !== undefined && row.position >= from) continue;
+              if (removedSet.has(row.turnId)) continue;
               const operations = patches.get(row.turnId);
               if (operations) {
                 let prepared: SessionHistoryInput | undefined;
@@ -1261,82 +1226,84 @@ const createRoostSessionDataFactoryFromTransport =
                   // Keep the cached checkpoint; repair this body at the owner's target checkpoint.
                 }
                 if (prepared) {
-                  replacements.push({ position: row.position, turn: prepared });
+                  changedTurns.push(prepared);
                   continue;
                 }
               }
               if (changedBodies) {
                 const turn = changedBodies.get(row.turnId);
                 if (turn) {
-                  replacements.push({ position: row.position, turn });
+                  changedTurns.push(turn);
                   continue;
                 }
                 if (!change.patches?.turns.some((patch) => patch.turnId === row.turnId))
-                  throw new Error('Roost incremental body is incomplete');
+                  throw new HistoryIncrementalRebuildRequiredError(
+                    'Roost incremental body is incomplete'
+                  );
               }
-              const read = await readBody({ kind: 'readTurn', turnId: row.turnId });
-              if (read.historyRevision !== revision || read.historyCount !== count)
-                throw new HistoryRefreshSupersededError();
+              const read = await readTurnAtCheckpoint(row.turnId);
+              if (read.historyRevision !== revision) throw new HistoryRefreshSupersededError();
               const turn = validateTurnRead(read.result, 'Roost incremental body');
               if (turn.state !== 'ready' || turn.turn.id !== row.turnId)
-                throw new Error('Roost incremental turn is unavailable');
-              replacements.push({ position: row.position, turn: turn.turn as SessionHistoryInput });
+                throw new HistoryIncrementalRebuildRequiredError(
+                  'Roost incremental turn is unavailable'
+                );
+              changedTurns.push(turn.turn as SessionHistoryInput);
             }
-            const start =
-              prior.start >= count && count > 0
-                ? Math.max(0, count - 40)
-                : Math.min(prior.start, count);
-            if (change.bodies !== undefined) {
-              const first = from === undefined ? undefined : Math.max(start, Math.min(from, count));
-              const suffix = validateHistory(change.bodies.suffix, 'Roost incremental suffix');
-              if (
-                change.bodies.from !== first ||
-                suffix.length !== (first === undefined ? 0 : count - first)
-              )
-                throw new Error('Roost incremental suffix is incomplete');
-              suffix.forEach((turn, offset) =>
-                replacements.push({ position: first! + offset, turn })
-              );
-            } else if (from !== undefined) {
-              for (
-                let position = Math.max(start, Math.min(from, count));
-                position < count;
-                position += READ_PAGE_SIZE
-              ) {
-                const read = await readBody({
-                  kind: 'readRange',
-                  from: position,
-                  to: Math.min(count, position + READ_PAGE_SIZE),
-                });
-                if (read.historyRevision !== revision || read.historyCount !== count)
+
+            let latestPage: SessionHistoryDirectoryPage | undefined;
+            let latestTurns: readonly SessionHistoryInput[] | undefined;
+            if (hasStructure) {
+              if (change.bodies?.latestPage && change.bodies.latestTurns) {
+                latestPage = validateDirectoryPage(
+                  change.bodies.latestPage,
+                  'Roost incremental latest page'
+                );
+                latestTurns = validateHistory(
+                  change.bodies.latestTurns,
+                  'Roost incremental latest turns'
+                );
+              } else {
+                const pageResp = await readOwner(
+                  { kind: 'readLatestPage', limit: 40 },
+                  { skipCacheCommit: true }
+                );
+                if (pageResp.historyRevision !== revision)
                   throw new HistoryRefreshSupersededError();
-                if (
-                  !Array.isArray(read.result) ||
-                  read.result.length !== Math.min(READ_PAGE_SIZE, count - position)
-                )
-                  throw new Error('Roost incremental range is incomplete');
-                read.result.forEach((value, offset) => {
-                  const turn = validateTurnRead(value, 'Roost incremental range');
-                  if (turn.state !== 'ready')
-                    throw new Error('Roost incremental range body is unavailable');
-                  replacements.push({
-                    position: position + offset,
-                    turn: turn.turn as SessionHistoryInput,
-                  });
-                });
+                latestPage = validateDirectoryPage(pageResp.result, 'Roost incremental page');
+                latestTurns = validateHistory(pageResp.pageTurns, 'Roost incremental page turns');
               }
             }
+
+            const latestWindowStart =
+              response.historyCount !== undefined
+                ? Math.max(0, response.historyCount - (latestPage?.rows.length ?? 0))
+                : !prior.hasMoreOlder
+                  ? Math.max(0, prior.turnIds.length - (latestPage?.rows.length ?? 0))
+                  : undefined;
+            const latestIdSet = new Set(latestPage?.rows.map((row) => row.turnId) ?? []);
+            const hasChangedOutsideLatest = change.ids.some(
+              (id) => !latestIdSet.has(id) && !removedSet.has(id)
+            );
+            const replacePrefix =
+              hasStructure &&
+              change.from !== undefined &&
+              (change.from === 0 ||
+                latestWindowStart === undefined ||
+                change.from < latestWindowStart) &&
+              (removedIds.length === 0 || hasChangedOutsideLatest);
+
             const applied = await cached(() =>
               epoch === historyEpoch
-                ? cache.applyChanges(
-                    prior,
-                    revision,
-                    count,
-                    change.checkpoint,
-                    from,
-                    replacements,
-                    { completeBodies: !withPatches, changedIds: change.ids }
-                  )
+                ? cache.applyChanges(prior, revision, change.checkpoint, {
+                    structure: hasStructure,
+                    ...(replacePrefix ? { replacePrefix: true } : {}),
+                    removedIds,
+                    changedTurns,
+                    ...(latestPage && latestTurns ? { latestPage, latestTurns } : {}),
+                    completeBodies: !withPatches,
+                    changedIds: change.ids,
+                  })
                 : Promise.resolve(false)
             );
             if (epoch !== historyEpoch) return;
@@ -1348,13 +1315,14 @@ const createRoostSessionDataFactoryFromTransport =
             if (disposed || epoch !== historyEpoch) return;
             hasIncrementalCheckpoint = true;
             replacingSnapshot = false;
+            replacingOwnerReset = false;
             appliedCheckpoint = change.checkpoint;
             if (revision < (ownerRevision ?? 0) || revision < observedHistoryRevision)
               refreshRequested = true;
             displayedCacheRevision = revision;
-            for (const replacement of replacements)
-              rememberBody(replacement.turn, replacement.position);
-            notifyAppliedChanges(from, Math.max(prior.count, count), change.ids);
+            for (const turn of changedTurns) rememberBody(turn);
+            if (latestTurns) for (const turn of latestTurns) rememberBody(turn);
+            notifyAppliedChanges(hasStructure || removedIds.length > 0, change.ids);
             retryDelay = refreshRequested ? 0 : 250;
             consecutiveSupersessions = 0;
             return;
@@ -1362,26 +1330,24 @@ const createRoostSessionDataFactoryFromTransport =
             // Revisions belong to a Native generation. An explicit owner reset
             // can start a new generation with a lower revision.
             ownerReset = true;
+            replacingOwnerReset = true;
             epoch = ++historyEpoch;
             ownerRevision = revision;
             observedHistoryRevision = revision;
-            observedHistoryCount = count;
             latestChange = undefined;
             replacingSnapshot = true;
             bodies.clear();
             observedDirectoryEpoch += 1;
-            for (const listener of listeners) listener({ kind: 'structure', from: 0, to: count });
+            for (const listener of listeners) listener({ kind: 'structure' });
           }
         }
         const delta = latestChange;
         const deltaRevision = observedHistoryRevision;
-        const deltaCount = observedHistoryCount;
         if (
           !replacingSnapshot &&
           prior &&
           prior.revision + 1 === deltaRevision &&
           delta?.kind === 'changed' &&
-          deltaCount !== undefined &&
           delta.ids.length <= 500
         ) {
           const responses = await Promise.all(
@@ -1394,7 +1360,7 @@ const createRoostSessionDataFactoryFromTransport =
                 throw new Error('Changed history turn is unavailable');
               return read.turn as SessionHistoryInput;
             });
-            const applied = await cached(() => cache.updateTurns(deltaRevision, deltaCount, turns));
+            const applied = await cached(() => cache.updateTurns(deltaRevision, turns));
             if (applied) {
               retryDelay = 250;
               consecutiveSupersessions = 0;
@@ -1407,19 +1373,26 @@ const createRoostSessionDataFactoryFromTransport =
         const page = validateDirectoryPage(response.result, 'Roost refresh page');
         if (displayedCacheRevision !== undefined && displayedCacheRevision !== revision) {
           displayedCacheRevision = undefined;
-          for (const listener of listeners)
-            listener({ kind: 'structure', from: 0, to: page.totalCount });
+          for (const listener of listeners) listener({ kind: 'structure' });
         }
         const rebuilding = replacingSnapshot;
         if (replacingSnapshot) {
           const turns = validateHistory(response.pageTurns, 'Roost replacement window');
           const applied = await cached(() =>
-            cache.acceptPage(page, turns, revision!, response.historyChange, prior, ownerReset)
+            cache.acceptPage(
+              page,
+              turns,
+              revision!,
+              response.historyChange,
+              prior,
+              ownerReset || replacingOwnerReset
+            )
           );
           if (applied === undefined) throw new Error('Roost history cache is unavailable');
           if (!applied) throw new HistoryRefreshSupersededError();
           if (disposed || epoch !== historyEpoch) return;
           replacingSnapshot = false;
+          replacingOwnerReset = false;
           hasIncrementalCheckpoint = page.checkpoint !== undefined;
           if (revision! < Math.max(ownerRevision ?? 0, observedHistoryRevision))
             refreshRequested = true;
@@ -1429,8 +1402,7 @@ const createRoostSessionDataFactoryFromTransport =
         // Without IndexedDB, an authoritative page is itself the readable view.
         if (!disposed && (rebuilding || (!prior && page.checkpoint !== previousCheckpoint))) {
           observedDirectoryEpoch += 1;
-          for (const listener of listeners)
-            listener({ kind: 'structure', from: 0, to: page.totalCount });
+          for (const listener of listeners) listener({ kind: 'structure' });
         }
         retryDelay = refreshRequested ? 0 : 250;
         consecutiveSupersessions = 0;
@@ -1438,7 +1410,11 @@ const createRoostSessionDataFactoryFromTransport =
         // Cached history remains readable. This retries connection recovery,
         // never a user command or an uncertain provider delivery.
         refreshRequested = true;
-        if (isHistorySuperseded(error)) {
+        if (error instanceof HistoryIncrementalRebuildRequiredError) {
+          replacingSnapshot = true;
+          consecutiveSupersessions = 0;
+          retryDelay = 0;
+        } else if (isHistorySuperseded(error)) {
           consecutiveSupersessions += 1;
           retryDelay =
             consecutiveSupersessions <= 2 ? 0 : Math.min(10_000, Math.max(250, retryDelay) * 2);
@@ -1446,17 +1422,21 @@ const createRoostSessionDataFactoryFromTransport =
           consecutiveSupersessions = 0;
           retryDelay = Math.min(10_000, Math.max(250, retryDelay) * 2);
         }
-      } finally {
-        refreshing = false;
-        const delay = refreshRequested ? retryDelay : options.pollIntervalMs;
-        if (delay !== undefined && !disposed && listeners.size > 0 && active()) {
-          refreshTimerDelay = delay;
-          refreshTimer = setTimeout(() => {
-            refreshTimer = undefined;
-            void refresh();
-          }, delay);
+        } finally {
+          refreshing = false;
+          if (activeRefreshPromise === run) activeRefreshPromise = undefined;
+          const delay = refreshRequested ? retryDelay : options.pollIntervalMs;
+          if (delay !== undefined && !disposed && listeners.size > 0 && active()) {
+            refreshTimerDelay = delay;
+            refreshTimer = setTimeout(() => {
+              refreshTimer = undefined;
+              void refresh();
+            }, delay);
+          }
         }
-      }
+      })();
+      activeRefreshPromise = run;
+      await run;
     };
     scheduleRefresh = () => {
       if (disposed || !active()) return;
@@ -1538,7 +1518,8 @@ const createRoostSessionDataFactoryFromTransport =
             action: 'open',
             id: crypto.randomUUID(),
             checkpoint: head?.checkpoint ?? head?.recoveryCheckpoint,
-            includeBodiesFrom: head?.start,
+            includeBodies: true,
+            latestLimit: 40,
             ...(patchesEnabled() && head?.checkpoint ? { withPatches: true as const } : {}),
           },
           (publication) => {
@@ -1590,7 +1571,7 @@ const createRoostSessionDataFactoryFromTransport =
     const history: SessionHistoryReader = {
       readMetadata: async () => {
         const head = await canReadCache();
-        if (head?.start === 0) {
+        if (head && !head.hasMoreOlder) {
           const rows = await cached(() => cache.readCompleteDirectory(head));
           if (rows) return readSessionHistoryMetadata({ readDirectory: () => rows });
         }
@@ -1604,9 +1585,10 @@ const createRoostSessionDataFactoryFromTransport =
       },
       count: readCount,
       async readAt(position) {
-        if (await canReadCache()) {
-          const stored = await cached(() => cache.readRows(position, position + 1));
-          if (stored?.[0]) return { state: 'ready', turn: stored[0].turn as SessionTurn };
+        const head = await canReadCache();
+        if (head && !head.hasMoreOlder && position >= 0 && position < head.turnIds.length) {
+          const stored = await cached(() => cache.readTurn(head.turnIds[position]!));
+          if (stored) return { state: 'ready', turn: stored as SessionTurn };
         }
         return validateTurnRead(
           await readHistory({ kind: 'readAt', position }),
@@ -1619,7 +1601,7 @@ const createRoostSessionDataFactoryFromTransport =
           if (stored) return { state: 'ready', turn: stored as SessionTurn };
         }
         const body = bodies.get(turnId);
-        if (body) return { state: 'ready', turn: structuredClone(body.turn) as SessionTurn };
+        if (body) return { state: 'ready', turn: structuredClone(body) as SessionTurn };
         if (await canReadCache()) {
           const stored = await cached(() => cache.readTurn(turnId));
           if (stored) return { state: 'ready', turn: stored as SessionTurn };
@@ -1628,6 +1610,60 @@ const createRoostSessionDataFactoryFromTransport =
           await readHistory({ kind: 'readTurn', turnId }),
           'Roost history readTurn'
         );
+      },
+      async readTurns(turnIds) {
+        if (turnIds.length === 0) return [];
+        const resolved = new Map<string, SessionTurnRead>();
+        const canCache = Boolean(await canReadCache());
+        if (canCache && incrementalEnabled()) {
+          const stored = await cached(() => cache.readTurns(turnIds));
+          if (stored) {
+            for (const [id, turn] of stored) {
+              resolved.set(id, { state: 'ready', turn: turn as SessionTurn });
+            }
+          }
+        }
+        for (const id of turnIds) {
+          if (resolved.has(id)) continue;
+          const body = bodies.get(id);
+          if (body) resolved.set(id, { state: 'ready', turn: structuredClone(body) as SessionTurn });
+        }
+        const missingAfterMemory = turnIds.filter((id) => !resolved.has(id));
+        if (missingAfterMemory.length > 0 && canCache && !incrementalEnabled()) {
+          const stored = await cached(() => cache.readTurns(missingAfterMemory));
+          if (stored) {
+            for (const [id, turn] of stored) {
+              resolved.set(id, { state: 'ready', turn: turn as SessionTurn });
+            }
+          }
+        }
+        const missing = [...new Set(turnIds.filter((id) => !resolved.has(id)))];
+        if (missing.length > 0) {
+          if (cursorPagingEnabled()) {
+            for (let offset = 0; offset < missing.length; offset += READ_PAGE_SIZE) {
+              const chunk = missing.slice(offset, offset + READ_PAGE_SIZE);
+              const raw = await readHistory({ kind: 'readTurns', turnIds: chunk });
+              if (!Array.isArray(raw) || raw.length !== chunk.length) {
+                throw new Error('Roost history readTurns returned mismatched batch');
+              }
+              chunk.forEach((id, index) => {
+                resolved.set(id, validateTurnRead(raw[index], 'Roost history readTurns'));
+              });
+            }
+          } else {
+            let nextIndex = 0;
+            const workerCount = Math.min(4, missing.length);
+            const runWorker = async (): Promise<void> => {
+              while (!disposed && nextIndex < missing.length) {
+                const id = missing[nextIndex++]!;
+                const item = await readHistory({ kind: 'readTurn', turnId: id });
+                resolved.set(id, validateTurnRead(item, 'Roost history readTurn'));
+              }
+            };
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+          }
+        }
+        return turnIds.map((id) => resolved.get(id) ?? { state: 'missing' });
       },
       readRange,
       readDirectory,
@@ -1646,11 +1682,28 @@ const createRoostSessionDataFactoryFromTransport =
             limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
           })
         ).page,
+      readOldestDirectoryPage: async (limit) =>
+        validateDirectoryPage(
+          await readHistory({
+            kind: 'readOldestPage',
+            limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+          }),
+          'Roost oldest page'
+        ),
+      readNewerDirectoryPage: async (cursor, limit) =>
+        validateDirectoryPage(
+          await readHistory({
+            kind: 'readNewerPage',
+            cursor,
+            limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+          }),
+          'Roost newer page'
+        ),
       readAll: async () => {
         const head = await canReadCache();
-        if (head?.start === 0) {
-          const stored = await cached(() => cache.readRows(0, head.count));
-          if (stored) return stored.map((row) => row.turn as SessionEntry);
+        if (head && !head.hasMoreOlder) {
+          const stored = await cached(() => cache.readAllTurns());
+          if (stored) return stored as SessionEntry[];
         }
         return [...(await readEntries({ kind: 'readAll' }))] as SessionEntry[];
       },
@@ -1682,15 +1735,7 @@ const createRoostSessionDataFactoryFromTransport =
         };
       },
     };
-    const routed =
-      cloudHistory &&
-      routeRoostHistory(
-        history,
-        cloudHistory,
-        allowCloud,
-        () => transport.readHistory({ kind: 'count' }),
-        options
-      );
+    const routed = cloudHistory && routeRoostHistory(history, cloudHistory, allowCloud, options);
     const unsubscribeWake = options.subscribeWake?.(() => {
       if (routed) routed.refresh();
       if (routed?.usingCloud()) return;
@@ -1710,11 +1755,7 @@ const createRoostSessionDataFactoryFromTransport =
         routed.refresh();
         return receipt.result;
       }
-      await notifyChanged(
-        receipt.historyChange,
-        receipt.historyRevision,
-        receipt.historyCount
-      ).catch((error) => {
+      await notifyChanged(receipt.historyChange, receipt.historyRevision).catch((error) => {
         console.error('Roost history write notification failed', error);
       });
       return receipt.result;
@@ -1727,20 +1768,30 @@ const createRoostSessionDataFactoryFromTransport =
         await write('append', { entry: turn });
       },
       replaceTurn: async (turnId: string, turn: SessionTurn): Promise<void> => {
+        const cloud = await routed?.resolveCloudWrite();
+        if (cloud) {
+          await cloud.replaceTurn(turnId, turn);
+          return;
+        }
         await write('replace', { turnId, entry: turn });
       },
       respondPermission: async (
         requestId: string,
         outcome: PermissionOutcome,
         commandOptions?: { readonly turnId?: string }
-      ): Promise<boolean> =>
-        Boolean(
+      ): Promise<boolean> => {
+        const cloud = await routed?.resolveCloudWrite();
+        if (cloud) {
+          return await cloud.respondPermission(requestId, outcome, commandOptions);
+        }
+        return Boolean(
           await write('respond_permission', {
             requestId,
             outcome,
             ...(commandOptions ? { options: commandOptions } : {}),
           })
-        ),
+        );
+      },
       replaceEditableTail: async (
         _input: ReplaceEditableTailInput
       ): Promise<SessionEditableTailResult> =>
@@ -1775,6 +1826,24 @@ const createRoostSessionDataFactoryFromTransport =
       },
     };
 
+    const acceptOnCloudOrOwner = async (
+      entry: SessionTurn,
+      ownerOp: 'accept_input' | 'accept_input_and_dispatch'
+    ): Promise<SessionInputAcceptanceResult> => {
+      const cloud = await routed?.resolveCloudWrite();
+      if (cloud) {
+        const accepted = await cloud.acceptUserTurn(entry);
+        return {
+          status: 'accepted',
+          turnId: accepted.turnId,
+          active: accepted.active,
+          localReplica: true,
+          waitForUploadAck: accepted.waitForUploadAck,
+        };
+      }
+      return validateInputAcceptance(await write(ownerOp, { entry }), entry.id);
+    };
+
     const sessionData = createRoostSessionData({
       sessionId,
       history: routed?.history ?? history,
@@ -1782,12 +1851,16 @@ const createRoostSessionDataFactoryFromTransport =
       snapshots,
       inputAcceptance: {
         targetMachineId,
-        accept: async (entry) =>
-          validateInputAcceptance(await write('accept_input', { entry }), entry.id),
-        acceptAndDispatch: async (entry) =>
-          validateInputAcceptance(await write('accept_input_and_dispatch', { entry }), entry.id),
-        lookup: async (entry) =>
-          validateInputAcceptance(await readHistory({ kind: 'inputAcceptance', entry }), entry.id),
+        accept: (entry) => acceptOnCloudOrOwner(entry, 'accept_input'),
+        acceptAndDispatch: (entry) => acceptOnCloudOrOwner(entry, 'accept_input_and_dispatch'),
+        lookup: async (entry) => {
+          const cloud = await routed?.resolveCloudWrite();
+          if (cloud) return cloud.lookupUserTurn(entry);
+          return validateInputAcceptance(
+            await readHistory({ kind: 'inputAcceptance', entry }),
+            entry.id
+          );
+        },
       },
       dispose: () => {
         disposed = true;
@@ -1914,10 +1987,6 @@ function remoteHistoryTransport(
   sessionId: SessionId
 ): RoostHistoryTransport {
   return {
-    ...(options.subscribeHistory && {
-      subscribeHistory: (...args) =>
-        options.subscribeHistory!(options.machineId, sessionId, ...args),
-    }),
     readHistory: async (query) => {
       const response = await options.requestHistoryRead(options.machineId, sessionId, query);
       if (response.sessionId !== sessionId) {
@@ -1975,36 +2044,38 @@ export function createRemoteRoostSessionDataFactory(
     (sessionId) => remoteHistoryTransport(options, sessionId),
     (sessionId) => historyCacheScope(options, sessionId),
     options.machineId,
-    options
+    options,
+    async () => false
   );
 }
 
-/** Keep the owner fixed while resolving its current local/cloud transport per operation. */
+/**
+ * Keep the owner fixed while switching between Electron local IPC (`local`)
+ * and the browser Loro Streams Roost replica (`cloud`). Plaintext remote
+ * sessions never fall back to machine RPC.
+ */
 export function createRoostSessionDataFactoryForMachine(
-  options: LocalRoostSessionBridgeOptions &
-    RemoteRoostSessionBridgeOptions & {
-      readonly resolvePlane: (machineId: MachineId) => Promise<'local' | 'cloud'>;
-    }
+  options: LocalRoostSessionBridgeOptions & {
+    readonly resolvePlane: (machineId: MachineId) => Promise<'local' | 'cloud'>;
+  }
 ): ConversationSessionDataFactory {
   return createRoostSessionDataFactoryFromTransport(
     (sessionId) => {
       const local = localHistoryTransport(options, sessionId);
-      const remote = remoteHistoryTransport(options, sessionId);
-      const transport = async () => {
+      const localTransport = async () => {
         const plane = await options.resolvePlane(options.machineId);
         if (plane === 'local') return local;
-        if (plane === 'cloud') return remote;
-        throw new Error('Roost history target transport is unresolved');
+        throw new RoostHistoryPlaneMismatchError();
       };
       return {
         subscribeHistory: async (...args) => {
-          const subscribe = (await transport()).subscribeHistory;
+          const subscribe = (await localTransport()).subscribeHistory;
           if (!subscribe) throw new Error('History subscription unavailable for this transport');
           await subscribe(...args);
         },
-        readHistory: async (query) => (await transport()).readHistory(query),
+        readHistory: async (query) => (await localTransport()).readHistory(query),
         writeHistory: async (operation, payload) =>
-          (await transport()).writeHistory(operation, payload),
+          (await localTransport()).writeHistory(operation, payload),
       };
     },
     (sessionId) => historyCacheScope(options, sessionId),

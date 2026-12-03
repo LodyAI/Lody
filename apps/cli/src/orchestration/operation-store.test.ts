@@ -286,6 +286,100 @@ describe('LodyOperationStore', () => {
     }
   });
 
+  it('backfills pre-existing finished chat operations as progress-settled once without bumping schema_version', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-chat-progress-backfill-'));
+    roots.add(root);
+    const filename = path.join(root, 'operations.sqlite3');
+    const now = () => Date.parse('2026-10-12T00:00:00Z');
+    const base = baseInput();
+
+    const seed = new LodyOperationStore(filename, now);
+    seed.accept({ ...base, operationId: 'old-chat-finished', kind: 'session_chat' });
+    seed.finish(base.requesterSessionId, 'old-chat-finished', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.accept({ ...base, operationId: 'old-chat-many-finished', kind: 'session_chat_many' });
+    seed.finish(base.requesterSessionId, 'old-chat-many-finished', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.accept({ ...base, operationId: 'active-chat', kind: 'session_chat' });
+    seed.accept({ ...base, operationId: 'old-create-unsettled', kind: 'session_create' });
+    seed.finish(base.requesterSessionId, 'old-create-unsettled', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.close();
+
+    const preUpgrade = new Database(filename);
+    preUpgrade.exec(`
+      DELETE FROM orchestration_meta WHERE key = 'chat_progress_settlements_backfilled';
+      DELETE FROM operation_progress_settlements;
+      UPDATE inbox_results SET automatic_eligible = 0 WHERE operation_id = 'old-chat-finished';
+    `);
+    preUpgrade.close();
+
+    const upgraded = new LodyOperationStore(filename, now);
+    try {
+      const db = (upgraded as unknown as { db: Database.Database }).db;
+      expect(
+        db.prepare("SELECT value FROM orchestration_meta WHERE key = 'schema_version'").get()
+      ).toEqual({ value: '2' });
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM orchestration_meta WHERE key = 'chat_progress_settlements_backfilled'"
+          )
+          .get()
+      ).toEqual({ value: '1' });
+
+      expect(
+        upgraded
+          .listPendingProgress(base.workspaceId, base.ownerMachineId)
+          .map((op) => op.operationId)
+      ).toEqual(['old-create-unsettled']);
+
+      expect(
+        db
+          .prepare(
+            "SELECT operation_id, automatic_eligible FROM inbox_results WHERE operation_id = 'old-chat-finished'"
+          )
+          .get()
+      ).toEqual({ operation_id: 'old-chat-finished', automatic_eligible: 0 });
+
+      upgraded.finish(base.requesterSessionId, 'active-chat', {
+        type: 'result',
+        value: { items: [] },
+      });
+      expect(
+        upgraded
+          .listPendingProgress(base.workspaceId, base.ownerMachineId)
+          .map((op) => op.operationId)
+      ).toEqual(['active-chat', 'old-create-unsettled']);
+    } finally {
+      upgraded.close();
+    }
+
+    const writer = new Database(filename);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      const reopened = new LodyOperationStore(filename, now, { maintenance: false });
+      try {
+        expect(
+          reopened
+            .listPendingProgress(base.workspaceId, base.ownerMachineId)
+            .map((op) => op.operationId)
+        ).toEqual(['active-chat', 'old-create-unsettled']);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      writer.exec('ROLLBACK');
+      writer.close();
+    }
+  });
+
   it('inherits complete scoped batch provenance and waits for every result or descendant', async () => {
     const store = await makeStore();
     const base = baseInput();
@@ -433,16 +527,14 @@ describe('LodyOperationStore', () => {
       store.close();
       now += 10 * 24 * 60 * 60 * 1000;
       store = new LodyOperationStore(filename, () => now);
-      if (kind === 'session_create') {
-        expect(store.listPendingProgress(op.workspaceId, op.ownerMachineId)).toMatchObject([
-          { operationId: op.operationId },
-        ]);
-        expect(store.get(op.requesterSessionId, op.operationId).state).toBe('finished');
-        store.settleProgress(op.requesterSessionId, op.operationId);
-        store.close();
-        now += 2 * 24 * 60 * 60 * 1000;
-        store = new LodyOperationStore(filename, () => now);
-      }
+      expect(store.listPendingProgress(op.workspaceId, op.ownerMachineId)).toMatchObject([
+        { operationId: op.operationId },
+      ]);
+      expect(store.get(op.requesterSessionId, op.operationId).state).toBe('finished');
+      store.settleProgress(op.requesterSessionId, op.operationId);
+      store.close();
+      now += 2 * 24 * 60 * 60 * 1000;
+      store = new LodyOperationStore(filename, () => now);
       try {
         expect(() => store.get(op.requesterSessionId, op.operationId)).toThrow(
           'Operation not found'

@@ -1,7 +1,15 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 import { McpConnectionForm } from '@/components/settings/mcp-connection-form';
+import { McpAuthenticationView } from '@/components/settings/mcp-authentication-view';
+import { settingsCatalog } from '@/components/settings/surface';
+import { useTranslation } from 'react-i18next';
 const formPreview = stylex.create({ fill: { minHeight: 0, flex: '1' } });
 const storyLayout = stylex.create({
   stack: {
@@ -82,3 +90,55 @@ export const SaveFailedLocally: Story = {
       'Saved on this device, but the workspace has not synced yet (offline). Keep this editor open and retry when the connection recovers.',
   },
 };
+
+const official = (id: string) => {
+  const template = OFFICIAL_MCP_TEMPLATES.find((candidate) => candidate.id === id);
+  if (!template) throw new Error(`Unknown official MCP template ${id}`);
+  return {
+    official: template,
+    initialEntry: createMcpServerFromOfficialTemplate(template, {
+      id: `story-${id}` as McpServerId,
+      now: 1,
+    }),
+  };
+};
+
+/** Adding an OAuth service from its card: prefilled, signed in only after saving. */
+export const OfficialOAuthAdd: Story = {
+  args: {
+    ...official('linear'),
+    authentication: () => <SaveFirstHint />,
+  },
+};
+/** The same service after saving: the editor stays open on its sign-in section. */
+export const OfficialOAuthSaved: Story = {
+  args: {
+    ...official('linear'),
+    authentication: () => (
+      <McpAuthenticationView
+        status={{
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        }}
+        client={{ id: '', secret: '' }}
+        onClientChange={() => undefined}
+        onAction={() => undefined}
+      />
+    ),
+  },
+};
+/** A token service: the bearer field takes a token kept on this machine, or a `${VAR}`. */
+export const OfficialTokenAdd: Story = {
+  args: {
+    ...official('github'),
+  },
+};
+
+function SaveFirstHint() {
+  const { t } = useTranslation();
+  return (
+    <p {...stylex.props(settingsCatalog.blockHint)}>{t('settings.mcp.official.hint.oauth')}</p>
+  );
+}

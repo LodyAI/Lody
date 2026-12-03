@@ -157,7 +157,8 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/automations.ts). `skills/list` and `skills/get` return
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+`skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
 the extension through `server/discover`.
@@ -168,6 +169,8 @@ the extension through `server/discover`.
 | Manifest construction          | [Bundle construction](skills/catalog.ts)              | Parses SKILL.md frontmatter and hashes the exact resource bytes                   |
 | Automation workflow            | [Automations skill](skills/lody-automations/SKILL.md) | Routes conditions, settings and inspection to focused references                  |
 | Exact API parameters           | [Automation bundle](skills/automations.ts)            | Generates JSON Schema resources from the executing shared schemas                 |
+| Generative UI                  | [GenUI bundle](skills/genui.ts)                       | Bundles interactive `genui` authoring guide and control references                |
+| Lody user guide                | [Lody bundle](skills/lody.ts)                         | Mirrors `skills/skills/lody/` via `pnpm --filter lody run sync:lody-skill`        |
 
 The MCP host discovers entries through `skills/list`, exposes names and descriptions
 in its native skill catalog, and uses its skill-loading path to verify and activate

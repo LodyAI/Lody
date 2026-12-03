@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-2026-11-30 到 2026-12-02 之间没有一次 Nightly 完整跑绿；大部分失败来自托管 macOS runner 始终没有开始任务，以及脆弱的测试夹具，而不是候选版本本身的缺陷。现在 main 的每次推送不再启动 macOS 任务。基础设施和夹具失败只在重试不会重复任何验证的地方自动重试，夹具改动也可以在不发布的情况下试跑。"发布最近一个全绿提交而不是 main"被考虑过并推迟：夹具不稳时很难出现全绿提交。
+2026-11-30 到 2026-12-02 之间没有一次 Nightly 完整跑绿；大部分失败来自托管 macOS runner 始终没有开始任务，以及脆弱的测试夹具，而不是候选版本本身的缺陷。现在 main 的每次推送不再启动 macOS 任务。runner 失败只在重试不会重复任何验证的地方自动重试，最不稳定的夹具测试不再挡发布，夹具改动也可以在不发布的情况下试跑。"发布最近一个全绿提交而不是 main"被考虑过并推迟：夹具不稳时很难出现全绿提交。
 
 ## 问题
 
@@ -26,7 +26,7 @@ Translation: current
 
 - Darwin 产品覆盖（含 iroh 原生模块）在 `macos-product-tests.yml` 中每天对最新 main 跑一次，比 Nightly 门禁早 8 小时。PR 和 main 推送都不再启动 macOS 任务。约束规则见 [workflow security](../../../../.github/workflow-security.md#darwin-coverage)。
 - `release-runner-retry.yml` 只在失败的任务要么没分到 runner、一步没跑，要么是 Stable 发布任务且唯一失败的步骤是在等同一次运行的门禁时，重跑失败的发布运行，最多到第 3 次尝试。
-- 自托管 iOS smoke 只在 App 启动前失败时，在同一任务内再跑一次。重试后通过会往飞书发夹具提醒，夹具不稳仍然可见，而不是被悄悄吸收。
+- 需要登录的自托管 iOS smoke 不再作为发布门禁；[去掉它](../testing/2026-12-02-ios-auth-smoke-out-of-release-gate.zh.md)取代了此前对其准备阶段的任务内重试。
 - 门禁每次运行只解析一次私有测试脚本的提交；所有门禁任务、Tonbo 机器和重跑都用它。Nightly 的 `mode=gate-only` 配合 `harness_ref` 可以在不发布的情况下试跑未合入的夹具分支。
 - Nightly 打 tag 因缺少 `workflows` 权限被拒时，以警告结束：tag 只用于让定时运行跳过未变化的 main，而被拒本身说明 main 已经变了。
 - Android 收尾会结束模拟器整个进程组，`adb` 清理调用有时限，测试桩服务器会关闭残留连接。
@@ -39,8 +39,8 @@ Translation: current
 
 ## 影响
 
-只在 Darwin 上出现的回归在一天内发现，而不是在推送它的那个提交上发现。真正的门禁失败仍然会挡住发布，仍需要人处理；自动路径只覆盖一步没跑的任务和 App 启动前的夹具准备。
+只在 Darwin 上出现的回归在一天内发现，而不是在推送它的那个提交上发现。真正的门禁失败仍然会挡住发布，仍需要人处理；自动路径只覆盖一步没跑的任务，以及在等这类门禁的发布任务。
 
 ## 验证
 
-`release-runner-retry.test.mjs` 固定了重试策略；该策略也用上面记录的真实运行验证过，只会重跑失败全是"没分到 runner"的那几次。`selfhost-e2e-report.test.mjs` 固定了哪些 iOS 阶段算夹具准备。`native-startup-smoke-lib.test.mjs` 证明结束进程组后，忽略 SIGTERM 的子进程持有的输出也会释放。Android 卡住的原因是从代码判断的，那次任务日志没能取到。对 Nightly 成功率的整体效果尚未测量。
+`release-runner-retry.test.mjs` 固定了重试策略；该策略也用上面记录的真实运行验证过，只会重跑失败全是"没分到 runner"的那几次。`native-startup-smoke-lib.test.mjs` 证明结束进程组后，忽略 SIGTERM 的子进程持有的输出也会释放。Android 卡住的原因是从代码判断的，那次任务日志没能取到。对 Nightly 成功率的整体效果尚未测量。

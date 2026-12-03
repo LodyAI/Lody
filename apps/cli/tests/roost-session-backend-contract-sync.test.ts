@@ -1,6 +1,8 @@
 import {
   getLoroSessionHistoryStreamId,
+  getSessionRoomId,
   SessionHistoryChangesSchema,
+  SessionStatusFactory,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -9,9 +11,13 @@ import { applySessionHistoryPatches } from '@lody/shared/session-data';
 import { decodeBatch, Identity } from '@loro-dev/roost';
 import { RoostHostError, RoostNativeClient } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
+import { LoroRepo } from 'loro-repo';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { SessionDocument } from '../src/lib/loro/doc';
+import { createSessionBackend } from '../src/session/session-backend';
 import { RoostStreamsSyncLegacy } from '../src/session/roost-streams-sync';
+import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { readGoalProjection } from '../src/session/roost-goal-projection';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { RoostHistoryHead } from '../src/session/roost-history-head';
@@ -31,10 +37,10 @@ import {
 registerRoostNativeBackendSuite();
 describe('Production Roost history semantics (projections, patches and goals)', () => {
   it('stops after the in-flight cloud append and resumes the remaining history over {workspaceId}:sh:{sessionId}', async () => {
-    const fixture = await nativeFixture();
+    const workspaceId = 'synthetic-workspace' as WorkspaceId;
+    const fixture = await nativeFixture(undefined, false, undefined, undefined, workspaceId);
     const sessionId = fixture.doc.sessionId;
     await fixture.backend.appendHistoryTurn(nativeUser('publish-on-resume-1'));
-    const workspaceId = 'synthetic-workspace' as WorkspaceId;
     const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
     const streamPath = `/ds/lody/${encodeURIComponent(physicalStreamId)}`;
     const posted: Uint8Array[] = [];
@@ -222,7 +228,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const before = await fixture.backend.readTurn(turnId);
     const beforeCopy = structuredClone(before);
     const reread = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+      .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
       .mockRejectedValue(new Error('Synthetic body reread unavailable'));
     try {
       for (const [i, text] of ['🙂', '漢字', '\n🚀'].entries()) {
@@ -353,7 +359,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
         return { ...(await commit.apply(this, args)), metadataAttached: false };
       });
     const reread = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+      .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
       .mockRejectedValue(new Error('Synthetic authoritative refresh failure'));
     try {
       await expect(fixture.backend.applyAgentBatch(input)).rejects.toThrow(
@@ -409,12 +415,13 @@ describe('Production Roost history semantics (projections, patches and goals)', 
   it('reloads foreign branch work that arrives while sealing an installed primary', async () => {
     const fixture = await nativeFixture();
     const peer = await nativeFixture(fixture.doc.sessionId);
-    const finish = NodeLodyHistory.prototype.finish;
+    const accept = NodeLodyHistory.prototype.accept;
     const seal = vi
-      .spyOn(NodeLodyHistory.prototype, 'finish')
+      .spyOn(NodeLodyHistory.prototype, 'accept')
       .mockImplementationOnce(async function (...args) {
-        await finish.apply(this, args);
+        const result = await accept.apply(this, args);
         await peer.backend.appendHistoryTurn(nativeUser('foreign-after-seal'));
+        return result;
       });
     try {
       await fixture.backend.appendHistoryTurn({
@@ -686,20 +693,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     };
     await fixture.backend.appendHistoryTurn(turn);
     const legacy = { ...turn, items: [{ type: 'text' as const, text: 'legacy correction' }] };
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
+    const acceptState = NodeLodyHistory.prototype.acceptState;
     const previous = vi
-      .spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch')
-      .mockImplementation(async function (batchId, commands, options) {
-        return batch.call(
-          this,
-          batchId,
-          commands.map((command) =>
-            command.type === 'accept' && command.identity.segmentId.startsWith('state:')
-              ? { ...command, content: encodeRoostContent(legacy) }
-              : command
-          ),
-          options
-        );
+      .spyOn(NodeLodyHistory.prototype, 'acceptState')
+      .mockImplementationOnce(async function (input, options) {
+        return acceptState.call(this, { ...input, content: encodeRoostContent(legacy) }, options);
       });
     try {
       await fixture.backend.applyHistoryAction({
@@ -745,12 +743,12 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       items: [tool, { type: 'text' as const, text: 'base🙂' }],
     };
     let primaryId: Uint8Array | undefined;
-    const accept = NodeLodyHistory.prototype.acceptToView;
+    const accept = NodeLodyHistory.prototype.accept;
     const capture = vi
-      .spyOn(NodeLodyHistory.prototype, 'acceptToView')
+      .spyOn(NodeLodyHistory.prototype, 'accept')
       .mockImplementation(async function (...args) {
         const result = await accept.apply(this, args);
-        if (args[0].input.businessId === turn.id) primaryId = result.turnId.slice();
+        if (args[0].businessId === turn.id) primaryId = result.turnId.slice();
         return result;
       });
     try {
@@ -799,11 +797,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const before = new Map((await updates()).map((row) => [row.key.toString('hex'), row.value]));
     expect(before.size).toBeGreaterThan(0);
     let items = turn.items;
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
+    const acceptState = NodeLodyHistory.prototype.acceptState;
     const lost = vi
-      .spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch')
+      .spyOn(NodeLodyHistory.prototype, 'acceptState')
       .mockImplementationOnce(async function (...args) {
-        await batch.apply(this, args);
+        await acceptState.apply(this, args);
         throw new Error('Lost first-state reply');
       });
     items = [tool, { type: 'text', text: 'base🙂🚀' }];
@@ -937,10 +935,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const observation = fixture.backend.history.observe((change) => changes.push(change));
     await observation.initial;
     const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
       .mockRejectedValue(new Error('Full hydration is forbidden'));
     const page = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
       .mockRejectedValue(new Error('Streaming branch reload is forbidden'));
     await fixture.backend.applyHistoryAction({
       kind: 'user-status',
@@ -992,41 +990,26 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       await writer.replace([nativeUser('generation-u')], 'generation-replace');
       await Promise.all([reader.resolve(), reader.resolve(), reader.resolve()]);
       expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
+        (await reader.history.readVisiblePrimaries()).map((row) => row.primary.businessId)
       ).toEqual(['generation-u']);
-      await expect(
-        old.acceptToView({
-          viewId: 'generation-race',
-          expectedRevision: 0n,
-          expectedHead: null,
-          operationId: 'old-writer',
-          input: {
-            kind: 'message',
-            businessId: 'stale-u',
-            segmentId: 'primary',
-            parents: [],
-            content: encodeRoostContent(nativeUser('stale-u')),
-          },
-        })
-      ).rejects.toMatchObject({ code: 'stale' });
+      const oldCursor = await old.observedEventCursor();
+      await expect(writer.replace([], 'stale-generation', oldCursor)).rejects.toMatchObject({
+        code: 'stale',
+      });
       const cursor = await reader.history.observedEventCursor();
       await reader.history.accept({
-        kind: 'publication',
-        businessId: 'generation-race',
-        segmentId: 'newer',
+        kind: 'message',
+        businessId: 'generation-race-newer',
+        segmentId: 'primary',
         parents: [],
-        content: encodeRoostContent(null),
+        content: encodeRoostContent(nativeUser('generation-race-newer')),
       });
       await expect(reader.replace([], 'stale-generation', cursor)).rejects.toMatchObject({
         code: 'stale',
       });
       expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
-      ).toEqual(['generation-u']);
+        (await reader.history.readVisiblePrimaries()).map((row) => row.primary.businessId)
+      ).toEqual(['generation-u', 'generation-race-newer']);
     } finally {
       await client.close();
     }
@@ -1068,6 +1051,37 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     expect(await target.backend.readHistory()).toMatchObject([
       { extension: opaque.extension, items: opaque.items, status: 'seen' },
     ]);
+
+    const syncedTarget = await nativeFixture();
+    const { acquireRoostStreamsSyncOwner } = await import('../src/session/roost-node-session');
+    const lease = await acquireRoostStreamsSyncOwner();
+    try {
+      const rootStream = lease.client.stream(`lody-session:${syncedTarget.doc.sessionId}`);
+      await rootStream.compareAndWriteIndex(
+        [
+          {
+            table: 'lody_streams_explicit_cursor_v1',
+            key: new Uint8Array([1, 2, 3, 4]),
+            value: null,
+          },
+        ],
+        [
+          {
+            table: 'lody_streams_explicit_cursor_v1',
+            key: new Uint8Array([1, 2, 3, 4]),
+            value: new TextEncoder().encode(JSON.stringify({ nextOffset: '-1' })),
+          },
+        ]
+      );
+      await syncedTarget.backend.importForkHistory(snapshot, snapshot.history);
+      expect(await syncedTarget.backend.readHistory()).toEqual([opaque]);
+      const gen = new RoostHistoryGeneration(lease.client, lease.owner, syncedTarget.doc.sessionId);
+      await gen.resolve();
+      expect(gen.streamId).toBe(`lody-session:${syncedTarget.doc.sessionId}`);
+    } finally {
+      await lease.release();
+      await syncedTarget.close();
+    }
   });
 
   it.each([1, 3])(
@@ -1237,7 +1251,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     );
   });
 
-  it('restores only the owned editable tail while retaining later appends and refuses concurrent edits', async () => {
+  it('atomically supersedes the editable tail, rejects rollback, and allows reusing removed identities', async () => {
     const fixture = await nativeFixture();
     await fixture.backend.appendHistoryTurn(nativeUser('editable-u'));
     const result = await fixture.backend.replaceEditableTail({
@@ -1248,28 +1262,12 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     expect(result.status).toBe('accepted');
     if (result.status !== 'accepted') throw new Error('Expected editable tail');
     await fixture.backend.appendHistoryTurn(nativeAssistant('later-a'));
-    await result.rollback();
+    // Roost 0.4.0 supersession is append-only; rollback is explicitly unsupported.
+    await expect(result.rollback()).rejects.toThrow('rollback_unsupported');
     expect((await fixture.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'editable-u',
+      'replacement-u',
       'later-a',
     ]);
-    const conflict = await nativeFixture();
-    await conflict.backend.appendHistoryTurn(nativeUser('conflict-u'));
-    const conflicting = await conflict.backend.replaceEditableTail({
-      expectedUserTurnId: 'conflict-u',
-      expectedForkTurnId: undefined,
-      replacement: nativeUser('changed-u') as never,
-    });
-    if (conflicting.status !== 'accepted') throw new Error('Expected editable tail');
-    await conflict.backend.applyHistoryAction({
-      kind: 'upsert-turn',
-      turn: { ...nativeUser('changed-u'), items: [{ type: 'text', text: 'peer edit' }] } as never,
-    });
-    await expect(conflicting.rollback()).rejects.toThrow('rollback_conflict');
-    expect(await conflict.backend.readTurn('changed-u')).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ text: 'peer edit' }] },
-    });
     const reused = await nativeFixture();
     await reused.backend.appendHistoryTurn(nativeUser('reused-u'));
     await reused.backend.appendHistoryTurn(nativeAssistant('reused-a'));
@@ -1315,7 +1313,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     };
     const before = await fixture.backend.readHistory();
     const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
       .mockRejectedValue(new Error('Cached guard must not scan'));
     try {
       expect(await fixture.backend.replaceEditableTail(input)).toEqual({
@@ -1351,6 +1349,212 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       expect(await fixture.backend.readHistory()).toEqual(before);
     } finally {
       await client.close();
+    }
+  });
+
+  it('marks a browser-sealed foreign pending user turn seen on initialize and retries concurrent init sync writes without staleRead', async () => {
+    const workspaceId = 'ws-init-race-and-seal' as WorkspaceId;
+    const sessionId = `native-init-race-${nextOrdinal()}` as SessionId;
+    const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const foreignSeed = new Uint8Array(32).fill(77);
+    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
+    const ownerSeed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+
+    const foreignClient = new RoostNativeClient({
+      dbPath: join(nativeDirectory, `foreign-${sessionId}.db`),
+      seed: foreignSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const importerClient = new RoostNativeClient({
+      dbPath: join(nativeDirectory, 'history.db'),
+      seed: ownerSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    await Promise.all([foreignClient.ready, importerClient.ready]);
+
+    try {
+      const foreignStream = foreignClient.stream(canonicalStreamId);
+      const foreignHistory = new NodeLodyHistory(foreignStream, foreignOwner);
+      const pendingTurn = nativeUser('foreign-user-turn-1');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: pendingTurn.id,
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent(pendingTurn),
+        },
+        { seal: true }
+      );
+      const remoteId = new Uint8Array(16).fill(5);
+      const batch = await foreignStream.pullPendingBatch({ remoteId }, { partial: false });
+      expect(batch?.items.length).toBeGreaterThanOrEqual(2);
+
+      const originalRebuild = RoostDispatchIndex.prototype.rebuild;
+      let injected = false;
+      const rebuildSpy = vi
+        .spyOn(RoostDispatchIndex.prototype, 'rebuild')
+        .mockImplementation(
+          async function (this: RoostDispatchIndex, cursor, count, pages, verify) {
+            if (!injected) {
+              injected = true;
+              const imported = await importerClient
+                .stream(canonicalStreamId)
+                .importRemoteBatch({ remoteId }, { items: batch!.items, partial: false });
+              expect(imported.report.statuses.every((s) => s.kind !== 'rejected')).toBe(true);
+              await importerClient.stream(canonicalStreamId).writeBatch([], {
+                indexPuts: [
+                  {
+                    table: 'lody_streams_explicit_synced_v1',
+                    key: remoteId,
+                    value: new Uint8Array([1]),
+                  },
+                ],
+              });
+            }
+            return originalRebuild.call(this, cursor, count, pages, verify);
+          }
+        );
+
+      let fixture: Awaited<ReturnType<typeof nativeFixture>> | undefined;
+      try {
+        fixture = await nativeFixture(sessionId, false, undefined, undefined, workspaceId);
+        expect(injected).toBe(true);
+        await fixture.backend.initialize({ skipAutoRead: false });
+        const after = await fixture.backend.readHistory();
+        expect(after).toHaveLength(1);
+        expect(after[0]?.id).toBe(pendingTurn.id);
+        expect(after[0]?.role).toBe('user');
+        expect((after[0] as { status?: string }).status).toBe('seen');
+        expect((after[0] as { read?: boolean }).read).toBe(true);
+      } finally {
+        rebuildSpy.mockRestore();
+        await fixture?.close();
+      }
+    } finally {
+      await Promise.all([foreignClient.close(), importerClient.close()]);
+    }
+  });
+
+  it('detaches onChanges listeners on the shared pooled client when session backend init fails after subscribe', async () => {
+    const workspaceId = 'ws-init-cleanup' as WorkspaceId;
+    const sibling = await nativeFixture(
+      `native-init-cleanup-sibling-${nextOrdinal()}`,
+      false,
+      undefined,
+      undefined,
+      workspaceId
+    );
+    const sessionId = `native-init-cleanup-${nextOrdinal()}` as SessionId;
+    const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    let leakedCommits = 0;
+    let subscribed = false;
+    let failedPostSubscribe = false;
+
+    const originalOnChanges = RoostNativeClient.prototype.onChanges;
+    const originalObservedCursor = NodeLodyHistory.prototype.observedEventCursor;
+    const onChangesSpy = vi
+      .spyOn(RoostNativeClient.prototype, 'onChanges')
+      .mockImplementation(function (this: RoostNativeClient, stream, listener, options) {
+        if (stream === canonicalStreamId) subscribed = true;
+        return originalOnChanges.call(this, stream, listener, options);
+      });
+    const cursorSpy = vi
+      .spyOn(NodeLodyHistory.prototype, 'observedEventCursor')
+      .mockImplementation(async function (this: NodeLodyHistory) {
+        if (subscribed && !failedPostSubscribe) {
+          failedPostSubscribe = true;
+          throw new Error('simulated post-subscribe cursor read failure');
+        }
+        return originalObservedCursor.call(this);
+      });
+
+    const abortedRepo = await LoroRepo.create({});
+    try {
+      await abortedRepo.upsertDocMeta(getSessionRoomId(sessionId), {
+        id: sessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const abortedDoc = new SessionDocument(
+        abortedRepo,
+        sessionId,
+        (room) => abortedRepo.unloadDoc(room),
+        undefined,
+        undefined,
+        undefined,
+        () => {
+          leakedCommits += 1;
+        },
+        undefined,
+        undefined,
+        undefined,
+        workspaceId
+      );
+      abortedDoc.handle = await abortedRepo.openPersistedDoc(getSessionRoomId(sessionId));
+      abortedDoc.composeSessionData(abortedDoc.handle.doc, undefined, { historyBackend: 'roost' });
+
+      await expect(createSessionBackend(abortedDoc, { historyBackend: 'roost' })).rejects.toThrow(
+        'simulated post-subscribe cursor read failure'
+      );
+      expect(subscribed).toBe(true);
+      expect(failedPostSubscribe).toBe(true);
+      await abortedDoc.destroy({ preserveStatus: true });
+
+      onChangesSpy.mockRestore();
+      cursorSpy.mockRestore();
+
+      const recoveredRepo = await LoroRepo.create({});
+      const recoveredCommit = Promise.withResolvers<void>();
+      let recoveredBackend: Awaited<ReturnType<typeof createSessionBackend>> | undefined;
+      let recoveredDoc: SessionDocument | undefined;
+      try {
+        await recoveredRepo.upsertDocMeta(getSessionRoomId(sessionId), {
+          id: sessionId,
+          historyBackend: 'roost',
+          userId: 'test-user',
+          machineId: 'test-machine',
+          status: SessionStatusFactory.idle(),
+        });
+        recoveredDoc = new SessionDocument(
+          recoveredRepo,
+          sessionId,
+          (room) => recoveredRepo.unloadDoc(room),
+          undefined,
+          undefined,
+          undefined,
+          () => {
+            recoveredCommit.resolve();
+          },
+          undefined,
+          undefined,
+          undefined,
+          workspaceId
+        );
+        recoveredDoc.handle = await recoveredRepo.openPersistedDoc(getSessionRoomId(sessionId));
+        recoveredDoc.composeSessionData(recoveredDoc.handle.doc, undefined, {
+          historyBackend: 'roost',
+        });
+        recoveredBackend = await createSessionBackend(recoveredDoc, { historyBackend: 'roost' });
+        await recoveredBackend.appendHistoryTurn(nativeUser('post-failure-turn-1'));
+        await recoveredCommit.promise;
+        expect(leakedCommits).toBe(0);
+      } finally {
+        await recoveredBackend?.dispose();
+        await recoveredDoc?.destroy({ preserveStatus: true });
+        await recoveredRepo.destroy();
+      }
+    } finally {
+      onChangesSpy.mockRestore();
+      cursorSpy.mockRestore();
+      await abortedRepo.destroy();
+      await sibling.close();
     }
   });
 });

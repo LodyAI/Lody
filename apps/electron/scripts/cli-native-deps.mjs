@@ -278,8 +278,93 @@ export function stageLoroRuntimePackage(fromDir, toDir) {
   })
 }
 
+export function stageRuntimeClosure(
+  name,
+  sourceRoot,
+  destinationRoot,
+  ancestors = new Map(),
+  hoisted = new Map(),
+  root = destinationRoot
+) {
+  const search = createRequire(path.join(sourceRoot, 'package.json')).resolve.paths(name) ?? []
+  const manifest = search
+    .map((root) => path.join(root, name, 'package.json'))
+    .find((file) => fs.existsSync(file))
+  if (!manifest) throw new Error(`Missing runtime dependency ${name} from ${sourceRoot}`)
+  const source = fs.realpathSync(path.dirname(manifest))
+  if (ancestors.get(name) === source) return
+  if (!ancestors.has(name) && hoisted.get(name) === source) return
+  const first = hoisted.size === 0
+  const useRoot = !hoisted.has(name)
+  const destination = path.join(useRoot ? root : destinationRoot, name)
+  if (useRoot) hoisted.set(name, source)
+  fs.mkdirSync(destination, { recursive: true })
+  fs.cpSync(source, destination, {
+    recursive: true,
+    dereference: true,
+    filter: (file) => file !== path.join(source, 'node_modules')
+  })
+  if (first) root = path.join(destination, 'node_modules')
+  const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+  const next = new Map(useRoot ? [] : ancestors).set(name, source)
+  const required = { ...pkg.dependencies }
+  const optional = { ...pkg.optionalDependencies }
+  for (const [dependency, version] of Object.entries(pkg.peerDependencies ?? {})) {
+    if (pkg.peerDependenciesMeta?.[dependency]?.optional) optional[dependency] = version
+    else required[dependency] = version
+  }
+  for (const dependency of Object.keys(required)) {
+    stageRuntimeClosure(
+      dependency,
+      source,
+      path.join(destination, 'node_modules'),
+      next,
+      hoisted,
+      root
+    )
+  }
+  for (const dependency of Object.keys(optional)) {
+    const paths = createRequire(manifest).resolve.paths(dependency) ?? []
+    if (paths.some((root) => fs.existsSync(path.join(root, dependency, 'package.json')))) {
+      stageRuntimeClosure(
+        dependency,
+        source,
+        path.join(destination, 'node_modules'),
+        next,
+        hoisted,
+        root
+      )
+    }
+  }
+}
+
+export function installSorbetEsbuildBinary(
+  { platform, arch },
+  root = path.join(stagedNodeModulesDir, '@sorbetai/acp/node_modules'),
+  fetchPackage = fetchNativeBinaryPackage
+) {
+  const wrapper = path.join(root, 'esbuild')
+  const metadata = JSON.parse(fs.readFileSync(path.join(wrapper, 'package.json'), 'utf8'))
+  const name = `@esbuild/${platform}-${arch}`
+  const version = metadata.optionalDependencies?.[name]
+  if (!version) throw new Error(`No Sorbet esbuild binary for ${platform}-${arch}`)
+  const destination = path.join(root, name)
+  if (fs.existsSync(path.join(destination, 'package.json'))) {
+    const installed = JSON.parse(fs.readFileSync(path.join(destination, 'package.json'), 'utf8'))
+    if (installed.version === version) return
+  }
+  const downloaded = fetchPackage(name, version)
+  try {
+    fs.rmSync(destination, { recursive: true, force: true })
+    fs.cpSync(downloaded.packageDir, destination, { recursive: true })
+  } finally {
+    downloaded.cleanup()
+  }
+}
+
 export function stageCliRuntimePackages() {
   fs.rmSync(stagedNodeModulesDir, { recursive: true, force: true })
+  stageRuntimeClosure('@sorbetai/acp', cliAppRoot, stagedNodeModulesDir)
   const resolvedDirs = { cli: cliAppRoot }
   for (const { name, from, entry } of CLI_RUNTIME_PACKAGE_CHAIN) {
     const fromDir = resolvePackageDir(name, resolvedDirs[from], entry)

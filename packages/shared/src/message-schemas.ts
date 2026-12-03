@@ -59,6 +59,15 @@ export const AgentConfigIdSchema = z.string();
 export const ACPSessionIdSchema = z.string();
 export const LocalProjectIdSchema = z.string();
 
+export const SessionPendingAcpForkSchema = z
+  .object({
+    sourceAcpSessionId: SharedTrimmedNonEmptyStringSchema.transform(
+      (value) => value as ACPSessionId
+    ),
+    forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
 export const WorktreeSetupScriptConfigSchema = z
   .object({
     scripts: z
@@ -4012,7 +4021,12 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
   z.object({
     type: z.literal('operation_progress'),
     operationId: LodyOperationIdSchema,
-    operationKind: z.enum(['session_create', 'session_create_many']),
+    operationKind: z.enum([
+      'session_create',
+      'session_create_many',
+      'session_chat',
+      'session_chat_many',
+    ]),
     items: z.array(
       z
         .object({

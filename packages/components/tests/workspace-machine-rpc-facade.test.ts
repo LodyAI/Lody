@@ -112,6 +112,31 @@ describe('createWorkspaceMachineRpcFacade', () => {
     }
   });
 
+  it('fails closed for plaintext remote session history RPC reads and writes', async () => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('Plaintext remote session history must not use machine RPC');
+      },
+    });
+    await expect(
+      facade.requestSessionHistoryRead(remoteMachineId, sessionId, { kind: 'count' })
+    ).rejects.toThrow('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
+    await expect(
+      facade.requestSessionHistoryWrite(remoteMachineId, {
+        sessionId,
+        operation: 'replace',
+        payload: { turnId: 'turn-1', entry: {} },
+      })
+    ).rejects.toThrow('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
+  });
+
   it('negotiates blob persistence and read-classified encrypted diff calls', async () => {
     for (const [plane, protectedContent, supported, persist] of [
       ['local', false, true, false],
@@ -1162,6 +1187,70 @@ describe('machine bug report client log', () => {
 });
 
 describe('local MCP discovery routing', () => {
+  it.each([
+    ['local', 1],
+    ['local', 2],
+    ['encrypted', 1],
+    ['encrypted', 2],
+    ['ordinary', 0],
+    ['ordinary', 1],
+  ] as const)(
+    'gates configless credentials discovery on %s credentials v%s',
+    async (route, version) => {
+      const dispatched: unknown[] = [];
+      const result = {
+        type: 'sorbet/credentials-list',
+        credentials: [],
+        authenticationMethods: [],
+      };
+      vi.stubGlobal('window', {
+        __LODY_ELECTRON__: true,
+        ipc: {
+          invoke: async (_channel: string, request: unknown) => {
+            dispatched.push(request);
+            return { ok: true, result };
+          },
+        },
+      });
+      const protocolCapabilities: Record<string, number> =
+        route === 'encrypted'
+          ? { sorbetCredentialsRemote: version }
+          : { sorbetCredentials: version };
+      if (route === 'ordinary') {
+        protocolCapabilities.sorbetRemoteRpc = 1;
+        if (!version) delete protocolCapabilities.sorbetCredentials;
+      }
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getMachineProtocolCapabilities: async () => protocolCapabilities,
+        targetRouter: {
+          getPlaneForMachine: () => (route === 'local' ? 'local' : 'cloud'),
+          resolvePlaneForMachine: async () => (route === 'local' ? 'local' : 'cloud'),
+        },
+        getMachineRpcClient: async () => {
+          throw new Error('Unexpected ordinary RPC');
+        },
+        requestEncryptedFeature: async (request) => {
+          dispatched.push(request);
+          return { ok: true, result };
+        },
+      });
+      const pending = facade.requestLocalSorbetCredentials(
+        route === 'local' ? localMachineId : remoteMachineId,
+        { method: 'sorbet/credentials-list', params: {} }
+      );
+      if (version === 2) {
+        await expect(pending).resolves.toEqual(result);
+        expect(dispatched).toEqual([
+          expect.objectContaining({ method: 'sorbet/credentials-list', params: {} }),
+        ]);
+      } else {
+        await expect(pending).rejects.toThrow('unsupported');
+        expect(dispatched).toEqual([]);
+      }
+    }
+  );
+
   it.each(['local', 'cloud', 'unsupported'] as const)(
     'limits Sorbet credentials to a capable local target (%s)',
     async (route) => {

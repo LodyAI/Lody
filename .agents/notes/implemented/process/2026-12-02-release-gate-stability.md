@@ -7,7 +7,7 @@ English | [中文](2026-12-02-release-gate-stability.zh.md)
 
 ## Abstract
 
-Between 2026-11-30 and 2026-12-02 no Nightly run finished green; most failures came from hosted macOS runners that never started a job and from fragile test fixtures, not from defects in the candidate. macOS jobs no longer start on every main push. Infrastructure and fixture failures are now retried only where the retry repeats no verification, and fixture changes can be tried without publishing. Releasing the last green commit instead of main was considered and deferred, because with unstable fixtures a green commit would rarely exist.
+Between 2026-11-30 and 2026-12-02 no Nightly run finished green; most failures came from hosted macOS runners that never started a job and from fragile test fixtures, not from defects in the candidate. macOS jobs no longer start on every main push. Runner failures are now retried only where the retry repeats no verification, the flakiest fixture test no longer gates releases, and fixture changes can be tried without publishing. Releasing the last green commit instead of main was considered and deferred, because with unstable fixtures a green commit would rarely exist.
 
 ## Problem
 
@@ -26,7 +26,7 @@ Every main push started three macOS jobs (`macos-product-tests` on `macos-15` an
 
 - Darwin product coverage, including the iroh native module, runs once a day on the latest main in `macos-product-tests.yml`, eight hours before the Nightly gate. Neither pull requests nor main pushes start macOS jobs. The binding rule is in [workflow security](../../../../.github/workflow-security.md#darwin-coverage).
 - `release-runner-retry.yml` reruns a failed release run, up to attempt 3, only when every failed job either never reached a runner and ran no step, or is a Stable publisher whose only failed step waited for that gate.
-- The self-host iOS smoke runs once more in its job only when it failed before the app launched. A pass after that retry posts a fixture notice to Feishu, so fixture instability stays visible instead of being absorbed.
+- The authenticated self-host iOS smoke no longer gates releases; [removing it](../testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md) replaced an earlier in-job retry of its setup phases.
 - The gate resolves the private harness commit once per run; all gate jobs, the Tonbo machine and reruns use it. Nightly `mode=gate-only` with `harness_ref` tries an unmerged fixture branch without publishing.
 - A Nightly tag refused for lack of the `workflows` permission ends the run with a warning: the tag only lets a scheduled run skip an unchanged main, and the refusal implies main changed.
 - Android cleanup stops the emulator's whole process group, bounds `adb` cleanup calls and closes the stub server's open connections.
@@ -39,8 +39,8 @@ Every main push started three macOS jobs (`macos-product-tests` on `macos-15` an
 
 ## Consequences
 
-A Darwin-only regression is found within a day rather than on the pushing commit. Real gate failures still stop the release and still need a person; the automatic paths cover only jobs that ran no step and fixture setup before app launch.
+A Darwin-only regression is found within a day rather than on the pushing commit. Real gate failures still stop the release and still need a person; the automatic path covers only jobs that ran no step and publishers waiting for such a gate.
 
 ## Verification
 
-`release-runner-retry.test.mjs` pins the retry policy; it was also evaluated against the recorded runs above and reruns exactly the attempts whose only failures were unacquired runners. `selfhost-e2e-report.test.mjs` pins which iOS phases count as fixture setup. `native-startup-smoke-lib.test.mjs` shows that stopping the process group releases output held by children that ignore SIGTERM. The Android hang was diagnosed from code; its job log was not retrievable. The end-to-end effect on Nightly success is unmeasured.
+`release-runner-retry.test.mjs` pins the retry policy; it was also evaluated against the recorded runs above and reruns exactly the attempts whose only failures were unacquired runners. `native-startup-smoke-lib.test.mjs` shows that stopping the process group releases output held by children that ignore SIGTERM. The Android hang was diagnosed from code; its job log was not retrievable. The end-to-end effect on Nightly success is unmeasured.

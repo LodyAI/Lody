@@ -420,6 +420,7 @@ type BillingOverview = {
   seatCount: number;
   subscriptionQuantity: number | null;
   canManageBilling: boolean;
+  billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: Pricing;
 };
@@ -781,7 +782,12 @@ export type CloudApi = {
   };
   billing: {
     createBillingPortalSession: Action<
-      { workspaceId: string; returnUrl?: string; returnTarget?: 'web' | 'desktop' },
+      {
+        workspaceId: string;
+        returnUrl?: string;
+        returnTarget?: 'web' | 'desktop';
+        flow?: 'payment_method_update' | 'billing_details';
+      },
       { url: string }
     >;
     createCheckoutSession: Action<

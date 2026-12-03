@@ -8,9 +8,12 @@ export function mergeBootstrapMetaCache<T extends MetaCacheEntry>(
   live: Record<string, T>,
   existenceOverrides?: ReadonlyMap<string, DocExistenceState>
 ): Record<string, T> {
+  const liveEntries = Object.entries(live);
+  if (liveEntries.length === 0 && !existenceOverrides?.size) return snapshot;
+
   const merged: Record<string, T> = { ...snapshot };
 
-  for (const [docId, liveMeta] of Object.entries(live)) {
+  for (const [docId, liveMeta] of liveEntries) {
     const snapshotMeta = merged[docId];
     const candidate = withDerivedDocMetaId(
       docId,

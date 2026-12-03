@@ -185,7 +185,7 @@ lody workspace list --json
 ## GitHub Commands
 
 Use GitHub commands to inspect which repositories have already been linked to a workspace from
-Settings → GitHub.
+Settings → Projects → GitHub connection.
 
 | Command            | What it does                                   | Help command              |
 | ------------------ | ---------------------------------------------- | ------------------------- |
@@ -268,9 +268,37 @@ lody project list --help
 lody project delete --help
 ```
 
+### MCP servers and sign-in
+
+In **Settings → MCP**, **Add server** opens two tabs: **Integrations** lists Lody's official MCP
+servers, and **Custom** takes any stdio or Streamable HTTP server. Adding an official server creates
+an ordinary workspace server, and you choose whether new sessions select it by default. Every
+added server appears in one list; an official one shows this machine's state (its tool count, or
+the sign-in or token it still needs) and on which of your machines it is ready. Sign-ins and
+tokens are stored only in each machine's system credential store; machines share a
+credential-free readiness summary, never a token.
+
+The CLI offers the same catalog, and sign-in for machines without a desktop (SSH, containers,
+remote hosts):
+
+```bash
+lody mcp catalog                         # official servers and whether they are added
+lody mcp add --official linear --default # add one; --default selects it in new sessions
+lody mcp auth login linear               # sign in on this machine
+lody mcp auth token github               # store a token from stdin (hidden when typed)
+lody mcp auth status                     # this machine's state for every server
+lody mcp auth logout linear              # delete this machine's stored credentials
+```
+
+`lody mcp auth login` prints a link you can open in any browser. If that browser is on another
+computer, it ends on an `http://127.0.0.1/...` page that does not load; paste that address back
+into the terminal to finish. Run the command on each machine that runs the server.
+`lody_catalog` with `mcp_servers` and `source: "official"` gives agents the same read-only
+catalog, without connection values.
+
 ## Configure Git commit identity
 
-Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Git commit identity**):
+Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Advanced → Git commit identity**):
 
 ```bash
 # Inspect your saved preference and effective identity in the current directory
@@ -381,7 +409,7 @@ See [Agent Roles](/docs/agent-roles) for how saved Roles are used.
 ### Recovering a frozen desktop window
 
 If the desktop window stops responding — or comes back to the same broken state after a restart —
-its local cache may be the cause, and you cannot reach **Settings → Clear cache** to repair it.
+its local cache may be the cause, and you cannot reach **Settings → Preferences → Advanced → Clear local cache** to repair it.
 Arm the same repair from a terminal instead:
 
 ```bash

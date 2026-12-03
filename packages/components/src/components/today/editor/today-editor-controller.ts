@@ -65,6 +65,12 @@ import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../to
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
+import {
+  paintTodayLinks,
+  todayLinkAtPoint,
+  todayLinkRanges,
+  type TodayLinkRange,
+} from './link-highlights';
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
@@ -219,6 +225,8 @@ export class TodayEditorController {
   private readonly listeners = new Set<() => void>();
   private version = 0;
   private readonly cleanups: Array<() => void> = [];
+  /** Links drawn in the node being edited, refreshed on every editor update. */
+  private links: TodayLinkRange[] = [];
 
   constructor(private readonly cache: TodayPageStoreCache) {
     this.editor = createEditor({
@@ -291,6 +299,7 @@ export class TodayEditorController {
         (event) => this.onEditorPaste(event),
         COMMAND_PRIORITY_HIGH
       ),
+      this.editor.registerUpdateListener(() => this.refreshLinks()),
       this.editor.registerUpdateListener(({ editorState }) => {
         const active = this.active;
         if (!active) return;
@@ -352,7 +361,6 @@ export class TodayEditorController {
     );
   }
 
-  // --- external store for React ------------------------------------------
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -497,6 +505,17 @@ export class TodayEditorController {
   getEditorRoot() {
     return this.root;
   }
+  /** The address of the link drawn under (x, y) in the node being edited. */
+  linkAtPoint(x: number, y: number): string | null {
+    return todayLinkAtPoint(this.links, x, y)?.href ?? null;
+  }
+
+  private refreshLinks() {
+    const root = this.root;
+    this.links = root && this.active ? todayLinkRanges(root) : [];
+    paintTodayLinks(root, this.links);
+  }
+
   getSurface() {
     return this.surface;
   }
@@ -510,7 +529,6 @@ export class TodayEditorController {
     return this.dragGhost;
   }
 
-  // --- drag and drop ------------------------------------------------------
   private dayRows(store: TodayPageStore, day: Element) {
     const nodes = new Map(this.rowsOf(store).map((node) => [node.id, node] as const));
     const rows: TodayDropRow[] = [];
@@ -1123,7 +1141,6 @@ export class TodayEditorController {
     };
   }
 
-  // --- activation ---------------------------------------------------------
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
     if (!store.outline.getNode(nodeId)) return;
     this.selection = null;
@@ -1552,6 +1569,8 @@ export class TodayEditorController {
   }
 
   deactivate(notify = true) {
+    this.links = [];
+    paintTodayLinks(this.root, this.links);
     this.binding?.dispose();
     this.binding = null;
     this.active?.store.undo.endGroup();
@@ -1565,6 +1584,8 @@ export class TodayEditorController {
   /** Ref callback of the active row's editable element. */
   attachRoot = (element: HTMLElement | null) => {
     if (element === this.root) return;
+    this.links = [];
+    paintTodayLinks(this.root, this.links);
     this.binding?.dispose();
     this.binding = null;
     this.root = element;
@@ -1624,7 +1645,6 @@ export class TodayEditorController {
     this.apply(store, focus);
   }
 
-  // --- keys ---------------------------------------------------------------
   /**
    * The selection as offsets. The browser moves the DOM caret before Lexical
    * hears `selectionchange` (e.g. Home then Backspace): read the live DOM
@@ -1753,7 +1773,6 @@ export class TodayEditorController {
     return true;
   }
 
-  // --- keys (outline) -----------------------------------------------------
   private onKeyDown(event: KeyboardEvent): boolean {
     const active = this.active;
     const root = this.root;

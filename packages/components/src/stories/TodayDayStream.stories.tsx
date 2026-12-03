@@ -21,11 +21,14 @@ import { createTodayPageStoreCache } from '@/providers/today-page-store-cache';
 
 const USER = 'demo-user';
 const TODAY = '2026-11-20' as TodayDate;
+const LINKS_DAY = '2026-11-19' as TodayDate;
 const PAGES: Record<string, string> = {
   [getTodayDocId(USER, TODAY)]:
     'Release checklist\n  Check the nightly build\n  Draft notes\nPrompt for later\n  Refactor the sync retry so a failed join never caches\n  Keep the test deterministic',
   [getTodayDocId(USER, '2026-11-18' as TodayDate)]:
     'Ideas\n  Pin Today next to the sidebar\n  Drag nodes between days',
+  [getTodayDocId(USER, LINKS_DAY)]:
+    'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
 };
 
 /** In-memory pages so the stream renders without a workspace runtime. */
@@ -125,6 +128,11 @@ export default meta;
 
 export const TodayWithEarlierDay: StoryObj<typeof DayStream> = {
   args: { dates: [TODAY, '2026-11-18' as TodayDate] },
+};
+
+/** Addresses in notes are links; a node that is only a YouTube or X address embeds it. */
+export const LinksAndEmbeds: StoryObj<typeof DayStream> = {
+  args: { dates: [LINKS_DAY] },
 };
 
 export const EmptyToday: StoryObj<typeof DayStream> = {

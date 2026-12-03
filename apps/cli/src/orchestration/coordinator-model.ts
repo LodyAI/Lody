@@ -134,7 +134,8 @@ export function progressIsSettled(
     if (
       item.status === 'succeeded' ||
       item.status === 'cancelled' ||
-      (item.status === 'failed' && item.error.code === 'TARGET_FAILED')
+      (item.status === 'failed' &&
+        (item.error.code === 'TARGET_FAILED' || item.error.code === 'STEER_DELIVERY_UNKNOWN'))
     ) {
       if (item.status === 'succeeded' || published.has(key)) expected.set(key, item.status);
     } else if (item.status === 'active' && item.inputDurable) expected.set(key, 'created');

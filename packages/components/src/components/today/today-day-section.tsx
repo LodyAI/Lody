@@ -25,6 +25,13 @@ import { TodayMentionDecorators } from './editor/today-mention-decorators';
 import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-editor-controller';
 import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
+import { todayEmbedFor } from './today-links';
+import {
+  openTodayLink,
+  TodayEmbedView,
+  TodayLinkedText,
+  todayLinkTarget,
+} from './today-links-view';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../providers/today-page-store-cache';
 import { formatTodayHeading } from './today-stream';
@@ -241,6 +248,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   textDone: { color: colors.secondaryLabel, textDecorationLine: 'line-through' },
+  body: { flex: 1, minWidth: 0 },
   text: {
     flex: 1,
     minWidth: 0,
@@ -785,6 +793,11 @@ const TodayRow = memo(function TodayRow(props: {
   const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
   const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
+  const nodeText = node?.text;
+  const embed = useMemo(
+    () => (mobile || title || !nodeText ? null : todayEmbedFor(nodeText)),
+    [mobile, title, nodeText]
+  );
   const selectionMode = mobile && !!props.selecting;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
@@ -1162,51 +1175,63 @@ const TodayRow = memo(function TodayRow(props: {
           </span>
         </span>
       ) : null}
-      {active && controller ? (
-        <>
+      <div {...stylex.props(styles.body)}>
+        {active && controller ? (
+          <>
+            <div
+              key="editor"
+              ref={controller.attachRoot}
+              contentEditable
+              suppressContentEditableWarning
+              spellCheck={false}
+              role="textbox"
+              aria-multiline
+              {...stylex.props(
+                styles.text,
+                styles.editable,
+                title && styles.titleText,
+                done && styles.textDone
+              )}
+              onPointerDown={(event) => {
+                if (event.button === 0 && (event.metaKey || event.ctrlKey)) {
+                  const href = controller.linkAtPoint(event.clientX, event.clientY);
+                  if (href) {
+                    event.preventDefault();
+                    openTodayLink(href);
+                  }
+                  return;
+                }
+                if (!node || event.button !== 0) return;
+                if (event.shiftKey || event.altKey || event.detail > 1) return;
+                controller.pointerDownInEditor(store, node.id, event.currentTarget);
+              }}
+            />
+            <TodayMentionDecorators controller={controller} />
+          </>
+        ) : (
           <div
-            key="editor"
-            ref={controller.attachRoot}
-            contentEditable
-            suppressContentEditableWarning
-            spellCheck={false}
-            role="textbox"
-            aria-multiline
+            key="static"
             {...stylex.props(
               styles.text,
-              styles.editable,
               title && styles.titleText,
+              (!node || !node.text) && styles.placeholder,
               done && styles.textDone
             )}
             onPointerDown={(event) => {
-              if (!node || event.button !== 0 || event.metaKey || event.ctrlKey) return;
-              if (event.shiftKey || event.altKey || event.detail > 1) return;
-              controller.pointerDownInEditor(store, node.id, event.currentTarget);
+              if (!controller || event.button !== 0 || event.metaKey || event.ctrlKey) return;
+              if (event.altKey) return;
+              event.preventDefault();
+              if (!event.shiftKey && todayLinkTarget(event.target)) return;
+              if (!node) controller.startPage(store);
+              else controller.pointerDown(store, node.id, event.currentTarget, event);
             }}
-          />
-          <TodayMentionDecorators controller={controller} />
-        </>
-      ) : (
-        <div
-          key="static"
-          {...stylex.props(
-            styles.text,
-            title && styles.titleText,
-            (!node || !node.text) && styles.placeholder,
-            done && styles.textDone
-          )}
-          onPointerDown={(event) => {
-            if (!controller || event.button !== 0 || event.metaKey || event.ctrlKey) return;
-            if (event.altKey) return;
-            event.preventDefault();
-            if (!node) controller.startPage(store);
-            else controller.pointerDown(store, node.id, event.currentTarget, event);
-          }}
-        >
-          {node ? <TodayStaticText node={node} /> : t('today.empty', 'Write something…')}
-          {node?.text.endsWith('\n') ? '\n' : null}
-        </div>
-      )}
+          >
+            {node ? <TodayStaticText node={node} /> : t('today.empty', 'Write something…')}
+            {node?.text.endsWith('\n') ? '\n' : null}
+          </div>
+        )}
+        {embed ? <TodayEmbedView embed={embed} /> : null}
+      </div>
     </div>
   );
 });
@@ -1217,8 +1242,11 @@ function TodayStaticText(props: { node: TodayNodeView }) {
   if (!text) return '\u200b';
   const parts: ReactNode[] = [];
   let cursor = 0;
+  const run = (end: number) => (
+    <TodayLinkedText text={text.slice(cursor, end)} offset={cursor} full={text} />
+  );
   for (const mention of mentions) {
-    if (mention.start > cursor) parts.push(text.slice(cursor, mention.start));
+    if (mention.start > cursor) parts.push(run(mention.start));
     parts.push(
       <TodayMention
         key={mention.start}
@@ -1228,7 +1256,7 @@ function TodayStaticText(props: { node: TodayNodeView }) {
     );
     cursor = mention.start + 1;
   }
-  if (cursor < text.length) parts.push(text.slice(cursor));
+  if (cursor < text.length) parts.push(run(text.length));
   return parts.map((part, index) => <Fragment key={index}>{part}</Fragment>);
 }
 

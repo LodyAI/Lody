@@ -1,3 +1,4 @@
+import { Button as AuthButton } from '@lody/ui/button';
 /*
  * The four configuration panels. Setup walks through them one at a time;
  * settings shows them as pages. Same components, so what you chose during
@@ -6,6 +7,7 @@
  * Every panel takes a `scope`: the shared profile, or one device. In device
  * scope a value that differs from the profile is marked and can be reset.
  */
+import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -20,12 +22,11 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Trash2,
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
+import { describeMcpServer, getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -38,8 +39,8 @@ import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication
 import {
   AUTONOMY,
   GUARDED_ACTIONS,
-  MODELS,
-  PROVIDERS,
+  providerRows,
+  type AuthenticationMethod,
   type Autonomy,
   type Provider,
   type ProviderKind,
@@ -67,6 +68,7 @@ import { settingsStyles as page } from './settings.styles';
 import {
   formatMirrorAge,
   sorbet,
+  captureSorbetActions,
   supportsSorbetEndpointEdit,
   useHarnessMachine,
   useSorbetTarget,
@@ -76,6 +78,7 @@ import {
   storeMirrored,
   storeUnreadable,
   useHarness,
+  getHarness,
   type HarnessState,
   type Scope,
   type CustomProvider,
@@ -148,6 +151,15 @@ function lockedReason(state: HarnessState): string {
 }
 
 export function ProvidersPanel() {
+  return (
+    <ProviderBootstrap>
+      <ProvidersContent />
+    </ProviderBootstrap>
+  );
+}
+
+function ProvidersContent() {
+  const { t } = useTranslation();
   const state = useHarness();
   const [adding, setAdding] = useState(false);
   const unreadable = storeUnreadable(state);
@@ -164,8 +176,36 @@ export function ProvidersPanel() {
           edit a connection on that machine.
         </p>
       ) : null}
+      {state.authenticationStatus !== 'ready' ? (
+        <p role="status" {...stylex.props(parts.footnote)}>
+          {state.authenticationStatus === 'loading'
+            ? t('common.loading', 'Loading…')
+            : state.authenticationStatus === 'error'
+              ? t('agents.acpCapabilities.refreshError', 'Refresh failed')
+              : t(
+                  'settings.agent.setup.unsupportedTarget',
+                  'Update Lody on the target machine to finish this provider setup.'
+                )}
+          {state.authenticationStatus === 'error' ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                // refresh always re-reads the catalog; that read owns the visible outcome.
+                void sorbet.refresh().catch(() => undefined);
+              }}
+            >
+              <RefreshCw size={13} /> {t('common.retry', 'Retry')}
+            </Button>
+          ) : null}
+        </p>
+      ) : null}
       {PROVIDER_GROUPS.map((group) => {
-        const providers = PROVIDERS.filter((provider) => provider.kind === group.kind);
+        const providers = providerRows(
+          state.authenticationMethods,
+          Object.keys(state.credentials),
+          state.customs.map((custom) => custom.id)
+        ).filter((provider) => provider.kind === group.kind);
         const customs = group.kind === 'custom' ? state.customs : [];
         if (!providers.length && !customs.length && group.kind !== 'custom') return null;
         return (
@@ -227,33 +267,76 @@ export function ProvidersPanel() {
  * the key field or the browser hand-off itself — the key never passes through
  * this row — and the agent's store answers the next read, which settles the row.
  */
-function SignInAction({ provider, method }: { provider: Provider; method: 'api_key' | 'oauth' }) {
+function SignInAction({
+  provider,
+  method,
+}: {
+  provider: Pick<Provider, 'id' | 'name'>;
+  method: AuthenticationMethod;
+}) {
+  const { t } = useTranslation();
   const target = useSorbetTarget();
-  if (!target) return null;
+  const bootstrap = useProviderBootstrap();
+  const setup = bootstrap?.setup;
+  const authTarget =
+    target ??
+    (setup?.status === 'awaiting-auth'
+      ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
+      : null);
+  if (!authTarget)
+    return (
+      <AuthButton
+        type="button"
+        size="small"
+        variant="secondary"
+        disabled={!bootstrap?.supported || bootstrap.busy || (!!setup && setup.status !== 'failed')}
+        onClick={() => void bootstrap?.prepare(provider.id, method.id)}
+        title={
+          bootstrap?.failed || setup?.status === 'failed'
+            ? t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')
+            : undefined
+        }
+      >
+        {bootstrap?.busy || (setup && setup.status !== 'failed') ? <Spinner size={13} /> : null}
+        {method.type === 'api_key'
+          ? t('lodyAgentConnections.addKey', 'Add API key')
+          : t('agents.authentication.signInShort', 'Sign in')}
+      </AuthButton>
+    );
   return (
     <AcpAuthenticationPanel
-      machineId={target.machineId}
-      configId={target.configId}
-      cliType={target.config.cliType}
-      agentType={target.config.agentType}
+      key={`${authTarget.machineId}:${authTarget.configId}`}
+      machineId={authTarget.machineId}
+      configId={authTarget.configId}
+      cliType={authTarget.config.cliType}
+      agentType={authTarget.config.agentType}
       providerName={provider.name}
-      runtimeOverrides={target.config.runtimeOverrides}
-      env={target.config.env}
+      runtimeOverrides={authTarget.config.runtimeOverrides}
+      env={authTarget.config.env}
       compact
       layout="action"
-      onlyMethodId={`sorbet:${provider.id}:${method}`}
+      onlyMethodId={method.id}
+      onlyMethodType={method.type}
+      autoStart={
+        bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
+      }
+      onAutoStart={bootstrap?.consumeAuthentication}
       onAuthenticated={sorbet.refresh}
+      onAuthenticatedWithoutCapabilities={sorbet.refresh}
     />
   );
 }
 
 function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
   const state = useHarness();
+  const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
-  const locked = storeLocked(state);
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetTarget();
+  const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
 
-  const providerModels = MODELS.filter((model) => model.provider === provider.id).length;
+  const providerModels = state.models.filter((model) => model.providerId === provider.id).length;
 
   return (
     <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
@@ -281,22 +364,30 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
           </AnimatePresence>
         </div>
         <div {...stylex.props(parts.provSub)}>
-          {credential ? `${credential.account} · ${providerModels} models` : provider.blurb}
+          {credential
+            ? [credential.account, providerModels ? `${providerModels} models` : null]
+                .filter(Boolean)
+                .join(' · ')
+            : provider.methods.map((method) => method.name).join(' · ')}
         </div>
-        {provider.runtime || provider.endpoints?.length ? (
-          <div {...stylex.props(parts.provMeta)}>
-            {[
-              provider.runtime ? `via ${provider.runtime}` : null,
-              provider.endpoints?.length
-                ? provider.allowCustomEndpoint
-                  ? 'brand endpoints or your own base URL'
-                  : 'brand endpoints'
-                : null,
-              provider.scope === 'machine' ? 'per device' : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </div>
+        {(bootstrap?.selectedProvider ??
+          providerRows(
+            state.authenticationMethods,
+            Object.keys(state.credentials),
+            state.customs.map((custom) => custom.id)
+          )[0]?.id) === provider.id &&
+        (bootstrap?.failed || bootstrap?.setup?.status === 'failed') ? (
+          <p role="alert" {...stylex.props(parts.error)}>
+            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+          </p>
+        ) : bootstrap?.selectedProvider === provider.id &&
+          (bootstrap.busy ||
+            bootstrap.setup?.status === 'queued' ||
+            bootstrap.setup?.status === 'preparing-runtime' ||
+            bootstrap.setup?.status === 'verifying') ? (
+          <p role="status" {...stylex.props(parts.rowHint)}>
+            {t('settings.agent.setup.verifying', 'Verifying provider…')}
+          </p>
         ) : null}
       </div>
 
@@ -315,28 +406,15 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
           >
             <LogOut size={13} />
           </button>
-        ) : locked ? (
+        ) : locked && state.status !== 'error' ? (
           <Button size="sm" variant="secondary" disabled title={lockedReason(state)}>
             <LogIn size={13} /> Sign in
           </Button>
         ) : (
           <>
-            {provider.auth.includes('key') ? (
-              <SignInAction provider={provider} method="api_key" />
-            ) : null}
-            {provider.auth.includes('oauth') ? (
-              <SignInAction provider={provider} method="oauth" />
-            ) : null}
-            {/*
-             * Detecting a local runtime has no Sorbet RPC — Sorbet reports a
-             * `local` credential once it finds one. The button stays visible
-             * as the design drew it but does nothing until that lands.
-             */}
-            {provider.auth.includes('local') ? (
-              <Button size="sm" variant="secondary" disabled title="Detection is not available yet">
-                <Search size={13} /> Detect
-              </Button>
-            ) : null}
+            {provider.methods.map((method) => (
+              <SignInAction key={method.id} provider={provider} method={method} />
+            ))}
           </>
         )}
       </div>
@@ -407,14 +485,12 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   return (
     <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
       <ProviderMark
-        provider={
-          {
-            id: custom.id,
-            name: custom.name,
-            mark: custom.name[0] ?? 'E',
-            tint: '#64748b',
-          } as Provider
-        }
+        provider={{
+          id: custom.id,
+          name: custom.name,
+          mark: custom.name[0] ?? 'E',
+          tint: '#64748b',
+        }}
       />
       <div {...stylex.props(parts.provText)}>
         <div {...stylex.props(parts.provName)}>
@@ -467,20 +543,13 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
             <LogIn size={13} /> Add key
           </Button>
         ) : (
-          <SignInAction
-            provider={
-              {
-                id: custom.id,
-                name: custom.name,
-                mark: custom.name[0] ?? 'E',
-                tint: '#64748b',
-                kind: 'custom',
-                auth: ['key'],
-                blurb: custom.baseUrl,
-              } as Provider
-            }
-            method="api_key"
-          />
+          <>
+            {state.authenticationMethods
+              .filter((method) => method.providerId === custom.id)
+              .map((method) => (
+                <SignInAction key={method.id} provider={custom} method={method} />
+              ))}
+          </>
         )}
         <button
           type="button"
@@ -526,23 +595,38 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
  * is discovered once it answers, and edited afterwards on its row.
  */
 function AddEndpointForm({ onDone }: { onDone: () => void }) {
+  const [created, setCreated] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  if (created)
+    return (
+      <div>
+        <p>
+          {refreshFailed
+            ? 'Endpoint saved, but sign-in methods could not be refreshed. Refresh the provider list before signing in.'
+            : 'Endpoint saved. Refreshing sign-in methods…'}
+        </p>
+        <Button onClick={onDone}>Close</Button>
+      </div>
+    );
   return (
     <EndpointForm
       submitLabel="Add endpoint"
       busyLabel="Adding"
       hint="The endpoint is stored on the agent; its row then takes the key."
-      failure="Could not reach the agent. The endpoint is not stored."
+      failure="Could not finish adding the endpoint. Check the connection list before trying again."
       onCancel={onDone}
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
-        await sorbet.createEndpoint(endpoint);
+        const actions = captureSorbetActions();
+        await actions.createEndpoint(endpoint);
+        setCreated(true);
         try {
-          await sorbet.reprobe();
+          await actions.reprobe();
+          onDone();
         } catch {
-          // The endpoint is stored; its sign-in method simply lands on the next probe.
+          setRefreshFailed(true);
         }
-        onDone();
       }}
     />
   );
@@ -924,11 +1008,8 @@ const modelOptionSearchText = ({ group }: ModelOption) => [group.label];
  * not name the provider, so inventing one would be a guess.
  */
 const modelProvider = (id: string): Provider | undefined => {
-  const owner = id.split('/')[0];
-  return (
-    PROVIDERS.find((provider) => provider.id === owner) ??
-    PROVIDERS.find((provider) => provider.id === MODELS.find((model) => model.id === id)?.provider)
-  );
+  const owner = id.includes('/') ? id.split('/')[0] : undefined;
+  return providerRows(getHarness().authenticationMethods).find((provider) => provider.id === owner);
 };
 
 const modelGroupKey = (model: HarnessModel): string =>
@@ -1032,7 +1113,7 @@ export function PluginsPanel() {
                       </span>
                     </b>
                     <span {...stylex.props(ps.plugBody)}>
-                      {server.description || 'No description.'}
+                      {describeMcpServer(server) || 'No description.'}
                     </span>
                   </div>
                   <div {...stylex.props(ps.plugSide)}>

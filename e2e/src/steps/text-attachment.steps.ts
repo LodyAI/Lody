@@ -2,6 +2,7 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import { TextAttachmentFixture } from '../support/fixtures/text-attachment-fixture.js';
 import { TextAttachmentPage } from '../support/pages/text-attachment-page.js';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 
 type TextAttachmentJourney = {
   page: TextAttachmentPage;
@@ -23,7 +24,7 @@ Given('用户已在隔离桌面配置文本附件用的确定性 Agent', async f
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new TextAttachmentFixture(
-    `${this.artifacts.scenarioDir}/text-attachment-scripted-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'text-attachment-scripted-acp.ndjson')
   );
   const page = new TextAttachmentPage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

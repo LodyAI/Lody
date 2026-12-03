@@ -1,6 +1,7 @@
 # Scroll sidebar section labels with their rows
 
 Status: implemented
+Archived: 2026-12-02
 Translation: current
 
 [中文](2026-09-26-sidebar-section-scrolling.zh.md)
@@ -17,7 +18,7 @@ machine label in long sections. Browser validation is pending in this checkout.
 This supersedes the sticky behavior retained by the
 [header background fix](2026-09-26-sticky-sidebar-group-header-background.md)
 and introduced by the
-[group label design](../feature/2026-09-25-deep-sea-palette-and-sidebar-groups.md).
+[group label design](../../implemented/feature/2026-09-25-deep-sea-palette-and-sidebar-groups.md).
 The background correction remains useful historical evidence, but making an
 overlay opaque does not meet the requested scrolling behavior.
 

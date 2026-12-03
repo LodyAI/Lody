@@ -151,7 +151,9 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
       return (
         typeof value.operationId === 'string' &&
         (value.operationKind === 'session_create' ||
-          value.operationKind === 'session_create_many') &&
+          value.operationKind === 'session_create_many' ||
+          value.operationKind === 'session_chat' ||
+          value.operationKind === 'session_chat_many') &&
         Array.isArray(value.items) &&
         value.items.every(
           (item) =>

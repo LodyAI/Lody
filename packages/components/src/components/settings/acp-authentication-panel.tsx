@@ -268,11 +268,15 @@ export function AcpAuthenticationPanel({
   compact = false,
   layout = 'default',
   onlyMethodId,
+  onlyMethodType,
+  autoStart = false,
+  onAutoStart,
   excludedMethodIds,
   reauthentication = false,
   providerName,
   onBeforeStart,
   onAuthenticated,
+  onAuthenticatedWithoutCapabilities,
 }: {
   machineId: MachineId | null;
   configId?: AgentConfigId;
@@ -289,6 +293,16 @@ export function AcpAuthenticationPanel({
    */
   layout?: 'default' | 'rows' | 'action';
   onlyMethodId?: string;
+  /** The selected catalog method's type; its id remains opaque. */
+  onlyMethodType?: 'oauth' | 'api_key';
+  /**
+   * Resume the original method click after provider preparation opens this panel.
+   * External authorization still uses the existing Open authorization action so
+   * the browser receives a user gesture instead of a background popup request.
+   */
+  autoStart?: boolean;
+  /** Consumes the originating action once its deferred authentication begins. */
+  onAutoStart?: () => void;
   excludedMethodIds?: readonly string[];
   reauthentication?: boolean;
   /**
@@ -300,6 +314,8 @@ export function AcpAuthenticationPanel({
   /** Persist the exact Provider config that the daemon will resolve before launch. */
   onBeforeStart?: () => void | Promise<void>;
   onAuthenticated?: () => void | Promise<void>;
+  /** Credentials were accepted but capability verification failed; onAuthenticated is not called. */
+  onAuthenticatedWithoutCapabilities?: () => void | Promise<void>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -612,7 +628,7 @@ export function AcpAuthenticationPanel({
             ? (progress.interactionId ?? null)
             : null;
           setFormValues({});
-          if (!progress.requiresAuthorizationConsent) {
+          if (!progress.requiresAuthorizationConsent && !autoStart) {
             void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
               if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
                 setError(
@@ -729,6 +745,16 @@ export function AcpAuthenticationPanel({
             setFormValues({});
             setAuthorizationCode('');
             setPhase(response.authRequired ? 'error' : 'authenticated');
+            await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+              try {
+                await onAuthenticatedWithoutCapabilities?.();
+              } catch (reconcileError) {
+                if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+                  setError((previous) => `${previous} · ${String(reconcileError)}`);
+                }
+              }
+            }
             return;
           }
           closePendingAuthorizationWindow();
@@ -976,11 +1002,13 @@ export function AcpAuthenticationPanel({
   );
 
   const actionMethodId = onlyMethodId ?? advertisedMethods[0]?.id;
-  const actionAuthType = actionMethodId?.endsWith(':oauth')
-    ? 'oauth'
-    : actionMethodId?.endsWith(':api_key')
-      ? 'api_key'
-      : undefined;
+  const actionAuthType =
+    onlyMethodType ??
+    (actionMethodId?.endsWith(':oauth')
+      ? 'oauth'
+      : actionMethodId?.endsWith(':api_key')
+        ? 'api_key'
+        : undefined);
   const actionLabel =
     actionAuthType === 'oauth'
       ? t('agents.authentication.signInShort', 'Sign in')
@@ -1111,6 +1139,30 @@ export function AcpAuthenticationPanel({
       {error ? <p {...stylex.props(styles.error)}>{error}</p> : null}
     </div>
   );
+
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (
+      !autoStart ||
+      autoStarted.current ||
+      !authArgs ||
+      !interactiveProtocolSupported ||
+      !canSelectAuthMethod ||
+      !actionMethodId
+    )
+      return;
+    autoStarted.current = true;
+    onAutoStart?.();
+    setActionOpen(true);
+    void startAuthenticationFromPersistedConfig(actionMethodId);
+  }, [
+    autoStart,
+    authArgs,
+    interactiveProtocolSupported,
+    canSelectAuthMethod,
+    actionMethodId,
+    onAutoStart,
+  ]);
 
   if (layout === 'action' && !actionMethodId) return null;
 

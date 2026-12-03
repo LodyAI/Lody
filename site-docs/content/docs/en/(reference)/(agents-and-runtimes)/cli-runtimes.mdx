@@ -11,9 +11,27 @@ static list of vendors or commands.
 
 <CliRuntimePreview locale="en" />
 
+## Built-in Lody Agent
+
+Lody Agent uses the Sorbet runtime delivered with the Lody CLI. Opening its settings
+or starting a conversation does not download a separate Sorbet package from npm.
+Upgrade the CLI on the selected machine to upgrade that runtime.
+
+In **Settings → Lody Agent**, select the machine and connect a model provider.
+The provider list and available sign-in methods come from that machine’s Sorbet
+runtime, including providers you have not connected yet. Clicking a provider’s
+sign-in or API-key action prepares its agent configuration when needed. An unfinished setup remains on this page so you can
+complete authentication or retry a failed attempt. Choose an available model before
+finishing setup; optional MCP servers and plugins are not required.
+
+Provider sign-in and model discovery are separate results. If sign-in succeeds but
+model discovery fails, the credential remains saved and the page reports the refresh
+error. Retry the failed step rather than repeating a successful sign-in. Skipping or
+closing setup does not mark the agent ready.
+
 ## Registry Runtimes
 
-1. Open **Settings** -> **Agent Config**.
+1. Open **Settings** -> **AI Providers**.
 2. Click the add button.
 3. Enter a name for the config.
 4. Choose the CLI type you want from the registry-backed picker.
@@ -29,7 +47,7 @@ according to that runtime's own documentation.
 ## Custom ACP Agent
 
 If your agent is ACP-compatible but is not published in the registry, choose **Custom ACP** in
-**Settings** -> **Agent Config**.
+**Settings** -> **AI Providers**.
 
 1. Enter a name for the config.
 2. Set **CLI Type** to **Custom ACP**.

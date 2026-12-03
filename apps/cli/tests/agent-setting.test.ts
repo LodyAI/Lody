@@ -1,9 +1,14 @@
+import * as nodeFs from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
+}));
 import {
   ACP_EXTENSION_DSH_QUERY_PATH_ENV,
   ACP_EXTENSION_DSH_SESSION_ROOT_ENV,
@@ -364,7 +369,7 @@ describe('resolveBuiltinACPSetting', () => {
     }
   });
 
-  it('launches the floating Sorbet ACP package with bounded registry requests', async () => {
+  it('launches the installed Sorbet runtime without registry access', async () => {
     await withIsolatedNpxCache(async () => {
       const launch = await resolveACPProcessLaunchAsync({
         cliType: 'builtin',
@@ -372,17 +377,15 @@ describe('resolveBuiltinACPSetting', () => {
         extraArgs: ['--example'],
       });
       expect(launch).toEqual({
-        command: 'npx',
-        args: ['-y', '@sorbetai/acp@alpha', '--no-session-title', '--example'],
+        command: process.execPath,
+        args: [expect.stringContaining('stdio-cli.js'), '--no-session-title', '--example'],
         env: {
-          npm_config_fetch_retries: '0',
-          npm_config_fetch_timeout: '5000',
           SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
           SORBET_OBSERVABILITY_RECORDING: 'false',
           SORBET_OBSERVABILITY_CONFIG: '',
         },
-        // No install to name on a cold cache: the tag is the only known build.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@alpha+auth-discovery:1',
+        // The delivered connector remains fixed even with an empty npm cache.
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.34+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -390,7 +393,7 @@ describe('resolveBuiltinACPSetting', () => {
     });
   });
 
-  it('names the installed Sorbet build in the capability source version', async () => {
+  it('ignores stale npm cache installs when identifying the delivered connector', async () => {
     await withIsolatedNpxCache(async (cacheDir) => {
       await writeTaggedSorbetInstall(cacheDir, '0.1.0-alpha.6');
       const launch = await resolveACPProcessLaunchAsync({
@@ -398,13 +401,29 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.6+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.34+auth-discovery:1'
       );
-      // Naming the build never becomes a cache-hit key: a moved tag must re-probe.
+      // A compatible running service may differ; always probe its capabilities.
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
       ).toBeUndefined();
     });
+  });
+
+  it('fails clearly when the installed Sorbet entry is missing', async () => {
+    const exists = nodeFs.existsSync;
+    const probe = vi
+      .spyOn(nodeFs, 'existsSync')
+      .mockImplementation((file) =>
+        String(file).endsWith('/stdio-cli.js') ? false : exists(file)
+      );
+    try {
+      await expect(
+        resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
+      ).rejects.toThrow('Bundled Sorbet runtime is missing. Reinstall this Lody version');
+    } finally {
+      probe.mockRestore();
+    }
   });
 
   it('shares Sorbet state across launches within the selected Lody data directory', async () => {

@@ -12,7 +12,7 @@ export class McpCatalogPage {
 
   async configureCustomAgent(): Promise<void> {
     const settings = await this.openSettings();
-    await settings.getByRole('button', { name: /^(Agents|Agent)$/u }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -39,6 +39,7 @@ export class McpCatalogPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Add MCP server|添加 MCP 服务器)$/u,
     });
+    await editor.getByRole('tab', { name: /^(Custom|自定义)$/u }).click();
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.serverName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.serverDescription);
     await editor.getByLabel(/^(Command|命令)$/u).fill(this.fixture.mcpCommand);

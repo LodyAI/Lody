@@ -4,7 +4,7 @@ import type {
   GetNotificationPermissionStatusResult,
   OpenSystemNotificationSettingsResult,
 } from '@lody/shared';
-import { Trash2 } from 'lucide-react';
+import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -26,7 +26,7 @@ import { useAtom, useAtomValue } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
-import { ExperimentalFeatureRows } from './experimental-features-setting';
+import { DesktopAppearanceSettings } from './appearance-setting';
 import {
   getPushPermissionState,
   getPushSubscriptionOptedIn,
@@ -43,6 +43,7 @@ import { PathLaunchersSettings } from './path-launchers-setting';
 import { QueuedMessageBehaviorControl } from './queued-message-behavior-control';
 import { CliDaemonSetting } from './cli-daemon-setting';
 import { GitCommitIdentitySection } from './git-commit-identity-setting';
+import { SettingsSubpageRow } from './settings-subpage-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 
@@ -62,6 +63,29 @@ const styles = stylex.create({
     height: '20px',
   },
   icon: { width: '14px', height: '14px', flexShrink: 0 },
+  advancedToggle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    alignSelf: 'flex-start',
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    fontWeight: 500,
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    cursor: 'pointer',
+  },
+  advancedChevron: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+    transitionProperty: 'transform',
+    transitionDuration: '120ms',
+  },
+  advancedChevronOpen: { transform: 'rotate(90deg)' },
 });
 
 type ElectronPlatform = 'darwin' | 'win32' | 'linux' | 'unknown';
@@ -154,6 +178,7 @@ export function GeneralSettingsComponent() {
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
@@ -702,6 +727,8 @@ export function GeneralSettingsComponent() {
           </CompactSection>
         ) : null}
 
+        <DesktopAppearanceSettings part="basic" />
+
         {/* Settings are grouped by what they are about, so no group is one row
           and no row needs a sentence to say where it applies. */}
         <CompactSection title={t('settings.general.sections.conversations', 'Conversations')}>
@@ -742,31 +769,6 @@ export function GeneralSettingsComponent() {
               />
             </CompactRow>
           ) : null}
-          {isElectron ? (
-            <div id="path-launchers" {...stylex.props(styles.anchor)}>
-              <PathLaunchersSettings isElectron={isElectron} platform={electronPlatform} inline />
-            </div>
-          ) : null}
-          <CompactRow
-            labelId={codeChangesLabelId}
-            helperId={codeChangesHelperId}
-            label={t(
-              'settings.general.sessions.codeOnlyLineChanges.label',
-              'Show code-only line changes'
-            )}
-            helper={t(
-              'settings.general.sessions.codeOnlyLineChanges.helper',
-              'Sidebar line counts skip docs, tests, and dev config.'
-            )}
-          >
-            <Switch
-              id="session-sidebar-code-changes-only-toggle"
-              aria-labelledby={codeChangesLabelId}
-              aria-describedby={codeChangesHelperId}
-              checked={sessionSidebarCodeChangesOnly}
-              onCheckedChange={setSessionSidebarCodeChangesOnly}
-            />
-          </CompactRow>
           <CompactRow
             labelId={notificationLabelId}
             helperId={notificationHelperId}
@@ -795,6 +797,25 @@ export function GeneralSettingsComponent() {
               />
             )}
           </CompactRow>
+          {isElectron && mobilePushAvailable && (
+            <CompactRow
+              label={t(
+                'settings.general.suppressMobilePushWhenFocused.label',
+                'Pause phone notifications while using this computer'
+              )}
+              info={t(
+                'settings.general.suppressMobilePushWhenFocused.helper',
+                'While Lody is focused on this computer, finished tasks skip your phone. Permission requests and questions still notify.'
+              )}
+            >
+              <Switch
+                id="suppress-mobile-push-when-focused-toggle"
+                checked={suppressMobilePushWhenFocused}
+                onCheckedChange={setSuppressMobilePushWhenFocused}
+              />
+            </CompactRow>
+          )}
+          <SettingsSubpageRow tabId="keyboard-shortcuts" />
         </CompactSection>
         {isElectron && (
           <CompactSection title={t('settings.general.sections.thisComputer', 'This computer')}>
@@ -821,77 +842,105 @@ export function GeneralSettingsComponent() {
                 )}
               </CompactRow>
             </div>
-            <CliDaemonSetting />
             <AutoLaunchSettingRows autoLaunch={autoLaunch} />
-            {mobilePushAvailable && (
-              <CompactRow
-                label={t(
-                  'settings.general.suppressMobilePushWhenFocused.label',
-                  'Pause phone notifications while using this computer'
-                )}
-                info={t(
-                  'settings.general.suppressMobilePushWhenFocused.helper',
-                  'While Lody is focused on this computer, finished tasks skip your phone. Permission requests and questions still notify.'
-                )}
-              >
-                <Switch
-                  id="suppress-mobile-push-when-focused-toggle"
-                  checked={suppressMobilePushWhenFocused}
-                  onCheckedChange={setSuppressMobilePushWhenFocused}
-                />
-              </CompactRow>
-            )}
-            <div id="prevent-sleep" {...stylex.props(styles.anchor)}>
-              <CompactRow label={t('settings.general.preventSleep.label', 'Prevent sleep')}>
-                <Switch
-                  id="prevent-sleep-toggle"
-                  checked={preventSleepEnabled}
-                  onCheckedChange={(checked) => {
-                    void (async () => {
-                      setPreventSleepEnabled(checked);
-                      const result = await getIpcServices()?.app.setPreventSleepEnabled(checked);
-                      if (typeof result?.enabled === 'boolean') {
-                        setPreventSleepEnabled(result.enabled);
-                      }
-                    })();
-                  }}
-                />
-              </CompactRow>
+            <div id="path-launchers" {...stylex.props(styles.anchor)}>
+              <PathLaunchersSettings isElectron={isElectron} platform={electronPlatform} inline />
             </div>
-            <CompactRow
-              labelId={prImagesLabelId}
-              helperId={prImagesHelperId}
-              label={t('settings.general.prImages.label', 'Automatically load PR images')}
-              helper={t(
-                'settings.general.prImages.helper',
-                'When off, load images individually. Image websites can see your IP address.'
-              )}
-            >
-              <Switch
-                aria-labelledby={prImagesLabelId}
-                aria-describedby={prImagesHelperId}
-                checked={prImagesEnabled === true}
-                onCheckedChange={setPrImagesEnabled}
-              />
-            </CompactRow>
           </CompactSection>
         )}
 
-        <GitCommitIdentitySection />
-
-        {/* Clear local cache stays last in General settings. */}
-        <CompactSection title={t('settings.general.sections.advanced', 'Advanced')}>
-          <ExperimentalFeatureRows />
-          <CompactRow
-            label={t('settings.cache.clearCache.label')}
-            info={t('settings.cache.clearCache.description')}
-          >
-            <Button variant="secondary" size="small" onClick={() => clearCache.setDialogOpen(true)}>
-              <Trash2 {...stylex.props(styles.icon)} />
-              {t('settings.cache.clearCache.button')}
-            </Button>
-          </CompactRow>
-        </CompactSection>
+        <button
+          type="button"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((open) => !open)}
+          {...stylex.props(styles.advancedToggle)}
+        >
+          <ChevronRight
+            aria-hidden="true"
+            {...stylex.props(styles.advancedChevron, advancedOpen && styles.advancedChevronOpen)}
+          />
+          {t('settings.general.sections.advanced', 'Advanced')}
+        </button>
+        {advancedOpen ? (
+          <>
+            <DesktopAppearanceSettings part="display" />
+            <CompactSection title={t('settings.general.sections.other', 'Other')}>
+              <CompactRow
+                labelId={codeChangesLabelId}
+                helperId={codeChangesHelperId}
+                label={t(
+                  'settings.general.sessions.codeOnlyLineChanges.label',
+                  'Show code-only line changes'
+                )}
+                helper={t(
+                  'settings.general.sessions.codeOnlyLineChanges.helper',
+                  'Sidebar line counts skip docs, tests, and dev config.'
+                )}
+              >
+                <Switch
+                  id="session-sidebar-code-changes-only-toggle"
+                  aria-labelledby={codeChangesLabelId}
+                  aria-describedby={codeChangesHelperId}
+                  checked={sessionSidebarCodeChangesOnly}
+                  onCheckedChange={setSessionSidebarCodeChangesOnly}
+                />
+              </CompactRow>
+              {isElectron ? (
+                <>
+                  <div id="prevent-sleep" {...stylex.props(styles.anchor)}>
+                    <CompactRow label={t('settings.general.preventSleep.label', 'Prevent sleep')}>
+                      <Switch
+                        id="prevent-sleep-toggle"
+                        checked={preventSleepEnabled}
+                        onCheckedChange={(checked) => {
+                          void (async () => {
+                            setPreventSleepEnabled(checked);
+                            const result =
+                              await getIpcServices()?.app.setPreventSleepEnabled(checked);
+                            if (typeof result?.enabled === 'boolean') {
+                              setPreventSleepEnabled(result.enabled);
+                            }
+                          })();
+                        }}
+                      />
+                    </CompactRow>
+                  </div>
+                  <CompactRow
+                    labelId={prImagesLabelId}
+                    helperId={prImagesHelperId}
+                    label={t('settings.general.prImages.label', 'Automatically load PR images')}
+                    helper={t(
+                      'settings.general.prImages.helper',
+                      'When off, load images individually. Image websites can see your IP address.'
+                    )}
+                  >
+                    <Switch
+                      aria-labelledby={prImagesLabelId}
+                      aria-describedby={prImagesHelperId}
+                      checked={prImagesEnabled === true}
+                      onCheckedChange={setPrImagesEnabled}
+                    />
+                  </CompactRow>
+                  <CliDaemonSetting />
+                </>
+              ) : null}
+              <CompactRow
+                label={t('settings.cache.clearCache.label')}
+                info={t('settings.cache.clearCache.description')}
+              >
+                <Button
+                  variant="secondary"
+                  size="small"
+                  onClick={() => clearCache.setDialogOpen(true)}
+                >
+                  <Trash2 {...stylex.props(styles.icon)} />
+                  {t('settings.cache.clearCache.button')}
+                </Button>
+              </CompactRow>
+            </CompactSection>
+            <GitCommitIdentitySection />
+          </>
+        ) : null}
       </div>
       <ClearCacheConfirmDialog
         open={clearCache.dialogOpen}
