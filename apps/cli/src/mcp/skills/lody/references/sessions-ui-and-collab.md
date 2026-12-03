@@ -11,7 +11,7 @@
 - **`$` Skill Mentions** — Type `$` to filter discovered **Project Skills** (from the local project or a GitHub repo's default branch) and **Global Skills** (from compatible directories on the target machine, such as `~/.codex/skills` or `~/.claude/skills`). Skills are read-only in Lody: selecting `$skill-name` expands the corresponding `SKILL.md` path when sent. Browse discovered skills under **Settings -> Projects -> \<project\> -> Skills** (mobile: **Project -> Settings -> Project skills**).
 - **`/` Slash Commands & Prompt Shortcuts** — Type `/` as the first character of a turn to search two sources together:
   - **Agent commands** advertised by the selected Agent Config (such as `/review`, `/compact`, `/undo`). Note: manually running `/compact` in Claude Code or Codex currently does not render a corresponding UI reply update in Lody; for unattended context management, consider session `compactWhenIdle` automation where supported.
-  - **Workspace Prompt Shortcuts** configured in **Settings -> Prompt Shortcuts**.
+  - **Workspace Prompt Shortcuts** configured in **Settings -> Prompts**.
 - **Attachments and agent-published files** — Attach images or files from UI or CLI (`--attach <path>`, up to 8 non-empty files, at most 100 MiB each; atomic — if one fails, nothing is sent). Inside a session, agents publish inline images or downloadable files only when requested via MCP `lody_upload` (`kind: "images" | "files"`).
 
 ## Turn control, queueing, quotes, and tabs
@@ -32,12 +32,12 @@
   - **Restoring** a cleaned-up session recreates its worktree from the preserved local branch and re-runs the setup script; gitignored files (`.env`, build artifacts) must be recreated by the setup script or manually.
   - **Permanent deletion** (from the archive list) removes conversation history irreversibly while keeping the local Git branch and commits — except for projectless plain-chat sessions, where deletion also removes the managed chat working directory and its files.
 - **Worktree setup & cleanup scripts** — Configure in **Settings -> Projects -> \<project\> -> Worktree setup / Worktree cleanup** (Bash on macOS/Linux/WSL; PowerShell on Windows; GitHub repos accept both).
-  - Exported variables inside a script live only for that script; put agent-runtime env vars in **Settings -> Agents**.
+  - Exported variables inside a script live only for that script; put agent-runtime env vars in **Settings -> AI Providers**.
   - Injected env vars (working directory defaults to `LODY_WORKTREE_PATH`): `LODY_WORKSPACE_ID`, `LODY_SESSION_ID`, `LODY_WORKTREE_PATH`, `LODY_WORKTREE_BRANCH`, `LODY_WORKTREE_SCRIPT_PHASE` (`setup` or `cleanup`), plus `LODY_GITHUB_REPO` (GitHub projects) or `LODY_LOCAL_PROJECT_ID` (local projects).
 
 ## Files, diffs, previews, review reports, and terminal
 
-- **Files & Editor** — Browse the session file tree in the right panel. Small workspace text files open in the editable viewer (`Mod+S` to save); large files open in a bounded paged read-only viewer; paths outside the workspace open read-only. On desktop local sessions, use **Open in** in the header to launch VS Code, Zed, Xcode, Sublime Text, or custom templates (`Settings -> Preferences -> Path launchers` using `{path}`).
+- **Files & Editor** — Browse the session file tree in the right panel. Small workspace text files open in the editable viewer (`Mod+S` to save); large files open in a bounded paged read-only viewer; paths outside the workspace open read-only. On desktop local sessions, use **Open in** in the header to launch VS Code, Zed, Xcode, Sublime Text, or custom templates (`Settings -> Preferences -> This computer -> Open with` using `{path}`).
 - **Diff Viewer & Diff Comments** — Inspect single-round or full-session (`Changes`) diffs. Hover a line number and click `+` (or tap on mobile) to add Markdown **Diff Comments** (`Cmd/Ctrl+Enter`). Reply, **Resolve**/**Unresolve**, send a thread back to chat, or turn on **Sync to GitHub** on PR-linked sessions.
 - **Lody Preview (Web)** — When an agent starts a dev server and reports it via `lody_report_preview_candidate`, open the **Preview** / **Browser** panel:
   - Local desktop sessions can use **Design mode** directly without a tunnel.
@@ -48,11 +48,11 @@
   1. `npx lody review prompt` (prints the `.review.md` authoring specification)
   2. Have the agent write `<name>.review.md` against locally fetched commits
   3. `npx lody review <name>.review.md [--repo <dir>] [--output <out.html>] [--no-open]`
-- **Embedded Terminal** — Available on the Electron desktop app for non-archived sessions owned by the local machine (`Ctrl+\`` or `Mod+J`, up to 8 tabs). `Alt+N` while focused opens another terminal tab. Processes persist across UI reloads while the local daemon runs and close on archive/delete or daemon stop. Terminal font is configurable under **Settings -> Appearance**.
+- **Embedded Terminal** — Available on the Electron desktop app for non-archived sessions owned by the local machine (`Ctrl+\`` or `Mod+J`, up to 8 tabs). `Alt+N` while focused opens another terminal tab. Processes persist across UI reloads while the local daemon runs and close on archive/delete or daemon stop. Terminal font is configurable under **Settings -> Preferences -> Advanced**.
 
 ## Command palette, Zen mode, and default shortcuts
 
-Customize per-device bindings in **Settings -> Keyboard** (`快捷键`). `Mod` is `Cmd` on macOS and `Ctrl` on Windows/Linux (`packages/components/src/lib/commands/shortcuts.ts`):
+Customize per-device bindings in **Settings -> Preferences -> Keyboard shortcuts** (`偏好设置 -> 键盘快捷键`). `Mod` is `Cmd` on macOS and `Ctrl` on Windows/Linux (`packages/components/src/lib/commands/shortcuts.ts`):
 
 | Action | Default binding | Scope / notes |
 | --- | --- | --- |
@@ -71,4 +71,4 @@ Customize per-device bindings in **Settings -> Keyboard** (`快捷键`). `Mod` i
 | Toggle embedded terminal | `Ctrl+\`` or `Mod+J` | Desktop local sessions |
 | Archive / Pin / Rename current session | `Mod+Alt+A` / `Mod+Alt+P` / `F2` | Desktop and web |
 | Copy current branch / session URL | `Alt+Shift+B` / `Alt+Shift+C` | Desktop and web |
-| Bring Lody to Front (OS global shortcut) | `Mod+Shift+L` | System-wide on desktop (`Settings -> Keyboard -> Global shortcuts`) |
+| Bring Lody to Front (OS global shortcut) | `Mod+Shift+L` | System-wide on desktop (`Settings -> Preferences -> Keyboard shortcuts -> Global shortcuts`) |

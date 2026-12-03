@@ -7,7 +7,7 @@
 - **Probe Lody auth safely**: Run a read-only check such as `lody workspace list --json` (`ok: false` + non-zero exit indicates missing/expired Lody credentials).
 - **Never run bare `lody login` from an agent**: It waits for browser approval and can hang silently when stdout is not a TTY. Ask the user to run `lody login` in an interactive terminal, or pass a user-supplied CLI API key / machine token via `lody login --auth <key>` over an approved secret channel (never ask users to paste raw secrets into chat).
 - **Network outage != bad credentials**: Preserve saved credentials during transient network failures; do not run `logout` or `--hard` cache resets to "fix" connectivity.
-- **Provider auth errors**: If Lody commands succeed (`workspace list` works) but a session reports authentication failure, inspect the selected **Agent Config** on its target machine (`Settings -> Agents`, or `lody agent-config show` *without* `--show-secrets` in shared contexts) and complete that provider's sign-in or API key setup.
+- **Provider auth errors**: If Lody commands succeed (`workspace list` works) but a session reports authentication failure, inspect the selected **Agent Config** on its target machine (`Settings -> AI Providers`, or `lody agent-config show` *without* `--show-secrets` in shared contexts) and complete that provider's sign-in or API key setup.
 
 ### 2. Machine status, offline remotes, and single-runtime ownership
 
@@ -19,9 +19,9 @@
 
 | Symptom | Resolution |
 | --- | --- |
-| Newly installed CLI models, modes, or `/` commands missing | Refresh capabilities in **Settings -> Agents** or run `lody agent-config refresh-capabilities <idOrName>` on that online machine. |
+| Newly installed CLI models, modes, or `/` commands missing | Refresh capabilities in **Settings -> AI Providers** or run `lody agent-config refresh-capabilities <idOrName>` on that online machine. |
 | Built-in `lody` MCP fails to connect inside an agent | Check `<Lody data dir>/logs/mcp-http-<date>.log`. Lody sets `NO_PROXY`/`no_proxy` for loopback, so if a failure never reached `mcp-http-*.log`, an agent-internal or OS-level proxy intercepted localhost. |
-| Renderer stuck loading or local replica cache corrupted | Use **Clear Cache** (`Settings -> Preferences` or `lody app reset-cache`), which clears rebuildable `lody*` caches on next boot while keeping sign-in, preferences, and E2EE custody. Reserve **Hard Reset** (`lody app reset-cache --hard`) for full wipe + sign-out after user confirmation (check unsynced work and E2EE recovery first). |
+| Renderer stuck loading or local replica cache corrupted | Use **Clear Cache** (`Settings -> Preferences -> Advanced` or `lody app reset-cache`), which clears rebuildable `lody*` caches on next boot while keeping sign-in, preferences, and E2EE custody. Reserve **Hard Reset** (`lody app reset-cache --hard`) for full wipe + sign-out after user confirmation (check unsynced work and E2EE recovery first). |
 | Daemon crash, slow sync, or pending update | Inspect `lody daemon status` and `lody daemon logs -n 50` (logs live under `<Lody data dir>/logs`, default `~/.lody/logs` or `$LODY_DATA_DIR/logs`). Upgrade cleanly via `lody daemon upgrade` + `lody daemon update-status` (waits for idle unless `--immediate`). |
 | Reinstalled OS / replaced host needs an old offline machine's identity | Open **Settings -> Machines -> \<owned daemon\> -> Advanced settings -> Restore old machine identity** (note: in E2EE workspaces, changing machine identity still requires fresh approved device pairing). |
 | Uncertain whether `session create` or `chat` was accepted after a timeout | Inspect `lody session list`, `status`, and `history` (or `lody_operation` / `lody_session_history` in MCP) before resending — `create` and `chat` do not deduplicate retries without the same Operation ID. |

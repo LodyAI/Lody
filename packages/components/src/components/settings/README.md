@@ -2,6 +2,27 @@
 
 Binding guidelines live in [AGENTS.md](AGENTS.md).
 
+## Navigation
+
+`SETTINGS_NAV_SECTIONS` in `settings-tabs.tsx` orders the nav for both the
+desktop modal and the mobile category list: an untitled personal top (account
+entry, Preferences), Workspace, Agent, Usage & billing, and an untitled About at
+the bottom. Groups are by purpose and frequency, not by who owns a setting; a
+group with no visible entry is not drawn. Settings opens on Preferences.
+
+A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
+is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
+(Keyboard shortcuts from Preferences, GitHub connection from Projects, Shared
+links and Import & export from workspace General). While it is open the nav
+highlights the parent, the desktop pane title names the parent as a way back,
+and mobile Back returns to the parent page. The row is absent wherever the
+sub-page could not open. Appearance is no longer a tab: its rows live in
+Preferences, and `/settings/appearance` and `lody://settings/appearance` open
+Preferences. Members (`people`) and General (`workspace`) render the same
+`WorkspaceSettings` with different `AccountSettingsPure` surfaces. Rationale and
+the research behind the grouping:
+[settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
+
 ## Loading settings
 
 Component-only settings routes use TanStack `.lazy.tsx` files. Search validation
@@ -10,8 +31,7 @@ that consumes the shared route tree without requiring an application router plug
 The desktop modal loads on its first open and remains mounted afterward so closing
 preserves its existing behavior. Each selected panel loads through its own React
 Suspense boundary. Once the workspace shell is ready, an idle task warms the
-modal shell and default panel (Account when cloud accounts are available,
-Preferences otherwise). Mobile warms only that panel. The task is canceled when
+modal shell and the default panel, Preferences. Mobile warms only that panel. The task is canceled when
 the shell unmounts. Hovering or focusing the shared sidebar settings entry warms
 the same code; hovering or focusing a modal tab or mobile category warms only its
 panel. These shared boundaries apply to Web and Electron. Warming imports code

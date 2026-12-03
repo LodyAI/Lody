@@ -48,13 +48,13 @@ Automations run on the session's owning machine daemon. For exact condition cont
 ## Team collaboration, GitHub, and Mobile
 
 - **Private-by-default resources**: Joining a workspace never exposes your personal machine or local folders. Only the machine owner can toggle **Settings -> Machines -> Share machine** or **Settings -> Projects -> \<project\> -> Team visibility**, or choose **Share with team…** from a session header (`Private`, `Team read-only`, or `Team can edit` when the machine is shared).
-- **Public static shares**: Manage, update, reset, or revoke read-only snapshot links in **Settings -> Sharing** (`分享`).
-- **GitHub Integration (`Settings -> GitHub`)**:
-  - Installing the **Lody GitHub App** grants repository access across workspaces; add authorized repos to each workspace in `Settings -> GitHub`. If an authorized repo is missing, uninstall the Lody GitHub App on GitHub and reinstall it from `Settings -> GitHub -> Manage` with all desired repos selected.
+- **Public static shares**: Manage, update, reset, or revoke read-only snapshot links in **Settings -> General -> Shared links** (`通用 -> 分享链接管理`).
+- **GitHub Integration (`Settings -> Projects -> GitHub connection`)**:
+  - Installing the **Lody GitHub App** grants repository access across workspaces; add authorized repos to each workspace in `Settings -> Projects -> GitHub connection`. If an authorized repo is missing, uninstall the Lody GitHub App on GitHub and reinstall it from `Settings -> Projects -> GitHub connection -> Manage` with all desired repos selected.
   - Enable **Act as you for PRs, comments, and merges** separately if you want PR actions attributed to your personal GitHub account rather than the app identity.
 - **Mobile apps (native iOS & Android)**:
   - Track live output, browse project files without starting a session, review diffs, approve permissions, and read cached chats/diffs offline.
-  - **iOS Live Activities**: Shows active agent status on Lock Screen and Dynamic Island, with actionable permission alerts. Enable push in **Settings -> Preferences -> Push Notifications**.
+  - **iOS Live Activities**: Shows active agent status on Lock Screen and Dynamic Island, with actionable permission alerts. Enable push in **Settings -> Preferences**.
 
 ## End-to-End Encrypted (E2EE) workspaces
 
@@ -66,5 +66,5 @@ Automations run on the session's owning machine daemon. For exact condition cont
 ## Usage, quota, and workspace data
 
 - **AI Usage (`Settings -> AI Usage` / `AI 用量`)**: Token and estimated-cost charts (24h, 7d, 30d, all time; hourly bars use device timezone while calendar/day detail uses UTC), broken down by model and member, plus shareable usage summary cards.
-- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) and reset forecasts under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
-- **Workspace export & import**: Owners/admins can export or merge complete workspace bundles in **Settings -> Data** (desktop) or via `lody workspace export --out <file>` / `lody workspace import <file>` (**warning**: export bundles are plaintext and include every conversation and attachment). Use `lody export [dir]` to write readable session files locally.
+- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) and reset forecasts under **Settings -> AI Providers**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
+- **Workspace export & import**: Owners/admins can export or merge complete workspace bundles in **Settings -> General -> Import & export** (desktop) or via `lody workspace export --out <file>` / `lody workspace import <file>` (**warning**: export bundles are plaintext and include every conversation and attachment). Use `lody export [dir]` to write readable session files locally.

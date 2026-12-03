@@ -13,7 +13,7 @@ Avoid running unrelated questions, implementation, and exploratory rewrites insi
 
 ## 2. Build a small, complementary `Agent Role` team
 
-Instead of writing generic persona prompts, save 3–4 Roles (`Settings -> Agent Roles`, `[New Agent Role](lody://settings/agent-roles?create=1)`) that combine distinct model strengths, reasoning tiers, and permission guardrails:
+Instead of writing generic persona prompts, save 3–4 Roles (`Settings -> Roles`, `[New Agent Role](lody://settings/agent-roles?create=1)`) that combine distinct model strengths, reasoning tiers, and permission guardrails:
 
 - **Read-only explorer (`@scout`)** — Read-only permissions + a model strong at long-context codebase tracing, used to map call chains and root causes before editing.
 - **Primary implementer (`@builder`)** — Edit/command permissions enabled on your preferred coding runtime.
