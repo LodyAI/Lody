@@ -410,6 +410,16 @@ const rowParts = stylex.create({
   },
   /** The tree row's trailing slot. */
   treeAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  loadingStatus: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
   listStack: { display: 'flex', flexDirection: 'column' },
   listSpacing: { marginBottom: { default: themeSpace[2.5], ':last-child': 0 } },
   /** The tree trunk's own pixel: it owns the list's 1px gap. */
@@ -1895,12 +1905,16 @@ export function SidebarListSkeleton({
   showHeaderIcon?: boolean;
   sectionClassName?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       className={cn(stylex.props(rowParts.listStack, xstyle).className, className)}
       style={stylex.props(rowParts.listStack, xstyle).style}
       data-sidebar-loading-skeleton=""
     >
+      <span role="status" {...stylex.props(rowParts.loadingStatus)}>
+        {t('common.loading', 'Loading…')}
+      </span>
       <div className={cn(stylex.props(rowParts.skeletonSection).className, sectionClassName)}>
         <div className={cn('group', stylex.props(rowParts.skeletonHeaderRow).className)}>
           <div {...stylex.props(rowParts.skeletonHeader)}>
