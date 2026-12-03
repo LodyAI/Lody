@@ -2,10 +2,10 @@
  * L3 Native Effect v4 `AgentSessionRuntime` (`runtime/session-runtime.ts`).
  *
  * Owns session-scoped ACP connection state, reactive `SubscriptionRef<SessionActivitySnapshot>`,
- * pure `ForkCursorStore` transitions, atomic `Open -> Closing -> Closed` raw execution tracking,
- * single-active-turn foreground submission coordination, steer-application barrier ownership,
- * `Clock`-driven operation deadlines / periodic warnings / `Schedule` transport retries, and
- * bounded unblock-before-join shutdown.
+ * pure `AcpEntityStore` entity/cursor/echo/subagent transitions, atomic `Open -> Closing -> Closed`
+ * raw execution tracking, single-active-turn foreground submission coordination, steer-application
+ * barrier ownership, `Clock`-driven operation deadlines / periodic warnings / `Schedule` transport
+ * retries, and bounded unblock-before-join shutdown.
  *
  * Boundary invariants:
  * - Zero imports from `@agentclientprotocol/sdk*` or `acp-extension-core`.
@@ -14,15 +14,21 @@
 
 import {
   INITIAL_SESSION_ACTIVITY_SNAPSHOT,
-  applyForkCursorEvent,
+  applyDomainEventToEntityStore,
   areActivitySnapshotsEqual,
-  createForkCursorStore,
-  resetSessionCursorsForReplay,
-  resolveForkCursorId as lookupForkCursorId,
+  clearAcpEntityStore,
+  createAcpEntityStore,
+  isChildEntitySession,
+  isKnownEntitySession,
+  markActiveSubagentsDisconnected,
+  registerSubmittedUserMessageId,
+  resolveEntityForkCursorId,
+  resolveEntitySessionScope,
+  setRootWireSession,
   type AgentDomainEvent,
   type AgentWireSessionId,
   type DomainAvailableCommand,
-  type ForkCursorStore,
+  type EntityStoreTransition,
   type SessionActivitySnapshot,
   type SessionScope,
   type SubmissionOutcome,
@@ -344,7 +350,17 @@ export interface AgentSessionRuntimeApi {
     resetReplay?: boolean
   ) => Effect.Effect<void>;
 
-  ingestEvent: (event: AgentDomainEvent) => Effect.Effect<void>;
+  ingestEvent: (event: AgentDomainEvent) => Effect.Effect<EntityStoreTransition>;
+  recordSubmittedUserMessageId: (
+    wireSessionId: AgentWireSessionId,
+    messageId: string
+  ) => Effect.Effect<void>;
+  resolveSessionScope: (wireSessionId: AgentWireSessionId) => Effect.Effect<SessionScope>;
+  isKnownSession: (wireSessionId: AgentWireSessionId) => Effect.Effect<boolean>;
+  isChildSession: (wireSessionId: AgentWireSessionId) => Effect.Effect<boolean>;
+  markSubagentsDisconnected: Effect.Effect<
+    readonly Extract<EntityStoreTransition, { kind: 'subagent' }>[]
+  >;
   resolveForkCursorId: (
     wireSessionId: AgentWireSessionId,
     targetId: string
@@ -400,7 +416,7 @@ export class AgentSessionRuntime extends Context.Service<
     const activityRef = yield* SubscriptionRef.make<SessionActivitySnapshot>(
       INITIAL_SESSION_ACTIVITY_SNAPSHOT
     );
-    const forkCursorsRef = yield* Ref.make<ForkCursorStore>(createForkCursorStore());
+    const entityStore = createAcpEntityStore();
     const activeWireSessionRef = yield* Ref.make<AgentWireSessionId | null>(null);
     const commandsObservedRef = yield* Ref.make<readonly DomainAvailableCommand[] | undefined>(
       undefined
@@ -474,7 +490,7 @@ export class AgentSessionRuntime extends Context.Service<
       yield* Ref.set(activeWireSessionRef, null);
       yield* Ref.set(commandsObservedRef, undefined);
       yield* resetActivityIfChanged;
-      yield* Ref.set(forkCursorsRef, createForkCursorStore());
+      clearAcpEntityStore(entityStore);
     });
 
     const setActiveWireSession = Effect.fnUntraced(function* (
@@ -482,21 +498,20 @@ export class AgentSessionRuntime extends Context.Service<
       resetReplay = false
     ) {
       const previousWireId = yield* Ref.getAndSet(activeWireSessionRef, wireSessionId);
-      const currentStore = yield* Ref.get(forkCursorsRef);
-      const hasCursors = currentStore.parentBySession.has(wireSessionId);
+      const isExisting = previousWireId === wireSessionId;
 
-      if (resetReplay || (!hasCursors && previousWireId !== wireSessionId)) {
+      if (resetReplay || !isExisting) {
         yield* Ref.set(commandsObservedRef, undefined);
         yield* resetActivityIfChanged;
       }
 
-      if (resetReplay) {
-        yield* Ref.set(forkCursorsRef, resetSessionCursorsForReplay(currentStore, wireSessionId));
-      }
+      setRootWireSession(entityStore, wireSessionId, resetReplay);
     });
 
-    const ingestEvent = Effect.fnUntraced(function* (event: AgentDomainEvent) {
-      yield* Ref.update(forkCursorsRef, (store) => applyForkCursorEvent(store, event));
+    const ingestEvent = Effect.fnUntraced(function* (
+      event: AgentDomainEvent
+    ): Effect.fn.Return<EntityStoreTransition> {
+      const transition = applyDomainEventToEntityStore(entityStore, event);
 
       const activeWireId = yield* Ref.get(activeWireSessionRef);
       if (
@@ -531,14 +546,38 @@ export class AgentSessionRuntime extends Context.Service<
           yield* Deferred.succeed(waiter, event.commands);
         }
       }
+
+      return transition;
     });
+
+    const recordSubmittedUserMessageId = Effect.fnUntraced(function* (
+      wireSessionId: AgentWireSessionId,
+      messageId: string
+    ) {
+      registerSubmittedUserMessageId(entityStore, wireSessionId, messageId);
+    });
+
+    const resolveSessionScope = Effect.fnUntraced(function* (wireSessionId: AgentWireSessionId) {
+      return resolveEntitySessionScope(entityStore, wireSessionId);
+    });
+
+    const isKnownSession = Effect.fnUntraced(function* (wireSessionId: AgentWireSessionId) {
+      return isKnownEntitySession(entityStore, wireSessionId);
+    });
+
+    const isChildSession = Effect.fnUntraced(function* (wireSessionId: AgentWireSessionId) {
+      return isChildEntitySession(entityStore, wireSessionId);
+    });
+
+    const markSubagentsDisconnected = Effect.sync(() =>
+      markActiveSubagentsDisconnected(entityStore)
+    );
 
     const resolveForkCursorId = Effect.fnUntraced(function* (
       wireSessionId: AgentWireSessionId,
       targetId: string
     ) {
-      const store = yield* Ref.get(forkCursorsRef);
-      return lookupForkCursorId(store, wireSessionId, targetId);
+      return resolveEntityForkCursorId(entityStore, wireSessionId, targetId);
     });
 
     const awaitPendingExecutions = Effect.gen(function* () {
@@ -611,6 +650,9 @@ export class AgentSessionRuntime extends Context.Service<
       return yield* trackRawExecution(
         Effect.gen(function* () {
           const outcome = yield* args.submitEffect;
+          if (outcome.status === 'inserted' && outcome.messageId) {
+            registerSubmittedUserMessageId(entityStore, args.scope.sessionId, outcome.messageId);
+          }
           if (args.onOutcome) {
             yield* args.onOutcome(outcome);
           }
@@ -753,6 +795,11 @@ export class AgentSessionRuntime extends Context.Service<
       resetSessionStartup,
       setActiveWireSession,
       ingestEvent,
+      recordSubmittedUserMessageId,
+      resolveSessionScope,
+      isKnownSession,
+      isChildSession,
+      markSubagentsDisconnected,
       resolveForkCursorId,
       submitForegroundTurn,
       abortActiveTurns,

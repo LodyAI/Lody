@@ -7,12 +7,14 @@
  */
 
 import type { AcpCommandSummary } from '@lody/shared';
-import type {
-  AgentDomainEvent,
-  AgentWireSessionId,
-  SessionActivitySnapshot,
-  SessionScope,
-  SubmissionOutcome,
+import {
+  rootSessionScope,
+  type AgentDomainEvent,
+  type AgentWireSessionId,
+  type EntityStoreTransition,
+  type SessionActivitySnapshot,
+  type SessionScope,
+  type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Scheduler } from 'effect';
 import {
@@ -232,12 +234,58 @@ export class AgentSessionRuntimeLegacy {
     );
   }
 
-  async ingestEvents(events: readonly AgentDomainEvent[]): Promise<void> {
-    if (this.disposed || events.length === 0) return;
+  async ingestEvents(
+    events: readonly AgentDomainEvent[]
+  ): Promise<readonly EntityStoreTransition[]> {
+    if (this.disposed || events.length === 0) return [];
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) =>
+        Effect.forEach(events, (ev) => rt.ingestEvent(ev))
+      )
+    );
+  }
+
+  async recordSubmittedUserMessageId(
+    wireSessionId: AgentWireSessionId,
+    messageId: string
+  ): Promise<void> {
+    if (this.disposed || !messageId) return;
     await this.managed.runPromise(
       Effect.flatMap(AgentSessionRuntime, (rt) =>
-        Effect.forEach(events, (ev) => rt.ingestEvent(ev), { discard: true })
+        rt.recordSubmittedUserMessageId(wireSessionId, messageId)
       )
+    );
+  }
+
+  async resolveSessionScope(wireSessionId: AgentWireSessionId): Promise<SessionScope> {
+    if (this.disposed) {
+      return rootSessionScope(wireSessionId);
+    }
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.resolveSessionScope(wireSessionId))
+    );
+  }
+
+  isKnownSessionSync(wireSessionId: AgentWireSessionId): boolean {
+    if (this.disposed) return false;
+    return this.managed.runSync(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.isKnownSession(wireSessionId))
+    );
+  }
+
+  async isChildSession(wireSessionId: AgentWireSessionId): Promise<boolean> {
+    if (this.disposed) return false;
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.isChildSession(wireSessionId))
+    );
+  }
+
+  async markSubagentsDisconnected(): Promise<
+    readonly Extract<EntityStoreTransition, { kind: 'subagent' }>[]
+  > {
+    if (this.disposed) return [];
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.markSubagentsDisconnected)
     );
   }
 

@@ -490,4 +490,61 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
       }
     }
   });
+
+  it('auto-registers inserted messageId on submitForegroundTurn to suppress live user echoes and clears on replay reset', async () => {
+    const rootId = asAgentWireSessionId('v2-turn-echo');
+    const scope = rootSessionScope(rootId);
+
+    const results = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession(rootId);
+        const insertedGate = yield* Deferred.make<void>();
+
+        const turnFiber = yield* Effect.forkChild(
+          rt.submitForegroundTurn({
+            scope,
+            submitEffect: Effect.succeed({
+              status: 'inserted' as const,
+              messageId: 'msg-echo-42',
+            }),
+            onOutcome: () => Deferred.succeed(insertedGate, undefined).pipe(Effect.asVoid),
+          })
+        );
+
+        yield* Deferred.await(insertedGate);
+        const liveEcho = yield* rt.ingestEvent({
+          kind: 'message_upserted',
+          scope,
+          role: 'user',
+          messageId: 'msg-echo-42',
+          content: [{ type: 'text', text: 'echoed prompt' }],
+        });
+        yield* rt.ingestEvent({
+          kind: 'activity_changed',
+          scope,
+          snapshot: { state: 'idle', stopReason: 'end_turn', background: [] },
+        });
+        yield* Fiber.await(turnFiber);
+
+        // Replay reset clears acknowledged echo IDs so history replay passes through.
+        yield* rt.setActiveWireSession(rootId, true);
+        const replayed = yield* rt.ingestEvent({
+          kind: 'message_upserted',
+          scope,
+          role: 'user',
+          messageId: 'msg-echo-42',
+          content: [{ type: 'text', text: 'replayed prompt' }],
+        });
+
+        return { liveEcho, replayed };
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-turn-echo')))
+    );
+
+    expect(results.liveEcho).toEqual({ kind: 'none' });
+    expect(results.replayed).toMatchObject({
+      kind: 'message_snapshot',
+      entity: { role: 'user', messageId: 'msg-echo-42' },
+    });
+  });
 });

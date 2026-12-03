@@ -10,7 +10,21 @@
 
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AcpSessionNotification } from '@lody/shared';
-import type { DomainAuthMethod, DomainConfigOption } from '@lody/shared/agent-domain';
+import type {
+  DomainAuthMethod,
+  DomainConfigOption,
+  DomainContentBlock,
+  DomainToolCallContentBlock,
+  EntityStoreTransition,
+  StoredSubagentEntity,
+  StoredTerminalSnapshot,
+  StoredToolCallEntity,
+} from '@lody/shared/agent-domain';
+import type {
+  LodySubagentEvent,
+  LodySubagentSnapshot,
+  LodySubagentState,
+} from 'acp-extension-core';
 import { isPlainRecord, mapWireAuthMethod } from '../shared/wire-codecs';
 import { asKnownV2 } from './v2-event-mapper';
 
@@ -190,244 +204,575 @@ export const toLegacyConfigOptions = (
   return out;
 };
 
-/**
- * Project a V2 `UpdateSessionNotification` into zero or more legacy
- * `AcpSessionNotification` items for unmigrated `onUpdateMessage` listeners.
- */
-export const projectV2NotificationToLegacyNotifications = (
-  notification: v2.UpdateSessionNotification,
-  seenToolCallIds: Set<string>
-): readonly AcpSessionNotification[] => {
-  const sessionId = notification.sessionId;
-  const u = asKnownV2(notification.update);
+const domainContentBlockToLegacy = (block: DomainContentBlock): Record<string, unknown> | null => {
+  switch (block.type) {
+    case 'text':
+      return {
+        type: 'text',
+        text: block.text,
+        ...(block.meta ? { _meta: block.meta } : {}),
+      };
+    case 'image':
+      return {
+        type: 'image',
+        data: block.data,
+        mimeType: block.mimeType,
+        ...(block.uri ? { uri: block.uri } : {}),
+        ...(block.meta ? { _meta: block.meta } : {}),
+      };
+    case 'audio':
+      return {
+        type: 'audio',
+        data: block.data,
+        mimeType: block.mimeType,
+        ...(block.meta ? { _meta: block.meta } : {}),
+      };
+    case 'resource_link':
+      return {
+        type: 'resource_link',
+        uri: block.uri,
+        name: block.name,
+        ...(block.mimeType ? { mimeType: block.mimeType } : {}),
+        ...(block.title ? { title: block.title } : {}),
+        ...(block.description ? { description: block.description } : {}),
+        ...(block.size !== undefined ? { size: block.size } : {}),
+        ...(block.meta ? { _meta: block.meta } : {}),
+      };
+    case 'resource':
+      return {
+        type: 'resource',
+        resource: block.resource,
+        ...(block.meta ? { _meta: block.meta } : {}),
+      };
+    case 'skill':
+      return null;
+  }
+};
 
-  switch (u.sessionUpdate) {
-    case 'user_message_chunk':
-    case 'agent_message_chunk':
-    case 'agent_thought_chunk': {
-      const content = asKnownV2(u.content);
-      if (content.type === 'skill') return [];
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: u.sessionUpdate,
-            messageId: u.messageId,
-            content: content as never,
-            ...(isPlainRecord(u._meta) ? { _meta: u._meta } : {}),
-          },
-        },
-      ];
-    }
-
-    case 'user_message':
-    case 'agent_message':
-    case 'agent_thought': {
-      const chunkTag =
-        u.sessionUpdate === 'user_message'
-          ? ('user_message_chunk' as const)
-          : u.sessionUpdate === 'agent_thought'
-            ? ('agent_thought_chunk' as const)
-            : ('agent_message_chunk' as const);
-      if (!u.content || u.content.length === 0) return [];
-      return u.content
-        .map(asKnownV2)
-        .filter((b) => b.type !== 'skill')
-        .map((block) => ({
-          sessionId,
-          update: {
-            sessionUpdate: chunkTag,
-            messageId: u.messageId,
-            content: block as never,
-            ...(isPlainRecord(u._meta) ? { _meta: u._meta } : {}),
-          },
-        }));
-    }
-
-    case 'tool_call_update': {
-      const isFirst = !seenToolCallIds.has(u.toolCallId);
-      if (isFirst) seenToolCallIds.add(u.toolCallId);
-
-      const legacyContent = u.content?.flatMap<Record<string, unknown>>((rawItem) => {
-        const item = asKnownV2(rawItem);
-        if (item.type === 'content') {
-          const inner = asKnownV2(item.content);
-          if (inner.type !== 'skill') {
-            return [{ type: 'content', content: inner }];
+const domainToolContentToLegacy = (
+  blocks: readonly DomainToolCallContentBlock[] | undefined
+): Array<Record<string, unknown>> | undefined => {
+  if (blocks === undefined) return undefined;
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of blocks) {
+    if (item.type === 'content') {
+      const inner = domainContentBlockToLegacy(item.content);
+      if (inner) out.push({ type: 'content', content: inner });
+    } else if (item.type === 'diff') {
+      const diff = item.diff;
+      if (diff.kind === 'git_patch') {
+        const changes = diff.changes ?? [];
+        if (changes.length === 0) {
+          if (diff.patch) {
+            out.push({ type: 'diff', path: 'patch', oldText: '', newText: diff.patch });
           }
-          return [];
-        }
-        if (item.type === 'diff') {
-          const patchText = item.patch?.text ?? '';
-          if (item.changes.length === 0) {
-            return patchText
-              ? [{ type: 'diff', path: 'patch', oldText: '', newText: patchText }]
-              : [];
-          }
-          return item.changes.map((rawChange, idx) => {
-            const change = asKnownV2(rawChange);
-            const changePath = 'path' in change ? change.path : 'patch';
-            return {
+        } else {
+          for (let idx = 0; idx < changes.length; idx += 1) {
+            const ch = changes[idx]!;
+            const changePath = ch.type === 'rename' ? ch.newPath : ch.path;
+            out.push({
               type: 'diff',
               path: changePath,
-              oldText: change.operation === 'add' ? null : '',
-              newText: idx === 0 ? patchText : '',
-            };
+              oldText: ch.type === 'create' ? null : '',
+              newText: idx === 0 ? diff.patch : '',
+            });
+          }
+        }
+      } else {
+        for (const ch of diff.changes) {
+          if (ch.type === 'create') {
+            out.push({ type: 'diff', path: ch.path, oldText: null, newText: ch.newText });
+          } else if (ch.type === 'delete') {
+            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: '' });
+          } else if (ch.type === 'modify') {
+            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: ch.newText });
+          } else if (ch.type === 'rename') {
+            out.push({ type: 'diff', path: ch.newPath, oldText: '', newText: '' });
+          } else {
+            out.push({ type: 'diff', path: ch.path, oldText: '', newText: '' });
+          }
+        }
+      }
+    } else if (item.type === 'terminal') {
+      out.push({ type: 'terminal', terminalId: item.terminalId });
+    }
+  }
+  return out;
+};
+
+const domainToolMetaToLegacy = (
+  meta: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined => {
+  if (!meta) return undefined;
+  const toolName = meta['ai.lody/tool_name'];
+  if (typeof toolName === 'string' && toolName.length > 0) {
+    const existingLody = isPlainRecord(meta.lody) ? meta.lody : {};
+    return {
+      ...meta,
+      lody: {
+        ...existingLody,
+        toolName,
+      },
+    };
+  }
+  return meta;
+};
+
+const mapTerminalStatusToToolStatus = (
+  status: StoredTerminalSnapshot['status']
+): 'in_progress' | 'completed' | 'failed' =>
+  status === 'running' ? 'in_progress' : status === 'completed' ? 'completed' : 'failed';
+
+const mapSubagentStatusToLegacyState = (
+  status: StoredSubagentEntity['status']
+): LodySubagentState => (status === 'in_progress' ? 'running' : status);
+
+const buildSubagentSnapshotEvent = (
+  rootSessionId: string,
+  entity: StoredSubagentEntity
+): AcpSessionNotification => {
+  const snapshot: LodySubagentSnapshot = {
+    state: mapSubagentStatusToLegacyState(entity.status),
+    parentRunId: entity.parentSessionId === rootSessionId ? null : entity.parentSessionId,
+    ...(entity.toolCallId ? { parentToolCallId: entity.toolCallId } : {}),
+    ...(entity.name ? { name: entity.name } : {}),
+    ...(entity.description ? { description: entity.description } : {}),
+    ...(entity.modelId ? { modelId: entity.modelId } : {}),
+    ...(entity.summary ? { summary: entity.summary } : {}),
+    ...(entity.disconnected
+      ? { outputIncomplete: true as const, reason: { code: 'disconnected' as const } }
+      : entity.error
+        ? { reason: { code: 'error' as const, message: entity.error } }
+        : entity.status === 'cancelled'
+          ? { reason: { code: 'cancelled' as const } }
+          : {}),
+    support: {
+      stream: ['text', 'thought', 'tool', 'plan'],
+      progress: false,
+      outputRead: 'none',
+      cancel: entity.cancellable === true,
+    },
+  };
+  const event: LodySubagentEvent = {
+    version: 1,
+    sessionId: rootSessionId,
+    runId: entity.childSessionId,
+    type: 'snapshot',
+    snapshot,
+  };
+  return {
+    sessionId: rootSessionId,
+    update: {
+      sessionUpdate: 'subagent_event',
+      event,
+    },
+  };
+};
+
+const wrapSubagentOutput = (
+  rootSessionId: string,
+  childSessionId: string,
+  update: Extract<LodySubagentEvent, { type: 'output' }>['update'],
+  messageId?: string
+): AcpSessionNotification => ({
+  sessionId: rootSessionId,
+  update: {
+    sessionUpdate: 'subagent_event',
+    event: {
+      version: 1,
+      sessionId: rootSessionId,
+      runId: childSessionId,
+      type: 'output',
+      update,
+      ...(messageId ? { messageId } : {}),
+    },
+  },
+});
+
+const buildLegacyToolCallUpdatePayload = (
+  entity: StoredToolCallEntity,
+  isInitial: boolean,
+  linkedTerminal: StoredTerminalSnapshot | undefined,
+  isChild: boolean
+): Record<string, unknown> => {
+  const legacyContent = domainToolContentToLegacy(entity.content);
+  const contentWithTerminal =
+    !isChild &&
+    linkedTerminal &&
+    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
+      ? [
+          ...(legacyContent ?? []),
+          {
+            type: 'terminal_output',
+            output: linkedTerminal.outputTail,
+            stream: linkedTerminal.stream,
+            truncated: linkedTerminal.truncated,
+            ...(linkedTerminal.exitStatus ? { exitStatus: linkedTerminal.exitStatus } : {}),
+          },
+        ]
+      : legacyContent;
+  const rawOutput =
+    isChild &&
+    entity.rawOutput === undefined &&
+    linkedTerminal &&
+    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
+      ? {
+          output: linkedTerminal.outputTail,
+          truncated: linkedTerminal.truncated,
+          ...(linkedTerminal.exitStatus?.exitCode != null
+            ? { exit_code: linkedTerminal.exitStatus.exitCode }
+            : {}),
+        }
+      : entity.rawOutput;
+  const metaObj = domainToolMetaToLegacy(entity.meta);
+  const toolName =
+    typeof entity.meta?.['ai.lody/tool_name'] === 'string'
+      ? (entity.meta['ai.lody/tool_name'] as string)
+      : undefined;
+
+  if (isInitial) {
+    return {
+      sessionUpdate: 'tool_call',
+      toolCallId: entity.toolCallId,
+      title: entity.title ?? toolName ?? 'Tool call',
+      ...(entity.toolKind ? { kind: entity.toolKind } : {}),
+      ...(entity.status ? { status: entity.status } : {}),
+      ...(contentWithTerminal !== undefined ? { content: contentWithTerminal } : {}),
+      ...(entity.locations !== undefined ? { locations: entity.locations } : {}),
+      ...(entity.rawInput !== undefined ? { rawInput: entity.rawInput } : {}),
+      ...(rawOutput !== undefined ? { rawOutput } : {}),
+      ...(metaObj ? { _meta: metaObj } : {}),
+    };
+  }
+
+  return {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: entity.toolCallId,
+    ...(entity.title !== undefined ? { title: entity.title } : {}),
+    ...(entity.toolKind !== undefined ? { kind: entity.toolKind } : {}),
+    ...(entity.status !== undefined ? { status: entity.status } : {}),
+    ...(contentWithTerminal !== undefined ? { content: contentWithTerminal } : {}),
+    ...(entity.locations !== undefined ? { locations: entity.locations } : {}),
+    ...(entity.rawInput !== undefined ? { rawInput: entity.rawInput } : {}),
+    ...(rawOutput !== undefined ? { rawOutput } : {}),
+    ...(metaObj ? { _meta: metaObj } : {}),
+  };
+};
+
+/**
+ * Project canonical `AcpEntityStore` transitions into zero or more legacy
+ * `AcpSessionNotification` items for unmigrated `onUpdateMessage` / `history.ts`
+ * consumers, preserving 100% backwards-compatible Loro history and zero UI changes.
+ */
+export const projectEntityTransitionsToLegacyNotifications = (
+  transitions: readonly EntityStoreTransition[],
+  rootSessionId: string
+): readonly AcpSessionNotification[] => {
+  const out: AcpSessionNotification[] = [];
+
+  for (const transition of transitions) {
+    switch (transition.kind) {
+      case 'none':
+      case 'activity':
+      case 'replay_completed':
+        break;
+
+      case 'message_delta': {
+        if (transition.role === 'session_message') break;
+        const legacyContent = domainContentBlockToLegacy(transition.block);
+        if (!legacyContent) break;
+        const chunkTag =
+          transition.role === 'user'
+            ? ('user_message_chunk' as const)
+            : transition.role === 'thought'
+              ? ('agent_thought_chunk' as const)
+              : ('agent_message_chunk' as const);
+
+        if (transition.scope.kind === 'child') {
+          if (chunkTag === 'user_message_chunk') break;
+          out.push(
+            wrapSubagentOutput(
+              rootSessionId,
+              transition.scope.sessionId,
+              {
+                sessionUpdate: chunkTag,
+                content: legacyContent as never,
+                ...(transition.meta ? { _meta: transition.meta } : {}),
+              } as never,
+              transition.messageId
+            )
+          );
+        } else {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: chunkTag,
+              ...(transition.messageId ? { messageId: transition.messageId } : {}),
+              content: legacyContent as never,
+              ...(transition.meta ? { _meta: transition.meta } : {}),
+            },
           });
         }
-        if (item.type === 'terminal') {
-          return [{ type: 'terminal', terminalId: item.terminalId }];
-        }
-        return [];
-      }) as never;
+        break;
+      }
 
-      const metaObj = isPlainRecord(u._meta)
-        ? {
-            ...u._meta,
-            ...(typeof u.name === 'string' && u.name.length > 0
+      case 'message_snapshot': {
+        const { entity } = transition;
+        if (entity.role === 'session_message') break;
+        const chunkTag =
+          entity.role === 'user'
+            ? ('user_message_chunk' as const)
+            : entity.role === 'thought'
+              ? ('agent_thought_chunk' as const)
+              : ('agent_message_chunk' as const);
+        for (const block of entity.content) {
+          const legacyContent = domainContentBlockToLegacy(block);
+          if (!legacyContent) continue;
+          if (transition.scope.kind === 'child') {
+            if (chunkTag === 'user_message_chunk') continue;
+            out.push(
+              wrapSubagentOutput(
+                rootSessionId,
+                transition.scope.sessionId,
+                {
+                  sessionUpdate: chunkTag,
+                  content: legacyContent as never,
+                  ...(entity.meta ? { _meta: entity.meta } : {}),
+                } as never,
+                entity.messageId
+              )
+            );
+          } else {
+            out.push({
+              sessionId: transition.scope.sessionId,
+              update: {
+                sessionUpdate: chunkTag,
+                messageId: entity.messageId,
+                content: legacyContent as never,
+                ...(entity.meta ? { _meta: entity.meta } : {}),
+              },
+            });
+          }
+        }
+        break;
+      }
+
+      case 'tool_call': {
+        const isChild = transition.scope.kind === 'child';
+        const payload = buildLegacyToolCallUpdatePayload(
+          transition.entity,
+          transition.isInitial,
+          transition.linkedTerminal,
+          isChild
+        );
+        if (isChild) {
+          out.push(wrapSubagentOutput(rootSessionId, transition.scope.sessionId, payload as never));
+        } else {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: payload as never,
+          });
+        }
+        break;
+      }
+
+      case 'terminal': {
+        const { terminal, ownerToolCallId, isInitial } = transition;
+        const hasOutputOrExit = terminal.outputTail.length > 0 || terminal.exitStatus !== undefined;
+        if (!hasOutputOrExit && ownerToolCallId !== undefined) {
+          break;
+        }
+        const toolCallId = ownerToolCallId ?? `terminal:${terminal.terminalId}`;
+        const isStandalone = ownerToolCallId === undefined;
+        const isChild = transition.scope.kind === 'child';
+
+        if (isChild) {
+          const childPayload: Record<string, unknown> = {
+            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
+            toolCallId,
+            ...(isStandalone && isInitial
+              ? { title: terminal.command || 'Terminal', kind: 'execute' }
+              : {}),
+            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
+            ...(hasOutputOrExit
               ? {
-                  lody: {
-                    ...(isPlainRecord(u._meta.lody) ? u._meta.lody : {}),
-                    toolName: u.name,
+                  rawOutput: {
+                    output: terminal.outputTail,
+                    truncated: terminal.truncated,
+                    ...(terminal.exitStatus?.exitCode != null
+                      ? { exit_code: terminal.exitStatus.exitCode }
+                      : {}),
                   },
                 }
               : {}),
-          }
-        : typeof u.name === 'string' && u.name.length > 0
-          ? { lody: { toolName: u.name } }
-          : undefined;
-
-      if (isFirst) {
-        return [
-          {
-            sessionId,
-            update: {
-              sessionUpdate: 'tool_call',
-              toolCallId: u.toolCallId,
-              title: u.title ?? u.name ?? 'Tool call',
-              ...(u.kind ? { kind: u.kind as never } : {}),
-              ...(u.status ? { status: u.status as never } : {}),
-              ...(legacyContent !== undefined ? { content: legacyContent } : {}),
-              ...(u.rawInput !== undefined ? { rawInput: u.rawInput } : {}),
-              ...(u.rawOutput !== undefined ? { rawOutput: u.rawOutput } : {}),
-              ...(metaObj ? { _meta: metaObj } : {}),
-            },
-          },
-        ];
-      }
-
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: 'tool_call_update',
-            toolCallId: u.toolCallId,
-            ...(u.title !== undefined ? { title: u.title } : {}),
-            ...(u.kind !== undefined ? { kind: u.kind as never } : {}),
-            ...(u.status !== undefined ? { status: u.status as never } : {}),
-            ...(legacyContent !== undefined ? { content: legacyContent } : {}),
-            ...(u.rawInput !== undefined ? { rawInput: u.rawInput } : {}),
-            ...(u.rawOutput !== undefined ? { rawOutput: u.rawOutput } : {}),
-            ...(metaObj ? { _meta: metaObj } : {}),
-          },
-        },
-      ];
-    }
-
-    case 'plan_update': {
-      const plan = asKnownV2(u.plan);
-      if (plan.type === 'items' || plan.type === 'markdown') {
-        return [
-          {
-            sessionId,
-            update: {
-              sessionUpdate: 'plan_update',
-              plan: plan as never,
-            },
-          },
-        ];
-      }
-      return [];
-    }
-
-    case 'plan_removed':
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: 'plan_removed',
-            planId: u.planId,
-          },
-        },
-      ];
-
-    case 'available_commands_update': {
-      const availableCommands: Array<{
-        name: string;
-        description: string;
-        input?: { hint: string };
-      }> = [];
-      for (const rawCmd of u.availableCommands) {
-        const cmd = asKnownV2(rawCmd);
-        if (cmd.type !== 'command' && cmd.type !== 'skill') continue;
-        const cmdInput = cmd.type === 'command' && cmd.input ? asKnownV2(cmd.input) : undefined;
-        availableCommands.push({
-          name: cmd.name,
-          description: cmd.description,
-          ...(cmdInput?.type === 'text' ? { input: { hint: cmdInput.hint } } : {}),
-        });
-      }
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands,
-          },
-        },
-      ];
-    }
-
-    case 'config_option_update':
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: 'config_option_update',
-            configOptions: toLegacyConfigOptions(u.configOptions) as never,
-          },
-        },
-      ];
-
-    case 'session_info_update':
-      return [
-        {
-          sessionId,
-          update: {
-            sessionUpdate: 'session_info_update',
-            ...(typeof u.title === 'string' || u.title === null ? { title: u.title } : {}),
-            ...(typeof u.updatedAt === 'string' || u.updatedAt === null
-              ? { updatedAt: u.updatedAt }
+          };
+          out.push(
+            wrapSubagentOutput(rootSessionId, transition.scope.sessionId, childPayload as never)
+          );
+        } else {
+          const rootPayload: Record<string, unknown> = {
+            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
+            toolCallId,
+            ...(isStandalone && isInitial
+              ? { title: terminal.command || 'Terminal', kind: 'execute' }
               : {}),
-            ...(isPlainRecord(u._meta) ? { _meta: u._meta } : {}),
-          },
-        },
-      ];
+            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
+            ...(hasOutputOrExit
+              ? {
+                  content: [
+                    {
+                      type: 'terminal_output',
+                      output: terminal.outputTail,
+                      stream: terminal.stream,
+                      truncated: terminal.truncated,
+                      ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
+                    },
+                  ],
+                }
+              : {}),
+          };
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: rootPayload as never,
+          });
+        }
+        break;
+      }
 
-    case 'usage_update':
-      return [
-        {
-          sessionId,
+      case 'compaction': {
+        if (transition.scope.kind === 'child') break;
+        const { entity, isInitial } = transition;
+        const summaryContent = entity.summary
+          .map(domainContentBlockToLegacy)
+          .filter((b): b is Record<string, unknown> => b !== null)
+          .map((content) => ({ type: 'content', content }));
+        const existingLody = isPlainRecord(entity.meta?.lody) ? entity.meta.lody : {};
+        out.push({
+          sessionId: transition.scope.sessionId,
           update: {
-            sessionUpdate: 'usage_update',
-            used: u.used,
-            size: u.size,
-            ...(u.cost ? { cost: { amount: u.cost.amount, currency: u.cost.currency } } : {}),
-          },
-        },
-      ];
+            sessionUpdate: isInitial ? 'tool_call' : 'tool_call_update',
+            toolCallId: `compaction:${entity.compactionId}`,
+            ...(isInitial ? { title: 'Context compaction' } : {}),
+            status: entity.status === 'cancelled' ? 'failed' : entity.status,
+            ...(summaryContent.length > 0 ? { content: summaryContent } : {}),
+            _meta: {
+              ...(entity.meta ?? {}),
+              lody: {
+                ...existingLody,
+                activity: { kind: 'context_compaction' },
+              },
+            },
+          } as never,
+        });
+        break;
+      }
 
-    default:
-      return [];
+      case 'subagent':
+        out.push(buildSubagentSnapshotEvent(rootSessionId, transition.entity));
+        break;
+
+      case 'plan': {
+        if (transition.scope.kind === 'child') {
+          if (transition.plan.type === 'items') {
+            out.push(
+              wrapSubagentOutput(rootSessionId, transition.scope.sessionId, {
+                sessionUpdate: 'plan',
+                entries: transition.plan.entries.map((entry) => ({
+                  content: entry.content,
+                  priority: entry.priority,
+                  status: entry.status,
+                })),
+              } as never)
+            );
+          }
+          break;
+        }
+        out.push({
+          sessionId: transition.scope.sessionId,
+          update: {
+            sessionUpdate: 'plan_update',
+            plan: transition.plan as never,
+          },
+        });
+        break;
+      }
+
+      case 'plan_removed':
+        if (transition.scope.kind === 'root') {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: 'plan_removed',
+              planId: transition.planId,
+            },
+          });
+        }
+        break;
+
+      case 'commands':
+        if (transition.scope.kind === 'root') {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: transition.commands.map((cmd) => ({
+                name: cmd.name,
+                description: cmd.description,
+                ...(cmd.inputHint ? { input: { hint: cmd.inputHint } } : {}),
+              })),
+            },
+          });
+        }
+        break;
+
+      case 'config_options':
+        if (transition.scope.kind === 'root') {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: domainConfigOptionsToLegacy(transition.configOptions) as never,
+            },
+          });
+        }
+        break;
+
+      case 'session_info':
+        if (transition.scope.kind === 'root') {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: 'session_info_update',
+              ...(transition.title !== undefined ? { title: transition.title } : {}),
+              ...(transition.updatedAt !== undefined ? { updatedAt: transition.updatedAt } : {}),
+              ...(isPlainRecord(transition.meta) ? { _meta: transition.meta } : {}),
+            },
+          });
+        }
+        break;
+
+      case 'usage':
+        if (transition.scope.kind === 'root') {
+          out.push({
+            sessionId: transition.scope.sessionId,
+            update: {
+              sessionUpdate: 'usage_update',
+              used: transition.usage.contextUsedTokens ?? 0,
+              size: transition.usage.contextWindowSizeTokens ?? 0,
+              ...(transition.usage.cost
+                ? {
+                    cost: {
+                      amount: transition.usage.cost.amount,
+                      currency: transition.usage.cost.currency,
+                    },
+                  }
+                : {}),
+            },
+          });
+        }
+        break;
+    }
   }
+
+  return out;
 };

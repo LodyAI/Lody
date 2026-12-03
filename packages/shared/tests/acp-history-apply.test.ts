@@ -5,16 +5,29 @@ import { describe, expect, it } from 'vitest';
 
 import type { MessageContent, SubagentTaskPayload } from '../src/ai';
 import {
+  applyDomainEventToEntityStore,
   applyForkCursorEvent,
   applyMetaKeyPatch,
   areActivitySnapshotsEqual,
   asAgentWireSessionId,
   childSessionScope,
+  createAcpEntityStore,
   createForkCursorStore,
+  getStoredCompaction,
+  getStoredSubagent,
+  getStoredTerminal,
+  getStoredToolCall,
+  isChildEntitySession,
+  markActiveSubagentsDisconnected,
   readLodyExtensionMeta,
+  registerSubmittedUserMessageId,
   resetSessionCursorsForReplay,
+  resetSessionEntitiesForReplay,
+  resolveEntityForkCursorId,
+  resolveEntitySessionScope,
   resolveForkCursorId,
   rootSessionScope,
+  setRootWireSession,
   type AgentDomainEvent,
 } from '../src/agent-domain';
 import { mergeSubagentTaskPayload } from '../src/acp/claude-subagent-task';
@@ -1154,10 +1167,7 @@ describe('acp history apply', () => {
         'ai.lody/title_source': 'auto',
       });
       expect(
-        readLodyExtensionMeta(
-          { 'ai.lody/goal': { v: 2 }, lody: { goal: { v: 1 } } },
-          'goal'
-        )
+        readLodyExtensionMeta({ 'ai.lody/goal': { v: 2 }, lody: { goal: { v: 1 } } }, 'goal')
       ).toEqual({ v: 2 });
       expect(
         areActivitySnapshotsEqual(
@@ -1175,6 +1185,287 @@ describe('acp history apply', () => {
           }
         )
       ).toBe(false);
+    });
+  });
+
+  describe('agent-domain AcpEntityStore', () => {
+    const rootId = asAgentWireSessionId('v2-entity-root');
+    const rootScope = rootSessionScope(rootId);
+
+    it('merges three-state tool call patches, _meta keys, and streaming UTF-8 terminal chunks split across multi-byte boundaries', () => {
+      const store = createAcpEntityStore();
+      setRootWireSession(store, rootId);
+
+      const fullBytes = new TextEncoder().encode('你好🚀\n');
+      const chunk1Base64 = Buffer.from(fullBytes.subarray(0, 4)).toString('base64');
+      const chunk2Base64 = Buffer.from(fullBytes.subarray(4, 8)).toString('base64');
+      const chunk3Base64 = Buffer.from(fullBytes.subarray(8)).toString('base64');
+
+      const termInit = applyDomainEventToEntityStore(store, {
+        kind: 'terminal_upserted',
+        scope: rootScope,
+        terminalId: 'term-1',
+        command: 'echo',
+        cwd: '/repo',
+        status: 'running',
+      });
+      expect(termInit.kind).toBe('terminal');
+      applyDomainEventToEntityStore(store, {
+        kind: 'terminal_output_chunk',
+        scope: rootScope,
+        terminalId: 'term-1',
+        payload: { encoding: 'base64', dataBase64: chunk1Base64 },
+      });
+
+      const toolInit = applyDomainEventToEntityStore(store, {
+        kind: 'tool_call_upserted',
+        scope: rootScope,
+        toolCallId: 'tc-1',
+        isInitial: true,
+        title: 'Run command',
+        toolKind: 'execute',
+        status: 'in_progress',
+        content: [{ type: 'terminal', terminalId: 'term-1' }],
+        meta: { 'ai.lody/tool_name': 'Bash', 'ai.lody/temp': 'drop-me' },
+      });
+      expect(toolInit).toMatchObject({
+        kind: 'tool_call',
+        isInitial: true,
+        entity: { toolCallId: 'tc-1', title: 'Run command', terminalIds: ['term-1'] },
+        linkedTerminal: { terminalId: 'term-1', toolCallId: 'tc-1', outputTail: '你' },
+      });
+
+      applyDomainEventToEntityStore(store, {
+        kind: 'terminal_output_chunk',
+        scope: rootScope,
+        terminalId: 'term-1',
+        payload: { encoding: 'base64', dataBase64: chunk2Base64 },
+      });
+      const termChunk3 = applyDomainEventToEntityStore(store, {
+        kind: 'terminal_output_chunk',
+        scope: rootScope,
+        terminalId: 'term-1',
+        payload: { encoding: 'base64', dataBase64: chunk3Base64 },
+      });
+      expect(termChunk3).toMatchObject({
+        kind: 'terminal',
+        ownerToolCallId: 'tc-1',
+        terminal: { outputTail: '你好🚀\n', truncated: false },
+      });
+      expect(getStoredTerminal(store, rootId, 'term-1')?.outputTail).toBe('你好🚀\n');
+      expect(getStoredTerminal(store, rootId, 'term-1')?.outputTail).not.toContain('\uFFFD');
+
+      const termDone = applyDomainEventToEntityStore(store, {
+        kind: 'terminal_upserted',
+        scope: rootScope,
+        terminalId: 'term-1',
+        status: 'completed',
+        exitStatus: { exitCode: 0, signal: null },
+      });
+      expect(termDone).toMatchObject({
+        kind: 'terminal',
+        ownerToolCallId: 'tc-1',
+        terminal: { status: 'completed', exitStatus: { exitCode: 0, signal: null } },
+      });
+
+      const toolUpdate = applyDomainEventToEntityStore(store, {
+        kind: 'tool_call_upserted',
+        scope: rootScope,
+        toolCallId: 'tc-1',
+        isInitial: false,
+        status: 'completed',
+        rawInput: null,
+        meta: { 'ai.lody/temp': null },
+      });
+      expect(toolUpdate).toMatchObject({
+        kind: 'tool_call',
+        isInitial: false,
+        entity: {
+          toolCallId: 'tc-1',
+          title: 'Run command',
+          status: 'completed',
+          meta: { 'ai.lody/tool_name': 'Bash' },
+        },
+      });
+      expect(getStoredToolCall(store, rootId, 'tc-1')?.rawInput).toBeUndefined();
+    });
+
+    it('suppresses live acknowledged user_message echoes, handles content:[] resets, and allows user messages after replay reset', () => {
+      const store = createAcpEntityStore();
+      setRootWireSession(store, rootId);
+      registerSubmittedUserMessageId(store, rootId, 'user-msg-1');
+
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_upserted',
+          scope: rootScope,
+          role: 'user',
+          messageId: 'user-msg-1',
+          content: [{ type: 'text', text: 'echoed prompt' }],
+        })
+      ).toEqual({ kind: 'none' });
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_chunk',
+          scope: rootScope,
+          role: 'user',
+          messageId: 'user-msg-1',
+          block: { type: 'text', text: 'echoed chunk' },
+        })
+      ).toEqual({ kind: 'none' });
+
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_upserted',
+          scope: rootScope,
+          role: 'assistant',
+          messageId: 'asst-1',
+          content: [],
+        })
+      ).toEqual({ kind: 'none' });
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_chunk',
+          scope: rootScope,
+          role: 'assistant',
+          messageId: 'asst-1',
+          block: { type: 'text', text: 'hello' },
+        })
+      ).toMatchObject({
+        kind: 'message_delta',
+        role: 'assistant',
+        messageId: 'asst-1',
+        block: { type: 'text', text: 'hello' },
+      });
+
+      resetSessionEntitiesForReplay(store, rootId);
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_upserted',
+          scope: rootScope,
+          role: 'user',
+          messageId: 'user-msg-1',
+          content: [{ type: 'text', text: 'replayed prompt' }],
+        })
+      ).toMatchObject({
+        kind: 'message_snapshot',
+        entity: { role: 'user', messageId: 'user-msg-1' },
+      });
+    });
+
+    it('accumulates compaction summaries, enforces monotonic subagent terminal guards, marks disconnect, and purges descendants on replay reset', () => {
+      const store = createAcpEntityStore();
+      setRootWireSession(store, rootId);
+
+      applyDomainEventToEntityStore(store, {
+        kind: 'compaction_upserted',
+        scope: rootScope,
+        compactionId: 'cmp-1',
+        status: 'in_progress',
+      });
+      applyDomainEventToEntityStore(store, {
+        kind: 'compaction_summary_chunk',
+        scope: rootScope,
+        compactionId: 'cmp-1',
+        block: { type: 'text', text: 'Summary part 1. ' },
+      });
+      applyDomainEventToEntityStore(store, {
+        kind: 'compaction_summary_chunk',
+        scope: rootScope,
+        compactionId: 'cmp-1',
+        block: { type: 'text', text: 'Summary part 2.' },
+      });
+      applyDomainEventToEntityStore(store, {
+        kind: 'compaction_upserted',
+        scope: rootScope,
+        compactionId: 'cmp-1',
+        status: 'completed',
+      });
+      expect(getStoredCompaction(store, rootId, 'cmp-1')).toMatchObject({
+        compactionId: 'cmp-1',
+        status: 'completed',
+        summary: [
+          { type: 'text', text: 'Summary part 1. ' },
+          { type: 'text', text: 'Summary part 2.' },
+        ],
+      });
+
+      const childDone = asAgentWireSessionId('v2-child-done');
+      const childActive = asAgentWireSessionId('v2-child-active');
+      applyDomainEventToEntityStore(store, {
+        kind: 'subagent_upserted',
+        scope: rootScope,
+        subagentId: childDone,
+        childSessionId: childDone,
+        name: 'Researcher',
+        status: 'in_progress',
+      });
+      expect(isChildEntitySession(store, childDone)).toBe(true);
+      const childDoneScope = resolveEntitySessionScope(store, childDone);
+      expect(childDoneScope).toEqual({
+        kind: 'child',
+        rootSessionId: rootId,
+        sessionId: childDone,
+        parentSessionId: rootId,
+      });
+
+      applyDomainEventToEntityStore(store, {
+        kind: 'cursor_updated',
+        scope: childDoneScope,
+        cursorId: 'cur-child-done',
+        targetType: 'message',
+        targetId: 'm-child',
+        canFork: true,
+      });
+      expect(resolveEntityForkCursorId(store, childDone, 'm-child')).toBe('cur-child-done');
+
+      applyDomainEventToEntityStore(store, {
+        kind: 'subagent_upserted',
+        scope: rootScope,
+        subagentId: childDone,
+        childSessionId: childDone,
+        status: 'completed',
+        summary: 'Found all files',
+      });
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'subagent_upserted',
+          scope: rootScope,
+          subagentId: childDone,
+          childSessionId: childDone,
+          status: 'in_progress',
+        })
+      ).toEqual({ kind: 'none' });
+      expect(
+        applyDomainEventToEntityStore(store, {
+          kind: 'message_chunk',
+          scope: childDoneScope,
+          role: 'assistant',
+          block: { type: 'text', text: 'late noise' },
+        })
+      ).toEqual({ kind: 'none' });
+
+      applyDomainEventToEntityStore(store, {
+        kind: 'subagent_upserted',
+        scope: rootScope,
+        subagentId: childActive,
+        childSessionId: childActive,
+        name: 'Builder',
+        status: 'in_progress',
+      });
+      const disconnected = markActiveSubagentsDisconnected(store);
+      expect(disconnected).toHaveLength(1);
+      expect(disconnected[0]?.entity).toMatchObject({
+        childSessionId: childActive,
+        status: 'unknown',
+        disconnected: true,
+      });
+      expect(getStoredSubagent(store, childDone)?.status).toBe('completed');
+
+      resetSessionEntitiesForReplay(store, rootId);
+      expect(isChildEntitySession(store, childDone)).toBe(false);
+      expect(getStoredSubagent(store, childActive)).toBeUndefined();
+      expect(resolveEntityForkCursorId(store, childDone, 'm-child')).toBeUndefined();
     });
   });
 });

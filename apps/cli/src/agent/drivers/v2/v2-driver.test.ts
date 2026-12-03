@@ -12,14 +12,23 @@ import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
-import type {
-  ACPSessionId,
-  AcpSessionNotification,
-  MachineId,
-  SessionId,
-  WorkspaceId,
+import {
+  applyNotificationOnHistory,
+  type ACPSessionId,
+  type AcpSessionNotification,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
 } from '@lody/shared';
-import { asAgentWireSessionId, rootSessionScope } from '@lody/shared/agent-domain';
+import {
+  applyDomainEventToEntityStore,
+  asAgentWireSessionId,
+  createAcpEntityStore,
+  registerSubmittedUserMessageId,
+  resolveEntitySessionScope,
+  rootSessionScope,
+  setRootWireSession,
+} from '@lody/shared/agent-domain';
 import { describe, expect, it } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
@@ -46,7 +55,7 @@ import {
   negotiateWireDriverOnStream,
 } from '../negotiate-connection';
 import { mapV2SessionNotification } from './v2-event-mapper';
-import { projectV2NotificationToLegacyNotifications } from './v2-legacy-compat';
+import { projectEntityTransitionsToLegacyNotifications } from './v2-legacy-compat';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -1057,7 +1066,10 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       }),
     ]);
 
-    const legacyProjected = projectV2NotificationToLegacyNotifications(multiFileUpdate, new Set());
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId('v2-unit-1'));
+    const transitions = domainDiffEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
+    const legacyProjected = projectEntityTransitionsToLegacyNotifications(transitions, 'v2-unit-1');
     expect(legacyProjected).toEqual([
       expect.objectContaining({
         update: expect.objectContaining({
@@ -1079,5 +1091,191 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         }),
       }),
     ]);
+  });
+
+  it('projects V2 streaming UTF-8 terminals, subagents, compaction, and user-echo dedup into backwards-compatible Loro history', () => {
+    const store = createAcpEntityStore();
+    const rootId = 'sess-v2-fidelity';
+    setRootWireSession(store, asAgentWireSessionId(rootId));
+    registerSubmittedUserMessageId(store, asAgentWireSessionId(rootId), 'user-echo-1');
+
+    const resolveScope = (sid: string) =>
+      resolveEntitySessionScope(store, asAgentWireSessionId(sid));
+
+    const feed = (
+      notification: v2.UpdateSessionNotification
+    ): readonly AcpSessionNotification[] => {
+      const events = mapV2SessionNotification(notification, resolveScope);
+      const transitions = events.map((ev) => applyDomainEventToEntityStore(store, ev));
+      return projectEntityTransitionsToLegacyNotifications(transitions, rootId);
+    };
+
+    const fullUtf8 = Buffer.from('完成🚀', 'utf8');
+    const chunkA = fullUtf8.subarray(0, 4).toString('base64');
+    const chunkB = fullUtf8.subarray(4).toString('base64');
+
+    const notifications: AcpSessionNotification[] = [
+      // 1. Live echoed user_message matching session/prompt messageId -> suppressed
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'user_message',
+          messageId: 'user-echo-1',
+          content: [{ type: 'text', text: 'do not duplicate me' }],
+        },
+      }),
+      // 2. Streaming UTF-8 terminal linked to a tool call
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-run',
+          title: 'Run tests',
+          kind: 'execute',
+          status: 'in_progress',
+          content: [{ type: 'terminal', terminalId: 'term-v2' }],
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'terminal_output_chunk',
+          terminalId: 'term-v2',
+          data: chunkA,
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'terminal_output_chunk',
+          terminalId: 'term-v2',
+          data: chunkB,
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'terminal_update',
+          terminalId: 'term-v2',
+          exitStatus: { exitCode: 0, signal: null },
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-run',
+          status: 'completed',
+        },
+      }),
+      // 3. V2 native subagent + child assistant output
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'subagent_update',
+          sessionId: 'child-v2-1',
+          title: 'Explorer',
+          description: 'Inspect repository',
+          state: { state: 'running', background: [] },
+        },
+      }),
+      ...feed({
+        sessionId: 'child-v2-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'child-msg-1',
+          content: { type: 'text', text: 'Found 3 files.' },
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'subagent_update',
+          sessionId: 'child-v2-1',
+          state: { state: 'idle', stopReason: 'end_turn', background: [] },
+        },
+      }),
+      // 4. V2 native compaction
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'compaction_update',
+          compactionId: 'cmp-v2',
+          status: 'in_progress',
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'compaction_summary_chunk',
+          compactionId: 'cmp-v2',
+          content: { type: 'text', text: 'Compacted earlier turns.' },
+        },
+      }),
+      ...feed({
+        sessionId: rootId,
+        update: {
+          sessionUpdate: 'compaction_update',
+          compactionId: 'cmp-v2',
+          status: 'completed',
+        },
+      }),
+    ];
+
+    expect(notifications.some((n) => n.update.sessionUpdate === 'user_message_chunk')).toBe(false);
+
+    const history = applyNotificationOnHistory(
+      [
+        {
+          id: 'turn-v2-1',
+          role: 'assistant',
+          items: [],
+          timestamp: '2026-12-03T00:00:00.000Z',
+          fileDiff: [],
+        },
+      ],
+      notifications,
+      undefined,
+      { targetAssistantEntryId: 'turn-v2-1' }
+    );
+    const items = history.flatMap((entry) => entry.items ?? []);
+
+    // Terminal output materialized with intact UTF-8 (zero U+FFFD)
+    const runTool = items.find((i) => i.type === 'tool_call' && i.toolCallId === 'tc-run');
+    expect(runTool).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'tc-run',
+      status: 'completed',
+      content: expect.arrayContaining([
+        expect.objectContaining({
+          type: 'terminal_output',
+          output: '完成🚀',
+          exitStatus: { exitCode: 0, signal: null },
+        }),
+      ]),
+    });
+
+    // Subagent projected into existing subagent_task without UI changes
+    const subagent = items.find((i) => i.type === 'subagent_task' && i.taskId === 'child-v2-1');
+    expect(subagent).toMatchObject({
+      type: 'subagent_task',
+      taskId: 'child-v2-1',
+      status: 'completed',
+      run: expect.objectContaining({
+        snapshot: expect.objectContaining({ name: 'Explorer', state: 'completed' }),
+        items: [expect.objectContaining({ type: 'text', text: 'Found 3 files.' })],
+      }),
+    });
+
+    // Compaction projected into existing context_compaction activity tool call
+    const compaction = items.find(
+      (i) => i.type === 'tool_call' && i.toolCallId === 'compaction:cmp-v2'
+    );
+    expect(compaction).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'compaction:cmp-v2',
+      activityKind: 'context_compaction',
+      status: 'completed',
+    });
   });
 });
