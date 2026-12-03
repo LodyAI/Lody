@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { pluginManifestSchema } from '@lody/shared/plugins/manifest-schema';
 import { PluginQueryRegistry } from '../src/plugins/query-registry';
 const manifest = pluginManifestSchema.parse({
@@ -70,78 +70,87 @@ it('delivers declared audio and revokes only the disabled installation’s playb
   }
 });
 
-it('calls the target catalog generation rather than the primary machine and fences late replies', async () => {
-  const { readPluginCatalog } = await import('../src/plugins/workspace-catalog');
-  const { routedPluginPort } = await import('../src/plugins/workspace-plugin-registry');
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
-  const owner = new WorkspaceClientPlugins('w', 'routing');
-  const a = 'alpha' as import('@lody/shared').MachineId,
-    b = 'beta' as typeof a;
-  const m = { ...manifest, client: undefined, machine: 'machine.js', styles: ['styles.css'] };
-  const bundles = { [a]: { digest: 'a'.repeat(64) }, [b]: { digest: 'b'.repeat(64) } };
-  const dispatched = Promise.withResolvers<void>(),
-    reply = Promise.withResolvers<void>();
-  const request: import('../src/plugins/workspace-catalog').RequestPlugin = async (
-    machine,
-    req
-  ) => {
-    if (req.method === 'plugin/catalog')
-      return {
-        transport: 'encrypted',
-        type: req.method,
-        installations: [{ manifest: m, enabled: true, clientDigest: bundles[machine]!.digest }],
-      };
-    if (req.method !== 'plugin/query') throw Error('Unexpected call');
-    expect(req.params.clientDigest).toBe(bundles[machine]!.digest);
-    if (machine === b) {
-      dispatched.resolve();
-      await reply.promise;
-    }
-    return { transport: 'encrypted', type: req.method, data: machine };
-  };
-  try {
-    const entries = (
-      await Promise.all(
-        [a, b].map((machineId) =>
-          readPluginCatalog('w', { machineId, owner: true }, request, () => () => ({}) as never)
+describe('machine catalog routing', () => {
+  let readPluginCatalog: typeof import('../src/plugins/workspace-catalog').readPluginCatalog;
+  let routedPluginPort: typeof import('../src/plugins/workspace-plugin-registry').routedPluginPort;
+  let WorkspaceClientPlugins: typeof import('../src/plugins/client-host-provider').WorkspaceClientPlugins;
+
+  beforeAll(async () => {
+    ({ readPluginCatalog } = await import('../src/plugins/workspace-catalog'));
+    ({ routedPluginPort } = await import('../src/plugins/workspace-plugin-registry'));
+    ({ WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider'));
+  });
+
+  it('calls the target catalog generation rather than the primary machine and fences late replies', async () => {
+    const owner = new WorkspaceClientPlugins('w', 'routing');
+    const a = 'alpha' as import('@lody/shared').MachineId,
+      b = 'beta' as typeof a;
+    const m = { ...manifest, client: undefined, machine: 'machine.js', styles: ['styles.css'] };
+    const bundles = { [a]: { digest: 'a'.repeat(64) }, [b]: { digest: 'b'.repeat(64) } };
+    const dispatched = Promise.withResolvers<void>(),
+      reply = Promise.withResolvers<void>();
+    const request: import('../src/plugins/workspace-catalog').RequestPlugin = async (
+      machine,
+      req
+    ) => {
+      if (req.method === 'plugin/catalog')
+        return {
+          transport: 'encrypted',
+          type: req.method,
+          installations: [{ manifest: m, enabled: true, clientDigest: bundles[machine]!.digest }],
+        };
+      if (req.method !== 'plugin/query') throw Error('Unexpected call');
+      expect(req.params.clientDigest).toBe(bundles[machine]!.digest);
+      if (machine === b) {
+        dispatched.resolve();
+        await reply.promise;
+      }
+      return { transport: 'encrypted', type: req.method, data: machine };
+    };
+    try {
+      const entries = (
+        await Promise.all(
+          [a, b].map((machineId) =>
+            readPluginCatalog('w', { machineId, owner: true }, request, () => () => ({}) as never)
+          )
         )
-      )
-    ).flat();
-    owner.setOnlineMachines([a, b]);
-    for (const entry of entries)
-      entry.definition = { kind: 'client-plugin', register: () => undefined };
-    await owner.update(entries);
-    const port = routedPluginPort('w', (id) => owner.resolveMachine(manifest.id, id));
-    const call = (id: typeof a) =>
-      port.call(
-        'plugin/query',
-        'where',
-        { workspaceId: 'w', machineId: id } as import('@lody/plugin-sdk').MachineRef,
-        null,
-        new AbortController().signal
+      ).flat();
+      owner.setOnlineMachines([a, b]);
+      for (const entry of entries)
+        entry.definition = { kind: 'client-plugin', register: () => undefined };
+      await owner.update(entries);
+      const port = routedPluginPort('w', (id) => owner.resolveMachine(manifest.id, id));
+      const call = (id: typeof a) =>
+        port.call(
+          'plugin/query',
+          'where',
+          { workspaceId: 'w', machineId: id } as import('@lody/plugin-sdk').MachineRef,
+          null,
+          new AbortController().signal
+        );
+      expect(await call(a)).toBe(a);
+      const withAdditionalPermission = entries.map((i) =>
+        i.dev.machineId === a
+          ? {
+              ...i,
+              dev: {
+                ...i.dev,
+                manifest: { ...i.dev.manifest, permissions: ['sessions.approve' as const] },
+              },
+            }
+          : i
       );
-    expect(await call(a)).toBe(a);
-    const withAdditionalPermission = entries.map((i) =>
-      i.dev.machineId === a
-        ? {
-            ...i,
-            dev: {
-              ...i.dev,
-              manifest: { ...i.dev.manifest, permissions: ['sessions.approve' as const] },
-            },
-          }
-        : i
-    );
-    await owner.update(withAdditionalPermission);
-    expect(await call(a)).toBe(a);
-    const pending = call(b);
-    await dispatched.promise;
-    owner.setOnlineMachines([a]);
-    reply.resolve();
-    await expect(pending).rejects.toMatchObject({ code: 'machine_offline' });
-  } finally {
-    await owner.close();
-  }
+      await owner.update(withAdditionalPermission);
+      expect(await call(a)).toBe(a);
+      const pending = call(b);
+      await dispatched.promise;
+      owner.setOnlineMachines([a]);
+      reply.resolve();
+      await expect(pending).rejects.toMatchObject({ code: 'machine_offline' });
+    } finally {
+      await owner.close();
+    }
+  });
 });
 
 it('reads the current workspace catalog and fences a retained installation binding', async () => {
