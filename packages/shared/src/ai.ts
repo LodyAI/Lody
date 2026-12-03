@@ -409,7 +409,9 @@ export type AcpCommandSummary = {
 // per-model effort picker would rebuild that model's ladder from it.
 // 11: provider command previews come only from probes, never project sessions.
 // 12: official registry Antigravity supports Lody's /usage quota compatibility reader.
-export const ACP_CAPABILITY_CACHE_VERSION = 12;
+// 13: temporarily removed Antigravity subscription quota capability (#3580).
+// 14: restore Antigravity subscription quota capability after AGY ToS update.
+export const ACP_CAPABILITY_CACHE_VERSION = 14;
 
 /**
  * One sign-in method an ACP agent advertised in its `initialize` response.
@@ -1538,6 +1540,18 @@ export type AgentWarningMeta = {
   message: string;
   source?: string;
 };
+
+/** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
+export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
+  remoteAhead: 'localWorktreeBaseFromRemote',
+  localAhead: 'localWorktreeBaseLocalAhead',
+  diverged: 'localWorktreeBaseDiverged',
+  localUnused: 'localWorktreeBaseLocalUnused',
+  fetchFailed: 'localWorktreeBaseFetchFailed',
+} as const;
+
+export type LocalWorktreeBaseWarningSource =
+  (typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES)[keyof typeof LOCAL_WORKTREE_BASE_WARNING_SOURCES];
 
 export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;

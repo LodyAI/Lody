@@ -9,10 +9,12 @@ and every Lody typecheck uses tsgo ([typecheck decision](../../.agents/notes/imp
 [`conversation-acceptance.yml`](conversation-acceptance.yml) runs the Storybook
 hydration, history-header and scrolling browser regressions on manual dispatch.
 
-[`e2e-smoke.yml`](e2e-smoke.yml) runs desktop journeys on manual dispatch or on
-PRs opted in with `e2e` (smoke) or `e2e-full` (full). Subsequent commits keep
-running the selected suite while its label remains. Unrelated label changes do
-not start or cancel desktop runs. [`e2e-daily.yml`](e2e-daily.yml) retains the
+[`e2e-smoke.yml`](e2e-smoke.yml) runs desktop journeys on Linux under Xvfb on manual
+dispatch or on PRs that opt in: an `E2E: <feature>, ...` body line (targeted: those
+features plus every P0 feature), `e2e` (smoke) or `e2e-full` (full); see
+[PR journey selection](../../e2e/README.md#pr-journey-selection). Subsequent commits
+keep running the selected suite. Unrelated label changes and body edits that leave
+the `E2E:` line unchanged do not start or cancel desktop runs. [`e2e-daily.yml`](e2e-daily.yml) retains the
 existing daily full regression on macOS, Linux and Windows.
 
 [`e2ee-acceptance.yml`](e2ee-acceptance.yml) runs the additional Node runtime

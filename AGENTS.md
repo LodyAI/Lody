@@ -116,6 +116,8 @@ when migration facts change.
   [runtime security decision](.agents/notes/implemented/bug-fix/2026-10-22-node-security-runtime-floor.md).
   `pnpm install` (nested checkouts skip it); standalone work uses a separate clone.
   `pnpm start:local` starts the desktop; root `pnpm build` uses the same local composition.
+- A PR changing a desktop flow a journey covers names those features on an `E2E:`
+  body line ([selection](e2e/README.md#pr-journey-selection)).
 - Before commit: `pnpm check` and `pnpm format`. Root packages share `.oxfmtrc.json`;
   ACP submodules stay independently formatted. If tests are skipped, report
   type/build/static checks. Manifest changes update `pnpm-lock.yaml`.

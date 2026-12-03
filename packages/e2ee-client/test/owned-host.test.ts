@@ -191,6 +191,8 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
     let retainedOffer: PersonalPairingOffer | null = null;
     let invitationHex: string | undefined;
     let gatewayBaseUrl = 'https://streams.example.test';
+    let tokenExpiresIn = 900;
+    let tokenExpiresAt = () => Date.now() + 900_000;
 
     const pairingKeyId = (k: ClientPairingKey) =>
       JSON.stringify([
@@ -454,8 +456,8 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
           attachmentToken: 'synthetic-attachment-only',
           bucketId: 'protected-fixture',
           gatewayBaseUrl,
-          expiresIn: 900,
-          expiresAt: Date.now() + 900_000,
+          expiresIn: tokenExpiresIn,
+          expiresAt: tokenExpiresAt(),
         })),
     });
 
@@ -571,6 +573,26 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       ];
       for (const candidate of rejectedUrls) {
         gatewayBaseUrl = candidate;
+        await expect(runtime.contentStreamsToken(workspaceId)).rejects.toMatchObject({
+          _tag: 'PersonalHostError',
+          code: 'invalid-input',
+        } satisfies Partial<PersonalHostError>);
+      }
+
+      gatewayBaseUrl = 'https://streams.example.test';
+      tokenExpiresIn = 480;
+      tokenExpiresAt = () => Date.now() - 60_000;
+      const skewedGrant = await runtime.contentStreamsToken(workspaceId);
+      expect(skewedGrant.expiresIn).toBe(480);
+
+      for (const invalid of [
+        { expiresIn: 0, expiresAt: () => Date.now() + 60_000 },
+        { expiresIn: 901, expiresAt: () => Date.now() + 60_000 },
+        { expiresIn: 480, expiresAt: () => 0 },
+        { expiresIn: 480, expiresAt: () => Number.NaN },
+      ]) {
+        tokenExpiresIn = invalid.expiresIn;
+        tokenExpiresAt = invalid.expiresAt;
         await expect(runtime.contentStreamsToken(workspaceId)).rejects.toMatchObject({
           _tag: 'PersonalHostError',
           code: 'invalid-input',

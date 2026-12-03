@@ -24,6 +24,12 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
   Keep known-type guards and input parsing; test: `tests/session-doc-forward-compat.test.ts`.
 - `createSessionMirror` owns renderer/CLI history through one `HistoryWriter`, including
   legacy callbacks. No raw history writes or second writer; read flags never change ownership.
+- Writer and Loro reader id lookups (`locate`, every copy for `updateCopies`, progress
+  cards, `readTurn`) use the per-document index in `history-id-index.ts`. One scan
+  builds it and synchronous Loro events keep it exact; it answers nothing inside a
+  pending transaction, and callers verify each position against its row. Never add a
+  per-write scan of the whole list: at 50,000 turns one costs about 130 ms, five times
+  that on a snapshot-loaded replica.
 - Validate new turns and changed known fields/items before applying a command, never
   unchanged history. Invalid commands preserve the old values and throw content-free
   diagnostics; they must not leave partial history writes. Keep stored unknown fields
@@ -69,6 +75,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 - Mirror's text-event optimization ships upstream in pinned `loro-mirror`; no local patch
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
+- External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.
@@ -77,7 +84,7 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 
 ## Machine protocol negotiation
 
-- Sorbet credential metadata and per-provider logout use local Machine RPC or signed E2EE owned execution, gated remotely by `sorbetCredentialsRemote`. The target verifies the signing device belongs to its owner's membership; shared members and plaintext fallback are forbidden. Metadata does not imply credential validity or account identity.
+- Sorbet management uses local RPC, owner-verified E2EE in encrypted workspaces, or the closed `machine/sorbet-control` allowlist in ordinary shared workspaces. Never forward arbitrary methods or credential values.
 
 - Ask Question consumers must preserve Core note/replacement semantics and validate
   associations per the [notes contract](../../specs/ask-question-answer-notes.md).
@@ -91,7 +98,8 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 - Before changing Code Collab diff methods or generation rows, read the
   [file-index contracts](src/AGENTS.md#code-collab).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
-  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`.
+  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
+  explicit per-schedule `definition.mcpServerIds` requires v4.
 - An ACP capability entry may carry the agent's advertised `authMethods`; absence means no probe
   has asked, and an empty list records that the agent advertises none. The same list is returned
   by a capability refresh. `methodId` on an authenticate `start` request is negotiated by

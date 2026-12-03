@@ -10,6 +10,7 @@ import {
   normalizeSessionTurnInputConfig,
   type MessageQueueItem,
   type MessageQueueItemInput,
+  type QueuedMessageEditPatch,
   type RoostHistorySyncState,
 } from '@lody/shared';
 import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
@@ -84,10 +85,7 @@ export type UseSessionDocResult = {
    */
   saveMessageQueueEdit: (
     cid: string,
-    patch: Pick<
-      MessageQueueItem,
-      'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
-    >,
+    patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
   removeMessageQueueItem: (cid: string) => Promise<void>;

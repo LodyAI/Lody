@@ -12,6 +12,7 @@ import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { consumeBillingEntrySource } from '@/lib/billing-funnel-analytics';
 import { useCloudAction } from '@lody/platform/react';
 import { getBillingErrorCode } from './billing-errors';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -114,11 +115,6 @@ function CloudBillingSettings() {
   const overviewScope = workspaceId && authSessionId ? `${authSessionId}:${workspaceId}` : null;
   // Count visits, not reactive overview refreshes or StrictMode effect replay.
   const viewedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!overviewScope || !postHog || viewedScope.current === overviewScope) return;
-    viewedScope.current = overviewScope;
-    captureBillingEvent(postHog, 'billing/page_viewed', { workspace_id: workspaceId });
-  }, [overviewScope, postHog, workspaceId]);
 
   const trackBilling = (event: string, properties?: Record<string, unknown>) => {
     captureBillingEvent(postHog, event, { workspace_id: workspaceId, ...properties });
@@ -140,6 +136,24 @@ function CloudBillingSettings() {
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
   const canManageBillingKnown = overviewResolved || persistedOverview !== null;
+  useEffect(() => {
+    if (
+      !overviewScope ||
+      !postHog ||
+      !canManageBillingKnown ||
+      !overview ||
+      viewedScope.current === overviewScope
+    ) {
+      return;
+    }
+    viewedScope.current = overviewScope;
+    captureBillingEvent(postHog, 'billing/page_viewed', {
+      workspace_id: workspaceId,
+      can_manage_billing: overview.canManageBilling,
+      current_tier: overview.effectivePlanTier,
+      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+    });
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;
@@ -459,26 +473,33 @@ function CloudBillingSettings() {
     return 'in-app';
   };
 
-  const handlePaymentMethod = async () => {
+  const openBillingPortal = async (flow: 'payment_method_update' | 'billing_details') => {
     if (!workspaceId || !overview?.canManageBilling || portalInFlight.current) return;
+    if (flow === 'billing_details' && !overview.billingDetailsPortalSupported) return;
     portalInFlight.current = true;
-    setPendingAction('portal');
+    setPendingAction(flow === 'billing_details' ? 'billing_details' : 'portal');
     try {
       const result = await createBillingPortalSession({
         workspaceId,
+        ...(flow === 'billing_details' ? { flow: 'billing_details' as const } : {}),
         ...(isDesktop ? { returnTarget: 'desktop' as const } : { returnUrl }),
       });
-      trackBilling('billing/portal_opened');
+      trackBilling('billing/portal_opened', { flow });
       await openCheckoutUrl(result.url);
     } catch (error) {
       const code = getBillingErrorCode(error);
-      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed' });
-      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || 'billing.paymentMethodError'));
+      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed', flow });
+      const fallbackErrorKey =
+        flow === 'billing_details' ? 'billing.billingDetailsError' : 'billing.paymentMethodError';
+      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || fallbackErrorKey));
     } finally {
       portalInFlight.current = false;
       setPendingAction(null);
     }
   };
+
+  const handlePaymentMethod = () => openBillingPortal('payment_method_update');
+  const handleBillingDetails = () => openBillingPortal('billing_details');
 
   // Ask the server before promising the newcomer discount: a stored link is only a hint.
   const [policyRefreshKey, refreshPolicy] = useState(0);
@@ -821,6 +842,7 @@ function CloudBillingSettings() {
         externalCheckoutPending={externalCheckoutPending}
         onIntervalChange={setInterval}
         onPaymentMethod={() => void handlePaymentMethod()}
+        onBillingDetails={() => void handleBillingDetails()}
         onUpgrade={() => void handleUpgrade()}
         onSwitchInterval={() => {
           setTargetInterval(overview?.billingInterval === 'month' ? 'year' : 'month');

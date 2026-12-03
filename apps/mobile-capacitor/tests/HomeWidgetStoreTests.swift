@@ -60,17 +60,34 @@ enum HomeWidgetStoreTests {
 
         let ownedScope = LodyHomeWidgetScope(userId: "synthetic-user", workspaceId: "synthetic-workspace")
         let conversationBytes = defaults.data(forKey: LodyHomeWidgetStore.snapshotKey)!
-        precondition(LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults, now: now.addingTimeInterval(900)))
+        precondition(LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults))
         precondition(defaults.data(forKey: LodyHomeWidgetStore.snapshotKey) == conversationBytes)
         precondition(LodyHomeWidgetStore.load(from: reader, now: now.addingTimeInterval(900))?.isFresh(at: now.addingTimeInterval(900)) == false)
         for scope in [
             LodyHomeWidgetScope(userId: "another-user", workspaceId: "synthetic-workspace"),
             LodyHomeWidgetScope(userId: "synthetic-user", workspaceId: "another-workspace"),
         ] {
-            precondition(!LodyHomeWidgetStore.retainIfOwned(scope, from: defaults, now: now))
+            precondition(!LodyHomeWidgetStore.retainIfOwned(scope, from: defaults))
             precondition(LodyHomeWidgetStore.load(from: reader, now: now) == nil)
             try LodyHomeWidgetStore.save(conversations, to: defaults, now: now)
         }
+
+        // Version 2 encodes Date as seconds since Apple's reference date.
+        let oldConversationBytes = Data("""
+        {"version":2,"updatedAt":821692800,"summary":{"userId":"synthetic-user",
+        "workspaceId":"synthetic-workspace","workspaceName":"Example","items":[]}}
+        """.utf8)
+        defaults.set(oldConversationBytes, forKey: LodyHomeWidgetStore.snapshotKey)
+        let beforeSnapshot = now.addingTimeInterval(-1)
+        precondition(LodyHomeWidgetStore.load(from: reader, now: beforeSnapshot) == nil)
+        precondition(LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults))
+        precondition(defaults.data(forKey: LodyHomeWidgetStore.snapshotKey) == oldConversationBytes)
+        precondition(LodyHomeWidgetStore.load(from: reader, now: now)?.updatedAt.timeIntervalSince1970 == 1_800_000_000)
+
+        let wrongVersion = LodyHomeWidgetSnapshot(version: 1, summary: conversations, updatedAt: now)
+        defaults.set(try JSONEncoder().encode(wrongVersion), forKey: LodyHomeWidgetStore.snapshotKey)
+        precondition(!LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults))
+        precondition(defaults.object(forKey: LodyHomeWidgetStore.snapshotKey) == nil)
 
         // A ready workspace with no relevant conversations is valid, not signed out.
         try LodyHomeWidgetStore.save(summary([]), to: defaults, now: now)
@@ -86,7 +103,7 @@ enum HomeWidgetStoreTests {
         precondition(defaults.object(forKey: "LodyHomeWidgetSummary.v1") == nil)
 
         defaults.set(Data("broken".utf8), forKey: LodyHomeWidgetStore.snapshotKey)
-        precondition(!LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults, now: now))
+        precondition(!LodyHomeWidgetStore.retainIfOwned(ownedScope, from: defaults))
         precondition(LodyHomeWidgetStore.load(from: reader, now: now) == nil)
         for invalid in [
             LodyHomeWidgetSnapshot(version: 1, summary: conversations, updatedAt: now),
@@ -139,13 +156,16 @@ enum HomeWidgetStoreTests {
         precondition(snapshot.summary == summary())
         let quotaBytes = defaults.data(forKey: LodyProviderQuotaWidgetStore.snapshotKey)!
         let ownedScope = LodyHomeWidgetScope(userId: "synthetic-user", workspaceId: "synthetic-workspace")
-        precondition(LodyProviderQuotaWidgetStore.retainIfOwned(ownedScope, from: defaults, now: now.addingTimeInterval(900)))
+        let beforeSnapshot = now.addingTimeInterval(-1)
+        precondition(LodyProviderQuotaWidgetStore.load(from: reader, now: beforeSnapshot) == nil)
+        precondition(LodyProviderQuotaWidgetStore.retainIfOwned(ownedScope, from: defaults))
         precondition(defaults.data(forKey: LodyProviderQuotaWidgetStore.snapshotKey) == quotaBytes)
+        precondition(!snapshot.isFresh(at: beforeSnapshot))
         for scope in [
             LodyHomeWidgetScope(userId: "another-user", workspaceId: "synthetic-workspace"),
             LodyHomeWidgetScope(userId: "synthetic-user", workspaceId: "another-workspace"),
         ] {
-            precondition(!LodyProviderQuotaWidgetStore.retainIfOwned(scope, from: defaults, now: now))
+            precondition(!LodyProviderQuotaWidgetStore.retainIfOwned(scope, from: defaults))
             precondition(LodyProviderQuotaWidgetStore.load(from: reader, now: now) == nil)
             try LodyProviderQuotaWidgetStore.save(summary(), to: defaults, now: now)
         }
@@ -158,6 +178,8 @@ enum HomeWidgetStoreTests {
         oversized["padding"] = String(repeating: "x", count: LodyProviderQuotaWidgetStore.maximumBytes)
         defaults.set(try JSONSerialization.data(withJSONObject: oversized), forKey: LodyProviderQuotaWidgetStore.snapshotKey)
         precondition(LodyProviderQuotaWidgetStore.load(from: reader, now: now) == nil)
+        precondition(!LodyProviderQuotaWidgetStore.retainIfOwned(ownedScope, from: defaults))
+        precondition(defaults.object(forKey: LodyProviderQuotaWidgetStore.snapshotKey) == nil)
         // Swift Character counts do not bound UTF-8 storage.
         do {
             try LodyProviderQuotaWidgetStore.save(summary(name: "a" + String(repeating: "\u{301}", count: 100_000)), to: defaults, now: now)

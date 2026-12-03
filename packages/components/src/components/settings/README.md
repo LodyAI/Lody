@@ -59,6 +59,25 @@ shared label, so equal model names do not hide different model IDs.
 
 ## Lody Agent setup
 
+The Harness keeps its existing onboarding visible before a Sorbet config is
+published. Provider rows and their login/API-key actions come from the selected
+machine's Sorbet Control authentication directory, including providers with no
+saved credentials. Provider IDs remain unchanged through authentication, credential
+reads and model selection. Lody matches brand icons for presentation only; an
+unknown brand keeps a generic icon and its advertised actions. Custom providers
+keep their existing endpoint rows rather than appearing twice. There is no static
+provider-list fallback when catalog discovery fails.
+
+Its Provider login and API-key actions prepare or resume the selected
+machine's durable ProviderSetupTask, then authenticate that pending config in the
+existing authentication panel. Preparation, failure and retry stay in the Provider
+action; they never replace the wizard with another setup page. Switching workspace
+or machine resets local action state without discarding durable tasks.
+Skipping the wizard does not mark it complete. Review retains its progressive
+check display, but completion also requires an online device, a published config,
+a readable connected provider and an available selected model. Optional MCP
+synchronization remains visible without blocking completion.
+
 The Lody Agent page exposes saved connections and custom endpoints while the
 initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
@@ -69,10 +88,11 @@ API key action while the advertised-method cache refreshes; the daemon validates
 the selected method against the agent before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
-IPC and its remote capabilities for encrypted workspace RPC. A remote machine in a
-plaintext workspace can use the existing ACP sign-in flow, but cannot manage Sorbet
-custom endpoints through the encrypted-only Provider API. Every remote `sorbet/*`
-request requires the verified signer context, as credential requests already did.
+IPC. Remote access requires the operation's encrypted `Remote` capability or its
+ordinary capability together with `sorbetRemoteRpc`. The existing transport retains
+its workspace, machine and authorization checks. Credentials protocol v2 allows
+catalog discovery without a published config; credential reads for an existing
+config and mutations still validate their target.
 A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
 refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
 through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit
@@ -86,10 +106,9 @@ mirror of Sorbet's store, written only by the daemon that read it and replaced w
 on every read, so a removed endpoint cannot leave a row behind. The page reads them
 exactly when the RPC store is out of reach (`mirrored`), states how old that read is,
 and disables every write, including sign-in: a mirrored list says what the machine
-holds, not what it would accept. `machine/acp-authenticate` answers on the plaintext
-channel, but nothing there can re-read the store to confirm a stored credential, so
-the page offers sign-in only where it can see the result. With RPC available its answer
-always wins; the rows are never merged with it.
+holds, not what it would accept. The page offers sign-in only where it can read the
+runtime's authentication directory and confirm the result. With RPC available its
+answer always wins; the rows are never merged with it.
 
 ### Session defaults
 
@@ -104,6 +123,26 @@ machine. Controls Sorbet has no setting for (subagent model, fallback, file acce
 network, guarded actions) stay visible and disabled. The Plugins page toggles the
 workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
 built-in plugins, which Sorbet configures per conversation.
+
+## MCP server rows
+
+Every MCP row, official or custom, shows the same three things: which of the
+viewer's machines loaded the server (`MachineStack`), this machine's next step
+(`LocalAction`) and the quick actions. An official entry only swaps its
+transport and address for the template's logo and description; the first
+entry made from each template is the one shown as that service.
+
+- `mcp-row-state.ts` is the one place that decides a row's state. What this
+  window saw from its own daemon (a sign-in in progress, a tool listing, a
+  status reply) wins over the machine's published `mcpReadiness` row, which
+  can predate a sign-in made since. Its unit test pins that order.
+- `use-local-mcp-probes.ts` owns those daemon replies. They are keyed by entry
+  and connection fingerprint, so editing a connection starts from nothing, and
+  a change of runtime, machine or user drops them and fences replies in flight.
+  Each entry that signs in on this machine has its status asked once on mount.
+- The editor decides once, when the form mounts, whether sign-in or a token goes
+  first (`mcpEditorAccess`). Recomputing it while an authorization runs would
+  move the sign-in section, remount it and cancel the attempt.
 
 ## Usage range transitions
 

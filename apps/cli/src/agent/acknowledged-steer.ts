@@ -113,7 +113,8 @@ export function parseSteerAppliedParams(
 export function findActiveSteerConfigMismatch(
   input: SessionTurnInputConfig,
   configOptions: readonly acp.SessionConfigOption[],
-  currentModelId: string | undefined
+  currentModelId: string | undefined,
+  activeTurnInputConfig?: SessionTurnInputConfig
 ): string | null {
   const byId = new Map(configOptions.map((option) => [option.id, option]));
   const byCategory = new Map(
@@ -123,17 +124,33 @@ export function findActiveSteerConfigMismatch(
   const compare = (
     label: string,
     requested: AcpConfigOptionValue | undefined,
-    current: AcpConfigOptionValue | undefined
+    current: AcpConfigOptionValue | undefined,
+    activeRequested?: AcpConfigOptionValue
   ) => {
-    if (requested !== undefined && requested !== current) {
+    if (requested !== undefined && requested !== current && requested !== activeRequested) {
       mismatches.push(`${label} requested ${String(requested)}, active ${String(current)}`);
     }
   };
 
-  compare('model', input.modelId, byCategory.get('model')?.currentValue ?? currentModelId);
-  compare('mode', input.modeId, byCategory.get('mode')?.currentValue);
+  compare(
+    'model',
+    input.modelId,
+    byCategory.get('model')?.currentValue ?? currentModelId,
+    activeTurnInputConfig?.modelId
+  );
+  compare(
+    'mode',
+    input.modeId,
+    byCategory.get('mode')?.currentValue,
+    activeTurnInputConfig?.modeId
+  );
   for (const [configId, requested] of Object.entries(input.configOptionValues ?? {})) {
-    compare(`config ${configId}`, requested, byId.get(configId)?.currentValue);
+    compare(
+      `config ${configId}`,
+      requested,
+      byId.get(configId)?.currentValue,
+      activeTurnInputConfig?.configOptionValues?.[configId]
+    );
   }
   return mismatches.length > 0 ? mismatches.join('; ') : null;
 }

@@ -13,16 +13,28 @@ import {
 import { getScheduleRoomId, type WorkspaceId } from '@lody/shared';
 import { LoroRepo } from 'loro-repo';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import {
+  createCliSqliteRepoStore,
+  createDocumentRemoteCursorStore,
+  type CliSqliteRepoStore,
+} from '../src/lib/loro/sqlite-repo-store';
+import { createCliStreamsTransport } from '../src/lib/loro/streams-transport';
 import { CloudE2eeLedgerOutage } from '../src/lib/cloud-e2ee-errors';
-import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
+import { WebSocketServer } from 'ws';
+import {
+  DS_WS_SUBPROTOCOL_V1_1,
+  decodeClientFrame,
+  encodeServerFrame,
+} from '@loro-dev/streams-client';
 import { resetCliE2eeIdentity } from '../src/lib/e2ee/reset-identity';
-import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { Effect, Fiber, Result } from 'effect';
+import { Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { LoroDoc, LoroMap } from 'loro-crdt';
 import { z } from 'zod';
 import { createCloudE2eePort } from '../src/lib/cloud-cli-port';
@@ -2675,4 +2687,347 @@ describe('machine E2EE local runtime', () => {
       }
     }
   );
+
+  it('keeps E2EE rpcOnly WebSocket pooling isolated from workspace content streams when WS is enabled', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-rpc-ws-pool-'));
+    vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+    vi.stubEnv('LODY_HTTP_TRANSPORT', 'default');
+    vi.stubEnv('LODY_LORO_STREAMS_WS_ENABLED', 'true');
+    const workspaceId = 'workspace' as WorkspaceId;
+    const bucketId = 'synthetic-ec';
+    const rpcPrefix = `${bucketId}/${workspaceId}:e2ee-rpc:`;
+    const contentPrefix = `${bucketId}/${workspaceId}:`;
+    const isAuthorized = (token: string | undefined, stream: string) =>
+      token === 'rpc-only-token'
+        ? stream.startsWith(rpcPrefix)
+        : token === 'full-content-token'
+          ? stream.startsWith(contentPrefix)
+          : false;
+
+    const rpcJoined = Promise.withResolvers<void>();
+    const metaJoinOutcome = Promise.withResolvers<{ ok: boolean; token: string | undefined }>();
+    const wsAuthTokens: string[] = [];
+    const rejectedJoins: Array<{ stream: string; token: string | undefined }> = [];
+
+    const httpServer = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/ds/ws') {
+        res.writeHead(426, { 'Sec-WebSocket-Protocol': DS_WS_SUBPROTOCOL_V1_1 });
+        res.end();
+        return;
+      }
+      const match = /^\/ds\/([^/]+)\/([^/]+)(\/snapshot)?$/.exec(url.pathname);
+      if (!match) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const stream = `${decodeURIComponent(match[1])}/${decodeURIComponent(match[2])}`;
+      const authHeader = req.headers.authorization;
+      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+      if (!isAuthorized(bearer, stream)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'auth_failed' }));
+        return;
+      }
+      if (match[3] === '/snapshot') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.method === 'PUT') {
+        res.writeHead(201, {
+          'Content-Type': req.headers['content-type'] ?? 'application/octet-stream',
+          'Stream-Next-Offset': '00000000000000000000',
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': stream.startsWith(rpcPrefix)
+          ? 'application/json'
+          : 'application/octet-stream',
+        'Stream-Next-Offset': '00000000000000000000',
+        'Stream-Up-To-Date': 'true',
+      });
+      res.end();
+    });
+
+    const wss = new WebSocketServer({
+      server: httpServer,
+      path: '/ds/ws',
+      handleProtocols: (protocols) =>
+        protocols.has(DS_WS_SUBPROTOCOL_V1_1) ? DS_WS_SUBPROTOCOL_V1_1 : false,
+    });
+    wss.on('connection', (socket) => {
+      let socketToken: string | undefined;
+      socket.on('message', (raw) => {
+        const bytes =
+          raw instanceof Uint8Array
+            ? raw
+            : Array.isArray(raw)
+              ? Buffer.concat(raw)
+              : new Uint8Array(raw);
+        const frame = decodeClientFrame(bytes, true);
+        if (frame.type === 'auth') {
+          socketToken = frame.token;
+          wsAuthTokens.push(frame.token);
+          socket.send(
+            encodeServerFrame(
+              {
+                type: 'auth_ok',
+                reqId: frame.reqId,
+                expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+              },
+              true
+            )
+          );
+          return;
+        }
+        if (frame.type === 'join') {
+          if (!isAuthorized(socketToken, frame.stream)) {
+            rejectedJoins.push({ stream: frame.stream, token: socketToken });
+            socket.send(
+              encodeServerFrame(
+                {
+                  type: 'error',
+                  targetKind: 'subscription',
+                  targetId: frame.alias,
+                  httpStatus: 403,
+                  streamErrorCode: 0,
+                  meta: [],
+                  message: 'forbidden',
+                },
+                true
+              )
+            );
+            if (frame.stream === `${bucketId}/${workspaceId}:meta`)
+              metaJoinOutcome.resolve({ ok: false, token: socketToken });
+            return;
+          }
+          socket.send(
+            encodeServerFrame(
+              {
+                type: 'join_ok',
+                alias: frame.alias,
+                startOffset: 0n,
+                streamClosed: false,
+                contentType: frame.stream.startsWith(rpcPrefix)
+                  ? 'application/json'
+                  : 'application/octet-stream',
+              },
+              true
+            )
+          );
+          socket.send(
+            encodeServerFrame(
+              {
+                type: 'ctrl',
+                alias: frame.alias,
+                nextOffset: 0n,
+                upToDate: true,
+                streamClosed: false,
+              },
+              true
+            )
+          );
+          if (frame.stream.startsWith(rpcPrefix)) rpcJoined.resolve();
+          if (frame.stream === `${bucketId}/${workspaceId}:meta`)
+            metaJoinOutcome.resolve({ ok: true, token: socketToken });
+          return;
+        }
+        if (frame.type === 'leave') {
+          socket.send(
+            encodeServerFrame({ type: 'left', alias: frame.alias, serverInitiated: false }, true)
+          );
+        }
+      });
+    });
+
+    let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+    let store: CliSqliteRepoStore | undefined;
+    let repo: LoroRepo | undefined;
+    let transport: Awaited<ReturnType<typeof createCliStreamsTransport>> | undefined;
+    let closeContentToken: (() => Promise<void>) | undefined;
+    try {
+      await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+      const address = httpServer.address();
+      if (!address || typeof address === 'string') throw new Error('missing test server port');
+      const gatewayBaseUrl = `http://127.0.0.1:${address.port}`;
+
+      const accountId = 'synthetic-rpc-ws-pool-account';
+      const root = join(
+        getLodyDataDir(),
+        'e2ee',
+        createHash('sha256').update(accountId).digest('hex'),
+        workspaceId
+      );
+      const fixture = await execute(setup(directory, 2, join(root, 'custody')));
+      await retainCliE2eeWorkspaceBinding(accountId, {
+        workspaceId,
+        genesisHash: hex(fixture.genesis.toBytes()),
+        genesisRecordHex: hex(fixture.genesisRecord),
+      });
+      const devicePublicKey = await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({
+            directory: join(root, 'custody'),
+            keyring: noKeyring,
+          });
+          return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+        })
+      );
+      await fs.writeFile(
+        join(root, 'activation.json'),
+        JSON.stringify({
+          genesisHash: hex(fixture.genesis.toBytes()),
+          signingPublicKey: devicePublicKey,
+        })
+      );
+
+      const cloud = {
+        getHistory: async () => page(fixture.records),
+        readEpochGroup: async () =>
+          fixture.stagedGroup ? encodeEpochStagedGroup(fixture.stagedGroup) : null,
+        createContentTokenProvider: (input: { workspaceId: string; rpcOnly?: true }) =>
+          Effect.gen(function* () {
+            const token = input.rpcOnly ? 'rpc-only-token' : 'full-content-token';
+            let resolvedBucketId: string | undefined;
+            const provider = yield* makeLoroStreamsTokenProvider({
+              endpoint: `${gatewayBaseUrl}/token`,
+              workspaceId: input.workspaceId,
+            }).pipe(
+              Effect.provideService(
+                LoroStreamsTokenPorts,
+                makeLoroStreamsTokenWebPorts({
+                  credential: Effect.succeed('synthetic-token'),
+                  fetchImpl: async () => {
+                    resolvedBucketId = bucketId;
+                    return Response.json({
+                      token,
+                      expiresIn: 480,
+                      expiresAt: Date.now() + 480_000,
+                      gatewayBaseUrl,
+                    });
+                  },
+                })
+              )
+            );
+            return { ...provider, getBucketId: () => resolvedBucketId };
+          }),
+        mailboxCall: async (
+          method: keyof E2eeMailboxRequests,
+          input: E2eeMailboxRequests[keyof E2eeMailboxRequests]
+        ) => {
+          if (method === 'fetch') {
+            return {
+              items:
+                (input as E2eeMailboxRequests['fetch']).epoch === 0
+                  ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                  : [],
+              next: null,
+            };
+          }
+          if (method === 'status')
+            return {
+              ...(input as E2eeMailboxRequests['status']).slot,
+              revision: 0,
+              status: 'EnvelopeStored',
+            };
+          if (method === 'report') return null;
+          throw new Error('unexpected mailbox operation');
+        },
+      } as CloudE2eePort;
+
+      host = await openCliE2eeWorkspaceLegacy({
+        accountId,
+        workspaceId,
+        genesisHash: hex(fixture.genesis.toBytes()),
+        cloud,
+        keyring: noKeyring,
+        onUnavailable: () => {},
+      });
+      await host.refresh();
+      expect((await host.status()).hasCurrentKey).toBe(true);
+
+      await host.startRpc('machine-pool-test', async () => {
+        throw new Error('unused');
+      });
+      await rpcJoined.promise;
+
+      const openedHost = host;
+      const tokenScope = await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = Scope.makeUnsafe();
+          const provider = yield* openedHost.tokens
+            .createTokenProvider({ workspaceId })
+            .pipe(Scope.provide(scope));
+          const auth = provider.createAuthCallback();
+          return {
+            close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+            legacy: {
+              getToken: (request?: {
+                reason?: 'request' | 'unauthorized';
+                previousToken?: string;
+              }) => Effect.runPromise(provider.getToken(request)),
+              createAuthCallback:
+                () => (request?: { reason?: 'request' | 'unauthorized'; previousToken?: string }) =>
+                  Effect.runPromise(auth(request)),
+              getGatewayBaseUrl: () => provider.getGatewayBaseUrl(),
+              getShardHostSuffix: () => provider.getShardHostSuffix(),
+              invalidate: (reason?: { reason: 'unauthorized'; previousToken?: string }) =>
+                provider.invalidate(reason),
+              retryCleanup: async () => {},
+              close: async () => {},
+            },
+          };
+        })
+      );
+      closeContentToken = tokenScope.close;
+      await tokenScope.legacy.getToken();
+      expect(host.bucketId()).toBe(bucketId);
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* openedHost.tokens.createTokenProvider({ workspaceId });
+            expect(openedHost.bucketId()).toBe(bucketId);
+          })
+        )
+      );
+
+      store = await createCliSqliteRepoStore(workspaceId, undefined, host.repositoryDirectory);
+      repo = await LoroRepo.create({
+        storageAdapter: store.storageAdapter,
+        metaDebounceCommitMs: 0,
+      });
+      transport = await createCliStreamsTransport({
+        content: host.content,
+        bucketId: host.bucketId(),
+        workspaceId,
+        webSocketEnabled: true,
+        tokenProvider: tokenScope.legacy,
+        repo,
+        documentRemoteCursorStore: createDocumentRemoteCursorStore(store, 'shared-durable'),
+        logger: getLogger('e2ee-pool'),
+      });
+      await repo.addTransport('streams', transport.adapter);
+      await repo.joinMetaRoom();
+
+      const outcome = await metaJoinOutcome.promise;
+      expect(rejectedJoins).toEqual([]);
+      expect(outcome).toEqual({ ok: true, token: 'full-content-token' });
+      expect(wsAuthTokens).toEqual(['rpc-only-token', 'full-content-token']);
+    } finally {
+      await repo?.removeTransport('streams').catch(() => undefined);
+      await transport?.adapter.close().catch(() => undefined);
+      store?.sqliteStore.close();
+      await closeContentToken?.().catch(() => undefined);
+      await host?.close().catch(() => undefined);
+      for (const client of wss.clients) client.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

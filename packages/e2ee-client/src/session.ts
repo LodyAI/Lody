@@ -14,6 +14,7 @@ import {
   Result,
 } from 'effect';
 import {
+  abandonWorkspaceRecovery,
   makeWorkspaceRecovery,
   InstalledEpochHistory,
   InstalledEpochKeys,
@@ -83,7 +84,7 @@ import { accountPairingMailboxPreview } from './account-requester';
 import type { E2eeAccountPairingMailboxPreview } from '@lody/cloud-api';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import { fail } from './errors';
-import type { PersonalRecoverySetupInput } from './recovery-restore';
+import type { PersonalRecoveryAbandonInput, PersonalRecoverySetupInput } from './recovery-restore';
 import { fromHex, toHex } from './bytes';
 // The subpath, never the package index: this host runs in browsers.
 import {
@@ -1557,6 +1558,91 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         )
       );
     }
+    const submitRecoveryOriginal =
+      (
+        submitOriginal: PersonalRecoverySetupInput['submitOriginal']
+      ): Parameters<typeof makeWorkspaceRecovery>[0]['submitOriginal'] =>
+      (record, registration) =>
+        submitOriginal(record, registration).pipe(
+          Effect.tap((reply) =>
+            serialRound(
+              Effect.interruptible(
+                Effect.gen(function* () {
+                  if (reply.historyPage) {
+                    const ingested = yield* Effect.result(ingestPage(reply.historyPage));
+                    if (Result.isSuccess(ingested)) {
+                      const latest = yield* ledger();
+                      const covered =
+                        reply.outcome === 'Committed'
+                          ? latest.head.equals(hashRecordBytes(record)) ||
+                            reply.historyPage.recordsHex.includes(toHex(record))
+                          : reply.historyPage.nextCursor === null &&
+                            reply.historyPage.recordsHex.length > 0;
+                      if (covered) return;
+                    }
+                  }
+                  yield* control.refresh();
+                })
+              )
+            )
+          ),
+          Effect.map(({ outcome, record: submitted }) => ({
+            outcome,
+            record: submitted,
+          }))
+        );
+    const buildWorkspaceRecovery = (
+      ctx: Context.Context<Keys>,
+      input: PersonalRecoverySetupInput
+    ) =>
+      Effect.gen(function* () {
+        if (!input.skipInitialRefresh) {
+          yield* serialRound(control.refresh());
+        }
+        const view = yield* admitted();
+        return yield* makeWorkspaceRecovery({
+          vault: input.vault,
+          local: input.local,
+          genesis: prepared.binding.genesis,
+          membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(prepared.offer.membershipId))),
+          personalSigner: device,
+          ledger: admitted,
+          installed: Context.get(ctx, InstalledEpochKeys),
+          trust: {
+            source: 'personal-device',
+            genesisRecord: fromHex(prepared.offer.genesisRecordHex),
+            head: toHex(view.head.toBytes()),
+            length: view.length,
+          },
+          submitOriginal: submitRecoveryOriginal(input.submitOriginal),
+          fetchCurrentEnvelope: (recipient, ...rest) =>
+            Effect.gen(function* () {
+              const recipientHex = toHex(recipient.toBytes());
+              // A failed independent receive/repair must not hide an already delivered R envelope.
+              yield* Effect.exit(
+                serialRound(
+                  Effect.interruptible(
+                    Effect.gen(function* () {
+                      const latest = yield* admitted();
+                      const epoch = latest.inspectState().epoch.number;
+                      const installed = yield* Effect.result(
+                        Context.get(ctx, InstalledEpochKeys).check(epoch)
+                      );
+                      if (Result.isSuccess(installed)) {
+                        yield* distributeTo(ctx, [recipientHex]);
+                        return;
+                      }
+                      return yield* maintenance!(epoch, receiveFromStaging(ctx, latest, epoch), [
+                        recipientHex,
+                      ]);
+                    })
+                  )
+                )
+              );
+              return yield* input.fetchCurrentEnvelope(recipient, ...rest);
+            }),
+        });
+      });
     return Object.freeze({
       binding: Object.freeze({ ...prepared.binding }),
       accountApproval: Object.freeze(accountApproval),
@@ -1578,90 +1664,52 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           recoverySerial.withPermit(
             withKeys((ctx) =>
               Effect.gen(function* () {
-                if (!input.skipInitialRefresh) {
-                  yield* serialRound(control.refresh());
-                }
-                const view = yield* admitted();
-                const workflow = yield* makeWorkspaceRecovery({
-                  vault: input.vault,
-                  local: input.local,
-                  genesis: prepared.binding.genesis,
-                  membershipId: Result.getOrThrow(
-                    Bytes.membershipId(fromHex(prepared.offer.membershipId))
-                  ),
-                  personalSigner: device,
-                  ledger: admitted,
-                  installed: Context.get(ctx, InstalledEpochKeys),
-                  trust: {
-                    source: 'personal-device',
-                    genesisRecord: fromHex(prepared.offer.genesisRecordHex),
-                    head: toHex(view.head.toBytes()),
-                    length: view.length,
-                  },
-                  submitOriginal: (record, registration) =>
-                    input.submitOriginal(record, registration).pipe(
-                      Effect.tap((reply) =>
-                        serialRound(
-                          Effect.interruptible(
-                            Effect.gen(function* () {
-                              if (reply.historyPage) {
-                                const ingested = yield* Effect.result(
-                                  ingestPage(reply.historyPage)
-                                );
-                                if (Result.isSuccess(ingested)) {
-                                  const latest = yield* ledger();
-                                  const covered =
-                                    reply.outcome === 'Committed'
-                                      ? latest.head.equals(hashRecordBytes(record)) ||
-                                        reply.historyPage.recordsHex.includes(toHex(record))
-                                      : reply.historyPage.nextCursor === null &&
-                                        reply.historyPage.recordsHex.length > 0;
-                                  if (covered) return;
-                                }
-                              }
-                              yield* control.refresh();
-                            })
-                          )
-                        )
-                      ),
-                      Effect.map(({ outcome, record: submitted }) => ({
-                        outcome,
-                        record: submitted,
-                      }))
-                    ),
-                  fetchCurrentEnvelope: (recipient, ...rest) =>
-                    Effect.gen(function* () {
-                      const recipientHex = toHex(recipient.toBytes());
-                      // A failed independent receive/repair must not hide an already delivered R envelope.
-                      yield* Effect.exit(
-                        serialRound(
-                          Effect.interruptible(
-                            Effect.gen(function* () {
-                              const latest = yield* admitted();
-                              const epoch = latest.inspectState().epoch.number;
-                              const installed = yield* Effect.result(
-                                Context.get(ctx, InstalledEpochKeys).check(epoch)
-                              );
-                              if (Result.isSuccess(installed)) {
-                                yield* distributeTo(ctx, [recipientHex]);
-                                return;
-                              }
-                              return yield* maintenance!(
-                                epoch,
-                                receiveFromStaging(ctx, latest, epoch),
-                                [recipientHex]
-                              );
-                            })
-                          )
-                        )
-                      );
-                      return yield* input.fetchCurrentEnvelope(recipient, ...rest);
-                    }),
-                });
+                const workflow = yield* buildWorkspaceRecovery(ctx, input);
                 const result = yield* workflow.setup();
                 return { outcome: result.outcome, recoverable: result.status.recoverable };
               }).pipe(Effect.scoped)
             )
+          )
+        ),
+      /** Revoke recovery devices belonging to other vaults while preserving this vault's R. */
+      revokeOtherRecoveryDevices: (
+        input: PersonalRecoverySetupInput & { readonly compromised?: boolean }
+      ) =>
+        run(
+          recoverySerial.withPermit(
+            withKeys((ctx) =>
+              Effect.gen(function* () {
+                const workflow = yield* buildWorkspaceRecovery(ctx, input);
+                return yield* workflow.revokeOtherRecoveryDevices({
+                  compromised: input.compromised,
+                });
+              }).pipe(Effect.scoped)
+            )
+          )
+        ),
+      /** Revoke this device's journaled R for an abandoned replacement vault without holding V. */
+      abandonRecovery: (input: PersonalRecoveryAbandonInput) =>
+        run(
+          recoverySerial.withPermit(
+            Effect.gen(function* () {
+              if (!input.skipInitialRefresh) {
+                yield* serialRound(control.refresh());
+              }
+              yield* admitted();
+              const workflow = yield* abandonWorkspaceRecovery({
+                vaultId: input.vaultId,
+                local: input.local,
+                genesis: prepared.binding.genesis,
+                membershipId: Result.getOrThrow(
+                  Bytes.membershipId(fromHex(prepared.offer.membershipId))
+                ),
+                personalSigner: device,
+                ledger: admitted,
+                genesisRecord: fromHex(prepared.offer.genesisRecordHex),
+                submitOriginal: submitRecoveryOriginal(input.submitOriginal),
+              });
+              return yield* workflow.revokeOwnRecoveryDevice();
+            }).pipe(Effect.scoped)
           )
         ),
       close: () => close,

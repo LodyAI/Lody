@@ -782,4 +782,74 @@ describe('proposing a change to an existing schedule', () => {
     expect(shown.schedule.prompt).toBe(longPrompt);
     expect(shown.truncated.promptCharsOmitted).toBe(0);
   });
+
+  it('gates explicit schedule mcpServerIds on schedules protocol v4 while allowing omitted defaults on v2/v3', async () => {
+    const h = await fixture();
+    h.targetAvailable();
+    // Fixture machine advertises `schedules: 2`: omitted mcpServerIds remains allowed.
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'create',
+        scheduleId: 'legacy-compat',
+        requestId: 'req-legacy',
+        draft: h.draft,
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'legacy-compat' });
+
+    // Explicit `[]` or non-empty ids must be rejected on schedules < 4.
+    for (const mcpServerIds of [[], ['mcp-github']]) {
+      await expect(
+        executeScheduleCommand(h.context, {
+          action: 'create',
+          scheduleId: 'needs-v4',
+          requestId: 'req-v4',
+          draft: { ...h.draft, mcpServerIds },
+        })
+      ).rejects.toThrow('Update the target machine CLI to configure MCP servers for schedules');
+    }
+
+    // Upgrade the target machine capability to v4 and verify create + show round-trip.
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: 'owner',
+            protocolCapabilities: { schedules: 4 },
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'create',
+        scheduleId: 'with-mcp',
+        requestId: 'req-with-mcp',
+        draft: { ...h.draft, mcpServerIds: ['mcp-github'] },
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'with-mcp' });
+
+    const shown = (await executeScheduleCommand(h.context, {
+      action: 'show',
+      scheduleId: 'with-mcp',
+    })) as { schedule: { definition: { mcpServerIds?: string[] } } };
+    expect(shown.schedule.definition.mcpServerIds).toEqual(['mcp-github']);
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'edit',
+        scheduleId: 'with-mcp',
+        requestId: 'req-clear-mcp',
+        draft: { ...h.draft, mcpServerIds: [] },
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'with-mcp' });
+    const shownEmpty = (await executeScheduleCommand(h.context, {
+      action: 'show',
+      scheduleId: 'with-mcp',
+    })) as { schedule: { definition: { mcpServerIds?: string[] } } };
+    expect(shownEmpty.schedule.definition.mcpServerIds).toEqual([]);
+  });
 });

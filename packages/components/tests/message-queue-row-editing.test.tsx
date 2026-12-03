@@ -316,6 +316,21 @@ describe('queued message editing commits', () => {
         .click();
     });
     expect(started).toEqual(['cid-0']);
+
+    const ryugiItem = {
+      ...makeItem(),
+      $cid: 'cid-ryugi',
+      userName: 'Ada',
+      author: { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi', artifact: 'document/spec' },
+    } as unknown as MessageQueueItem;
+    const ryugiView = await renderQueue({ items: [ryugiItem] });
+    expect(ryugiView.textContent).toContain('[From Ryugi]');
+    await act(async () => {
+      ryugiView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const ryugiDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(ryugiDetails?.textContent).toContain('Ryugi · document/spec');
+    expect(ryugiDetails?.textContent).not.toContain('Ada');
   });
 
   it('marks a row that runs differently, and leaves the hint out on phones', async () => {
@@ -675,7 +690,8 @@ describe('composer edit of a queued message', () => {
   });
 
   it('treats an untouched save as a cancel and keeps the author', async () => {
-    const item = makeItem();
+    const externalAuthor = { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' } as const;
+    const item = { ...makeItem(), author: externalAuthor } as unknown as MessageQueueItem;
     await render([item]);
     await act(async () => current!.start(item));
     await render([locked(item)]);
@@ -692,19 +708,24 @@ describe('composer edit of a queued message', () => {
     });
     expect(accepted).toBe(true);
     expect(saves).toEqual([]);
-    expect(writes.at(-1)!.next).toMatchObject({ isEditing: false, userId: 'user-1' });
+    expect(writes.at(-1)!.next).toMatchObject({
+      isEditing: false,
+      userId: 'user-1',
+      author: externalAuthor,
+    });
     expect(current!.edit).toBeUndefined();
   });
 
   it('saves a real change under the editor and keeps the frozen Role revision', async () => {
     const item = {
       ...makeItem(),
+      author: { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' },
       acpSessionConfig: {
         ...makeItem().acpSessionConfig!,
         agentRoleId: 'role-reviewer',
         agentRoleRevision: 3,
       },
-    } as MessageQueueItem;
+    } as unknown as MessageQueueItem;
     await render([item]);
     await act(async () => current!.start(item));
     await render([locked(item)]);
@@ -719,6 +740,8 @@ describe('composer edit of a queued message', () => {
       });
     });
     expect(saves).toHaveLength(1);
+    expect('author' in saves[0]!.patch).toBe(true);
+    expect(saves[0]!.patch.author).toBeUndefined();
     expect(saves[0]!.patch).toMatchObject({
       task: 'Refactor the queue, keep the order',
       userId: 'editor',

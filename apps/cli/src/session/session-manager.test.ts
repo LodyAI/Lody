@@ -110,6 +110,22 @@ describe('SessionManager agent archive (#1537)', () => {
     return { manager, meta, provider, cleaned: () => clean };
   }
 
+  it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
+    const sync = vi.fn(async () => 'native' as const);
+    const state = fixture(sync);
+    state.meta.acpSessionId = undefined;
+    state.meta.pendingAcpFork = {
+      sourceAcpSessionId: 'parent-native-thread' as ACPSessionId,
+      forkSessionTurnId: 'turn-1',
+    };
+    state.meta.isArchived = true;
+
+    const warning = await state.manager.syncNativeSessionArchive(sessionId, true);
+
+    expect(warning).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
   it('keeps an independently archived native conversation archived on ordinary cold resume', async () => {
     let nativeArchived = true;
     const state = fixture(async ({ archived }) => {
@@ -1210,8 +1226,18 @@ describe('SessionManager worktree setup', () => {
     expect(withScript.stages).toEqual(['workdir', 'worktree', 'worktree-setup']);
   });
 
-  it('does not rerun setup or switch branches when restoring an existing local worktree', async () => {
+  it('cuts a local worktree from the fetched remote once and restores it without fetching', async () => {
     const sourceDir = createLocalRepo(tempHome);
+    const remoteDir = path.join(tempHome, 'remote.git');
+    const teammateDir = path.join(tempHome, 'teammate');
+    runGit(tempHome, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(sourceDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(sourceDir, ['push', '-u', 'origin', 'main']);
+    runGit(tempHome, ['clone', remoteDir, teammateDir]);
+    const commit = ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit'];
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const pushed = runGit(teammateDir, ['rev-parse', 'HEAD']);
     const sessionId = 'setup-resume-session' as SessionId;
     const localProjectId = 'local-project-1' as LocalProjectId;
     const docs = new Map<SessionId, FakeSessionDoc>();
@@ -1239,9 +1265,20 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
+    const warnings: string[] = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning.message));
+
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     const workdir = createdSession.getWorkdir();
+    expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
+    expect(warnings).toEqual([
+      'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+    ]);
+    docs.get(sessionId)!.setBaseBranch.mockClear();
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
     runGit(workdir, ['switch', '-c', 'user/switched-worktree']);
     writeFileSync(path.join(workdir, 'dirty.txt'), 'keep me\n', 'utf8');
 
@@ -1252,6 +1289,9 @@ describe('SessionManager worktree setup', () => {
 
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     expect(resumedSession.getWorkdir()).toBe(workdir);
+    expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).not.toHaveBeenCalled();
+    expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
   });
@@ -1805,5 +1845,71 @@ describe('SessionManager failed agent creation', () => {
     expect(terminated).toHaveBeenCalledTimes(1);
     expect(terminated).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
     expect(manager.getSession(sessionId)).toBeNull();
+  });
+
+  it('publishes resuming presence step when reviving a session vs creating a fresh ACP session', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.spyOn(Session.prototype, 'createAgent').mockImplementation(async (agentConfig) => {
+      agentConfig.onStartupStage?.({ type: 'initialize_start' });
+      agentConfig.onStartupStage?.({ type: 'new_session_start' });
+      return (agentConfig.resumeSessionId ?? 'acp-fresh') as ACPSessionId;
+    });
+
+    const resumePhases: Array<{ phase: string; detail?: string }> = [];
+    const resumeId = 'resume-stage-session' as SessionId;
+    docs.set(resumeId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: resumeId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => resumePhases.push({ phase, detail }),
+      }),
+      { resumeSessionId: 'acp-old' as ACPSessionId }
+    );
+    expect(resumePhases).toEqual(
+      expect.arrayContaining([
+        { phase: 'acp', detail: 'Starting agent process' },
+        { phase: 'acp', detail: 'Negotiating ACP capabilities' },
+        { phase: 'resuming', detail: 'Resuming agent session' },
+      ])
+    );
+    expect(resumePhases).not.toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+
+    const freshPhases: Array<{ phase: string; detail?: string }> = [];
+    const freshId = 'fresh-stage-session' as SessionId;
+    docs.set(freshId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: freshId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => freshPhases.push({ phase, detail }),
+      })
+    );
+    expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
   });
 });

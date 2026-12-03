@@ -75,6 +75,7 @@ import {
   resolveLodyBin,
   spawnDaemonRunnerAndAwaitReady,
   writePidFile,
+  DAEMON_PID_FILE,
   type DaemonPidRecord,
 } from './daemon-shared';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
@@ -97,6 +98,7 @@ import {
   isRetryableDaemonWorkerStartupExit,
   startManagedWorkerReadinessDeadline,
 } from './daemon-runner-startup';
+import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
 
 function launchLodyStart(
   passthroughArgs: string[],
@@ -384,12 +386,15 @@ export const daemonRunnerCommand = new Command('daemon-runner')
       process.exit(1);
     }
     let hostLease: LocalCliHostLease | null = initialLease.lease;
+    const recordedStartArgs = buildDaemonStartPassthroughArgs({}, cmd.args);
     let pidRecord: DaemonPidRecord;
     try {
       pidRecord = writePidFile(
         process.pid,
         supervisorIdentity.instanceId,
-        supervisorIdentity.token
+        supervisorIdentity.token,
+        DAEMON_PID_FILE,
+        recordedStartArgs
       );
     } catch (error) {
       await hostLease.close();
@@ -803,7 +808,9 @@ export const daemonRunnerCommand = new Command('daemon-runner')
             pidRecord = writePidFile(
               process.pid,
               supervisorIdentity.instanceId,
-              supervisorIdentity.token
+              supervisorIdentity.token,
+              DAEMON_PID_FILE,
+              recordedStartArgs
             );
             return true;
           },

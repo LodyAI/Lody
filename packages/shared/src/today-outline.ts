@@ -158,6 +158,8 @@ export type TodayOutline = {
   convertToMention(id: TodayNodeId, mention: TodayMentionTarget, snapshot: TodayRichText): boolean;
   extract(ids: readonly TodayNodeId[]): TodayFragment[];
   paste(position: TodayPastePosition, fragments: readonly TodayFragment[]): FocusIntent;
+  /** New subtrees from `fragments` at `target`, in order; the new roots, none when the parent is gone. */
+  insertFragments(target: TodayMoveTarget, fragments: readonly TodayFragment[]): TodayNodeId[];
 };
 
 /** Writers must configure the mention style before marking (Loro rejects unconfigured marks). */
@@ -1085,6 +1087,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       return nodes ? nodes.map(toFragment) : [];
     },
 
+    insertFragments: (target, fragments) => {
+      const parent = target.parentId === null ? undefined : live(target.parentId);
+      if ((target.parentId !== null && !parent) || fragments.length === 0) return [];
+      const start = Math.min(Math.max(target.index, 0), childrenOf(parent).length);
+      const roots = fragments.map(
+        (fragment, offset) => createFragment(parent, start + offset, fragment).id
+      );
+      commit();
+      return roots;
+    },
+
     paste: (position, fragments) => {
       if (fragments.length === 0) return null;
       const insertAll = (parent: Node | undefined, start: number) => {
@@ -1208,8 +1221,13 @@ export type TodayPageUndo = {
   canRedo(): boolean;
   clear(): void;
   onRestore(listener: (intent: FocusIntent) => void): () => void;
+  /** The page's document version now: any later commit, local or a peer's, leaves it. */
+  checkpoint(): TodayUndoCheckpoint;
+  isAt(checkpoint: TodayUndoCheckpoint): boolean;
   dispose(): void;
 };
+
+export type TodayUndoCheckpoint = string & { readonly __todayUndoCheckpoint: unique symbol };
 
 /** Idle gap that closes a typing group. */
 export const TODAY_TYPING_GROUP_IDLE_MS = 1000;
@@ -1258,6 +1276,13 @@ export function createTodayPageUndo(
       },
     });
   let manager = createManager();
+  const versionOf = () =>
+    JSON.stringify(
+      doc
+        .oplogFrontiers()
+        .map(({ peer, counter }) => `${peer}:${counter}`)
+        .sort()
+    ) as TodayUndoCheckpoint;
 
   const restoredIntent = (value: unknown, cursors: Cursor[]): FocusIntent => {
     if (!value || typeof value !== 'object') return null;
@@ -1345,6 +1370,8 @@ export function createTodayPageUndo(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    checkpoint: () => versionOf(),
+    isAt: (checkpoint) => versionOf() === checkpoint,
     dispose: () => {
       endGroup();
       listeners.clear();
@@ -1352,3 +1379,103 @@ export function createTodayPageUndo(
     },
   };
 }
+
+/** A Today page as the cross-day move and its undo see it. */
+export type TodayMovablePage = { outline: TodayOutline; undo: TodayPageUndo };
+
+/**
+ * Move subtrees from one day's page to another's (another document): they are
+ * written at `target` and then deleted from `source`, each page's change its own
+ * undo step. `createTodayLinkedHistory` joins the two steps. Returns the new
+ * roots; nothing changes when the nodes or the target parent are gone.
+ */
+export function moveTodayNodesBetweenPages(
+  source: TodayMovablePage,
+  ids: readonly TodayNodeId[],
+  target: TodayMovablePage,
+  at: TodayMoveTarget,
+  options: { within?: TodayNodeId; expandParent?: boolean } = {}
+): TodayNodeId[] {
+  const fragments = source.outline.extract(ids);
+  if (fragments.length === 0 || fragments.length !== ids.length) return [];
+  if (at.parentId !== null && !target.outline.getNode(at.parentId)) return [];
+  // Undoing the insertion leaves nothing there to select.
+  target.undo.setSelection(null);
+  const moved = target.undo.structural(() => {
+    if (options.expandParent && at.parentId) target.outline.setCollapsed(at.parentId, false);
+    return target.outline.insertFragments(at, fragments);
+  });
+  if (moved.length === 0) return [];
+  source.undo.structural(() => source.outline.deleteNodes(ids, { within: options.within }));
+  return moved;
+}
+
+/**
+ * Joins the two undo steps of the last cross-day move, so one undo (or redo)
+ * on either page steps both. It holds only while neither page has changed
+ * since (by this client or a peer); after that each page undoes on its own.
+ */
+export function createTodayLinkedHistory<P extends TodayMovablePage>() {
+  let link: {
+    source: P;
+    target: P;
+    sourceAt: TodayUndoCheckpoint;
+    targetAt: TodayUndoCheckpoint;
+    undone: boolean;
+  } | null = null;
+  return {
+    record(source: P, target: P) {
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: false,
+      };
+    },
+    /**
+     * Undo or redo the joined move from `page`. Returns the page the moved
+     * nodes are now on (where focus belongs), or null when `page` should
+     * step alone.
+     */
+    step(page: P, direction: 'undo' | 'redo'): P | null {
+      if (!link || (page !== link.source && page !== link.target)) return null;
+      if (!link.source.undo.isAt(link.sourceAt) || !link.target.undo.isAt(link.targetAt)) {
+        link = null;
+        return null;
+      }
+      if (link.undone !== (direction === 'redo')) return null;
+      const { source, target } = link;
+      // The page focus goes to steps last, so its restored selection wins.
+      if (direction === 'undo') {
+        target.undo.undo();
+        source.undo.undo();
+      } else {
+        source.undo.redo();
+        target.undo.redo();
+      }
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: direction === 'undo',
+      };
+      return direction === 'undo' ? source : target;
+    },
+    /** The other page of the joined move, while `page` is one of its two. */
+    partner(page: P): P | null {
+      if (!link) return null;
+      if (page === link.source) return link.target;
+      if (page === link.target) return link.source;
+      return null;
+    },
+    clear() {
+      link = null;
+    },
+  };
+}
+
+export type TodayLinkedHistory<P extends TodayMovablePage> = ReturnType<
+  typeof createTodayLinkedHistory<P>
+>;

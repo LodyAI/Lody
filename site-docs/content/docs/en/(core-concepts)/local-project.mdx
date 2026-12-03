@@ -34,6 +34,7 @@ Local projects now use the same worktree workflow as GitHub-linked projects:
 
 - Each session gets its own isolated worktree, created automatically on demand.
 - When the session is archived, the worktree is reclaimed automatically.
+- A new worktree first fetches the selected branch from its remote and starts from whichever of the local branch and the remote is newer. If they have diverged it starts from the local branch, and if the fetch fails it starts from the branch already on the machine; the conversation shows a notice whenever the two differ or the fetch fails. If you pick a remote branch, the worktree starts from it and the notice mentions any local commits it leaves out. Your own branches and checkout are not changed.
 
 See [Worktrees](/docs/worktrees) for the full layout and rationale.
 

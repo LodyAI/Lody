@@ -43,13 +43,24 @@ import { QuickTunnelSession, type PreviewCloseReason } from './quick-tunnel-sess
 import { createPreviewTargetTransport, fetchPreviewTarget } from './preview-target-transport';
 import { stopPreviewTargetProcess } from './preview-process';
 
+const PreviewSessionProject = z
+  .object({
+    kind: z.string(),
+    localProjectId: z.string().optional(),
+  })
+  .passthrough();
 const PreviewSessionOwner = z.object({
   userId: z.string(),
   machineId: z.string(),
   isArchived: z.boolean().optional(),
   localProjectId: z.string().optional(),
+  project: PreviewSessionProject.optional(),
 });
-type PreviewSessionMeta = z.infer<typeof PreviewSessionOwner> & {
+type PreviewSessionMeta = {
+  userId: string;
+  machineId: string;
+  isArchived?: boolean;
+  localProjectId?: string;
   previewCandidate?: PreviewCandidate;
   previewConnection?: PreviewConnection;
 };
@@ -87,6 +98,11 @@ type PreviewServiceDeps = {
   userId: string;
   runtimeBaseUrl: string | null;
   remotePreview: CloudRemotePreviewPort | null;
+  verifySessionAccess?: (input: {
+    sessionId: SessionId;
+    requesterUserId: string;
+    localProjectId?: string;
+  }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
   stopTargetProcess?: (target: PreviewTarget) => Promise<unknown>;
 };
@@ -419,9 +435,11 @@ export class PreviewService {
       // the report payload, session owner, or daemon account as a fallback.
       if (
         this.candidateReports.get(request.sessionId) === report &&
-        invokingUserId === session.meta.userId &&
+        invokingUserId &&
         this.deps.remotePreview &&
-        this.deps.runtimeBaseUrl
+        this.deps.runtimeBaseUrl &&
+        !(await this.verifySessionAccess(request.sessionId, invokingUserId, session.meta)) &&
+        this.candidateReports.get(request.sessionId) === report
       ) {
         this.startReportedPreview(request, normalized, invokingUserId);
       }
@@ -492,7 +510,10 @@ export class PreviewService {
       });
   }
 
-  async createPreview(request: SessionPreviewCreateRequest): Promise<SessionPreviewCreateResponse> {
+  async createPreview(
+    request: SessionPreviewCreateRequest,
+    options?: { accessRequesterUserId?: string }
+  ): Promise<SessionPreviewCreateResponse> {
     // A Browser click joins agent-started acquisition, then goes through the
     // normal caller/target approval checks and reuses the resulting endpoint.
     const reported = this.reportedStarts.get(request.sessionId);
@@ -520,7 +541,12 @@ export class PreviewService {
     const cancellation = new AbortController();
     this.cancelled.set(request.sessionId, cancellation);
     return this.serialize(request.sessionId, () =>
-      this.createPreviewExclusive(request, cancellation.signal)
+      this.createPreviewExclusive(
+        request,
+        cancellation.signal,
+        'user',
+        options?.accessRequesterUserId
+      )
     ).finally(() => this.cancelled.delete(request.sessionId));
   }
 
@@ -529,7 +555,8 @@ export class PreviewService {
       approval?: SessionPreviewCreateRequest['approval'];
     },
     signal: AbortSignal,
-    source: 'user' | 'agent-report' = 'user'
+    source: 'user' | 'agent-report' = 'user',
+    accessRequesterUserId = request.requestedByUserId
   ): Promise<SessionPreviewCreateResponse> {
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
     if (scopeFailure) {
@@ -548,13 +575,13 @@ export class PreviewService {
       return this.failCreate(request.sessionId, session.failure, now);
     }
 
-    if (request.requestedByUserId !== session.meta.userId) {
-      const failure: ValidationFailure = {
-        code: 'grant_denied',
-        message: 'Only the session initiator can approve a team preview in v1.',
-        retryable: false,
-      };
-      return this.failCreate(request.sessionId, failure, now);
+    const accessFailure = await this.verifySessionAccess(
+      request.sessionId,
+      accessRequesterUserId,
+      session.meta
+    );
+    if (accessFailure) {
+      return this.failCreate(request.sessionId, accessFailure, now);
     }
 
     if (
@@ -759,13 +786,18 @@ export class PreviewService {
       };
     }
 
-    if (request.requestedByUserId !== session.meta.userId) {
+    const accessFailure = await this.verifySessionAccess(
+      request.sessionId,
+      request.requestedByUserId,
+      session.meta
+    );
+    if (accessFailure) {
       return {
         type: 'session/preview-endpoint-acquire_response',
         sessionId: request.sessionId,
         success: false,
-        error: 'grant_denied',
-        message: 'Only the session initiator can open a managed local preview.',
+        error: accessFailure.code,
+        message: accessFailure.message,
       };
     }
 
@@ -881,7 +913,10 @@ export class PreviewService {
     if (failures.length) throw new AggregateError(failures, 'Preview shutdown failed');
   }
 
-  async revokePreview(request: SessionPreviewRevokeRequest): Promise<SessionPreviewRevokeResponse> {
+  async revokePreview(
+    request: SessionPreviewRevokeRequest,
+    options?: { accessRequesterUserId?: string }
+  ): Promise<SessionPreviewRevokeResponse> {
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
     if (scopeFailure) {
       return {
@@ -900,13 +935,18 @@ export class PreviewService {
       return this.revokeResponse(request.sessionId, false, connection, session.failure);
     }
 
-    if (request.requestedByUserId !== session.meta.userId)
+    const accessFailure = await this.verifySessionAccess(
+      request.sessionId,
+      options?.accessRequesterUserId ?? request.requestedByUserId,
+      session.meta
+    );
+    if (accessFailure)
       return {
         type: 'session/preview-revoke_response',
         sessionId: request.sessionId,
         success: false,
-        error: 'grant_denied',
-        message: 'Only the session initiator can close this preview.',
+        error: accessFailure.code,
+        message: accessFailure.message,
       };
     this.candidateReports.delete(request.sessionId);
     this.reportedStarts.get(request.sessionId)?.cancellation.abort(new Error('Preview revoked'));
@@ -979,7 +1019,9 @@ export class PreviewService {
   ): Promise<void> {
     const session = await this.getSessionMeta(sessionId);
     if (!session.ok) throw new Error(session.failure.message);
-    if (session.meta.userId !== requesterUserId)
+    const isDevicePreview =
+      operation.action === 'ios-simulator' || operation.action === 'android-emulator';
+    if (isDevicePreview && session.meta.userId !== requesterUserId)
       throw new Error('Only the session initiator can manage this preview.');
     await this.controlAuthority.authorize(
       {
@@ -992,9 +1034,20 @@ export class PreviewService {
       proof,
       session.meta.localProjectId
     );
+    if (!isDevicePreview) {
+      const accessFailure = await this.verifySessionAccess(
+        sessionId,
+        requesterUserId,
+        session.meta
+      );
+      if (accessFailure) throw new Error(accessFailure.message);
+    }
   }
 
-  async getStatus(request: SessionPreviewStatusRequest): Promise<SessionPreviewStatusResponse> {
+  async getStatus(
+    request: SessionPreviewStatusRequest,
+    options?: { accessRequesterUserId?: string }
+  ): Promise<SessionPreviewStatusResponse> {
     const base = { type: 'session/preview-status_response' as const, sessionId: request.sessionId };
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
     if (scopeFailure)
@@ -1007,12 +1060,17 @@ export class PreviewService {
         error: session.failure.code,
         message: session.failure.message,
       };
-    if (request.requestedByUserId !== session.meta.userId)
+    const accessFailure = await this.verifySessionAccess(
+      request.sessionId,
+      options?.accessRequesterUserId ?? request.requestedByUserId,
+      session.meta
+    );
+    if (accessFailure)
       return {
         ...base,
         success: false,
-        error: 'grant_denied',
-        message: 'Only the session initiator can manage this preview.',
+        error: accessFailure.code,
+        message: accessFailure.message,
       };
     const current = session.meta.previewConnection;
     const handle = this.activeTunnels.get(request.sessionId);
@@ -1205,8 +1263,12 @@ export class PreviewService {
       };
     }
 
-    const meta = PreviewSessionOwner.parse(record.meta);
-    if (meta.machineId !== this.deps.machineId) {
+    const parsed = PreviewSessionOwner.parse(record.meta);
+    const localProjectId =
+      parsed.project?.kind === 'local' && parsed.project.localProjectId
+        ? parsed.project.localProjectId
+        : parsed.localProjectId;
+    if (parsed.machineId !== this.deps.machineId) {
       return {
         ok: false,
         failure: {
@@ -1217,7 +1279,7 @@ export class PreviewService {
       };
     }
 
-    if (meta.isArchived) {
+    if (parsed.isArchived) {
       return {
         ok: false,
         failure: {
@@ -1233,10 +1295,40 @@ export class PreviewService {
     return {
       ok: true,
       meta: {
-        ...meta,
+        userId: parsed.userId,
+        machineId: parsed.machineId,
+        isArchived: parsed.isArchived,
+        ...(localProjectId ? { localProjectId } : {}),
         previewCandidate: preview?.candidate,
         previewConnection: preview?.connection,
       },
+    };
+  }
+
+  private async verifySessionAccess(
+    sessionId: SessionId,
+    requesterUserId: string,
+    meta: PreviewSessionMeta
+  ): Promise<ValidationFailure | null> {
+    if (requesterUserId === this.deps.userId) return null;
+    if (this.deps.verifySessionAccess) {
+      const access = await this.deps.verifySessionAccess({
+        sessionId,
+        requesterUserId,
+        localProjectId: meta.localProjectId,
+      });
+      if (access.allowed) return null;
+      return {
+        code: 'grant_denied',
+        message: access.message ?? 'You do not have access to this session preview.',
+        retryable: false,
+      };
+    }
+    if (requesterUserId === meta.userId) return null;
+    return {
+      code: 'grant_denied',
+      message: 'Only an authorized session member can manage this preview.',
+      retryable: false,
     };
   }
 

@@ -292,6 +292,21 @@ it('forks for the verified signer, owner or shared member, never a claimed reque
   );
   await runtime.handleEncryptedFeatureRpc(cancel, context(member));
   expect(work).toEqual([{ input: cancel, requester: member }]);
+
+  const previewStatus = {
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    method: 'session/preview-status' as const,
+    params: { sessionId: 'session', requestedByUserId: 'member-account' },
+  };
+  await expect(runtime.handleEncryptedFeatureRpc(previewStatus, context())).rejects.toThrow(
+    'e2ee_feature_requester'
+  );
+  await runtime.handleEncryptedFeatureRpc(previewStatus, context(member));
+  expect(work).toEqual([
+    { input: cancel, requester: member },
+    { input: previewStatus, requester: member },
+  ]);
 });
 
 it('requires live verified authority for encrypted ACP interaction routing', async () => {

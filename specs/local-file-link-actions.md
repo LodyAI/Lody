@@ -26,8 +26,9 @@ the session working directory is unavailable; relative paths use the original
 owner-session workspace root from local metadata. Session lifecycle is not a
 filesystem read permission gate for the desktop user.
 These files remain readonly. Relative paths require the original workspace; they
-must never be resolved against a substitute directory. Remote preview authorization
-remains restricted to its existing allowed roots.
+must never be resolved against a substitute directory. Remote preview requires a
+resolved session workspace, serves external regular files as readonly, and blocks
+global credential, key, and security-sensitive paths.
 
 For a binary file without an inline viewer, the preview explains that it cannot
 render the file in the shared rounded notice card, with full-width stacked actions

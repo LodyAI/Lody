@@ -55,7 +55,7 @@ struct LodyHomeWidgetProvider: TimelineProvider {
         var entries = [entry]
         if let snapshot = entry.snapshot {
             let expiry = snapshot.updatedAt.addingTimeInterval(LodyHomeWidgetSnapshot.freshnessInterval)
-            if expiry > entry.date {
+            if expiry.timeIntervalSince1970 > entry.date.timeIntervalSince1970 {
                 entries.append(LodyHomeWidgetEntry(date: expiry, snapshot: snapshot))
             }
         }
@@ -279,7 +279,7 @@ struct LodyHomeWidgetView: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         formatter.dateTimeStyle = .numeric
-        let date = min(Date(timeIntervalSince1970: item.updatedAt / 1000), entry.date)
+        let date = Date(timeIntervalSince1970: min(item.updatedAt / 1000, entry.date.timeIntervalSince1970))
         return formatter.localizedString(for: date, relativeTo: entry.date)
     }
 

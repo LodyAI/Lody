@@ -51,7 +51,8 @@ import {
   type SessionDoc,
   type SessionHistoryInput,
   type SessionId,
-  type WorkspaceId} from '@lody/shared';
+  type WorkspaceId,
+} from '@lody/shared';
 
 import {
   applyLocalPlatformEnv,
@@ -59,6 +60,9 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import { loroWasmMemoryRecovery } from '../src/lib/loro/wasm-memory-recovery';
+import { daemonBundleWorkspace } from '../src/lib/workspace-bundle/daemon';
+import { runWorkspaceExport, runWorkspaceImport } from '../src/lib/workspace-bundle/service';
 import { combineGCSessionSources, SessionGCManager } from '../src/lib/session-gc-manager';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
 import type { Logger } from '../src/utils/logger';
@@ -894,6 +898,173 @@ describe('session GC unloads the repo doc and invalidates its local data-plane r
       joinSpy.mockRestore();
       await manager.cleanUp({ fast: true, preserveSessionStatus: true });
       await cloudPort.dispose();
+    }
+  });
+
+  it('syncDocOrThrow(retainLoadedDocs:false) and releaseTransientDoc evict unowned docs while preserving active sessions, renderers, and leases', async () => {
+    const harness = await createHarness();
+    const { manager, peer, docId } = harness;
+    const engine = manager.getLocalLoroDataPlaneServer();
+    if (!engine) throw new Error('Expected a local data-plane engine');
+
+    try {
+      const idleSessionId = await manager.createSession('local-machine', 'builtin', 'claude');
+      const idleSessionDoc = await manager.getOrCreateSessionDoc(idleSessionId);
+      await idleSessionDoc.waitForRemoteSync();
+      await updateTestHistory(idleSessionDoc, (history) => [
+        ...history,
+        historyEntry('idle-turn-1', 'assistant', 'persisted before transient sweep'),
+      ]);
+      await manager.cleanSessionDoc(idleSessionId);
+
+      const idleDocId = getSessionRoomId(idleSessionId);
+      const beforeSyncHandle = await manager.repo.openPersistedDoc(idleDocId);
+      await manager.syncDocOrThrow(idleDocId, {
+        reason: 'test:bulk-sweep',
+        retainLoadedDocs: false,
+      });
+
+      const afterSyncHandle = await manager.repo.openPersistedDoc(idleDocId);
+      expect(afterSyncHandle.doc).not.toBe(beforeSyncHandle.doc);
+      const persistedHistory = (
+        afterSyncHandle.doc.toJSON() as { history?: Array<{ id?: unknown }> }
+      ).history;
+      expect((persistedHistory ?? []).map((entry) => entry.id)).toEqual(['idle-turn-1']);
+
+      await manager.releaseTransientDoc(idleDocId);
+      const afterReleaseHandle = await manager.repo.openPersistedDoc(idleDocId);
+      expect(afterReleaseHandle.doc).not.toBe(afterSyncHandle.doc);
+
+      const activeBefore = (await manager.repo.openPersistedDoc(docId)).doc;
+      await manager.syncDocOrThrow(docId, {
+        reason: 'test:bulk-sweep-active',
+        retainLoadedDocs: false,
+      });
+      await manager.releaseTransientDoc(docId);
+      expect((await manager.repo.openPersistedDoc(docId)).doc).toBe(activeBefore);
+
+      peer.appendHistory(historyEntry('renderer-after-sweep', 'user', 'still wired to CLI'));
+      await peer.pushUpdate();
+      const activeHistory = await manager.getSessionHistorySnapshot(harness.sessionId);
+      expect(activeHistory.map((entry) => entry.id)).toContain('renderer-after-sweep');
+
+      const racingSessionId = await manager.createSession('local-machine', 'builtin', 'claude');
+      const racingSessionDoc = await manager.getOrCreateSessionDoc(racingSessionId);
+      await racingSessionDoc.waitForRemoteSync();
+      await manager.cleanSessionDoc(racingSessionId);
+      const racingDocId = getSessionRoomId(racingSessionId);
+
+      const realSync = manager.repo.sync.bind(manager.repo);
+      const syncEntered = createDeferred();
+      const syncGate = createDeferred();
+      const syncSpy = vi.spyOn(manager.repo, 'sync').mockImplementation(async (options) => {
+        if (options?.docIds?.includes(racingDocId)) {
+          syncEntered.resolve();
+          await syncGate.promise;
+        }
+        return await realSync(options);
+      });
+
+      const racingPeer = new FakeRendererPeer(engine, harness.connection, manager.workspaceId, {
+        scope: 'doc',
+        docId: racingDocId,
+      });
+      try {
+        const inFlight = manager.syncDocOrThrow(racingDocId, {
+          reason: 'test:racing-renderer',
+          retainLoadedDocs: false,
+        });
+        await syncEntered.promise;
+        await racingPeer.joinAndSync();
+        const docDuringJoin = (await manager.repo.openPersistedDoc(racingDocId)).doc;
+        syncGate.resolve();
+        await inFlight;
+
+        expect((await manager.repo.openPersistedDoc(racingDocId)).doc).toBe(docDuringJoin);
+        racingPeer.appendHistory(historyEntry('racing-user-turn', 'user', 'lands after sync'));
+        await racingPeer.pushUpdate();
+        const racingHistory = (docDuringJoin.toJSON() as { history?: Array<{ id?: unknown }> })
+          .history;
+        expect((racingHistory ?? []).map((entry) => entry.id)).toContain('racing-user-turn');
+      } finally {
+        syncGate.resolve();
+        syncSpy.mockRestore();
+        await racingPeer.leave();
+      }
+
+      const lease = await manager.repo.acquireDoc(idleDocId);
+      try {
+        await expect(manager.releaseTransientDoc(idleDocId)).resolves.toBeUndefined();
+        expect((await manager.repo.openPersistedDoc(idleDocId)).doc).toBe(lease.doc);
+      } finally {
+        lease.release();
+      }
+      await manager.releaseTransientDoc(idleDocId);
+      expect((await manager.repo.openPersistedDoc(idleDocId)).doc).not.toBe(lease.doc);
+
+      const bundlePath = path.join(tempDir, 'daemon-roundtrip.lodybundle');
+      const idleBeforeExport = (await manager.repo.openPersistedDoc(idleDocId)).doc;
+      const exported = await runWorkspaceExport({
+        workspace: daemonBundleWorkspace(manager.workspaceId, manager, { sync: true }),
+        role: 'owner',
+        actor: { userId: 'local:test', machineId: 'local-machine', lodyVersion: 'test' },
+        out: bundlePath,
+      });
+      expect(exported.rooms).toBeGreaterThanOrEqual(2);
+      expect((await manager.repo.openPersistedDoc(idleDocId)).doc).not.toBe(idleBeforeExport);
+      expect((await manager.repo.openPersistedDoc(docId)).doc).toBe(activeBefore);
+
+      const importDir = path.join(tempDir, 'import-journals');
+      const imported = await runWorkspaceImport({
+        workspace: daemonBundleWorkspace(manager.workspaceId, manager, { sync: false }),
+        role: 'owner',
+        actor: { userId: 'local:test', machineId: 'local-machine', lodyVersion: 'test' },
+        file: bundlePath,
+        journalDir: importDir,
+      });
+      expect(imported.result).toBeDefined();
+      expect((await manager.repo.openPersistedDoc(docId)).doc).toBe(activeBefore);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it('syncDocOrThrow and syncFlockDocOrThrow report global-budget MemoryLimitExceeded errors', async () => {
+    const harness = await createHarness();
+    const { manager, docId } = harness;
+    const evicted = createDeferred();
+    const unregisterEvictor = loroWasmMemoryRecovery.registerEvictor(async () => {
+      evicted.resolve();
+      return 0;
+    });
+    const reportSpy = vi.spyOn(loroWasmMemoryRecovery, 'reportIfMemoryLimit');
+    const syncSpy = vi
+      .spyOn(manager.repo, 'sync')
+      .mockRejectedValue(
+        new Error('MemoryLimitExceeded:kind=global_budget:live=536870912:limit=536870912')
+      );
+
+    try {
+      await expect(
+        manager.syncDocOrThrow(docId, { reason: 'test:oom-doc', retainLoadedDocs: false })
+      ).rejects.toThrow(/MemoryLimitExceeded/);
+      await evicted.promise;
+      expect(reportSpy).toHaveBeenCalledTimes(1);
+      expect(reportSpy.mock.results[0]?.value).toBe(true);
+
+      await expect(
+        manager.syncFlockDocOrThrow(`${manager.workspaceId}:wf:workspace`, {
+          reason: 'test:oom-flock',
+          retainLoadedDocs: false,
+        })
+      ).rejects.toThrow(/MemoryLimitExceeded/);
+      expect(reportSpy).toHaveBeenCalledTimes(2);
+      expect(reportSpy.mock.results[1]?.value).toBe(true);
+    } finally {
+      syncSpy.mockRestore();
+      reportSpy.mockRestore();
+      unregisterEvictor();
+      await harness.dispose();
     }
   });
 });

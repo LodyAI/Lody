@@ -5,11 +5,11 @@ import type {
   SessionHistoryReadResponse,
 } from '@lody/shared';
 import { SESSION_HISTORY_READ_MAX_RANGE } from '@lody/shared';
-import type { SessionTurnRead } from '@lody/shared/session-data';
+import type { SessionHistoryDirectoryPage, SessionTurnRead } from '@lody/shared/session-data';
 
 export type RoostCatchupQuery = Extract<
   SessionHistoryReadQuery,
-  { kind: 'readChanges' | 'readRange' | 'readTurn' }
+  { kind: 'readChanges' | 'readRange' | 'readTurn' | 'readTurns' }
 > & { inlineOnly?: true };
 type BodyQuery = Exclude<RoostCatchupQuery, { kind: 'readChanges' }>;
 type ChangesQuery = Extract<RoostCatchupQuery, { kind: 'readChanges' }>;
@@ -40,6 +40,7 @@ type CaptureRead = {
   response: CatchupResponse;
   readRange(from: number, to: number): Promise<readonly SessionTurnRead[]>;
   readTurns(ids: readonly string[]): Promise<ReadonlyMap<string, ReadyTurn>>;
+  readLatestPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
   validate(response: CatchupResponse, signal?: AbortSignal): Promise<void>;
   signal?: AbortSignal;
 };
@@ -64,7 +65,13 @@ type HistoryPreparation = {
 };
 
 const preparationKey = (query: ChangesQuery) =>
-  JSON.stringify([query.checkpoint, query.includeBodiesFrom, query.withPatches ?? false]);
+  JSON.stringify([
+    query.checkpoint,
+    query.includeBodiesFrom,
+    query.includeBodies ?? false,
+    query.latestLimit ?? null,
+    query.withPatches ?? false,
+  ]);
 
 function captureFrom(query: ChangesQuery, response: CatchupResponse): number | undefined {
   const { historyCount: count, result: changes } = response;
@@ -91,7 +98,45 @@ export async function readInlineRoostHistory(
 ): Promise<CatchupResponse | undefined> {
   const { response, signal, query } = args;
   const changes = response.result;
-  if (changes.state !== 'ready' || query.includeBodiesFrom === undefined) return undefined;
+  if (changes.state !== 'ready') return undefined;
+  if (query.includeBodiesFrom === undefined) {
+    if (!query.includeBodies) return undefined;
+    const patched = new Set(changes.patches?.turns.map((turn) => turn.turnId));
+    const ids = changes.ids.filter((id) => !patched.has(id));
+    if (changes.structure) {
+      if (!args.readLatestPage) return undefined;
+      const latestPage = await args.readLatestPage(query.latestLimit ?? 40);
+      const pageIds = latestPage.rows.flatMap((row) => (row.turnId ? [row.turnId] : []));
+      const uniqueIds = [...new Set([...ids, ...pageIds])];
+      if (uniqueIds.length > SESSION_HISTORY_READ_MAX_RANGE) return undefined;
+      signal?.throwIfAborted();
+      const reads = await args.readTurns(uniqueIds);
+      const changed = ids.flatMap((id) => {
+        const read = reads.get(id);
+        return read ? [read.turn as SessionHistoryInput] : [];
+      });
+      const latestTurns = pageIds.map(
+        (id) => captureBody(reads.get(id) ?? { state: 'missing' }).turn as SessionHistoryInput
+      );
+      await args.validate(response, signal);
+      return {
+        ...response,
+        result: { ...changes, bodies: { changed, latestPage, latestTurns } },
+      };
+    }
+    if (ids.length > SESSION_HISTORY_READ_MAX_RANGE) return undefined;
+    signal?.throwIfAborted();
+    const reads = await args.readTurns(ids);
+    const changed = ids.flatMap((id) => {
+      const read = reads.get(id);
+      return read ? [read.turn as SessionHistoryInput] : [];
+    });
+    await args.validate(response, signal);
+    return {
+      ...response,
+      result: { ...changes, bodies: { changed, suffix: [] } },
+    };
+  }
   const from = captureFrom(query, response);
   if (
     changes.ids.length + response.historyCount - (from ?? response.historyCount) >
@@ -137,6 +182,15 @@ export class RoostHistoryCatchup {
       if (query.kind === 'readTurn') {
         const result = capture.turns.get(query.turnId);
         if (result) return { ...capture.response, result };
+        continue;
+      }
+      if (query.kind === 'readTurns') {
+        if (query.turnIds.every((id) => capture.turns.has(id))) {
+          return {
+            ...capture.response,
+            result: query.turnIds.map((id) => capture.turns.get(id)!),
+          };
+        }
         continue;
       }
       const from = query.from - capture.start;

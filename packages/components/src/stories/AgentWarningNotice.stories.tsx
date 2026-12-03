@@ -1,7 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { CSSProperties } from 'react';
-import type { SessionHistoryParsed, SessionId } from '@lody/shared';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  type SessionHistoryParsed,
+  type SessionId,
+} from '@lody/shared';
 
 import { MessageRowView } from '@/components/ai-gui/view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -181,6 +185,61 @@ export const DelegationChainDispatchRejected: Story = {
     message: warningMessage(
       'This turn reached the delegation chain limit of 16 hops, so the agent could not create Sessions or send chats from it. A new message from you starts a fresh chain.',
       'delegationChainDispatchRejected'
+    ),
+    sessionId,
+  },
+};
+
+/** A fresh local worktree started from the remote because the local branch was behind. */
+export const LocalWorktreeBaseFromRemote: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 3 commits behind origin/release. The worktree starts from origin/release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead
+    ),
+    sessionId,
+  },
+};
+
+/** The local branch has unpushed commits, so the worktree starts from it. */
+export const LocalWorktreeBaseLocalAhead: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 2 commits ahead of origin/release. The worktree starts from local release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead
+    ),
+    sessionId,
+  },
+};
+
+/** Local and remote both moved; the worktree keeps the local branch. */
+export const LocalWorktreeBaseDiverged: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 1 commit not on origin/release, which has 4 commits not on local. The worktree starts from local release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged
+    ),
+    sessionId,
+  },
+};
+
+/** The remote could not be fetched, so the worktree uses the branch already on the machine. */
+export const LocalWorktreeBaseFetchFailed: Story = {
+  args: {
+    message: warningMessage(
+      'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed
+    ),
+    sessionId,
+  },
+};
+
+/** The selected remote branch was used; the same-named local branch has commits it lacks. */
+export const LocalWorktreeBaseLocalUnused: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 2 commits not on origin/release. The worktree starts from origin/release as selected, without them.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused
     ),
     sessionId,
   },

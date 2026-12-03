@@ -2,7 +2,11 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react
 import { PostHogContext, usePostHog } from '@/lib/posthog-context';
 import { useAtomValue } from 'jotai';
 import { userAtom } from '@/atoms';
-import { deferredPostHog, scheduleDeferredPostHogInitialization } from '@/lib/deferred-posthog';
+import {
+  deferredPostHog,
+  pauseDeferredPostHogInitialization,
+  scheduleDeferredPostHogInitialization,
+} from '@/lib/deferred-posthog';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
 import {
   claimAccountUsageSave,
@@ -104,10 +108,19 @@ export function LodyPostHogProvider({ children }: { children: ReactNode }) {
     };
   }, [supported]);
 
+  const accountLoading = Boolean(
+    accountId && preference !== undefined && account === undefined && !preference.error
+  );
   const accountLoaded = !accountId || preference === undefined || typeof account === 'boolean';
   const allowed =
     pendingChoice === true || (accountLoaded && account !== false && pendingChoice !== false);
   const enabled = supported && allowed && choice !== false && desktopReady && !envDisabled;
+  const preferenceLoading =
+    supported &&
+    !envDisabled &&
+    choice !== false &&
+    pendingChoice !== false &&
+    (!desktopReady || accountLoading);
   setAccountUsageAllowed(supported && allowed && desktopReady && !envDisabled);
 
   const savePreference = useCloudMutation(cloudOperations.analytics.setUsageSharing);
@@ -171,6 +184,10 @@ export function LodyPostHogProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!enabled) {
+      if (preferenceLoading) {
+        pauseDeferredPostHogInitialization();
+        return;
+      }
       scheduleDeferredPostHogInitialization(null, POSTHOG_OPTIONS);
       if (deferredPostHog.__loaded) {
         syncSdkUsageSharing(deferredPostHog, false);
@@ -183,7 +200,7 @@ export function LodyPostHogProvider({ children }: { children: ReactNode }) {
     } else if (deferredPostHog.__loaded) {
       syncSdkUsageSharing(deferredPostHog, true);
     }
-  }, [enabled, choice, account]);
+  }, [enabled, preferenceLoading, choice, account]);
 
   const client = getPostHogClient(enabled);
   return (

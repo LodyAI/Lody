@@ -47,7 +47,8 @@ async function syncWorkspaceSessionsForExport(
     await syncDocForRead(
       manager,
       getSessionRoomId(entry.meta.id),
-      `export:${workspace.id}:${entry.meta.id}`
+      `export:${workspace.id}:${entry.meta.id}`,
+      { retainLoadedDocs: false }
     );
   });
 
@@ -64,12 +65,15 @@ async function syncWorkspaceSessionsForExport(
   const workspaceId = workspace.id as WorkspaceId;
   await manager.syncFlockDocOrThrow(getScheduleRegistryFlockDocId(workspaceId), {
     reason: 'export:schedules:registry',
+    retainLoadedDocs: false,
   });
   await mapWithConcurrency(
     await listWorkspaceScheduleIds(manager, workspaceId),
     EXPORT_SYNC_CONCURRENCY,
     async (id) => {
-      await syncDocForRead(manager, getScheduleRoomId(id), `export:schedule:${id}`);
+      await syncDocForRead(manager, getScheduleRoomId(id), `export:schedule:${id}`, {
+        retainLoadedDocs: false,
+      });
     }
   );
 }

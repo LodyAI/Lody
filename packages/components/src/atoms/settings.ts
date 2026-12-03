@@ -244,7 +244,7 @@ export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer
 // Mobile composer keyboard return key behavior.
 export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.
@@ -367,22 +367,6 @@ export const experimentalFeaturesEnabledAtom = atomWithStorage<boolean>(
   false,
   undefined,
   { getOnInit: true }
-);
-
-/** Opt-in for the Today outline notes (specs/today-outline.md). */
-export const todayExperimentEnabledAtom = atomWithStorage<boolean>(
-  'lody-today-enabled',
-  false,
-  undefined,
-  { getOnInit: true }
-);
-
-/**
- * The single gate for every Today surface. Turning the master switch off hides
- * Today without clearing its opt-in; data keeps syncing either way.
- */
-export const todayFeatureEnabledAtom = atom(
-  (get) => get(experimentalFeaturesEnabledAtom) && get(todayExperimentEnabledAtom)
 );
 
 /** Opt-in for Roost-backed history on newly created sessions. */

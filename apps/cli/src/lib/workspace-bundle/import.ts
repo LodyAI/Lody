@@ -238,22 +238,29 @@ export async function planWorkspaceImport(input: PlanWorkspaceImportInput): Prom
     const bytes = await bundle.readRoom(entry);
     if (entry.model === 'loro') {
       const incoming = new LoroDoc();
-      incoming.import(bytes);
-      const definitionTitle = incoming.getMap('definition').get('title');
-      if (typeof definitionTitle === 'string' && definitionTitle)
-        titles.set(entry.id, definitionTitle);
-      const target = versionMap(await repo.openDetachedDoc(targetId));
-      const source = versionMap(incoming);
-      if (target.size === 0) {
-        rooms.push({ ...base, action: 'merge', state: 'new' });
-      } else if (![...source.keys()].some((peer) => target.has(peer))) {
-        rooms.push({ ...base, action: 'skip', reason: 'unrelated-same-id' });
-      } else {
-        rooms.push({
-          ...base,
-          action: 'merge',
-          state: covers(target, source) ? 'unchanged' : 'merge',
-        });
+      let currentDoc: LoroDoc | undefined;
+      try {
+        incoming.import(bytes);
+        const definitionTitle = incoming.getMap('definition').get('title');
+        if (typeof definitionTitle === 'string' && definitionTitle)
+          titles.set(entry.id, definitionTitle);
+        currentDoc = await repo.openDetachedDoc(targetId);
+        const target = versionMap(currentDoc);
+        const source = versionMap(incoming);
+        if (target.size === 0) {
+          rooms.push({ ...base, action: 'merge', state: 'new' });
+        } else if (![...source.keys()].some((peer) => target.has(peer))) {
+          rooms.push({ ...base, action: 'skip', reason: 'unrelated-same-id' });
+        } else {
+          rooms.push({
+            ...base,
+            action: 'merge',
+            state: covers(target, source) ? 'unchanged' : 'merge',
+          });
+        }
+      } finally {
+        currentDoc?.free();
+        incoming.free();
       }
       continue;
     }
@@ -414,6 +421,7 @@ export type ApplyWorkspaceImportInput = {
   journalPath: string;
   /** Checked before each room; throwing stops the import at a room boundary. */
   checkContinue?: () => Promise<void>;
+  releaseRoom?: (roomId: string, model: 'loro' | 'flock') => Promise<void>;
   onProgress?: (progress: { done: number; total: number; roomId: string }) => void;
   /** Recorded in the visible import receipt. */
   actor?: { userId: string };
@@ -461,7 +469,11 @@ export async function applyWorkspaceImport(
       await mergeFlockBytes(repo.getMeta(), bytes, policy);
       await repo.persistMetaNow();
     } else if (room.model === 'loro') {
-      await withDoc(repo, room.targetId, (doc) => doc.import(bytes));
+      try {
+        await withDoc(repo, room.targetId, (doc) => doc.import(bytes));
+      } finally {
+        await input.releaseRoom?.(room.targetId, 'loro');
+      }
       const importFence = fence
         ? await importFenceFor(room, bytes, sourceMeta, plan.targetWorkspaceId, input.actor)
         : undefined;
@@ -476,12 +488,16 @@ export async function applyWorkspaceImport(
         mergeFlockBytes(flock, bytes, roomPolicy(room.codec, crossWorkspace))
       );
     } else {
-      await rewriteRoostTurns(
-        repo,
-        room.targetId,
-        bytes,
-        fence ? plan.targetWorkspaceId : undefined
-      );
+      try {
+        await rewriteRoostTurns(
+          repo,
+          room.targetId,
+          bytes,
+          fence ? plan.targetWorkspaceId : undefined
+        );
+      } finally {
+        await input.releaseRoom?.(room.targetId, 'loro');
+      }
     }
     await fs.appendFile(input.journalPath, `\n${JSON.stringify(room.id)}`);
     done.add(room.id);
@@ -501,15 +517,19 @@ async function importFenceFor(
   actor: { userId: string } | undefined
 ): Promise<ImportFence | undefined> {
   const incoming = new LoroDoc();
-  incoming.import(bytes);
-  if (room.codec === 'schedule/v1') return scheduleImportFence(incoming, workspaceId);
-  if (room.codec !== 'session/v1') return undefined;
-  return sessionImportFence(
-    incoming,
-    (field) => sourceMeta.get(['m', room.id, field]),
-    workspaceId,
-    actor?.userId
-  );
+  try {
+    incoming.import(bytes);
+    if (room.codec === 'schedule/v1') return scheduleImportFence(incoming, workspaceId);
+    if (room.codec !== 'session/v1') return undefined;
+    return sessionImportFence(
+      incoming,
+      (field) => sourceMeta.get(['m', room.id, field]),
+      workspaceId,
+      actor?.userId
+    );
+  } finally {
+    incoming.free();
+  }
 }
 
 /** A later import into the same workspace adds to a session fence; it never drops ids. */

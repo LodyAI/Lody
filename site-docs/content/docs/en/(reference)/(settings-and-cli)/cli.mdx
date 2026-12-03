@@ -136,6 +136,34 @@ lody daemon stop
 Daemon logs are written under `~/.lody/logs`. Use `lody daemon logs` when startup fails or the UI
 cannot reach the CLI. Use `lody start` instead when you want live foreground output while debugging.
 
+## Upgrading the CLI
+
+`lody upgrade` upgrades the CLI in place and brings a running daemon onto the new version:
+
+- Installed with npm, pnpm, Yarn, Bun or Volta: it installs the newest exact version of your
+  channel (`latest`, `next` or `nightly`) with that tool, then restarts a running daemon with the
+  upgraded CLI and the options the daemon was started with. On Windows the daemon is stopped before
+  the files are replaced. A daemon started by an older Lody did not record its options, so restart
+  it yourself once after upgrading.
+- Installed with the standalone installer on macOS or Linux: a running daemon downloads and verifies
+  the new release while it keeps serving, switches once active tasks finish, and rolls back if the
+  new release does not become healthy. Without a running daemon, the new release is installed
+  directly. On Windows, rerun the PowerShell installer instead.
+
+```bash
+lody upgrade                      # latest version on your current channel
+lody upgrade --immediate          # do not wait for running tasks to finish
+lody upgrade --no-daemon          # upgrade only the CLI
+lody upgrade --target-version 1.2.3 --allow-downgrade
+```
+
+Switching an npm installation to another channel needs `--channel <stable|next|nightly>
+--allow-channel-change`; a standalone installation switches by rerunning the installer with
+`--channel`. The CLI bundled with the desktop app, `npx` runs and project-local installs are not
+upgraded by this command; update the app, run `npx lody@latest`, or use your project's package
+manager instead. A desktop app or foreground `lody start` keeps its version until you restart it.
+`lody daemon restart` without arguments reuses the options the running daemon was started with.
+
 ## Workspace Commands
 
 Use workspace commands when you need an exact workspace ID or slug for later commands.
@@ -239,6 +267,54 @@ lody project add --help
 lody project list --help
 lody project delete --help
 ```
+
+### MCP servers and sign-in
+
+In **Settings → MCP**, **Add server** opens two tabs: **Integrations** lists Lody's official MCP
+servers, and **Custom** takes any stdio or Streamable HTTP server. Adding an official server creates
+an ordinary workspace server, and you choose whether new sessions select it by default. Every
+added server appears in one list; an official one shows this machine's state (its tool count, or
+the sign-in or token it still needs) and on which of your machines it is ready. Sign-ins and
+tokens are stored only in each machine's system credential store; machines share a
+credential-free readiness summary, never a token.
+
+The CLI offers the same catalog, and sign-in for machines without a desktop (SSH, containers,
+remote hosts):
+
+```bash
+lody mcp catalog                         # official servers and whether they are added
+lody mcp add --official linear --default # add one; --default selects it in new sessions
+lody mcp auth login linear               # sign in on this machine
+lody mcp auth token github               # store a token from stdin (hidden when typed)
+lody mcp auth status                     # this machine's state for every server
+lody mcp auth logout linear              # delete this machine's stored credentials
+```
+
+`lody mcp auth login` prints a link you can open in any browser. If that browser is on another
+computer, it ends on an `http://127.0.0.1/...` page that does not load; paste that address back
+into the terminal to finish. Run the command on each machine that runs the server.
+`lody_catalog` with `mcp_servers` and `source: "official"` gives agents the same read-only
+catalog, without connection values.
+
+## Configure Git commit identity
+
+Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Git commit identity**):
+
+```bash
+# Inspect your saved preference and effective identity in the current directory
+lody git-identity show --workspace my-team
+
+# Use your GitHub anonymous noreply email and always override local Git config on your own machines
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# Use a custom Git name and email (as fallback on your own machines, or always on shared machines)
+lody git-identity set --workspace my-team --mode custom --name "Alice Work" --email "alice@company.com" --no-override
+
+# Reset back to default (auto: machine/repo Git config -> GitHub noreply -> Lody account)
+lody git-identity reset --workspace my-team
+```
+
+On another member's or shared machine, Lody never inherits that machine's Git config and always applies your configured identity. Changes take effect for new sessions or restarted agents.
 
 ## Create and update Agent Roles
 

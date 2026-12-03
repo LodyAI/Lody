@@ -236,7 +236,16 @@ const styles = stylex.create({
     gap: space[2],
     marginTop: space[3],
   },
+  updateNested: { marginTop: 0 },
   updateText: { minWidth: 0 },
+  updateActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    marginInlineStart: 'auto',
+  },
   updateTitle: { fontSize: uiText.footnoteSize, color: colors.label },
   updateVersion: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   body: { flexGrow: 1, minHeight: 0, overflowY: 'auto' },
@@ -872,7 +881,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               </div>
             ) : null}
             {updateVisible && daemonUpdate ? (
-              <div {...stylex.props(surface.formBlock, styles.update)}>
+              <div {...stylex.props(surface.formBlock, styles.update, styles.updateNested)}>
                 <div {...stylex.props(styles.updateText)}>
                   <div {...stylex.props(styles.updateTitle)}>
                     {t('settings.agent.machineLifecycle.updateAvailable', 'Update available')}
@@ -888,29 +897,46 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                     )}
                   </div>
                 </div>
-                <Button
-                  size="small"
-                  disabled={restartingDaemon || upgradingDaemon}
-                  onClick={() => void handleUpgradeDaemon()}
-                >
-                  {upgradingDaemon ? (
-                    <Spinner size="small" />
-                  ) : (
-                    <Download {...stylex.props(styles.icon14)} />
-                  )}
-                  {t('settings.agent.machineLifecycle.upgradeAfterIdleButton', 'Update when idle')}
-                </Button>
-                <Button
-                  size="small"
-                  variant="ghost"
-                  disabled={restartingDaemon || upgradingDaemon}
-                  onClick={() => void handleUpgradeDaemon('immediate')}
-                >
-                  {t(
-                    'settings.agent.machineLifecycle.upgradeImmediatelyButton',
-                    'Update now (interrupt conversations)'
-                  )}
-                </Button>
+                <div {...stylex.props(styles.updateActions)}>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      render={
+                        <Button
+                          size="small"
+                          variant="secondary"
+                          disabled={restartingDaemon || upgradingDaemon}
+                          onClick={() => void handleUpgradeDaemon('immediate')}
+                        >
+                          {t(
+                            'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                            'Update now'
+                          )}
+                        </Button>
+                      }
+                    />
+                    <Tooltip.Content>
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                        'Interrupts running conversations'
+                      )}
+                    </Tooltip.Content>
+                  </Tooltip.Root>
+                  <Button
+                    size="small"
+                    disabled={restartingDaemon || upgradingDaemon}
+                    onClick={() => void handleUpgradeDaemon()}
+                  >
+                    {upgradingDaemon ? (
+                      <Spinner size="small" />
+                    ) : (
+                      <Download {...stylex.props(styles.icon14)} />
+                    )}
+                    {t(
+                      'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                      'Update when idle'
+                    )}
+                  </Button>
+                </div>
               </div>
             ) : null}
 
@@ -1443,32 +1469,46 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                       )}
                     </div>
                   </div>
-                  <Button
-                    size="small"
-                    disabled={restartingDaemon || upgradingDaemon}
-                    onClick={() => void handleUpgradeDaemon()}
-                  >
-                    {upgradingDaemon ? (
-                      <Spinner size="small" />
-                    ) : (
-                      <Download {...stylex.props(styles.icon14)} />
-                    )}
-                    {t(
-                      'settings.agent.machineLifecycle.upgradeAfterIdleButton',
-                      'Update when idle'
-                    )}
-                  </Button>
-                  <Button
-                    size="small"
-                    variant="ghost"
-                    disabled={restartingDaemon || upgradingDaemon}
-                    onClick={() => void handleUpgradeDaemon('immediate')}
-                  >
-                    {t(
-                      'settings.agent.machineLifecycle.upgradeImmediatelyButton',
-                      'Update now (interrupt conversations)'
-                    )}
-                  </Button>
+                  <div {...stylex.props(styles.updateActions)}>
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <Button
+                            size="small"
+                            variant="secondary"
+                            disabled={restartingDaemon || upgradingDaemon}
+                            onClick={() => void handleUpgradeDaemon('immediate')}
+                          >
+                            {t(
+                              'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                              'Update now'
+                            )}
+                          </Button>
+                        }
+                      />
+                      <Tooltip.Content>
+                        {t(
+                          'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                          'Interrupts running conversations'
+                        )}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                    <Button
+                      size="small"
+                      disabled={restartingDaemon || upgradingDaemon}
+                      onClick={() => void handleUpgradeDaemon()}
+                    >
+                      {upgradingDaemon ? (
+                        <Spinner size="small" />
+                      ) : (
+                        <Download {...stylex.props(styles.icon14)} />
+                      )}
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                        'Update when idle'
+                      )}
+                    </Button>
+                  </div>
                 </div>
               )}
             </header>
@@ -1709,14 +1749,46 @@ export function MachineProvidersSection(props: MachineProvidersSectionProps) {
   );
 }
 
+function UnsupportedRemoteMachineDetailPane(props: MachineDetailPaneProps) {
+  const { t } = useTranslation();
+  const isMobile = useIsMobile();
+  const inSettingsPane = useInSettingsPane();
+  const isNestedDesktopView = !isMobile && props.mode === 'devices' && !!props.onBack;
+  const detailContent = props.mode === 'devices' ? (props.accessContent ?? props.footer) : null;
+  return (
+    <div {...stylex.props(styles.pane, props.accordion && styles.paneInAccordion)}>
+      {isNestedDesktopView ? (
+        inSettingsPane && props.onBack ? (
+          <SettingsPageBreadcrumb
+            label={props.machine.name || props.machine.id}
+            onBack={props.onBack}
+          />
+        ) : (
+          <div {...stylex.props(styles.nestedBackRow)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              xstyle={styles.nestedBackBtn}
+              onClick={props.onBack}
+            >
+              <ArrowLeft {...stylex.props(styles.icon14)} />
+              {t('settings.tabs.machines', 'Machines')}
+            </Button>
+          </div>
+        )
+      ) : null}
+      {detailContent}
+      <WorkspaceFeatureNotice feature="rpc" />
+    </div>
+  );
+}
+
 export function MachineDetailPane(props: MachineDetailPaneProps) {
   const allowed = useWorkspaceFeature('rpc');
   return allowed || props.isLocal ? (
     <SupportedMachineDetailPane {...props} />
   ) : (
-    <>
-      {props.mode === 'devices' ? props.footer : null}
-      <WorkspaceFeatureNotice feature="rpc" />
-    </>
+    <UnsupportedRemoteMachineDetailPane {...props} />
   );
 }

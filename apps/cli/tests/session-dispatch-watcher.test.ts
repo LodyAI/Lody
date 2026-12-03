@@ -5668,4 +5668,58 @@ describe('SessionDispatchWatcher', () => {
     expect(h.upsertDocMeta).not.toHaveBeenCalled();
     h.watcher.stop();
   });
+
+  it('retries syncRoostHistory with backoff while waiting for a remote Roost user turn and cancels on arrival', async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      const sessionId = 'session-roost-404-catchup' as SessionId;
+      const history: SessionHistoryInput[] = [];
+      const syncCalls: number[] = [];
+      let abortedOnFinish = false;
+      const h = createSettleHarness(
+        sessionId,
+        { historyBackend: 'roost', latestUserMsgId: 'turn-roost-1' },
+        history
+      );
+      Object.assign(h.sessionDoc, {
+        sessionId,
+        historyBackend: 'roost',
+        historyBackendFactory: async (doc: SessionDocument) => {
+          const backend = await createSessionBackend({ ...doc } as SessionDocument, {
+            ...h.meta(),
+            historyBackend: 'loro',
+          });
+          return Object.assign(Object.create(backend), { kind: 'roost' as const });
+        },
+        syncRoostHistory: vi.fn(async (options?: { signal?: AbortSignal }) => {
+          options?.signal?.addEventListener('abort', () => {
+            abortedOnFinish = true;
+          });
+          syncCalls.push(Date.now());
+          if (syncCalls.length === 2) {
+            history.push(createPendingUserTurn('turn-roost-1', 'hello over roost'));
+          }
+          return true;
+        }),
+      });
+
+      const pendingDispatch = runMaybeHandleSession(h.watcher, sessionId);
+      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks(50);
+      expect(syncCalls).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushMicrotasks(50);
+      await pendingDispatch;
+      expect(syncCalls).toHaveLength(2);
+      expect(abortedOnFinish).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(syncCalls).toHaveLength(2);
+      h.watcher.stop();
+    } finally {
+      randomSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

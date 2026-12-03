@@ -7,7 +7,8 @@ import {
   type HomeWeekInput,
   type HomeWeekRow,
 } from '@/lib/home-week';
-import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from './doc-meta';
+import { docMetaCacheReadyAtom } from './doc-meta';
+import { createSessionListAtom } from './session-meta-cache';
 
 /** Rows older than the two weeks the page compares are not needed. */
 const ROW_HORIZON_MS = 15 * 24 * 60 * 60_000;
@@ -27,8 +28,14 @@ function toMs(value: string | number | undefined): number | null {
  * metadata the sidebar already holds. Structurally stable: a running agent rewrites its
  * session metadata constantly, but the rows change only when a number the page shows does.
  */
-export const createHomeWeekInputAtom = (userId: string | null) =>
-  atom((get) => {
+export const createHomeWeekInputAtom = (userId: string | null) => {
+  const sessionsAtom = createSessionListAtom(
+    (session) => !session.parentSessionId && isSessionInMyScope(session, userId),
+    (_roomId, session) => session,
+    Object.is,
+    { includePending: false }
+  );
+  return atom((get) => {
     // Until the session metadata has loaded, a partial cache would show half a week; the
     // tiles read zero instead, and roll up to the real numbers once they are in.
     if (!userId || !get(docMetaCacheReadyAtom)) return EMPTY;
@@ -38,8 +45,7 @@ export const createHomeWeekInputAtom = (userId: string | null) =>
     const activeDays = new Set<string>();
     const activity = new Map<string, number>();
 
-    for (const session of Object.values(get(sessionMetaCacheAtom))) {
-      if (session.parentSessionId || !isSessionInMyScope(session, userId)) continue;
+    for (const session of get(sessionsAtom)) {
       const createdAt = toMs(session.createdAt);
       if (createdAt == null) continue;
       const lastAt = toMs(session.lastMessageAt) ?? createdAt;
@@ -82,3 +88,4 @@ export const createHomeWeekInputAtom = (userId: string | null) =>
     previous = next;
     return next;
   });
+};

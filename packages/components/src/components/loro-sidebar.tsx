@@ -29,9 +29,9 @@ import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shel
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  WINDOW_DRAG_HEADER_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowsCaptionRowPadClass,
+  WINDOW_DRAG_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { useElectronFullscreen } from '@/lib/electron';
 import { Badge } from '@lody/ui/badge';
@@ -113,6 +113,9 @@ import {
  */
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+/** Keyboard focus scrolls a row clear of the pinned section and subsection headers. */
+const STICKY_SECTION_HEADER_CLEARANCE = '60px';
 
 const shellStyles = stylex.create({
   recovery: {
@@ -212,8 +215,13 @@ const shellStyles = stylex.create({
   trayPadding: { padding: themeSpace[1] },
   trayItem: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   chatsPadding: { paddingTop: themeSpace[2] },
-  viewportDesktop: { paddingInline: themeSpace[1.5], paddingBottom: themeSpace[3] },
+  viewportDesktop: {
+    paddingInline: themeSpace[1.5],
+    paddingBottom: themeSpace[3],
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+  },
   viewportMobile: {
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
@@ -796,7 +804,7 @@ export interface LoroSidebarProps {
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
-  /** Shows the experimental Today entry (specs/today-outline.md); absent when switched off. */
+  /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
@@ -1379,8 +1387,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
   const isElectronFullscreen = useElectronFullscreen();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({ includeDesktopWeb: true });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const { t } = useTranslation();
   const store = useStore();
   const scrollViewportRef = useRef<HTMLDivElement>(null);
@@ -2027,13 +2035,12 @@ export const LoroSidebar = memo(function LoroSidebar({
 
       <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
         <div
-          className={cn(
-            stylex.props(
-              shellStyles.header,
-              isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop
-            ).className,
-            cn(macTrafficLightRowPadClass, windowsCaptionRowPadClass),
-            windowDrag && WINDOW_DRAG_HEADER_CLASS
+          {...stylex.props(
+            shellStyles.header,
+            isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop,
+            !isMobile && macTrafficLightRowPadStyle,
+            !isMobile && windowsCaptionRowPadStyle,
+            windowDrag && WINDOW_DRAG_HEADER_STYLE
           )}
         >
           {isMobile ? (
@@ -2217,9 +2224,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last topContent item is the GitHub
-                  Worktrees section header, whose repo list renders just below
-                  as the sibling SessionList — the header must hug its content. */}
+                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
                 {topContent ? (
                   <div
                     className={

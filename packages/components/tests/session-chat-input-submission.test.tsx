@@ -320,6 +320,7 @@ describe('SessionChatInputArea submission feedback', () => {
     getDefaultStore().set(sessionMetaCacheAtom, {});
     getDefaultStore().set(setWorkspaceContextAtom, { slug: null, workspaceId: null });
     vi.restoreAllMocks();
+    localStorage.removeItem('lody-mobile-keyboard-action');
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(window.navigator, 'userAgent');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
@@ -1634,7 +1635,8 @@ describe('SessionChatInputArea submission feedback', () => {
   );
 
   for (const mobilePlatform of ['mobile-browser', 'wide-native'] as const) {
-    function setMobilePlatform() {
+    function setMobilePlatform(returnKey: 'send' | 'default' = 'send') {
+      if (returnKey === 'send') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
       let id = 0;
       const frames = new Map<number, FrameRequestCallback>();
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1687,11 +1689,13 @@ describe('SessionChatInputArea submission feedback', () => {
       }
     );
     it(`keeps ${mobilePlatform} open if the user resumes editing before dismissal`, async () => {
-      const paint = setMobilePlatform();
+      const paint = setMobilePlatform('default');
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
       await submit('keyboard');
+      expect(textarea.value).toContain('\n');
+      await submit('button');
       await act(async () => acceptance.resolve(true));
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
       await paint();
@@ -2215,6 +2219,68 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => composerRef.current!.setInputText('set from elsewhere'));
       await act(async () => load.finish());
       expect(composer.value).toBe('set from elsewhere');
+    });
+
+    it('stops message recall at loadedFrom instead of walking unloaded sentinel slots', async () => {
+      const base = historyView();
+      const loadedFrom = 5;
+      const hydrated = new Set<number>([8]);
+      const probed: number[] = [];
+      const acquired: Array<[number, number]> = [];
+      const pagedView: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        get loadedFrom() {
+          return loadedFrom;
+        },
+        get hasMoreOlder() {
+          return true;
+        },
+        index: (i) => {
+          probed.push(i);
+          if (i < loadedFrom) {
+            return {
+              id: `__unloaded__:${i}`,
+              role: 'user',
+              timestamp: '',
+              itemCount: 0,
+            };
+          }
+          return base.index(i);
+        },
+        isHydrated: (i) => hydrated.has(i),
+        turn: (i) => (hydrated.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => {
+          acquired.push([from, to]);
+          for (let i = from; i < to; i += 1) hydrated.add(i);
+          return { ready: Promise.resolve(), release: () => undefined };
+        },
+      };
+      const composer = await renderRecall(pagedView);
+      composer.focus();
+
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(acquired).toEqual([[loadedFrom, 8]]);
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(probed.every((i) => i >= loadedFrom)).toBe(true);
+      expect(acquired.every(([from]) => from >= loadedFrom)).toBe(true);
+
+      const tailOnlyAssistant: ConversationView = {
+        ...pagedView,
+        get loadedFrom() {
+          return 8;
+        },
+      };
+      probed.length = 0;
+      const emptyComposer = await renderRecall(tailOnlyAssistant);
+      emptyComposer.focus();
+      expect((await press(emptyComposer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(emptyComposer.value).toBe('');
+      expect(probed.every((i) => i >= 8)).toBe(true);
     });
   });
 });

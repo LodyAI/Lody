@@ -443,7 +443,6 @@ describe('Antigravity quota ACP compatibility', () => {
         },
         prompt: async (params) => {
           prompts.push(params);
-          // Other sessions and token-usage notifications must not enter quota parsing.
           await server.sessionUpdate({
             sessionId: 'other',
             update: {

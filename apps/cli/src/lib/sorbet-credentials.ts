@@ -35,6 +35,26 @@ export function createSorbetCredentialsHandler(
   const dataDirectory = join(getLodyDataDir(), 'sorbet');
 
   return {
+    async catalog(signal?: AbortSignal) {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const [methods, customs] = await Promise.all([
+          control.authentication.methods({ signal }),
+          control.providers.listCustom({ signal }),
+        ]);
+        const customIds = new Set(customs.map((provider) => provider.id));
+        return {
+          credentials: [],
+          authenticationMethods: methods.map((method) => ({
+            ...method,
+            id: `sorbet:${method.providerId}:${method.type}`,
+            isCustom: customIds.has(method.providerId),
+          })),
+        };
+      } finally {
+        await control.close();
+      }
+    },
     async list(configId: AgentConfigId, signal?: AbortSignal) {
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });

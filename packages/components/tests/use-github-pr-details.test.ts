@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, createElement, useEffect } from 'react';
-import { useStore } from 'jotai';
+import { createStore, Provider, useStore } from 'jotai';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   clearSessionPrMergeStatus,
   sessionPrMergeStatusesAtom,
@@ -1156,5 +1157,107 @@ describe('useGitHubPrDetails target isolation', () => {
 
     expect(diffResult?.state).toBe('ready');
     expect(diffResult?.files.map((file) => file.path)).toEqual(['src/app.ts']);
+  });
+
+  it('settles to an error instead of spinning infinitely in an E2EE workspace when repo is unlinked and not public', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function Probe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'ws-e2ee-pr',
+        sessionId: 'session-1',
+        repoFullName: 'private-org/unlinked-repo',
+        prNumber: 9,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    const store = createStore();
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'ws-e2ee-pr',
+      workspaceSlug: 'e2ee-pr',
+      descriptor: {
+        workspaceId: 'ws-e2ee-pr',
+        contentMode: 'e2ee',
+        activation: 'control-only',
+        contentModeVersion: 1,
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+      },
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(Provider, { store }, createElement(Probe))
+          )
+        );
+      });
+      for (let i = 0; i < 20 && latest?.state !== 'error'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(latest?.state).toBe('error');
+      expect(latest?.error).toBeInstanceOf(Error);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('does not send an anonymous GitHub probe or flash an error while workspace admission is pending', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function Probe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'ws-pending-admission',
+        sessionId: 'session-1',
+        repoFullName: 'private-org/secret-repo',
+        prNumber: 12,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    const store = createStore();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(Provider, { store }, createElement(Probe))
+          )
+        );
+      });
+      for (let i = 0; i < 10; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(latest?.error).toBeNull();
+      expect(latest?.state).not.toBe('error');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

@@ -55,6 +55,19 @@ export function isIOSRuntimeEnvironment(): boolean {
   return IOS_PLATFORM_PATTERN.test(userAgent) || (platform === 'MacIntel' && maxTouchPoints > 1);
 }
 
+export function isAndroidRuntimeEnvironment(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+
+  const cap = (window as unknown as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  const capPlatform = cap?.getPlatform?.();
+  if (capPlatform === 'android') return true;
+  if (capPlatform === 'ios') return false;
+
+  return ANDROID_PLATFORM_PATTERN.test(window.navigator.userAgent);
+}
+
 export function isNativeIOSAppShell(): boolean {
   return isNativeAppShell() && isIOSRuntimeEnvironment();
 }

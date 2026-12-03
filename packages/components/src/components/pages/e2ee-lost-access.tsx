@@ -144,7 +144,13 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
             {t(owner ? 'e2ee.lostAccess.owner.title' : 'e2ee.lostAccess.member.title')}
           </h4>
           <p {...stylex.props(styles.lead)}>
-            {t(owner ? 'e2ee.lostAccess.owner.help' : 'e2ee.lostAccess.member.help')}
+            {t(
+              owner
+                ? 'e2ee.lostAccess.owner.help'
+                : props.removal?.canLeave
+                  ? 'e2ee.lostAccess.member.help'
+                  : 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+            )}
           </p>
         </>
       )}
@@ -158,7 +164,7 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
           <Button variant="secondary" onClick={props.onBackToWorkspaces}>
             {t('e2ee.lostAccess.back')}
           </Button>
-          {owner !== undefined && props.removal && (
+          {owner !== undefined && props.removal && (owner || props.removal.canLeave) && (
             <Button
               variant="secondary"
               tone="destructive"
@@ -355,17 +361,20 @@ function RemovalConfirm({
         </p>
       )}
       <div {...stylex.props(styles.actions)}>
-        {phase.kind === 'refused' && phase.reason === 'not-owner' && kind === 'delete' && (
-          <Button
-            variant="link"
-            onClick={() => {
-              setPhase({ kind: 'idle' });
-              onLeaveInstead();
-            }}
-          >
-            {t('e2ee.lostAccess.leave')}
-          </Button>
-        )}
+        {phase.kind === 'refused' &&
+          phase.reason === 'not-owner' &&
+          kind === 'delete' &&
+          removal.canLeave && (
+            <Button
+              variant="link"
+              onClick={() => {
+                setPhase({ kind: 'idle' });
+                onLeaveInstead();
+              }}
+            >
+              {t('e2ee.lostAccess.leave')}
+            </Button>
+          )}
         <div {...stylex.props(styles.end)}>
           <Button variant="secondary" disabled={submitting} onClick={onCancel}>
             {t('common.cancel')}

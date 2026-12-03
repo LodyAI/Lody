@@ -13,7 +13,11 @@ import {
   scopedRecoveryVault,
   type VaultWorkspaceRestoreResult,
 } from '@lody/e2ee-client/recovery-restore';
-import { recoveryFetchEnvelope } from '@lody/e2ee-client/vault-replacement';
+import {
+  recoveryFetchEnvelope,
+  type RecoveryVaultMethodsSummary,
+  type VaultReplacementWorkspace,
+} from '@lody/e2ee-client/vault-replacement';
 import {
   Bytes,
   getCommittedEpochStagingKey,
@@ -28,6 +32,7 @@ import {
   recoveryFailure,
   recoveryRpc,
   type ClientRecoveryOptions,
+  type ClientRecoveryReplaceCreate,
   type ClientRecoveryUnlock,
 } from './recovery';
 import { clientRecoveryJournal } from './recovery-journal';
@@ -57,11 +62,8 @@ export type RecoveryWorkspaceStatus =
 export type RecoveryWorkspacePlan = {
   readonly hasVault: boolean;
   readonly replacing: boolean;
-  readonly methods?: {
-    readonly hasFile: boolean;
-    readonly hasPassword: boolean;
-    readonly hasPasskey: boolean | null;
-  };
+  readonly methods?: RecoveryVaultMethodsSummary;
+  readonly replacingMethods?: RecoveryVaultMethodsSummary;
   readonly covered: readonly {
     readonly id: string;
     readonly name: string;
@@ -158,6 +160,29 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           return group === null ? null : yield* Effect.fromResult(decodeEpochStagedGroup(group));
         }),
     });
+  const submitOriginalFor =
+    (workspaceId: string) =>
+    (
+      record: Uint8Array,
+      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
+    ) =>
+      rpc(() =>
+        options.client.action(api.e2eeWorkspaces.appendRecord, {
+          workspaceId,
+          requestId: hex(hashRecordBytes(record).toBytes()),
+          recordHex: hex(record),
+          ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
+        })
+      ).pipe(
+        Effect.map((reply) => {
+          const parsed = historyPage.safeParse(reply.historyPage);
+          return {
+            outcome: reply.status === 'committed' ? ('Committed' as const) : ('Conflict' as const),
+            record: record.slice(),
+            ...(parsed.success ? { historyPage: parsed.data } : {}),
+          };
+        })
+      );
   type Kind = 'restore' | 'setup';
   type Workspace = { id: string; name: string; genesisHash: string };
   const attempt = (
@@ -294,27 +319,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             fetchCurrentEnvelope: envelope(workspace.id, () =>
               Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
             ),
-            submitOriginal: (record, registration) =>
-              rpc(() =>
-                options.client.action(api.e2eeWorkspaces.appendRecord, {
-                  workspaceId: workspace.id,
-                  requestId: hex(hashRecordBytes(record).toBytes()),
-                  recordHex: hex(record),
-                  ...(registration
-                    ? { credentialHash: hex(registration.recoveryCredentialHash) }
-                    : {}),
-                })
-              ).pipe(
-                Effect.map((reply) => {
-                  const parsed = historyPage.safeParse(reply.historyPage);
-                  return {
-                    outcome:
-                      reply.status === 'committed' ? ('Committed' as const) : ('Conflict' as const),
-                    record: record.slice(),
-                    ...(parsed.success ? { historyPage: parsed.data } : {}),
-                  };
-                })
-              ),
+            submitOriginal: submitOriginalFor(workspace.id),
           })
         );
         return {
@@ -546,9 +551,16 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                   : { kind: 'saved' },
           });
         }
+        const [methods, replacingMethods] = yield* Effect.all([
+          state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
+          state.replacing
+            ? recovery.methods(state.replacing, { isReplacing: true, local })
+            : Effect.succeed(undefined),
+        ]);
         yield* Effect.try({ try: check, catch: recoveryFailure });
         const result: RecoveryWorkspacePlan = {
-          ...(state.current ? { methods: yield* recovery.methods(state.current) } : {}),
+          ...(methods ? { methods } : {}),
+          ...(replacingMethods ? { replacingMethods } : {}),
           hasVault: state.current !== null,
           replacing: state.replacing !== null,
           covered,
@@ -558,10 +570,126 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
         return result;
       })
     ).pipe(Effect.mapError(recoveryFailure));
+  const rawRequest = <A>(work: () => Promise<A>) =>
+    Effect.tryPromise({
+      try: async () => {
+        check();
+        const value = await work();
+        check();
+        return value;
+      },
+      catch: (error) => error,
+    });
+  const loadCoveredPinsFailClosed = () =>
+    Effect.gen(function* () {
+      const listed = yield* Effect.exit(pins.listAccountPins(options.accountId));
+      if (Exit.isFailure(listed) || listed.value.corruptWorkspaceIds.size > 0) {
+        return yield* Effect.fail({ code: 'storage' });
+      }
+      const readyPins = new Map(listed.value.ready.map((pin) => [pin.offer.workspaceId, pin]));
+      const visible = yield* workspaceList();
+      return visible
+        .filter((workspace) => readyPins.has(workspace.id))
+        .map((workspace) => ({ workspace, pin: readyPins.get(workspace.id)! }));
+    });
+  const preflightReplacement = () =>
+    Effect.gen(function* () {
+      if (!options.commands.revokeOtherRecoveryDevices || !options.commands.abandonRecovery) {
+        return yield* Effect.fail({ code: 'disabled' });
+      }
+      yield* loadCoveredPinsFailClosed();
+    }).pipe(Effect.mapError(recoveryFailure));
+  const openReplacementWorkspaces = (
+    vault: RecoveryVault,
+    local: RecoveryVaultLocalStore['Service']
+  ): Effect.Effect<readonly VaultReplacementWorkspace[], unknown> =>
+    Effect.gen(function* () {
+      const revokeOther = options.commands.revokeOtherRecoveryDevices;
+      if (!revokeOther) return yield* Effect.fail({ code: 'disabled' });
+      const covered = yield* loadCoveredPinsFailClosed();
+      return covered.map(({ workspace, pin }): VaultReplacementWorkspace => {
+        const ports = {
+          vault,
+          local,
+          fetchCurrentEnvelope: envelope(workspace.id, () =>
+            Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
+          ),
+          submitOriginal: submitOriginalFor(workspace.id),
+        };
+        return {
+          name: workspace.name,
+          setup: () =>
+            rawRequest(() => options.commands.setup(workspace.id, ports)).pipe(
+              Effect.map((result) => ({
+                outcome: result.outcome,
+                status: { recoverable: result.recoverable },
+              }))
+            ),
+          revokeOtherRecoveryDevices: (req) =>
+            rawRequest(() =>
+              revokeOther(workspace.id, {
+                ...ports,
+                ...(req?.compromised !== undefined ? { compromised: req.compromised } : {}),
+              })
+            ),
+        };
+      });
+    });
+  const openAbandonWorkspaces = (
+    vaultId: string,
+    local: RecoveryVaultLocalStore['Service']
+  ): Effect.Effect<
+    readonly {
+      readonly name: string;
+      readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+    }[],
+    unknown
+  > =>
+    Effect.gen(function* () {
+      const abandon = options.commands.abandonRecovery;
+      if (!abandon) return yield* Effect.fail({ code: 'disabled' });
+      const covered = yield* loadCoveredPinsFailClosed();
+      return covered.map(({ workspace }) => ({
+        name: workspace.name,
+        revokeOwnRecoveryDevice: () =>
+          rawRequest(() =>
+            abandon(workspace.id, {
+              vaultId,
+              local,
+              submitOriginal: submitOriginalFor(workspace.id),
+            })
+          ),
+      }));
+    });
   return {
     ...recovery,
     listWorkspaces: () => workspaceList(),
     plan,
+    beginReplacement: (saveAndRead: (file: Uint8Array) => Promise<Uint8Array>) =>
+      preflightReplacement().pipe(Effect.andThen(recovery.beginReplacement(saveAndRead))),
+    replaceVault: (input: {
+      readonly create: ClientRecoveryReplaceCreate;
+      readonly compromised: boolean;
+    }) =>
+      preflightReplacement().pipe(
+        Effect.andThen(
+          recovery.replace({
+            create: input.create,
+            compromised: input.compromised,
+            openWorkspaces: openReplacementWorkspaces,
+          })
+        )
+      ),
+    continueReplacement: (input: {
+      readonly unlock: ClientRecoveryUnlock;
+      readonly compromised: boolean;
+    }) =>
+      recovery.continueReplacement({
+        unlock: input.unlock,
+        compromised: input.compromised,
+        openWorkspaces: openReplacementWorkspaces,
+      }),
+    abandonReplacement: () => recovery.abandonReplacement({ openAbandonWorkspaces }),
     /** Open the vault and report only its non-secret identity and live workspace count. */
     inspect: (unlock: ClientRecoveryUnlock) =>
       recovery.withVault(unlock, false, (vault) =>

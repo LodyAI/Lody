@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { useRef } from 'react';
+import { useContext, useRef } from 'react';
 import type React from 'react';
 import { Hand } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -11,6 +11,7 @@ import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atom
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
+import { TodayMobileContext, todayOutline } from './outline.stylex';
 import {
   todaySessionDisplay,
   type TodaySessionDisplay,
@@ -171,6 +172,51 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   memberSelected: { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
+  memberMobile: { marginTop: 2 },
+  mobileMention: {
+    display: 'inline',
+    boxDecorationBreak: 'clone',
+    WebkitBoxDecorationBreak: 'clone',
+    paddingInline: 4,
+    paddingBlock: 0,
+    borderRadius: radius.mini,
+    backgroundColor: `color-mix(in srgb, ${colors.accent} 10%, transparent)`,
+    color: colors.accent,
+    cursor: 'pointer',
+    userSelect: 'none',
+    WebkitTouchCallout: 'none',
+    WebkitTapHighlightColor: 'transparent',
+  },
+  mobileGapStart: { marginInlineStart: 2 },
+  mobileGapEnd: { marginInlineEnd: 2 },
+  mobileMentionDone: {
+    backgroundColor: colors.hoverFill,
+    color: colors.tertiaryLabel,
+  },
+  mobileMentionSelected: {
+    backgroundColor: `color-mix(in srgb, ${colors.accent} 26%, transparent)`,
+  },
+  mobileLead: { whiteSpace: 'nowrap' },
+  mobileGlyph: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 13,
+    height: todayOutline.mobileLineHeight,
+    verticalAlign: 'top',
+    marginInlineEnd: 4,
+  },
+  mobileCountdown: {
+    fontSize: 12,
+    fontWeight: 600,
+    marginInlineEnd: 4,
+    color: colors.accent,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  mobileTitleDone: {
+    textDecorationLine: 'line-through',
+    textDecorationColor: 'currentColor',
+  },
 });
 
 /**
@@ -179,6 +225,24 @@ const styles = stylex.create({
  * Static on purpose: motion inside running text is noise (the sidebar keeps
  * its animated working mark).
  */
+export function TodayStatusGlyph(props: { status: TodaySessionState }) {
+  return <StatusGlyph status={props.status} />;
+}
+
+export function todayStatusLabel(
+  t: (key: string, fallback: string) => string,
+  status: TodaySessionState
+): string {
+  return {
+    waiting: t('today.status.waiting', 'Waiting for you'),
+    running: t('today.status.running', 'Running'),
+    later: t('today.status.later', 'Later'),
+    done: t('today.status.done', 'Done'),
+    unread: t('today.status.unread', 'Unread'),
+    idle: t('today.status.idle', 'Idle'),
+  }[status];
+}
+
 function StatusGlyph(props: { status: TodaySessionState }) {
   const { status } = props;
   const style = stylex.props(styles.mark, status === 'done' && styles.markDone);
@@ -292,13 +356,18 @@ export function TodayMention(props: {
 function TodayMemberMention(props: { userId: string; selected: boolean }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
   const member = useTodayMembers().get(props.userId);
   const name = member?.name ?? t('today.memberUnknown', 'Unknown member');
   return (
     <button
       type="button"
       tabIndex={-1}
-      {...stylex.props(styles.member, props.selected && styles.memberSelected)}
+      {...stylex.props(
+        styles.member,
+        mobile && styles.memberMobile,
+        props.selected && styles.memberSelected
+      )}
       data-today-mention=""
       data-today-member={props.userId}
       contentEditable={false}
@@ -338,6 +407,7 @@ function TodaySessionMention(props: {
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
   const sessionId = props.sessionId as SessionId;
   const display = useTodaySessionDisplay(sessionId);
   const pressedStatus = useRef(false);
@@ -369,14 +439,59 @@ function TodaySessionMention(props: {
     );
   }
   const title = display.title || t('today.untitledSession', 'Untitled session');
-  const statusLabel = {
-    waiting: t('today.status.waiting', 'Waiting for you'),
-    running: t('today.status.running', 'Running'),
-    later: t('today.status.later', 'Later'),
-    done: t('today.status.done', 'Done'),
-    unread: t('today.status.unread', 'Unread'),
-    idle: t('today.status.idle', 'Idle'),
-  }[display.status];
+  const statusLabel = todayStatusLabel(t, display.status);
+  if (mobile) {
+    const [first = '', ...rest] = Array.from(title);
+    const done = display.status === 'done';
+    return (
+      <span
+        role="button"
+        tabIndex={-1}
+        {...stylex.props(
+          styles.mobileMention,
+          props.gaps.before && styles.mobileGapStart,
+          props.gaps.after && styles.mobileGapEnd,
+          done && styles.mobileMentionDone,
+          props.selected && styles.mobileMentionSelected
+        )}
+        data-today-mention=""
+        data-today-session={sessionId}
+        data-today-status={display.status}
+        contentEditable={false}
+        aria-label={t('today.mentionLabel', 'Session: {{title}}, {{status}}', {
+          title,
+          status: statusLabel,
+        })}
+        onPointerDown={(event) => {
+          event.stopPropagation();
+        }}
+        onClick={(event) => {
+          event.stopPropagation();
+          const inEditor = event.currentTarget.closest('[contenteditable="true"]') !== null;
+          if (controller?.onSessionMentionTap) {
+            controller.onSessionMentionTap(
+              sessionId,
+              event.currentTarget,
+              inEditor ? 'edit' : 'browse'
+            );
+          } else {
+            controller?.onOpenSession?.(sessionId, event);
+          }
+        }}
+      >
+        <span {...stylex.props(styles.mobileLead)}>
+          <span {...stylex.props(styles.mobileGlyph)}>
+            <StatusGlyph status={display.status} />
+          </span>
+          {display.snoozeCountdown ? (
+            <span {...stylex.props(styles.mobileCountdown)}>{display.snoozeCountdown}</span>
+          ) : null}
+          <span {...stylex.props(done && styles.mobileTitleDone)}>{first}</span>
+        </span>
+        <span {...stylex.props(done && styles.mobileTitleDone)}>{rest.join('')}</span>
+      </span>
+    );
+  }
   return (
     <span
       {...stylex.props(

@@ -62,7 +62,6 @@ async function deleteQuotaSession(connection: ClientSideConnection, sessionId: s
     .finally(() => clearTimeout(timer));
 }
 
-/** One external ACP read; its caller owns the process, deadline and scratch directory. */
 export function createAntigravityQuotaReader() {
   let sessionId: string | undefined;
   let advertised: { sessionId: string; names: string[] } | undefined;
@@ -127,7 +126,6 @@ export function createAntigravityQuotaReader() {
   };
 }
 
-/** agy print mode handles this command without starting a model turn. */
 export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
   const bucket = z.object({
     id: z.string().min(1).max(160),
@@ -172,7 +170,6 @@ export function isAntigravityBuiltinAgent(agent: { cliType: string; agentType: s
   return agent.cliType === 'builtin' && agent.agentType === 'antigravity';
 }
 
-/** Lody owns these query readers even when the official runtime advertises no Core extension. */
 export function getAntigravityQuotaCapability(agent?: {
   cliType: string;
   agentType: string;

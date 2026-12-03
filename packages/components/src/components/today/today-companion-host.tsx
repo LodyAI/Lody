@@ -1,7 +1,6 @@
 import { useAtomValue, useStore } from 'jotai';
 import { useEffect, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { getIpcServices } from '@/lib/electron-ipc-client';
@@ -31,7 +30,6 @@ export function TodayCompanionHost() {
       const runtime = store.get(activeWorkspaceRuntimeAtom);
       if (
         !target ||
-        !store.get(todayFeatureEnabledAtom) ||
         !runtime ||
         runtime.workspaceSlug !== target.workspace ||
         runtime.workspaceId !== store.get(currentWorkspaceIdAtom)
@@ -43,8 +41,7 @@ export function TodayCompanionHost() {
       const stillBound = () =>
         active &&
         runtime === store.get(activeWorkspaceRuntimeAtom) &&
-        runtime.workspaceId === store.get(currentWorkspaceIdAtom) &&
-        store.get(todayFeatureEnabledAtom);
+        runtime.workspaceId === store.get(currentWorkspaceIdAtom);
       void (async () => {
         const name = await app.prepareTodayCompanion(target);
         if (!name || !stillBound()) return;
@@ -96,8 +93,7 @@ export function TodayCompanionHost() {
 function BoundTodayCompanion({ companion }: { companion: Companion }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const enabled = useAtomValue(todayFeatureEnabledAtom);
-  const valid = enabled && runtime === companion.runtime && workspaceId === runtime.workspaceId;
+  const valid = runtime === companion.runtime && workspaceId === runtime.workspaceId;
 
   useEffect(() => {
     if (!valid) companion.window.close();

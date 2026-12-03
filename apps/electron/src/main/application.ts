@@ -178,7 +178,6 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         },
         {
           id: 'today.toggleWindow',
-          enabled: false,
           handler: () => {
             toggleTodayWindow()
           }

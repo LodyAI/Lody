@@ -35,14 +35,12 @@ import {
   SorbetCredentialsResultSchema,
   SorbetHostSettingsResultSchema,
   SorbetProvidersResultSchema,
+  SorbetRemoteControlOperationSchema,
+  SorbetRemoteControlResultSchema,
 } from '@lody/shared/local-machine-rpc';
-import { createRpcSecretRecipient } from '@lody/loro-streams-rpc';
-import type {
-  PreviewControlOperation,
-  SessionHistoryPublication,
-  SessionHistorySubscription,
-} from '@lody/shared';
-import { mintPreviewControlProof, mintSessionHistoryReadProof } from '@/lib/preview-control-api';
+import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
+import type { PreviewControlOperation } from '@lody/shared';
+import { mintPreviewControlProof } from '@/lib/preview-control-api';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
 import type { RemoteAutomationOperation, RemoteAutomationResult } from '@lody/shared/automations';
 import type { LocalFilePreviewResource } from '@lody/shared/local-file-preview';
@@ -59,6 +57,7 @@ import {
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
@@ -74,11 +73,9 @@ import {
   IosSimulatorResponseSchema,
   type IosSimulatorCommand,
   type IosSimulatorResponse,
-  machineSupportsSessionHistoryProtocol,
   SessionHistoryReadQuerySchema,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
-  sessionHistoryWriteIntentDigest,
   type MachineProtocolCapabilities,
   type AgentConfigId,
   type CodeCollabRole,
@@ -324,11 +321,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
 
   const requireSessionHistoryCapability = async (machineId: MachineId): Promise<void> => {
     await deps.waitForContentAdmission?.();
-    const machine = { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) };
-    if (deps.protectedContent) return requireEncryptedRoostOwner(machine);
-    if (!machineSupportsSessionHistoryProtocol(machine)) {
-      throw new Error('This machine does not support Roost session history. Update the machine.');
+    if (!deps.protectedContent) {
+      throw new Error('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
     }
+    const machine = { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) };
+    requireEncryptedRoostOwner(machine);
   };
 
   const requestSessionHistoryRead = async (
@@ -338,72 +335,19 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     options?: { timeoutMs?: number }
   ): Promise<SessionHistoryReadResponse> => {
     await requireSessionHistoryCapability(machineId);
-    if (deps.protectedContent) {
-      if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
-      const response = await deps.requestEncryptedFeature({
-        method: 'session/history-read',
-        machineId,
-        workspaceId,
-        params: { sessionId, query: SessionHistoryReadQuerySchema.parse(query) },
-        timeoutMs: options?.timeoutMs ?? 30_000,
-      });
-      if (!response.ok) throw new Error(response.code ?? 'session_history_read_denied');
-      const read = SessionHistoryReadResponseSchema.parse(response.result);
-      if (read.sessionId !== sessionId) throw new Error('e2ee_rpc_request_binding');
-      if (!read.success) throw new RoostHistoryError('read', read.error ?? '', read.retryReason);
-      return read as SessionHistoryReadResponse;
-    }
-    const plane = await resolveMachineTargetPlane(machineId);
-    if (plane === 'local') {
-      throw new Error('Local Roost history must use the local session control bridge.');
-    }
-    const readProof = await mintSessionHistoryReadProof(
-      { workspaceId, machineId, sessionId },
-      deps.getSessionToken?.() ?? null
-    );
-    const response = await (
-      await getMachineRpcClient(machineId)
-    ).requestSessionHistoryRead({
-      sessionId,
-      query,
-      readProof,
+    if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
+    const response = await deps.requestEncryptedFeature({
+      method: 'session/history-read',
+      machineId,
+      workspaceId,
+      params: { sessionId, query: SessionHistoryReadQuerySchema.parse(query) },
       timeoutMs: options?.timeoutMs ?? 30_000,
     });
-    if (!response) throw new Error('Roost session history read request timed out.');
-    return response;
-  };
-
-  const subscribeSessionHistory = async (
-    machineId: MachineId,
-    sessionId: SessionId,
-    subscription: Extract<SessionHistorySubscription, { action: 'open' }>,
-    onPublication: (publication: SessionHistoryPublication) => void,
-    signal: AbortSignal
-  ): Promise<void> => {
-    if (deps.protectedContent) throw new Error('e2ee_history_backend_unavailable');
-    await requireSessionHistoryCapability(machineId);
-    if ((await resolveMachineTargetPlane(machineId)) !== 'cloud')
-      throw new Error('Local Roost history must use the local session control bridge.');
-    signal.throwIfAborted();
-    const readProof = await mintSessionHistoryReadProof(
-      { workspaceId, machineId, sessionId },
-      deps.getSessionToken?.() ?? null
-    );
-    signal.throwIfAborted();
-    const response = await (
-      await getMachineRpcClient(machineId)
-    ).requestSessionHistorySubscription({
-      sessionId,
-      subscription,
-      readProof,
-      onPublication,
-      signal,
-    });
-    if (signal.aborted) return;
-    if (!response || response.event !== 'closed' || response.error)
-      throw new Error(
-        response?.event === 'closed' ? response.error : 'History subscription unavailable'
-      );
+    if (!response.ok) throw new Error(response.code ?? 'session_history_read_denied');
+    const read = SessionHistoryReadResponseSchema.parse(response.result);
+    if (read.sessionId !== sessionId) throw new Error('e2ee_rpc_request_binding');
+    if (!read.success) throw new RoostHistoryError('read', read.error ?? '', read.retryReason);
+    return read as SessionHistoryReadResponse;
   };
 
   const requestSessionHistoryWrite = async (
@@ -416,66 +360,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     options?: { timeoutMs?: number }
   ): Promise<SessionHistoryWriteResponse> => {
     await requireSessionHistoryCapability(machineId);
-    if (deps.protectedContent) {
-      const { sessionId, operation, payload } = args;
-      const entry = payload.entry;
-      if (
-        !deps.requestEncryptedFeature ||
-        (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch') ||
-        !entry ||
-        typeof entry !== 'object' ||
-        !('id' in entry) ||
-        typeof entry.id !== 'string' ||
-        !('e2eeIntent' in entry) ||
-        !entry.e2eeIntent
-      )
-        throw new Error('e2ee_history_write_unavailable');
-      const requestId = uuidv5(
-        JSON.stringify([workspaceId, machineId, sessionId, operation, entry.id]),
-        uuidv5.URL
-      ).replaceAll('-', '');
-      const response = await deps.requestEncryptedFeature(
-        {
-          method: 'session/history-write',
-          workspaceId,
-          machineId,
-          params: { sessionId, operation, payload: { entry: { ...entry } } },
-          timeoutMs: options?.timeoutMs ?? 30_000,
-        },
-        { requestId }
-      );
-      if (!response.ok) throw new Error(response.code ?? response.error);
-      const write = SessionHistoryWriteResponseSchema.parse(response.result);
-      if (write.sessionId !== sessionId || write.operation !== operation)
-        throw new Error('e2ee_rpc_request_binding');
-      if (!write.success) throw new RoostHistoryError('write', write.error ?? '');
-      return write as SessionHistoryWriteResponse;
-    }
-    const plane = await resolveMachineTargetPlane(machineId);
-    if (plane === 'local') {
-      throw new Error('Local Roost history must use the local session control bridge.');
-    }
-    const requestId = crypto.randomUUID();
-    const intentDigest = await sessionHistoryWriteIntentDigest(
-      requestId,
-      args.operation,
-      args.payload
+    const { sessionId, operation, payload } = args;
+    const entry = payload.entry;
+    if (
+      !deps.requestEncryptedFeature ||
+      (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch') ||
+      !entry ||
+      typeof entry !== 'object' ||
+      !('id' in entry) ||
+      typeof entry.id !== 'string' ||
+      !('e2eeIntent' in entry) ||
+      !entry.e2eeIntent
+    )
+      throw new Error('e2ee_history_write_unavailable');
+    const requestId = uuidv5(
+      JSON.stringify([workspaceId, machineId, sessionId, operation, entry.id]),
+      uuidv5.URL
+    ).replaceAll('-', '');
+    const response = await deps.requestEncryptedFeature(
+      {
+        method: 'session/history-write',
+        workspaceId,
+        machineId,
+        params: { sessionId, operation, payload: { entry: { ...entry } } },
+        timeoutMs: options?.timeoutMs ?? 30_000,
+      },
+      { requestId }
     );
-    const writeProof = await mintSessionHistoryReadProof(
-      { workspaceId, machineId, sessionId: args.sessionId, requestId, intentDigest },
-      deps.getSessionToken?.() ?? null,
-      true
-    );
-    const response = await (
-      await getMachineRpcClient(machineId)
-    ).requestSessionHistoryWrite({
-      ...args,
-      writeProof,
-      requestId,
-      timeoutMs: options?.timeoutMs ?? 30_000,
-    });
-    if (!response) throw new Error('Roost session history write request timed out.');
-    return response;
+    if (!response.ok) throw new Error(response.code ?? response.error);
+    const write = SessionHistoryWriteResponseSchema.parse(response.result);
+    if (write.sessionId !== sessionId || write.operation !== operation)
+      throw new Error('e2ee_rpc_request_binding');
+    if (!write.success) throw new RoostHistoryError('write', write.error ?? '');
+    return write as SessionHistoryWriteResponse;
   };
 
   /**
@@ -1440,6 +1357,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requesterUserId: string,
     operation: RemoteAutomationOperation
   ): Promise<RemoteAutomationResult> => {
+    if (deps.protectedContent) {
+      throw new Error('Remote automation control is not supported in encrypted workspaces.');
+    }
     if ((await resolveMachineTargetPlane(machineId)) === 'local')
       throw new Error('Remote automation control cannot target the local machine.');
     if (
@@ -2461,6 +2381,46 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     );
   };
 
+  const requestSorbetRemoteRpc = async (machineId: MachineId, operation: unknown) => {
+    const parsedOperation = SorbetRemoteControlOperationSchema.parse(operation);
+    const client = await getMachineRpcClient(machineId);
+    const requestId = crypto.randomUUID();
+    const prepared = await client.requestMachineSorbetControl({ action: 'prepare', requestId });
+    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== machineId)
+      throw new Error('Sorbet remote request could not be prepared.');
+    const responseRecipient = await createRpcSecretRecipient();
+    const context = JSON.stringify([
+      'machine/sorbet-control',
+      workspaceId,
+      machineId,
+      requestId,
+      prepared.runtimeNonce,
+    ]);
+    const operationEnvelope = await encryptRpcSecret(
+      prepared.operationPublicKey,
+      JSON.stringify(parsedOperation),
+      context
+    );
+    const executed = await client.requestMachineSorbetControl({
+      action: 'execute',
+      requestId,
+      runtimeNonce: prepared.runtimeNonce,
+      operationEnvelope,
+      responseKey: responseRecipient.publicKey,
+    });
+    if (
+      !executed ||
+      executed.action !== 'execute' ||
+      executed.machineId !== machineId ||
+      executed.requestId !== requestId
+    )
+      throw new Error('Sorbet remote operation returned an invalid response.');
+    const decoded = JSON.parse(
+      await responseRecipient.decrypt(executed.resultEnvelope, context)
+    ) as { result?: unknown };
+    return SorbetRemoteControlResultSchema.parse(decoded.result);
+  };
+
   const requestLocalSorbetCredentials = async (
     machineId: MachineId,
     request:
@@ -2478,15 +2438,33 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetCredentials
-      : 'sorbetCredentialsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetCredentialsRemote';
+    const catalogRead =
+      request.method === 'sorbet/credentials-list' && request.params.configId === undefined;
+    const credentialsVersion = catalogRead ? SORBET_CREDENTIALS_PROTOCOL_VERSION : 1;
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        SORBET_CREDENTIALS_PROTOCOL_VERSION
-      )
+        supportsSorbetRpc && !local ? SORBET_REMOTE_RPC_PROTOCOL_VERSION : credentialsVersion
+      ) ||
+      (catalogRead &&
+        !local &&
+        supportsSorbetRpc &&
+        !machineSupportsProtocolCapability(
+          { protocolCapabilities },
+          MACHINE_PROTOCOL_CAPABILITIES.sorbetCredentials,
+          credentialsVersion
+        ))
     ) {
       throw new Error('Sorbet credentials are unsupported on this machine.');
     }
@@ -2494,6 +2472,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet credentials transport unavailable.');
@@ -2537,17 +2517,26 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
-      : 'sorbetProvidersRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetProvidersRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
         // Editing an endpoint arrived later than the rest of the catalog.
-        request.method === 'sorbet/providers-update'
-          ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-          : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
+        !local && supportsSorbetRpc
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : request.method === 'sorbet/providers-update'
+            ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+            : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
@@ -2556,6 +2545,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet providers transport unavailable.');
@@ -2586,14 +2577,23 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
       throw new Error('Local Machine RPC is not available.');
     }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
-      : 'sorbetHostSettingsRemote';
+      : supportsSorbetRpc
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
+        : 'sorbetHostSettingsRemote';
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+        supportsSorbetRpc && !local
+          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
       )
     ) {
       throw new Error('Sorbet Host settings are unsupported on this machine.');
@@ -2602,6 +2602,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet Host settings transport unavailable.');
@@ -2631,7 +2633,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestSessionHistoryRead,
-    subscribeSessionHistory,
     requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,

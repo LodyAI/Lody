@@ -260,7 +260,7 @@ const styles = stylex.create({
 });
 
 export type BillingInterval = 'month' | 'year';
-export type BillingPendingAction = 'checkout' | 'portal' | null;
+export type BillingPendingAction = 'checkout' | 'portal' | 'billing_details' | null;
 
 export interface BillingOverviewData {
   billingAccountId: string | null;
@@ -300,6 +300,8 @@ export interface BillingOverviewData {
   currentPeriodEnd: number | null;
   seatCount: number;
   canManageBilling: boolean;
+  /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
+  billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: {
     monthlyAmountCents: number;
@@ -394,6 +396,8 @@ export interface BillingSettingsViewProps {
   switchIntervalPending: boolean;
   /** Opens the Stripe payment-method-only Portal. */
   onPaymentMethod?: () => void;
+  /** Opens the restricted Stripe billing-details-only Portal (`flow: "billing_details"`). */
+  onBillingDetails?: () => void;
   /** Opens the cancel-at-period-end confirmation dialog (container-owned). */
   onCancelSubscription: () => void;
   /** Undoes a scheduled cancel-at-period-end. */
@@ -562,6 +566,7 @@ export function BillingSettingsView({
   onSwitchInterval,
   switchIntervalPending,
   onPaymentMethod,
+  onBillingDetails,
   onCancelSubscription,
   onResumeSubscription,
   onRedeemCode,
@@ -714,7 +719,11 @@ export function BillingSettingsView({
   const showIntervalSwitch =
     isPaid &&
     overview.entitlementSource === 'stripe' &&
-    !overview.scheduleManaged &&
+    (!overview.scheduleManaged ||
+      (overview.billingInterval === 'month' &&
+        overview.autoRenewAfterGift &&
+        giftEnd !== null &&
+        !hasGiftTimeline)) &&
     overview.offerKey !== 'founder_monthly_500_forever' &&
     canManage &&
     !overview.cancelAtPeriodEnd &&
@@ -1335,29 +1344,57 @@ export function BillingSettingsView({
       {canManage &&
       overview.billingAccountId &&
       ['stripe', 'stripe_gift'].includes(overview.entitlementSource) &&
-      onPaymentMethod ? (
+      (onPaymentMethod || (overview.billingDetailsPortalSupported && onBillingDetails)) ? (
         <CompactSection>
-          <CompactRow label={t('billing.paymentMethod')}>
-            <Button
-              variant="secondary"
-              size="small"
-              onClick={onPaymentMethod}
-              disabled={
-                pendingAction !== null ||
-                cancelPending ||
-                switchIntervalPending ||
-                redeemPending ||
-                checkoutInProgress
-              }
+          {onPaymentMethod ? (
+            <CompactRow label={t('billing.paymentMethod')}>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={onPaymentMethod}
+                disabled={
+                  pendingAction !== null ||
+                  cancelPending ||
+                  switchIntervalPending ||
+                  redeemPending ||
+                  checkoutInProgress
+                }
+              >
+                {pendingAction === 'portal' ? <Spinner size="small" /> : null}
+                {t(
+                  pendingAction === 'portal'
+                    ? 'billing.paymentMethodOpening'
+                    : 'billing.changePaymentMethod'
+                )}
+              </Button>
+            </CompactRow>
+          ) : null}
+          {overview.billingDetailsPortalSupported && onBillingDetails ? (
+            <CompactRow
+              label={t('billing.billingDetails')}
+              helper={t('billing.billingDetailsHelp')}
             >
-              {pendingAction === 'portal' ? <Spinner size="small" /> : null}
-              {t(
-                pendingAction === 'portal'
-                  ? 'billing.paymentMethodOpening'
-                  : 'billing.changePaymentMethod'
-              )}
-            </Button>
-          </CompactRow>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={onBillingDetails}
+                disabled={
+                  pendingAction !== null ||
+                  cancelPending ||
+                  switchIntervalPending ||
+                  redeemPending ||
+                  checkoutInProgress
+                }
+              >
+                {pendingAction === 'billing_details' ? <Spinner size="small" /> : null}
+                {t(
+                  pendingAction === 'billing_details'
+                    ? 'billing.paymentMethodOpening'
+                    : 'billing.updateBillingDetails'
+                )}
+              </Button>
+            </CompactRow>
+          ) : null}
         </CompactSection>
       ) : null}
 

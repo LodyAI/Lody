@@ -26,11 +26,13 @@ import {
 } from 'react';
 import {
   getMachineFlockSorbetStore,
+  MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineFlockSorbetStore,
@@ -100,20 +102,26 @@ export function useHarnessMachine() {
 
 /**
  * Which channel can reach the machine's Sorbet store. A daemon publishes the
- * `Remote` capabilities only from an encrypted workspace, so their absence is
- * that workspace's shape, not an old daemon — the distinction `unsupported`
- * alone used to erase, telling a plaintext browser to update a current daemon.
+ * `Remote` capabilities describe the owner-verified encrypted path. Plain
+ * shared workspaces advertise the separate closed Sorbet RPC capability.
  */
 export type SorbetStoreAccess = 'store' | 'outdated' | 'needs-encryption';
 
 /** The wire version this store operation needs, on either channel. */
 const storeProtocolVersion = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
-  capability === 'sorbetProviders'
-    ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
-    : SORBET_CREDENTIALS_PROTOCOL_VERSION;
+  capability === 'sorbetProviders' ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION : 1;
 
 /** Whether the machine serves both store protocols over one channel. */
 function servesStore(machine: MachineViewMeta, local: boolean): boolean {
+  if (
+    !local &&
+    machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    )
+  )
+    return true;
   const over = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
     machineSupportsProtocolCapability(
       machine,
@@ -137,10 +145,23 @@ export function supportsSorbetEndpointEdit(
   machine: MachineViewMeta,
   localMachineId: MachineId | null
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
-    SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+      ))
   );
 }
 
@@ -153,10 +174,23 @@ export function supportsSorbetHostSettings(
   machine: MachineViewMeta,
   localMachineId: MachineId | null
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetHostSettings' : 'sorbetHostSettingsRemote',
-    SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetHostSettings' : 'sorbetHostSettingsRemote',
+      SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetHostSettings',
+        SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+      ))
   );
 }
 
@@ -302,6 +336,46 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
 
   useEffect(() => {
+    let active = true;
+    const local = machineId === localMachineId;
+    const supportsCatalog =
+      !!machine &&
+      (machineSupportsProtocolCapability(
+        machine,
+        local ? 'sorbetCredentials' : 'sorbetCredentialsRemote',
+        SORBET_CREDENTIALS_PROTOCOL_VERSION
+      ) ||
+        (!local &&
+          machineSupportsProtocolCapability(
+            machine,
+            MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+            SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          ) &&
+          machineSupportsProtocolCapability(
+            machine,
+            'sorbetCredentials',
+            SORBET_CREDENTIALS_PROTOCOL_VERSION
+          )));
+    harness.applyAuthentication([], isLoading ? 'loading' : 'unsupported');
+    if (!runtime || !machineId || !supportsCatalog || isLoading) return;
+    harness.applyAuthentication([], 'loading');
+    void runtime
+      .requestLocalSorbetCredentials(machineId, { method: 'sorbet/credentials-list', params: {} })
+      .then((result) => {
+        if (!active) return;
+        if (result.type === 'sorbet/credentials-list' && result.authenticationMethods) {
+          harness.applyAuthentication(result.authenticationMethods, 'ready');
+        } else harness.applyAuthentication([], 'unsupported');
+      })
+      .catch(() => {
+        if (active) harness.applyAuthentication([], 'error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [runtime, machine, machineId, localMachineId, isLoading, version]);
+
+  useEffect(() => {
     const current = ++generation.current;
     // First decide what the rows can even be told, then read — in that order,
     // so a machine switch never leaves a stale list painted as current.
@@ -414,6 +488,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
       harness.applyHostSettings(null, false);
       return;
     }
+    harness.applyHostSettings(null, false);
     void (async () => {
       try {
         const result = await runtime.requestLocalSorbetHostSettings(machineId, {
@@ -478,7 +553,11 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     }
   }, [runtime, machineIdRef, configIdRef, refreshCapabilities]);
   const actions = useMemo<SorbetActions>(() => {
-    if (!runtime || !machineIdRef || !configIdRef) return noopActions;
+    if (!runtime) return noopActions;
+    if (!machineIdRef || !configIdRef) {
+      // Catalog discovery is machine-wide and must remain retryable before setup.
+      return { ...noopActions, refresh: async () => reread() };
+    }
     const machineId = machineIdRef;
     const configId = configIdRef;
     return {
@@ -570,6 +649,9 @@ const currentActions: { current: SorbetActions } = { current: noopActions };
 const currentHostSettingsUpdate: { current: (patch: SorbetHostSettingsUpdate) => Promise<void> } = {
   current: noopUpdateHostSettings,
 };
+
+/** Capture one target for a multi-step user action. */
+export const captureSorbetActions = () => currentActions.current;
 
 /** The resolved RPC actions; safe to call from any row's event handler. */
 export const sorbet: SorbetActions = {

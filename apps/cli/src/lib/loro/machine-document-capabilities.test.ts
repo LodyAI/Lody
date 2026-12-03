@@ -202,9 +202,7 @@ describe('MachineDocument ACP capabilities', () => {
             ?.limits.windows
         ).toEqual(windows);
       };
-      // Capability probing first records Lody's compatibility reader.
       await write({ version: 1, query: true });
-      // Both a new session and a resumed session report no native Core quota extension.
       for (const modelId of ['model-a', 'model-b']) {
         const session = normalizeAcpSessionCapabilities(
           {

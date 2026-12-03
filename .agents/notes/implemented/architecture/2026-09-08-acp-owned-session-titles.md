@@ -44,8 +44,8 @@ would cost later. Kimi's engine already tracks
 `SessionTitleKind = 'replaceable' | 'generated' | 'custom'`, and it has a real
 generator (`SessionTitleService`, backed by Moonshot's managed `chat_title`
 endpoint) — but the generator is reachable only from the kap-server HTTP route and
-the node SDK, and the kind is discarded at the ACP boundary in
-`packages/acp-server/src/events-map.ts`. The DeepSeek Harness pins
+the node SDK, and the kind is discarded at the ACP boundary in `events-map.ts` of the Kimi CLI's own
+`acp-server` package (an upstream path, not this repository). The DeepSeek Harness pins
 `@deepseek-ai/dsh-session-title` in its dependency closure but never mounts it in
 `createDeepSeekHarnessCordisConfig`, so the plugin is inert.
 
@@ -160,7 +160,9 @@ to the pushed title) and forever if generation failed. `prepareSessionInput` now
 stores the prompt's first non-empty line as a `draft` title when no explicit title
 is given, using the same `deriveDraftSessionTitle` rule as the composer; the
 pushed or locally generated title still replaces it. An explicit title (CLI
-`--title`, a Schedule's title) is now stored as `titleSource: 'user'`. Before, it
+`--title`, a Schedule's title, MCP `lody_session_create` `title`
+([create titles](../feature/2026-12-01-mcp-create-and-catalog-readability.md))) is now
+stored as `titleSource: 'user'`. Before, it
 had no source, so it survived Lody's isolated generator but was overwritten by the
 title Claude, Codex or Grok pushed — the caller's name held or not depending on
 the agent.

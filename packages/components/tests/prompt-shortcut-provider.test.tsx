@@ -3,7 +3,7 @@ import {
   promptShortcutDatabaseName,
 } from '../src/lib/prompt-shortcut-storage';
 import { PromptShortcutSync as ActualShortcutSync } from '../../shared/src/prompt-shortcuts/sync';
-import { getShortcutBodyStreamId } from '../../shared/src/prompt-shortcuts/access';
+import { getWorkspaceShortcutBodyStreamId } from '../../shared/src/prompt-shortcuts/access';
 import { LoroDoc } from 'loro-crdt';
 import type { LoroRepo } from 'loro-repo';
 import {
@@ -348,8 +348,8 @@ describe('PromptShortcutProvider lifecycle', () => {
     expect(container.textContent).toBe('workspace-a');
   });
 
-  it('passes independent workspace webSocketAuth that keeps refreshing after provider auth-session disposal', async () => {
-    const grantSpy = vi.fn(async (opts?: { forceRefresh?: boolean }) => ({
+  it('passes independent workspace webSocketAuth that keeps refreshing after provider auth-session disposal, forwards previousToken, and fences account switches', async () => {
+    const grantSpy = vi.fn(async (opts?: { forceRefresh?: boolean; previousToken?: string }) => ({
       token: opts?.forceRefresh ? 'ws-fresh-token' : 'ws-cached-token',
       gatewayBaseUrl: 'https://gateway.test',
     }));
@@ -360,6 +360,7 @@ describe('PromptShortcutProvider lifecycle', () => {
 
     await render();
     expect(fixture.syncOptions?.webSocketEnabled).toBe(true);
+    expect(fixture.syncOptions?.authPoolKey).toBe('workspace-a:user-a');
     const webSocketAuth = fixture.syncOptions?.webSocketAuth;
     expect(webSocketAuth).toBeTypeOf('function');
 
@@ -373,8 +374,33 @@ describe('PromptShortcutProvider lifecycle', () => {
     await expect(webSocketAuth!({ reason: 'reauth' })).resolves.toBe('ws-fresh-token');
     expect(grantSpy).toHaveBeenNthCalledWith(1, { forceRefresh: false });
     expect(grantSpy).toHaveBeenNthCalledWith(2, { forceRefresh: false });
-    expect(grantSpy).toHaveBeenNthCalledWith(3, { forceRefresh: true });
-    expect(grantSpy).toHaveBeenNthCalledWith(4, { forceRefresh: true });
+    expect(grantSpy).toHaveBeenNthCalledWith(3, {
+      forceRefresh: true,
+      previousToken: 'ws-cached-token',
+    });
+    expect(grantSpy).toHaveBeenNthCalledWith(4, {
+      forceRefresh: true,
+      previousToken: 'ws-fresh-token',
+    });
+
+    fixture.userId = 'user-b';
+    fixture.platform.identity.session.get = () => ({
+      status: 'authenticated',
+      user: { id: 'user-b' },
+    });
+    await render();
+    await expect(webSocketAuth!({ reason: 'reauth' })).rejects.toThrow('Shortcut identity changed');
+  });
+
+  it('uses runtime.streamsWebSocketAuth directly when provided so all workspace WS leases share one auth callback', async () => {
+    const sharedWsAuth = vi.fn(async () => 'runtime-shared-jwt');
+    fixture.runtime = {
+      streamsWebSocketEnabled: true,
+      streamsWebSocketAuth: sharedWsAuth,
+    };
+
+    await render();
+    expect(fixture.syncOptions?.webSocketAuth).toBe(sharedWsAuth);
   });
 });
 
@@ -518,11 +544,14 @@ describe('Shortcut token attempt ownership', () => {
           token: 'synthetic',
           expiresIn: 900,
           gatewayBaseUrl: 'https://gateway.test',
-          streamId: getShortcutBodyStreamId('body-a'),
+          streamId: getWorkspaceShortcutBodyStreamId('ws', 'body-a'),
         };
       },
     });
-    const lease = await sync.acquire({ kind: 'body', bodyDocId: 'body-a' }, false);
+    const lease = await sync.acquire(
+      { kind: 'workspace-body', workspaceId: 'ws', bodyDocId: 'body-a' },
+      false
+    );
     now = 900_000;
     try {
       await expect(lease.sync()).rejects.toBe(failure);

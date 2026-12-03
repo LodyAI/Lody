@@ -11,6 +11,7 @@ import {
   LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS,
   LORO_STREAMS_BUCKET_ID,
   createLoroStreamUrl,
+  createLoroStreamsWebSocketAuth,
   getLoroMetaStreamId,
   getLoroStreamsPresenceBaseUrl,
   getMachineMonitorSnapshotKey,
@@ -18,6 +19,7 @@ import {
   loroStreamsWebSocketOptions,
   parseMachineMonitorStates,
   toLodyMachineMonitorStreamUrl,
+  type LoroStreamsWebSocketOptions,
   type MachineId,
   type MachineMonitorStateMap,
   type MachineMonitorSnapshot,
@@ -28,7 +30,10 @@ import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { withTimeout } from '@/lib/loro/timeout-utils';
 
-type StreamsAuthCallback = (context?: { reason: string }) => Promise<string | undefined>;
+type StreamsAuthCallback = (context?: {
+  reason: string;
+  previousToken?: string;
+}) => Promise<string | undefined>;
 type SnapshotProvider = () => Promise<MachineMonitorSnapshot>;
 
 export type CliMachineMonitorRuntimeOptions = {
@@ -42,6 +47,7 @@ export type CliMachineMonitorStreamsOptions = {
   /** Hosted shard topology from the token response; the monitor room lives on the presence host when set. */
   shardHostSuffix?: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
 };
 
 export function resolveMachineMonitorObservers(args: {
@@ -114,6 +120,7 @@ export class CliMachineMonitorRuntime {
         streamsOptions.shardHostSuffix
       ),
     });
+    // Relies on EphemeralStreamCrdt default retry.maxAttempts: Infinity for self-healing.
     this.transport = new EphemeralStreamCrdt({
       streamUrl: toLodyMachineMonitorStreamUrl(durableStreamUrl),
       auth: streamsOptions.auth,
@@ -123,7 +130,8 @@ export class CliMachineMonitorRuntime {
           process.env.LODY_LORO_STREAMS_WS_ENABLED
         ),
         streamsOptions.streamsBaseUrl,
-        this.options.workspaceId
+        this.options.workspaceId,
+        streamsOptions.webSocketAuth ?? createLoroStreamsWebSocketAuth(streamsOptions.auth)
       ),
       adaptor: EphemeralStoreAdaptor(this.store),
     });
@@ -179,7 +187,6 @@ export class CliMachineMonitorRuntime {
       const result = await transport.join({
         onStatusChange: (status) => {
           if (status === 'joined') this.reconcileObservers();
-          if (status === 'error' || status === 'disconnected') this.scheduleRejoin();
         },
       });
       if (this.stopped || this.transport !== transport) {
@@ -205,15 +212,6 @@ export class CliMachineMonitorRuntime {
       }, delayMs);
       this.joinRetryTimer.unref?.();
     }
-  }
-
-  private scheduleRejoin(): void {
-    if (this.stopped || this.joinRetryTimer) return;
-    this.joinRetryTimer = setTimeout(() => {
-      this.joinRetryTimer = null;
-      this.transport?.rejoin();
-    }, 2_000);
-    this.joinRetryTimer.unref?.();
   }
 
   private reconcileObservers(): void {

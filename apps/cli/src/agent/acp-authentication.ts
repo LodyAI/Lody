@@ -623,7 +623,12 @@ export class AcpAuthenticationManager {
         type: 'agent' as const,
       }));
       let methodId = options.methodId?.trim() || undefined;
-      if (!methodId || !advertised.some((method) => method.id === methodId)) {
+      if (methodId && !advertised.some((method) => method.id === methodId)) {
+        throw new Error(
+          'The selected authentication method is no longer available. Refresh providers and try again.'
+        );
+      }
+      if (!methodId) {
         if (advertised.length === 1) methodId = advertised[0]?.id;
         else {
           const interactionId = randomUUID();

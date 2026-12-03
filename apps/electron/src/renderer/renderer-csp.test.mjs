@@ -59,3 +59,15 @@ void test('renderer entries allow local resource and blob media without opening 
     assert.ok(!mediaSources.includes('https:'))
   }
 })
+
+void test('renderer entries frame Today embeds from exactly the YouTube and X players', () => {
+  for (const html of [rendererHtml, devbarHtml]) {
+    const frames = getDirectiveSources(html, 'frame-src')
+    assert.ok(frames.includes('https://www.youtube-nocookie.com'))
+    assert.ok(frames.includes('https://platform.twitter.com'))
+    assert.ok(!frames.some((source) => /^https:(\/\/\*)?$/.test(source)))
+    for (const directive of ['script-src', 'connect-src', 'img-src']) {
+      assert.ok(!getDirectiveSources(html, directive).includes('https://platform.twitter.com'))
+    }
+  }
+})

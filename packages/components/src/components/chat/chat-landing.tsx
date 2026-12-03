@@ -7,6 +7,7 @@ import { text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
+import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -19,6 +20,7 @@ import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
+import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   Suspense,
@@ -118,6 +120,8 @@ import {
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
+import { useOpenToday } from '@/components/today/use-open-today';
+import { appendSessionToToday } from '@/lib/today/append-session-to-today';
 import { docMetaCacheReadyAtom, sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
 import {
@@ -547,6 +551,10 @@ import { SessionUsagePopover } from '@/components/sessions/session-usage-popover
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
 import { MachinePairingDialog } from './machine-pairing-dialog';
 import {
+  E2eeRemoteMachinePairingDialog,
+  hasE2eeRemoteMachinePairing,
+} from '@/components/pages/e2ee-remote-machine-pairing';
+import {
   DATE_BUCKET_THIS_MONTH,
   DATE_BUCKET_THIS_WEEK,
   DATE_BUCKET_TODAY,
@@ -722,6 +730,9 @@ export type ChatLandingEmbedding = {
   submitLabel?: string;
   /** Dismisses the host; the dialog layout shows Cancel only when given. */
   onCancel?: () => void;
+  title?: string;
+  accessory?: ReactNode;
+  onPresented?: () => void;
 };
 
 /** Everything an embedded landing does differently, derived in one place. */
@@ -916,6 +927,7 @@ function WorkspaceChatLanding({
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
   const { state: localCliState } = useElectronCliDaemon();
@@ -938,10 +950,11 @@ function WorkspaceChatLanding({
   /** An encrypted workspace's read role cannot seal a pin either; elsewhere pins are preferences. */
   const statusViewPreferable = runtime?.contentMode === 'e2ee' ? statusViewWritable : true;
   const viewportIsMobile = useIsMobile();
-  // An embedded landing is a desktop surface (Today has no mobile layout in v1).
   const isMobile = viewportIsMobile && !isEmbedded;
+  const embeddedMobile = isEmbedded && viewportIsMobile;
+  const openToday = useOpenToday();
   const mobileKeyboardAction = useAtomValue(mobileKeyboardActionAtom);
-  const usesMobileKeyboardAction = isMobile || isNativeAppShell();
+  const usesMobileKeyboardAction = isMobile || embeddedMobile || isNativeAppShell();
   const hidesBillingUi = usesMobileKeyboardAction;
   const promptEnterKeyHint = resolveMobileKeyboardEnterKeyHint(
     mobileKeyboardAction,
@@ -957,6 +970,7 @@ function WorkspaceChatLanding({
   const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
   const authToken = useAtomValue(authTokenAtom);
   const [machinePairingDialogOpen, setMachinePairingDialogOpen] = useState(false);
+  const [e2eeMachinePairingDialogOpen, setE2eeMachinePairingDialogOpen] = useState(false);
   const [machinePairingCreating, setMachinePairingCreating] = useState(false);
   const [machinePairingCreateError, setMachinePairingCreateError] = useState<string | null>(null);
   const [machinePairing, setMachinePairing] = useState<{
@@ -969,7 +983,7 @@ function WorkspaceChatLanding({
   const machinePairingSelectedRef = useRef<string | null>(null);
   const observedMachinePairing = useCloudQuery(
     cloudOperations.machinePairing.getRequest,
-    machinePairing ? { requestId: machinePairing.requestId } : 'skip'
+    !isE2eeWorkspace && machinePairing ? { requestId: machinePairing.requestId } : 'skip'
   );
   const cancelMachinePairingRequest = useCloudMutation(
     cloudOperations.machinePairing.cancelRequest
@@ -992,6 +1006,8 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
+  const e2eeRemoteMachinePairingRuntime =
+    isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
@@ -1584,6 +1600,7 @@ function WorkspaceChatLanding({
   });
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
+  const firePaywallShownOnce = useFireOncePerKey();
   const previousContextTypeRef = useRef(contextType);
   const preSelectionAppliedRef = useRef<string | null>(null);
   const previousPreSelectionKeyRef = useRef<string | null>(null);
@@ -1890,6 +1907,18 @@ function WorkspaceChatLanding({
     },
     [numberFormatter, prompt, setSessionState, t]
   );
+
+  useEffect(() => {
+    if (!embeddedMobile) return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLTextAreaElement ||
+      active?.closest('[contenteditable]:not([contenteditable="false"])')
+    ) {
+      promptTextareaRef.current?.focus({ preventScroll: true });
+    }
+    embeddingRef.current?.onPresented?.();
+  }, [embeddedMobile, embeddingRef]);
 
   // Auto-focus textarea on mount (desktop only)
   const mobileKeyboardRef = useRef(usesMobileKeyboardAction);
@@ -2570,7 +2599,12 @@ function WorkspaceChatLanding({
     handleMachineChange(projectGroupPinnedMachineId as MachineId);
   }, [handleMachineChange, machines, projectGroupPinnedMachineId, selectedMachineId]);
 
+  useEffect(() => {
+    setE2eeMachinePairingDialogOpen(false);
+  }, [workspaceId, isE2eeWorkspace]);
+
   const createNewMachinePairing = useCallback(async () => {
+    if (isE2eeWorkspace) return;
     setMachinePairingDialogOpen(true);
     setMachinePairingCreating(true);
     setMachinePairingCreateError(null);
@@ -2593,9 +2627,15 @@ function WorkspaceChatLanding({
       ...buildDaemonInstallCommands({ auth: result.value.token }),
       expiresAt: result.value.request.expiresAt,
     });
-  }, [authToken, workspaceId]);
+  }, [authToken, isE2eeWorkspace, workspaceId]);
 
   const handleAddMachine = useCallback(() => {
+    if (isE2eeWorkspace) {
+      if (e2eeRemoteMachinePairingRuntime) {
+        setE2eeMachinePairingDialogOpen(true);
+      }
+      return;
+    }
     if (
       machinePairing &&
       (machinePairingStatus === 'pending' ||
@@ -2606,7 +2646,13 @@ function WorkspaceChatLanding({
       return;
     }
     void createNewMachinePairing();
-  }, [createNewMachinePairing, machinePairing, machinePairingStatus]);
+  }, [
+    createNewMachinePairing,
+    e2eeRemoteMachinePairingRuntime,
+    isE2eeWorkspace,
+    machinePairing,
+    machinePairingStatus,
+  ]);
 
   useEffect(() => {
     if (
@@ -4066,6 +4112,15 @@ function WorkspaceChatLanding({
       });
       console.error('Failed to start session', error);
       if (error instanceof SessionCreateBillingError) {
+        const wallKind =
+          error.code === 'workspace_payment_required' ? 'checkout_pending' : 'free_session_limit';
+        if (postHog && firePaywallShownOnce(`${workspaceId ?? 'unknown'}:${wallKind}`)) {
+          capturePaywallShown(
+            postHog,
+            wallKind,
+            error.code !== 'workspace_payment_required' && !hidesBillingUi
+          );
+        }
         if (error.code === 'workspace_payment_required') {
           toast.error(
             t(
@@ -4097,13 +4152,18 @@ function WorkspaceChatLanding({
               : {
                   action: {
                     label: t('sessions.freeTurnLimitUpgrade'),
-                    onClick: () => openSettings('billing'),
+                    onClick: () => {
+                      capturePaywallUpgradeClicked(postHog, 'free_session_limit');
+                      openSettings('billing');
+                    },
                   },
                 }),
           });
         }
       } else {
-        const errMsg = error instanceof Error ? error.message : String(error);
+        const errMsg =
+          formatAttachmentWorkspaceAccessError(error, t) ??
+          (error instanceof Error ? error.message : String(error));
         toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
@@ -4345,6 +4405,7 @@ function WorkspaceChatLanding({
       requestProjectEditor({
         kind: 'create',
         onCreated: (projectId) => handleDesktopProjectChange({ kind: 'group', projectId }),
+        onFolderReady: (folder) => handleDesktopProjectChange({ kind: 'local', ...folder }),
       }),
     [handleDesktopProjectChange, requestProjectEditor]
   );
@@ -4666,7 +4727,13 @@ function WorkspaceChatLanding({
           options={desktopMachineOptions}
           onChange={handleMachineChange}
           disabled={isInitialDataLoading}
-          onAddMachine={handleAddMachine}
+          onAddMachine={
+            isE2eeWorkspace
+              ? e2eeRemoteMachinePairingRuntime
+                ? handleAddMachine
+                : undefined
+              : handleAddMachine
+          }
         />
         {/* Embedded, the project label is the one that gives way first, but
             never below its icon and a few characters. */}
@@ -6826,6 +6893,11 @@ function WorkspaceChatLanding({
   });
   const sessionLimitReached =
     !sessionLimitAdmission.allowed && sessionLimitAdmission.reason === 'limit_reached';
+  useEffect(() => {
+    if (isEmbedded || !postHog || !workspaceId || !sessionLimitReached) return;
+    if (!firePaywallShownOnce(`${workspaceId}:free_session_limit`)) return;
+    capturePaywallShown(postHog, 'free_session_limit', !hidesBillingUi);
+  }, [firePaywallShownOnce, hidesBillingUi, isEmbedded, postHog, sessionLimitReached, workspaceId]);
   const sessionLimitNoticeNode = sessionLimitReached ? (
     <SessionLimitNotice
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
@@ -6833,11 +6905,7 @@ function WorkspaceChatLanding({
       })}
       actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
       onUpgrade={() => {
-        capturePostHogEvent(postHog, 'session/free_session_limit_upgrade_clicked', {
-          user_id: userId,
-          workspace_id: workspaceId,
-          entrypoint: 'chat_landing',
-        });
+        capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');
       }}
     />
@@ -7217,6 +7285,7 @@ function WorkspaceChatLanding({
             </div>
           </div>
         ) : null}
+        {embedding?.accessory}
       </div>
     ),
     composer: (
@@ -7244,7 +7313,7 @@ function WorkspaceChatLanding({
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}
-            promptId={MOBILE_NEW_CHAT_PROMPT_ID}
+            promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
             promptRef={promptTextareaRef}
             promptValue={submitting ? '' : prompt}
             onPromptChange={setPrompt}
@@ -7437,6 +7506,17 @@ function WorkspaceChatLanding({
     );
   }
 
+  const e2eeRemoteMachinePairingDialogNode =
+    isE2eeWorkspace && e2eeRemoteMachinePairingRuntime && workspaceId ? (
+      <E2eeRemoteMachinePairingDialog
+        key={workspaceId}
+        open={e2eeMachinePairingDialogOpen}
+        onOpenChange={setE2eeMachinePairingDialogOpen}
+        workspaceId={workspaceId}
+        runtime={e2eeRemoteMachinePairingRuntime}
+      />
+    ) : null;
+
   if (isMobile) {
     return (
       <>
@@ -7513,6 +7593,7 @@ function WorkspaceChatLanding({
             schedulesTab: t('schedules.title', 'Schedules'),
             newSchedule: t('schedules.new', 'New schedule'),
             recentProjectsHeading: t('chat.mobileHome.recentProjectsHeading', '最近常用'),
+            todayEntry: t('today.nav', 'Today'),
             settingsTab: t('settings.title', 'Settings'),
             projectRemoving: t('sidebar.localProjects.remove.removing', 'Removing…'),
             projectRemovalWaiting: t(
@@ -7588,47 +7669,94 @@ function WorkspaceChatLanding({
                The mobile app can't run agents itself — and the phone never
                opens the download page: both CTAs hand the command/link to the
                computer via share sheet or clipboard instead. */
-            onboarding: {
-              title: t('chat.mobileHome.onboarding.title', 'Connect a machine to start'),
-              description: t(
-                'chat.mobileHome.onboarding.description',
-                'Agents run on a computer you own — this app is mission control.'
-              ),
-              commandHeading: t(
-                'chat.mobileHome.onboarding.commandHeading',
-                'One command — macOS / Linux'
-              ),
-              command: buildDaemonInstallCommands().command,
-              commandHint: t(
-                'chat.mobileHome.onboarding.commandHint',
-                'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.'
-              ),
-              copyCommandLabel: t('chat.mobileHome.onboarding.copyCommand', 'Copy command'),
-              shareCommandLabel: t('chat.mobileHome.onboarding.shareCommand', 'Send to computer'),
-              desktopHeading: t('chat.mobileHome.onboarding.desktopHeading', 'Or on your computer'),
-              desktopHint: t(
-                'chat.mobileHome.onboarding.desktopHint',
-                'Install the desktop app and sign in — it starts the agent runtime automatically.'
-              ),
-              shareDownloadLabel: t('chat.mobileHome.onboarding.shareDownload', 'Send to computer'),
-              copyDownloadLabel: t('chat.mobileHome.onboarding.copyDownload', 'Copy download link'),
-              nextStepsHeading: t(
-                'chat.mobileHome.onboarding.nextStepsHeading',
-                'Once a machine is online'
-              ),
-              nextStepMachine: t(
-                'chat.mobileHome.onboarding.nextStepMachine',
-                'It shows up in this workspace automatically.'
-              ),
-              nextStepProject: t(
-                'chat.mobileHome.onboarding.nextStepProject',
-                'Add a project folder on it from Projects → +.'
-              ),
-              nextStepAgent: t(
-                'chat.mobileHome.onboarding.nextStepAgent',
-                'Pick an agent in Settings → Agents, then send your first task.'
-              ),
-            },
+            onboarding: isE2eeWorkspace
+              ? {
+                  title: t('e2ee.remoteMachine.title', 'Remote machine pairing'),
+                  description: t(
+                    'e2ee.remoteMachine.description',
+                    'Connect a machine to this encrypted workspace. Run the command only on the machine you intend to authorize.'
+                  ),
+                  commandHeading: t(
+                    'e2ee.remoteMachine.disclosure',
+                    'Connect a remote server or CLI machine'
+                  ),
+                  commandHint: t(
+                    'e2ee.remoteMachine.commandHelp',
+                    'Expires in 10 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
+                  ),
+                  encryptedActionLabel: e2eeRemoteMachinePairingRuntime
+                    ? t('e2ee.remoteMachine.create', 'Create connection command')
+                    : t('settings.tabs.workspaceGeneral', 'General'),
+                  nextStepsHeading: t(
+                    'chat.mobileHome.onboarding.nextStepsHeading',
+                    'Once a machine is online'
+                  ),
+                  nextStepMachine: t(
+                    'e2ee.remoteMachine.status.ready',
+                    'Paired. The machine verified approval and installed the current workspace key.'
+                  ),
+                  nextStepProject: t(
+                    'chat.mobileHome.onboarding.nextStepProject',
+                    'Add a project folder on it from Projects → +.'
+                  ),
+                  nextStepAgent: t(
+                    'chat.mobileHome.onboarding.nextStepAgent',
+                    'Pick an agent in Settings → Agents, then send your first task.'
+                  ),
+                }
+              : {
+                  title: t('chat.mobileHome.onboarding.title', 'Connect a machine to start'),
+                  description: t(
+                    'chat.mobileHome.onboarding.description',
+                    'Agents run on a computer you own — this app is mission control.'
+                  ),
+                  commandHeading: t(
+                    'chat.mobileHome.onboarding.commandHeading',
+                    'One command — macOS / Linux'
+                  ),
+                  command: buildDaemonInstallCommands().command,
+                  commandHint: t(
+                    'chat.mobileHome.onboarding.commandHint',
+                    'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.'
+                  ),
+                  copyCommandLabel: t('chat.mobileHome.onboarding.copyCommand', 'Copy command'),
+                  shareCommandLabel: t(
+                    'chat.mobileHome.onboarding.shareCommand',
+                    'Send to computer'
+                  ),
+                  desktopHeading: t(
+                    'chat.mobileHome.onboarding.desktopHeading',
+                    'Or on your computer'
+                  ),
+                  desktopHint: t(
+                    'chat.mobileHome.onboarding.desktopHint',
+                    'Install the desktop app and sign in — it starts the agent runtime automatically.'
+                  ),
+                  shareDownloadLabel: t(
+                    'chat.mobileHome.onboarding.shareDownload',
+                    'Send to computer'
+                  ),
+                  copyDownloadLabel: t(
+                    'chat.mobileHome.onboarding.copyDownload',
+                    'Copy download link'
+                  ),
+                  nextStepsHeading: t(
+                    'chat.mobileHome.onboarding.nextStepsHeading',
+                    'Once a machine is online'
+                  ),
+                  nextStepMachine: t(
+                    'chat.mobileHome.onboarding.nextStepMachine',
+                    'It shows up in this workspace automatically.'
+                  ),
+                  nextStepProject: t(
+                    'chat.mobileHome.onboarding.nextStepProject',
+                    'Add a project folder on it from Projects → +.'
+                  ),
+                  nextStepAgent: t(
+                    'chat.mobileHome.onboarding.nextStepAgent',
+                    'Pick an agent in Settings → Agents, then send your first task.'
+                  ),
+                },
           }}
           onWorkspaceMenuOpen={
             multiWorkspaceAvailable ? () => setMobileWorkspaceSheetOpen(true) : undefined
@@ -7643,8 +7771,32 @@ function WorkspaceChatLanding({
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
+          onChatAddToToday={
+            runtime && currentUser?.id
+              ? (chatId) => {
+                  const userId = currentUser.id;
+                  void appendSessionToToday({
+                    todayPages: runtime.todayPages,
+                    userId,
+                    sessionId: chatId as SessionId,
+                  })
+                    .then(() => {
+                      toast.success(t('today.mobile.addedToToday', 'Added to Today'), {
+                        action: {
+                          label: t('today.mobile.viewToday', 'View'),
+                          onClick: () => openToday({ workspaceSlug, sameWorkspace: true }),
+                        },
+                      });
+                    })
+                    .catch((error: unknown) => {
+                      toast.error(error instanceof Error ? error.message : String(error));
+                    });
+                }
+              : undefined
+          }
           onChatRestore={handleMobileChatRestore}
           onChatPermanentDelete={handleMobileChatPermanentDelete}
+          onTodayOpen={() => openToday({ workspaceSlug, sameWorkspace: true })}
           onSettingsOpen={() => {
             void navigate({
               to: '/$workspaceName/settings',
@@ -7666,6 +7818,20 @@ function WorkspaceChatLanding({
           /* The localized download URL is the payload the guide's share/copy
              actions hand to the user's computer — the phone never opens it. */
           onboardingDownloadUrl={getDownloadPageUrl(i18n.resolvedLanguage ?? i18n.language)}
+          onOnboardingConnectMachine={
+            isE2eeWorkspace
+              ? () => {
+                  if (e2eeRemoteMachinePairingRuntime) {
+                    setE2eeMachinePairingDialogOpen(true);
+                  } else {
+                    void navigate({
+                      to: '/$workspaceName/settings/workspace',
+                      params: { workspaceName: workspaceSlug },
+                    });
+                  }
+                }
+              : undefined
+          }
         />
         {multiWorkspaceAvailable ? (
           <>
@@ -7687,7 +7853,7 @@ function WorkspaceChatLanding({
               }}
               onInviteMembers={() => {
                 void navigate({
-                  to: '/$workspaceName/settings/account',
+                  to: '/$workspaceName/settings/workspace',
                   params: { workspaceName: workspaceSlug },
                 });
               }}
@@ -7725,117 +7891,131 @@ function WorkspaceChatLanding({
           onAdded={handleLocalProjectAdded}
           onLocated={handleLocalProjectAdded}
         />
+        {e2eeRemoteMachinePairingDialogNode}
       </>
     );
   }
 
   return (
     <>
-      <input
-        ref={attachmentInputRef}
-        type="file"
-        multiple
-        {...stylex.props(landingStyles.hidden)}
-        onChange={handleAttachmentInputChange}
-      />
-      <ChatLandingView
-        tone={tone}
-        isMobile={isMobile}
-        layout={isEmbedded ? 'dialog' : 'page'}
-        promptId={embeddedSurface?.promptId}
-        navRootRef={keyboardNavRef}
-        mentionSource={mentionSource}
-        availableCommands={availableCommands}
-        skillAgent={skillAgent}
-        title={title}
-        ambient={
-          <HomeDashboardHost
-            usageOptions={homeWeekUsageOptions}
-            composerAgentId={selectedConfig?.id ?? null}
-            onOpenSession={handleOpenHomeSession}
+      {embeddedMobile ? (
+        <MobileNewChatSheet
+          {...mobileNewChatSheetContentProps}
+          open
+          onOpenChange={() => embedding?.onCancel?.()}
+          labels={{ title: embedding?.title, closeAriaLabel: t('common.close', 'Close') }}
+          targetNode={embedding?.title}
+          presentation="sheet"
+        />
+      ) : (
+        <>
+          <input
+            ref={attachmentInputRef}
+            type="file"
+            multiple
+            {...stylex.props(landingStyles.hidden)}
+            onChange={handleAttachmentInputChange}
           />
-        }
-        promptValue={prompt}
-        onPromptChange={setPrompt}
-        onPromptKeyDown={handlePromptKeyDown}
-        onPromptPaste={handlePromptPaste}
-        onImageDrop={handleImageDrop}
-        promptPlaceholder={promptPlaceholder}
-        compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
-        promptEnterKeyHint={promptEnterKeyHint}
-        promptRef={promptTextareaRef}
-        pastedTextDrafts={pastedTextDrafts}
-        onPastedTextDraftsChange={setPastedTextDrafts}
-        onMentionRangesChange={handleMentionRangesChange}
-        persistedMentions={persistedMentionRanges}
-        imageItems={imageItems}
-        attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
-        onAttachmentAddClick={handleOpenAttachmentPicker}
-        onImageRemove={handleRemoveImage}
-        onImageRetry={handleRetryImage}
-        fileItems={fileItems}
-        onFileRemove={handleRemoveFile}
-        onFileRetry={handleRetryFile}
-        mcp={mcpSelection.menu}
-        topSelector={
-          isEmbedded ? (
-            topSelectorNode
-          ) : (
-            <div {...stylex.props(landingStyles.topSelector)}>{topSelectorNode}</div>
-          )
-        }
-        footerSelector={footerSelectorNode}
-        bottomBar={bottomBarNode}
-        composerNotice={composerNoticeNode}
-        composerStatusMessage={visibleComposerStatus?.message}
-        composerStatusTone={visibleComposerStatus?.tone}
-        submitDisabled={submitDisabled}
-        submissionPending={submitting}
-        onSubmit={() => {
-          void handleSubmit();
-        }}
-        submitLabel={embedding?.submitLabel ?? t('chat.send')}
-        submittingLabel={t('chat.submitting')}
-        onCancel={embedding?.onCancel}
-        cancelLabel={t('common.cancel', 'Cancel')}
-        hintType={hintType}
-        noMachineVariant={isElectron ? 'daemon-starting' : 'download-client'}
-        hintDownloadClientTitle={t('chat.cliHint.downloadClientTitle')}
-        hintDownloadClientMessage={t('chat.cliHint.downloadClient')}
-        hintDownloadClientLabel={t('chat.cliHint.downloadClientButton')}
-        hintDaemonStartingTitle={t('chat.cliHint.daemonStartingTitle')}
-        hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
-        hintReportBugLabel={t('chat.cliHint.reportBug')}
-        hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
-        hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
-        hintDiscordMessage={t(
-          'chat.cliHint.discordMessage',
-          'Have questions? Join our Discord community for help.'
-        )}
-        hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
-        onDownloadClient={handleDownloadClient}
-        onReportBug={handleReportBug}
-        onGoToAgentSettings={handleGoToAgentSettings}
-        onOpenMobileDrawer={() => openMobileDrawer(true)}
-        leftSidebarExpandSlot={
-          !isMobile && isLeftSidebarHidden ? (
-            <SidebarHistoryControls
-              onToggleSidebar={() => showNavigationSidebar()}
-              className={stylex.props(landingStyles.nonShrinking).className}
-            />
-          ) : null
-        }
-        resetKeys={[workspaceId, workspaceSlug, contextType, isMobile]}
-        errorLabels={{
-          somethingWentWrong: t('common.somethingWentWrong', 'Something went wrong'),
-          composerCrashed: t(
-            'chat.composerCrashed',
-            'The chat composer failed to render. Your draft is preserved below.'
-          ),
-          tryAgain: t('common.tryAgain', 'Try again'),
-          unavailable: t('common.unavailable', 'Unavailable'),
-        }}
-      />
+          <ChatLandingView
+            tone={tone}
+            isMobile={isMobile}
+            layout={isEmbedded ? 'dialog' : 'page'}
+            promptId={embeddedSurface?.promptId}
+            navRootRef={keyboardNavRef}
+            mentionSource={mentionSource}
+            availableCommands={availableCommands}
+            skillAgent={skillAgent}
+            title={title}
+            ambient={
+              <HomeDashboardHost
+                usageOptions={homeWeekUsageOptions}
+                composerAgentId={selectedConfig?.id ?? null}
+                onOpenSession={handleOpenHomeSession}
+              />
+            }
+            promptValue={prompt}
+            onPromptChange={setPrompt}
+            onPromptKeyDown={handlePromptKeyDown}
+            onPromptPaste={handlePromptPaste}
+            onImageDrop={handleImageDrop}
+            promptPlaceholder={promptPlaceholder}
+            compactPlaceholderName={activeAgentRole?.name ?? selectedConfig?.name ?? null}
+            promptEnterKeyHint={promptEnterKeyHint}
+            promptRef={promptTextareaRef}
+            pastedTextDrafts={pastedTextDrafts}
+            onPastedTextDraftsChange={setPastedTextDrafts}
+            onMentionRangesChange={handleMentionRangesChange}
+            persistedMentions={persistedMentionRanges}
+            imageItems={imageItems}
+            attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
+            onAttachmentAddClick={handleOpenAttachmentPicker}
+            onImageRemove={handleRemoveImage}
+            onImageRetry={handleRetryImage}
+            fileItems={fileItems}
+            onFileRemove={handleRemoveFile}
+            onFileRetry={handleRetryFile}
+            mcp={mcpSelection.menu}
+            topSelector={
+              isEmbedded ? (
+                topSelectorNode
+              ) : (
+                <div {...stylex.props(landingStyles.topSelector)}>{topSelectorNode}</div>
+              )
+            }
+            footerSelector={footerSelectorNode}
+            bottomBar={bottomBarNode}
+            composerNotice={composerNoticeNode}
+            composerStatusMessage={visibleComposerStatus?.message}
+            composerStatusTone={visibleComposerStatus?.tone}
+            submitDisabled={submitDisabled}
+            submissionPending={submitting}
+            onSubmit={() => {
+              void handleSubmit();
+            }}
+            submitLabel={embedding?.submitLabel ?? t('chat.send')}
+            submittingLabel={t('chat.submitting')}
+            onCancel={embedding?.onCancel}
+            cancelLabel={t('common.cancel', 'Cancel')}
+            hintType={hintType}
+            noMachineVariant={isElectron ? 'daemon-starting' : 'download-client'}
+            hintDownloadClientTitle={t('chat.cliHint.downloadClientTitle')}
+            hintDownloadClientMessage={t('chat.cliHint.downloadClient')}
+            hintDownloadClientLabel={t('chat.cliHint.downloadClientButton')}
+            hintDaemonStartingTitle={t('chat.cliHint.daemonStartingTitle')}
+            hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
+            hintReportBugLabel={t('chat.cliHint.reportBug')}
+            hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
+            hintDiscordMessage={t(
+              'chat.cliHint.discordMessage',
+              'Have questions? Join our Discord community for help.'
+            )}
+            hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
+            onDownloadClient={handleDownloadClient}
+            onReportBug={handleReportBug}
+            onGoToAgentSettings={handleGoToAgentSettings}
+            onOpenMobileDrawer={() => openMobileDrawer(true)}
+            leftSidebarExpandSlot={
+              !isMobile && isLeftSidebarHidden ? (
+                <SidebarHistoryControls
+                  onToggleSidebar={() => showNavigationSidebar()}
+                  className={stylex.props(landingStyles.nonShrinking).className}
+                />
+              ) : null
+            }
+            resetKeys={[workspaceId, workspaceSlug, contextType, isMobile]}
+            errorLabels={{
+              somethingWentWrong: t('common.somethingWentWrong', 'Something went wrong'),
+              composerCrashed: t(
+                'chat.composerCrashed',
+                'The chat composer failed to render. Your draft is preserved below.'
+              ),
+              tryAgain: t('common.tryAgain', 'Try again'),
+              unavailable: t('common.unavailable', 'Unavailable'),
+            }}
+          />
+        </>
+      )}
       <AddLocalProjectDialogContainer
         open={addProjectOpen}
         onOpenChange={handleAddProjectOpenChange}
@@ -7843,27 +8023,31 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      <MachinePairingDialog
-        open={machinePairingDialogOpen}
-        onOpenChange={handleMachinePairingOpenChange}
-        requestId={machinePairing?.requestId ?? null}
-        status={machinePairingStatus}
-        machineId={pairedMachineId}
-        machineName={observedMachinePairing?.machineName}
-        command={machinePairingStatus === 'pending' ? (machinePairing?.command ?? null) : null}
-        windowsCommand={
-          machinePairingStatus === 'pending' ? (machinePairing?.windowsCommand ?? null) : null
-        }
-        expiresAt={machinePairing?.expiresAt ?? null}
-        creating={machinePairingCreating}
-        createError={machinePairingCreateError}
-        onRetry={() => void createNewMachinePairing()}
-        onCancelRequest={async () => {
-          if (!machinePairing) return;
-          await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
-        }}
-        onConfigureAgents={() => openSettings('agents')}
-      />
+      {isE2eeWorkspace ? (
+        e2eeRemoteMachinePairingDialogNode
+      ) : (
+        <MachinePairingDialog
+          open={machinePairingDialogOpen}
+          onOpenChange={handleMachinePairingOpenChange}
+          requestId={machinePairing?.requestId ?? null}
+          status={machinePairingStatus}
+          machineId={pairedMachineId}
+          machineName={observedMachinePairing?.machineName}
+          command={machinePairingStatus === 'pending' ? (machinePairing?.command ?? null) : null}
+          windowsCommand={
+            machinePairingStatus === 'pending' ? (machinePairing?.windowsCommand ?? null) : null
+          }
+          expiresAt={machinePairing?.expiresAt ?? null}
+          creating={machinePairingCreating}
+          createError={machinePairingCreateError}
+          onRetry={() => void createNewMachinePairing()}
+          onCancelRequest={async () => {
+            if (!machinePairing) return;
+            await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
+          }}
+          onConfigureAgents={() => openSettings('agents')}
+        />
+      )}
       <AgentRoleEditorDialog
         editor={agentRoleEditor}
         accessibleRoles={workspaceAgentRoles}

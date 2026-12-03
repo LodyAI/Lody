@@ -1,5 +1,4 @@
 import type { SessionProjectRun } from './workspace-project';
-import type { RoostCloudHistoryBinding } from './roost-cloud-history';
 import type { SessionEntry, SessionFileDiff } from './session-data/domain';
 import type { InferInputType, InferType } from 'loro-mirror';
 import {
@@ -498,7 +497,12 @@ export type SessionExternalHistoryCursorDocState = {
 
 /** Logical changes in an owner history publication. */
 export type SessionHistoryChange =
-  | { readonly kind: 'structure'; readonly from: number; readonly to: number }
+  | {
+      readonly kind: 'structure';
+      readonly from?: number;
+      readonly to?: number;
+      readonly ids?: readonly string[];
+    }
   | { readonly kind: 'changed'; readonly ids: readonly string[] };
 
 /**
@@ -646,6 +650,11 @@ export function isScheduleImportFenced(
   return fence?.workspaceId === workspaceId && fence.activationId === activationId;
 }
 
+export type SessionPendingAcpFork = {
+  sourceAcpSessionId: ACPSessionId;
+  forkSessionTurnId: string;
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
   lastModel?: { modelId?: string; name?: string } | null;
@@ -693,9 +702,6 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   agentType: AgentType;
   /** Backend selected when this session was created. Missing means legacy Loro. */
   historyBackend?: SessionHistoryBackendKind;
-  /** The history generation and author that the owning machine published to Streams. */
-  roostCloudGeneration?: RoostCloudHistoryBinding['generation'];
-  roostCloudAuthor?: string;
   agentConfigId?: AgentConfigId;
   /**
    * Agent Role this session was created from, and the Role revision that was
@@ -710,6 +716,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   /** Schedule provenance only, a UUID of at most 50 UTF-8 bytes. */
   scheduleId?: string;
   acpSessionId?: ACPSessionId;
+  /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
+  pendingAcpFork?: SessionPendingAcpFork;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**
@@ -948,13 +956,26 @@ export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'p
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
-  'project' | 'acpSessionConfig' | 'paused' | 'userName'
+  'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author'
 > & {
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
+  author?: import('./message-author').MessageAuthor;
   acpSessionConfig?: import('./ai').ACPSessionConfig &
     Pick<import('./ai').SessionTurnInputConfig, '_lodyAutomation'>;
+};
+
+/**
+ * Fields written when saving a composer edit of a queued row. `author` is a
+ * required key so taking ownership explicitly clears any external origin rather
+ * than leaving stale Loro metadata behind.
+ */
+export type QueuedMessageEditPatch = Pick<
+  MessageQueueItem,
+  'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+> & {
+  author: import('./message-author').MessageAuthor | undefined;
 };
 
 /**

@@ -462,7 +462,6 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
-    /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; the quota probe is a normal Node process and must not inherit it. */
     delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(

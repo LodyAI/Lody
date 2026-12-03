@@ -113,6 +113,7 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1710,6 +1711,7 @@ function ProjectWindow({
   }) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1931,6 +1933,7 @@ function ProjectWindow({
                   </CompactSection>
                   <ProjectShareControl
                     row={localRow}
+                    ordinarySharing={legacyQueriesEnabled}
                     onSharedWithTeamChange={onSharedWithTeamChange}
                     onOpenMachineSettings={onOpenMachineSettings}
                   />
@@ -2706,10 +2709,12 @@ function revealProjectPath(path: string, t: TFunction) {
 
 export function ProjectShareControl({
   row,
+  ordinarySharing = true,
   onSharedWithTeamChange,
   onOpenMachineSettings,
 }: {
   readonly row: ProjectSettingsRow;
+  readonly ordinarySharing?: boolean;
   readonly onSharedWithTeamChange?: (
     row: ProjectSettingsRow,
     sharedWithTeam: boolean
@@ -2718,10 +2723,10 @@ export function ProjectShareControl({
 }) {
   const { t } = useTranslation();
   // Sharing is a cloud team surface; hide the control entirely on the local
-  // (open-source) platform instead of rendering a permanently disabled switch.
+  // (open-source) platform or encrypted workspaces (which use E2EE machine sharing).
   const teamSharingAvailable = useAppCapability('teamSharing');
 
-  if (!teamSharingAvailable) {
+  if (!teamSharingAvailable || !ordinarySharing) {
     return null;
   }
 

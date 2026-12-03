@@ -16,6 +16,7 @@ import {
   MonitorSmartphone,
   Pencil,
   RefreshCw,
+  Search,
   type LucideIcon,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -223,6 +224,7 @@ const styles = stylex.create({
 
   pathBar: { display: 'flex', alignItems: 'center', gap: space[1], minHeight: '28px' },
   pathInput: { flexGrow: 1, minWidth: 0 },
+  searchIcon: { width: '14px', height: '14px', color: colors.tertiaryLabel },
   crumbs: {
     display: 'flex',
     flexGrow: 1,
@@ -452,6 +454,9 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           selectionOnly={props.selectionOnly}
           roots={c.roots}
           current={c.current}
+          entryQuery={c.entryQuery}
+          visibleEntries={c.visibleEntries}
+          onEntryQueryChange={c.setEntryQuery}
           status={c.status}
           errorView={errorView}
           loadingMore={c.loadingMore}
@@ -459,6 +464,7 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           pathDraft={c.pathDraft}
           adding={c.adding}
           addError={c.addError}
+          homeFolderConfirmPending={c.homeFolderConfirmPending}
           creating={c.creating}
           newFolderAction={<RemoteDirectoryNewFolderAction controller={c} />}
           newFolderControl={<RemoteDirectoryNewFolderControl controller={c} />}
@@ -609,6 +615,9 @@ function BrowseStep({
   selectionOnly,
   roots,
   current,
+  entryQuery,
+  visibleEntries,
+  onEntryQueryChange,
   status,
   errorView,
   loadingMore,
@@ -616,6 +625,7 @@ function BrowseStep({
   pathDraft,
   adding,
   addError,
+  homeFolderConfirmPending,
   creating,
   newFolderAction,
   newFolderControl,
@@ -636,6 +646,9 @@ function BrowseStep({
   selectionOnly?: boolean;
   roots: LocalProjectBrowseRootsResult | null;
   current: LocalProjectBrowseDirectoryResult | null;
+  entryQuery: string;
+  visibleEntries: readonly LocalProjectBrowseDirectoryEntry[];
+  onEntryQueryChange: (query: string) => void;
   status: RemoteDirectoryBrowseStatus;
   errorView: { icon: LucideIcon; title: string; description: string } | null;
   loadingMore: boolean;
@@ -643,6 +656,7 @@ function BrowseStep({
   pathDraft: string;
   adding: boolean;
   addError: string | null;
+  homeFolderConfirmPending: boolean;
   creating: boolean;
   newFolderAction: ReactNode;
   newFolderControl: ReactNode;
@@ -768,6 +782,35 @@ function BrowseStep({
         </div>
       ) : null}
 
+      {/* Filter: narrows the current folder's subfolders by name. */}
+      <Input
+        size="small"
+        enterKeyHint="go"
+        autoComplete="off"
+        spellCheck={false}
+        leading={<Search {...stylex.props(styles.searchIcon)} aria-hidden="true" />}
+        aria-label={t('localProjects.add.searchFolders', 'Search folders')}
+        placeholder={t('localProjects.add.searchFolders', 'Search folders')}
+        value={entryQuery}
+        disabled={!current}
+        onChange={(e) => onEntryQueryChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            // Opens the best match, the same as clicking its row.
+            const first = visibleEntries.find((entry) => entry.error !== 'unreadable');
+            if (entryQuery.trim() && first) {
+              e.preventDefault();
+              onEntryClick(first);
+            }
+          } else if (e.key === 'Escape' && entryQuery) {
+            // Clears the query first; a second Escape closes the dialog.
+            e.preventDefault();
+            e.stopPropagation();
+            onEntryQueryChange('');
+          }
+        }}
+      />
+
       {/* List */}
       <div {...withClassName(stylex.props(styles.directory, styles.scroll), 'scrollbar-pro')}>
         {initialLoading ? (
@@ -808,8 +851,20 @@ function BrowseStep({
               <li {...stylex.props(styles.emptyFolder)}>
                 {t('localProjects.add.emptyFolder', 'This folder has no subfolders.')}
               </li>
+            ) : visibleEntries.length === 0 ? (
+              <li {...stylex.props(styles.emptyFolder)} role="status">
+                {current.truncated
+                  ? t(
+                      'localProjects.add.noMatchingFoldersLoaded',
+                      'No loaded folders match “{{query}}”. Load more to search the rest.',
+                      { query: entryQuery.trim() }
+                    )
+                  : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
+                      query: entryQuery.trim(),
+                    })}
+              </li>
             ) : (
-              current.entries.map((entry) => (
+              visibleEntries.map((entry) => (
                 <li key={entry.absolutePath}>
                   <EntryRow entry={entry} onClick={() => onEntryClick(entry)} />
                 </li>
@@ -842,6 +897,17 @@ function BrowseStep({
       {/* Footer */}
       <div {...stylex.props(styles.footer)}>
         {newFolderControl}
+        {homeFolderConfirmPending ? (
+          <p role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
+            <AlertTriangle
+              {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)}
+            />
+            {t(
+              'localProjects.add.homeFolderWarning',
+              'This is your home folder. An agent working here can reach all of your files. Open the folder you want to work in, or press again to use the home folder anyway.'
+            )}
+          </p>
+        ) : null}
         {addError ? (
           <p {...stylex.props(styles.message, styles.messageError)}>
             <AlertTriangle {...stylex.props(styles.icon14, styles.messageMark)} />
@@ -891,9 +957,13 @@ function BrowseStep({
               ) : (
                 <FolderPlus {...stylex.props(styles.icon16)} />
               )}
-              {selectionOnly
-                ? t('settings.projectGroups.selectFolder')
-                : t('localProjects.add.useThisFolder', 'Add')}
+              {homeFolderConfirmPending
+                ? selectionOnly
+                  ? t('settings.projectGroups.selectHomeFolderAnyway')
+                  : t('localProjects.add.addHomeFolderAnyway', 'Add home folder anyway')
+                : selectionOnly
+                  ? t('settings.projectGroups.selectFolder')
+                  : t('localProjects.add.useThisFolder', 'Add')}
             </Button>
           </div>
         </div>
@@ -992,6 +1062,7 @@ export interface AddLocalProjectDialogProps {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading?: boolean;
   initialMachineId?: RemoteDirectoryPickerArgs['initialMachineId'];
+  initialPath?: RemoteDirectoryPickerArgs['initialPath'];
   ops: RemoteDirectoryOps;
   onAdded: RemoteDirectoryPickerArgs['onAdded'];
   onLocateRegistered?: RemoteDirectoryPickerArgs['onLocateRegistered'];
@@ -1009,6 +1080,7 @@ export function AddLocalProjectDialog({
   machines,
   machinesLoading,
   initialMachineId,
+  initialPath,
   ops,
   onAdded,
   onLocateRegistered,
@@ -1040,6 +1112,7 @@ export function AddLocalProjectDialog({
             machines={machines}
             machinesLoading={machinesLoading}
             initialMachineId={initialMachineId}
+            initialPath={initialPath}
             ops={ops}
             onAdded={onAdded}
             onLocateRegistered={onLocateRegistered}
@@ -1060,6 +1133,7 @@ export function AddLocalProjectDialog({
           machines={machines}
           machinesLoading={machinesLoading}
           initialMachineId={initialMachineId}
+          initialPath={initialPath}
           ops={ops}
           onAdded={onAdded}
           onLocateRegistered={onLocateRegistered}

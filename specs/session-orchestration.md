@@ -11,12 +11,16 @@ such hops. A command issued by a turn already at depth 16 is rejected before an
 Operation or target Session is created, with the non-retryable
 `CHAIN_DEPTH_EXCEEDED` error.
 
-The depth is a causal delegation count, not a general `parentSessionId` tree
-depth. Creating a Session, sending work to another Session, and delivering an
-Operation continuation each advance the target turn by one. A missing depth on
-an ordinary human turn starts at zero. The limit remains fixed in the shared
-protocol contract; changing it requires updating every producer, recovery path,
-executable model, and this Spec.
+The depth counts machine-caused inputs since the last human turn, not a
+general `parentSessionId` tree depth, and not a property of any transport.
+Creating a Session, sending work to another Session, delivering an Operation
+continuation, and delivering an automation continuation each advance the target
+turn by one, whatever mechanism carried the input; the automation ledger is no
+exception ([Session automation events](session-automation-events.md)). A human
+turn resets the count, and a missing depth on an ordinary human turn starts at
+zero. The limit remains fixed in the shared protocol contract; changing it
+requires updating every producer, recovery path, executable model, and this
+Spec.
 
 The limit is visible before and when it is reached. From depth 8 (the soft limit),
 every accepted create or chat reply carries `chainBudget`: the hop the delegated Turn
@@ -128,7 +132,9 @@ lock tasks or reject sends as duplicates.
   default newest-first paging, or `forward` from the oldest), `role`, `since` and
   `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
   Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped.
+  never dropped. `turnId` reads one entry from a character `offset` instead of a
+  page. A truncated Operation output preview names the omitted range and the
+  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.
@@ -136,7 +142,8 @@ lock tasks or reject sends as duplicates.
   inputs that have not started. A started input returns `ALREADY_STARTED` and is
   never cancelled by this path.
 - **Machine resources.** `lody_catalog` action `machines` reports agent quota with reset
-  times and disk usage. Its `agent_configs` action and
+  times and disk usage. A quota window whose reset has passed is not current usage and
+  is left out. Its `agent_configs` action and
   `lody_session_create_options` report an exhausted scoped quota as
   `quota_exhausted` with `availableAt`, so a coordinator stops dispatching to
   that config until the window resets. Lody does not manage or report agent-held
