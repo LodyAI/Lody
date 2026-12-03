@@ -8,35 +8,30 @@
  *
  * `negotiateWireDriverOnStream` interposes a zero-copy Detachable Stream Valve during the
  * single `initialize` round-trip:
- * - If the peer responds with a valid V2 `InitializeResponse` (`protocolVersion === 2`
- *   with `info.{name, version}`), the valve locks into pass-through mode and `V2WireConnection`
- *   owns the stream natively.
- * - If the peer negotiates down with `{ result: { protocolVersion: 1, ... } }` or echoes
- *   `protocolVersion` without V2 `info`, the valve detaches cleanly before closing the V2
- *   wrapper, preserving the live `Stream` and attaching `V1WireConnection` in 1 RTT.
- * - If the peer rejects V2 `initialize` with `-32022` / `-32602` / `-32600`, the valve
- *   detaches cleanly and performs a V1 `initialize`.
- * - On any abort or non-downgrade error, the valve releases its locks and closes the
- *   in-flight `V2WireConnection` so handles never leak.
+ * - Valid V2 `InitializeResponse`: valve locks into pass-through and `V2WireConnection` owns it.
+ * - V1 downgrade response or `-32022` / `-32602` / `-32600`: valve calls `detachForHandoff()`
+ *   inside the read loop (after `rawReader.read()` settles, so no read is pending and the live
+ *   `Stream` stays unlocked for V1).
+ * - Abort or non-downgrade error: valve calls `abortAndClose(reason)` which cancels `rawReader`
+ *   and aborts `rawWriter` before releasing locks so Web Stream locks never leak.
+ * - `stream_closed_before_init`: fails immediately instead of retrying V1 on an ended stream.
  */
 
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AgentProtocolVersion } from '@lody/shared/agent-domain';
-import { isPlainRecord } from './shared/wire-codecs';
+import { isPlainRecord, toSendOptions } from './shared/wire-codecs';
 import {
   connectV1WireDriver,
   type V1ClientHostCallbacks,
   type V1ConnectTarget,
   type V1WireConnection,
-  type V1WireConnector,
 } from './v1/v1-driver';
 import {
   connectV2WireDriver,
   type V2ClientHostCallbacks,
   type V2ConnectTarget,
   type V2WireConnection,
-  type V2WireConnector,
 } from './v2/v2-driver';
 
 /** Composite cache key identifying an agent configuration and its resolved binary/package version. */
@@ -56,7 +51,6 @@ export interface ProtocolVersionCacheStore {
   delete(key: ProtocolVersionCacheKey): void;
   clear(): void;
   exportSnapshot(): Readonly<Record<string, AgentProtocolVersion>>;
-  importSnapshot(snapshot: Readonly<Record<string, unknown>>): void;
 }
 
 /** Create an isolated in-memory `ProtocolVersionCacheStore`. */
@@ -64,36 +58,25 @@ export const createProtocolVersionCacheStore = (
   initialSnapshot?: Readonly<Record<string, unknown>>
 ): ProtocolVersionCacheStore => {
   const entries = new Map<string, AgentProtocolVersion>();
+  if (initialSnapshot && isPlainRecord(initialSnapshot)) {
+    for (const [k, v] of Object.entries(initialSnapshot)) {
+      if (v === 1 || v === 2) entries.set(k, v);
+    }
+  }
 
-  const store: ProtocolVersionCacheStore = {
-    get(key) {
-      return entries.get(formatProtocolVersionCacheKey(key));
-    },
-    set(key, version) {
+  return {
+    get: (key) => entries.get(formatProtocolVersionCacheKey(key)),
+    set: (key, version) => {
       entries.set(formatProtocolVersionCacheKey(key), version);
     },
-    delete(key) {
+    delete: (key) => {
       entries.delete(formatProtocolVersionCacheKey(key));
     },
-    clear() {
+    clear: () => {
       entries.clear();
     },
-    exportSnapshot() {
-      const out: Record<string, AgentProtocolVersion> = {};
-      for (const [k, v] of entries) out[k] = v;
-      return out;
-    },
-    importSnapshot(snapshot) {
-      for (const [k, v] of Object.entries(snapshot)) {
-        if (v === 1 || v === 2) entries.set(k, v);
-      }
-    },
+    exportSnapshot: () => Object.fromEntries(entries),
   };
-
-  if (initialSnapshot && isPlainRecord(initialSnapshot)) {
-    store.importSnapshot(initialSnapshot);
-  }
-  return store;
 };
 
 const isValidV2InitializeResult = (result: Record<string, unknown>): boolean =>
@@ -127,8 +110,8 @@ const isV2UnsupportedInitError = (err: unknown): err is Record<string, unknown> 
 interface DetachableValve {
   readonly valveStream: v2.Stream;
   readonly intercepted: Promise<ValveInterceptOutcome>;
-  readonly isRawStreamEnded: () => boolean;
-  readonly detach: () => void;
+  /** Cancel underlying reader/writer before releasing locks (for aborts and non-downgrade errors). */
+  readonly abortAndClose: (reason?: unknown) => Promise<void>;
 }
 
 const createDetachableNegotiationValve = (
@@ -141,11 +124,11 @@ const createDetachableNegotiationValve = (
   const rawReader = rawStream.readable.getReader();
   const rawWriter = rawStream.writable.getWriter();
 
-  let detached = false;
-  let readerClosed = false;
-  let writerClosed = false;
+  let detachedForHandoff = false;
+  let aborted = false;
+  let readerReleased = false;
+  let writerReleased = false;
   let handshakeResolved = false;
-  let rawEnded = false;
   let initRequestId: string | number | null | undefined = undefined;
 
   let resolveIntercepted!: (outcome: ValveInterceptOutcome) => void;
@@ -154,41 +137,69 @@ const createDetachableNegotiationValve = (
   });
 
   const releaseReaderLock = () => {
-    if (readerClosed) return;
-    readerClosed = true;
+    if (readerReleased) return;
+    readerReleased = true;
     try {
       rawReader.releaseLock();
     } catch {
-      /** Reader lock may already be released if stream closed. */
+      /** Lock already released. */
     }
   };
 
   const releaseWriterLock = () => {
-    if (writerClosed) return;
-    writerClosed = true;
+    if (writerReleased) return;
+    writerReleased = true;
     try {
       rawWriter.releaseLock();
     } catch {
-      /** Writer lock may already be released if stream closed. */
+      /** Lock already released. */
     }
   };
 
-  const detach = () => {
-    detached = true;
+  /**
+   * Release reader/writer locks without cancelling `rawStream`.
+   * INVARIANT: Only call inside `readable.start()` after `await rawReader.read()` has settled.
+   */
+  const detachForHandoff = () => {
+    detachedForHandoff = true;
     releaseReaderLock();
     releaseWriterLock();
+  };
+
+  const abortAndClose = async (reason?: unknown): Promise<void> => {
+    if (detachedForHandoff || aborted) return;
+    aborted = true;
+    handshakeResolved = true;
+    if (!readerReleased) {
+      try {
+        await rawReader.cancel(reason);
+      } catch {
+        /** Best-effort cancel on abort. */
+      } finally {
+        releaseReaderLock();
+      }
+    }
+    if (!writerReleased) {
+      try {
+        await rawWriter.abort(reason);
+      } catch {
+        /** Best-effort abort on close. */
+      } finally {
+        releaseWriterLock();
+      }
+    }
   };
 
   const readable = new ReadableStream<acp.AnyMessage>({
     async start(controller) {
       try {
-        while (!detached && !readerClosed) {
+        while (!detachedForHandoff && !aborted && !readerReleased) {
           const { value, done } = await rawReader.read();
+          if (aborted) return;
           if (done) {
-            rawEnded = true;
             if (!handshakeResolved) {
               handshakeResolved = true;
-              detach();
+              detachForHandoff();
               resolveIntercepted({ kind: 'stream_closed_before_init' });
             } else {
               releaseReaderLock();
@@ -218,7 +229,7 @@ const createDetachableNegotiationValve = (
               }
               if (ver === 1 || ver === 2) {
                 handshakeResolved = true;
-                detach();
+                detachForHandoff();
                 try {
                   controller.close();
                 } catch {
@@ -232,7 +243,7 @@ const createDetachableNegotiationValve = (
               }
             } else if ('error' in value && isV2UnsupportedInitError(value.error)) {
               handshakeResolved = true;
-              detach();
+              detachForHandoff();
               try {
                 controller.close();
               } catch {
@@ -250,7 +261,7 @@ const createDetachableNegotiationValve = (
           controller.enqueue(value);
         }
       } catch (err) {
-        if (!detached && !readerClosed) {
+        if (!detachedForHandoff && !aborted && !readerReleased) {
           try {
             controller.error(err);
           } catch {
@@ -260,7 +271,7 @@ const createDetachableNegotiationValve = (
       }
     },
     async cancel(reason) {
-      if (detached || readerClosed) return;
+      if (detachedForHandoff || aborted || readerReleased) return;
       try {
         await rawReader.cancel(reason);
       } finally {
@@ -271,7 +282,7 @@ const createDetachableNegotiationValve = (
 
   const writable = new WritableStream<acp.AnyMessage>({
     async write(message) {
-      if (detached || writerClosed) return;
+      if (detachedForHandoff || aborted || writerReleased) return;
       if (
         initRequestId === undefined &&
         isPlainRecord(message) &&
@@ -305,7 +316,7 @@ const createDetachableNegotiationValve = (
       await rawWriter.write(message);
     },
     async close() {
-      if (detached || writerClosed) return;
+      if (detachedForHandoff || aborted || writerReleased) return;
       try {
         await rawWriter.close();
       } finally {
@@ -313,7 +324,7 @@ const createDetachableNegotiationValve = (
       }
     },
     async abort(reason) {
-      if (detached || writerClosed) return;
+      if (detachedForHandoff || aborted || writerReleased) return;
       try {
         await rawWriter.abort(reason);
       } finally {
@@ -325,8 +336,7 @@ const createDetachableNegotiationValve = (
   return {
     valveStream: { readable, writable } as v2.Stream,
     intercepted,
-    isRawStreamEnded: () => rawEnded,
-    detach,
+    abortAndClose,
   };
 };
 
@@ -343,16 +353,23 @@ export type NegotiatedWireHandshake =
       readonly initResponse: acp.InitializeResponse;
     };
 
+/** Extract the raw capabilities `_meta` record from either a V2 or V1 handshake. */
+export const getHandshakeCapabilitiesMeta = (
+  handshake: NegotiatedWireHandshake
+): Record<string, unknown> | undefined => {
+  const raw =
+    handshake.protocolVersion === 2
+      ? handshake.initResponse.capabilities?._meta
+      : handshake.initResponse.agentCapabilities?._meta;
+  return isPlainRecord(raw) ? raw : undefined;
+};
+
 export interface NegotiateWireDriverParams {
   readonly target: V1ConnectTarget | V2ConnectTarget;
-  readonly reconnectStream?: () => Promise<acp.Stream>;
   readonly v2InitRequest: v2.InitializeRequest;
   readonly v1InitRequest: acp.InitializeRequest;
   readonly v2Callbacks: V2ClientHostCallbacks;
   readonly v1Callbacks: V1ClientHostCallbacks;
-  readonly connectV2Driver?: V2WireConnector;
-  readonly connectV1Driver?: V1WireConnector;
-  readonly preferredProtocolVersion?: AgentProtocolVersion;
   readonly versionCache?: ProtocolVersionCacheStore;
   readonly cacheKey?: ProtocolVersionCacheKey;
   readonly signal?: AbortSignal;
@@ -368,41 +385,42 @@ const parseDowngradedV1InitResponse = (raw: Record<string, unknown>): acp.Initia
   ...(isPlainRecord(raw._meta) ? { _meta: raw._meta } : {}),
 });
 
+const connectAndInitializeV1 = async (
+  target: V1ConnectTarget,
+  callbacks: V1ClientHostCallbacks,
+  v1InitRequest: acp.InitializeRequest,
+  sendOpts: ReturnType<typeof toSendOptions>
+): Promise<Extract<NegotiatedWireHandshake, { protocolVersion: 1 }>> => {
+  const conn = connectV1WireDriver(target, callbacks);
+  try {
+    const initResponse = await conn.initialize(v1InitRequest, sendOpts);
+    return { protocolVersion: 1, connection: conn, initResponse };
+  } catch (err) {
+    conn.close(err);
+    throw err;
+  }
+};
+
 /**
  * Negotiate an ACP v2 or v1 connection over `target` (V2-first via Detachable Stream Valve).
- * Honours `signal` and closes intermediate handles cleanly on abort or non-downgrade errors.
+ * Honours `signal` and closes/cancels intermediate handles cleanly on abort or error.
  */
 export const negotiateWireDriverOnStream = async (
   params: NegotiateWireDriverParams
 ): Promise<NegotiatedWireHandshake> => {
   params.signal?.throwIfAborted();
-  const sendOpts = params.signal
-    ? { cancellationSignal: params.signal, stopWaitingOnCancel: true }
-    : undefined;
+  const sendOpts = toSendOptions(params.signal);
 
   const cache = params.versionCache ?? createProtocolVersionCacheStore();
-  const cachedVersion =
-    params.preferredProtocolVersion === undefined && params.cacheKey
-      ? cache.get(params.cacheKey)
-      : undefined;
-  const effectivePreference = params.preferredProtocolVersion ?? cachedVersion;
+  const cachedVersion = params.cacheKey ? cache.get(params.cacheKey) : undefined;
 
-  const v1Connector = params.connectV1Driver ?? connectV1WireDriver;
-  const v2Connector = params.connectV2Driver ?? connectV2WireDriver;
-
-  /**
-   * Non-stream targets (in-process SDK `AgentApp` instances or legacy mocked test targets).
-   */
+  /** Non-stream targets (in-process SDK `AgentApp` instances or legacy mocked test targets). */
   if (!isJsonRpcStream(params.target)) {
     const isInProcessV2App =
       isPlainRecord(params.target) &&
       (params.target as { protocolVersion?: unknown }).protocolVersion === 2;
-    if (
-      effectivePreference === 2 ||
-      isInProcessV2App ||
-      (params.connectV2Driver !== undefined && params.connectV1Driver === undefined)
-    ) {
-      const conn = v2Connector(params.target as V2ConnectTarget, params.v2Callbacks);
+    if (cachedVersion === 2 || isInProcessV2App) {
+      const conn = connectV2WireDriver(params.target as V2ConnectTarget, params.v2Callbacks);
       try {
         const initResponse = await conn.initialize(params.v2InitRequest, sendOpts);
         if (params.cacheKey) cache.set(params.cacheKey, 2);
@@ -413,45 +431,35 @@ export const negotiateWireDriverOnStream = async (
       }
     }
 
-    const conn = v1Connector(params.target as V1ConnectTarget, params.v1Callbacks);
-    try {
-      const initResponse = await conn.initialize(params.v1InitRequest, sendOpts);
-      if (params.cacheKey) cache.set(params.cacheKey, 1);
-      return { protocolVersion: 1, connection: conn, initResponse };
-    } catch (err) {
-      conn.close(err);
-      throw err;
-    }
+    const result = await connectAndInitializeV1(
+      params.target as V1ConnectTarget,
+      params.v1Callbacks,
+      params.v1InitRequest,
+      sendOpts
+    );
+    if (params.cacheKey) cache.set(params.cacheKey, 1);
+    return result;
   }
 
-  /** Explicit V1 preference, cached V1 agent, or V1-only connector override. */
-  if (
-    effectivePreference === 1 ||
-    (params.connectV1Driver !== undefined && params.connectV2Driver === undefined)
-  ) {
-    const conn = v1Connector(params.target, params.v1Callbacks);
-    try {
-      const initResponse = await conn.initialize(params.v1InitRequest, sendOpts);
-      if (params.cacheKey) cache.set(params.cacheKey, 1);
-      return { protocolVersion: 1, connection: conn, initResponse };
-    } catch (err) {
-      conn.close(err);
-      throw err;
-    }
+  /** Cached V1 agent skips the V2 probe RTT. */
+  if (cachedVersion === 1) {
+    return await connectAndInitializeV1(
+      params.target,
+      params.v1Callbacks,
+      params.v1InitRequest,
+      sendOpts
+    );
   }
 
   /** Real JSON-RPC `Stream`: probe V2 first through the Detachable Stream Valve. */
   const valve = createDetachableNegotiationValve(params.target, {
-    injectV1ClientCapabilities: params.reconnectStream
-      ? undefined
-      : params.v1InitRequest.clientCapabilities,
-    injectV1TopLevelMeta:
-      !params.reconnectStream && isPlainRecord(params.v1InitRequest._meta)
-        ? params.v1InitRequest._meta
-        : undefined,
+    injectV1ClientCapabilities: params.v1InitRequest.clientCapabilities,
+    injectV1TopLevelMeta: isPlainRecord(params.v1InitRequest._meta)
+      ? params.v1InitRequest._meta
+      : undefined,
   });
 
-  const v2Conn = v2Connector(valve.valveStream, params.v2Callbacks);
+  const v2Conn = connectV2WireDriver(valve.valveStream, params.v2Callbacks);
 
   type RaceResult =
     | { readonly tag: 'v2_ok'; readonly response: v2.InitializeResponse }
@@ -468,7 +476,7 @@ export const negotiateWireDriverOnStream = async (
       valve.intercepted.then((outcome): RaceResult => ({ tag: 'intercepted', outcome })),
     ]);
   } catch (err) {
-    valve.detach();
+    await valve.abortAndClose(err);
     v2Conn.close(err);
     throw err;
   }
@@ -484,55 +492,32 @@ export const negotiateWireDriverOnStream = async (
 
   /** Valve detached `params.target` cleanly; close only the temporary V2 client wrapper. */
   v2Conn.close();
+
+  if (raced.outcome.kind === 'stream_closed_before_init') {
+    throw new Error('ACP stream closed before receiving initialize response');
+  }
+
   if (params.cacheKey) cache.set(params.cacheKey, 1);
 
   if (raced.outcome.kind === 'downgraded_v1_ready') {
-    if (params.reconnectStream) {
-      try {
-        await params.target.readable.cancel();
-      } catch {
-        /** Best-effort close of probe stream before fresh V1 spawn. */
-      }
-      try {
-        await params.target.writable.close();
-      } catch {
-        /** Best-effort close of probe stream before fresh V1 spawn. */
-      }
-      const freshStream = await params.reconnectStream();
-      const v1Conn = v1Connector(freshStream, params.v1Callbacks);
-      try {
-        const initResponse = await v1Conn.initialize(params.v1InitRequest, sendOpts);
-        return { protocolVersion: 1, connection: v1Conn, initResponse };
-      } catch (err) {
-        v1Conn.close(err);
-        throw err;
-      }
-    }
-
-    const v1Conn = v1Connector(params.target, params.v1Callbacks);
+    const v1Conn = connectV1WireDriver(params.target, params.v1Callbacks);
     const initResponse = parseDowngradedV1InitResponse(raced.outcome.rawV1Result);
     return { protocolVersion: 1, connection: v1Conn, initResponse };
   }
 
-  /**
-   * Peer rejected V2 `initialize` (`-32022` / `-32602` / `-32600`) or closed stream.
-   * Re-initialize with V1 on `reconnectStream()` if provided, else on the still-open `params.target`.
-   */
-  const nextStream = params.reconnectStream ? await params.reconnectStream() : params.target;
-  const v1Conn = v1Connector(nextStream, params.v1Callbacks);
-  try {
-    const initResponse = await v1Conn.initialize(params.v1InitRequest, sendOpts);
-    return { protocolVersion: 1, connection: v1Conn, initResponse };
-  } catch (err) {
-    v1Conn.close(err);
-    throw err;
-  }
+  /** Peer rejected V2 `initialize` (`-32022` / `-32602` / `-32600`); re-initialize with V1. */
+  return await connectAndInitializeV1(
+    params.target,
+    params.v1Callbacks,
+    params.v1InitRequest,
+    sendOpts
+  );
 };
 
 /**
  * Shared standalone sessionless connection runner for auxiliary ACP RPCs
  * (archive, rate limits, history catalog, auth probes). Handles V2-first
- * negotiation, default no-op callbacks, and guaranteed `connection.close()`.
+ * negotiation, version caching, default no-op callbacks, and guaranteed `connection.close()`.
  */
 export const withStandaloneNegotiatedConnection = async <T>(
   stream: acp.Stream,
@@ -540,6 +525,9 @@ export const withStandaloneNegotiatedConnection = async <T>(
   fn: (handshake: NegotiatedWireHandshake) => Promise<T>,
   options?: {
     readonly signal?: AbortSignal;
+    readonly v2Capabilities?: v2.ClientCapabilities;
+    readonly v1ClientCapabilities?: acp.ClientCapabilities;
+    readonly v1ClientInfo?: acp.Implementation;
     readonly v2Callbacks?: Partial<V2ClientHostCallbacks>;
     readonly v1Callbacks?: Partial<V1ClientHostCallbacks>;
     readonly versionCache?: ProtocolVersionCacheStore;
@@ -554,11 +542,12 @@ export const withStandaloneNegotiatedConnection = async <T>(
     v2InitRequest: {
       protocolVersion: 2,
       info: { name: clientName, title: 'Lody', version: '2.0.0' },
-      capabilities: {},
+      capabilities: options?.v2Capabilities ?? {},
     },
     v1InitRequest: {
       protocolVersion: acp.PROTOCOL_VERSION,
-      clientCapabilities: {
+      ...(options?.v1ClientInfo ? { clientInfo: options.v1ClientInfo } : {}),
+      clientCapabilities: options?.v1ClientCapabilities ?? {
         terminal: false,
         fs: { readTextFile: false, writeTextFile: false },
       },

@@ -11,7 +11,6 @@ import { parseLodyMessagePhase, type AcpSessionNotification } from '@lody/shared
 import {
   asAgentWireSessionId,
   childSessionScope,
-  patchFromWire,
   rootSessionScope,
   type AgentDomainEvent,
   type DomainAvailableCommand,
@@ -47,10 +46,7 @@ export const upliftV1ContentBlock = (block: acp.ContentBlock): DomainContentBloc
 /** Convert a `DomainContentBlock` into a V1 `acp.ContentBlock` for V1 wire requests. */
 export const downcastDomainContentBlockToV1 = (block: DomainContentBlock): acp.ContentBlock => {
   if (block.type === 'skill') {
-    return {
-      type: 'text',
-      text: block.argumentsText ? `/${block.name} ${block.argumentsText}` : `/${block.name}`,
-    };
+    return { type: 'text', text: `/${block.name}` };
   }
   return encodeNonSkillContentBlockToWire(block) as unknown as acp.ContentBlock;
 };
@@ -144,8 +140,6 @@ export const upliftV1SessionNotification = (
         .filter((b): b is DomainToolCallContentBlock => b !== null);
       const toolKind = normalizeDomainToolKind(update.kind);
       const status = normalizeDomainToolStatus(update.status);
-      const rawInput = patchFromWire(update.rawInput);
-      const rawOutput = patchFromWire(update.rawOutput);
       return [
         {
           kind: 'tool_call_upserted',
@@ -159,8 +153,8 @@ export const upliftV1SessionNotification = (
           ...(update.locations !== undefined
             ? { locations: upliftV1ToolLocations(update.locations) }
             : {}),
-          ...(rawInput !== undefined ? { rawInput } : {}),
-          ...(rawOutput !== undefined ? { rawOutput } : {}),
+          ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}),
+          ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
           ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
@@ -183,8 +177,6 @@ export const upliftV1SessionNotification = (
             : upliftV1ToolLocations(update.locations);
       const toolKind = normalizeDomainToolKind(update.kind);
       const status = normalizeDomainToolStatus(update.status);
-      const rawInput = patchFromWire(update.rawInput);
-      const rawOutput = patchFromWire(update.rawOutput);
 
       return [
         {
@@ -197,8 +189,8 @@ export const upliftV1SessionNotification = (
           ...(status !== undefined ? { status } : {}),
           ...(content !== undefined ? { content } : {}),
           ...(locations !== undefined ? { locations } : {}),
-          ...(rawInput !== undefined ? { rawInput } : {}),
-          ...(rawOutput !== undefined ? { rawOutput } : {}),
+          ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}),
+          ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
           ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
         },
       ];
@@ -273,18 +265,16 @@ export const upliftV1SessionNotification = (
       return [{ kind: 'commands_updated', scope, commands }];
     }
 
-    case 'config_option_update': {
-      const parsedOptions = (update.configOptions as unknown as acp.SessionConfigOption[]).filter(
-        (opt) => isPlainRecord(opt) && typeof opt.id === 'string' && typeof opt.type === 'string'
-      );
+    case 'config_option_update':
       return [
         {
           kind: 'config_options_updated',
           scope,
-          configOptions: upliftV1ConfigOptions(parsedOptions),
+          configOptions: upliftV1ConfigOptions(
+            update.configOptions as readonly unknown[] as readonly acp.SessionConfigOption[]
+          ),
         },
       ];
-    }
 
     case 'session_info_update':
       return [
@@ -364,17 +354,18 @@ export const upliftV1SessionNotification = (
 /** Uplift a V1 `_lody/session/activity_update` into an `activity_changed` domain event. */
 export const upliftV1SessionActivityUpdate = (
   update: LodySessionActivityUpdate
-): AgentDomainEvent => ({
-  kind: 'activity_changed',
-  scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
-  snapshot: {
-    state: update.state,
-    background: Array.from({ length: update.backgroundTaskCount }, (_, idx) => ({
-      kind: 'tool_call' as const,
-      id: `v1-bg-${idx + 1}`,
-    })),
-  },
-});
+): Extract<AgentDomainEvent, { readonly kind: 'activity_changed' }> => {
+  const background = Array.from({ length: update.backgroundTaskCount }, (_, idx) => ({
+    kind: 'tool_call' as const,
+    id: `v1-bg-${idx + 1}`,
+  }));
+  return {
+    kind: 'activity_changed',
+    scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
+    snapshot:
+      update.state === 'idle' ? { state: 'idle', background } : { state: update.state, background },
+  };
+};
 
 /** Construct `NegotiatedAgentCapabilities` (`protocolVersion: 1`) from V1 `InitializeResponse`. */
 export const upliftV1NegotiatedCapabilities = (args: {

@@ -5,16 +5,16 @@ import { describe, expect, it } from 'vitest';
 
 import type { MessageContent, SubagentTaskPayload } from '../src/ai';
 import {
-  acknowledgePromptMessageId,
-  applyDomainEvent,
+  applyForkCursorEvent,
+  applyMetaKeyPatch,
+  areActivitySnapshotsEqual,
   asAgentWireSessionId,
   childSessionScope,
-  createAcpEntityStore,
-  getForkCursorId,
-  resetSessionForReplay,
+  createForkCursorStore,
+  readLodyExtensionMeta,
+  resetSessionCursorsForReplay,
   resolveForkCursorId,
   rootSessionScope,
-  setPatch,
   type AgentDomainEvent,
 } from '../src/agent-domain';
 import { mergeSubagentTaskPayload } from '../src/acp/claude-subagent-task';
@@ -1085,228 +1085,22 @@ describe('acp history apply', () => {
     });
   });
 
-  describe('agent-domain AcpEntityStore', () => {
+  describe('agent-domain ForkCursorStore and invariants', () => {
     const rootId = asAgentWireSessionId('v2-root-session');
     const scope = rootSessionScope(rootId);
-    const toBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64');
-    const applyAll = (
-      initial: ReturnType<typeof createAcpEntityStore>,
-      events: readonly AgentDomainEvent[]
-    ) => events.reduce((store, ev) => applyDomainEvent(store, ev), initial);
 
-    it('applies three-state field patches, preserves accumulated edit diffs across bare completion, and patches _meta keys independently', () => {
-      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/workspace' }), [
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-edit-1',
-          isInitial: true,
-          title: 'Edit',
-          toolKind: 'edit',
-          status: 'in_progress',
-          content: [
-            {
-              type: 'diff',
-              diff: {
-                kind: 'changes',
-                changes: [
-                  {
-                    type: 'modify',
-                    path: 'src/index.ts',
-                    oldText: 'const v = 1;',
-                    newText: 'const v = 2;',
-                  },
-                ],
-              },
-            },
-          ],
-          locations: [{ path: 'src/index.ts', line: 10 }],
-          rawInput: setPatch({ path: 'src/index.ts' }),
-          cancellable: true,
-          meta: {
-            'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
-            'ai.lody/tool_name': 'EditFile',
-          },
-        },
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-edit-1',
-          isInitial: false,
-          title: 'Edit: src/index.ts',
-          status: 'paused',
-          meta: { 'ai.lody/title_source': 'auto' },
-        },
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-edit-1',
-          isInitial: false,
-          status: 'completed',
-          content: [{ type: 'content', content: { type: 'text', text: 'Applied edit' } }],
-          locations: null,
-          cancellable: false,
-          meta: { 'ai.lody/title_source': null },
-        },
-      ]);
-
-      const tc = store.partitions.get(rootId)?.toolCalls.get('tc-edit-1');
-      expect(tc).toMatchObject({
-        baseTitle: 'Edit',
-        refinedTitle: 'Edit: src/index.ts',
-        effectiveTitle: 'Edit: src/index.ts',
-        toolKind: 'edit',
-        status: 'completed',
-        locations: [],
-        cancellable: false,
-        rawInput: { path: 'src/index.ts' },
-        meta: {
-          'ai.lody/goal': { threadId: 'goal-1', status: 'active' },
-          'ai.lody/tool_name': 'EditFile',
-        },
-      });
-      expect(tc?.accumulatedDiffs).toHaveLength(1);
-    });
-
-    it('decodes multi-byte CJK and emoji UTF-8 across split base64 terminal_output_chunk boundaries and links terminals bidirectionally', () => {
-      const fullText = '构建状态: 你好世界 🚀🔥 完成!\n';
-      const rawBytes = new TextEncoder().encode(fullText);
-      const cjkLeadIndex = rawBytes.findIndex((b) => b === 0xe4);
-      const emojiLeadIndex = rawBytes.findIndex((b) => b === 0xf0);
-      expect(cjkLeadIndex).toBeGreaterThan(0);
-      expect(emojiLeadIndex).toBeGreaterThan(cjkLeadIndex + 3);
-
-      const slice1 = rawBytes.subarray(0, cjkLeadIndex + 1);
-      const slice2 = rawBytes.subarray(cjkLeadIndex + 1, emojiLeadIndex + 2);
-      const slice3 = rawBytes.subarray(emojiLeadIndex + 2);
-
-      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/repo' }), [
-        {
-          kind: 'tool_call_upserted',
-          scope,
-          toolCallId: 'tc-bash',
-          isInitial: true,
-          title: 'Run build',
-          toolKind: 'execute',
-          status: 'in_progress',
-          content: [{ type: 'terminal', terminalId: 'term-1' }],
-        },
-        {
-          kind: 'terminal_upserted',
-          scope,
-          terminalId: 'term-1',
-          command: 'pnpm build',
-          status: 'running',
-        },
-        {
-          kind: 'terminal_output_chunk',
-          scope,
-          terminalId: 'term-1',
-          payload: { encoding: 'base64', dataBase64: toBase64(slice1) },
-        },
-        {
-          kind: 'terminal_output_chunk',
-          scope,
-          terminalId: 'term-1',
-          payload: { encoding: 'base64', dataBase64: toBase64(slice2) },
-        },
-        {
-          kind: 'terminal_output_chunk',
-          scope,
-          terminalId: 'term-1',
-          payload: { encoding: 'base64', dataBase64: toBase64(slice3) },
-        },
-        {
-          kind: 'terminal_upserted',
-          scope,
-          terminalId: 'term-1',
-          status: 'completed',
-          exitStatus: { exitCode: 0 },
-        },
-      ]);
-
-      const term = store.partitions.get(rootId)?.terminals.get('term-1');
-      expect(term?.output).toBe(fullText);
-      expect(term?.output).not.toContain('\ufffd');
-      expect(term?.pendingUtf8Bytes.length).toBe(0);
-      expect(store.partitions.get(rootId)?.toolCalls.get('tc-bash')?.linkedTerminalIds).toEqual([
-        'term-1',
-      ]);
-    });
-
-    it('resets message and compaction buffers on content: [] replay frames and deduplicates prompt echoes in both arrival orders', () => {
-      let store = createAcpEntityStore({ rootSessionId: rootId });
-      // Order A: acknowledge before user_message arrives
-      store = acknowledgePromptMessageId(store, scope, 'msg-u1');
-      store = applyAll(store, [
-        {
-          kind: 'message_upserted',
-          scope,
-          role: 'user',
-          messageId: 'msg-u1',
-          content: [{ type: 'text', text: 'first prompt' }],
-        },
-        // Order B: user_message arrives before acknowledge
-        {
-          kind: 'message_upserted',
-          scope,
-          role: 'user',
-          messageId: 'msg-u2',
-          content: [{ type: 'text', text: 'second prompt' }],
-        },
-      ]);
-      store = acknowledgePromptMessageId(store, scope, 'msg-u2');
-
-      expect(store.partitions.get(rootId)?.messages.get('msg-u1')?.isAcknowledgedLocalEcho).toBe(
-        true
-      );
-      expect(store.partitions.get(rootId)?.messages.get('msg-u2')?.isAcknowledgedLocalEcho).toBe(
-        true
-      );
-
-      // content: [] replay reset sets awaitingPostResetChunks, then chunk clears it
-      store = applyDomainEvent(store, {
-        kind: 'message_upserted',
-        scope,
-        role: 'assistant',
-        messageId: 'msg-a1',
-        content: [{ type: 'text', text: 'stale content' }],
-      });
-      store = applyDomainEvent(store, {
-        kind: 'message_upserted',
-        scope,
-        role: 'assistant',
-        messageId: 'msg-a1',
-        content: [],
-      });
-      expect(store.partitions.get(rootId)?.messages.get('msg-a1')).toMatchObject({
-        blocks: [],
-        awaitingPostResetChunks: true,
-      });
-      store = applyDomainEvent(store, {
-        kind: 'message_chunk',
-        scope,
-        role: 'assistant',
-        messageId: 'msg-a1',
-        block: { type: 'text', text: 'fresh replayed text' },
-      });
-      expect(store.partitions.get(rootId)?.messages.get('msg-a1')).toMatchObject({
-        blocks: [{ type: 'text', text: 'fresh replayed text' }],
-        awaitingPostResetChunks: false,
-      });
-    });
-
-    it('resolves fork cursors cleanly and purges descendant partitions and cursors on resetSessionForReplay', () => {
+    it('resolves fork cursors across targets and recursively purges descendant sessions and cursors on replay reset', () => {
       const childId = asAgentWireSessionId('v2-child-session');
+      const grandChildId = asAgentWireSessionId('v2-grandchild-session');
       const childScope = childSessionScope(scope, childId);
+      const grandChildScope = childSessionScope(childScope, grandChildId);
 
-      const store = applyAll(createAcpEntityStore({ rootSessionId: rootId, cwd: '/app' }), [
+      const events: AgentDomainEvent[] = [
         {
           kind: 'subagent_upserted',
           scope,
           subagentId: 'sub-1',
           childSessionId: childId,
-          name: 'Worker',
           status: 'in_progress',
         },
         {
@@ -1325,18 +1119,62 @@ describe('acp history apply', () => {
           targetId: 'msg-c1',
           canFork: true,
         },
-      ]);
+        {
+          kind: 'cursor_updated',
+          scope: grandChildScope,
+          cursorId: 'cur-grandchild-1',
+          targetType: 'turn',
+          targetId: 'turn-gc1',
+          canFork: true,
+        },
+      ];
+      const store = events.reduce(applyForkCursorEvent, createForkCursorStore(rootId));
 
-      expect(getForkCursorId(store, rootId, 'message', 'msg-1')).toBe('cur-root-1');
       expect(resolveForkCursorId(store, rootId, 'msg-1')).toBe('cur-root-1');
       expect(resolveForkCursorId(store, rootId, 'cur-root-1')).toBe('cur-root-1');
       expect(resolveForkCursorId(store, childId, 'msg-c1')).toBe('cur-child-1');
+      expect(resolveForkCursorId(store, grandChildId, 'turn-gc1')).toBe('cur-grandchild-1');
 
-      const reset = resetSessionForReplay(store, rootId);
-      expect(reset.partitions.has(childId)).toBe(false);
+      const reset = resetSessionCursorsForReplay(store, rootId);
+      expect(reset.parentBySession.has(rootId)).toBe(true);
+      expect(reset.parentBySession.has(childId)).toBe(false);
+      expect(reset.parentBySession.has(grandChildId)).toBe(false);
       expect(reset.cursorsById.size).toBe(0);
       expect(resolveForkCursorId(reset, rootId, 'msg-1')).toBeUndefined();
-      expect(resolveForkCursorId(reset, childId, 'msg-c1')).toBeUndefined();
+      expect(resolveForkCursorId(reset, grandChildId, 'turn-gc1')).toBeUndefined();
+    });
+
+    it('patches top-level _meta keys without deep merge, prefers ai.lody/* over _meta.lody, and compares full activity usage/error fields', () => {
+      const patched = applyMetaKeyPatch(
+        { 'ai.lody/goal': { status: 'active' }, 'ai.lody/tool_name': 'EditFile' },
+        { 'ai.lody/goal': null, 'ai.lody/title_source': 'auto' }
+      );
+      expect(patched).toEqual({
+        'ai.lody/tool_name': 'EditFile',
+        'ai.lody/title_source': 'auto',
+      });
+      expect(
+        readLodyExtensionMeta(
+          { 'ai.lody/goal': { v: 2 }, lody: { goal: { v: 1 } } },
+          'goal'
+        )
+      ).toEqual({ v: 2 });
+      expect(
+        areActivitySnapshotsEqual(
+          {
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [],
+            usage: { totalTokens: 100, cachedReadTokens: 10 },
+          },
+          {
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [],
+            usage: { totalTokens: 100, cachedReadTokens: 20 },
+          }
+        )
+      ).toBe(false);
     });
   });
 });

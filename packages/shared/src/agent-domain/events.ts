@@ -22,7 +22,6 @@ import type {
   DomainToolCallStatus,
   DomainToolKind,
   DomainUsageBreakdown,
-  Patch,
   SessionScope,
 } from './types';
 
@@ -56,22 +55,28 @@ export type SessionActivityState = 'idle' | 'running' | 'requires_action' | 'unk
 
 /**
  * Idempotent snapshot of foreground execution state and active background tasks.
- * `stopReason` and `error` are only representable when `state === 'idle'`.
+ * `stopReason` is only representable when `state === 'idle'`, and `error` is only
+ * representable when `state === 'idle'` with `stopReason === 'error'`.
  */
 export type SessionActivitySnapshot =
   | {
       readonly state: 'idle';
-      readonly stopReason?: DomainStopReason;
+      readonly stopReason: 'error';
       readonly error?: DomainRpcErrorInfo;
       readonly usage?: DomainUsageBreakdown;
       readonly background: readonly BackgroundEntityRef[];
-      readonly isReplay?: boolean;
+    }
+  | {
+      readonly state: 'idle';
+      readonly stopReason?: Exclude<DomainStopReason, 'error'>;
+      readonly error?: undefined;
+      readonly usage?: DomainUsageBreakdown;
+      readonly background: readonly BackgroundEntityRef[];
     }
   | {
       readonly state: 'running' | 'requires_action' | 'unknown';
       readonly usage?: DomainUsageBreakdown;
       readonly background: readonly BackgroundEntityRef[];
-      readonly isReplay?: boolean;
     };
 
 /** Initial `unknown` activity snapshot prior to receiving the first `state_update`. */
@@ -85,16 +90,17 @@ export const areActivitySnapshotsEqual = (
   left: SessionActivitySnapshot,
   right: SessionActivitySnapshot
 ): boolean => {
-  if (left.state !== right.state || Boolean(left.isReplay) !== Boolean(right.isReplay)) {
-    return false;
-  }
+  if (left.state !== right.state) return false;
   if (left.state === 'idle' && right.state === 'idle') {
     if (left.stopReason !== right.stopReason) return false;
     if ((left.error === undefined) !== (right.error === undefined)) return false;
     if (
       left.error &&
       right.error &&
-      (left.error.code !== right.error.code || left.error.message !== right.error.message)
+      (left.error.code !== right.error.code ||
+        left.error.message !== right.error.message ||
+        Boolean(left.error.isAuthRequired) !== Boolean(right.error.isAuthRequired) ||
+        left.error.data !== right.error.data)
     ) {
       return false;
     }
@@ -113,8 +119,13 @@ export const areActivitySnapshotsEqual = (
       left.usage.totalTokens !== right.usage.totalTokens ||
       left.usage.inputTokens !== right.usage.inputTokens ||
       left.usage.outputTokens !== right.usage.outputTokens ||
+      left.usage.cachedReadTokens !== right.usage.cachedReadTokens ||
+      left.usage.cachedWriteTokens !== right.usage.cachedWriteTokens ||
+      left.usage.thoughtTokens !== right.usage.thoughtTokens ||
       left.usage.contextUsedTokens !== right.usage.contextUsedTokens ||
-      left.usage.contextWindowSizeTokens !== right.usage.contextWindowSizeTokens
+      left.usage.contextWindowSizeTokens !== right.usage.contextWindowSizeTokens ||
+      (left.usage.cost ?? null)?.amount !== (right.usage.cost ?? null)?.amount ||
+      (left.usage.cost ?? null)?.currency !== (right.usage.cost ?? null)?.currency
     ) {
       return false;
     }
@@ -154,11 +165,41 @@ export type DomainMessageRole = 'user' | 'assistant' | 'thought' | 'session_mess
 /** Optional commentary/final-answer phase marker on assistant messages. */
 export type DomainMessagePhase = 'commentary' | 'final_answer';
 
-/** Mutually exclusive wire encodings for `terminal_output_chunk` frames. */
-export type TerminalOutputChunkPayload =
-  | { readonly encoding: 'base64'; readonly dataBase64: string }
-  | { readonly encoding: 'text_delta'; readonly text: string }
-  | { readonly encoding: 'snapshot'; readonly text: string };
+/** Wire encoding for `terminal_output_chunk` frames (base64 byte stream). */
+export interface TerminalOutputChunkPayload {
+  readonly encoding: 'base64';
+  readonly dataBase64: string;
+}
+
+/** Discriminated message upsert variants enforcing role-specific fields. */
+export type DomainMessageUpsertedEvent =
+  | {
+      readonly kind: 'message_upserted';
+      readonly scope: SessionScope;
+      readonly role: 'assistant';
+      readonly messageId: string;
+      readonly content?: readonly DomainContentBlock[] | null;
+      readonly phase?: DomainMessagePhase;
+      readonly meta?: Record<string, unknown> | null;
+    }
+  | {
+      readonly kind: 'message_upserted';
+      readonly scope: SessionScope;
+      readonly role: 'session_message';
+      readonly messageId: string;
+      readonly content?: readonly DomainContentBlock[] | null;
+      readonly senderSessionId?: AgentWireSessionId;
+      readonly recipientSessionId?: AgentWireSessionId;
+      readonly meta?: Record<string, unknown> | null;
+    }
+  | {
+      readonly kind: 'message_upserted';
+      readonly scope: SessionScope;
+      readonly role: 'user' | 'thought';
+      readonly messageId: string;
+      readonly content?: readonly DomainContentBlock[] | null;
+      readonly meta?: Record<string, unknown> | null;
+    };
 
 /**
  * Protocol-neutral event stream emitted by `V2ProtocolDriver` directly and by
@@ -168,7 +209,6 @@ export type TerminalOutputChunkPayload =
  * - Omitted (`undefined`): retain the stored field value.
  * - Explicit `null` (on `T | null` fields): clear the stored field value.
  * - Concrete `T`: overwrite the stored field value.
- * - `rawInput` / `rawOutput` use `Patch<unknown>` so JSON `null` stays distinct from clear.
  */
 export type AgentDomainEvent =
   | {
@@ -176,26 +216,14 @@ export type AgentDomainEvent =
       readonly scope: SessionScope;
       readonly snapshot: SessionActivitySnapshot;
     }
-  | {
-      readonly kind: 'message_upserted';
-      readonly scope: SessionScope;
-      readonly role: DomainMessageRole;
-      readonly messageId: string;
-      readonly content?: readonly DomainContentBlock[] | null;
-      readonly phase?: DomainMessagePhase;
-      readonly senderSessionId?: AgentWireSessionId;
-      readonly recipientSessionId?: AgentWireSessionId;
-      readonly isReplay?: boolean;
-      readonly meta?: Record<string, unknown> | null;
-    }
+  | DomainMessageUpsertedEvent
   | {
       readonly kind: 'message_chunk';
       readonly scope: SessionScope;
-      readonly role: 'user' | 'assistant' | 'thought';
+      readonly role: DomainMessageRole;
       readonly messageId?: string;
       readonly block: DomainContentBlock;
       readonly phase?: DomainMessagePhase;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -208,10 +236,9 @@ export type AgentDomainEvent =
       readonly status?: DomainToolCallStatus;
       readonly content?: readonly DomainToolCallContentBlock[] | null;
       readonly locations?: readonly DomainToolCallLocation[] | null;
-      readonly rawInput?: Patch<unknown>;
-      readonly rawOutput?: Patch<unknown>;
+      readonly rawInput?: unknown | null;
+      readonly rawOutput?: unknown | null;
       readonly cancellable?: boolean;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -219,7 +246,6 @@ export type AgentDomainEvent =
       readonly scope: SessionScope;
       readonly toolCallId: string;
       readonly deltaText: string;
-      readonly isReplay?: boolean;
     }
   | {
       readonly kind: 'terminal_upserted';
@@ -232,7 +258,6 @@ export type AgentDomainEvent =
       readonly status?: 'running' | 'completed' | 'failed' | 'cancelled';
       readonly exitStatus?: DomainTerminalExitStatus | null;
       readonly cancellable?: boolean;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -242,7 +267,6 @@ export type AgentDomainEvent =
       readonly payload: TerminalOutputChunkPayload;
       readonly stream?: 'stdout' | 'stderr' | 'combined';
       readonly truncated?: boolean;
-      readonly isReplay?: boolean;
     }
   | {
       readonly kind: 'compaction_upserted';
@@ -252,7 +276,6 @@ export type AgentDomainEvent =
       readonly trigger?: 'auto' | 'manual' | null;
       readonly preTokens?: number | null;
       readonly summary?: readonly DomainContentBlock[] | null;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -260,20 +283,17 @@ export type AgentDomainEvent =
       readonly scope: SessionScope;
       readonly compactionId: string;
       readonly block: DomainContentBlock;
-      readonly isReplay?: boolean;
     }
   | {
       readonly kind: 'plan_upserted';
       readonly scope: SessionScope;
       readonly plan: DomainPlanDocument;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
       readonly kind: 'plan_removed';
       readonly scope: SessionScope;
       readonly planId: string;
-      readonly isReplay?: boolean;
     }
   | {
       readonly kind: 'subagent_upserted';
@@ -290,7 +310,6 @@ export type AgentDomainEvent =
       readonly cancellable?: boolean;
       readonly summary?: string | null;
       readonly error?: string | null;
-      readonly isReplay?: boolean;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -324,14 +343,6 @@ export type AgentDomainEvent =
       readonly kind: 'usage_updated';
       readonly scope: SessionScope;
       readonly usage: DomainUsageBreakdown;
-    }
-  | {
-      readonly kind: 'notice';
-      readonly scope: SessionScope;
-      readonly level: 'info' | 'warning' | 'error';
-      readonly message: string;
-      readonly code?: string;
-      readonly meta?: Record<string, unknown> | null;
     }
   | {
       readonly kind: 'replay_completed';

@@ -21,7 +21,8 @@ const mockState = vi.hoisted(() => ({
   setSessionConfigOption: vi.fn(),
 }));
 
-vi.mock('./drivers/v1/v1-driver', () => ({
+vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./drivers/v1/v1-driver')>()),
   connectV1WireDriver: (_target: unknown, callbacks: V1ClientHostCallbacks) => {
     mockState.callbacks = callbacks;
     return {

@@ -26,7 +26,7 @@ import {
   projectV2NotificationToLegacyNotifications,
   toLegacyConfigOptions,
 } from '@/agent/drivers/v2/v2-legacy-compat';
-import { parseLodyExtensionCapabilities } from '@/agent/lody-acp-extension';
+import { parseLodyExtensionCapabilities } from '@/agent/drivers/extensions/lody-extensions';
 
 import {
   daemonProtocolVersionCache,
