@@ -1,3 +1,4 @@
+import { toIntlLocaleOrEn } from '../lib/intl-locale';
 import { notificationMessages } from '@lody/shared/notifications';
 import i18next from 'i18next';
 import { initReactI18next } from 'react-i18next';
@@ -190,6 +191,12 @@ export function detectBrowserLanguage(): SupportedLanguage | null {
   return null;
 }
 
+function syncDocumentLanguage() {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = toIntlLocaleOrEn(i18next.resolvedLanguage ?? i18next.language);
+  }
+}
+
 function ensureI18nInitialized(): Promise<void> {
   if (!initializationPromise) {
     try {
@@ -217,7 +224,7 @@ function ensureI18nInitialized(): Promise<void> {
           },
           initImmediate: false,
         })
-        .then(() => undefined);
+        .then(() => syncDocumentLanguage());
     } catch (error) {
       // `use`/`init` throws synchronously when the react-i18next plugin is a
       // partial mock in tests — keep the promise resolved so callers and the
@@ -249,11 +256,13 @@ export const initI18n = async (language: string) => {
   }
 
   if (i18next.resolvedLanguage === nextLanguage || i18next.language === nextLanguage) {
+    syncDocumentLanguage();
     return;
   }
 
   try {
     await i18next.changeLanguage(nextLanguage);
+    syncDocumentLanguage();
   } catch (error) {
     console.warn(`i18n changeLanguage(${nextLanguage}) failed:`, error);
   }

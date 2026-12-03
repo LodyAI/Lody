@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectBrowserLanguage, parseStoredLanguageValue } from '../src/i18n';
+import { detectBrowserLanguage, parseStoredLanguageValue, setAppLanguage } from '../src/i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -165,5 +165,19 @@ describe('i18n synchronous bootstrap', () => {
       });
       container.remove();
     }
+  });
+});
+
+ describe('document language', () => {
+  it('tracks committed product languages and repairs an unchanged language', async () => {
+    await setAppLanguage('zh_CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    document.documentElement.lang = 'en';
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    await setAppLanguage('unsupported');
+    expect(document.documentElement.lang).toBe('en');
   });
 });
