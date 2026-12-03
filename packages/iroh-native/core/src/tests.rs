@@ -115,6 +115,42 @@ async fn dial_reaches_a_peer_homed_on_any_configured_relay() {
     assert_eq!(server.await.unwrap(), vec![public(5)]);
 }
 
+/// GHSA-6c8f-xpqm-ff3v: before relay protocol v3 the handshake signature is not bound
+/// to the relay, so any relay an endpoint authenticates to can replay it at the
+/// endpoint's home relay and evict it there. Endpoints must refuse such relays
+/// instead of negotiating down.
+#[tokio::test(flavor = "multi_thread")]
+async fn endpoint_refuses_relays_without_url_bound_handshakes() {
+    use iroh::Watcher;
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+
+    // Without relay URLs, an iroh-relay 1.6 server offers only protocols v1 and v2.
+    let mut relay_config = ServerConfig::default();
+    relay_config.relay = Some(RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+    let relay = Server::spawn(relay_config).await.unwrap();
+    let url = format!("http://{}", relay.http_addr().unwrap());
+    let endpoint = LodyEndpoint::open(config(14, false, vec![url]))
+        .await
+        .unwrap();
+    let mut status = endpoint.endpoint.home_relay_status();
+    let refused = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(relay) = status
+                .get()
+                .into_iter()
+                .find(|relay| relay.is_connected() || relay.is_protocol_incompatible())
+            {
+                return relay.is_protocol_incompatible();
+            }
+            status.updated().await.expect("endpoint alive");
+        }
+    })
+    .await
+    .expect("relay outcome in time");
+    assert!(refused, "authenticated to a relay without protocol v3");
+    endpoint.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn connection_status_never_waits_for_a_dial_in_progress() {
     let dialer = LodyEndpoint::open(config(12, false, vec![])).await.unwrap();
