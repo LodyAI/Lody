@@ -53,7 +53,6 @@ export class ShortcutPage {
     await this.page.keyboard.press(`${PRIMARY_MODIFIER}+,`);
     const settings = this.settingsDialog(this.page);
     await expect(settings).toBeVisible();
-    // Keyboard shortcuts is a sub-page opened from a row on Preferences.
     await settings.locator('[data-settings-tab-id="preferences"]').click();
     await settings.locator('[data-settings-subpage="keyboard-shortcuts"]').click();
 

@@ -62,7 +62,6 @@ const styles = stylex.create({
     height: '20px',
   },
   icon: { width: '14px', height: '14px', flexShrink: 0 },
-  /** Advanced reads as a group title that opens; the chevron says which way. */
   advancedToggle: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -824,8 +823,6 @@ export function GeneralSettingsComponent() {
           </CompactSection>
         )}
 
-        {/* Rarely changed settings wait behind Advanced so the page opens on
-          what most people come here for. */}
         <button
           type="button"
           aria-expanded={advancedOpen}

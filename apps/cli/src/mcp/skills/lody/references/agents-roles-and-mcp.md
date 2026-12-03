@@ -1,6 +1,6 @@
 # Agent Configs, Runtimes, Roles, Memory & MCP
 
-## Agent Configs and Runtimes (`Settings -> AI Providers`)
+## Agent Configs and Runtimes (`Settings -> Agents`)
 
 An **Agent Config** binds a coding-agent runtime, credentials, environment variables, and optional system prompt on a specific machine. When guiding a user in Lody, include a direct action link such as `[Configure Codex](lody://settings/agents?create=codex)` (or `&machine=<machineId>` when the target machine ID is known):
 
@@ -8,7 +8,7 @@ An **Agent Config** binds a coding-agent runtime, credentials, environment varia
   - **Claude Code** (`create=claude`) and Claude-compatible presets (`create=glm-over-claude-code`, `create=mimo-over-claude-code`, `create=minimax-over-claude-code`) or custom env endpoints
   - **Codex** (`create=codex`; supports multi-account profiles and quota reset forecasts)
   - **Built-in & managed ACP providers**: **Kimi Code** (`create=kimi`), **DeepSeek Harness** (`create=deepseek`; official `https://api.deepseek.com/anthropic` or custom endpoint with live OpenAI-compatible `/models` discovery via `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`), **Devin** (`create=devin`), **Pi** (`create=pi`, with read-only Pi Extensions discovery), **Grok** (`create=grok`), **Antigravity** (`create=antigravity`), **DSH** (supports `lody dsh plugin <args...> --agent-config <id>`), **Bub** (`create=bub`, requires host `bub acp` + ACP plugin), and **Dimcode** (`create=dimcode`)
-  - **ACP Registry runtimes** (`create=registry:<id>`, e.g. `create=registry:opencode`) — Any agent published in the [ACP Registry](https://agentclientprotocol.com/get-started/registry), verified with the **Test** button in `Settings -> AI Providers`
+  - **ACP Registry runtimes** (`create=registry:<id>`, e.g. `create=registry:opencode`) — Any agent published in the [ACP Registry](https://agentclientprotocol.com/get-started/registry), verified with the **Test** button in `Settings -> Agents`
   - **Custom ACP** (`create=custom`) — Direct stdio command + arguments (quotes for spaces are supported; shell pipes, redirects, globs, and `$VARS` are **not** evaluated — define env vars in the Agent Config fields instead)
 - **Importing from Magpie (`import-magpie`)** — When Magpie and the Lody daemon run on the same server, import up to seven configurations (`claude`, `codex`, `pi`, `dsh`, `kimi`, `grok`, `bub`) without copying upstream API keys into Lody:
   ```bash
@@ -16,13 +16,13 @@ An **Agent Config** binds a coding-agent runtime, credentials, environment varia
   ```
   Gateways must be local HTTP loopback (`127.0.0.1`, `localhost`, `[::1]`, without `/v1`). Opening a Magpie link on desktop shows a confirmation dialog and imports to that desktop machine.
 - **Syncing existing local CLI history** — Under **Settings -> Projects -> \<local project\> -> Conversations** (`lody://settings/projects?machine=<id>&local=<projectId>&page=conversations`), run a manual sync to import existing Claude Code / Codex sessions from that machine and mirror new Lody conversations back to the underlying CLI.
-- **Capability refresh and per-model options** — Reasoning effort tiers, Fast mode, Plan mode (`plan_mode`), and slash commands are cached per Agent Config and validated per target model. After installing/upgrading an agent CLI or changing its environment variables, refresh capabilities in **Settings -> AI Providers** (`lody://settings/agents?config=<id>`) or run `lody agent-config refresh-capabilities <idOrName>` on that machine (machine must be online with local runtime).
+- **Capability refresh and per-model options** — Reasoning effort tiers, Fast mode, Plan mode (`plan_mode`), and slash commands are cached per Agent Config and validated per target model. After installing/upgrading an agent CLI or changing its environment variables, refresh capabilities in **Settings -> Agents** (`lody://settings/agents?config=<id>`) or run `lody agent-config refresh-capabilities <idOrName>` on that machine (machine must be online with local runtime).
 
-## Agent Roles and Memory (`Settings -> Roles` & `Settings -> Memory`)
+## Agent Roles and Memory (`Settings -> Agent Roles` & `Settings -> Memory`)
 
 - **What a Role pins** — One or more `machineId + agentConfigId` targets, model, reasoning effort, permission mode, optional default instruction (`promptPrefix`), and optional Role Memory bindings. Roles never store secrets or MCP server selections, and never silently fall back if their bound machine is offline or Agent Config is deleted.
 - **Creating and applying Roles**:
-  - Create in **Settings -> Roles -> `+`** or from the composer's run-config menu via **Role -> New role with settings** (pre-filled from current selections).
+  - Create in **Settings -> Agent Roles -> `+`** or from the composer's run-config menu via **Role -> New role with settings** (pre-filled from current selections).
   - **Before starting a session** (or on a blank child tab): selecting a Role fills machine, Agent Config, model, effort, permission, and default instruction. Choosing **None** clears the Role badge while keeping the filled values; manually changing a pinned value also clears the Role badge so the footer never mislabels what runs.
   - **Inside an existing session**: the Role menu offers only Roles of the **same agent type** with compatible options, and updates only the run configuration — the Role's default instruction is not injected mid-conversation.
   - **Multi-machine Roles**: when dispatching via CLI (`--agent-role`) or MCP (`agentRoleId`), single-target Roles supply their own machine and ignore manual machine/config overrides; multi-machine Roles require an explicit `--machine <machineId>` (CLI) or `agentRoleMachineId` (MCP).

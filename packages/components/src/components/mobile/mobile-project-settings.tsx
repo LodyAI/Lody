@@ -437,7 +437,6 @@ export function MobileProjectSettings({
     );
   }
 
-  // Reachable with no projects too: connecting GitHub is how the first ones arrive.
   const githubConnection =
     githubSubpage.length > 0 ? (
       <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>

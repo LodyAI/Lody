@@ -1,7 +1,6 @@
 import { SETTINGS_DEFAULT_TAB } from './settings/settings-tabs';
 import { loadSettingsModal, preloadSettings } from './settings/settings-code';
 import { scheduleIdleTask } from '@/lib/idle-task';
-import { useAppCapability } from '@/lib/app-platform';
 import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-container';
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';

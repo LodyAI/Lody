@@ -330,7 +330,6 @@ export function AppearanceSettingsView({
       </span>
     ) : null;
 
-  // Embedded in Preferences (`part`), the rows join that page's column.
   const Column = part ? Fragment : 'div';
   return (
     <Column {...(part ? {} : { className: settingContainerClass })}>
