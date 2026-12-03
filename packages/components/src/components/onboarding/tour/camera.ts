@@ -266,11 +266,12 @@ function integrateAxis(
 export function stepCamera(
   motion: CameraMotion,
   target: { scale: number; centreX: number; centreY: number },
-  dtSeconds: number
+  dtSeconds: number,
+  reducedMotion = false
 ): CameraMotion {
   // First frame: adopt the target outright. Springing in from an arbitrary
   // origin would open the tour with a swoop nobody asked for.
-  if (motion.scale <= 0) {
+  if (motion.scale <= 0 || reducedMotion) {
     return {
       scale: target.scale,
       centreX: target.centreX,
