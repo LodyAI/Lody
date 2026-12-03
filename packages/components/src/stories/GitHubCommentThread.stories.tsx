@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import React from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { GitHubCommentThread } from '@/ui/diff-viewer/github-comment-thread';
@@ -5,6 +6,27 @@ import type {
   GitHubReviewThread,
   GitHubReviewComment,
 } from '@/ui/diff-viewer/session-comment-types';
+
+const sceneStyles = stylex.create({
+  desktop: {
+    marginInline: 'auto',
+    maxWidth: '32rem',
+    padding: 'calc(var(--spacing) * 4)',
+    ':where(*) > :not(:last-child)': {
+      'margin-block-start': 0,
+      'margin-block-end': 'calc(var(--spacing) * 4)',
+    },
+  },
+  mobile: {
+    marginInline: 'auto',
+    width: '360px',
+    padding: 'calc(var(--spacing) * 3)',
+    ':where(*) > :not(:last-child)': {
+      'margin-block-start': 0,
+      'margin-block-end': 'calc(var(--spacing) * 4)',
+    },
+  },
+});
 
 const now = Date.now();
 
@@ -19,7 +41,12 @@ function makeReviewComment(
     originalCommitId: 'abc123',
     diffHunk: '@@ -40,6 +40,8 @@',
     subjectType: 'line',
-    user: { login: 'octocat', id: 1, avatarUrl: 'https://github.com/octocat.png', htmlUrl: 'https://github.com/octocat' },
+    user: {
+      login: 'octocat',
+      id: 1,
+      avatarUrl: 'https://github.com/octocat.png',
+      htmlUrl: 'https://github.com/octocat',
+    },
     authorAssociation: 'MEMBER',
     line: 42,
     originalLine: 42,
@@ -46,7 +73,12 @@ const mockThread: GitHubReviewThread = {
       id: 12346,
       body: 'Agreed, maybe `inputValue` or `amount`?\n\n```ts\nexport function calculate(inputValue: number): number {\n```',
       inReplyToId: 12345,
-      user: { login: 'contributor', id: 2, avatarUrl: 'https://github.com/contributor.png', htmlUrl: 'https://github.com/contributor' },
+      user: {
+        login: 'contributor',
+        id: 2,
+        avatarUrl: 'https://github.com/contributor.png',
+        htmlUrl: 'https://github.com/contributor',
+      },
       authorAssociation: 'CONTRIBUTOR',
       createdAt: new Date(now - 43200000).toISOString(),
       updatedAt: new Date(now - 43200000).toISOString(),
@@ -68,7 +100,12 @@ const singleCommentThread: GitHubReviewThread = {
       line: 10,
       originalLine: 10,
       side: 'LEFT',
-      user: { login: 'reviewer', id: 3, avatarUrl: 'https://github.com/reviewer.png', htmlUrl: 'https://github.com/reviewer' },
+      user: {
+        login: 'reviewer',
+        id: 3,
+        avatarUrl: 'https://github.com/reviewer.png',
+        htmlUrl: 'https://github.com/reviewer',
+      },
       createdAt: new Date(now - 172800000).toISOString(),
       updatedAt: new Date(now - 172800000).toISOString(),
     }),
@@ -92,11 +129,11 @@ const outdatedThread: GitHubReviewThread = {
 };
 
 const wrap = (children: React.ReactNode) => (
-  <div className="mx-auto max-w-lg space-y-4 p-4">{children}</div>
+  <div {...stylex.props(sceneStyles.desktop)}>{children}</div>
 );
 
 const wrapMobile = (children: React.ReactNode) => (
-  <div className="mx-auto w-[360px] space-y-4 p-3">{children}</div>
+  <div {...stylex.props(sceneStyles.mobile)}>{children}</div>
 );
 
 const meta = {

@@ -23,11 +23,21 @@ export const LODY_PRESENCE_DETAIL_MAX_LENGTH = 280;
 
 export type LodyPresenceInstanceId = string & { __brand: 'LodyPresenceInstanceId' };
 
+export type LodyMachinePresenceResources = {
+  cp: number;
+  cc: number;
+  mu: number;
+  mt: number;
+  df?: number;
+  dt?: number;
+};
+
 export type LodyMachinePresenceState = {
   kind: 'machine';
   machineId: MachineId;
   instanceId: LodyPresenceInstanceId;
   updatedAt: number;
+  r?: LodyMachinePresenceResources;
 };
 
 export type LodySessionPresenceState = {
@@ -58,10 +68,27 @@ export type LodySessionViewingPresenceState = {
   updatedAt: number;
 };
 
+/**
+ * "User U has a focused Lody desktop window" — published only by the Electron
+ * renderer while its window is visible and focused, and only when that desktop's
+ * own setting allows it. A Host that finishes a turn for U skips the mobile push
+ * while a fresh entry exists. Written on focus transitions (debounced) and the
+ * shared 30s heartbeat, actively deleted on blur/hide/teardown; the TTL is only
+ * the crash fallback. One entry per app instance.
+ */
+export type LodyDesktopForegroundPresenceState = {
+  kind: 'desktop-foreground';
+  /** Auth user id of the desktop's signed-in account. */
+  userId: string;
+  instanceId: LodyPresenceInstanceId;
+  updatedAt: number;
+};
+
 export type LodyPresenceState =
   | LodyMachinePresenceState
   | LodySessionPresenceState
-  | LodySessionViewingPresenceState;
+  | LodySessionViewingPresenceState
+  | LodyDesktopForegroundPresenceState;
 export type LodyPresenceStateMap = Record<string, LodyPresenceState>;
 
 // Loro values (docs and the ephemeral store) cannot represent `undefined`:
@@ -110,6 +137,35 @@ const PresenceInstanceIdSchema = z
     return value as LodyPresenceInstanceId;
   });
 
+const PresenceMachineResourcesSchema = z.preprocess(
+  omitNullValues,
+  z
+    .object({
+      cp: z.number().int().min(0),
+      cc: z.number().int().min(1),
+      mu: z.number().int().min(0),
+      mt: z.number().int().min(1),
+      df: z.number().int().min(0).optional(),
+      dt: z.number().int().min(1).optional(),
+    })
+    .refine((value) => (value.df === undefined) === (value.dt === undefined), {
+      message: 'Disk free and total must be paired',
+    })
+);
+
+const sanitizeMachinePresenceInput = (value: unknown): unknown => {
+  const cleaned = omitNullValues(value);
+  if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
+  const record = cleaned as Record<string, unknown>;
+  if (!('r' in record)) return record;
+  const parsed = PresenceMachineResourcesSchema.safeParse(record.r);
+  if (!parsed.success) {
+    const { r: _dropped, ...rest } = record;
+    return rest;
+  }
+  return { ...record, r: parsed.data };
+};
+
 const PresenceMachineStateSchema = z.object({
   kind: z.literal('machine'),
   machineId: z
@@ -118,6 +174,7 @@ const PresenceMachineStateSchema = z.object({
     .transform((value) => value as MachineId),
   instanceId: PresenceInstanceIdSchema,
   updatedAt: z.number().finite(),
+  r: PresenceMachineResourcesSchema.optional(),
 });
 
 const PresenceSessionStateSchema = z.object({
@@ -147,11 +204,30 @@ const PresenceSessionViewingStateSchema = z.object({
   updatedAt: z.number().finite(),
 });
 
-export const LodyPresenceStateSchema = z.discriminatedUnion('kind', [
-  PresenceMachineStateSchema,
-  PresenceSessionStateSchema,
-  PresenceSessionViewingStateSchema,
-]);
+const PresenceDesktopForegroundStateSchema = z.object({
+  kind: z.literal('desktop-foreground'),
+  userId: z.string().min(1),
+  instanceId: PresenceInstanceIdSchema,
+  updatedAt: z.number().finite(),
+});
+
+const sanitizePresenceInput = (value: unknown): unknown => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+  if ((value as Record<string, unknown>).kind === 'machine') {
+    return sanitizeMachinePresenceInput(value);
+  }
+  return value;
+};
+
+export const LodyPresenceStateSchema = z.preprocess(
+  sanitizePresenceInput,
+  z.discriminatedUnion('kind', [
+    PresenceMachineStateSchema,
+    PresenceSessionStateSchema,
+    PresenceSessionViewingStateSchema,
+    PresenceDesktopForegroundStateSchema,
+  ])
+);
 
 // Minimal metadata must not accept arbitrary strings disguised as branded IDs.
 // Route-supplied session IDs require UUIDs; timestamp-shaped text proves no provenance.
@@ -229,6 +305,12 @@ export const MinimalLodyPresenceStateSchema = z.discriminatedUnion('kind', [
     since: z.number().finite(),
     updatedAt: z.number().finite(),
   }),
+  z.object({
+    kind: z.literal('desktop-foreground'),
+    userId: MinimalUserIdSchema,
+    instanceId: MinimalInstanceIdSchema,
+    updatedAt: z.number().finite(),
+  }),
 ]);
 
 export const getLodyMachinePresenceKey = (
@@ -245,6 +327,11 @@ export const getLodySessionViewingPresenceKey = (
   userId: string,
   instanceId: LodyPresenceInstanceId
 ): string => `viewing:${encodeURIComponent(userId)}:${encodeURIComponent(instanceId)}`;
+
+export const getLodyDesktopForegroundPresenceKey = (
+  userId: string,
+  instanceId: LodyPresenceInstanceId
+): string => `desktop:${encodeURIComponent(userId)}:${encodeURIComponent(instanceId)}`;
 
 export const toLodyPresenceStreamUrl = (durableStreamUrl: string): string => {
   const url = new URL(durableStreamUrl);
@@ -344,4 +431,45 @@ export const collectOnlineMachineIdsFromPresence = (
     online.add(state.machineId);
   }
   return online;
+};
+
+export const collectMachinePresenceResourcesFromPresence = (
+  states: LodyPresenceStateMap,
+  nowMs: number,
+  ttlMs: number = LODY_PRESENCE_TTL_MS
+): Map<MachineId, LodyMachinePresenceResources> => {
+  const latestByMachine = new Map<MachineId, LodyMachinePresenceState>();
+  for (const state of Object.values(states)) {
+    if (state.kind !== 'machine' || !state.r) continue;
+    if (!isFreshLodyPresenceState(state, nowMs, ttlMs)) continue;
+    const prev = latestByMachine.get(state.machineId);
+    if (!prev || state.updatedAt > prev.updatedAt) {
+      latestByMachine.set(state.machineId, state);
+    }
+  }
+  const result = new Map<MachineId, LodyMachinePresenceResources>();
+  for (const [machineId, state] of latestByMachine) {
+    if (state.r) result.set(machineId, state.r);
+  }
+  return result;
+};
+
+/**
+ * Whether any of the given snapshots holds a fresh focused-desktop entry for
+ * `userId`. Absence, staleness and unreadable snapshots all answer false, so a
+ * caller deciding whether to suppress a mobile push falls back to sending it.
+ */
+export const hasFreshDesktopForegroundPresence = (
+  snapshots: Iterable<LodyPresenceStateMap>,
+  userId: string,
+  nowMs: number,
+  ttlMs: number = LODY_PRESENCE_TTL_MS
+): boolean => {
+  for (const states of snapshots) {
+    for (const state of Object.values(states)) {
+      if (state.kind !== 'desktop-foreground' || state.userId !== userId) continue;
+      if (isFreshLodyPresenceState(state, nowMs, ttlMs)) return true;
+    }
+  }
+  return false;
 };

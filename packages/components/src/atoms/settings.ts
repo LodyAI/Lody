@@ -2,6 +2,7 @@ import { atom } from 'jotai';
 import { atomWithStorage } from 'jotai/utils';
 
 import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
@@ -198,6 +199,22 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
 
+export type SettingsActionIntent = {
+  id: number;
+  action: Extract<AppActionLink, { kind: 'settings' }>;
+};
+
+let nextSettingsActionIntentId = 0;
+
+export function nextSettingsActionIntent(
+  action: Extract<AppActionLink, { kind: 'settings' }>
+): SettingsActionIntent {
+  nextSettingsActionIntentId += 1;
+  return { id: nextSettingsActionIntentId, action };
+}
+
+export const settingsActionIntentAtom = atom<SettingsActionIntent | null>(null);
+
 // Notification prompt dismissed state - persisted to localStorage
 // When true, the notification permission prompt will not be shown again
 export const notificationPromptDismissedAtom = atomWithStorage<boolean>(
@@ -208,6 +225,13 @@ export const notificationPromptDismissedAtom = atomWithStorage<boolean>(
 // Desktop app: whether to send a native notification when an AI turn completes.
 export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage<boolean>(
   'lody-electron-session-completion-notifications-enabled',
+  true
+);
+
+// Desktop app, per computer: while this window is focused, the Host that finishes
+// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
+  'lody-electron-suppress-mobile-push-when-focused',
   true
 );
 
@@ -305,17 +329,15 @@ export const e2eeWorkspaceCreationFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(e2eeWorkspaceCreationEnabledAtom)
 );
 
-/** Post-MVP recovery vault controls. Main independently requires LODY_E2EE_RECOVERY_VAULT=on. */
+/** Account recovery vault controls, enabled by default. Main independently honors LODY_E2EE_RECOVERY_VAULT=off as a kill switch. */
 export const e2eeRecoveryVaultEnabledAtom = atomWithStorage<boolean>(
-  'lody-e2ee-recovery-vault-enabled',
-  false,
+  'lody-e2ee-recovery-vault-v2-enabled',
+  true,
   undefined,
   { getOnInit: true }
 );
 
-export const e2eeRecoveryVaultFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(e2eeRecoveryVaultEnabledAtom)
-);
+export const e2eeRecoveryVaultFeatureEnabledAtom = atom((get) => get(e2eeRecoveryVaultEnabledAtom));
 
 export const semanticShortcutsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-semantic-shortcuts-beta-enabled',
@@ -345,6 +367,22 @@ export const experimentalFeaturesEnabledAtom = atomWithStorage<boolean>(
   false,
   undefined,
   { getOnInit: true }
+);
+
+/** Opt-in for the Today outline notes (specs/today-outline.md). */
+export const todayExperimentEnabledAtom = atomWithStorage<boolean>(
+  'lody-today-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+/**
+ * The single gate for every Today surface. Turning the master switch off hides
+ * Today without clearing its opt-in; data keeps syncing either way.
+ */
+export const todayFeatureEnabledAtom = atom(
+  (get) => get(experimentalFeaturesEnabledAtom) && get(todayExperimentEnabledAtom)
 );
 
 /** Opt-in for Roost-backed history on newly created sessions. */

@@ -1,3 +1,4 @@
+import { preloadSettings as preloadSettingsCode } from '@/components/settings/settings-code';
 import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
@@ -106,6 +107,21 @@ export function useOpenSettings() {
         case 'lody-agent':
           void router.navigate({ to: '/$workspaceName/settings/lody-agent', params });
           return;
+        case 'memory':
+          void router.navigate({ to: '/$workspaceName/settings/memory', params });
+          return;
+        case 'mcp':
+          void router.navigate({ to: '/$workspaceName/settings/mcp', params });
+          return;
+        case 'prompt-shortcuts':
+          void router.navigate({ to: '/$workspaceName/settings/prompt-shortcuts', params });
+          return;
+        case 'shares':
+          void router.navigate({ to: '/$workspaceName/settings/shares', params });
+          return;
+        case 'data':
+          void router.navigate({ to: '/$workspaceName/settings/data', params });
+          return;
         case 'github':
           void router.navigate({ to: '/$workspaceName/settings/github', params });
           return;
@@ -138,5 +154,15 @@ export function useOpenSettings() {
     setOpen(false);
   }, [setOpen]);
 
-  return { openSettings, closeSettings };
+  const preloadSettings = useCallback(
+    (tab?: SettingsTabId) => {
+      if (!workspaceSlug) return;
+      void preloadSettingsCode(
+        tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences'),
+        isMobile
+      ).catch(() => {});
+    },
+    [workspaceSlug, cloudAccountAvailable, isMobile]
+  );
+  return { openSettings, closeSettings, preloadSettings };
 }

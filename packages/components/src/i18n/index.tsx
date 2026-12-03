@@ -3,38 +3,138 @@ import i18next from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import React, { useEffect } from 'react';
 import { Select } from '@lody/ui/select';
-import { useTranslation } from 'react-i18next';
 import { useAtom } from 'jotai';
 import { languageAtom } from '../atoms/settings';
-import type { SupportedLanguage } from '@lody/shared';
+import {
+  bcp47ToSupportedLanguage,
+  normalizeSupportedLanguage,
+  toPushLanguage,
+  type SupportedLanguage,
+} from '@lody/shared';
 import { withPush } from '@/lib/push-notifications';
 
 import en from '../../../../locales/en.json';
 import lang_en from '../../../../locales/modules/lang/en.json';
 import lang_zhCN from '../../../../locales/modules/lang/zh_CN.json';
-import zhCN from '../../../../locales/zh_CN.json';
+import lang_zhHant from '../../../../locales/modules/lang/zh_Hant.json';
+import lang_ja from '../../../../locales/modules/lang/ja.json';
+import lang_ko from '../../../../locales/modules/lang/ko.json';
+import lang_es from '../../../../locales/modules/lang/es.json';
+import lang_fr from '../../../../locales/modules/lang/fr.json';
+import lang_ru from '../../../../locales/modules/lang/ru.json';
 
-export const resources = {
+/* `en` is the fallback language, so its bundle stays eager. Every non-English
+   locale (~500KB each) loads on demand: `ensureLanguageResources` fetches it
+   before init when the detected/stored language is non-English, and before any
+   later language switch, so `i18n.changeLanguage` always sees a real bundle —
+   never the en fallback. */
+const DEFERRED_LOCALE_LOADERS: Record<
+  Exclude<SupportedLanguage, 'en'>,
+  () => Promise<Record<string, unknown>>
+> = {
+  zh_CN: async () => {
+    const module = await import('../../../../locales/zh_CN.json');
+    return { ...module.default, ...notificationMessages.zh };
+  },
+  zh_Hant: async () => {
+    const module = await import('../../../../locales/zh_Hant.json');
+    return { ...module.default, ...notificationMessages.zh_Hant };
+  },
+  ja: async () => {
+    const module = await import('../../../../locales/ja.json');
+    return { ...module.default, ...notificationMessages.ja };
+  },
+  ko: async () => {
+    const module = await import('../../../../locales/ko.json');
+    return { ...module.default, ...notificationMessages.ko };
+  },
+  es: async () => {
+    const module = await import('../../../../locales/es.json');
+    return { ...module.default, ...notificationMessages.es };
+  },
+  fr: async () => {
+    const module = await import('../../../../locales/fr.json');
+    return { ...module.default, ...notificationMessages.fr };
+  },
+  ru: async () => {
+    const module = await import('../../../../locales/ru.json');
+    return { ...module.default, ...notificationMessages.ru };
+  },
+};
+
+export const resources: Record<
+  SupportedLanguage,
+  { translation: Record<string, unknown>; lang: { name: string } }
+> = {
   en: {
     translation: { ...en, ...notificationMessages.en },
     lang: lang_en,
   },
   zh_CN: {
-    translation: { ...zhCN, ...notificationMessages.zh },
+    translation: {},
     lang: lang_zhCN,
   },
+  zh_Hant: {
+    translation: {},
+    lang: lang_zhHant,
+  },
+  ja: {
+    translation: {},
+    lang: lang_ja,
+  },
+  ko: {
+    translation: {},
+    lang: lang_ko,
+  },
+  es: {
+    translation: {},
+    lang: lang_es,
+  },
+  fr: {
+    translation: {},
+    lang: lang_fr,
+  },
+  ru: {
+    translation: {},
+    lang: lang_ru,
+  },
 };
+
+const loadedLanguages = new Set<string>(['en']);
+const languageLoadPromises = new Map<string, Promise<void>>();
+
+export function ensureLanguageResources(language: string): Promise<void> {
+  const normalized = normalizeSupportedLanguage(language) ?? fallbackLanguage;
+  if (loadedLanguages.has(normalized)) {
+    return Promise.resolve();
+  }
+  let pending = languageLoadPromises.get(normalized);
+  if (!pending) {
+    pending = (async () => {
+      const loader = normalized === 'en' ? undefined : DEFERRED_LOCALE_LOADERS[normalized];
+      const bundle = loader ? await loader() : {};
+      if (i18next.isInitialized) {
+        i18next.addResourceBundle(normalized, defaultNS, bundle, true, true);
+      } else {
+        resources[normalized].translation = bundle;
+      }
+      loadedLanguages.add(normalized);
+    })();
+    languageLoadPromises.set(normalized, pending);
+    // A failed fetch must not poison the map — a retry re-issues the import.
+    pending.catch(() => languageLoadPromises.delete(normalized));
+  }
+  return pending;
+}
 
 export const defaultNS = 'translation';
 export const fallbackLanguage = 'en';
 const LANGUAGE_STORAGE_KEY = 'lody-language';
 let initializationPromise: Promise<void> | null = null;
+let latestLanguageRequest = 0;
 
 function coerceSupportedLanguage(value: unknown): SupportedLanguage | null {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  return currentSupportedLanguages.includes(value) ? (value as SupportedLanguage) : null;
+  return normalizeSupportedLanguage(value);
 }
 
 export function parseStoredLanguageValue(raw: string | null | undefined): SupportedLanguage | null {
@@ -61,28 +161,6 @@ export function readStoredLanguagePreference(): SupportedLanguage | null {
   } catch {
     return null;
   }
-}
-
-// Map a BCP-47 tag (e.g. `zh-CN`, `zh-Hans`, `en-US`) to a supported language.
-// BCP-47 tags are case-insensitive and structured as `<base>-<region>-...`, so
-// we lowercase the input and take the base subtag. We don't install
-// i18next-browser-languagedetector for two supported languages — a direct walk
-// over `navigator.languages` is simpler and ships no extra code. Rejected:
-// matching the full tag case-sensitively. `navigator.languages` is usually
-// canonical (`en-US`, `zh-CN`), but a strict match would silently fall through
-// to `en` for any non-canonical casing, which is a footgun.
-const BASE_SUBTAG_TO_SUPPORTED: Record<string, SupportedLanguage> = {
-  en: 'en',
-  // Any Chinese variant maps to Simplified Chinese, since that's the only
-  // Chinese locale we ship.
-  zh: 'zh_CN',
-};
-
-function bcp47ToSupportedLanguage(tag: string): SupportedLanguage | null {
-  // Electron returns BCP-47 tags, while some Linux locale configurations still
-  // surface the legacy underscore spelling. Treat both separators identically.
-  const base = tag.toLowerCase().split(/[-_]/)[0];
-  return BASE_SUBTAG_TO_SUPPORTED[base] ?? null;
 }
 
 export function detectBrowserLanguage(): SupportedLanguage | null {
@@ -112,43 +190,80 @@ export function detectBrowserLanguage(): SupportedLanguage | null {
   return null;
 }
 
-export const initI18n = async (language: string) => {
-  const nextLanguage = coerceSupportedLanguage(language) ?? fallbackLanguage;
-
+function ensureI18nInitialized(): Promise<void> {
   if (!initializationPromise) {
-    initializationPromise = i18next
-      .use(initReactI18next)
-      .init({
-        // The first call happens at module bootstrap with the stored/detected
-        // preference. Initializing directly in that language avoids committing
-        // one English frame before AppInitializer's effect can reconcile it.
-        lng: nextLanguage,
-        fallbackLng: fallbackLanguage,
-        defaultNS,
-        ns: [defaultNS],
-        keySeparator: false,
-        debug: import.meta.env.DEV && import.meta.env.MODE !== 'test',
-        resources,
-        backend: [],
-        interpolation: {
-          escapeValue: false,
-        },
-        react: {
-          useSuspense: false,
-        },
-        initImmediate: false,
-      })
-      .then(() => undefined);
+    try {
+      // Initialize synchronously with the eager fallback (`en`) so react-i18next
+      // registers its singleton before any component renders. Otherwise a host
+      // that mounts before `initI18n` resolves hits `useTranslation()`'s `!i18n`
+      // early return (skipping hooks) and crashes with a hook-order mismatch on
+      // its next render.
+      initializationPromise = i18next
+        .use(initReactI18next)
+        .init({
+          lng: fallbackLanguage,
+          fallbackLng: fallbackLanguage,
+          defaultNS,
+          ns: [defaultNS],
+          keySeparator: false,
+          debug: import.meta.env.DEV && import.meta.env.MODE !== 'test',
+          resources,
+          backend: [],
+          interpolation: {
+            escapeValue: false,
+          },
+          react: {
+            useSuspense: false,
+          },
+          initImmediate: false,
+        })
+        .then(() => undefined);
+    } catch (error) {
+      // `use`/`init` throws synchronously when the react-i18next plugin is a
+      // partial mock in tests — keep the promise resolved so callers and the
+      // floating bootstrap call don't surface an unhandled rejection.
+      console.warn('i18n init failed:', error);
+      initializationPromise = Promise.resolve();
+    }
+  }
+  return initializationPromise;
+}
+
+export const initI18n = async (language: string) => {
+  const requestId = ++latestLanguageRequest;
+  const nextLanguage = coerceSupportedLanguage(language) ?? fallbackLanguage;
+  const initPromise = ensureI18nInitialized();
+
+  let resourcesLoaded = true;
+  try {
+    await ensureLanguageResources(nextLanguage);
+  } catch (error) {
+    resourcesLoaded = false;
+    console.warn(`Failed to load i18n resources for ${nextLanguage}:`, error);
   }
 
-  await initializationPromise;
+  await initPromise;
+
+  if (!resourcesLoaded || requestId !== latestLanguageRequest) {
+    return;
+  }
 
   if (i18next.resolvedLanguage === nextLanguage || i18next.language === nextLanguage) {
     return;
   }
 
-  await i18next.changeLanguage(nextLanguage);
+  try {
+    await i18next.changeLanguage(nextLanguage);
+  } catch (error) {
+    console.warn(`i18n changeLanguage(${nextLanguage}) failed:`, error);
+  }
 };
+
+/* Direct `i18n.changeLanguage` calls skip the lazy-bundle fetch and would fall
+   back to English for zh_CN — every language switch must go through this. */
+export async function setAppLanguage(language: string): Promise<void> {
+  await initI18n(language);
+}
 
 export const currentSupportedLanguages = Object.keys(resources);
 export const languageCodeToName = Object.fromEntries(
@@ -165,7 +280,6 @@ const languageOptions = currentSupportedLanguages.map((lang) => ({
 }));
 
 export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: string }) => {
-  const { i18n } = useTranslation();
   const [language, setLanguage] = useAtom(languageAtom);
   return (
     <Select.Root
@@ -175,12 +289,12 @@ export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: stri
       onValueChange={(value) => {
         if (value == null) return;
         setLanguage(value);
-        void i18n.changeLanguage(value);
+        void setAppLanguage(value);
         if (typeof window === 'undefined' || window.__LODY_ELECTRON__ === true) {
           return;
         }
         void withPush((pushClient) => {
-          void pushClient.User.setLanguage(value === 'en' ? 'en' : 'zh');
+          void pushClient.User.setLanguage(toPushLanguage(value));
         }).catch((error: unknown) => {
           console.error('Failed to sync Push language', error);
         });
@@ -202,8 +316,6 @@ export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: stri
 
 // sub window language change
 export const LanguageProvider = ({ children }: { children: React.ReactNode }) => {
-  const { i18n } = useTranslation();
-
   useEffect(() => {
     const handler = (e: StorageEvent) => {
       if (e.key === LANGUAGE_STORAGE_KEY) {
@@ -211,14 +323,14 @@ export const LanguageProvider = ({ children }: { children: React.ReactNode }) =>
         if (!nextLanguage) {
           return;
         }
-        void i18n.changeLanguage(nextLanguage);
+        void setAppLanguage(nextLanguage);
       }
     };
     window.addEventListener('storage', handler);
     return () => {
       window.removeEventListener('storage', handler);
     };
-  }, [i18n]);
+  }, []);
   return children;
 };
 

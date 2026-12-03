@@ -14,11 +14,11 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   request ordinary Session archive through the local Host authority; this requires
   no product-cloud port. [Contract](../../apps/cli/src/automations/README.md).
 - Shared packages stay platform-neutral. The public Electron composition
-  selects `local` explicitly; private Web/mobile entries and cloud composition
+  selects `local` explicitly; Web, Capacitor mobile entries and cloud composition
   roots may inject `cloud` without forking those shared packages.
-- The OSS desktop entry is local-only and must not make authenticated product-cloud requests;
+- The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
-- An absent platform selector resolves to `local`; public build scripts must
+- An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when
   unrelated PostHog variables exist in the caller's shell.
@@ -31,14 +31,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Telemetry privacy
 
-- E2EE and unconfirmed workspace scopes must not record or upload replay. Only a
-  matching account, route, workspace and verified plaintext descriptor may enable
-  it; an ordinary provisional runtime or listing is not plaintext proof. Pause
-  before switching targets and discard buffered work across that boundary.
-- Automatic exceptions in those scopes use a fixed diagnostic vocabulary. Shared
-  main/daemon processes cannot infer one workspace mode and always use that
-  vocabulary. Preserve detailed local, user-submitted support reports.
-  [SDK buffering rationale](../../.agents/notes/implemented/bug-fix/2026-10-29-workspace-telemetry-privacy.md).
+- Cloud surfaces (desktop, web, mobile, and CLI) share minimal product usage counts and redacted errors by default and follow one unified account-level usage sharing switch in Settings → About. Honor opt-out before collection and delivery, including queued events, early boot reports, local PostHog storage, CLI daemons, and account-side analytics. Local composition always disables telemetry.
+
+- Disable session replay, DOM autocapture, network recording, pageview/pageleave browsing capture, analytics cookies, and workspace or person profile property updates in every workspace.
+- Project analytics at the upload boundary, including queued requests. Allow only the minimal registered event set (message submissions, sign-ups, launches/active heartbeats, agent provider usage, boot failures, `$identify`, and `$exception`), opaque identifiers, coarse platform/OS/SDK metadata, fixed `cli_type` and normalized builtin `agent_type` (`other` for custom/registry), boolean `is_new_user` on OAuth return, and fixed exception categories. Drop application context, page titles and URLs, free text, stacks and nested properties. User-submitted support reports have a separate delivery path.
 
 ## Streams token capability
 
@@ -87,9 +83,17 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Optional `memberProfiles` is a display directory scoped to the live account and
   workspace. Resolve its crypto user IDs through verified ledger members; it cannot
   grant permissions, pin keys, identify the creator, or block ledger availability.
+- Device display profiles are optional, untrusted labels keyed by the original
+  device signing public key. Attach owner names only through that device's verified
+  ledger member. Report only the current host's metadata; missing fields never borrow
+  another device's values. Labels cannot alter admission, keys or revocation targets.
+- Optional `subscribeLedgerHead` belongs to an open control reader. Its values are
+  refresh hints, never verified checkpoints or permission grants; callers fetch
+  and verify original suffixes and unsubscribe when their scope closes. Absence or
+  failure preserves verified reads and manual refresh, without a new polling loop.
 - Account-only machine-policy display reads return opaque ciphertext and untrusted
   metadata. They never replace device-authenticated execution freshness, and a
-  server removal tombstone never substitutes for a verified policy-history pin.
+  server removal tombstone never substitutes for a verified latest-policy pin.
 
 - `e2eeMachineScope` is an explicit single-workspace machine-service composition.
   It has no ordinary Streams/account capabilities or account catalog bootstrap.
@@ -97,4 +101,5 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   and the encrypted runtime own access and protected Streams tokens respectively.
 - Optional `runtime.readIdentity` returns only workspace ID/genesis from the expected
   account's retained verified ledger, releasing its temporary read before replying.
-  Missing capability fails closed; never fall back to unleased `status`.
+  Missing capability fails closed; never fall back to unleased `status`. A server
+  answer other than encrypted is admitted only after it reports missing identity.

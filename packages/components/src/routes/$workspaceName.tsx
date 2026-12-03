@@ -2,6 +2,9 @@ import { createFileRoute, notFound, Outlet, redirect } from '@tanstack/react-rou
 import { BootNavigate } from '@/components/boot-navigate';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useAtomValue } from 'jotai';
+import { workspaceContentModeAtom } from '../atoms/workspace-content-mode';
+import { runtimeAtom } from '../atoms/runtime';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useCloudQuery } from '@lody/platform/react';
@@ -19,6 +22,7 @@ import {
   recordWorkspaceAccessDenied,
   resolveOptimisticWorkspaceRouteGuard,
   resolveWorkspaceAccessDeniedFallback,
+  isAdmittedEncryptedWorkspace,
 } from '@/lib/workspace-route-guard';
 import { RouteMessage } from '@/components/route-message';
 import { BlockingWaitPlaceholder } from '@/components/blocking-wait-placeholder';
@@ -225,9 +229,6 @@ function CloudWorkspaceGuardRoute() {
     );
   };
 
-  // ==========================================================================
-  // OPTIMISTIC RENDERING PATH (hasLocalToken = true)
-  // ==========================================================================
   // When user has a locally cached auth token, we skip blocking loading states
   // and render content immediately for better perceived performance.
   //
@@ -250,7 +251,6 @@ function CloudWorkspaceGuardRoute() {
   // The critical distinction: we only skip loading states when access is
   // UNKNOWN. Once server confirms denial, we block rendering to prevent
   // unauthorized access to workspace UI.
-  // ==========================================================================
   if (confirmedUnauthenticated) {
     // The root sign-out path redirects from here; if it never does, this wait
     // still has to offer a way out.
@@ -383,6 +383,10 @@ function PlaintextWorkspaceAuthedRoute({
 }) {
   const { t } = useTranslation();
   const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const runtime = useAtomValue(runtimeAtom);
+  const accessConfirmed =
+    serverAccessConfirmed || isAdmittedEncryptedWorkspace(workspaceName, mode, runtime);
 
   useEffect(() => {
     if (!organizationsLoading) setOrgSettled(true);
@@ -396,7 +400,7 @@ function PlaintextWorkspaceAuthedRoute({
       organizations,
       activeOrganization,
       error: organizationsError,
-      serverAccessConfirmed,
+      serverAccessConfirmed: accessConfirmed,
     });
 
     if (optimisticGuard === 'redirect') {
@@ -476,7 +480,7 @@ function PlaintextWorkspaceAuthedRoute({
     organizations,
     activeOrganization,
     error: organizationsError,
-    serverAccessConfirmed,
+    serverAccessConfirmed: accessConfirmed,
   });
 
   if (workspaceGuard === 'redirect') {

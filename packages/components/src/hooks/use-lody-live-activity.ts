@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { normalizeSupportedLanguage, type SupportedLanguage } from '@lody/shared/language';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
 import { iosLiveActivitiesEnabledAtom, userAtom } from '@/atoms';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
@@ -30,6 +32,7 @@ export type LodyLiveActivitySyncPayload = {
   activityId: string;
   workspaceId: string;
   workspaceName: string;
+  contentMode?: 'plaintext' | 'e2ee';
   totalCount: number;
   statusCounts: LiveActivityStatusCounts;
   items: LiveActivityConversationItem[];
@@ -44,6 +47,7 @@ export type LodyLiveActivitySyncResult = {
 
 export type LodyLiveActivityPermissionActionsConfig = {
   authToken?: string;
+  permissionActionsEnabled?: boolean;
   convexSiteUrl: string;
 };
 
@@ -96,25 +100,84 @@ function getLiveActivityBridge(): LodyLiveActivityBridge | null {
   return bridge;
 }
 
+const COMPACT_UPDATED_AT: Record<
+  SupportedLanguage,
+  {
+    now: string;
+    minutes: (n: number) => string;
+    hours: (n: number) => string;
+    days: (n: number) => string;
+  }
+> = {
+  en: {
+    now: 'now',
+    minutes: (n) => `${n}m`,
+    hours: (n) => `${n}h`,
+    days: (n) => `${n}d`,
+  },
+  zh_CN: {
+    now: '刚刚',
+    minutes: (n) => `${n}分钟前`,
+    hours: (n) => `${n}小时前`,
+    days: (n) => `${n}天前`,
+  },
+  zh_Hant: {
+    now: '剛剛',
+    minutes: (n) => `${n}分鐘前`,
+    hours: (n) => `${n}小時前`,
+    days: (n) => `${n}天前`,
+  },
+  ja: {
+    now: 'たった今',
+    minutes: (n) => `${n}分前`,
+    hours: (n) => `${n}時間前`,
+    days: (n) => `${n}日前`,
+  },
+  ko: {
+    now: '방금',
+    minutes: (n) => `${n}분 전`,
+    hours: (n) => `${n}시간 전`,
+    days: (n) => `${n}일 전`,
+  },
+  es: {
+    now: 'ahora',
+    minutes: (n) => `${n} min`,
+    hours: (n) => `${n} h`,
+    days: (n) => `${n} d`,
+  },
+  fr: {
+    now: 'à l’instant',
+    minutes: (n) => `${n} min`,
+    hours: (n) => `${n} h`,
+    days: (n) => `${n} j`,
+  },
+  ru: {
+    now: 'сейчас',
+    minutes: (n) => `${n} мин`,
+    hours: (n) => `${n} ч`,
+    days: (n) => `${n} д`,
+  },
+};
+
 function formatCompactUpdatedAt(value: number, nowMs: number, language: string): string {
   if (!Number.isFinite(value) || value <= 0) return '';
   const elapsedMs = Math.max(0, nowMs - value);
   const minute = 60_000;
   const hour = 60 * minute;
   const day = 24 * hour;
-  const isChinese = language.startsWith('zh');
+  const formatter = COMPACT_UPDATED_AT[normalizeSupportedLanguage(language) ?? 'en'];
 
-  if (elapsedMs < minute) return isChinese ? '刚刚' : 'now';
+  if (elapsedMs < minute) return formatter.now;
   if (elapsedMs < hour) {
     const minutes = Math.max(1, Math.floor(elapsedMs / minute));
-    return isChinese ? `${minutes}分钟前` : `${minutes}m`;
+    return formatter.minutes(minutes);
   }
   if (elapsedMs < day) {
     const hours = Math.max(1, Math.floor(elapsedMs / hour));
-    return isChinese ? `${hours}小时前` : `${hours}h`;
+    return formatter.hours(hours);
   }
   const days = Math.max(1, Math.floor(elapsedMs / day));
-  return isChinese ? `${days}天前` : `${days}d`;
+  return formatter.days(days);
 }
 
 /**
@@ -184,6 +247,7 @@ export function useLodyLiveActivity({ workspaceName }: { workspaceName: string }
   const { t, i18n } = useTranslation();
   const now = useStableNow(LIVE_ACTIVITY_RECHECK_INTERVAL_MS);
   const userId = user?.id ?? null;
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const liveActivitiesEnabled = useAtomValue(iosLiveActivitiesEnabledAtom);
   const nativeIOSAppShell = isNativeIOSAppShell();
 
@@ -206,7 +270,14 @@ export function useLodyLiveActivity({ workspaceName }: { workspaceName: string }
   // away in the sync effect. Gate the computation itself instead. The two
   // conditions are not equivalent: the atom defaults to `true`, so without the
   // shell check every desktop build rebuilds the summary it can never show.
-  const enabled = activityTarget !== null && nativeIOSAppShell && liveActivitiesEnabled;
+  const enabled =
+    activityTarget !== null &&
+    nativeIOSAppShell &&
+    liveActivitiesEnabled &&
+    runtime !== null &&
+    runtime.workspaceId === activityTarget.workspaceId &&
+    runtime.accountId === userId &&
+    (runtime.contentMode === 'plaintext' || runtime.contentMode === 'e2ee');
 
   /**
    * One pass over the presence snapshot instead of one `findFreshSessionPresenceState`
@@ -307,11 +378,25 @@ export function useLodyLiveActivity({ workspaceName }: { workspaceName: string }
       activityId,
       workspaceId,
       workspaceName,
+      contentMode: runtime?.contentMode,
       totalCount,
       statusCounts,
-      items,
+      items:
+        runtime?.contentMode === 'e2ee'
+          ? items.map(({ permissionRequestId: _requestId, ...item }) => item)
+          : items,
     };
-  }, [activityTarget, defaultTitle, enabled, i18n.language, now, t, throttledInput, workspaceName]);
+  }, [
+    activityTarget,
+    defaultTitle,
+    enabled,
+    i18n.language,
+    now,
+    t,
+    throttledInput,
+    workspaceName,
+    runtime?.contentMode,
+  ]);
 
   useEffect(() => {
     if (!payload) return undefined;
@@ -333,14 +418,14 @@ export function useLodyLiveActivity({ workspaceName }: { workspaceName: string }
   const activityId = activityTarget?.activityId;
 
   useEffect(() => {
-    if (!nativeIOSAppShell || liveActivitiesEnabled || !activityId) return undefined;
+    if (!nativeIOSAppShell || enabled || !activityId) return undefined;
     getLiveActivityBridge()
       ?.endConversationSummary({ activityId })
       .catch((error: unknown) => {
         console.error('Failed to end disabled Lody Live Activity', error);
       });
     return undefined;
-  }, [activityId, liveActivitiesEnabled, nativeIOSAppShell]);
+  }, [activityId, enabled, nativeIOSAppShell]);
 
   useEffect(() => {
     if (!nativeIOSAppShell || !activityId) return undefined;

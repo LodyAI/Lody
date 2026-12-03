@@ -18,8 +18,8 @@ tuning shortcut are in [`README.md`](README.md).
 - Ordinary site HTTPS navigation must remain in the browser. The global head owns
   an app-id-only iOS Smart App Banner; never add an `app-argument`. The empty files
   in `public/.well-known/` deliberately revoke previously published iOS/Android
-  app-link associations; keep them empty unless a public client explicitly owns
-  and documents universal-link handling.
+  app-link associations; keep Android associations empty and allow only the recovery
+  `webcredentials` exception below for Apple. Universal links remain revoked.
 
 ## Marketing shell (pricing / download / changelog)
 
@@ -38,10 +38,13 @@ tuning shortcut are in [`README.md`](README.md).
 - The field is **hosted once** via `MarketingAtmosphereHost` in `site-root-provider`
   (price / download / changelog share one GL context; off-route pauses without teardown).
 - Pricing content lives in `components/pricing-page.tsx` + `app/pricing.css` (Vue-ported table +
-  plans + FAQ). Public Plus uses standard pricing: `$8`/seat/mo (`$96`/yr),
-  monthly `$10`. The early-bird campaign has ended; do not restore promotional
-  banners, deadlines, or a client clock/env gate. Billing toggle animates via
-  `@number-flow/react` (digit odometer) and the billing note swap.
+  plans + FAQ). Prerendered HTML keeps standard list pricing (`$8`/seat/mo (`$96`/yr),
+  monthly `$10`) so static HTML never depends on a build clock; after mount,
+  `usePublicPromo` optionally overlays active first-period campaigns from
+  `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL` (`/api/billing/public-promo`) on `/price`
+  and in the narrow strip below `SiteNav` on the landing page, expiring immediately at
+  the server-authoritative `endsAt`. Billing toggle animates via `@number-flow/react`
+  (digit odometer) and the billing note swap.
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token — check that before moving a component between
   marketing and reading (blog/docs) surfaces.
@@ -71,8 +74,8 @@ tuning shortcut are in [`README.md`](README.md).
   on the shared `index-*.css` parse. Docs keep that sheet render-blocking.
   The deployable static build output is `site-docs/out/client`; do not publish the
   SSR server bundle.
-- `src/routeTree.gen.ts`, `public/sitemap.xml`, `public/docs-search.json`, `public/llms.txt`,
-  `public/llms-full.txt`, `public/rss.xml`, `public/rss-zh.xml`,
+- `src/routeTree.gen.ts`, `public/sitemap.xml`, `public/sitemap-*.xml`, `public/docs-search.json`, `public/llms.txt`,
+  `public/llms-full.txt`, `public/rss.xml`, `public/rss-*.xml`,
   `lib/blog-reading-time.generated.ts`, and `lib/docs-faq.generated.ts` are
   generated and ignored. `pretypecheck` runs `tsr generate`; `generate` writes
   the SEO files. Do not edit or format the generated route tree or generated
@@ -89,18 +92,20 @@ tuning shortcut are in [`README.md`](README.md).
   blog, changelog, and pricing `head()` titles go through `brandTitle` so they
   get `| Lody`; landing/download titles already include the brand and must not be
   double-suffixed. Visible `DocsTitle` stays unbranded.
-- Canonical page URLs should match Cloudflare Pages' directory form (`/`, `/zh/`,
-  `/docs/.../`, `/zh/docs/.../`); file URLs keep their extension. `/home` and
-  `/zh/home` are compatibility routes and should stay `noindex,follow`.
+- Canonical page URLs should match Cloudflare Pages' directory form (`/`, `/<locale>/`,
+  `/docs/.../`, `/<locale>/docs/.../`); file URLs keep their extension. `/home` and
+  `/<locale>/home` are compatibility routes that stay `noindex,follow`, omit
+  `canonical`/`og:url`/`hreflang`/JSON-LD, and receive no internal links.
 - Unmatched URLs must not SPA-fallback to the homepage: prerender `/404` to
   `out/client/404.html` (Cloudflare Pages serves that file with HTTP 404). The 404
   document is `noindex,follow` and must not canonicalize to `/`. Do not add a Vite
   `configurePreviewServer` 404 interceptor — TanStack prerender uses that
   preview server to fetch pages that do not exist on disk yet. Use
   `pnpm --filter @lody/site-docs preview:static` to emulate the static host.
-- Docs pages that have an MDX `## FAQ` / `## 常见问题` section emit FAQPage
-  JSON-LD through `pageHead` (`lib/docs-faq.ts`); do not duplicate that FAQ copy
-  in a second catalog.
+- Docs pages that have a localized MDX FAQ heading (`## FAQ`, `## 常见问题`, `## 常見問題`,
+  `## よくある質問`, `## 자주 묻는 질문`, `## Preguntas frecuentes`, `## Questions fréquentes`,
+  `## Часто задаваемые вопросы`) emit FAQPage JSON-LD through `pageHead` (`lib/docs-faq.ts`);
+  do not duplicate that FAQ copy in a second catalog.
 
 ## Product replica boundary
 
@@ -118,3 +123,13 @@ tuning shortcut are in [`README.md`](README.md).
   imports, and fully rendered in the prerendered HTML. Register the component in
   `components/mdx.tsx`; rationale:
   [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
+
+## Recovery passkey association exception
+
+Owner's 2026-11-10 Web recovery direction permits
+`public/.well-known/apple-app-site-association` (relative to `site-docs`) to contain
+only `webcredentials.apps` for the reviewed native app identifiers. This is a
+passkey-only exception to empty association revocations. Never add `applinks`,
+`appclips`, universal-link handlers or Android website VIEW filters. Keep
+`.well-known/assetlinks.json` as the empty array. Ordinary HTTPS links still open
+in the browser; this exception grants no app-link navigation.

@@ -137,7 +137,20 @@ describe('MachineRuntime remote bridge transitions', () => {
   });
 });
 
-it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
+const sorbetRemoteRequests = {
+  'sorbet/credentials-list': { configId: 'config' },
+  'sorbet/credentials-logout': { configId: 'config', providerId: '提供商 / 账户' },
+  'sorbet/providers-list': { configId: 'config' },
+  'sorbet/providers-update': {
+    configId: 'config',
+    providerId: 'gateway',
+    provider: { name: 'Gateway', protocol: 'openai-responses', baseUrl: 'https://e.test' },
+  },
+  'sorbet/providers-delete': { configId: 'config', providerId: 'gateway' },
+  'sorbet/models-list': { configId: 'config' },
+} as const;
+
+it.each(Object.keys(sorbetRemoteRequests) as Array<keyof typeof sorbetRemoteRequests>)(
   'rejects %s at encrypted remote ingress before dispatch',
   async (method) => {
     const { runtime, handler } = createHarness(true);
@@ -148,15 +161,12 @@ it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
         return { ok: true };
       },
     });
-    const request =
-      method === 'sorbet/credentials-list'
-        ? { method, workspaceId: 'workspace', machineId: 'machine', params: { configId: 'config' } }
-        : {
-            method,
-            workspaceId: 'workspace',
-            machineId: 'machine',
-            params: { configId: 'config', providerId: '提供商 / 账户' },
-          };
+    const request = {
+      method,
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      params: sorbetRemoteRequests[method],
+    } as import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest;
     await expect(runtime.handleEncryptedFeatureRpc(request)).rejects.toThrow(
       'e2ee_feature_unavailable'
     );
@@ -219,6 +229,71 @@ it('admits encrypted file and preview features through machine dispatch while re
   expect([...files.keys()]).toEqual(['private.ts']);
 });
 
+it('forks for the verified signer, owner or shared member, never a claimed requester', async () => {
+  const { runtime, handler } = createHarness(true);
+  const forks: unknown[] = [];
+  Object.assign(handler, {
+    handleEncryptedSessionFork: async (spec: unknown, executionRequesterUserId: string) => {
+      forks.push({ spec, executionRequesterUserId });
+      return { ok: true, result: { status: 'ok' } };
+    },
+    handleLocalMachineRpc: async () => {
+      throw new Error('encrypted fork bypassed its verified identity');
+    },
+  });
+  const request = {
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    method: 'session/fork' as const,
+    params: {
+      sourceSessionId: 'session',
+      sourceTurnId: 'assistant-1',
+      targetSessionId: 'target',
+      requestedByUserId: 'member-account',
+    },
+  };
+  const context = (requester?: { accountId: string; executionUserId: string }) => ({
+    requestId: 'b'.repeat(32),
+    requesterDevice: 'c'.repeat(64),
+    expiresAt: Date.now() + 60_000,
+    signal: new AbortController().signal,
+    ...(requester ? { requester } : {}),
+  });
+  const member = { accountId: 'member-account', executionUserId: 'e2ee-member:aa' };
+  await runtime.handleEncryptedFeatureRpc(request, context(member));
+  expect(forks).toEqual([{ spec: request.params, executionRequesterUserId: 'e2ee-member:aa' }]);
+  // The request may not name anyone but its signer, and an unverified signer never forks.
+  await expect(
+    runtime.handleEncryptedFeatureRpc(
+      { ...request, params: { ...request.params, requestedByUserId: 'owner' } },
+      context(member)
+    )
+  ).rejects.toThrow('e2ee_feature_requester');
+  await expect(runtime.handleEncryptedFeatureRpc(request, context())).rejects.toThrow(
+    'e2ee_feature_requester'
+  );
+  expect(forks).toHaveLength(1);
+
+  const work: unknown[] = [];
+  Object.assign(handler, {
+    handleEncryptedSessionWork: async (input: unknown, requester: unknown) => {
+      work.push({ input, requester });
+      return { ok: true };
+    },
+  });
+  const cancel = {
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    method: 'session/cancel' as const,
+    params: { sessionId: 'session', turnId: 'assistant-1' },
+  };
+  await expect(runtime.handleEncryptedFeatureRpc(cancel, context())).rejects.toThrow(
+    'e2ee_feature_requester'
+  );
+  await runtime.handleEncryptedFeatureRpc(cancel, context(member));
+  expect(work).toEqual([{ input: cancel, requester: member }]);
+});
+
 it('requires live verified authority for encrypted ACP interaction routing', async () => {
   const { runtime, handler } = createHarness(true);
   const request = {
@@ -258,3 +333,83 @@ it('requires live verified authority for encrypted ACP interaction routing', asy
     'e2ee_feature_unavailable'
   );
 });
+
+it('keeps account memory providers off the encrypted feature ingress', async () => {
+  const { runtime, handler } = createHarness(true);
+  const dispatched: unknown[] = [];
+  Object.assign(handler, {
+    handleLocalMachineRpc: async (request: unknown) => {
+      dispatched.push(request);
+      return { ok: true, result: { type: 'machine/memory', status: 'ready', memories: [] } };
+    },
+  });
+  const base = {
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    method: 'machine/memory' as const,
+  };
+  for (const params of [
+    { action: 'list' as const, providerId: 'everme' },
+    { action: 'signIn' as const, providerId: 'everme' },
+    { action: 'install' as const, providerId: 'everme' },
+    { action: 'connect' as const, providerId: 'everme', targets: ['codex'] },
+  ])
+    await expect(runtime.handleEncryptedFeatureRpc({ ...base, params })).rejects.toThrow(
+      'e2ee_feature_unavailable'
+    );
+  expect(dispatched).toEqual([]);
+  const identity = { ...base, params: { action: 'list' as const, providerId: 'nowledge-mem' } };
+  await runtime.handleEncryptedFeatureRpc(identity);
+  expect(dispatched).toEqual([identity]);
+});
+
+it.each(['ios-simulator/control', 'ios-simulator/agent-control'] as const)(
+  'allows local %s in an encrypted workspace while keeping ordinary turn dispatch blocked',
+  async (method) => {
+    const { runtime, handler, state } = createHarness(true);
+    const dispatched: unknown[] = [];
+    const response = {
+      type: 'ios-simulator/control_response' as const,
+      sessionId: 'session',
+      success: true,
+      devices: [],
+    };
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    Object.assign(handler, {
+      handleLocalMachineRpc: async (request: unknown, signal?: AbortSignal) => {
+        dispatched.push(request);
+        receivedSignal = signal;
+        return response;
+      },
+    });
+    const routing = { workspaceId: 'workspace', machineId: 'machine' };
+    const params = { sessionId: 'session', command: { action: 'list' as const } };
+    const request =
+      method === 'ios-simulator/control'
+        ? { ...routing, method, params: { ...params, requestedByUserId: 'owner' } }
+        : { ...routing, method, params };
+    await expect(runtime.dispatchLocalMachineRpc(request, controller.signal)).resolves.toEqual(
+      response
+    );
+    expect(dispatched).toEqual([request]);
+    controller.abort();
+    expect(receivedSignal?.aborted).toBe(true);
+    await expect(
+      runtime.dispatchLocalMachineRpc({
+        ...routing,
+        method: 'session/dispatch-turn',
+        params: {
+          sessionId: 'session',
+          userTurnId: 'turn',
+          userId: 'owner',
+          timestamp: '2026-11-23T00:00:00Z',
+          inputConfig: {},
+        },
+      })
+    ).rejects.toThrow('e2ee_feature_unavailable');
+    expect(dispatched).toEqual([request]);
+    expect(runtime.isRemoteBridgeAttached()).toBe(false);
+    expect(state).toEqual({ transportAttached: false, backfillEnabled: false });
+  }
+);

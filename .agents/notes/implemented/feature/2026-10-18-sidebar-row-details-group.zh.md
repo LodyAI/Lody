@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-Updated 行原本只有一个孤立的 `Show Project` 开关挂在浮层底部，在 Updated 视图之外永远处于禁用态；与此同时 Workspace 行新增了不可关闭的 branch+时间行，有用户想收掉它——再并排追加一根开关只会显得是无结构的堆叠。浮层现在以 `Details` 组收尾，第二行的每段内容各有一个开关（`Show Project`、`Show Branch`），在任何 organize 模式下都可交互，行则把自身携带的段拼进同一条 meta line。代价是：branch 开关关闭时 Workspace 的整条 branch+时间行一起消失，两段全关会让所有两行行退回单行，且默认路径下 Updated 的 repo 行也会开始显示 branch 段。
+Updated 行原本只有一个孤立的 `Show Project` 开关挂在浮层底部，在 Updated 视图之外永远处于禁用态；与此同时 Workspace 行新增了不可关闭的 branch+时间行，有用户想收掉它——再并排追加一根开关只会显得是无结构的堆叠。筛选菜单里第二行的每段内容各有一个开关行（`Show Project`、`Show Branch`），在任何 organize 模式下都可交互，行则把自身携带的段拼进同一条 meta line。代价是：branch 开关关闭时 Workspace 的整条 branch+时间行一起消失，两段全关会让所有两行行退回单行，且默认路径下 Updated 的 repo 行也会开始显示 branch 段。
 
 ## 决策
 
@@ -18,7 +18,7 @@ Updated 行原本只有一个孤立的 `Show Project` 开关挂在浮层底部�
 
 `sidebar-row-shared.tsx` 的 `SidebarBranchSegment` 负责渲染该段；`SidebarSessionMetaLine` 在 Workspace 行复用它，Updated 行则把项目段与 branch 段拼进同一个 `[data-sidebar-session-meta]` 容器。行高跟随拼装结果：任意一段显示即两行，全关则单行。嵌套 opened 子行在所有状态下保持单行，子行的 tall 连接线（`tallOpener`、`followsTallOpener`）现在会参考 branch 偏好，保证树形几何与 opener 实际渲染的行数一致。移动端行为不变（时间贴右缘、无第二行）。
 
-浮层在 `Details` 组标题下列出两个开关，行几何与 radio 选项一致。开关描述的是持久内容而非当前 organize 模式，因此任何行都不会禁用：禁用行、触摸提示、右侧 tooltip 的整套机制被删除，两个语言包移除 `updatedProjectNamesUnavailable`。切换开关不关闭菜单。新增 i18n key：`sidebar.filter.detailsHeading`、`sidebar.filter.showBranchNames`。偏好变化上报 `settings/changed`，key 为 `sidebar_show_branch_names`。
+两个开关是扁平筛选菜单里的普通行——带 `Details` 组标题的分节浮层后来已被重新设计掉，开关及其语义保持不变。开关描述的是持久内容而非当前 organize 模式，因此任何行都不会禁用：禁用行、触摸提示、右侧 tooltip 的整套机制被删除，两个语言包移除 `updatedProjectNamesUnavailable`。切换开关不关闭菜单。新增 i18n key：`sidebar.filter.showBranchNames`（`detailsHeading` 随扁平化 redesign 移除的分节标题一并删除）。偏好变化上报 `settings/changed`，key 为 `sidebar_show_branch_names`。
 
 ## 备选与取舍
 

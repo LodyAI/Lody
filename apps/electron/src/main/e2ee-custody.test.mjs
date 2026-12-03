@@ -9,7 +9,8 @@ import test from 'node:test'
 import { Effect, Exit, Fiber, Scope } from 'effect'
 import { Bytes, verifySignature } from '@lody/e2ee-core/protocol'
 import { signGenesisRecord } from '@lody/e2ee-core/protocol'
-import { makeDesktopE2eeCustody } from './e2ee-custody.mts'
+import { DesktopSafeStorageLockedError, makeDesktopE2eeCustody } from './e2ee-custody.mts'
+import { classifySafeStorageFailure } from './safe-storage-classification.ts'
 
 // An authenticated synthetic native boundary, never a real OS keychain claim.
 const wrapping = Buffer.alloc(32, 72)
@@ -65,6 +66,49 @@ const candidateBody = () => {
   body.fill(98, header + 41)
   return body
 }
+void test('custody creation and reopen leave no unwiped Buffer copies of KEK or credentials', async (t) => {
+  const directory = await fixture(t)
+  const secrets = new Set()
+  const allocations = []
+  const originalFrom = Buffer.from
+  t.mock.method(Buffer, 'from', function (...args) {
+    const buffer = Reflect.apply(originalFrom, Buffer, args)
+    if (buffer.length === 32) {
+      allocations.push({ buffer, hex: buffer.toString('hex') })
+    }
+    return buffer
+  })
+  const storage = backend({
+    encryptStringAsync: async (value) => {
+      secrets.add(value)
+      return backend().encryptStringAsync(value)
+    }
+  })
+  let retained
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await execute(
+      Effect.gen(function* () {
+        const owner = yield* makeDesktopE2eeCustody({
+          directory,
+          platform: 'linux',
+          safeStorage: storage
+        })
+        const device =
+          attempt === 0 ? yield* owner.createDevice(hash()) : yield* owner.openDevice(hash())
+        const credential = yield* owner.prepareDeviceCredential(hash(), device.publicKey)
+        secrets.add(credential.credential)
+        assert.equal(yield* owner.deviceCredential(hash(), device.publicKey), credential.credential)
+        if (retained) assert.deepEqual(credential, retained)
+        retained = credential
+      })
+    )
+  }
+  // Inspect the actual allocations after their owning scopes have closed.
+  for (const { buffer, hex } of allocations) {
+    if (secrets.has(hex))
+      assert.deepEqual(buffer, Buffer.alloc(32), 'secret Buffer copy survived close')
+  }
+})
 void test('rejects unavailable and basic_text before creating any storage', async (t) => {
   const directory = await fixture(t)
   for (const [changes, code] of [
@@ -413,7 +457,7 @@ void test('hard process exit releases the OS mutex and preserves the same KEK be
         command: process.execPath,
         args: [
           '--import',
-          import.meta.resolve('tsx'),
+          new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href,
           '--input-type=module',
           '-e',
           child,
@@ -762,7 +806,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
     })));
     console.log(JSON.stringify(result));
   `
-  const loader = import.meta.resolve('tsx')
+  const loader = new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href
   const result = await Effect.runPromise(
     runCommandOk({
       command: process.execPath,
@@ -833,7 +877,14 @@ void test('recovers a journaled replacement after a crash when only the old nati
   const ended = await Effect.runPromise(
     runCommand({
       command: process.execPath,
-      args: ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', child, directory],
+      args: [
+        '--import',
+        new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href,
+        '--input-type=module',
+        '-e',
+        child,
+        directory
+      ],
       cwd: new URL('../../', import.meta.url).pathname,
       env: { ...process.env },
       maxOutputBytes: 65536
@@ -871,4 +922,45 @@ void test('recovers a journaled replacement after a crash when only the old nati
   )
   assert.deepEqual(await readFile(file), Buffer.from(journal.replacement, 'hex'))
   assert.deepEqual(await readdir(directory), ['kek.safe-storage', 'kek.safe-storage.rewrap-lock'])
+})
+
+void test('safeStorage failure matrix distinguishes temporary locks from permissions and preserves kek.safe-storage', async (t) => {
+  for (const [error, expected] of [
+    [
+      new Error(
+        'Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync. Decryption is not available.'
+      ),
+      'locked'
+    ],
+    [new Error('safeStorage is temporarily unavailable'), 'locked'],
+    [new Error('Keychain is locked (errSecInteractionNotAllowed)'), 'locked'],
+    [new Error('User canceled authorization'), 'locked'],
+    [Object.assign(new Error('permission denied'), { code: 'EACCES' }), 'permissions'],
+    [Object.assign(new Error('operation not permitted'), { code: 'EPERM' }), 'permissions'],
+    [new Error('permission denied'), 'permission-text'],
+    [new Error('Keychain permission denied'), 'permission-text']
+  ]) {
+    assert.equal(classifySafeStorageFailure({ error }), expected)
+  }
+  const directory = await fixture(t)
+  await execute(makeDesktopE2eeCustody({ directory, platform: 'darwin', safeStorage: backend() }))
+  const wrapped = await readFile(join(directory, 'kek.safe-storage'))
+  const locked = await execute(
+    Effect.result(
+      makeDesktopE2eeCustody({
+        directory,
+        platform: 'darwin',
+        safeStorage: backend({
+          decryptStringAsync: async () => {
+            throw new Error(
+              'Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync. Decryption is not available.'
+            )
+          }
+        })
+      })
+    )
+  )
+  assert.equal(locked._tag, 'Failure')
+  assert.ok(locked.failure instanceof DesktopSafeStorageLockedError)
+  assert.deepEqual(await readFile(join(directory, 'kek.safe-storage')), wrapped)
 })

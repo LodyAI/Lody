@@ -1,8 +1,18 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import type { CSSProperties } from 'react';
 import type { SessionHistoryParsed, SessionId } from '@lody/shared';
 
 import { MessageRowView } from '@/components/ai-gui/view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+const storyLayout = stylex.create({
+  frame: {
+    width: '720px',
+    'max-width': '100vw',
+    'background-color': 'hsl(var(--background) / 1)',
+    'padding-block': 'calc(var(--spacing) * 4)',
+  },
+});
 
 /**
  * The `agent_warning` system notice, rendered through the real `MessageRowView`
@@ -21,7 +31,7 @@ const meta = {
   tags: ['autodocs'],
   decorators: [
     (Story) => (
-      <div className="w-[720px] max-w-[100vw] bg-background py-4">
+      <div {...stylex.props(storyLayout.frame)}>
         <ConversationColumn>
           <Story />
         </ConversationColumn>
@@ -96,6 +106,81 @@ export const MultiLine: Story = {
   args: {
     message: warningMessage(
       'Two problems were found:\n  1. `pnpm-lock.yaml` is out of date\n  2. the managed runtime checksum does not match\n\nThe turn continued with the cached runtime.'
+    ),
+    sessionId,
+  },
+};
+
+export const ScopedPalette: StoryObj = {
+  render: () => (
+    <div
+      data-warning-palette=""
+      style={
+        {
+          '--color-amber-600': 'rgb(111 47 189)',
+          '--color-amber-400': 'rgb(20 142 107)',
+        } as CSSProperties
+      }
+    >
+      <div className="dark-scope" data-warning-scope="dark">
+        <MessageRowView message={warningMessage('Scoped warning text.')} sessionId={sessionId} />
+      </div>
+      <div className="dark-scope">
+        <div className="light-scope" data-warning-scope="light">
+          <MessageRowView message={warningMessage('Scoped warning text.')} sessionId={sessionId} />
+        </div>
+      </div>
+    </div>
+  ),
+};
+
+export const Neutral: Story = {
+  args: {
+    sessionId,
+    message: {
+      ...warningMessage('Provider is currently at capacity.'),
+      items: [
+        {
+          type: 'system_notice',
+          name: 'chat_failed',
+          meta: {
+            reason: 'acp_provider_overloaded',
+            message: 'Provider is currently at capacity.',
+          },
+        },
+      ],
+    },
+  },
+};
+
+/** The agent process ended while it still reported background work after its Turn. */
+export const NativeWorkInterrupted: Story = {
+  args: {
+    message: warningMessage(
+      'The agent process ended while it still reported background work.',
+      'nativeWorkInterrupted'
+    ),
+    sessionId,
+  },
+};
+
+/** Delegated results past the chain cap wait for the human's next message. */
+export const DelegationChainResultsHeld: Story = {
+  args: {
+    message: warningMessage(
+      'The delegation chain reached its limit of 16 hops, so 2 delegated results were not handed to the agent automatically. They will be included with your next message.',
+      'delegationChainResultsHeld'
+    ),
+    sessionId,
+  },
+};
+
+/** A Turn at the chain cap tried to create a Session or send a chat. */
+export const DelegationChainDispatchRejected: Story = {
+  args: {
+    message: warningMessage(
+      'This turn reached the delegation chain limit of 16 hops, so the agent could not create Sessions or send chats from it. A new message from you starts a fresh chain.',
+      'delegationChainDispatchRejected'
     ),
     sessionId,
   },

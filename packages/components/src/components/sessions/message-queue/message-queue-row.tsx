@@ -1,17 +1,14 @@
+import { control, radius as sharedRadius, text as type } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  type ComponentProps,
-  type ReactNode,
-} from 'react';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { cn } from '@/lib/utils';
+import { useCallback, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
-  Check,
+  CircleAlert,
   GripVertical,
+  Info,
   Pencil,
   X,
   MoreHorizontal,
@@ -21,20 +18,293 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { MessageQueueItem, SessionId } from '@lody/shared';
+import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/shared';
+import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 import { normalizeSessionInputBlocks } from '@lody/shared';
 import { Menu } from '@lody/ui/menu';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { Popover } from '@lody/ui/popover';
 import { Tooltip } from '@lody/ui/tooltip';
-import { text as type } from '@lody/ui/tokens/scales.stylex';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
-import { cn } from '@/lib/utils';
+import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
-import { QUEUE_LINE, queueSurface } from './surface';
+import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
 import { shouldShowQueuedItemSteer } from './queued-message-steer';
-import { getEditableTaskText } from './use-message-queue-editing';
+import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
+import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
 const MAX_INLINE_IMAGES = 3;
+
+/** The queue's own muted index ink. */
+const MUTED_FOREGROUND_70 =
+  'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 70%, transparent)';
+
+/** Tailwind's `transition-colors`, as the property it actually sets. */
+const transitionColors = stylex.create({
+  colors: {
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: 'var(--default-transition-duration)',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+});
+
+/**
+ * The queue's shared row look. The pending row (a send still uploading) is the
+ * same row, so it reads these too.
+ */
+export const queueRowStyles = stylex.create({
+  divider: {
+    borderTopWidth: {
+      default: null,
+      ':is([data-message-queue-row] + [data-message-queue-row])': '1px',
+    },
+    borderTopStyle: {
+      default: null,
+      ':is([data-message-queue-row] + [data-message-queue-row])': 'solid',
+    },
+    borderTopColor: {
+      default: null,
+      ':is([data-message-queue-row] + [data-message-queue-row])':
+        'color-mix(in oklab, hsl(var(--border) / 1) 30%, transparent)',
+    },
+  },
+  row: {
+    position: 'relative',
+    gap: themeSpace[2],
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1.5],
+  },
+  roomyPosition: { position: 'relative' },
+  rowDragging: {
+    zIndex: 10,
+    backgroundColor: 'hsl(var(--composer))',
+    opacity: 0.95,
+    boxShadow: themeShadow.md,
+  },
+  rowEditing: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--background) / 1) 60%, transparent)',
+  },
+  /** The index sits on the task text's first line: its box is exactly that
+   *  line box (`text-xs leading-snug` = 0.75rem × 1.375). */
+  leadingHeight: (height: string) => ({ height }),
+  leadingBox: {
+    display: 'flex',
+    width: themeSpace[4],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  leadingIndex: {
+    transform: 'translateY(1px)',
+    fontSize: '11px',
+    fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  leadingIndexMuted: { color: MUTED_FOREGROUND_70 },
+  leadingButton: {
+    borderRadius: '0.25rem',
+    cursor: { default: 'grab', ':active': 'grabbing' },
+    backgroundColor: {
+      default: null,
+      '@media (hover: hover)': { ':hover': 'hsl(var(--hover) / 1)' },
+    },
+    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
+    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
+    // and a utility-layer shadow beats the base layer's inset focus ring. So
+    // the handle showed NO focus indicator at all. Keep it that way.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  leadingButtonInk: {
+    color: {
+      default: MUTED_FOREGROUND_70,
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 1)' },
+    },
+  },
+  indexGlyph: {
+    display: {
+      default: 'block',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-message-queue-row]):hover')]: 'none',
+      },
+      [stylex.when.ancestor(':is([data-message-queue-row]):focus-within')]: 'none',
+    },
+  },
+  gripGlyph: {
+    display: {
+      default: 'none',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-message-queue-row]):hover')]: 'block',
+      },
+      [stylex.when.ancestor(':is([data-message-queue-row]):focus-within')]: 'block',
+    },
+    height: themeSpace[3],
+    width: themeSpace[3],
+  },
+  footerBody: { minWidth: 'calc(var(--spacing) * 0)', flex: 1 },
+  // This device is editing the row in the composer, or saving that edit.
+  rowHeld: { opacity: 0.55 },
+  // A quiet text control: the dimmed row already says it is held.
+  heldLabel: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    flexShrink: 0,
+    height: '20px',
+    paddingInline: themeSpace[1],
+    borderRadius: '0.25rem',
+    borderWidth: 0,
+    fontSize: '11px',
+    fontWeight: themeFontWeight.medium,
+    whiteSpace: 'nowrap',
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 0.06)' },
+    },
+    color: colors.accent,
+    cursor: 'pointer',
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  // Why a saved edit did not land, kept to one quiet line; details carry the rest.
+  heldFailure: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    minWidth: 0,
+    marginTop: '1px',
+    fontSize: '11.5px',
+    lineHeight: '16px',
+    color: colors.destructive,
+  },
+  heldFailureText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  heldGlyph: { color: colors.accent },
+  heldStatus: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontSize: '11px',
+    color: 'hsl(var(--muted-foreground) / 1)',
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  sender: { display: 'flex', flexShrink: 0, alignItems: 'center', paddingTop: '2px' },
+  roomySender: { paddingTop: 0 },
+  configTag: {
+    display: 'inline-block',
+    maxWidth: '40%',
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    verticalAlign: 'top',
+    marginInlineEnd: themeSpace[1.5],
+    paddingInline: themeSpace[1.5],
+    borderRadius: '0.25rem',
+    fontSize: '11px',
+    lineHeight: '18px',
+    marginTop: '3px',
+    fontWeight: themeFontWeight.medium,
+    backgroundColor: 'hsl(var(--foreground) / 0.06)',
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
+  overflowCount: { fontSize: '10px', color: MUTED_FOREGROUND_70 },
+  rowBody: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    alignItems: 'flex-start',
+    gap: themeSpace[1.5],
+  },
+  rowImages: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[0.5],
+    paddingTop: '1px',
+  },
+  rowOverflow: {
+    marginLeft: themeSpace[0.5],
+    fontSize: '10px',
+    color: MUTED_FOREGROUND_70,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  rowText: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+  },
+  rowActions: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  actionButton: {
+    display: 'flex',
+    height: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: '0.25rem',
+    paddingInline: themeSpace[1.5],
+    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
+    // erased the base layer's inset focus ring, so the button showed NO focus
+    // indicator. Keep it that way.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  actionInk: {
+    fontSize: '11px',
+    fontWeight: themeFontWeight.medium,
+    backgroundColor: {
+      default: null,
+      '@media (hover: hover)': { ':hover': 'hsl(var(--hover) / 1)' },
+    },
+    color: {
+      default: 'hsl(var(--muted-foreground) / 1)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 1)' },
+    },
+  },
+  iconButton: {
+    display: 'flex',
+    height: '22px',
+    width: '22px',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: sharedRadius.mini,
+    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
+    // erased the base layer's inset focus ring, so the button showed NO focus
+    // indicator. Keep it that way.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  iconInk: {
+    backgroundColor: {
+      default: null,
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 0.07)' },
+    },
+    color: {
+      default: 'hsl(var(--muted-foreground))',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 1)' },
+    },
+    pointerEvents: { default: 'auto', ':disabled': 'none' },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
+  },
+  iconInkDestructive: {
+    color: {
+      default: 'hsl(var(--muted-foreground))',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--destructive) / 1)' },
+    },
+  },
+  actionGlyph: { height: themeSpace[3], width: themeSpace[3] },
+});
+
+/** A saved edit whose new attachments are still preparing before it replaces the row. */
+export type QueuedRowPendingEdit = {
+  /** Upload progress, 0-100, when known. */
+  progress: number | null;
+  error?: string;
+  busy: boolean;
+  onRetry: () => void;
+  onCancel: () => void;
+};
 
 export type MessageQueueRowProps = {
   sessionId: SessionId;
@@ -43,14 +313,16 @@ export type MessageQueueRowProps = {
   isFirst: boolean;
   showSteerAction: boolean;
   nativeSteerAvailable: boolean;
+  sendWhileIdle?: boolean;
   canReorder: boolean;
+  /** This device is editing the row in the composer. */
   isEditing: boolean;
-  editValue: string;
-  isPending: boolean;
-  onEditValueChange: (value: string) => void;
+  /** Another row of this queue is being edited; only one edit runs at a time. */
+  editBlocked?: boolean;
+  pendingEdit?: QueuedRowPendingEdit;
   onStartEdit: (item: MessageQueueItem) => void;
-  onCancelEdit: (item: MessageQueueItem) => void;
-  onSaveEdit: (item: MessageQueueItem) => void;
+  /** The held row's "Editing" label returns to the composer. */
+  onFocusEdit?: (item: MessageQueueItem) => void;
   onRemove: (cid: string) => void | Promise<void>;
   onSteer: (item: MessageQueueItem) => void | Promise<void>;
   onMoveToTop?: () => void | Promise<void>;
@@ -59,16 +331,14 @@ export type MessageQueueRowProps = {
   roomy?: boolean | 'airy';
   /** The sheet is too narrow for inline actions: fold them into More. */
   compact?: boolean;
-};
-
-type EditCommitProps = {
-  imageBlocks: QueuedImageBlock[];
-  onCommitEdit: () => void;
+  senderAvatar?: ReactNode;
+  runConfig?: QueuedRunConfigSummary;
 };
 
 export function MessageQueueRow(props: MessageQueueRowProps) {
-  const { item, canReorder, isEditing, isPending, editValue, onCancelEdit, onSaveEdit } = props;
-  const sortable = useSortable({ id: item.$cid, disabled: !canReorder || isEditing });
+  const { item, canReorder, isEditing, pendingEdit } = props;
+  const held = isEditing || pendingEdit !== undefined;
+  const sortable = useSortable({ id: item.$cid, disabled: !canReorder || held });
   const constrainedTransform = sortable.transform
     ? { ...sortable.transform, x: 0, scaleX: 1, scaleY: 1 }
     : null;
@@ -76,109 +346,114 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
     transform: CSS.Transform.toString(constrainedTransform),
     transition: sortable.transition,
   };
-
-  const imageBlocks = useMemo(
-    () =>
-      normalizeSessionInputBlocks(item.acpSessionConfig?.inputBlocks, '').filter(
-        (block): block is QueuedImageBlock => block.type === 'image'
-      ),
-    [item.acpSessionConfig?.inputBlocks]
+  const { setNodeRef } = sortable;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const setRowRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rowRef.current = node;
+      setNodeRef(node);
+    },
+    [setNodeRef]
   );
 
-  // Every commit path — Enter, the confirm button, clicking away — funnels through here.
-  // The guard keeps the blur that follows a keyboard/button commit (React disables the
-  // textarea while the write is pending, which blurs it) from writing a second time.
-  const hasCommittedRef = useRef(false);
-  const commitEdit = useCallback(() => {
-    if (hasCommittedRef.current) return;
-    const original = getEditableTaskText(item).trim();
-    const current = editValue.trim();
-    hasCommittedRef.current = true;
-    if (current === original) {
-      // Nothing changed: just clear isEditing without writing.
-      onCancelEdit(item);
-      return;
-    }
-    if (current.length === 0 && imageBlocks.length === 0) {
-      // Don't let a commit wipe the queued message to an empty prompt; revert instead.
-      onCancelEdit(item);
-      return;
-    }
-    onSaveEdit(item);
-  }, [editValue, imageBlocks.length, item, onCancelEdit, onSaveEdit]);
+  const inputBlocks = useMemo(
+    () => normalizeSessionInputBlocks(item.acpSessionConfig?.inputBlocks, ''),
+    [item.acpSessionConfig?.inputBlocks]
+  );
+  const imageBlocks = inputBlocks.filter(
+    (block): block is QueuedImageBlock => block.type === 'image'
+  );
 
-  // A failed write leaves the row in edit mode; re-arm so the user can commit again.
-  useEffect(() => {
-    if (isEditing && !isPending) {
-      hasCommittedRef.current = false;
-    }
-  }, [isEditing, isPending]);
+  const rowProps = stylex.props(
+    stylex.defaultMarker(),
+    queueSurface.row,
+    props.roomy && queueRowStyles.roomyPosition,
+    props.roomy && queueSurface.roomyRow,
+    props.roomy === 'airy' && queueSurface.airyRow,
+    transitionColors.colors,
+    sortable.isDragging && queueRowStyles.rowDragging
+  );
 
   return (
     <div
-      ref={sortable.setNodeRef}
+      ref={setRowRef}
+      data-message-queue-row=""
+      data-queue-row-state={isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'}
+      {...rowProps}
       style={style}
       className={cn(
-        'group/row',
-        stylex.props(
-          queueSurface.row,
-          props.roomy && queueSurface.roomyRow,
-          props.roomy === 'airy' && queueSurface.airyRow,
-          isEditing && queueSurface.editingRow
-        ).className,
-        sortable.isDragging && 'z-10 bg-[hsl(var(--composer))] opacity-95 shadow-md'
+        rowProps.className,
+        // Keep the CSS hook; the StyleX marker limits the swap to this row.
+        'group/row'
       )}
     >
       {props.roomy ? (
         <span {...stylex.props(queueSurface.leading)}>
-          <LeadingHandle {...props} sortable={sortable} />
+          <LeadingHandle {...props} held={held} sortable={sortable} />
         </span>
       ) : (
-        <LeadingHandle {...props} sortable={sortable} />
+        <LeadingHandle {...props} held={held} sortable={sortable} />
       )}
-      {props.footerPosition === 'start' && !isEditing ? (
+      {props.footerPosition === 'start' ? (
         <div {...stylex.props(queueSurface.inlineMeta)}>{props.footer}</div>
       ) : null}
       {props.footer && (!props.footerPosition || props.footerPosition === 'below') ? (
-        <div className="min-w-0 flex-1">
-          <RowBody {...props} imageBlocks={imageBlocks} onCommitEdit={commitEdit} />
+        <div {...stylex.props(queueRowStyles.footerBody)}>
+          <RowBody {...props} imageBlocks={imageBlocks} />
           {props.footer}
         </div>
       ) : (
-        <RowBody {...props} imageBlocks={imageBlocks} onCommitEdit={commitEdit} />
+        <RowBody {...props} imageBlocks={imageBlocks} />
       )}
-      {props.footerPosition === 'end' && !isEditing ? (
+      {props.footerPosition === 'end' ? (
         <div {...stylex.props(queueSurface.inlineMeta)}>{props.footer}</div>
       ) : null}
-      <RowActions {...props} />
+      <RowActions {...props} held={held} onOpenDetails={() => setDetailsOpen(true)} />
+      <Popover.Root open={detailsOpen} onOpenChange={setDetailsOpen}>
+        <Popover.Content
+          anchor={rowRef}
+          side="top"
+          align="end"
+          width={340}
+          maxWidth="calc(100vw - 24px)"
+        >
+          <QueuedMessageDetails
+            sessionId={props.sessionId}
+            item={item}
+            summary={props.runConfig}
+            senderAvatar={props.senderAvatar}
+            editDisabled={held || props.editBlocked}
+            onEdit={() => {
+              setDetailsOpen(false);
+              props.onStartEdit(item);
+            }}
+          />
+        </Popover.Content>
+      </Popover.Root>
     </div>
   );
 }
-
-/* The index sits on the task text's first line: its box is exactly that line
-   box (`QUEUE_LINE`), so both share one center. */
-const LEADING_HANDLE_BOX_CLASS = 'flex w-4 shrink-0 items-center justify-center';
-const LEADING_HANDLE_BOX_STYLE = { height: QUEUE_LINE };
-const ROOMY_LEADING_HANDLE_BOX_STYLE = { height: type.bodyLeading };
 
 function LeadingHandle({
   index,
   roomy,
   canReorder,
-  isEditing,
+  held,
   sortable,
-}: MessageQueueRowProps & { sortable: ReturnType<typeof useSortable> }) {
+}: MessageQueueRowProps & { held: boolean; sortable: ReturnType<typeof useSortable> }) {
   const { t } = useTranslation();
   const label = t('sessions.messageQueue.dragToReorder', 'Drag to reorder');
 
-  if (!canReorder || isEditing) {
+  if (!canReorder || held) {
     return (
       <div
         aria-hidden="true"
-        style={roomy ? ROOMY_LEADING_HANDLE_BOX_STYLE : LEADING_HANDLE_BOX_STYLE}
-        className={cn(
-          LEADING_HANDLE_BOX_CLASS,
-          'translate-y-px text-[11px] font-medium tabular-nums text-muted-foreground/70'
+        {...stylex.props(
+          queueRowStyles.leadingBox,
+          queueRowStyles.leadingHeight(roomy ? type.bodyLeading : QUEUE_LINE),
+          queueRowStyles.leadingIndex,
+          queueRowStyles.leadingIndexMuted
         )}
       >
         {index + 1}
@@ -194,23 +469,20 @@ function LeadingHandle({
           <button
             type="button"
             ref={sortable.setActivatorNodeRef}
-            style={roomy ? ROOMY_LEADING_HANDLE_BOX_STYLE : LEADING_HANDLE_BOX_STYLE}
-            className={cn(
-              LEADING_HANDLE_BOX_CLASS,
-              'rounded',
-              'translate-y-px text-[11px] font-medium tabular-nums text-muted-foreground/70',
-              'cursor-grab transition-colors active:cursor-grabbing',
-              'hover:bg-hover hover:text-foreground',
-              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40'
+            {...stylex.props(
+              queueRowStyles.leadingBox,
+              queueRowStyles.leadingHeight(roomy ? type.bodyLeading : QUEUE_LINE),
+              queueRowStyles.leadingIndex,
+              transitionColors.colors,
+              queueRowStyles.leadingButton,
+              queueRowStyles.leadingButtonInk
             )}
             aria-label={label}
             {...sortable.attributes}
             {...sortable.listeners}
           >
-            <span className="block group-hover/row:hidden group-focus-within/row:hidden">
-              {index + 1}
-            </span>
-            <GripVertical className="hidden h-3 w-3 group-hover/row:block group-focus-within/row:block" />
+            <span {...stylex.props(queueRowStyles.indexGlyph)}>{index + 1}</span>
+            <GripVertical {...stylex.props(queueRowStyles.gripGlyph)} />
           </button>
         }
       />
@@ -219,129 +491,29 @@ function LeadingHandle({
   );
 }
 
-function RowBody(props: MessageQueueRowProps & EditCommitProps) {
-  const { t } = useTranslation();
-  const {
-    sessionId,
-    item,
-    isEditing,
-    editValue,
-    isPending,
-    imageBlocks,
-    onEditValueChange,
-    onCommitEdit,
-  } = props;
-
+function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[] }) {
+  const { sessionId, item, imageBlocks, senderAvatar, runConfig } = props;
   const inlineImages = imageBlocks.slice(0, MAX_INLINE_IMAGES);
   const overflowImageCount = Math.max(0, imageBlocks.length - inlineImages.length);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const focusEditorAtEnd = useCallback((textarea: HTMLTextAreaElement | null) => {
-    textareaRef.current = textarea;
-    if (!textarea) return;
-    textarea.focus();
-    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-    textarea.scrollTop = textarea.scrollHeight;
-  }, []);
-
-  if (isEditing) {
-    // Enter, the confirm button, and clicking away all commit; Shift+Enter inserts a
-    // newline. Esc blurs, which commits too — there is no separate "discard changes"
-    // affordance by design.
-    return (
-      <div
-        className={cn('min-w-0 flex-1', props.roomy && stylex.props(queueSurface.editor).className)}
-      >
-        <div
-          className={cn(
-            'rounded-md border border-border/60 bg-[hsl(var(--composer))] transition-colors',
-            'focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20'
-          )}
-        >
-          <textarea
-            // The synced editing flag can arrive before startEdit resolves; attach when enabled.
-            ref={isPending ? null : focusEditorAtEnd}
-            value={editValue}
-            rows={3}
-            className={cn(
-              'block w-full resize-none border-transparent bg-transparent',
-              'px-2 pt-1.5 text-foreground',
-              stylex.props(queueSurface.editorText).className,
-              // The shell owns the focus ring; the base layer's inset shadow
-              // would draw another rectangle on the textarea.
-              'outline-none focus-visible:outline-hidden focus-visible:shadow-none'
-            )}
-            disabled={isPending}
-            aria-label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
-            onChange={(event) => onEditValueChange(event.currentTarget.value)}
-            onBlur={(event) => {
-              // Folding is display-only: moving to its header must not save or
-              // discard this draft. The panel remains mounted while hidden.
-              if (
-                event.relatedTarget instanceof Element &&
-                event.relatedTarget.closest('[data-message-queue-toggle]')
-              )
-                return;
-              onCommitEdit();
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                event.currentTarget.blur();
-                return;
-              }
-              if (event.key !== 'Enter' || event.shiftKey) return;
-              // An IME uses Enter to accept its candidate; that must not commit the edit.
-              if (isImeComposingKeyboardEvent(event)) return;
-              event.preventDefault();
-              onCommitEdit();
-            }}
-          />
-          {/* Keep footer presses from blur-saving before focus or confirmation. */}
-          <div
-            className="flex justify-end px-1 pb-1"
-            onMouseDown={(event) => {
-              event.preventDefault();
-              if (event.button === 0 && event.target === event.currentTarget)
-                focusEditorAtEnd(textareaRef.current);
-            }}
-          >
-            <IconAction
-              icon={Check}
-              label={t('sessions.messageQueue.saveEdit', 'Save changes (Enter)')}
-              disabled={isPending}
-              onClick={onCommitEdit}
-            />
-          </div>
-        </div>
-        {inlineImages.length > 0 ? (
-          <div className="mt-1 flex flex-wrap items-center gap-1">
-            {inlineImages.map((image, i) => (
-              <QueuedImagePreview
-                key={`${image.imageId}-${i}`}
-                sessionId={sessionId}
-                image={image}
-                size={20}
-              />
-            ))}
-            {overflowImageCount > 0 ? (
-              <span className="text-[10px] text-muted-foreground/70">+{overflowImageCount}</span>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+  // The difference tag is a hint; narrow sheets and touch rows leave it to the details.
+  const tag = !props.compact && !props.roomy ? runConfig?.differenceTag : null;
+  const failure =
+    props.pendingEdit && !props.pendingEdit.busy ? props.pendingEdit.error : undefined;
+  // The held row's message dims; its failure, status and actions stay at full strength.
+  const dim = (props.isEditing || props.pendingEdit !== undefined) && queueRowStyles.rowHeld;
 
   return (
-    <div
-      className={cn(
-        'flex flex-1 items-start gap-1.5',
-        !props.roomy && 'min-w-0',
-        props.roomy && stylex.props(queueSurface.roomyBody).className
-      )}
-    >
+    <div {...stylex.props(queueRowStyles.rowBody, props.roomy && queueSurface.roomyBody)}>
+      {senderAvatar ? (
+        <span
+          {...stylex.props(queueRowStyles.sender, props.roomy && queueRowStyles.roomySender, dim)}
+          title={item.userName}
+        >
+          {senderAvatar}
+        </span>
+      ) : null}
       {inlineImages.length > 0 ? (
-        <div className="flex shrink-0 items-center gap-0.5 pt-px">
+        <div {...stylex.props(queueRowStyles.rowImages, dim)}>
           {inlineImages.map((image, i) => (
             <QueuedImagePreview
               key={`${image.imageId}-${i}`}
@@ -351,29 +523,157 @@ function RowBody(props: MessageQueueRowProps & EditCommitProps) {
             />
           ))}
           {overflowImageCount > 0 ? (
-            <span className="ml-0.5 text-[10px] text-muted-foreground/70 tabular-nums">
-              +{overflowImageCount}
-            </span>
+            <span {...stylex.props(queueRowStyles.rowOverflow)}>+{overflowImageCount}</span>
           ) : null}
         </div>
       ) : null}
-      <div
-        className={cn('min-w-0 flex-1 overflow-hidden', stylex.props(queueSurface.text).className)}
-        style={{
-          display: '-webkit-box',
-          // A narrow sheet keeps every row to one line, like the phone layout.
-          WebkitLineClamp: props.footerPosition === 'inline' || props.compact ? 1 : 2,
-          WebkitBoxOrient: 'vertical',
-        }}
-      >
-        {props.footerPosition === 'inline' && props.footer ? <>{props.footer} </> : null}
-        {item.task}
+      <div {...stylex.props(queueRowStyles.rowText, props.roomy && queueSurface.roomyBody)}>
+        <div
+          {...stylex.props(queueSurface.text, props.roomy && queueSurface.roomyBody, dim)}
+          style={{
+            ...queuePreviewStyle(props.footerPosition === 'inline' || !!props.compact),
+          }}
+        >
+          {tag ? (
+            <span {...stylex.props(queueRowStyles.configTag)} data-queue-config-tag="">
+              {tag}
+            </span>
+          ) : null}
+          {props.footerPosition === 'inline' && props.footer ? <>{props.footer} </> : null}
+          <QueuedRowText item={item} />
+        </div>
+        {failure ? (
+          <div role="alert" title={failure} {...stylex.props(queueRowStyles.heldFailure)}>
+            <CircleAlert size={12} strokeWidth={2.25} aria-hidden="true" />
+            <span {...stylex.props(queueRowStyles.heldFailureText)}>{failure}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   );
 }
 
-function RowActions(props: MessageQueueRowProps) {
+/**
+ * Touch rows and narrow sheets have one 40 x 36 action box: the held state fits
+ * there as a glyph, and a failed save keeps its choices in the More menu.
+ */
+function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
+  const { t } = useTranslation();
+  const { item, pendingEdit } = props;
+  const fine = !props.roomy;
+  if (pendingEdit?.error && !pendingEdit.busy) {
+    return (
+      <Menu.Root>
+        <Menu.Trigger render={<MoreTrigger fine={fine} />} />
+        <Menu.Content align="end" width="compact">
+          <Menu.Item icon={Send} onClick={pendingEdit.onRetry}>
+            {t('sessions.retryPendingSend')}
+          </Menu.Item>
+          <Menu.Item icon={Trash2} tone="destructive" onClick={pendingEdit.onCancel}>
+            {t('sessions.messageQueue.discardEdit', 'Discard this edit')}
+          </Menu.Item>
+        </Menu.Content>
+      </Menu.Root>
+    );
+  }
+  if (pendingEdit) {
+    const label =
+      pendingEdit.progress !== null
+        ? t('sessions.attachmentUploading', { progress: pendingEdit.progress })
+        : t('sessions.messageQueue.savingEdit', 'Saving edit');
+    return (
+      <span
+        role="status"
+        aria-label={label}
+        {...stylex.props(queueSurface.more, fine && queueSurface.compactMore)}
+      >
+        <SessionSendProgressRing progress={pendingEdit.progress ?? undefined} />
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      aria-label={t('sessions.messageQueue.editingInComposer', 'Editing in the composer')}
+      {...stylex.props(
+        queueSurface.more,
+        fine && queueSurface.compactMore,
+        queueRowStyles.heldGlyph
+      )}
+      onClick={() => props.onFocusEdit?.(item)}
+    >
+      <Pencil size={fine ? 13 : 15} strokeWidth={2} aria-hidden="true" />
+    </button>
+  );
+}
+
+/** The row's preview; a single mentioned text shows its mentions as chips. */
+function QueuedRowText({ item }: { item: MessageQueueItem }) {
+  const text = useMemo(() => {
+    const blocks = normalizeSessionInputBlocks(item.acpSessionConfig?.inputBlocks, '');
+    const texts = blocks.filter(
+      (block): block is Extract<SessionInputBlock, { type: 'text' }> => block.type === 'text'
+    );
+    const only = texts.length === 1 ? texts[0] : undefined;
+    return only?.spans?.length && only.text.trim() === item.task.trim() ? only : undefined;
+  }, [item.acpSessionConfig?.inputBlocks, item.task]);
+  if (!text) return <>{item.task}</>;
+  return <MessageTextWithChips text={text.text} spans={text.spans} />;
+}
+
+function HeldStatus({ props }: { props: MessageQueueRowProps }) {
+  const { t } = useTranslation();
+  const { item, pendingEdit } = props;
+  if (pendingEdit) {
+    if (pendingEdit.error && !pendingEdit.busy) {
+      return (
+        <>
+          <TextAction
+            text={t('sessions.retryPendingSend')}
+            ariaLabel={t('sessions.retryPendingSend')}
+            onClick={pendingEdit.onRetry}
+          />
+          <IconAction
+            icon={X}
+            label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}
+            destructive
+            onClick={pendingEdit.onCancel}
+          />
+        </>
+      );
+    }
+    return (
+      <>
+        <span role="status" {...stylex.props(queueRowStyles.heldStatus)}>
+          <SessionSendProgressRing progress={pendingEdit.progress ?? undefined} />
+          {pendingEdit.progress !== null
+            ? t('sessions.attachmentUploading', { progress: pendingEdit.progress })
+            : t('sessions.messageQueue.savingEdit', 'Saving edit')}
+        </span>
+        <IconAction
+          icon={X}
+          label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}
+          destructive
+          disabled={pendingEdit.busy}
+          onClick={pendingEdit.onCancel}
+        />
+      </>
+    );
+  }
+  return (
+    <button
+      type="button"
+      {...stylex.props(queueRowStyles.heldLabel)}
+      aria-label={t('sessions.messageQueue.editingInComposer', 'Editing in the composer')}
+      onClick={() => props.onFocusEdit?.(item)}
+    >
+      <Pencil size={11} strokeWidth={2} aria-hidden="true" />
+      {t('sessions.messageQueue.editing', 'Editing')}
+    </button>
+  );
+}
+
+function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails: () => void }) {
   const { t } = useTranslation();
   const mobile = useIsMobile();
   const {
@@ -381,17 +681,44 @@ function RowActions(props: MessageQueueRowProps) {
     isFirst,
     showSteerAction,
     nativeSteerAvailable,
-    isEditing,
+    held,
+    editBlocked,
     onStartEdit,
     onRemove,
     onSteer,
+    onOpenDetails,
   } = props;
+  const detailsLabel = t('sessions.messageQueue.details.open', 'Message details');
 
-  // In edit mode the textarea owns the row: it carries its own confirm button, so we
-  // render no row-level actions that would compete for the click mid-edit.
-  if (isEditing) {
-    return null;
+  // A held row keeps its place: it offers its details and its edit status only.
+  if (held && ((mobile && props.roomy) || props.compact)) {
+    return (
+      <div {...stylex.props(queueSurface.actions, props.roomy && queueSurface.roomyActions)}>
+        <CompactHeldStatus props={props} />
+      </div>
+    );
   }
+  if (held) {
+    return (
+      <div
+        {...stylex.props(
+          queueSurface.actions,
+          queueRowStyles.rowActions,
+          props.roomy && queueSurface.roomyActions
+        )}
+      >
+        <HeldStatus props={props} />
+        <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
+      </div>
+    );
+  }
+
+  const steer = shouldShowQueuedItemSteer({
+    showSteerAction,
+    isFirst,
+    nativeSteerAvailable:
+      nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
+  });
 
   // Phones, and any sheet too narrow for inline actions, fold every action into More.
   if ((mobile && props.roomy) || props.compact) {
@@ -400,9 +727,11 @@ function RowActions(props: MessageQueueRowProps) {
         <Menu.Root>
           <Menu.Trigger render={<MoreTrigger fine={!props.roomy} />} />
           <Menu.Content align="end" width="compact">
-            {shouldShowQueuedItemSteer({ showSteerAction, isFirst, nativeSteerAvailable }) ? (
+            {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {t('sessions.messageQueue.guideAction', 'Steer')}
+                {props.sendWhileIdle
+                  ? t('sessions.messageQueue.sendAction', 'Send')
+                  : t('sessions.messageQueue.guideAction', 'Steer')}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -416,7 +745,10 @@ function RowActions(props: MessageQueueRowProps) {
                 {t('sessions.messageQueue.moveToTop', 'Move to top')}
               </Menu.Item>
             ) : null}
-            <Menu.Item icon={Pencil} onClick={() => onStartEdit(item)}>
+            <Menu.Item icon={Info} onClick={onOpenDetails}>
+              {detailsLabel}
+            </Menu.Item>
+            <Menu.Item icon={Pencil} disabled={editBlocked} onClick={() => onStartEdit(item)}>
               {t('common.edit', 'Edit')}
             </Menu.Item>
             <Menu.Item
@@ -435,26 +767,37 @@ function RowActions(props: MessageQueueRowProps) {
   }
 
   return (
-    <div {...stylex.props(queueSurface.actions, props.roomy && queueSurface.roomyActions)}>
-      {shouldShowQueuedItemSteer({ showSteerAction, isFirst, nativeSteerAvailable }) ? (
+    <div
+      {...stylex.props(
+        queueSurface.actions,
+        queueRowStyles.rowActions,
+        props.roomy && queueSurface.roomyActions
+      )}
+    >
+      {steer ? (
         <button
           type="button"
-          aria-label={t(
-            'sessions.messageQueue.guide',
-            'Steer the active response with this message'
-          )}
+          aria-label={
+            props.sendWhileIdle
+              ? t('sessions.messageQueue.sendAction', 'Send')
+              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
+          }
           {...stylex.props(queueSurface.steer)}
           onClick={() => {
             void onSteer(item);
           }}
         >
-          {t('sessions.messageQueue.guideAction', 'Steer')}
+          {props.sendWhileIdle
+            ? t('sessions.messageQueue.sendAction', 'Send')
+            : t('sessions.messageQueue.guideAction', 'Steer')}
         </button>
       ) : null}
+      <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
       <IconAction
         roomy={props.roomy}
         icon={Pencil}
         label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
+        disabled={editBlocked}
         onClick={() => onStartEdit(item)}
       />
       <IconAction
@@ -501,12 +844,11 @@ export function TextAction({
     <button
       type="button"
       aria-label={ariaLabel}
-      className={cn(
-        'flex h-5 shrink-0 items-center justify-center rounded px-1.5',
-        stylex.props(queueSurface.action).className,
-        'text-[11px] font-medium text-muted-foreground transition-colors',
-        'hover:bg-hover hover:text-foreground',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40'
+      {...stylex.props(
+        queueSurface.action,
+        queueRowStyles.actionButton,
+        transitionColors.colors,
+        queueRowStyles.actionInk
       )}
       onClick={onClick}
     >
@@ -539,14 +881,13 @@ export function IconAction({
             type="button"
             aria-label={label}
             disabled={disabled}
-            className={cn(
-              'flex size-[22px] items-center justify-center rounded-[5px]',
-              stylex.props(queueSurface.action, roomy && queueSurface.roomyAction).className,
-              'text-muted-foreground transition-colors',
-              'hover:bg-[hsl(var(--foreground)/0.07)]',
-              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
-              'disabled:pointer-events-none disabled:opacity-50',
-              destructive && 'hover:text-destructive'
+            {...stylex.props(
+              queueSurface.action,
+              queueRowStyles.iconButton,
+              roomy && queueSurface.roomyAction,
+              transitionColors.colors,
+              queueRowStyles.iconInk,
+              destructive && queueRowStyles.iconInkDestructive
             )}
             onClick={onClick}
           >

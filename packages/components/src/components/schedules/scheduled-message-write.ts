@@ -1,6 +1,5 @@
 import { requireWorkspaceFeature } from '@/lib/workspace-feature';
 import {
-  ScheduleRepository,
   ScheduledMessageSchema,
   getServerNow,
   type ScheduleDraft,
@@ -12,6 +11,7 @@ import {
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { prepareDraftAttachments } from '@/lib/session-attachment-preparation';
+import { assertProtectedAttachmentReferences } from '@/lib/encrypted-session-attachment';
 
 /** One-time message reservations share delivery policy across the composer and quota continue. */
 export const SCHEDULED_MESSAGE_POLICY = {
@@ -57,6 +57,7 @@ export async function prepareScheduledMessage(args: {
     resources: args.runtime.sendResources,
     signal: args.signal,
     token: () => args.token,
+    attachmentToken: content.mode === 'protected' ? args.runtime.attachmentToken : undefined,
     localMachineId: () => args.localMachineId,
     record: {
       workspaceId: args.runtime.workspaceId,
@@ -76,6 +77,9 @@ export async function prepareScheduledMessage(args: {
     },
     update: args.onAttachments,
   });
+
+  if (content.mode === 'protected')
+    assertProtectedAttachmentReferences(prepared.entry.inputConfig?.inputBlocks ?? []);
 
   return ScheduledMessageSchema.parse({
     ...args.message,
@@ -98,11 +102,15 @@ export async function saveScheduledMessage(args: {
   if (args.draft.trigger.kind !== 'once' || Date.parse(args.draft.trigger.at) <= now)
     throw new Error('SCHEDULE_TIME_PASSED');
 
+  // Boot-path module: keep `loro-mirror`/`loro-crdt` out of the initial
+  // chunk; the repository loads on first use.
+  const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
   return args.runtime.withScheduleStore(
     args.scheduleId,
     () =>
       new ScheduleRepository(args.runtime.repo, args.runtime.workspaceId, {
         protectedContent: args.runtime.contentMode === 'e2ee',
+        signDeclaration: args.runtime.signScheduleDeclaration,
       }).save({ ...args, now }),
     { create: args.create }
   );

@@ -2,7 +2,10 @@ import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import {
   clearPendingE2eeWorkspace,
   listPendingE2eeWorkspaces,
+  listPendingE2eeWorkspacesByArchive,
   saveE2eeGenesisPin,
+  savePendingE2eeWorkspace,
+  setPendingE2eeWorkspaceArchived,
   retainWorkspaceModeProof,
   type PendingE2eeWorkspace,
 } from './e2ee-workspace-storage';
@@ -19,7 +22,23 @@ const UNRESERVED_REFUSALS = new Set([
   'e2ee_genesis_already_bound',
   'e2ee_account_identity_conflict',
   'workspace_slug_taken',
+  // Checked only after no retained reservation exists for the request ID.
+  'free_workspace_limit_reached',
 ]);
+
+/** Server refusal codes that have translated `e2ee.create.reason.<code>` copy. */
+export const KNOWN_E2EE_CREATE_REFUSAL_CODES: ReadonlySet<string> = UNRESERVED_REFUSALS;
+
+/** Return the translation key for a known creation refusal, never leaking raw codes. */
+export function e2eeCreateRefusalReasonKey(
+  refusalCode: string | undefined,
+  i18n?: { exists?: (key: string) => boolean }
+): string | undefined {
+  if (!refusalCode) return undefined;
+  const key = `e2ee.create.reason.${refusalCode}`;
+  if (typeof i18n?.exists === 'function') return i18n.exists(key) ? key : undefined;
+  return KNOWN_E2EE_CREATE_REFUSAL_CODES.has(refusalCode) ? key : undefined;
+}
 
 /** The server error code of a Convex error, if any. */
 export function e2eeCreationErrorCode(error: unknown): string | undefined {
@@ -50,32 +69,12 @@ export function pendingCreationRemoved(
   }
 }
 
-/** Destructive discard runs only after the explicit confirmation. */
-export function clearConfirmedPendingCreation(
-  storage: Storage,
-  pending: PendingE2eeWorkspace | null,
-  confirmed: boolean
-): boolean {
-  if (!confirmed || !pending) return false;
-  clearPendingE2eeWorkspace(storage, pending);
-  return true;
-}
-
 /** Only the account that saved this request may resume or discard it. */
 export function canResumePendingCreation(
   pending: PendingE2eeWorkspace | null,
   accountId: string | null
 ): boolean {
   return Boolean(pending && accountId && pending.accountId === accountId);
-}
-
-/** While a submit is in flight, the discard action stays unavailable. */
-export function canDiscardPendingCreation(
-  creating: boolean,
-  pending: PendingE2eeWorkspace | null,
-  accountId: string | null
-): boolean {
-  return !creating && canResumePendingCreation(pending, accountId);
 }
 
 /** A pending request has already been submitted: its slug and free slot may
@@ -160,6 +159,36 @@ export async function createPreparedE2eeWorkspace(
   return result;
 }
 
+/** Silently reconcile any leftover pending creation from an interrupted session.
+ * Returns the created workspace on success; clears an intent only when the server
+ * proves it holds no reservation, keeping unknown or cancelled outcomes for retry. */
+export async function reconcilePendingE2eeWorkspaces(
+  port: PlatformE2eeWorkspaces,
+  storage: Storage,
+  accountId: string,
+  isCurrent: () => boolean = () => true
+): Promise<Awaited<ReturnType<PlatformE2eeWorkspaces['create']>> | null> {
+  if (!port.prepareCreation) return null;
+  let pendingList: PendingE2eeWorkspace[];
+  try {
+    pendingList = listPendingE2eeWorkspaces(storage, accountId);
+  } catch {
+    return null;
+  }
+  for (const pending of pendingList) {
+    if (!isCurrent()) return null;
+    try {
+      return await createPreparedE2eeWorkspace(port, storage, pending);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'e2ee_creation_cancelled') return null;
+      const code = e2eeCreationErrorCode(error);
+      if (code !== undefined && UNRESERVED_REFUSALS.has(code)) continue;
+      return null;
+    }
+  }
+  return null;
+}
+
 /** Creation stays behind both developer toggles. A saved request whose result may
  * already be committed stays visible and resumable after the toggles are turned off. */
 export function e2eeCreationChoice(input: {
@@ -179,4 +208,84 @@ export function e2eeCreationChoice(input: {
  * the refused request was never reserved and is no longer saved. */
 export function isE2eeCreationNotEnabled(error: unknown): boolean {
   return e2eeCreationErrorCode(error) === 'e2ee_creation_not_enabled';
+}
+
+export type PendingE2eeRequestLists = {
+  active: PendingE2eeWorkspace[];
+  archived: PendingE2eeWorkspace[];
+};
+
+/** Keep the previous lists when storage holds the same requests, so re-reading
+ * storage never re-renders a form for an unchanged list. */
+export function keepSameRequestLists(
+  previous: PendingE2eeRequestLists,
+  next: PendingE2eeRequestLists
+): PendingE2eeRequestLists {
+  const same = (a: PendingE2eeWorkspace[], b: PendingE2eeWorkspace[]) =>
+    a.length === b.length &&
+    a.every(
+      (item, index) =>
+        item.accountId === b[index]!.accountId &&
+        item.requestId === b[index]!.requestId &&
+        item.name === b[index]!.name &&
+        item.slug === b[index]!.slug
+    );
+  return same(previous.active, next.active) && same(previous.archived, next.archived)
+    ? previous
+    : next;
+}
+
+/** Which step of a saved-request deletion failed. `reconcile`: the server result of
+ * the request could not be confirmed. `delete`: the request had created a workspace
+ * that could not be deleted. Either way the saved request is kept. */
+export class E2eeCreationDeleteError extends Error {
+  constructor(
+    readonly stage: 'reconcile' | 'delete',
+    options?: ErrorOptions
+  ) {
+    super(`Saved encrypted creation request could not be deleted (${stage})`, options);
+    this.name = 'E2eeCreationDeleteError';
+  }
+}
+
+/**
+ * Delete a saved creation request for good, including any workspace it already
+ * created on the server, so it no longer occupies a workspace slot.
+ *
+ * The server may hold a reservation (and therefore a workspace) even when this
+ * device never saw the result, so the same request is first reconciled with its
+ * original identity. A refusal proving nothing was reserved removes it locally;
+ * a created workspace goes through encrypted workspace deletion. Any unknown
+ * outcome keeps the request saved (and archived, if it was) and throws.
+ */
+export async function deleteSavedE2eeCreation(input: {
+  port: PlatformE2eeWorkspaces;
+  storage: Storage;
+  pending: PendingE2eeWorkspace;
+  deleteWorkspace: (workspaceId: string) => Promise<unknown>;
+  /** False once the signed-in account changed; a created workspace is then kept. */
+  isCurrent: () => boolean;
+}): Promise<{ deletedWorkspaceId: string | null }> {
+  const { port, storage, pending } = input;
+  const wasArchived = listPendingE2eeWorkspacesByArchive(storage, pending.accountId).archived.some(
+    (request) => request.requestId === pending.requestId
+  );
+  let workspaceId: string;
+  try {
+    workspaceId = (await createPreparedE2eeWorkspace(port, storage, pending)).workspaceId;
+  } catch (cause) {
+    if (pendingCreationRemoved(storage, pending.accountId, pending.requestId))
+      return { deletedWorkspaceId: null };
+    throw new E2eeCreationDeleteError('reconcile', { cause });
+  }
+  try {
+    if (!input.isCurrent()) throw new Error('Account changed');
+    await input.deleteWorkspace(workspaceId);
+  } catch (cause) {
+    // The workspace exists; keep the request so deletion can be retried here.
+    savePendingE2eeWorkspace(storage, pending);
+    if (wasArchived) setPendingE2eeWorkspaceArchived(storage, pending, true);
+    throw new E2eeCreationDeleteError('delete', { cause });
+  }
+  return { deletedWorkspaceId: workspaceId };
 }

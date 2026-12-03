@@ -1,4 +1,9 @@
 import {
+  ManagedDaemonUpgradeOptionsSchema,
+  type LoroStreamsWebSocketOptions,
+  type ManagedDaemonUpgradeOptions,
+} from '@lody/shared';
+import {
   CodeCollabOpenDiffManifestResponseSchema,
   CodeCollabReadBlobResponseSchema,
   type CodeCollabOpenDiffManifestRequest,
@@ -15,12 +20,21 @@ import {
   type AndroidEmulatorRemoteResponse,
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
-import { SessionLiveStatusResponseSchema as LoroSessionLiveStatusRpcResponseSchema } from '@lody/shared/local-machine-rpc';
+import {
+  LocalProjectGitStateRpcResponseSchema,
+  LocalProjectListBranchesRpcResponseSchema as LoroLocalProjectListBranchesRpcResponseSchema,
+  SessionLiveStatusResponseSchema as LoroSessionLiveStatusRpcResponseSchema,
+  type LocalProjectListBranchesRpcResponse,
+} from '@lody/shared/local-machine-rpc';
 import {
   SessionWithdrawInputResponseSchema,
   type SessionWithdrawInputResponse,
 } from '@lody/shared/local-machine-rpc';
-import { isE2eeReadQuery, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
+import {
+  isE2eeReadQuery,
+  isE2eeRemoteControlMethod,
+  type E2eeQueryResult,
+} from '@lody/shared/e2ee-rpc';
 import {
   SessionFileRootIdSchema,
   FileDownloadResponseSchema,
@@ -71,6 +85,7 @@ import {
   type HeadStreamOutput,
   type StreamError,
   type StreamPart,
+  type StreamsClientWebSocketOptions,
   type TimeoutConfig,
 } from '@loro-dev/streams-client';
 import type {
@@ -117,10 +132,6 @@ import type {
   SessionCancelResponse,
   SessionGoalAction,
   SessionGoalResponse,
-  SessionPreparationCancelSpec,
-  SessionPreparationSpec,
-  SessionPrepareCancelResponse,
-  SessionPrepareResponse,
   SessionTerminateResponse,
   SessionDispatchTurnResponse,
   SessionEditAndResendResponse,
@@ -135,10 +146,15 @@ import type {
   SessionPreviewStatusResponse,
   SessionTurnInputConfig,
   SessionHistoryReadResponse,
+  SessionHistoryPublication,
+  SessionHistorySubscription,
+  SessionHistorySubscriptionResponse,
   SessionHistoryWriteOperation,
   SessionHistoryWriteResponse,
   FilePreviewV3Request,
   FilePreviewV3Response,
+  SessionDirectoryListRequest,
+  SessionDirectoryListResponse,
 } from '@lody/shared';
 import {
   AgentConfigIdSchema,
@@ -150,11 +166,11 @@ import {
   FilePreviewV3ErrorCodeSchema,
   FilePreviewV3ErrorSchema,
   FilePreviewV3ResponseSchema,
+  SessionDirectoryListResponseSchema,
   deriveCodeCollabV2ContentKeyBytes,
   deriveCodeCollabV2ContentKeyId,
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
-  LocalProjectGitStateSchema,
   MachineAcpBinaryInstallResponseSchema,
   MachineAcpBinaryProgressMessageSchema,
   MachineAcpBinaryStatusResponseSchema,
@@ -172,10 +188,6 @@ import {
   MachinePreviewControlResponseSchema,
   MachineUpgradeResponseSchema,
   SessionCancelResponseSchema,
-  SessionPreparationCancelSpecSchema,
-  SessionPreparationSpecSchema,
-  SessionPrepareCancelResponseSchema,
-  SessionPrepareResponseSchema,
   SessionTerminateResponseSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
@@ -192,6 +204,9 @@ import {
   SessionPreviewRevokeResponseSchema,
   SessionPreviewStatusResponseSchema,
   SessionHistoryReadResponseSchema,
+  SessionHistorySubscriptionSchema,
+  SessionHistorySubscriptionResponseSchema,
+  SESSION_HISTORY_SUBSCRIPTION_TIMEOUT_MS,
   SessionHistoryReadQuerySchema,
   SessionHistoryWriteResponseSchema,
   SessionHistoryWriteOperationSchema,
@@ -210,6 +225,11 @@ import type {
   LoroStreamsLiveTransport,
 } from './live-mode-policy';
 import { LoroStreamsLiveModePolicy } from './live-mode-policy';
+import {
+  isTransientGatewayStatus,
+  TRANSIENT_GATEWAY_RETRY_DELAYS_MS,
+  transientGatewayRetryDelayMs,
+} from '@lody/shared/transient-gateway';
 
 const JSON_RPC_VERSION = '2.0';
 export const LORO_STREAMS_RPC_VERSION = '1';
@@ -313,6 +333,8 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   // plain read and must never activate Code Collab on the machine.
   'file/preview',
   'file/download-chunk',
+  // One folder of the session's own workspace; same envelope and owner check as file/preview.
+  'file/list-dir',
   'session/cancel',
   'session/live-status',
   'session/withdraw-input',
@@ -322,16 +344,16 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'session/fork',
   'session/edit-and-resend',
   'session/dispatch-turn',
-  'session/prepare',
-  'session/prepare-cancel',
   'session/history-read',
-  'session/history-watch',
+  'session/history-subscribe',
+  'session/history-unsubscribe',
   'session/history-write',
   'session/preview-create',
   'session/preview-revoke',
   'session/preview-status',
   'project/probe-local-member',
   'local-project/git-state',
+  'local-project/list-branches',
   'local-project/control',
 ]);
 
@@ -362,7 +384,12 @@ const BaseRpcRequestSchema = z
 
 export const LoroMachineStatusRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/status'),
-  params: z.object({ includeDisk: z.literal(true).optional() }).strict(),
+  params: z
+    .object({
+      includeDisk: z.literal(true).optional(),
+      includeDaemonUpdate: z.literal(true).optional(),
+    })
+    .strict(),
 }).strict();
 
 export const LoroMachinePreviewControlRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -402,6 +429,7 @@ export const LoroMachineRestartRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/restart'),
   params: z
     .object({
+      restoreMachineId: z.string().trim().min(1).optional(),
       requesterUserId: z.string().trim().min(1),
       requestToken: z.string().trim().min(1),
       requestId: z.string().trim().min(1),
@@ -417,6 +445,7 @@ export const LoroMachineUpgradeRpcRequestSchema = BaseRpcRequestSchema.extend({
       requestToken: z.string().trim().min(1),
       requestId: z.string().trim().min(1),
       targetVersion: z.string().trim().min(1).optional(),
+      upgrade: ManagedDaemonUpgradeOptionsSchema.optional(),
     })
     .strict(),
 }).strict();
@@ -432,6 +461,7 @@ export const LoroMachineAcpCapabilitiesRefreshRpcRequestSchema = BaseRpcRequestS
     .object({
       configId: AgentConfigIdSchema,
       force: z.boolean().optional(),
+      readModelOptions: z.literal(true).optional(),
     })
     .strict(),
 }).strict();
@@ -608,6 +638,11 @@ export const LoroFilePreviewRpcRequestSchema = BaseRpcRequestSchema.extend({
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
+export const LoroFileListDirRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('file/list-dir'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
 /**
  * Methods whose params/results travel inside the encrypted owner-session
  * envelope. Every encrypt, decrypt, and error-decode site must consult this —
@@ -619,8 +654,10 @@ export const isOwnerScopedEncryptedRpcMethod = (method: string): boolean =>
   method === 'session/automation-control' ||
   method === 'file/preview' ||
   method === 'file/download-chunk' ||
+  method === 'file/list-dir' ||
   method === 'session/history-read' ||
-  method === 'session/history-watch' ||
+  method === 'session/history-subscribe' ||
+  method === 'session/history-unsubscribe' ||
   method === 'session/history-write';
 
 export const LoroSessionCancelRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -728,24 +765,14 @@ export const LoroSessionDispatchTurnRpcRequestSchema = BaseRpcRequestSchema.exte
     .strict(),
 }).strict();
 
-export const LoroSessionPrepareRpcRequestSchema = BaseRpcRequestSchema.extend({
-  method: z.literal('session/prepare'),
-  params: SessionPreparationSpecSchema,
-}).strict();
-
-export const LoroSessionPrepareCancelRpcRequestSchema = BaseRpcRequestSchema.extend({
-  method: z.literal('session/prepare-cancel'),
-  params: SessionPreparationCancelSpecSchema,
-}).strict();
-
 /** Roost history payloads are encrypted with the owner-session envelope. */
 export const LoroSessionHistoryReadRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('session/history-read'),
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
-export const LoroSessionHistoryWatchRpcRequestSchema = BaseRpcRequestSchema.extend({
-  method: z.literal('session/history-watch'),
+const LoroSessionHistorySubscriptionRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.enum(['session/history-subscribe', 'session/history-unsubscribe']),
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
@@ -755,12 +782,25 @@ export const LoroSessionHistoryWriteRpcRequestSchema = BaseRpcRequestSchema.exte
 }).strict();
 
 export const SessionHistoryReadRpcPayloadSchema = z
-  .object({ sessionId: SessionIdSchema, query: SessionHistoryReadQuerySchema })
+  .object({
+    sessionId: SessionIdSchema,
+    query: SessionHistoryReadQuerySchema,
+    readProof: z.string().min(1).max(8192).optional(),
+  })
+  .strict();
+
+export const SessionHistorySubscriptionRpcPayloadSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    readProof: z.string().min(1).max(8192),
+    subscription: SessionHistorySubscriptionSchema,
+  })
   .strict();
 
 export const SessionHistoryWriteRpcPayloadSchema = z
   .object({
     sessionId: SessionIdSchema,
+    writeProof: z.string().min(1).max(8192).optional(),
     operation: SessionHistoryWriteOperationSchema,
     payload: z.record(z.string(), z.unknown()),
   })
@@ -824,6 +864,7 @@ export const LoroSessionPreviewRevokeRpcRequestSchema = BaseRpcRequestSchema.ext
       requestedByUserId: z.string().trim().min(1),
       proof: PreviewControlProofSchema,
       reason: z.string().trim().min(1).optional(),
+      stopProcess: z.boolean().optional(),
     })
     .strict(),
 }).strict();
@@ -844,6 +885,19 @@ export const LoroLocalProjectGitStateRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       localProjectId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
+    })
+    .strict(),
+}).strict();
+
+export const LoroLocalProjectListBranchesRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('local-project/list-branches'),
+  params: z
+    .object({
+      localProjectId: z.string().trim().min(1),
+      requestedByUserId: z.string().trim().min(1),
+      query: z.string().max(256).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      cursor: z.string().trim().min(1).max(512).optional(),
     })
     .strict(),
 }).strict();
@@ -887,6 +941,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroCodeCollabV2LspReferencesRpcRequestSchema,
   LoroFilePreviewRpcRequestSchema,
   LoroFileDownloadRpcRequestSchema,
+  LoroFileListDirRpcRequestSchema,
   LoroSessionCancelRpcRequestSchema,
   LoroSessionLiveStatusRpcRequestSchema,
   LoroSessionWithdrawInputRpcRequestSchema,
@@ -896,10 +951,8 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroSessionForkRpcRequestSchema,
   LoroSessionEditAndResendRpcRequestSchema,
   LoroSessionDispatchTurnRpcRequestSchema,
-  LoroSessionPrepareRpcRequestSchema,
-  LoroSessionPrepareCancelRpcRequestSchema,
   LoroSessionHistoryReadRpcRequestSchema,
-  LoroSessionHistoryWatchRpcRequestSchema,
+  LoroSessionHistorySubscriptionRpcRequestSchema,
   LoroSessionHistoryWriteRpcRequestSchema,
   LoroSessionPreviewCreateRpcRequestSchema,
   LoroSessionPreviewRevokeRpcRequestSchema,
@@ -908,35 +961,17 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroAndroidEmulatorRpcRequestSchema,
   LoroProjectProbeLocalMemberRpcRequestSchema,
   LoroLocalProjectGitStateRpcRequestSchema,
+  LoroLocalProjectListBranchesRpcRequestSchema,
   LoroLocalProjectControlRpcRequestSchema,
 ]);
 
-export { SessionLiveStatusResponseSchema as LoroSessionLiveStatusRpcResponseSchema } from '@lody/shared/local-machine-rpc';
+export {
+  LoroLocalProjectListBranchesRpcResponseSchema,
+  LoroSessionLiveStatusRpcResponseSchema,
+  type LocalProjectListBranchesRpcResponse,
+};
 
-export const LoroLocalProjectGitStateRpcResponseSchema = z.discriminatedUnion('success', [
-  z
-    .object({
-      type: z.literal('local-project/git-state_response'),
-      machineId: z.string().trim().min(1),
-      workspaceId: z.string().trim().min(1),
-      localProjectId: z.string().trim().min(1),
-      success: z.literal(true),
-      state: LocalProjectGitStateSchema,
-      observedAtMs: z.number().nonnegative(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('local-project/git-state_response'),
-      machineId: z.string().trim().min(1),
-      workspaceId: z.string().trim().min(1),
-      localProjectId: z.string().trim().min(1),
-      success: z.literal(false),
-      error: z.string().trim().min(1),
-      message: z.string().trim().min(1).optional(),
-    })
-    .strict(),
-]);
+export const LoroLocalProjectGitStateRpcResponseSchema = LocalProjectGitStateRpcResponseSchema;
 
 const BaseRpcResponseSchema = z
   .object({
@@ -1021,10 +1056,6 @@ export type LoroSessionForkRpcRequest = z.infer<typeof LoroSessionForkRpcRequest
 export type LoroSessionEditAndResendRpcRequest = z.infer<
   typeof LoroSessionEditAndResendRpcRequestSchema
 >;
-export type LoroSessionPrepareRpcRequest = z.infer<typeof LoroSessionPrepareRpcRequestSchema>;
-export type LoroSessionPrepareCancelRpcRequest = z.infer<
-  typeof LoroSessionPrepareCancelRpcRequestSchema
->;
 export type LoroSessionHistoryReadRpcRequest = z.infer<
   typeof LoroSessionHistoryReadRpcRequestSchema
 >;
@@ -1039,6 +1070,9 @@ export type LoroSessionPreviewRevokeRpcRequest = z.infer<
 >;
 export type LoroLocalProjectGitStateRpcRequest = z.infer<
   typeof LoroLocalProjectGitStateRpcRequestSchema
+>;
+export type LoroLocalProjectListBranchesRpcRequest = z.infer<
+  typeof LoroLocalProjectListBranchesRpcRequestSchema
 >;
 export type LoroLocalProjectControlRpcRequest = z.infer<
   typeof LoroLocalProjectControlRpcRequestSchema
@@ -1081,6 +1115,11 @@ export type LoroJsonStreamBatch = {
 
 export type LoroJsonLiveBatchHandler = (batch: LoroJsonStreamBatch) => Promise<void> | void;
 
+export type LoroJsonLiveAutoCreateOptions = {
+  readonly contentType?: string;
+  readonly ttlSeconds?: number;
+};
+
 export type LoroJsonLiveReadOptions = {
   signal?: AbortSignal;
   /**
@@ -1090,9 +1129,11 @@ export type LoroJsonLiveReadOptions = {
    * `live-mode-policy.ts`.
    */
   modePolicy?: LoroStreamsLiveModePolicy;
+  autoCreate?: LoroJsonLiveAutoCreateOptions;
 };
 
 export type LoroStreamsJsonStreamClient = {
+  readonly webSocketEnabled?: boolean;
   ensureJsonStream: (streamId: string, retentionSeconds?: number) => Promise<void>;
   appendJson: (streamId: string, value: unknown) => Promise<string | undefined>;
   readJsonLive: (
@@ -1188,6 +1229,16 @@ const toLoroGatewayError = (
   return new Error(`Failed to ${action} ${streamId}${contextSuffix}: ${error.message}`);
 };
 
+/**
+ * Pure reads whose request append is repeated after a gateway 502/503/504. Any
+ * other method may already have been delivered when a 502/504 is returned, and
+ * the plaintext server does not deduplicate it, so it fails at once instead.
+ */
+const TRANSIENT_APPEND_RETRY_METHODS: ReadonlySet<string> = new Set([
+  'machine/status',
+  'machine/ping',
+]);
+
 const unwrapStreamResult = <T>(
   action: string,
   streamId: string,
@@ -1270,6 +1321,12 @@ export function createLoroStreamsJsonStreamClient(options: {
    * Pass `0` to disable. Defaults to {@link DEFAULT_LIVE_IDLE_TIMEOUT_MS}.
    */
   liveIdleTimeoutMs?: number;
+  webSocket?:
+    | StreamsClientWebSocketOptions
+    | (Omit<StreamsClientWebSocketOptions, 'auth' | 'url'> & {
+        readonly url?: string;
+        readonly auth?: LoroStreamsWebSocketOptions['auth'];
+      });
   timeout?: Partial<TimeoutConfig>;
   shardUrls?: {
     readonly bootstrap?: readonly string[];
@@ -1279,6 +1336,7 @@ export function createLoroStreamsJsonStreamClient(options: {
   };
 }): LoroStreamsJsonStreamClient {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const wsEnabled = options.webSocket?.enabled === true;
 
   const getStreamUrl = (streamId: string, operation: JsonStreamOperation = 'ensure'): string => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
@@ -1296,14 +1354,22 @@ export function createLoroStreamsJsonStreamClient(options: {
   const getStreamClient = (
     streamId: string,
     operation: JsonStreamOperation = 'ensure'
-  ): JsonStreamClientBinding => {
+  ): JsonStreamClientBinding & { webSocket?: StreamsClientWebSocketOptions } => {
+    const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
     const url = getStreamUrl(streamId, operation);
     const method = operation === 'append' ? 'POST' : 'GET';
+    const resolvedWebSocket = wsEnabled
+      ? ({
+          ...options.webSocket,
+          url: options.webSocket?.url ?? baseUrl,
+        } as StreamsClientWebSocketOptions)
+      : undefined;
     return {
       client: new StreamsClient({
         url,
         auth: async () => await options.getToken(),
         fetch: fetchImpl as typeof fetch,
+        ...(resolvedWebSocket ? { webSocket: resolvedWebSocket } : {}),
         // RPC appends retain their request deadline; SDK bulk uploads default to 60s.
         timeout:
           operation === 'append'
@@ -1319,10 +1385,12 @@ export function createLoroStreamsJsonStreamClient(options: {
         method: operation === 'ensure' ? 'PUT' : method,
         url,
       },
+      webSocket: resolvedWebSocket,
     };
   };
 
   return {
+    webSocketEnabled: wsEnabled,
     ensureJsonStream: async (streamId: string, retentionSeconds?: number): Promise<void> => {
       const { client: streamClient, context } = getStreamClient(streamId);
       const requestedTtlSeconds = normalizeRetentionSeconds(retentionSeconds);
@@ -1379,10 +1447,15 @@ export function createLoroStreamsJsonStreamClient(options: {
       onBatch: LoroJsonLiveBatchHandler,
       liveOptions?: LoroJsonLiveReadOptions
     ): Promise<void> => {
-      const { client: streamClient, context } = getStreamClient(streamId, 'live');
+      const { client: streamClient, context, webSocket } = getStreamClient(streamId, 'live');
 
       const modePolicy = liveOptions?.modePolicy;
       const requestedMode = modePolicy?.selectRequestMode() ?? options.liveMode ?? 'sse';
+      const liveMode: JsonStreamLiveMode = wsEnabled
+        ? requestedMode === 'long-poll'
+          ? 'long-poll'
+          : 'auto'
+        : requestedMode;
       // Reported back to the policy so it can distinguish "SSE worked" from
       // "SSE failed" and from "the server downgraded us to long-poll".
       let observedTransport: LoroStreamsLiveTransport | undefined;
@@ -1396,16 +1469,24 @@ export function createLoroStreamsJsonStreamClient(options: {
       // to the caller's stop signal so a real stop still propagates.
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
-        liveOptions?.signal
+        liveOptions?.signal,
+        { startDisarmed: wsEnabled && liveMode !== 'long-poll' }
       );
       try {
         for await (const event of streamClient.live({
           offset: state.nextOffset ?? 'now',
-          mode: requestedMode,
+          mode: liveMode,
+          ...(webSocket ? { webSocket } : {}),
+          ...(liveOptions?.autoCreate !== undefined ? { autoCreate: liveOptions.autoCreate } : {}),
           signal: watchdog.signal,
         })) {
-          watchdog.reset();
+          if (event.mode === 'ws') {
+            watchdog.disarm();
+          } else {
+            watchdog.reset();
+          }
           observedTransport = event.mode;
+          modePolicy?.noteObservedTransport?.(event.mode);
           switch (event.type) {
             case 'data':
               deliveredBatch = true;
@@ -1458,7 +1539,7 @@ export function createLoroStreamsJsonStreamClient(options: {
         // switch) says nothing about transport health, so it is not scored.
         if (modePolicy && liveOptions?.signal?.aborted !== true) {
           modePolicy.noteReadOutcome({
-            requestedMode,
+            requestedMode: liveMode,
             observedTransport,
             deliveredBatch,
             error: readError,
@@ -1474,6 +1555,8 @@ type LiveIdleWatchdog = {
   readonly signal: AbortSignal;
   /** Call on every received event to restart the idle timer. */
   reset(): void;
+  /** Clear the timer when a ping/pong-backed WebSocket connection takes over. */
+  disarm(): void;
   /** Clear the timer and detach the parent-signal listener. */
   dispose(): void;
 };
@@ -1487,7 +1570,8 @@ type LiveIdleWatchdog = {
  */
 function createLiveIdleWatchdog(
   timeoutMs: number,
-  parentSignal: AbortSignal | undefined
+  parentSignal: AbortSignal | undefined,
+  options?: { readonly startDisarmed?: boolean }
 ): LiveIdleWatchdog {
   const controller = new AbortController();
   const armed = Number.isFinite(timeoutMs) && timeoutMs > 0;
@@ -1502,28 +1586,32 @@ function createLiveIdleWatchdog(
     }
   }
 
+  const disarm = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
   const reset = (): void => {
     if (!armed || controller.signal.aborted) {
       return;
     }
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+    disarm();
     // Unref where available so the timer never keeps a Node process alive.
     timer = setTimeout(() => controller.abort(), timeoutMs);
     (timer as { unref?: () => void }).unref?.();
   };
 
   const dispose = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
+    disarm();
     parentSignal?.removeEventListener('abort', onParentAbort);
   };
 
-  reset();
-  return { signal: controller.signal, reset, dispose };
+  if (!options?.startDisarmed) {
+    reset();
+  }
+  return { signal: controller.signal, reset, disarm, dispose };
 }
 
 function selectJsonStreamOperationBaseUrl(
@@ -1734,6 +1822,7 @@ export type LoroMachineRpcResult =
   | CodeCollabV2Error
   | FilePreviewV3Response
   | FileDownloadResponse
+  | SessionDirectoryListResponse
   | MachineProviderRateLimitsRefreshResponse
   | MachineAcpCapabilitiesRefreshResponse
   | MachineAcpAuthenticateResponse
@@ -1753,9 +1842,8 @@ export type LoroMachineRpcResult =
   | SessionForkResponse
   | SessionEditAndResendResponse
   | SessionDispatchTurnResponse
-  | SessionPrepareResponse
-  | SessionPrepareCancelResponse
   | SessionHistoryReadResponse
+  | SessionHistorySubscriptionResponse
   | SessionHistoryWriteResponse
   | SessionPreviewCreateResponse
   | SessionPreviewRevokeResponse
@@ -1764,10 +1852,11 @@ export type LoroMachineRpcResult =
   | AndroidEmulatorRemoteResponse
   | ProjectProbeLocalMemberResult
   | LocalProjectGitStateRpcResponse
+  | LocalProjectListBranchesRpcResponse
   | LocalProjectControlResponse;
 
 const historyRpcFailureResponse = (
-  method: 'session/history-read' | 'session/history-watch' | 'session/history-write',
+  method: 'session/history-read' | 'session/history-write',
   context: { sessionId: string; operation?: SessionHistoryWriteOperation } | undefined,
   error: LoroStreamsRpcError,
   failure?: SessionHistoryRpcFailure
@@ -1778,7 +1867,7 @@ const historyRpcFailureResponse = (
     error: `${error.code}: ${error.message}`,
     ...(failure ? { rpcFailure: failure } : {}),
   };
-  return method === 'session/history-read' || method === 'session/history-watch'
+  return method === 'session/history-read'
     ? { ...common, type: 'session/history-read_response' }
     : {
         ...common,
@@ -1811,7 +1900,6 @@ const toLegacyRpcErrorResponse = (
     type?: LocalProjectControlRequest['type'];
   },
   dispatchContext?: { sessionId: string; userTurnId: string },
-  preparationContext?: { preparationId: string; sessionId: string },
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation },
   historyFailure?: SessionHistoryRpcFailure
 ): LoroMachineRpcResult => {
@@ -2031,33 +2119,7 @@ const toLegacyRpcErrorResponse = (
     };
   }
 
-  if (method === 'session/prepare') {
-    return {
-      type: 'session/prepare_response',
-      preparationId: preparationContext?.preparationId ?? '',
-      sessionId: (preparationContext?.sessionId ?? '') as SessionPrepareResponse['sessionId'],
-      accepted: false,
-      disposition: 'error',
-      error: `${error.code}: ${error.message}`,
-    };
-  }
-
-  if (method === 'session/prepare-cancel') {
-    return {
-      type: 'session/prepare-cancel_response',
-      preparationId: preparationContext?.preparationId ?? '',
-      sessionId: (preparationContext?.sessionId ?? '') as SessionPrepareCancelResponse['sessionId'],
-      cancelled: false,
-      disposition: 'error',
-      error: `${error.code}: ${error.message}`,
-    };
-  }
-
-  if (
-    method === 'session/history-read' ||
-    method === 'session/history-watch' ||
-    method === 'session/history-write'
-  ) {
+  if (method === 'session/history-read' || method === 'session/history-write') {
     return historyRpcFailureResponse(method, historyContext, error, historyFailure);
   }
 
@@ -2066,7 +2128,7 @@ const toLegacyRpcErrorResponse = (
     return parsed.success ? parsed.data : { status: 'error', code: 'transient_io' };
   }
 
-  if (method === 'file/preview') {
+  if (method === 'file/preview' || method === 'file/list-dir') {
     const parsedData = FilePreviewV3ErrorSchema.safeParse(error.data);
     if (parsedData.success) {
       return {
@@ -2141,6 +2203,18 @@ const toLegacyRpcErrorResponse = (
   if (method === 'local-project/git-state') {
     return {
       type: 'local-project/git-state_response',
+      machineId,
+      workspaceId: localProjectContext?.workspaceId ?? '',
+      localProjectId: (localProjectContext?.localProjectId ?? '') as LocalProjectId,
+      success: false,
+      error: error.code,
+      message: error.message,
+    };
+  }
+
+  if (method === 'local-project/list-branches') {
+    return {
+      type: 'local-project/list-branches_response',
       machineId,
       workspaceId: localProjectContext?.workspaceId ?? '',
       localProjectId: (localProjectContext?.localProjectId ?? '') as LocalProjectId,
@@ -2279,14 +2353,6 @@ const parseRpcSuccessResult = async (
     const parsed = SessionDispatchTurnResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as SessionDispatchTurnResponse) : null;
   }
-  if (response.method === 'session/prepare') {
-    const parsed = SessionPrepareResponseSchema.safeParse(response.result);
-    return parsed.success ? (parsed.data as SessionPrepareResponse) : null;
-  }
-  if (response.method === 'session/prepare-cancel') {
-    const parsed = SessionPrepareCancelResponseSchema.safeParse(response.result);
-    return parsed.success ? (parsed.data as SessionPrepareCancelResponse) : null;
-  }
   if (isOwnerScopedEncryptedRpcMethod(response.method)) {
     const envelope = CodeCollabV2RpcContentEnvelopeSchema.safeParse(response.result);
     if (!envelope.success) {
@@ -2300,9 +2366,16 @@ const parseRpcSuccessResult = async (
       const parsed = remoteAutomationEncryptedResponseSchema.safeParse(decrypted);
       return parsed.success ? parsed.data : null;
     }
-    if (response.method === 'session/history-read' || response.method === 'session/history-watch') {
+    if (response.method === 'session/history-read') {
       const parsed = SessionHistoryReadResponseSchema.safeParse(decrypted);
       return parsed.success ? (parsed.data as SessionHistoryReadResponse) : null;
+    }
+    if (
+      response.method === 'session/history-subscribe' ||
+      response.method === 'session/history-unsubscribe'
+    ) {
+      const parsed = SessionHistorySubscriptionResponseSchema.safeParse(decrypted);
+      return parsed.success ? (parsed.data as SessionHistorySubscriptionResponse) : null;
     }
     if (response.method === 'session/history-write') {
       const parsed = SessionHistoryWriteResponseSchema.safeParse(decrypted);
@@ -2315,6 +2388,10 @@ const parseRpcSuccessResult = async (
     if (response.method === 'file/preview') {
       const previewParsed = FilePreviewV3ResponseSchema.safeParse(decrypted);
       return previewParsed.success ? previewParsed.data : null;
+    }
+    if (response.method === 'file/list-dir') {
+      const listParsed = SessionDirectoryListResponseSchema.safeParse(decrypted);
+      return listParsed.success ? listParsed.data : null;
     }
     if (
       response.method === 'code-collab/open-diff-manifest' ||
@@ -2356,6 +2433,10 @@ const parseRpcSuccessResult = async (
     const parsed = LoroLocalProjectGitStateRpcResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as LocalProjectGitStateRpcResponse) : null;
   }
+  if (response.method === 'local-project/list-branches') {
+    const parsed = LoroLocalProjectListBranchesRpcResponseSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as LocalProjectListBranchesRpcResponse) : null;
+  }
   if (response.method === 'local-project/control') {
     const parsed = LocalProjectControlResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as LocalProjectControlResponse) : null;
@@ -2364,11 +2445,21 @@ const parseRpcSuccessResult = async (
   return parsed.success ? (parsed.data as SessionPreviewRevokeResponse) : null;
 };
 
+export type LoroStreamsMachineRpcRawOutcome =
+  | { readonly ok: true; readonly result: unknown }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly data?: unknown;
+    };
+
 export type LoroStreamsRpcPendingRegistration = {
   ownerId?: string;
   machineId: string;
   method: LoroStreamsRpcMethod;
   timeoutMs: number;
+  onRawResponse?: (outcome: LoroStreamsMachineRpcRawOutcome) => void;
   refreshContext?: {
     configId: AgentConfigId;
     cliType: RpcAgentConfigCliType;
@@ -2389,11 +2480,15 @@ export type LoroStreamsRpcPendingRegistration = {
     type?: LocalProjectControlRequest['type'];
   };
   dispatchContext?: { sessionId: string; userTurnId: string };
-  preparationContext?: { preparationId: string; sessionId: string };
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation };
   codeCollabOwnerSessionId?: string;
   onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   onAcpAuthenticationProgress?: (message: MachineAcpAuthenticationProgressMessage) => void;
+  historySubscription?: {
+    sessionId: SessionId;
+    id: string;
+    onPublication?: (publication: SessionHistoryPublication) => void;
+  };
   startedAtMs: number;
 };
 
@@ -2426,6 +2521,8 @@ export class LoroStreamsRpcResponseDispatcher {
   private lastReportedTransport: LoroStreamsLiveTransport | undefined;
   private startedPromise: Promise<void> | null = null;
   private stopped = false;
+  private readonly shouldPrecreateResponseStream: boolean;
+  private responseStreamEnsured = false;
   private responseRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   private responseRecoveryAtMs: number | undefined;
 
@@ -2443,8 +2540,11 @@ export class LoroStreamsRpcResponseDispatcher {
        * keep the stream client's static `liveMode`.
        */
       liveModePolicy?: LoroStreamsLiveModePolicy;
+      precreateResponseStream?: boolean;
     }
   ) {
+    this.shouldPrecreateResponseStream =
+      options.responseStreamId === undefined || options.precreateResponseStream === true;
     this.responseStreamId =
       options.responseStreamId ??
       `${getLoroWorkspaceRpcResponseStreamId(options.workspaceId)}:${crypto.randomUUID()}`;
@@ -2532,7 +2632,6 @@ export class LoroStreamsRpcResponseDispatcher {
       if (
         pending?.historyContext &&
         (registration.method === 'session/history-read' ||
-          registration.method === 'session/history-watch' ||
           registration.method === 'session/history-write')
       ) {
         pending.resolve(
@@ -2718,7 +2817,19 @@ export class LoroStreamsRpcResponseDispatcher {
       const onStop = (): void => readController.abort();
       this.stopController.signal.addEventListener('abort', onStop, { once: true });
       this.currentReadController = readController;
+      const retentionSeconds = normalizeRetentionSeconds(
+        this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
+      );
+      const useWsAutoCreate =
+        this.shouldPrecreateResponseStream && this.options.streamClient.webSocketEnabled === true;
       try {
+        if (this.shouldPrecreateResponseStream && !this.responseStreamEnsured && !useWsAutoCreate) {
+          await this.options.streamClient.ensureJsonStream(
+            this.responseStreamId,
+            this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
+          );
+          this.responseStreamEnsured = true;
+        }
         await this.options.streamClient.readJsonLive(
           this.responseStreamId,
           this.responseState,
@@ -2730,7 +2841,18 @@ export class LoroStreamsRpcResponseDispatcher {
               await this.handleRawResponse(raw);
             }
           },
-          { signal: readController.signal, modePolicy: this.liveModePolicy }
+          {
+            signal: readController.signal,
+            modePolicy: this.liveModePolicy,
+            ...(useWsAutoCreate
+              ? {
+                  autoCreate: {
+                    contentType: JSON_STREAM_CONTENT_TYPE,
+                    ...(retentionSeconds !== undefined ? { ttlSeconds: retentionSeconds } : {}),
+                  },
+                }
+              : {}),
+          }
         );
       } catch (error) {
         if (this.stopped) {
@@ -2792,6 +2914,12 @@ export class LoroStreamsRpcResponseDispatcher {
       return;
     }
 
+    if (
+      pending.historySubscription &&
+      (pending.method !== parsed.data.method || pending.machineId !== parsed.data.machineId)
+    )
+      return;
+
     // The live stream is delivering responses; clear the starvation counter.
     this.liveModePolicy?.noteResponseReceived();
 
@@ -2808,6 +2936,36 @@ export class LoroStreamsRpcResponseDispatcher {
           : receivedAtMs - pending.appendFinishedAtMs,
       responseStreamId: this.responseStreamId,
     });
+
+    if (pending.historySubscription) {
+      const subscription = pending.historySubscription;
+      const result = parsed.data.error
+        ? ({
+            type: 'session/history-subscription_response',
+            sessionId: subscription.sessionId,
+            subscriptionId: subscription.id,
+            event: 'closed',
+            error: parsed.data.error.code,
+          } as const)
+        : await parseRpcSuccessResult(parsed.data, pending.codeCollabOwnerSessionId).catch(
+            () => null
+          );
+      if (
+        this.pending.get(parsed.data.id) !== pending ||
+        !result ||
+        !('type' in result) ||
+        result.type !== 'session/history-subscription_response' ||
+        result.sessionId !== subscription.sessionId ||
+        result.subscriptionId !== subscription.id
+      )
+        return;
+      if (result.event === 'publication') {
+        subscription.onPublication?.(result.publication);
+      } else {
+        this.takePending(parsed.data.id)?.resolve(result);
+      }
+      return;
+    }
 
     if (!parsed.data.error) {
       const progress = MachineAcpBinaryProgressMessageSchema.safeParse(parsed.data.result);
@@ -2833,6 +2991,21 @@ export class LoroStreamsRpcResponseDispatcher {
 
     const finalPending = this.takePending(parsed.data.id);
     if (!finalPending) {
+      return;
+    }
+
+    if (finalPending.onRawResponse) {
+      if (parsed.data.error) {
+        finalPending.onRawResponse({
+          ok: false,
+          error: parsed.data.error.message,
+          code: parsed.data.error.code,
+          ...(parsed.data.error.data !== undefined ? { data: parsed.data.error.data } : {}),
+        });
+      } else {
+        finalPending.onRawResponse({ ok: true, result: parsed.data.result });
+      }
+      finalPending.resolve(null);
       return;
     }
 
@@ -2876,7 +3049,6 @@ export class LoroStreamsRpcResponseDispatcher {
           finalPending.previewContext,
           finalPending.localProjectContext,
           finalPending.dispatchContext,
-          finalPending.preparationContext,
           finalPending.historyContext,
           {
             source: error === parsed.data.error ? 'remote' : 'protocol',
@@ -2916,7 +3088,6 @@ export class LoroStreamsRpcResponseDispatcher {
           finalPending.previewContext,
           finalPending.localProjectContext,
           finalPending.dispatchContext,
-          finalPending.preparationContext,
           finalPending.historyContext,
           {
             source: 'protocol',
@@ -2952,6 +3123,15 @@ export class LoroStreamsMachineRpcClient {
         params: unknown,
         timeoutMs: number
       ) => Promise<E2eeQueryResult | null>;
+      /**
+       * Optional in-band proxy transport (for example, delegating through a running
+       * local daemon). Returning `'fallback'` transparently starts and uses `streamClient`.
+       */
+      proxyCall?: (
+        method: LoroStreamsRpcMethod,
+        params: unknown,
+        timeoutMs: number
+      ) => Promise<LoroStreamsMachineRpcRawOutcome | null | 'fallback'>;
       responseDispatcher?: LoroStreamsRpcResponseDispatcher;
       logger?: LoggerLike;
       now?: () => number;
@@ -2984,13 +3164,127 @@ export class LoroStreamsMachineRpcClient {
         retentionSeconds: options.retentionSeconds,
         logLabel: options.machineId,
         trace: options.trace,
+        precreateResponseStream: options.streamClient !== undefined,
       });
     this.ownsResponseDispatcher = options.responseDispatcher === undefined;
   }
 
   async start(): Promise<void> {
-    if (this.stopped || this.options.encryptedQuery) return;
+    if (this.stopped || this.options.encryptedQuery || this.options.proxyCall) return;
     await this.responseDispatcher.start();
+  }
+
+  /**
+   * Forward an already-validated method/params pair over the configured
+   * `streamClient` and `responseDispatcher`, returning the raw JSON-RPC outcome.
+   */
+  async callRaw(args: {
+    method: LoroStreamsRpcMethod;
+    params: unknown;
+    timeoutMs: number;
+    expiresAt?: number;
+    signal?: AbortSignal;
+  }): Promise<LoroStreamsMachineRpcRawOutcome | null> {
+    if (this.stopped || args.signal?.aborted) return null;
+    if (!this.options.streamClient) throw new Error('RPC transport unavailable');
+    await this.responseDispatcher.start();
+    if (this.stopped || args.signal?.aborted) return null;
+
+    const now = Math.round(this.options.now?.() ?? Date.now());
+    const expiresAt = args.expiresAt ?? now + Math.max(0, args.timeoutMs);
+    const timeoutMs = Math.max(0, expiresAt - now);
+    if (args.expiresAt !== undefined && timeoutMs <= 0) return null;
+    const requestId = crypto.randomUUID();
+    const startedAtMs = Date.now();
+    let rawOutcome: LoroStreamsMachineRpcRawOutcome | null = null;
+    const promise = this.responseDispatcher.registerPending(requestId, {
+      ownerId: this.pendingOwnerId,
+      machineId: this.options.machineId,
+      method: args.method,
+      timeoutMs,
+      onRawResponse: (outcome) => {
+        rawOutcome = outcome;
+      },
+      startedAtMs,
+    });
+
+    const handleAbort = (): void => {
+      this.responseDispatcher.takePending(requestId)?.resolve(null);
+    };
+    args.signal?.addEventListener('abort', handleAbort, { once: true });
+    if (args.signal?.aborted) {
+      handleAbort();
+      return null;
+    }
+
+    try {
+      const request = {
+        jsonrpc: JSON_RPC_VERSION,
+        id: requestId,
+        rpcVersion: this.options.rpcVersion ?? LORO_STREAMS_RPC_VERSION,
+        machineId: this.options.machineId,
+        workspaceId: this.options.workspaceId,
+        replyTo: this.responseDispatcher.getResponseStreamId(),
+        sentAt: now,
+        expiresAt,
+        method: args.method,
+        params: args.params,
+      } as LoroStreamsRpcRequest;
+      const streamClient = this.options.streamClient;
+      const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
+        ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
+        : [];
+      const appendPromise = (async () => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await streamClient.appendJson(this.requestStreamId, request);
+            break;
+          } catch (error) {
+            const baseDelay = retryDelays[attempt];
+            const delay =
+              baseDelay === undefined ? undefined : transientGatewayRetryDelayMs(baseDelay);
+            if (
+              delay === undefined ||
+              this.stopped ||
+              args.signal?.aborted ||
+              !(error instanceof LoroStreamsGatewayError) ||
+              !isTransientGatewayStatus(error.status) ||
+              Date.now() + delay >= startedAtMs + timeoutMs
+            )
+              throw error;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+        }
+        this.responseDispatcher.markAppendFinished(requestId);
+      })();
+      const firstSettled = await Promise.race([
+        appendPromise.then(() => ({ type: 'append' as const })),
+        promise.then(() => ({ type: 'response' as const })),
+      ]);
+      if (firstSettled.type === 'response') {
+        void appendPromise.catch(() => undefined);
+        return rawOutcome;
+      }
+      await promise;
+      return rawOutcome;
+    } catch (error) {
+      const pending = this.responseDispatcher.takePending(requestId);
+      if (!pending) return rawOutcome;
+      const isMissingRequestStream =
+        error instanceof LoroStreamsGatewayError && error.status === 404;
+      const message = isMissingRequestStream
+        ? 'Machine RPC request stream is missing; the CLI is not accepting RPC requests.'
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      return {
+        ok: false,
+        code: isMissingRequestStream ? 'machine_rpc_unavailable' : 'request_failed',
+        error: message,
+      };
+    } finally {
+      args.signal?.removeEventListener('abort', handleAbort);
+    }
   }
 
   stop(): void {
@@ -3008,11 +3302,15 @@ export class LoroStreamsMachineRpcClient {
     timeoutMs?: number;
     /** Only for daemons advertising `machineDiskStatus`; older ones reject it. */
     includeDisk?: boolean;
+    includeDaemonUpdate?: boolean;
   }): Promise<MachineStatusResponse | null> {
     return (await this.sendRequest({
       method: 'machine/status',
       timeoutMs: options?.timeoutMs ?? 30_000,
-      params: options?.includeDisk ? { includeDisk: true as const } : {},
+      params: {
+        ...(options?.includeDisk ? { includeDisk: true as const } : {}),
+        ...(options?.includeDaemonUpdate ? { includeDaemonUpdate: true as const } : {}),
+      },
     })) as MachineStatusResponse | null;
   }
 
@@ -3082,6 +3380,7 @@ export class LoroStreamsMachineRpcClient {
   }
 
   async requestMachineRestart(options: {
+    restoreMachineId?: string;
     requesterUserId: string;
     requestToken: string;
     requestId: string;
@@ -3094,6 +3393,7 @@ export class LoroStreamsMachineRpcClient {
         requesterUserId: options.requesterUserId,
         requestToken: options.requestToken,
         requestId: options.requestId,
+        ...(options.restoreMachineId ? { restoreMachineId: options.restoreMachineId } : {}),
       },
     })) as MachineRestartResponse | null;
   }
@@ -3103,16 +3403,18 @@ export class LoroStreamsMachineRpcClient {
     requestToken: string;
     requestId: string;
     targetVersion?: string;
+    upgrade?: ManagedDaemonUpgradeOptions;
     timeoutMs?: number;
   }): Promise<MachineUpgradeResponse | null> {
     return (await this.sendRequest({
       method: 'machine/upgrade',
-      timeoutMs: options.timeoutMs ?? 30_000,
+      timeoutMs: options.timeoutMs ?? (options.upgrade ? 12 * 60_000 : 30_000),
       params: {
         requesterUserId: options.requesterUserId,
         requestToken: options.requestToken,
         requestId: options.requestId,
         targetVersion: options.targetVersion,
+        upgrade: options.upgrade,
       },
     })) as MachineUpgradeResponse | null;
   }
@@ -3130,6 +3432,8 @@ export class LoroStreamsMachineRpcClient {
   async requestMachineAcpCapabilitiesRefresh(options: {
     configId: AgentConfigId;
     force?: boolean;
+    /** Only for a daemon that advertised `acpModelOptionsRead`; its params are strict. */
+    readModelOptions?: true;
     onProgress?: (message: MachineAcpBinaryProgressMessage) => void;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -3142,6 +3446,7 @@ export class LoroStreamsMachineRpcClient {
       params: {
         configId: options.configId,
         ...(options.force ? { force: true } : {}),
+        ...(options.readModelOptions ? { readModelOptions: true } : {}),
       },
     })) as MachineAcpCapabilitiesRefreshResponse | null;
   }
@@ -3534,21 +3839,49 @@ export class LoroStreamsMachineRpcClient {
 
   async requestSessionHistoryRead(options: {
     sessionId: SessionId;
+    readProof?: string;
     query: SessionHistoryReadQuery;
     ownerSessionId?: string;
     timeoutMs?: number;
   }): Promise<SessionHistoryRpcReadResponse | null> {
     return (await this.sendRequest({
-      method:
-        options.query.kind === 'watchChanges' ? 'session/history-watch' : 'session/history-read',
-      timeoutMs: options.timeoutMs ?? (options.query.kind === 'watchChanges' ? 45_000 : 30_000),
+      method: 'session/history-read',
+      timeoutMs: options.timeoutMs ?? 30_000,
       ownerSessionId: options.ownerSessionId ?? options.sessionId,
-      params: { sessionId: options.sessionId, query: options.query },
+      params: {
+        sessionId: options.sessionId,
+        query: options.query,
+        ...(options.readProof ? { readProof: options.readProof } : {}),
+      },
     })) as SessionHistoryRpcReadResponse | null;
+  }
+
+  async requestSessionHistorySubscription(options: {
+    sessionId: SessionId;
+    readProof: string;
+    subscription: SessionHistorySubscription;
+    ownerSessionId?: string;
+    signal?: AbortSignal;
+    onPublication?: (publication: SessionHistoryPublication) => void;
+  }): Promise<SessionHistorySubscriptionResponse | null> {
+    const { sessionId, readProof, subscription, signal, onPublication } = options;
+    return (await this.sendRequest({
+      method:
+        subscription.action === 'open'
+          ? 'session/history-subscribe'
+          : 'session/history-unsubscribe',
+      timeoutMs: subscription.action === 'open' ? SESSION_HISTORY_SUBSCRIPTION_TIMEOUT_MS : 10_000,
+      ownerSessionId: options.ownerSessionId ?? sessionId,
+      params: { sessionId, readProof, subscription },
+      signal,
+      onPublication,
+    })) as SessionHistorySubscriptionResponse | null;
   }
 
   async requestSessionHistoryWrite(options: {
     sessionId: SessionId;
+    writeProof?: string;
+    requestId?: string;
     ownerSessionId?: string;
     operation: SessionHistoryWriteOperation;
     payload: Record<string, unknown>;
@@ -3556,10 +3889,12 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionHistoryRpcWriteResponse | null> {
     return (await this.sendRequest({
       method: 'session/history-write',
+      requestId: options.requestId,
       timeoutMs: options.timeoutMs ?? 30_000,
       ownerSessionId: options.ownerSessionId ?? options.sessionId,
       params: {
         sessionId: options.sessionId,
+        ...(options.writeProof ? { writeProof: options.writeProof } : {}),
         operation: options.operation,
         payload: options.payload,
       },
@@ -3595,6 +3930,26 @@ export class LoroStreamsMachineRpcClient {
       ownerSessionId: ownerSessionId ?? options.sessionId,
       params,
     })) as FileDownloadResponse | null;
+  }
+
+  /** One folder of the session's own workspace (capability `sessionDirectoryListing`). */
+  async requestSessionDirectoryList(
+    options: Omit<SessionDirectoryListRequest, 'v'> & {
+      ownerSessionId?: string;
+      timeoutMs?: number;
+    }
+  ): Promise<SessionDirectoryListResponse | null> {
+    return (await this.sendRequest({
+      method: 'file/list-dir',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        v: FILE_PREVIEW_PROTOCOL_VERSION,
+        sessionId: options.sessionId,
+        path: options.path,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+      },
+    })) as SessionDirectoryListResponse | null;
   }
 
   async requestFilePreview(
@@ -3887,6 +4242,7 @@ export class LoroStreamsMachineRpcClient {
     requestedByUserId: string;
     proof: PreviewControlProof;
     reason?: string;
+    stopProcess?: boolean;
     timeoutMs?: number;
   }): Promise<SessionPreviewRevokeResponse | null> {
     return (await this.sendRequest({
@@ -3897,6 +4253,7 @@ export class LoroStreamsMachineRpcClient {
         requestedByUserId: options.requestedByUserId,
         proof: options.proof,
         reason: options.reason,
+        ...(options.stopProcess ? { stopProcess: true } : {}),
       },
     })) as SessionPreviewRevokeResponse | null;
   }
@@ -3929,6 +4286,29 @@ export class LoroStreamsMachineRpcClient {
         requestedByUserId: options.requestedByUserId,
       },
     })) as LocalProjectGitStateRpcResponse | null;
+  }
+
+  async requestLocalProjectBranches(options: {
+    localProjectId: LocalProjectId;
+    requestedByUserId: string;
+    query?: string;
+    limit?: number;
+    cursor?: string;
+    timeoutMs?: number;
+  }): Promise<LocalProjectListBranchesRpcResponse | null> {
+    const trimmedQuery = options.query?.trim();
+    const trimmedCursor = options.cursor?.trim();
+    return (await this.sendRequest({
+      method: 'local-project/list-branches',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      params: {
+        localProjectId: options.localProjectId,
+        requestedByUserId: options.requestedByUserId,
+        ...(trimmedQuery ? { query: trimmedQuery } : {}),
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(trimmedCursor ? { cursor: trimmedCursor } : {}),
+      },
+    })) as LocalProjectListBranchesRpcResponse | null;
   }
 
   async requestLocalProjectControl(options: {
@@ -3967,7 +4347,7 @@ export class LoroStreamsMachineRpcClient {
       | {
           method: 'machine/status';
           timeoutMs: number;
-          params: { includeDisk?: true };
+          params: { includeDisk?: true; includeDaemonUpdate?: true };
         }
       | {
           method: 'machine/preview-control' | 'machine/automation-control';
@@ -3998,6 +4378,7 @@ export class LoroStreamsMachineRpcClient {
             requestToken: string;
             requestId: string;
             targetVersion?: string;
+            upgrade?: ManagedDaemonUpgradeOptions;
           };
         }
       | {
@@ -4146,23 +4527,26 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | {
-          method: 'session/prepare';
-          timeoutMs: number;
-          params: SessionPreparationSpec;
-        }
-      | {
-          method: 'session/prepare-cancel';
-          timeoutMs: number;
-          params: SessionPreparationCancelSpec;
-        }
-      | {
-          method: 'session/history-read' | 'session/history-watch';
+          method: 'session/history-read';
           timeoutMs: number;
           ownerSessionId: string;
-          params: { sessionId: SessionId; query: SessionHistoryReadQuery };
+          params: { sessionId: SessionId; readProof?: string; query: SessionHistoryReadQuery };
+        }
+      | {
+          method: 'session/history-subscribe' | 'session/history-unsubscribe';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: {
+            sessionId: SessionId;
+            readProof: string;
+            subscription: SessionHistorySubscription;
+          };
+          signal?: AbortSignal;
+          onPublication?: (publication: SessionHistoryPublication) => void;
         }
       | {
           method: 'session/history-write';
+          requestId?: string;
           timeoutMs: number;
           ownerSessionId: string;
           params: {
@@ -4250,6 +4634,12 @@ export class LoroStreamsMachineRpcClient {
           params: FilePreviewV3Request;
         }
       | {
+          method: 'file/list-dir';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: SessionDirectoryListRequest;
+        }
+      | {
           method: 'session/automation-control';
           timeoutMs: number;
           ownerSessionId: string;
@@ -4318,6 +4708,17 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | {
+          method: 'local-project/list-branches';
+          timeoutMs: number;
+          params: {
+            localProjectId: LocalProjectId;
+            requestedByUserId: string;
+            query?: string;
+            limit?: number;
+            cursor?: string;
+          };
+        }
+      | {
           method: 'local-project/control';
           timeoutMs: number;
           params: {
@@ -4326,16 +4727,29 @@ export class LoroStreamsMachineRpcClient {
         }
   ): Promise<LoroMachineRpcResult | null> {
     if (this.stopped) return null;
-    if (this.options.encryptedQuery && !isE2eeReadQuery(args.method, args.params))
+    if (
+      this.options.encryptedQuery &&
+      !isE2eeReadQuery(args.method, args.params) &&
+      !isE2eeRemoteControlMethod(args.method)
+    )
       throw new Error('e2ee_rpc_unavailable');
     await this.start();
     if (this.stopped) return null;
 
     const abortSignal =
-      args.method === 'machine/acp-capabilities-refresh' ? args.signal : undefined;
+      args.method === 'machine/acp-capabilities-refresh' ||
+      args.method === 'session/history-subscribe'
+        ? args.signal
+        : undefined;
+    const cancellable =
+      args.method === 'machine/acp-capabilities-refresh' ||
+      args.method === 'session/history-subscribe';
     if (abortSignal?.aborted) return null;
 
-    const requestId = crypto.randomUUID();
+    const requestId =
+      args.method === 'session/history-write'
+        ? (args.requestId ?? crypto.randomUUID())
+        : crypto.randomUUID();
     const timeoutMs = Math.max(0, args.timeoutMs);
     const now = Math.round(this.options.now?.() ?? Date.now());
     const startedAtMs = Date.now();
@@ -4354,8 +4768,10 @@ export class LoroStreamsMachineRpcClient {
       args.method === 'code-collab/lsp-references' ||
       args.method === 'file/preview' ||
       args.method === 'file/download-chunk' ||
+      args.method === 'file/list-dir' ||
       args.method === 'session/history-read' ||
-      args.method === 'session/history-watch' ||
+      args.method === 'session/history-subscribe' ||
+      args.method === 'session/history-unsubscribe' ||
       args.method === 'session/automation-control' ||
       args.method === 'session/history-write'
         ? args.ownerSessionId
@@ -4422,13 +4838,6 @@ export class LoroStreamsMachineRpcClient {
         args.method === 'session/dispatch-turn'
           ? { sessionId: args.params.sessionId, userTurnId: args.params.userTurnId }
           : undefined,
-      preparationContext:
-        args.method === 'session/prepare' || args.method === 'session/prepare-cancel'
-          ? {
-              preparationId: args.params.preparationId,
-              sessionId: args.params.sessionId,
-            }
-          : undefined,
       previewContext:
         args.method === 'session/preview-create' ||
         args.method === 'session/preview-revoke' ||
@@ -4439,15 +4848,13 @@ export class LoroStreamsMachineRpcClient {
           ? { sessionId: args.params.sessionId }
           : undefined,
       localProjectContext:
-        args.method === 'local-project/git-state'
+        args.method === 'local-project/git-state' || args.method === 'local-project/list-branches'
           ? { workspaceId: this.options.workspaceId, localProjectId: args.params.localProjectId }
           : args.method === 'local-project/control'
             ? { type: args.params.request.type }
             : undefined,
       historyContext:
-        args.method === 'session/history-read' ||
-        args.method === 'session/history-watch' ||
-        args.method === 'session/history-write'
+        args.method === 'session/history-read' || args.method === 'session/history-write'
           ? {
               sessionId: args.params.sessionId,
               ...(args.method === 'session/history-write'
@@ -4456,6 +4863,14 @@ export class LoroStreamsMachineRpcClient {
             }
           : undefined,
       codeCollabOwnerSessionId,
+      historySubscription:
+        args.method === 'session/history-subscribe' || args.method === 'session/history-unsubscribe'
+          ? {
+              sessionId: args.params.sessionId,
+              id: args.params.subscription.id,
+              onPublication: args.onPublication,
+            }
+          : undefined,
       onAcpBinaryProgress:
         args.method === 'machine/acp-capabilities-refresh' ||
         args.method === 'machine/acp-binary-install'
@@ -4472,7 +4887,15 @@ export class LoroStreamsMachineRpcClient {
     const appendCancellation = (): void => {
       if (cancellationAppended) return;
       cancellationAppended = true;
-      void this.appendMachineAcpCapabilitiesRefreshCancel(requestId).catch(() => undefined);
+      if (args.method === 'session/history-subscribe') {
+        void this.requestSessionHistorySubscription({
+          ...args.params,
+          ownerSessionId: args.ownerSessionId,
+          subscription: { action: 'close', id: args.params.subscription.id },
+        }).catch(() => undefined);
+      } else {
+        void this.appendMachineAcpCapabilitiesRefreshCancel(requestId).catch(() => undefined);
+      }
     };
     const handleAbort = (): void => {
       const pending = this.responseDispatcher.takePending(requestId);
@@ -4511,7 +4934,7 @@ export class LoroStreamsMachineRpcClient {
           request = {
             ...envelope,
             method: args.method,
-            params: args.params.includeDisk ? { includeDisk: true } : {},
+            params: args.params,
           };
           break;
         case 'machine/preview-control':
@@ -4576,14 +4999,9 @@ export class LoroStreamsMachineRpcClient {
         case 'session/dispatch-turn':
           request = { ...envelope, method: args.method, params: args.params };
           break;
-        case 'session/prepare':
-          request = { ...envelope, method: args.method, params: args.params };
-          break;
-        case 'session/prepare-cancel':
-          request = { ...envelope, method: args.method, params: args.params };
-          break;
         case 'session/history-read':
-        case 'session/history-watch':
+        case 'session/history-subscribe':
+        case 'session/history-unsubscribe':
         case 'session/history-write':
           request = {
             ...envelope,
@@ -4658,6 +5076,7 @@ export class LoroStreamsMachineRpcClient {
           break;
         case 'file/download-chunk':
         case 'file/preview':
+        case 'file/list-dir':
           request = {
             ...envelope,
             method: args.method,
@@ -4686,6 +5105,7 @@ export class LoroStreamsMachineRpcClient {
           break;
         case 'project/probe-local-member':
         case 'local-project/git-state':
+        case 'local-project/list-branches':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'local-project/control':
@@ -4700,6 +5120,12 @@ export class LoroStreamsMachineRpcClient {
         requestStreamId: this.requestStreamId,
         responseStreamId: this.responseDispatcher.getResponseStreamId(),
       });
+      const hasProgressCallbacks =
+        (args.method === 'machine/acp-capabilities-refresh' &&
+          args.onAcpBinaryProgress !== undefined) ||
+        (args.method === 'machine/acp-binary-install' && args.onAcpBinaryProgress !== undefined) ||
+        (args.method === 'machine/acp-authenticate' &&
+          args.onAcpAuthenticationProgress !== undefined);
       const appendPromise = (async () => {
         if (this.options.encryptedQuery) {
           const outcome = await this.options.encryptedQuery(
@@ -4716,9 +5142,60 @@ export class LoroStreamsMachineRpcClient {
               method: request.method,
               ...outcome,
             });
-        } else {
-          if (!this.options.streamClient) throw new Error('RPC transport unavailable');
-          await this.options.streamClient?.appendJson(this.requestStreamId, request);
+          return;
+        }
+        if (this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
+          const outcome = await this.options.proxyCall(request.method, request.params, timeoutMs);
+          if (outcome !== 'fallback') {
+            if (outcome && !this.stopped) {
+              await this.responseDispatcher.acceptAuthenticatedResponse({
+                jsonrpc: JSON_RPC_VERSION,
+                id: requestId,
+                rpcVersion: request.rpcVersion,
+                machineId: request.machineId,
+                method: request.method,
+                ...(outcome.ok
+                  ? { result: outcome.result }
+                  : {
+                      error: {
+                        code: outcome.code ?? 'request_failed',
+                        message: outcome.error,
+                        ...(outcome.data !== undefined ? { data: outcome.data } : {}),
+                      },
+                    }),
+              });
+            } else if (!outcome && !this.stopped) {
+              this.responseDispatcher.takePending(requestId)?.resolve(null);
+            }
+            return;
+          }
+          await this.responseDispatcher.start();
+        } else if (this.options.proxyCall) {
+          await this.responseDispatcher.start();
+        }
+        const streamClient = this.options.streamClient;
+        if (!streamClient) throw new Error('RPC transport unavailable');
+        const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
+          ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
+          : [];
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await streamClient.appendJson(this.requestStreamId, request);
+            break;
+          } catch (error) {
+            const baseDelay = retryDelays[attempt];
+            const delay =
+              baseDelay === undefined ? undefined : transientGatewayRetryDelayMs(baseDelay);
+            if (
+              delay === undefined ||
+              this.stopped ||
+              !(error instanceof LoroStreamsGatewayError) ||
+              !isTransientGatewayStatus(error.status) ||
+              Date.now() + delay >= startedAtMs + timeoutMs
+            )
+              throw error;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
         }
         requestAppended = true;
         this.responseDispatcher.markAppendFinished(requestId);
@@ -4738,7 +5215,7 @@ export class LoroStreamsMachineRpcClient {
         promise.then((result) => ({ type: 'response' as const, result })),
       ]);
       if (firstSettled.type === 'response') {
-        if (firstSettled.result === null && args.method === 'machine/acp-capabilities-refresh') {
+        if (firstSettled.result === null && cancellable) {
           cancellationRequested = true;
           if (requestAppended) {
             appendCancellation();
@@ -4755,11 +5232,7 @@ export class LoroStreamsMachineRpcClient {
       }
 
       const result = await promise;
-      if (
-        result === null &&
-        requestAppended &&
-        args.method === 'machine/acp-capabilities-refresh'
-      ) {
+      if (result === null && requestAppended && cancellable) {
         cancellationRequested = true;
         appendCancellation();
       }
@@ -4801,7 +5274,6 @@ export class LoroStreamsMachineRpcClient {
         pending.previewContext,
         pending.localProjectContext,
         pending.dispatchContext,
-        pending.preparationContext,
         pending.historyContext,
         {
           source: 'transport',

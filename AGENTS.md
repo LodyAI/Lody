@@ -17,6 +17,8 @@ directories and is not the rule source. Archives are history, not current author
   [bootstrap guide](.agents/docs/e2ee-workspace-bootstrap.md). Personal-device
   hosts also read [e2ee-client](packages/e2ee-client/AGENTS.md). Machine-service
   policy also reads [e2ee-machine-sharing](packages/e2ee-machine-sharing/AGENTS.md).
+- Adding or changing Loro Streams stream IDs, buckets, or token scopes: read
+  [Loro Streams UserSpace](.agents/docs/loro-streams-user-space.md).
 - Session history, quotes, steer, queued input, delegation, or MCP/Role catalogs
   and their UI: read [shared contracts](packages/shared/AGENTS.md). MCP tool
   acceptance and replies also read [CLI MCP](apps/cli/src/mcp/AGENTS.md).
@@ -48,10 +50,15 @@ directories and is not the rule source. Archives are history, not current author
   PR only for durable rationale. A fix that is merely done belongs in its PR and
   test. Every new note runs the [supersession check](.agents/notes/AGENTS.md#supersession);
   keep implemented notes' cited facts current, and report deferred notes for read-only work.
-- Update affected docs and READMEs. Run `pnpm run docs status` at start and
-  `pnpm run docs check` at finish, and review SHA-protected changes before confirming.
-  Checks and translations establish neither correctness nor approval. See
-  [document maintenance](.agents/README.md).
+- Update affected docs and READMEs. When a substantial user-facing product or CLI
+  capability changes, also update the public documentation in
+  [`site-docs/content/docs/`](site-docs/content/AGENTS.md) (`en` and `zh`) and the
+  affected agent skills — installable user skills in [`skills`](skills/README.md)
+  (`LodyAI/skills`, via a companion PR and submodule bump) and built-in MCP skills
+  under [`apps/cli/src/mcp/skills/`](apps/cli/src/mcp/skills/AGENTS.md). Run
+  `pnpm run docs status` at start and `pnpm run docs check` at finish, and review
+  SHA-protected changes before confirming. Checks and translations establish neither
+  correctness nor approval. See [document maintenance](.agents/README.md).
 - Keep PR docs compact: consolidate decisions, evidence and limits; avoid fix/run logs.
   Follow [submission consolidation](.agents/AGENTS.md#documentation-at-submission).
 - Keep binding rules in the nearest `AGENTS.md` as complete sentences (new scopes
@@ -85,7 +92,7 @@ when migration facts change.
   shared product code uses `packages/platform` capabilities and ports.
 - Native mobile clients keep independent builds and public cloud protocol clients;
   they must not import private backend code.
-- The OSS desktop is local-only; authenticated product-cloud requests are forbidden.
+- Default desktop builds are local-only; product-cloud requests require explicit cloud composition.
   Public managed-runtime downloads are the exception. Shared packages stay
   platform-neutral; local telemetry is hard-disabled.
 - `packages/acp-extension-kimi` and `packages/acp-extension-pi` stay outside the root
@@ -134,6 +141,12 @@ when migration facts change.
 - Keep edits traceable to the request and preserve unrelated work. Prefer explicit
   contracts over hidden fallbacks; remove only unused code. Update the nearest
   public `AGENTS.md` when an invariant or boundary changes.
+- Lody provides tools. Text it sends to agents (quick-action and synthetic prompts,
+  receipts, MCP descriptions and replies, skills, examples) carries the user's request
+  and facts the agent cannot discover. Never add workflow steps or review, verify,
+  re-check or commit instructions, or their negations, that the user did not ask for:
+  each delivery would steer or repeat agent work. Standing guidance the product owner
+  explicitly approves is the only exception, recorded in a note, one sentence per surface.
 
 ## Code Review Rules
 

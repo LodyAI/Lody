@@ -112,7 +112,7 @@ describe('SidebarFilterMenu', () => {
     const tasksRow = menuRows().find((node) => node.textContent?.includes('Tasks'));
     expect(viewRow?.textContent).toContain('Project');
     expect(tasksRow?.textContent).toContain('My Tasks');
-    // One flat menu: no section headings, no separator rules between the rows.
+    // One flat menu: the Actions caption is the only heading, no separator rules.
     expect(document.querySelector('[role="separator"]')).toBeNull();
     expect(document.body.textContent).not.toContain('Details');
   });

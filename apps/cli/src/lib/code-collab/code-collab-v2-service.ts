@@ -1,4 +1,3 @@
-import { gitDiffBaseRefCandidates } from '../git/git-diff-base';
 import type { CodeCollabFileGenerations } from '@lody/shared';
 import { constants as fsConstants } from 'node:fs';
 import { createTwoFilesPatch } from 'diff';
@@ -42,6 +41,7 @@ import {
   buildCodeCollabFileIndexState,
   CODE_COLLAB_FILE_INDEX_LIMITS,
   codeCollabFileIndexStatesEqual,
+  type CodeCollabAllChangesScope,
   type CodeCollabV2AllChangesDiffEntry,
   type CodeCollabV2AllChangesState,
   type CodeCollabV2AllChangesValue,
@@ -71,7 +71,6 @@ import {
   type CodeCollabV2SaveTextRequest,
   type CodeCollabV2SaveTextResponse,
   type CodeCollabV2TextFormat,
-  type SessionDiffStats,
   type SessionId,
 } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -97,12 +96,17 @@ import {
 import {
   computeAllChanges,
   computeProjectAllChangesSnapshot,
+  DEFAULT_ALL_CHANGES_POLICY,
+  resolveGitDiffBase,
+  resolveGitDiffBaseVersion,
   resolveProjectGitDirectory,
-  resolveAllChangesDiffBase,
+  type CodeCollabAllChangesPolicy,
   scanGitDirectoryEntries,
   createGitIgnoreScanFilter,
   relativeScanDirectory,
   listGitIgnoredPaths,
+  summarizeAllChanges,
+  type WorkspaceDiffSummary,
 } from './file-index-scan-core';
 import { closeDirectoryQuietly } from './directory-handle';
 import { CODE_COLLAB_IGNORED_DIRECTORY_NAMES } from './workspace-watch-path-policy';
@@ -129,7 +133,7 @@ type WorkspaceResolution =
       readonly ok: true;
       readonly ownerSessionId: SessionId;
       readonly workspaceRoot: string;
-      readonly allChangesBaseBranch?: string;
+      readonly allChanges?: CodeCollabAllChangesPolicy;
       readonly projectRun?: SessionProjectRun;
       readonly fileRoots?: readonly SessionFileRoot[];
     }
@@ -159,7 +163,8 @@ export type CodeCollabV2FileIndexPublication = {
   readonly signal?: AbortSignal;
   readonly ownerSessionId: SessionId;
   readonly fileIndex: CodeCollabV2FileIndexState;
-  readonly allChangesDiffStats: SessionDiffStats | null;
+  readonly allChangesDiffStats: WorkspaceDiffSummary | null;
+  readonly memberDiffStats?: Readonly<Record<string, WorkspaceDiffSummary | null>>;
   readonly persistAllChangesDiffStats: boolean;
   readonly updatedAtMs: number;
   readonly reconcileRemote: boolean;
@@ -246,16 +251,37 @@ type ResolvedPath = {
   readonly workspaceRoot: string;
   readonly workspacePath: string;
   readonly absolutePath: string;
-  readonly allChangesBaseBranch?: string;
+  readonly allChanges: CodeCollabAllChangesPolicy;
   readonly projectRun?: SessionProjectRun;
 };
+
+type AllChangesWorkspaceTarget = Pick<
+  ResolvedPath,
+  'projectRun' | 'allChanges' | 'ownerSessionId' | 'workspaceRoot'
+>;
+
+type ResolvedWorkspaceDiffBase =
+  | { readonly kind: 'project'; readonly memberBases: Readonly<Record<string, string>> }
+  | { readonly kind: 'git'; readonly commit: string }
+  | { readonly kind: 'diff-store' }
+  | {
+      readonly kind: 'unavailable';
+      readonly reason: 'not_a_git_worktree' | 'no_commits';
+      readonly message: string;
+    };
 
 type OwnerSharedState = {
   fileTree: CodeCollabV2FileTreeState;
   allChanges: CodeCollabV2AllChangesState;
+  memberDiffStats?: Readonly<Record<string, WorkspaceDiffSummary | null>>;
   /** Explicitly initialized directories, most recent first; kept first under the FI budget. */
   expandedDirectories: string[];
 };
+
+type RootFileIndexSnapshot = Pick<
+  CodeCollabV2FileIndexPublication,
+  'fileIndex' | 'allChangesDiffStats' | 'memberDiffStats'
+>;
 
 class DiffManifestUnavailableError extends Error {
   constructor(readonly reason: 'base_unavailable' | 'turn_unavailable') {
@@ -269,11 +295,18 @@ type DiffManifestBase = {
   readonly unavailableReason?: 'not_a_git_worktree' | 'no_commits';
 };
 
+type GitDiffComparison = {
+  readonly repository: string;
+  readonly base: string;
+  readonly path: string;
+};
+
+type FileComparisonResult = 'changed' | 'unchanged' | 'unavailable';
+
 type OwnerPublishedSharedState = {
   readonly diffBaseVersion: string;
   readonly diffFileVersions: Readonly<Record<string, string>>;
   readonly fileIndex: CodeCollabV2FileIndexState;
-  readonly persistedAllChangesDiffStats: boolean;
 };
 
 type FileTreePathIndex = {
@@ -342,7 +375,7 @@ const FILE_INDEX_REPAIR_JITTER_FRACTION = 0.2;
 
 export class CodeCollabV2Service {
   private readonly servicesByRoot = new Map<string, CodeCollabV2Service>();
-  private readonly rootIndexes = new Map<SessionId, Map<string, CodeCollabV2FileIndexState>>();
+  private readonly rootIndexes = new Map<SessionId, Map<string, RootFileIndexSnapshot>>();
   private readonly rootPublishChains = new Map<
     SessionId,
     { readonly work: Promise<unknown>; readonly signal?: AbortSignal }
@@ -437,18 +470,41 @@ export class CodeCollabV2Service {
     const work = (
       previous ? settledOrAborted(previous.work, previous.signal) : Promise.resolve()
     ).then(async () => {
+      state.signal?.throwIfAborted();
       const roots =
-        this.rootIndexes.get(state.ownerSessionId) ?? new Map<string, CodeCollabV2FileIndexState>();
-      roots.set(rootId, state.fileIndex);
+        this.rootIndexes.get(state.ownerSessionId) ?? new Map<string, RootFileIndexSnapshot>();
+      roots.set(rootId, {
+        fileIndex: state.fileIndex,
+        allChangesDiffStats: state.allChangesDiffStats,
+        memberDiffStats: state.memberDiffStats,
+      });
       this.rootIndexes.set(state.ownerSessionId, roots);
       const fileIndex: CodeCollabV2FileIndexState = {};
-      for (const [id, entries] of roots)
-        for (const [relativePath, value] of Object.entries(entries))
+      let add = 0;
+      let del = 0;
+      let files = 0;
+      let complete = true;
+      let linesComplete = true;
+      const memberDiffStats = { ...state.memberDiffStats };
+      for (const [id, snapshot] of roots) {
+        for (const [relativePath, value] of Object.entries(snapshot.fileIndex))
           fileIndex[encodeSessionFilePath({ rootId: id, relativePath })] = value;
+        if (snapshot.allChangesDiffStats) {
+          files += snapshot.allChangesDiffStats.files;
+          if (snapshot.allChangesDiffStats.allChange) {
+            add += snapshot.allChangesDiffStats.allChange.add;
+            del += snapshot.allChangesDiffStats.allChange.del;
+          } else linesComplete = false;
+        } else complete = false;
+        if (id.startsWith('member:')) memberDiffStats[id.slice(7)] = snapshot.allChangesDiffStats;
+      }
       return publish({
         ...state,
         fileIndex,
-        allChangesDiffStats: summarizeFileIndexAllChanges(fileIndex),
+        allChangesDiffStats: complete
+          ? { files, allChange: linesComplete ? { add, del } : null }
+          : null,
+        memberDiffStats,
       });
     });
     const entry = { work, signal: state.signal };
@@ -473,15 +529,22 @@ export class CodeCollabV2Service {
         this.deps.resolveWorkspace(sessionId, { ...options, rootId }),
       publishFileIndex: this.deps.publishFileIndex
         ? async (state) => {
+            state.signal?.throwIfAborted();
             const indexes =
               this.rootIndexes.get(state.ownerSessionId) ??
-              new Map<string, CodeCollabV2FileIndexState>();
-            indexes.set(rootId, state.fileIndex);
+              new Map<string, RootFileIndexSnapshot>();
+            indexes.set(rootId, {
+              fileIndex: state.fileIndex,
+              allChangesDiffStats: state.allChangesDiffStats,
+              memberDiffStats: state.memberDiffStats,
+            });
             this.rootIndexes.set(state.ownerSessionId, indexes);
             // Publish through the parent's existing owner chain, retaining its main snapshot.
             return this.deps.publishFileIndex!({
               ...state,
-              fileIndex: indexes.get('main') ?? {},
+              fileIndex: indexes.get('main')?.fileIndex ?? {},
+              allChangesDiffStats: indexes.get('main')?.allChangesDiffStats ?? null,
+              memberDiffStats: indexes.get('main')?.memberDiffStats,
               bumpDiffPaths: state.bumpDiffPaths?.map((relativePath) =>
                 encodeSessionFilePath({ rootId, relativePath })
               ),
@@ -546,6 +609,13 @@ export class CodeCollabV2Service {
 
   private fileKey(relativePath: string): string {
     return encodeSessionFilePath({ rootId: this.deps.rootId ?? 'main', relativePath });
+  }
+
+  private relativeStorePaths(keys: readonly string[]): string[] {
+    return keys.flatMap((key) => {
+      const parsed = decodeSessionFilePath(key);
+      return parsed?.rootId === (this.deps.rootId ?? 'main') ? [parsed.relativePath] : [];
+    });
   }
 
   dispose(): void {
@@ -1029,6 +1099,7 @@ export class CodeCollabV2Service {
     });
     signal.throwIfAborted();
     state.allChanges = allChangesResult.allChanges;
+    state.memberDiffStats = summarizeMemberChanges(state.allChanges, resolved.projectRun);
     const allChangesMs = Date.now() - allChangesStartedAtMs;
     if (allChangesResult.source === 'git') {
       const scanStartedAtMs = Date.now();
@@ -1062,7 +1133,10 @@ export class CodeCollabV2Service {
         ),
         signal
       )) ?? [];
-    const candidatePaths = collectTurnRefreshCandidatePaths(state.allChanges, diffStorePaths);
+    const candidatePaths = collectTurnRefreshCandidatePaths(
+      state.allChanges,
+      this.relativeStorePaths(diffStorePaths)
+    );
     const directoryPaths = collectCandidateDirectoryPaths(candidatePaths);
     const scanStartedAtMs = Date.now();
     for (const directoryPath of directoryPaths) {
@@ -1240,16 +1314,26 @@ export class CodeCollabV2Service {
       request.path ?? null,
       request.turnId ?? null,
       request.scope ?? 'branch',
+      root.allChanges.scope,
       request.focusPath ?? null,
     ]);
-    const bases =
+    const rootResolvedBase =
       request.turnId === undefined
-        ? await this.diffManifestBases(root, request.scope)
+        ? await this.resolveWorkspaceDiffBase(root, request.scope)
+        : undefined;
+    const bases =
+      rootResolvedBase !== undefined
+        ? toDiffManifestBase(rootResolvedBase)
         : { base: `turn:${request.turnId}`, memberBases: undefined, unavailableReason: undefined };
     if (bases.unavailableReason) return { status: 'unavailable', reason: bases.unavailableReason };
     const extraRoots = new Map<
       string,
-      { service: CodeCollabV2Service; resolved: ResolvedPath; bases: DiffManifestBase }
+      {
+        service: CodeCollabV2Service;
+        resolved: ResolvedPath;
+        resolvedBase?: ResolvedWorkspaceDiffBase;
+        bases: DiffManifestBase;
+      }
     >();
     if (!this.deps.rootId && request.path === undefined) {
       const workspace = await this.deps.resolveWorkspace(request.sessionId as SessionId);
@@ -1261,13 +1345,15 @@ export class CodeCollabV2Service {
           request.sessionId as SessionId,
           '.'
         );
+        const resolvedBase =
+          request.turnId === undefined
+            ? await service.resolveWorkspaceDiffBase(resolved, request.scope)
+            : undefined;
         extraRoots.set(fileRoot.id, {
           service,
           resolved,
-          bases:
-            request.turnId === undefined
-              ? await service.diffManifestBases(resolved, request.scope)
-              : bases,
+          resolvedBase,
+          bases: resolvedBase !== undefined ? toDiffManifestBase(resolvedBase) : bases,
         });
       }
     }
@@ -1327,27 +1413,21 @@ export class CodeCollabV2Service {
           ];
         });
       } else {
-        const changes =
-          request.scope === 'uncommitted'
-            ? await computeAllChanges(root.workspaceRoot, { diffBase: bases.base })
-            : (await this.computeAllChangesForResolvedWorkspaceWithSource(root)).allChanges;
+        const { allChanges: changes } = await this.computeAllChangesForResolvedWorkspaceWithSource(
+          root,
+          { resolvedBase: rootResolvedBase }
+        );
         paths = Object.entries(changes).map(([filePath, value]) => ({
           path: filePath,
           ...allChangesValueStats(value),
         }));
         for (const [rootId, extra] of extraRoots) {
           if (extra.bases.unavailableReason) continue;
-          const changes =
-            request.scope === 'uncommitted'
-              ? await computeAllChanges(extra.resolved.workspaceRoot, {
-                  diffBase: extra.bases.base,
-                })
-              : (
-                  await extra.service.computeAllChangesForResolvedWorkspaceWithSource(
-                    extra.resolved
-                  )
-                ).allChanges;
-          for (const [relativePath, value] of Object.entries(changes))
+          const { allChanges: extraChanges } =
+            await extra.service.computeAllChangesForResolvedWorkspaceWithSource(extra.resolved, {
+              resolvedBase: extra.resolvedBase,
+            });
+          for (const [relativePath, value] of Object.entries(extraChanges))
             paths.push({
               path: encodeSessionFilePath({ rootId, relativePath }),
               ...allChangesValueStats(value),
@@ -1484,36 +1564,6 @@ export class CodeCollabV2Service {
     };
   }
 
-  private async diffManifestBases(
-    root: ResolvedPath,
-    scope?: 'branch' | 'uncommitted'
-  ): Promise<DiffManifestBase> {
-    if (scope === 'uncommitted') {
-      const head = await this.resolveUncommittedHead(root.workspaceRoot);
-      return {
-        base: head.ok ? head.head : 'diff-store',
-        memberBases: undefined,
-        unavailableReason: head.ok ? undefined : head.reason,
-      };
-    }
-    if (root.projectRun) {
-      const members: Record<string, string> = {};
-      for (const member of Object.values(root.projectRun.members).filter(
-        (candidate) => candidate.access !== 'additional' && candidate.access !== 'link'
-      )) {
-        const directory = await resolveProjectGitDirectory(root.workspaceRoot, member.path);
-        members[member.path] = (await resolveAllChangesDiffBase(directory, member.base)) ?? 'HEAD';
-      }
-      return { base: 'project', memberBases: members, unavailableReason: undefined };
-    }
-    return {
-      base:
-        (await resolveAllChangesDiffBase(root.workspaceRoot, root.allChangesBaseBranch)) ??
-        'diff-store',
-      memberBases: undefined,
-    };
-  }
-
   private async describeDiffFile(
     request: CodeCollabOpenDiffManifestRequest,
     resolved: ResolvedPath,
@@ -1530,6 +1580,7 @@ export class CodeCollabV2Service {
       digest?: string;
       bytes?: Buffer;
     };
+    let gitComparison: GitDiffComparison | undefined;
     const describe = async (side: 'old' | 'new'): Promise<Side> => {
       let source: DiffBlobSource;
       if (request.turnId !== undefined || (side === 'old' && page.base === 'diff-store')) {
@@ -1589,6 +1640,7 @@ export class CodeCollabV2Service {
           filePath = match.relativePath;
           base = page.memberBases?.[member.path] ?? 'HEAD';
         }
+        gitComparison = { repository, base, path: filePath };
         const tree = await runGit(repository, [
           '--literal-pathspecs',
           'ls-tree',
@@ -1661,7 +1713,7 @@ export class CodeCollabV2Service {
     };
     const base = await describe('old');
     const head = await describe('new');
-    const status =
+    let status: CodeCollabDiffManifestEntry['status'] =
       base.status === 'too_large' || head.status === 'too_large'
         ? 'too_large'
         : base.status === 'binary' || head.status === 'binary'
@@ -1671,6 +1723,20 @@ export class CodeCollabV2Service {
             : base.digest === head.digest
               ? 'not_changed'
               : 'ok';
+    if (status === 'not_changed' && gitComparison) {
+      const comparison = await compareGitFile(gitComparison);
+      if (comparison === 'unavailable') {
+        throw new CodeCollabV2ServiceError(
+          'transient_io',
+          'Git file comparison could not be read.',
+          {
+            path: resolved.workspacePath,
+            retryable: true,
+          }
+        );
+      }
+      if (comparison === 'changed') status = 'ok';
+    }
     const entry: CodeCollabDiffManifestEntry = {
       path: resolved.workspacePath,
       status,
@@ -1689,6 +1755,7 @@ export class CodeCollabV2Service {
     }
     if (
       context.plane === 'remote' &&
+      request.path !== undefined &&
       (base.blob?.rawBytes ?? 0) + (head.blob?.rawBytes ?? 0) >
         CODE_COLLAB_DIFF_BLOB_LIMITS.remoteHunkBytes
     ) {
@@ -1880,31 +1947,25 @@ export class CodeCollabV2Service {
       });
     const resolved = await this.resolveRequestPath(request.sessionId as SessionId, request.path);
     void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
-    const scope = request.scope ?? 'branch';
-    let oldSnapshot: Awaited<ReturnType<typeof this.resolveCurrentDiffBaseSnapshot>>;
-    if (scope === 'uncommitted') {
-      const head = await this.resolveUncommittedHead(resolved.workspaceRoot);
-      if (!head.ok) {
-        return {
-          status: 'unavailable',
-          path: resolved.workspacePath,
-          reason: head.reason,
-          message: head.message,
-        };
-      }
-      oldSnapshot = await this.resolveCurrentDiffBaseSnapshot(resolved, head.head, undefined, {
-        allowDiffStoreFallback: false,
-      });
-    } else {
-      oldSnapshot = await this.resolveCurrentDiffBaseSnapshot(resolved);
+    const resolvedBase = await this.resolveWorkspaceDiffBase(resolved, request.scope);
+    if (resolvedBase.kind === 'unavailable') {
+      return {
+        status: 'unavailable',
+        path: resolved.workspacePath,
+        reason: resolvedBase.reason,
+        message: resolvedBase.message,
+      };
     }
+    const oldSnapshot = await this.resolveCurrentDiffBaseSnapshot(resolved, resolvedBase, {
+      allowDiffStoreFallback: request.scope !== 'uncommitted',
+    });
     if (oldSnapshot.status === 'unavailable') {
       return {
         status: 'unavailable',
         path: resolved.workspacePath,
         reason: 'base_unavailable',
         message:
-          scope === 'uncommitted'
+          request.scope === 'uncommitted'
             ? 'No HEAD snapshot is available for this file.'
             : 'No Git base or local ACP diff evidence is available for this file.',
       };
@@ -1922,13 +1983,22 @@ export class CodeCollabV2Service {
         message: newSnapshot.message,
       };
     }
-    if (areDiffSnapshotsEqual(oldSnapshot.snapshot, newSnapshot.snapshot)) {
+    const comparison = await compareCurrentDiffSnapshots(oldSnapshot, newSnapshot.snapshot);
+    if (comparison === 'unavailable') {
+      return {
+        status: 'unavailable',
+        path: resolved.workspacePath,
+        reason: 'transient_io',
+        message: 'Git file comparison could not be read.',
+      };
+    }
+    if (comparison === 'unchanged') {
       return {
         status: 'unavailable',
         path: resolved.workspacePath,
         reason: 'not_changed',
         message:
-          scope === 'uncommitted'
+          request.scope === 'uncommitted' || resolved.allChanges.scope === 'uncommitted'
             ? 'This file has no uncommitted changes.'
             : 'The file is unchanged from the current All Changes base.',
       };
@@ -1960,45 +2030,28 @@ export class CodeCollabV2Service {
     );
     void this.ensureWorkspaceWatch(root).catch(() => undefined);
 
-    const scope = request.scope ?? 'branch';
-    let uncommittedHead: string | undefined;
-    if (scope === 'uncommitted') {
-      const head = await this.resolveUncommittedHead(root.workspaceRoot);
-      if (!head.ok) {
-        return { status: 'unavailable', reason: head.reason, message: head.message };
-      }
-      uncommittedHead = head.head;
+    const resolvedBase = await this.resolveWorkspaceDiffBase(root, request.scope);
+    if (resolvedBase.kind === 'unavailable') {
+      return { status: 'unavailable', reason: resolvedBase.reason, message: resolvedBase.message };
     }
 
     const limits = this.deps.allChangesDiffLimits ?? CODE_COLLAB_V2_ALL_CHANGES_DIFF_LIMITS;
-    const {
-      allChanges,
-      source,
-      gitBase,
-      gitMemberBases,
-      diffStoreSnapshots,
-      diffStoreDeferredPaths,
-    } =
-      uncommittedHead !== undefined
-        ? {
-            allChanges: await computeAllChanges(root.workspaceRoot, {
-              diffBase: uncommittedHead,
-            }),
-            source: 'git' as const,
-            gitBase: uncommittedHead,
-            gitMemberBases: undefined,
-            diffStoreSnapshots: undefined,
-            diffStoreDeferredPaths: undefined,
-          }
-        : await this.computeAllChangesForResolvedWorkspaceWithSource(root, {
-            includeDiffStoreSnapshots: true,
-            preferredDiffStoreSnapshotPath: request.focusPath,
-            diffStoreSnapshotCacheMaxRawBytes:
-              this.deps.allChangesSnapshotCacheMaxRawBytes ??
-              DEFAULT_DIFF_STORE_SNAPSHOT_CACHE_MAX_RAW_BYTES,
-            diffStoreSnapshotPerFileMaxRawBytes: limits.perFileMaxRawBytes,
-          });
-    const base = source === 'git' ? (gitBase ?? 'HEAD') : 'diff-store';
+    const { allChanges, diffStoreSnapshots, diffStoreDeferredPaths } =
+      await this.computeAllChangesForResolvedWorkspaceWithSource(root, {
+        resolvedBase,
+        includeDiffStoreSnapshots: true,
+        preferredDiffStoreSnapshotPath: request.focusPath,
+        diffStoreSnapshotCacheMaxRawBytes:
+          this.deps.allChangesSnapshotCacheMaxRawBytes ??
+          DEFAULT_DIFF_STORE_SNAPSHOT_CACHE_MAX_RAW_BYTES,
+        diffStoreSnapshotPerFileMaxRawBytes: limits.perFileMaxRawBytes,
+      });
+    const base =
+      resolvedBase.kind === 'git'
+        ? resolvedBase.commit
+        : resolvedBase.kind === 'project'
+          ? 'HEAD'
+          : 'diff-store';
 
     const maxRawTextBytes = this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes;
     const focusPath = request.focusPath;
@@ -2023,9 +2076,7 @@ export class CodeCollabV2Service {
         workspaceRoot: root.workspaceRoot,
         workspacePath,
         absolutePath: path.resolve(root.workspaceRoot, workspacePath),
-        ...(root.allChangesBaseBranch === undefined
-          ? {}
-          : { allChangesBaseBranch: root.allChangesBaseBranch }),
+        allChanges: root.allChanges,
       };
 
       const cachedSnapshots = diffStoreSnapshots?.get(workspacePath);
@@ -2040,8 +2091,8 @@ export class CodeCollabV2Service {
             { status: 'ready', snapshot: cachedSnapshots.newSnapshot },
           ] as const)
         : await Promise.all([
-            this.resolveCurrentDiffBaseSnapshot(fileResolved, base, gitMemberBases, {
-              allowDiffStoreFallback: scope !== 'uncommitted',
+            this.resolveCurrentDiffBaseSnapshot(fileResolved, resolvedBase, {
+              allowDiffStoreFallback: request.scope !== 'uncommitted',
             }),
             readCurrentDiffSnapshot(fileResolved, maxRawTextBytes),
           ]);
@@ -2051,9 +2102,14 @@ export class CodeCollabV2Service {
         truncated = true;
         continue;
       }
-      if (areDiffSnapshotsEqual(oldSnapshot.snapshot, newSnapshot.snapshot)) {
-        // Listed as changed but base snapshot equals disk (also covers binary↔binary).
-        // Matches open-current-diff's not_changed.
+      const comparison = await compareCurrentDiffSnapshots(oldSnapshot, newSnapshot.snapshot);
+      if (comparison === 'unavailable') {
+        entries.push({ status: 'deferred', path: workspacePath, ...stats });
+        truncated = true;
+        continue;
+      }
+      if (comparison === 'unchanged') {
+        // Recheck the same pinned Git comparison, including metadata-only changes.
         entries.push({
           status: 'unavailable',
           path: workspacePath,
@@ -2208,9 +2264,7 @@ export class CodeCollabV2Service {
       workspaceRoot,
       workspacePath,
       absolutePath,
-      ...(resolvedWorkspace.allChangesBaseBranch
-        ? { allChangesBaseBranch: resolvedWorkspace.allChangesBaseBranch }
-        : {}),
+      allChanges: resolvedWorkspace.allChanges ?? DEFAULT_ALL_CHANGES_POLICY,
     };
   }
 
@@ -2464,10 +2518,7 @@ export class CodeCollabV2Service {
   }
 
   private async computeAndPublishFullSharedStateInWorker(
-    resolved: Pick<
-      ResolvedPath,
-      'projectRun' | 'allChangesBaseBranch' | 'ownerSessionId' | 'workspaceRoot'
-    >,
+    resolved: AllChangesWorkspaceTarget,
     state: OwnerSharedState,
     fileTreeIndex: FileTreePathIndex,
     options: SharedStatePublishOptions = {}
@@ -2484,9 +2535,7 @@ export class CodeCollabV2Service {
       maxRawTextBytes: this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
       entryBudget: this.deps.maxFileTreeEntries ?? DEFAULT_FILE_TREE_SCAN_ENTRY_BUDGET,
       priorityDirectories: [...state.expandedDirectories],
-      ...(resolved.allChangesBaseBranch === undefined
-        ? {}
-        : { preferredBaseBranch: resolved.allChangesBaseBranch }),
+      allChanges: resolved.allChanges,
     } as const;
     let workerMs = 0;
     const runFullStateWorker = async (
@@ -2520,13 +2569,23 @@ export class CodeCollabV2Service {
     options.signal?.throwIfAborted();
     replaceFileTreeEntries(state.fileTree, new Map(result.fileTreeEntries), fileTreeIndex);
     state.allChanges = result.allChanges;
+    state.memberDiffStats = summarizeMemberChanges(state.allChanges, resolved.projectRun);
     if (options.publish !== false) {
-      await this.publishPreparedOwnerFileIndex(resolved.ownerSessionId, result.fileIndex, options, {
-        startedAtMs,
-        cloneMs: 0,
-        buildMs: 0,
-        workerMs,
-      });
+      await this.publishPreparedOwnerFileIndex(
+        resolved.ownerSessionId,
+        result.fileIndex,
+        {
+          allChangesDiffStats: summarizeAllChanges(state.allChanges),
+          memberDiffStats: state.memberDiffStats,
+        },
+        options,
+        {
+          startedAtMs,
+          cloneMs: 0,
+          buildMs: 0,
+          workerMs,
+        }
+      );
     }
     return {
       entries: result.fileTreeEntries.length,
@@ -2612,10 +2671,7 @@ export class CodeCollabV2Service {
   }
 
   private async computeAllChangesAndPublish(
-    resolved: Pick<
-      ResolvedPath,
-      'projectRun' | 'allChangesBaseBranch' | 'ownerSessionId' | 'workspaceRoot'
-    >,
+    resolved: AllChangesWorkspaceTarget,
     state: OwnerSharedState,
     options: SharedStatePublishOptions & { readonly fileTreeIndex?: FileTreePathIndex } = {}
   ): Promise<void> {
@@ -2624,6 +2680,7 @@ export class CodeCollabV2Service {
     });
     options.signal?.throwIfAborted();
     state.allChanges = allChanges.allChanges;
+    state.memberDiffStats = summarizeMemberChanges(state.allChanges, resolved.projectRun);
     await this.ensureAllChangesFileTreeEntries(
       resolved,
       state,
@@ -2636,11 +2693,9 @@ export class CodeCollabV2Service {
   }
 
   private async computeAllChangesForResolvedWorkspaceWithSource(
-    resolved: Pick<
-      ResolvedPath,
-      'projectRun' | 'allChangesBaseBranch' | 'ownerSessionId' | 'workspaceRoot'
-    >,
+    resolved: AllChangesWorkspaceTarget,
     options: {
+      readonly resolvedBase?: ResolvedWorkspaceDiffBase;
       readonly signal?: AbortSignal;
       readonly includeDiffStoreSnapshots?: boolean;
       readonly preferredDiffStoreSnapshotPath?: string;
@@ -2648,7 +2703,7 @@ export class CodeCollabV2Service {
       readonly diffStoreSnapshotPerFileMaxRawBytes?: number;
     } = {}
   ): Promise<AllChangesComputation> {
-    if (resolved.projectRun)
+    if (options.resolvedBase === undefined && resolved.projectRun) {
       return {
         ...(await computeProjectAllChangesSnapshot(
           resolved.workspaceRoot,
@@ -2658,21 +2713,29 @@ export class CodeCollabV2Service {
         )),
         source: 'git',
       };
-    if (await isInsideGitWorktree(resolved.workspaceRoot, options.signal)) {
-      const gitBase =
-        (await resolveAllChangesDiffBase(
-          resolved.workspaceRoot,
-          resolved.allChangesBaseBranch,
-          options.signal
-        )) ?? 'HEAD';
+    }
+    const resolvedBase =
+      options.resolvedBase ??
+      (await this.resolveWorkspaceDiffBase(resolved, undefined, options.signal));
+    if (resolvedBase.kind === 'project') {
+      const allChanges: CodeCollabV2AllChangesState = {};
+      for (const [memberPath, diffBase] of Object.entries(resolvedBase.memberBases)) {
+        const directory = await resolveProjectGitDirectory(resolved.workspaceRoot, memberPath);
+        const state = await computeAllChanges(directory, { diffBase, signal: options.signal });
+        for (const [file, change] of Object.entries(state)) {
+          allChanges[`${memberPath}/${file}`] = change;
+        }
+      }
+      return { allChanges, source: 'git', gitMemberBases: resolvedBase.memberBases };
+    }
+    if (resolvedBase.kind === 'git') {
       return {
         allChanges: await computeAllChanges(resolved.workspaceRoot, {
-          preferredBaseBranch: resolved.allChangesBaseBranch,
-          diffBase: gitBase,
+          diffBase: resolvedBase.commit,
           signal: options.signal,
         }),
         source: 'git',
-        gitBase,
+        gitBase: resolvedBase.commit,
       };
     }
     const result = await this.computeAllChangesFromDiffStore(resolved, options);
@@ -2753,15 +2816,12 @@ export class CodeCollabV2Service {
       )
     );
     let cachedSnapshotRawBytes = 0;
-    const changedPaths = (
+    const changedPaths = this.relativeStorePaths(
       await waitForCodeCollabTask(
         store.listChangedPaths({ ownerSessionId: resolved.ownerSessionId }),
         options.signal
       )
-    ).flatMap((key) => {
-      const parsed = decodeSessionFilePath(key);
-      return parsed?.rootId === (this.deps.rootId ?? 'main') ? [parsed.relativePath] : [];
-    });
+    );
     const processPath = async (workspacePath: string): Promise<void> => {
       options.signal?.throwIfAborted();
       const oldSnapshot = await store.getEarliestOldSnapshot({
@@ -3001,42 +3061,60 @@ export class CodeCollabV2Service {
     await this.computeAllChangesAndPublish(resolved, state, { fileTreeIndex, signal });
   }
 
-  private async resolveUncommittedHead(workspaceRoot: string): Promise<
-    | { readonly ok: true; readonly head: string }
-    | {
-        readonly ok: false;
-        readonly reason: 'not_a_git_worktree' | 'no_commits';
-        readonly message: string;
+  private async resolveWorkspaceDiffBase(
+    target: AllChangesWorkspaceTarget,
+    requestScope?: CodeCollabAllChangesScope,
+    signal?: AbortSignal
+  ): Promise<ResolvedWorkspaceDiffBase> {
+    if (requestScope === 'uncommitted') {
+      const resolved = await resolveGitDiffBase(
+        target.workspaceRoot,
+        { scope: 'uncommitted' },
+        signal
+      );
+      if (resolved.ok) return { kind: 'git', commit: resolved.commit };
+      return {
+        kind: 'unavailable',
+        reason: resolved.reason,
+        message:
+          resolved.reason === 'not_a_git_worktree'
+            ? 'Uncommitted diffs require a Git worktree.'
+            : 'The worktree has no commits yet, so there is no HEAD to compare against.',
+      };
+    }
+    if (target.projectRun) {
+      const memberBases: Record<string, string> = {};
+      for (const member of Object.values(target.projectRun.members).filter(
+        (candidate) => candidate.access !== 'additional' && candidate.access !== 'link'
+      )) {
+        const directory = await resolveProjectGitDirectory(target.workspaceRoot, member.path);
+        const resolved = await resolveGitDiffBase(
+          directory,
+          { scope: 'branch', baseBranch: member.base },
+          signal
+        );
+        memberBases[member.path] = resolved.ok ? resolved.commit : 'HEAD';
       }
-  > {
-    if (!(await isInsideGitWorktree(workspaceRoot))) {
-      return {
-        ok: false,
-        reason: 'not_a_git_worktree',
-        message: 'Uncommitted diffs require a Git worktree.',
-      };
+      return { kind: 'project', memberBases };
     }
-    const head = await resolveGitHeadCommit(workspaceRoot);
-    if (!head) {
-      return {
-        ok: false,
-        reason: 'no_commits',
-        message: 'The worktree has no commits yet, so there is no HEAD to compare against.',
-      };
-    }
-    return { ok: true, head };
+    const resolved = await resolveGitDiffBase(target.workspaceRoot, target.allChanges, signal);
+    return resolved.ok ? { kind: 'git', commit: resolved.commit } : { kind: 'diff-store' };
   }
 
   private async resolveCurrentDiffBaseSnapshot(
     resolved: ResolvedPath,
-    pinnedGitBase?: string,
-    pinnedMemberBases?: Readonly<Record<string, string>>,
+    resolvedBase: Exclude<ResolvedWorkspaceDiffBase, { readonly kind: 'unavailable' }>,
     options: { readonly allowDiffStoreFallback?: boolean } = {}
   ): Promise<
-    | { readonly status: 'ready'; readonly snapshot: InternalDiffSnapshot }
+    | {
+        readonly status: 'ready';
+        readonly snapshot: InternalDiffSnapshot;
+        readonly gitComparison?: GitDiffComparison;
+      }
     | { readonly status: 'unavailable' }
   > {
-    if (resolved.projectRun) {
+    const maxRawTextBytes = this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes;
+    if (resolvedBase.kind === 'project' && resolved.projectRun) {
       const entries = Object.entries(resolved.projectRun.members);
       const memberFile = resolveSessionFilePath(
         entries.map(([id, member]) => ({
@@ -3050,36 +3128,22 @@ export class CodeCollabV2Service {
         resolved.projectRun.members[memberFile.rootId as keyof typeof resolved.projectRun.members];
       if (memberFile && member) {
         const cwd = await resolveProjectGitDirectory(resolved.workspaceRoot, member.path);
-        const base =
-          pinnedMemberBases?.[member.path] ??
-          (await resolveAllChangesDiffBase(cwd, member.base)) ??
-          'HEAD';
-        return readGitBaseDiffSnapshot(
-          cwd,
-          base,
-          memberFile.relativePath,
-          this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes
-        );
+        const base = resolvedBase.memberBases[member.path] ?? 'HEAD';
+        return readGitBaseDiffSnapshot(cwd, base, memberFile.relativePath, maxRawTextBytes);
       }
     }
-    if (await isInsideGitWorktree(resolved.workspaceRoot)) {
-      const base =
-        pinnedGitBase ??
-        (await resolveAllChangesDiffBase(resolved.workspaceRoot, resolved.allChangesBaseBranch));
-      if (base) {
-        const gitSnapshot = await readGitBaseDiffSnapshot(
-          resolved.workspaceRoot,
-          base,
-          resolved.workspacePath,
-          this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes
-        );
-        if (gitSnapshot.status === 'ready') {
-          return gitSnapshot;
-        }
+    if (resolvedBase.kind === 'git') {
+      const gitSnapshot = await readGitBaseDiffSnapshot(
+        resolved.workspaceRoot,
+        resolvedBase.commit,
+        resolved.workspacePath,
+        maxRawTextBytes
+      );
+      if (gitSnapshot.status === 'ready') {
+        return gitSnapshot;
       }
     }
 
-    const maxRawTextBytes = this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes;
     if (options.allowDiffStoreFallback === false) {
       return { status: 'unavailable' };
     }
@@ -3167,16 +3231,26 @@ export class CodeCollabV2Service {
         } estimatedBytes=${estimatedBytes}`
       );
     }
-    await this.publishPreparedOwnerFileIndexNow(ownerSessionId, fileIndex, options, {
-      startedAtMs,
-      cloneMs,
-      buildMs,
-    });
+    await this.publishPreparedOwnerFileIndexNow(
+      ownerSessionId,
+      fileIndex,
+      {
+        allChangesDiffStats: summarizeAllChanges(allChanges),
+        memberDiffStats: state.memberDiffStats,
+      },
+      options,
+      {
+        startedAtMs,
+        cloneMs,
+        buildMs,
+      }
+    );
   }
 
   private async publishPreparedOwnerFileIndex(
     ownerSessionId: SessionId,
     fileIndex: CodeCollabV2FileIndexState,
+    stats: Pick<CodeCollabV2FileIndexPublication, 'allChangesDiffStats' | 'memberDiffStats'>,
     options: SharedStatePublishOptions = {},
     metrics: {
       readonly startedAtMs?: number;
@@ -3194,6 +3268,7 @@ export class CodeCollabV2Service {
         await this.publishPreparedOwnerFileIndexNow(
           ownerSessionId,
           fileIndex,
+          stats,
           { ...options, signal },
           metrics
         );
@@ -3202,18 +3277,12 @@ export class CodeCollabV2Service {
     );
   }
 
-  private async diffPublicationBaseVersion(ownerSessionId: SessionId): Promise<string> {
+  private async diffPublicationBaseVersion(
+    ownerSessionId: SessionId,
+    signal?: AbortSignal
+  ): Promise<string> {
     const workspace = await this.deps.resolveWorkspace(ownerSessionId);
     if (!workspace.ok) return 'unavailable';
-    const refs = async (directory: string, preferred?: string) => {
-      const head = await runGit(directory, ['rev-parse', '--verify', 'HEAD^{commit}']);
-      if (!head.ok) return 'non-git';
-      for (const candidate of gitDiffBaseRefCandidates(preferred)) {
-        const base = await runGit(directory, ['rev-parse', '--verify', `${candidate}^{commit}`]);
-        if (base.ok) return JSON.stringify([head.stdout.trim(), base.stdout.trim()]);
-      }
-      return head.stdout.trim();
-    };
     if (workspace.projectRun)
       return JSON.stringify(
         await mapWithConcurrency(
@@ -3223,14 +3292,15 @@ export class CodeCollabV2Service {
           4,
           async (member) => [
             member.path,
-            await refs(
+            await resolveGitDiffBaseVersion(
               await resolveProjectGitDirectory(workspace.workspaceRoot, member.path),
-              member.base
+              { scope: 'branch', baseBranch: member.base },
+              signal
             ),
           ]
         )
       );
-    return await refs(workspace.workspaceRoot, workspace.allChangesBaseBranch);
+    return await resolveGitDiffBaseVersion(workspace.workspaceRoot, workspace.allChanges, signal);
   }
 
   private async diffPublicationFileVersions(
@@ -3279,6 +3349,7 @@ export class CodeCollabV2Service {
   private async publishPreparedOwnerFileIndexNow(
     ownerSessionId: SessionId,
     fileIndex: CodeCollabV2FileIndexState,
+    stats: Pick<CodeCollabV2FileIndexPublication, 'allChangesDiffStats' | 'memberDiffStats'>,
     options: SharedStatePublishOptions,
     metrics: {
       readonly startedAtMs?: number;
@@ -3297,7 +3368,7 @@ export class CodeCollabV2Service {
     const pathCount = Object.keys(fileIndex).length;
     const updatedAtMs = getServerNow();
     const previous = this.publishedStateByOwnerSessionId.get(ownerSessionId);
-    const diffBaseVersion = await this.diffPublicationBaseVersion(ownerSessionId);
+    const diffBaseVersion = await this.diffPublicationBaseVersion(ownerSessionId, options.signal);
     const resetDiffGenerations = previous?.diffBaseVersion !== diffBaseVersion;
     const diffFileVersions = await this.diffPublicationFileVersions(
       ownerSessionId,
@@ -3309,14 +3380,14 @@ export class CodeCollabV2Service {
     );
     const equalityStartedAtMs = Date.now();
     const sameFileIndex = previous && codeCollabFileIndexStatesEqual(previous.fileIndex, fileIndex);
-    const persistedAllChangesDiffStats = options.persistAllChangesDiffStats === true;
+    const persistAllChangesDiffStats = options.persistAllChangesDiffStats === true;
     const equalityMs = Date.now() - equalityStartedAtMs;
     if (
       sameFileIndex &&
       !resetDiffGenerations &&
       bumpDiffPaths.length === 0 &&
       options.forcePublish !== true &&
-      (!persistedAllChangesDiffStats || previous.persistedAllChangesDiffStats)
+      !persistAllChangesDiffStats
     ) {
       this.logger.debug(
         `[code-collab] file-index publish skipped ownerSessionId=${ownerSessionId} paths=${pathCount} durationMs=${
@@ -3332,9 +3403,6 @@ export class CodeCollabV2Service {
       diffBaseVersion,
       diffFileVersions,
       fileIndex,
-      persistedAllChangesDiffStats:
-        persistedAllChangesDiffStats ||
-        (sameFileIndex === true && previous.persistedAllChangesDiffStats),
     };
     this.publishedStateByOwnerSessionId.set(ownerSessionId, nextPublishedState);
     const publishStartedAtMs = Date.now();
@@ -3349,7 +3417,7 @@ export class CodeCollabV2Service {
             fileIndex,
             resetDiffGenerations,
             bumpDiffPaths,
-            allChangesDiffStats: summarizeFileIndexAllChanges(fileIndex),
+            ...stats,
             persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
             updatedAtMs,
             reconcileRemote: options.forcePublish === true || previous === undefined,
@@ -3403,7 +3471,7 @@ export class CodeCollabV2Service {
       }
       if (!options.signal?.aborted || options.signal.reason instanceof CodeCollabTaskTimeoutError) {
         this.scheduleOwnerFileIndexRepair(ownerSessionId, {
-          persistAllChangesDiffStats: persistedAllChangesDiffStats,
+          persistAllChangesDiffStats,
         });
       }
       throw error;
@@ -3550,23 +3618,24 @@ function cloneAllChangesState(state: CodeCollabV2AllChangesState): CodeCollabV2A
   return next;
 }
 
-function summarizeFileIndexAllChanges(
-  fileIndex: CodeCollabV2FileIndexState
-): SessionDiffStats | null {
-  let add = 0;
-  let del = 0;
-  for (const value of Object.values(fileIndex)) {
-    const change = value === true || !('change' in value) ? undefined : value.change;
-    if (change === undefined) {
-      continue;
-    }
-    if (change === true || change.diff === undefined) {
-      return null;
-    }
-    add += change.diff[0];
-    del += change.diff[1];
+function summarizeMemberChanges(
+  changes: CodeCollabV2AllChangesState,
+  run: SessionProjectRun | undefined
+): Readonly<Record<string, WorkspaceDiffSummary | null>> | undefined {
+  if (!run) return undefined;
+  const members = Object.entries(run.members)
+    .filter(([, member]) => member.access !== 'additional' && member.access !== 'link')
+    .sort(([, a], [, b]) => b.path.length - a.path.length);
+  const grouped = new Map(
+    members.map(([id]) => [id, [] as [string, CodeCollabV2AllChangesValue][]])
+  );
+  for (const [file, change] of Object.entries(changes)) {
+    const owner = members.find(([, member]) => file.startsWith(member.path + '/'));
+    if (owner) grouped.get(owner[0])?.push([file, change]);
   }
-  return { allChange: { add, del } };
+  return Object.fromEntries(
+    [...grouped].map(([id, entries]) => [id, summarizeAllChanges(Object.fromEntries(entries))])
+  );
 }
 
 function normalizeWorkspacePath(
@@ -3618,7 +3687,10 @@ function resolveWorkspaceRelativeRequestPath(workspaceRoot: string, input: strin
   return parsed.relativePath;
 }
 
-async function stableReadFile(resolved: ResolvedPath, maxBytes: number): Promise<StableRead> {
+async function stableReadFile(
+  resolved: Pick<ResolvedPath, 'projectRun' | 'absolutePath' | 'workspacePath' | 'workspaceRoot'>,
+  maxBytes: number
+): Promise<StableRead> {
   let lastTransientError: unknown;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const before = await lstat(resolved.absolutePath).catch((error: unknown) => {
@@ -3679,13 +3751,7 @@ async function readCurrentDiffSnapshot(
   | { readonly status: 'unavailable'; readonly message: string }
 > {
   try {
-    const read = await stableReadFile(
-      {
-        ownerSessionId: '' as SessionId,
-        ...resolved,
-      },
-      maxBytes
-    );
+    const read = await stableReadFile(resolved, maxBytes);
     if (hasBinaryNul(read.bytes)) {
       return { status: 'ready', snapshot: { kind: 'binary' } };
     }
@@ -3719,7 +3785,9 @@ async function readCurrentDiffSnapshot(
   }
 }
 
-async function assertRealPathInsideWorkspace(resolved: ResolvedPath): Promise<void> {
+async function assertRealPathInsideWorkspace(
+  resolved: Pick<ResolvedPath, 'projectRun' | 'absolutePath' | 'workspacePath' | 'workspaceRoot'>
+): Promise<void> {
   const [rootRealpath, fileRealpath] = await Promise.all([
     realpath(resolved.workspaceRoot),
     realpath(resolved.absolutePath),
@@ -4312,14 +4380,22 @@ function pathDepth(workspacePath: string): number {
   return workspacePath.split('/').length;
 }
 
-async function isInsideGitWorktree(workspaceRoot: string, signal?: AbortSignal): Promise<boolean> {
-  const inside = await runGit(workspaceRoot, ['rev-parse', '--is-inside-work-tree'], signal);
-  return inside.ok && inside.stdout.trim() === 'true';
-}
-
-async function resolveGitHeadCommit(workspaceRoot: string): Promise<string | null> {
-  const head = await runGit(workspaceRoot, ['rev-parse', '--verify', 'HEAD^{commit}']);
-  return head.ok && head.stdout.trim() ? head.stdout.trim() : null;
+function toDiffManifestBase(resolvedBase: ResolvedWorkspaceDiffBase): DiffManifestBase {
+  if (resolvedBase.kind === 'unavailable') {
+    return {
+      base: 'diff-store',
+      memberBases: undefined,
+      unavailableReason: resolvedBase.reason,
+    };
+  }
+  if (resolvedBase.kind === 'project') {
+    return { base: 'project', memberBases: resolvedBase.memberBases, unavailableReason: undefined };
+  }
+  return {
+    base: resolvedBase.kind === 'git' ? resolvedBase.commit : 'diff-store',
+    memberBases: undefined,
+    unavailableReason: undefined,
+  };
 }
 
 async function readGitBaseDiffSnapshot(
@@ -4328,38 +4404,79 @@ async function readGitBaseDiffSnapshot(
   workspacePath: string,
   maxBytes: number
 ): Promise<
-  | { readonly status: 'ready'; readonly snapshot: InternalDiffSnapshot }
+  | {
+      readonly status: 'ready';
+      readonly snapshot: InternalDiffSnapshot;
+      readonly gitComparison: GitDiffComparison;
+    }
   | { readonly status: 'unavailable' }
 > {
+  const ready = (snapshot: InternalDiffSnapshot) => ({
+    status: 'ready' as const,
+    snapshot,
+    gitComparison: { repository: workspaceRoot, base: baseCommit, path: workspacePath },
+  });
   const objectSpec = `${baseCommit}:${workspacePath}`;
   const exists = await runGit(workspaceRoot, ['cat-file', '-e', objectSpec]);
   if (!exists.ok) {
-    return { status: 'ready', snapshot: { kind: 'missing' } };
+    return ready({ kind: 'missing' });
   }
   const objectType = await runGit(workspaceRoot, ['cat-file', '-t', objectSpec]);
   if (!objectType.ok || objectType.stdout.trim() !== 'blob') {
-    return { status: 'ready', snapshot: { kind: 'binary' } };
+    return ready({ kind: 'binary' });
   }
   const objectSize = await runGit(workspaceRoot, ['cat-file', '-s', objectSpec]);
   const size = Number(objectSize.ok ? objectSize.stdout.trim() : NaN);
   if (Number.isFinite(size) && size > maxBytes) {
-    return { status: 'ready', snapshot: { kind: 'too_large' } };
+    return ready({ kind: 'too_large' });
   }
   const blob = await runGitBuffer(workspaceRoot, ['show', objectSpec], maxBytes + 1);
   if (!blob.ok) {
     return { status: 'unavailable' };
   }
   if (blob.stdout.byteLength > maxBytes) {
-    return { status: 'ready', snapshot: { kind: 'too_large' } };
+    return ready({ kind: 'too_large' });
   }
   if (hasBinaryNul(blob.stdout)) {
-    return { status: 'ready', snapshot: { kind: 'binary' } };
+    return ready({ kind: 'binary' });
   }
   try {
-    return { status: 'ready', snapshot: { kind: 'text', text: decodeUtf8(blob.stdout) } };
+    return ready({ kind: 'text', text: decodeUtf8(blob.stdout) });
   } catch {
-    return { status: 'ready', snapshot: { kind: 'binary' } };
+    return ready({ kind: 'binary' });
   }
+}
+
+async function compareGitFile(comparison: GitDiffComparison): Promise<FileComparisonResult> {
+  const result = await runGit(comparison.repository, [
+    '--literal-pathspecs',
+    'diff',
+    '--raw',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    comparison.base,
+    '--',
+    comparison.path,
+  ]);
+  if (!result.ok) return 'unavailable';
+  return result.stdout.length === 0 ? 'unchanged' : 'changed';
+}
+
+async function compareCurrentDiffSnapshots(
+  base: { readonly snapshot: InternalDiffSnapshot; readonly gitComparison?: GitDiffComparison },
+  current: InternalDiffSnapshot
+): Promise<FileComparisonResult> {
+  const sameContent = areDiffSnapshotsEqual(base.snapshot, current);
+  if (
+    base.gitComparison &&
+    base.snapshot.kind === current.kind &&
+    (base.snapshot.kind === 'binary' || sameContent)
+  ) {
+    // Equal text can still have mode changes; binary markers carry no content identity.
+    return compareGitFile(base.gitComparison);
+  }
+  return sameContent ? 'unchanged' : 'changed';
 }
 
 async function diffSnapshotLineStats(
@@ -4382,8 +4499,8 @@ function areDiffSnapshotsEqual(left: InternalDiffSnapshot, right: InternalDiffSn
   if (left.kind !== right.kind) {
     return false;
   }
-  // A too-large marker carries no content identity, so it cannot prove equality.
-  if (left.kind === 'too_large') {
+  // Placeholder kinds carry no content identity, so they cannot prove equality.
+  if (left.kind === 'too_large' || left.kind === 'binary') {
     return false;
   }
   return left.kind !== 'text' || left.text === (right as { readonly text: string }).text;

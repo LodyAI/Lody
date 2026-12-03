@@ -41,13 +41,21 @@ B, while the original human remains the authorization principal throughout.
   A's identity never becomes B's assistant identity. Operation completion
   envelopes retain system identity rather than impersonating a batch member.
 - Role names appear even in solo workspaces. Agent inputs use Agent/Role avatars;
-  assistant bodies remain full-width without an author identity entry or popover. Input author detail popovers
+  assistant bodies remain full-width without an author identity entry or popover.
+  When session navigation is available, Agent input metadata also exposes an inline
+  return link to the source conversation (using the cached session title when present,
+  or the generic source-conversation label). Input author detail popovers
   expose source model settings and an existing source-conversation navigator,
   never a human contact card. Rendering performs no catalog/source-document reads.
 - Human editing/resending creates a new human-authored input. Stored copy/fork and
   structured history export retain author metadata. Legacy history remains readable
   without eager backfill or rewriting. Missing historical identity is not guessed
   from titles, parent relationships or the current Role catalog.
+- A human author may carry the sender's own workspace display name, written by the
+  sender at submission (or copied from their queued input), never another member's.
+  It is a display label, not an authorization claim. When a different human than the
+  previous one starts speaking in a Session, the executing machine places a one-line
+  sender header before that input; a single-user Session receives none.
 
 ## Performance and compatibility
 

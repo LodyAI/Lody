@@ -16,14 +16,12 @@ import { settingContainerClass } from '.';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from './open-source-attributions-dialog';
 import { JoinCommunityDialog } from './join-community-dialog';
+import { UsageSharingRow } from './usage-sharing-row';
 import { openExternalUrl } from '@/lib/native-browser';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getNightlyDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
 import { developerModeEnabledAtom } from '@/atoms/settings';
-import {
-  desktopOnboardingDraftAtom,
-  desktopOnboardingPhaseAtom
-} from '@/atoms/onboarding';
+import { desktopOnboardingDraftAtom, desktopOnboardingPhaseAtom } from '@/atoms/onboarding';
 import { clearDesktopOnboardingFlowId } from '@/components/onboarding/onboarding-analytics';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { MobileAboutSettings } from '@/components/mobile/mobile-about-settings';
@@ -162,13 +160,11 @@ function DefaultLinkHandlerSetting() {
   return (
     <CompactRow
       label={t('deepLink.defaultHandler', 'Open Lody links with this app')}
-      helper={
-        message ??
-        t(
-          'deepLink.defaultHandlerHelp',
-          'Choose which installed version opens links from other apps.'
-        )
-      }
+      helper={message ?? undefined}
+      info={t(
+        'deepLink.defaultHandlerHelp',
+        'Choose which installed version opens links from other apps.'
+      )}
     >
       <Button
         size="small"
@@ -303,7 +299,7 @@ function DevbarSettingsControls() {
     <>
       <CompactRow
         label={t('settings.about.devbar', 'Lody Devbar')}
-        helper={t(
+        info={t(
           'settings.about.devbarHelper',
           'Starts local performance diagnostics for this Lody session.'
         )}
@@ -322,7 +318,7 @@ function DevbarSettingsControls() {
       </CompactRow>
       <CompactRow
         label={t('settings.about.devbarWarmup', 'Auxiliary window warmup')}
-        helper={t(
+        info={t(
           'settings.about.devbarWarmupHelper',
           'Developer-only experiment: keep one hidden renderer ready for auxiliary windows.'
         )}
@@ -334,13 +330,7 @@ function DevbarSettingsControls() {
           aria-label={t('settings.about.devbarWarmup', 'Auxiliary window warmup')}
         />
       </CompactRow>
-      <CompactRow
-        label={t('settings.about.restartOnboarding', 'Restart onboarding')}
-        helper={t(
-          'settings.about.restartOnboardingHelper',
-          'Clear onboarding progress and reopen the setup flow.'
-        )}
-      >
+      <CompactRow label={t('settings.about.restartOnboarding', 'Restart onboarding')}>
         <Button
           variant="secondary"
           size="small"
@@ -362,9 +352,9 @@ function DevbarSettingsControls() {
       {config?.enabled && config.devframe && (
         <CompactRow
           label={t('settings.about.devbarAgentConnect', 'Agent connection')}
-          helper={t(
+          info={t(
             'settings.about.devbarAgentConnectHelper',
-            'Run `devframe connect` to proxy this Hub to coding agents over stdio MCP, or use the endpoints below directly.'
+            'Run `devframe connect` to proxy this Hub to coding agents over stdio MCP, or use the endpoints on this row directly.'
           )}
         >
           <div {...stylex.props(styles.endpoints)}>
@@ -486,20 +476,32 @@ export function AboutSettingsComponent() {
                 </span>
               )}
               {isDownloaded ? (
-                <Button
-                  size="small"
-                  onClick={() => {
-                    void handleQuitAndInstall();
-                  }}
-                  disabled={isInstalling}
-                >
-                  {isInstalling ? (
-                    <Spinner size="small" />
-                  ) : (
-                    <Download {...stylex.props(styles.icon)} />
-                  )}
-                  {t('settings.about.updateAndRestart')}
-                </Button>
+                <>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    onClick={() => {
+                      void handleCheckForUpdates();
+                    }}
+                    disabled={isChecking || isInstalling}
+                  >
+                    {t('settings.about.checkForUpdates')}
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      void handleQuitAndInstall();
+                    }}
+                    disabled={isInstalling}
+                  >
+                    {isInstalling ? (
+                      <Spinner size="small" />
+                    ) : (
+                      <Download {...stylex.props(styles.icon)} />
+                    )}
+                    {t('settings.about.updateAndRestart')}
+                  </Button>
+                </>
               ) : (
                 <Button
                   variant="secondary"
@@ -555,10 +557,11 @@ export function AboutSettingsComponent() {
           }
           onTriggerDoubleClick={() => setDeveloperModeRevealed(true)}
         />
+        <UsageSharingRow />
         {showDeveloperModeSwitch && (
           <CompactRow
             label={t('settings.about.developerMode', 'Developer mode')}
-            helper={t(
+            info={t(
               'settings.about.developerModeHelper',
               'Shows local diagnostic controls in settings.'
             )}

@@ -40,7 +40,49 @@ export const automationRegistrationSchema = z
   .strict();
 export type AutomationRegistration = z.infer<typeof automationRegistrationSchema>;
 
-export type AutomationWait = AutomationRegistration & {
+const environmentName = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+/** A long command the Host runs on the Agent's behalf; its exit resumes the Session. */
+export const automationRunSchema = z
+  .object({
+    command: z.string().min(1).max(4096),
+    args: z.array(z.string().max(8192)).max(256).default([]),
+    cwd: z.string().min(1).max(4096).optional(),
+    env: z
+      .record(environmentName, z.string().max(8192))
+      .refine((value) => Object.keys(value).length <= 64, 'At most 64 environment variables')
+      .optional(),
+    reason: z.string().max(2000).optional(),
+  })
+  .strict();
+export type AutomationRun = z.infer<typeof automationRunSchema>;
+
+/** Exit facts the Host observed for a managed run. */
+export type AutomationRunExit = {
+  endedAt: number;
+  /** `exited` ran to completion; `spawn_failed` never started; `interrupted` lost its owner. */
+  outcome: 'exited' | 'spawn_failed' | 'interrupted';
+  exitCode: number | null;
+  signal: string | null;
+  error?: string;
+  tail: string;
+  logTruncated: boolean;
+};
+export type AutomationManagedRun = Omit<AutomationRun, 'reason'> & {
+  logPath: string;
+  /** Persisted before spawn. A start without a live owner is never retried. */
+  startedAt?: number;
+  pid?: number;
+  exit?: AutomationRunExit;
+};
+
+export type AutomationWait = Omit<AutomationRegistration, 'program'> & {
+  /** Condition program; absent for a managed run. */
+  program?: string;
+  run?: AutomationManagedRun;
   id: string;
   sessionId: string;
   workspaceId: string;
@@ -68,6 +110,21 @@ export const automationProgramContextSchema = z
   .strict();
 export type AutomationProgramContext = z.infer<typeof automationProgramContextSchema>;
 
+export const autoDeliverMergeMethodSchema = z.enum(['auto', 'squash', 'merge', 'rebase']);
+export type AutoDeliverMergeMethod = z.infer<typeof autoDeliverMergeMethodSchema>;
+
+/** Which Auto delivery steps the Host may request; merge is on by default. */
+export const autoDeliverOptionsSchema = z
+  .object({
+    fixCi: z.boolean().default(true),
+    resolveConflicts: z.boolean().default(true),
+    merge: z.boolean().default(true),
+    mergeMethod: autoDeliverMergeMethodSchema.optional(),
+    prUrls: z.array(z.string().url()).max(32).optional(),
+  })
+  .strict();
+export type AutoDeliverOptions = z.infer<typeof autoDeliverOptionsSchema>;
+
 /** Ordinary Session feature settings; event/action mapping remains internal. */
 export const automationSettingsSchema = z
   .object({
@@ -93,6 +150,11 @@ export const automationSettingsSchema = z
           ),
       ])
       .optional(),
+    /**
+     * Auto delivery for this Session's current pull request. Off unless enabled;
+     * it ends when that pull request is merged. The Host owns the steps and limits.
+     */
+    autoDeliver: z.union([z.literal(false), autoDeliverOptionsSchema]).optional(),
   })
   .strict();
 export type AutomationSettings = z.infer<typeof automationSettingsSchema>;

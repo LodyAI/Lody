@@ -6,7 +6,7 @@ import { FakeProcessTable } from '@lody/shared/node/process-testing';
 import * as harnessRuntime from '../src/agent/deepseek-harness-runtime';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SessionId, WorkspaceId } from '@lody/shared';
+import type { AgentRoleId, SessionId, WorkspaceId } from '@lody/shared';
 
 // Control the login-shell overlay so we can simulate a `~/.zshrc` that exports
 // ANTHROPIC_* (the second auth source the scrub must still see). Defaults to {}
@@ -58,31 +58,103 @@ describe('Session buildShellEnv', () => {
   afterEach(() => {
     loginShellOverlay.value = {};
     resolvedLoginShellOverlay.value = {};
+    vi.unstubAllEnvs();
   });
 
-  it('exposes the workspace owner session id for child sessions', () => {
+  it('exposes session identity for a child Tab', () => {
     const session = new Session(
       createConfig({
         sessionId: 'child-session-2' as SessionId,
         parentSessionId: 'parent-session-1' as SessionId,
+        agentRoleId: 'role-1' as AgentRoleId,
+        openedBySessionId: 'opener-session-3' as SessionId,
       }),
       createSilentLogger()
     );
 
     const env = (session as unknown as { buildShellEnv(): NodeJS.ProcessEnv }).buildShellEnv();
 
-    expect(env.LODY_SESSION_ID).toBe('child-session-2');
-    expect(env.LODY_WORKSPACE_SESSION_ID).toBe('parent-session-1');
+    expect(env).toMatchObject({
+      LODY_SESSION_ID: 'child-session-2',
+      LODY_AGENT_SESSION_ID: 'child-session-2',
+      LODY_WORKSPACE_SESSION_ID: 'parent-session-1',
+      LODY_AGENT_ROLE_ID: 'role-1',
+      LODY_PARENT_SESSION_ID: 'parent-session-1',
+      LODY_OPENED_BY_SESSION_ID: 'opener-session-3',
+    });
   });
 
-  it('falls back to its own session id when no parent session exists', () => {
+  it('strips ELECTRON_RUN_AS_NODE inherited from a desktop-launched CLI', () => {
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
     const session = new Session(createConfig(), createSilentLogger());
 
     const env = (session as unknown as { buildShellEnv(): NodeJS.ProcessEnv }).buildShellEnv();
 
-    expect(env.LODY_SESSION_ID).toBe('session-1');
-    expect(env.LODY_WORKSPACE_SESSION_ID).toBe('session-1');
+    expect(process.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined();
   });
+
+  it('preserves ELECTRON_RUN_AS_NODE only when Session.createAgent spawns process.execPath', async () => {
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    const captured: Array<{ command: string; env: NodeJS.ProcessEnv }> = [];
+    const reachedSandbox = new Error('reached-sandbox');
+    const spawn = vi.fn(
+      async (command: string, _args: string[], options?: { env?: NodeJS.ProcessEnv }) => {
+        captured.push({ command, env: { ...options?.env } });
+        throw reachedSandbox;
+      }
+    );
+    const session = new Session(createConfig(), createSilentLogger());
+    (session as unknown as { sandbox: { spawn: typeof spawn } }).sandbox = { spawn };
+
+    const baseCallbacks = {
+      cliType: 'builtin',
+      agentType: 'codex',
+      args: ['codex-acp.js'],
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+      onComplete: () => {},
+      onError: () => {},
+    } as unknown as CreateAgentConfig;
+
+    await expect(
+      session.createAgent({ ...baseCallbacks, command: process.execPath })
+    ).rejects.toBe(reachedSandbox);
+    await expect(
+      session.createAgent({ ...baseCallbacks, command: '/usr/local/bin/custom-agent' })
+    ).rejects.toBe(reachedSandbox);
+
+    expect(captured).toHaveLength(2);
+    expect(captured[0]?.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(captured[1]?.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+  });
+
+  it.each([undefined, 'opener-session-3'])(
+    'keeps independent identity separate from inherited values with opener %s',
+    (openedBySessionId) => {
+      const inherited = {
+        LODY_AGENT_SESSION_ID: 'stale-agent',
+        LODY_AGENT_ROLE_ID: 'stale-role',
+        LODY_PARENT_SESSION_ID: 'stale-parent',
+        LODY_OPENED_BY_SESSION_ID: 'stale-opener',
+      };
+      for (const [key, value] of Object.entries(inherited)) vi.stubEnv(key, value);
+      loginShellOverlay.value = inherited;
+      const session = new Session(
+        createConfig({ env: inherited, openedBySessionId: openedBySessionId as SessionId }),
+        createSilentLogger()
+      );
+      const env = (session as unknown as { buildShellEnv(): NodeJS.ProcessEnv }).buildShellEnv();
+      expect(env).toMatchObject({
+        LODY_SESSION_ID: 'session-1',
+        LODY_AGENT_SESSION_ID: 'session-1',
+        LODY_WORKSPACE_SESSION_ID: 'session-1',
+        LODY_AGENT_ROLE_ID: undefined,
+        LODY_PARENT_SESSION_ID: undefined,
+        LODY_OPENED_BY_SESSION_ID: openedBySessionId,
+      });
+    }
+  );
 
   it('allows updateEnv to remove stale session environment keys', () => {
     const session = new Session(
@@ -177,7 +249,6 @@ describe('Session buildShellEnv', () => {
 
       const env = (session as unknown as { buildShellEnv(): NodeJS.ProcessEnv }).buildShellEnv();
 
-      // Subscription / OAuth / shell-set users should still see their inherited credentials.
       expect(env.ANTHROPIC_API_KEY).toBe('sk-from-shell');
     } finally {
       if (original === undefined) {
@@ -282,6 +353,7 @@ describe('Session.createAgent DeepSeek Node prerequisites', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     controlledHome.value = undefined;
     loginShellOverlay.value = {};
     resolvedLoginShellOverlay.value = {};
@@ -403,7 +475,6 @@ describe('Session.createAgent DeepSeek Node prerequisites', () => {
     await f.installNode();
     await expect(f.session.createAgent(f.callbacks)).rejects.toBe(f.reachedSandbox);
     expect(f.captured[0]?.env.LODY_DSH_NODE_EXECUTABLE).toBe(f.node);
-    expect(f.captured[0]?.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
     expect(f.captured[0]?.env.NMEM_AGENT_ID).toBe('synthetic-memory');
     expect(f.captured[0]?.env.SYNTHETIC_LOGIN_ENV).toBe('preserved');
     expect(f.captured[0]?.env.SYNTHETIC_PROVIDER_ENV).toBe('preserved');

@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-
-// @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
@@ -255,7 +253,7 @@ describe('agent role before-send expansion', () => {
   const text = 'please @Code-Reviewer this diff';
   const mention = { start: 7, end: 21, kind: 'agent_role', value: 'role-1' };
 
-  it('rewrites the range into an id-bearing instruction and keeps the chip label', () => {
+  it('rewrites the range into an id-bearing reference and keeps the chip label', () => {
     const expanded = applyTextRewrites(
       text,
       buildAgentRoleMentionRewrites(text, [mention], items(role()))
@@ -327,6 +325,42 @@ describe('a role on several machines', () => {
     expect(rows[1]?.role).toMatchObject({ machineId: 'machine-2', agentConfigId: 'config-2' });
   });
 
+  it('shows in settings the exact @ token the composer completes for each machine', async () => {
+    const { AgentRoleForm } = await import('../src/components/settings/agent-role-form');
+    const { buildAgentRoleFormValue } = await import('../src/lib/agent-role-form');
+    const { initI18n } = await import('../src/i18n');
+    await initI18n('en');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        createElement(AgentRoleForm, {
+          value: { ...buildAgentRoleFormValue(multi), activeMachineId: null },
+          onChange: () => undefined,
+          machines: Object.entries(names).map(([id, label]) => ({
+            machineId: id as MachineId,
+            label,
+            online: true,
+          })),
+          agentConfigs: [],
+          selectorOptions: null,
+          issues: [],
+          errors: [],
+          onSubmit: () => undefined,
+          onCancel: () => undefined,
+        })
+      );
+    });
+    const shown = [...container.querySelectorAll('[data-machine-id]')].map((row) => [
+      row.getAttribute('data-machine-id'),
+      row.textContent?.match(/@\S+/u)?.[0],
+    ]);
+    expect(shown).toEqual(targetItems().map((item) => [item.role.machineId, `@${item.slug}`]));
+    act(() => root.unmount());
+    container.remove();
+  });
+
   it("puts the composer's own machine first", () => {
     expect(targetItems('machine-2' as MachineId).map((item) => item.value)).toEqual([
       'role-1@machine-2',
@@ -334,7 +368,7 @@ describe('a role on several machines', () => {
     ]);
   });
 
-  it('names the picked machine in the instruction and on the frozen span', () => {
+  it('names the picked machine in the reference and on the frozen span', () => {
     const text = 'ask @Reviewer-Linux';
     const rewrites = buildAgentRoleMentionRewrites(
       text,
@@ -342,7 +376,7 @@ describe('a role on several machines', () => {
       targetItems()
     );
     expect(rewrites[0]?.replacement).toBe(
-      'use lody mcp to create a session with agent role[id: role-1, agentRoleMachineId: machine-2, name: Code Reviewer]'
+      '[Agent Role: Code Reviewer (agentRoleId: role-1, agentRoleMachineId: machine-2)]'
     );
     expect(rewrites[0]?.span?.target).toBe('role-1@machine-2');
     // A bare id from an older draft names no machine: it stays plain text.

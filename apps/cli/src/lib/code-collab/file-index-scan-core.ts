@@ -12,6 +12,7 @@ import type {
   CodeCollabV2AllChangesState,
   CodeCollabV2AllChangesValue,
   CodeCollabV2FileTreeValue,
+  SessionDiffStats,
 } from '@lody/shared';
 
 // The shared facade directly: the CLI one loads the daemon's winston logger.
@@ -38,10 +39,17 @@ export type GitDirectoryScanInput = {
   readonly recursive: boolean;
 };
 
-export async function isInsideGitWorktree(
-  workspaceRoot: string,
-  signal?: AbortSignal
-): Promise<boolean> {
+export type CodeCollabAllChangesPolicy =
+  | { readonly scope: 'uncommitted' }
+  | { readonly scope: 'branch'; readonly baseBranch?: string };
+
+export const DEFAULT_ALL_CHANGES_POLICY: CodeCollabAllChangesPolicy = { scope: 'branch' };
+
+export type ResolvedGitDiffBase =
+  | { readonly ok: true; readonly commit: string }
+  | { readonly ok: false; readonly reason: 'not_a_git_worktree' | 'no_commits' };
+
+async function isInsideGitWorktree(workspaceRoot: string, signal?: AbortSignal): Promise<boolean> {
   const inside = await runGit(workspaceRoot, ['rev-parse', '--is-inside-work-tree'], signal);
   return inside.ok && inside.stdout.trim() === 'true';
 }
@@ -113,6 +121,26 @@ async function runGitLsFiles(
 
 export type ProjectGitMember = { readonly path: string; readonly base: string };
 
+export type WorkspaceDiffSummary = {
+  readonly files: number;
+  readonly allChange: SessionDiffStats['allChange'] | null;
+};
+
+/** File presence remains known even when some text line counts cannot be read. */
+export function summarizeAllChanges(changes: CodeCollabV2AllChangesState): WorkspaceDiffSummary {
+  let add = 0;
+  let del = 0;
+  let complete = true;
+  for (const change of Object.values(changes)) {
+    if (change === true || change.diff === undefined) complete = false;
+    else {
+      add += change.diff[0];
+      del += change.diff[1];
+    }
+  }
+  return { files: Object.keys(changes).length, allChange: complete ? { add, del } : null };
+}
+
 export async function resolveProjectGitDirectory(
   root: string,
   memberPath: string
@@ -143,7 +171,11 @@ export async function computeProjectAllChangesSnapshot(
   const gitMemberBases: Record<string, string> = {};
   for (const member of members) {
     const directory = await resolveProjectGitDirectory(root, member.path);
-    const diffBase = (await resolveAllChangesDiffBase(directory, member.base)) ?? 'HEAD';
+    const resolved = await resolveGitDiffBase(directory, {
+      scope: 'branch',
+      baseBranch: member.base,
+    });
+    const diffBase = resolved.ok ? resolved.commit : 'HEAD';
     gitMemberBases[member.path] = diffBase;
     const state = await computeAllChanges(directory, { diffBase });
     for (const [file, change] of Object.entries(state)) changes[`${member.path}/${file}`] = change;
@@ -154,17 +186,18 @@ export async function computeProjectAllChangesSnapshot(
 export async function computeAllChanges(
   workspaceRoot: string,
   options: {
-    readonly preferredBaseBranch?: string;
+    readonly policy?: CodeCollabAllChangesPolicy;
     readonly diffBase?: string;
     readonly signal?: AbortSignal;
     /** Untracked files whose content may be read for line counts; later ones stay uncounted. */
     readonly untrackedLineCountBudget?: number;
   } = {}
 ): Promise<CodeCollabV2AllChangesState> {
-  const diffBase =
-    options.diffBase ??
-    (await resolveAllChangesDiffBase(workspaceRoot, options.preferredBaseBranch, options.signal));
-  const diffTarget = diffBase ?? 'HEAD';
+  let diffTarget = options.diffBase;
+  if (diffTarget === undefined) {
+    const resolved = await resolveGitDiffBase(workspaceRoot, options.policy, options.signal);
+    diffTarget = resolved.ok ? resolved.commit : 'HEAD';
+  }
   const results = await Promise.allSettled([
     // `--numstat` cannot use `-z`, so disable `core.quotePath` to keep non-ASCII paths
     // raw (matching the `-z` outputs below); otherwise they are mis-keyed and lose their
@@ -205,7 +238,7 @@ export async function computeAllChanges(
   const nameStatus = nameStatusResult.value;
   const untracked = untrackedResult.value;
   if (!numstat.ok && !nameStatus.ok && !untracked.ok) {
-    return {};
+    throw new Error('Git workspace comparison could not be read.');
   }
 
   const deletedPaths = nameStatus.ok
@@ -221,8 +254,10 @@ export async function computeAllChanges(
       if (!filePath) continue;
       const normalizedPath = normalizeGitPath(filePath);
       if (addRaw === '-' || delRaw === '-') {
-        // Binary: no line counts, but a deletion must stay a deletion.
-        changes[normalizedPath] = deletedPaths.has(normalizedPath) ? { del: true } : true;
+        // A confirmed binary contributes no text lines, but remains a changed path.
+        changes[normalizedPath] = deletedPaths.has(normalizedPath)
+          ? { diff: [0, 0], del: true }
+          : { diff: [0, 0] };
         continue;
       }
       const add = Number(addRaw);
@@ -264,29 +299,48 @@ export async function computeAllChanges(
   return changes;
 }
 
-export async function resolveAllChangesDiffBase(
+export async function resolveGitDiffBase(
   workspaceRoot: string,
-  preferredBaseBranch?: string,
+  policy: CodeCollabAllChangesPolicy = DEFAULT_ALL_CHANGES_POLICY,
   signal?: AbortSignal
-): Promise<string | null> {
+): Promise<ResolvedGitDiffBase> {
   if (!(await isInsideGitWorktree(workspaceRoot, signal))) {
-    return null;
+    return { ok: false, reason: 'not_a_git_worktree' };
   }
-
-  const baseRef = await resolveAllChangesBaseRef(workspaceRoot, preferredBaseBranch, signal);
-  if (baseRef) {
-    const mergeBase = await runGit(workspaceRoot, ['merge-base', baseRef, 'HEAD'], signal);
-    const trimmed = mergeBase.ok ? mergeBase.stdout.trim() : '';
-    if (trimmed) {
-      return trimmed;
+  if (policy.scope === 'branch') {
+    const baseRef = await resolveAllChangesBaseRef(workspaceRoot, policy.baseBranch, signal);
+    if (baseRef) {
+      const mergeBase = await runGit(workspaceRoot, ['merge-base', baseRef, 'HEAD'], signal);
+      const trimmed = mergeBase.ok ? mergeBase.stdout.trim() : '';
+      if (trimmed) {
+        return { ok: true, commit: trimmed };
+      }
     }
   }
-
   const head = await resolveGitHeadCommit(workspaceRoot, signal);
+  return head ? { ok: true, commit: head } : { ok: false, reason: 'no_commits' };
+}
+
+export async function resolveGitDiffBaseVersion(
+  directory: string,
+  policy: CodeCollabAllChangesPolicy = DEFAULT_ALL_CHANGES_POLICY,
+  signal?: AbortSignal
+): Promise<string> {
+  const head = await resolveGitHeadCommit(directory, signal);
+  if (!head) return 'non-git';
+  if (policy.scope === 'uncommitted') return head;
+  for (const candidate of gitDiffBaseRefCandidates(policy.baseBranch)) {
+    const base = await runGit(
+      directory,
+      ['rev-parse', '--verify', `${candidate}^{commit}`],
+      signal
+    );
+    if (base.ok) return JSON.stringify([head, base.stdout.trim()]);
+  }
   return head;
 }
 
-export async function resolveGitHeadCommit(
+async function resolveGitHeadCommit(
   workspaceRoot: string,
   signal?: AbortSignal
 ): Promise<string | null> {
@@ -321,7 +375,7 @@ async function lineStatsForUntrackedFile(
   try {
     const absolutePath = path.resolve(workspaceRoot, workspacePath);
     const bytes = await readFile(absolutePath, { signal });
-    if (hasBinaryNul(bytes)) return true;
+    if (hasBinaryNul(bytes)) return { diff: [0, 0] };
     const text = decodeUtf8(bytes);
     return { diff: [countTextLines(text), 0] };
   } catch {

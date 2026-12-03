@@ -35,6 +35,52 @@ test('shows unavailable encrypted local-project history as a chat without adding
   expect(selectSidebarTaskSessions([chat, project], projects, true)).toEqual([chat]);
 });
 
+test('lists only the chosen owners tasks when the team view filters by people', () => {
+  const sessions = [
+    makeSession({ id: 'mine', userId: 'me' }),
+    makeSession({ id: 'alice-task', userId: 'alice' }),
+    makeSession({ id: 'bob-task', userId: 'bob' }),
+  ];
+  const rows = buildSessionListRows(sessions, {
+    scope: 'team',
+    ownerIds: new Set(['alice', 'bob']),
+    currentUserId: 'me',
+    defaultTitle: 'Untitled',
+  });
+  expect(rows.map((row) => row.sessionId)).toEqual(['alice-task', 'bob-task']);
+});
+
+test('surfaces cross-repo linked PR info on sidebar rows for sessions without a GitHub remote', () => {
+  const chatWithPr = makeSession({
+    id: 'chat-with-pr',
+    pullRequests: [{ url: 'https://github.com/other/repo/pull/42', status: 'open' }],
+  });
+  const localWithPr = makeSession({
+    id: 'local-with-pr',
+    project: { kind: 'local', localProjectId: 'local-1' as never },
+    pullRequests: [{ url: 'https://github.com/other/repo/pull/99', status: 'draft' }],
+  });
+  const rows = buildSessionListRows([chatWithPr, localWithPr], {
+    scope: 'my',
+    currentUserId: 'user-1',
+    defaultTitle: 'Untitled',
+  });
+  expect(rows[0]).toMatchObject({
+    sessionId: 'chat-with-pr',
+    repoFullName: null,
+    prUrl: 'https://github.com/other/repo/pull/42',
+    prNumber: 42,
+    prStatus: 'open',
+  });
+  expect(rows[1]).toMatchObject({
+    sessionId: 'local-with-pr',
+    repoFullName: null,
+    prUrl: 'https://github.com/other/repo/pull/99',
+    prNumber: 99,
+    prStatus: 'draft',
+  });
+});
+
 function makeSession(overrides: Partial<SessionMeta> & { id: string }): SessionMeta {
   return {
     id: overrides.id as SessionId,
@@ -46,20 +92,6 @@ function makeSession(overrides: Partial<SessionMeta> & { id: string }): SessionM
     ...overrides,
   } as SessionMeta;
 }
-
-test('names a sidebar row by its group title, independent of the root tab title', () => {
-  const rows = buildSessionListRows(
-    [
-      makeSession({ id: 'named', title: 'Root tab', groupTitle: 'Group name' }),
-      makeSession({ id: 'legacy', title: 'Root tab only' }),
-    ],
-    { scope: 'team', currentUserId: 'user-1', defaultTitle: 'Untitled' }
-  );
-  expect(Object.fromEntries(rows.map((row) => [row.sessionId, row.title]))).toEqual({
-    named: 'Group name',
-    legacy: 'Root tab only',
-  });
-});
 
 describe('buildSessionListRows child-time aggregation', () => {
   test("parent task's latestMessageAt reflects the most recent child activity", () => {
@@ -184,8 +216,60 @@ describe('getEffectiveSessionActivitySummary child-status aggregation', () => {
       isWorking: false,
       isWaitingPermission: false,
       hasUnreadMessages: false,
+      hasFailedTurn: false,
       latestMessageAt: parent.lastMessageAt,
     });
+  });
+
+  test('shows a failed latest turn until a later turn finishes, rolling in child Tabs', () => {
+    const failed = makeSession({
+      id: 'failed',
+      title: 'Failed',
+      lastFailedUserMsgId: 'turn-2',
+      lastHandledUserMsgId: 'turn-2',
+    });
+    // A later turn that succeeded or was canceled moved the handled pointer past the failure.
+    const recovered = makeSession({
+      id: 'recovered',
+      title: 'Recovered',
+      lastFailedUserMsgId: 'turn-2',
+      lastHandledUserMsgId: 'turn-3',
+    });
+    const parent = makeSession({ id: 'parent', title: 'Parent', lastHandledUserMsgId: 'turn-1' });
+    const failedTab = makeSession({
+      id: 'failed-tab',
+      parentSessionId: parent.id,
+      lastFailedUserMsgId: 'tab-turn',
+      lastHandledUserMsgId: 'tab-turn',
+    });
+
+    const rows = buildSessionListRows(
+      [failed, recovered, parent],
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      [failed, recovered, parent, failedTab]
+    );
+
+    expect(
+      Object.fromEntries(rows.map((row) => [row.sessionId, Boolean(row.hasFailedTurn)]))
+    ).toEqual({ failed: true, recovered: false, parent: true });
+  });
+});
+
+test('marks only the row whose Auto delivery stopped', () => {
+  const at = { updatedAt: 1, prUrl: 'https://github.com/example/api/pull/7' };
+  const stalled = makeSession({
+    id: 'stalled',
+    autoDelivery: { ...at, state: 'stalled', reason: 'ci_limit' },
+  });
+  const waiting = makeSession({ id: 'waiting', autoDelivery: { ...at, state: 'ci' } });
+  const rows = buildSessionListRows([stalled, waiting], {
+    scope: 'my',
+    currentUserId: 'user-1',
+    defaultTitle: 'Untitled',
+  });
+  expect(Object.fromEntries(rows.map((row) => [row.sessionId, row.deliveryStalled]))).toEqual({
+    stalled: true,
+    waiting: false,
   });
 });
 
@@ -296,3 +380,19 @@ describe.each([getEffectiveSessionActivitySummary, getTaskActivitySummary])(
     });
   }
 );
+
+test('My rows exclude other members even on my machines', () => {
+  const rows = buildSessionListRows(
+    [
+      makeSession({ id: 'assigned', userId: 'me', machineId: 'other' as MachineId }),
+      makeSession({ id: 'transferred', userId: 'colleague' }),
+      makeSession({ id: 'unrelated', userId: 'colleague', machineId: 'other' as MachineId }),
+    ],
+    {
+      scope: 'my',
+      currentUserId: 'me',
+      defaultTitle: 'Chat',
+    }
+  );
+  expect(rows.map((row) => row.sessionId)).toEqual(['assigned']);
+});

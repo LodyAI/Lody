@@ -18,23 +18,13 @@ import { MobileCreateWorkspaceSheet } from '@/components/mobile/mobile-create-wo
 import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
 import type { LodyAuthClient } from '@/lib/auth';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import {
-  clearPendingE2eeWorkspace,
-  listPendingE2eeWorkspaces,
-  savePendingE2eeWorkspace,
-} from '@/lib/e2ee-workspace-storage';
+import { clearPendingE2eeWorkspace, listPendingE2eeWorkspaces } from '@/lib/e2ee-workspace-storage';
 import { AuthProvider } from '@/providers/convex-provider';
 
 /* The real mobile create sheet in its encrypted-preview states. Every port is
    synthetic: no device key, network or real account is touched. */
 
 const user = { id: 'synthetic-mobile-create-user', name: 'Synthetic', email: 'a@example.com' };
-const pending = {
-  accountId: user.id,
-  requestId: 'synthetic-request',
-  name: 'Field notes',
-  slug: 'field-notes',
-};
 const local = createLocalPlatformProvider({
   session: createStaticStore({ status: 'authenticated', user }),
   workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
@@ -108,28 +98,13 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Developer preview on: the encryption switch sits below the ordinary fields. */
+/** Developer preview on: the standard / encrypted choice sits below the ordinary fields. */
 export const EncryptionOffered: Story = {};
 
-/** A saved request reopens locked to its original name and handle. */
-export const ResumeSaved: Story = {
-  beforeEach: () => {
-    clearSaved();
-    savePendingE2eeWorkspace(localStorage, pending);
-  },
-};
-
-/** Continuing still could not confirm the result; the request stays saved. */
-export const ResumeFailed: Story = {
-  beforeEach: () => {
-    clearSaved();
-    savePendingE2eeWorkspace(localStorage, pending);
-  },
+/** Encrypted chosen: the same cost points and loss warning the desktop page shows. */
+export const EncryptedSelected: Story = {
   play: async () => {
     const body = within(document.body);
-    await userEvent.click(
-      await body.findByRole('button', { name: /Continue saved creation|继续已保存的创建请求/ })
-    );
-    await body.findByRole('alert');
+    await userEvent.click(await body.findByTestId('mobile-create-workspace-encrypted'));
   },
 };

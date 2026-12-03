@@ -1,8 +1,8 @@
 import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { acceptSessionUserTurn } from '../lib/session-send-admission';
-import { removeQueuedOriginal, replaceQueueItem } from '../lib/session-send-delivery';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { replaceQueueItem } from '../lib/session-send-delivery';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { arrayMove } from '@dnd-kit/sortable';
 import {
   getServerNow,
@@ -10,6 +10,7 @@ import {
   normalizeSessionTurnInputConfig,
   type MessageQueueItem,
   type MessageQueueItemInput,
+  type RoostHistorySyncState,
 } from '@lody/shared';
 import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
 import { v4 as uuidv4 } from 'uuid';
@@ -35,8 +36,16 @@ declare global {
 
 export type PushMessageQueueInput = Omit<
   MessageQueueItemInput,
-  '$cid' | 'timestamp' | 'userTurnId' | 'operationId' | 'isEditing' | 'editingStartedAt'
+  | '$cid'
+  | 'timestamp'
+  | 'userTurnId'
+  | 'operationId'
+  | 'isEditing'
+  | 'editingStartedAt'
+  | 'e2eeIntent'
 > & {
+  /** Signed by the send path itself in encrypted workspaces, never by the composer. */
+  e2eeIntent?: string;
   isEditing?: boolean;
   editingStartedAt?: number;
   timestamp?: string;
@@ -46,6 +55,7 @@ export type PushMessageQueueInput = Omit<
 };
 
 export type UseSessionDocResult = {
+  loadError?: boolean;
   /** Control-plane state (session, queue, preview, fork, cursor, runtime config). */
   doc: SessionDocState;
   /**
@@ -53,6 +63,7 @@ export type UseSessionDocResult = {
    * must read history only through this view.
    */
   history: ConversationView | null;
+  historySync?: RoostHistorySyncState;
   addHistory: (
     history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     options?: {
@@ -65,6 +76,19 @@ export type UseSessionDocResult = {
   pushMessageQueue: (
     item: PushMessageQueueInput,
     options?: { onAccepted?: () => void }
+  ) => Promise<void>;
+  /**
+   * Save a composer edit of row `cid`: the same admission as a new queued
+   * message (receipt, signature, attachment preparation), replacing the row
+   * under its message id instead of appending one.
+   */
+  saveMessageQueueEdit: (
+    cid: string,
+    patch: Pick<
+      MessageQueueItem,
+      'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+    >,
+    options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
   removeMessageQueueItem: (cid: string) => Promise<void>;
   updateMessageQueueItem: (
@@ -100,6 +124,8 @@ type SessionHistoryHint = Pick<
   SessionMeta,
   'lastMessageAt' | 'latestUserMsgId' | 'lastHandledUserMsgId' | 'processingUserMsgId'
 >;
+const emptyHistorySync = () => undefined;
+const ignoreHistorySync = () => () => {};
 
 export function sessionMetaSuggestsHistory(session: SessionHistoryHint | null | undefined) {
   return Boolean(
@@ -140,6 +166,7 @@ export function useSessionDoc(
     () => (enabled && runtime?.peekSessionStore?.(sessionId)) || null
   );
   const [ready, setReady] = useState(() => loadedStore !== null);
+  const [loadError, setLoadError] = useState(false);
   const [syncState, setSyncState] = useState<RoomSyncState>(
     () => loadedStore?.getSyncState() ?? 'idle'
   );
@@ -148,6 +175,7 @@ export function useSessionDoc(
   );
   useEffect(() => {
     let cancelled = false;
+    setLoadError(false);
     let acquiredStore = false;
     let unsubscribe: (() => void) | null = null;
     let unsubscribeSyncState: (() => void) | null = null;
@@ -170,16 +198,12 @@ export function useSessionDoc(
 
     if (!enabled) {
       setLoadedStore(null);
-      return () => {
-        // no-op
-      };
+      return () => {};
     }
 
     if (!runtime) {
       setLoadedStore(null);
-      return () => {
-        // no-op
-      };
+      return () => {};
     }
 
     void (async () => {
@@ -222,6 +246,7 @@ export function useSessionDoc(
           },
         });
       } catch (error) {
+        if (!cancelled) setLoadError(true);
         console.error('Failed to load session doc', { sessionId, error });
       }
     })();
@@ -261,6 +286,12 @@ export function useSessionDoc(
   }, [enabled, loadedStore, syncEnabled]);
 
   const history = loadedStore?.history ?? null;
+  const historyStore = enabled && loadedStore?.sessionId === sessionId ? loadedStore : null;
+  const historySync = useSyncExternalStore(
+    historyStore?.subscribeHistorySync ?? ignoreHistorySync,
+    historyStore?.getHistorySync ?? emptyHistorySync,
+    emptyHistorySync
+  );
 
   const withStore = useCallback(
     async <T>(fn: (store: SessionDocStore) => Promise<T> | T): Promise<T> => {
@@ -342,6 +373,7 @@ export function useSessionDoc(
         userTurnId,
         operationId: item.operationId ?? `queue:${userTurnId}`,
         timestamp: item.timestamp ?? new Date(getServerNow()).toISOString(),
+        e2eeIntent: item.e2eeIntent,
       };
 
       const inputConfig = normalizeSessionTurnInputConfig(entry.acpSessionConfig);
@@ -353,7 +385,11 @@ export function useSessionDoc(
       const pendingTurn = buildDraftUserHistoryEntry(
         {
           userId: entry.userId,
-          inputBlocks: normalizeSessionInputBlocks(inputConfig?.inputBlocks, entry.task),
+          userName: entry.userName,
+          inputBlocks: normalizeSessionInputBlocks(
+            inputConfig?.inputBlocks,
+            entry.acpSessionConfig?.prompt ?? (attachments?.length ? '' : entry.task)
+          ),
           timestamp: entry.timestamp,
           inputConfig,
         },
@@ -374,17 +410,52 @@ export function useSessionDoc(
     [runtime, sessionId]
   );
 
+  const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(
+    async (cid, patch, saveOptions) => {
+      if (!runtime) throw new Error('Runtime not ready');
+      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      const current = mq.find((item) => item.$cid === cid);
+      if (!current?.userTurnId) throw new Error('Queued message is no longer available');
+      const userTurnId = current.userTurnId;
+      const attachments = saveOptions?.attachments;
+      const inputConfig = normalizeSessionTurnInputConfig(patch.acpSessionConfig);
+      const pendingTurn = buildDraftUserHistoryEntry(
+        {
+          userId: patch.userId,
+          userName: patch.userName,
+          inputBlocks: normalizeSessionInputBlocks(
+            inputConfig?.inputBlocks,
+            patch.acpSessionConfig?.prompt ?? (attachments?.length ? '' : patch.task)
+          ),
+          timestamp: current.timestamp,
+          inputConfig,
+        },
+        attachments
+      );
+      if (!pendingTurn) throw new Error('Queued message has no effective input');
+      await acceptSessionUserTurn(
+        runtime,
+        sessionId,
+        { ...pendingTurn, id: userTurnId } as SessionHistory,
+        { kind: 'queue' },
+        undefined,
+        { ...patch, userTurnId },
+        attachments,
+        saveOptions?.onAccepted,
+        { cid }
+      );
+    },
+    [runtime, sessionId, withStore]
+  );
+
   const removeMessageQueueItem = useCallback(
     async (cid: string) => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
-      const userTurnId = mq.find((item) => item.$cid === cid)?.userTurnId;
       await runtime.writer.removeSessionMessage(sessionId, cid);
-      if (userTurnId) await removeQueuedOriginal(runtime, sessionId, userTurnId);
     },
-    [withStore, runtime, sessionId]
+    [runtime, sessionId]
   );
 
   const updateMessageQueueItem = useCallback(
@@ -460,9 +531,12 @@ export function useSessionDoc(
 
   return {
     doc: state,
+    loadError,
     history,
+    historySync,
     addHistory,
     pushMessageQueue,
+    saveMessageQueueEdit,
     removeMessageQueueItem,
     updateMessageQueueItem,
     reorderMessageQueueItem,
@@ -496,9 +570,7 @@ export function useSessionDocSyncState(
     setHasLocalHistory(false);
 
     if (!enabled || !runtime) {
-      return () => {
-        // no-op
-      };
+      return () => {};
     }
 
     void (async () => {

@@ -1,15 +1,17 @@
 import type {
   LodyError,
+  MachineId,
   MessageContent,
   SessionHistoryInput,
   SessionMeta,
   StoredLodyOperation,
 } from '@lody/shared';
-import { describeChatFailure, readChatFailureNotice } from '@lody/shared';
+import { describeChatFailure, LODY_MAX_CHAIN_DEPTH, readChatFailureNotice } from '@lody/shared';
 import {
   getOperationProgressTargetKey,
   type OperationProgressStatusByTarget,
 } from '@lody/shared/session-data';
+import type { DepthLimitedIntent } from './inbox/model';
 const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
 const truncateTargetOutput = (
   text: string
@@ -158,3 +160,70 @@ export function progressIsSettled(
     ([key, status]) => status !== 'created' && status !== 'running' && published.get(key) === status
   );
 }
+
+export function resolveOperationTargetMachineId(args: {
+  operation: Pick<StoredLodyOperation, 'kind' | 'canonicalCommand'>;
+  index: number;
+  targetMeta?: Pick<SessionMeta, 'machineId'>;
+  requesterMeta?: Pick<SessionMeta, 'machineId'>;
+}): MachineId | undefined {
+  if (args.targetMeta?.machineId) return args.targetMeta.machineId;
+  if (args.operation.kind !== 'session_create' && args.operation.kind !== 'session_create_many') {
+    return undefined;
+  }
+  const root = args.operation.canonicalCommand;
+  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    return args.requesterMeta?.machineId;
+  }
+  const rootRecord = root as Record<string, unknown>;
+  const selected =
+    args.operation.kind === 'session_create_many'
+      ? Array.isArray(rootRecord.items)
+        ? rootRecord.items[args.index]
+        : undefined
+      : rootRecord;
+  const command =
+    selected && typeof selected === 'object' && !Array.isArray(selected)
+      ? (selected as Record<string, unknown>)
+      : undefined;
+  if (typeof command?.machineId === 'string' && command.machineId.length > 0) {
+    return command.machineId as MachineId;
+  }
+  if (typeof command?.agentRoleMachineId === 'string' && command.agentRoleMachineId.length > 0) {
+    return command.agentRoleMachineId as MachineId;
+  }
+  if (typeof command?.agentRoleId === 'string' && command.agentRoleId.length > 0) {
+    return undefined;
+  }
+  return args.requesterMeta?.machineId;
+}
+
+export const buildChainDepthNotice = (notice: {
+  id: string;
+  source: 'delegationChainResultsHeld' | 'delegationChainDispatchRejected';
+  message: string;
+  timestamp: string;
+}): SessionHistoryInput => ({
+  id: notice.id,
+  role: 'system',
+  timestamp: notice.timestamp,
+  fileDiff: [],
+  items: [
+    {
+      type: 'system_notice',
+      name: 'agent_warning',
+      meta: { source: notice.source, message: notice.message },
+    },
+  ],
+});
+
+export const buildHeldResultsNotice = (
+  { intentId, pendingResults }: DepthLimitedIntent,
+  timestamp: string
+): SessionHistoryInput =>
+  buildChainDepthNotice({
+    id: `chain-depth-limit:${intentId}`,
+    source: 'delegationChainResultsHeld',
+    timestamp,
+    message: `The delegation chain reached its limit of ${LODY_MAX_CHAIN_DEPTH} hops, so ${pendingResults} delegated ${pendingResults === 1 ? 'result was' : 'results were'} not handed to the agent automatically. ${pendingResults === 1 ? 'It' : 'They'} will be included with your next message.`,
+  });

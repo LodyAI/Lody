@@ -1,19 +1,23 @@
-import type { AgentConfigId, MachineId } from '@lody/shared';
-import type { SorbetCustomProviderInput } from '@lody/shared/local-machine-rpc';
-import type { LoroDocumentManager } from '@/lib/loro/doc';
-import type { Logger } from '@/utils/logger';
+import { join } from 'node:path';
 import {
-  AcpQuotaCleanupError,
-  runLocalSorbetCredentials,
-  terminateAcpProcessTree,
-} from '@/agent/acp-runner';
-import { acquireSorbetCredentialMutation } from '@/agent/sorbet-credential-mutation';
+  openSorbetControl,
+  type SorbetHostSettings,
+  type SorbetHostSettingsUpdate,
+} from '@sorbetai/control';
+import type { AgentConfigId, MachineId } from '@lody/shared';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import type {
+  SorbetCustomProviderEdit,
+  SorbetCustomProviderInput,
+} from '@lody/shared/local-machine-rpc';
+
+export type { SorbetHostSettings, SorbetHostSettingsUpdate };
+import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 /** Resolve identity on the local machine; persisted launch fields never reach this operation. */
 export function createSorbetCredentialsHandler(
   document: Pick<LoroDocumentManager, 'getAgentConfigForMachineLaunch'>,
-  machineId: MachineId,
-  logger: Logger
+  machineId: MachineId
 ) {
   async function validate(configId: AgentConfigId) {
     const config = await document.getAgentConfigForMachineLaunch(configId, machineId);
@@ -28,74 +32,142 @@ export function createSorbetCredentialsHandler(
     }
   }
 
-  /**
-   * Mutations run under the daemon-wide Sorbet lease: one process owns the data directory
-   * at a time, and an unconfirmed cleanup fences the next mutation until it recovers.
-   */
-  async function mutate<T>(
-    configId: AgentConfigId,
-    signal: AbortSignal | undefined,
-    run: () => Promise<T>
-  ): Promise<T> {
-    await validate(configId);
-    signal?.throwIfAborted();
-    const lease = await acquireSorbetCredentialMutation(signal);
-    try {
-      return await run();
-    } catch (error) {
-      if (error instanceof AcpQuotaCleanupError) {
-        lease.retain(error.child, () =>
-          terminateAcpProcessTree(error.child, {
-            logger,
-            sessionLabel: 'sorbet-credentials-recovery',
-            exitTimeoutMs: 3000,
-          })
-        );
-      }
-      throw error;
-    } finally {
-      lease.release();
-    }
-  }
+  const dataDirectory = join(getLodyDataDir(), 'sorbet');
 
   return {
     async list(configId: AgentConfigId, signal?: AbortSignal) {
       await validate(configId);
-      signal?.throwIfAborted();
-      const outcome = await runLocalSorbetCredentials(logger, { type: 'list' }, signal);
-      return outcome.kind === 'credentials' ? outcome.credentials : [];
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return [...(await control.credentials.list({ signal }))];
+      } finally {
+        await control.close();
+      }
     },
     async logout(configId: AgentConfigId, providerId: string, signal?: AbortSignal) {
-      await mutate(configId, signal, async () => {
-        await runLocalSorbetCredentials(logger, { type: 'logout', providerId }, signal);
-      });
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.credentials.logout(providerId, { signal });
+      } finally {
+        await control.close();
+      }
     },
-    /** Custom Providers are definitions Sorbet persists; listing starts a process too. */
     async listProviders(configId: AgentConfigId, signal?: AbortSignal) {
       await validate(configId);
-      signal?.throwIfAborted();
-      const outcome = await runLocalSorbetCredentials(logger, { type: 'providers-list' }, signal);
-      return outcome.kind === 'providers' ? outcome.providers : [];
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return (await control.providers.listCustom({ signal })).map((provider) => ({
+          ...provider,
+          models: provider.models.map((model) => ({ ...model })),
+        }));
+      } finally {
+        await control.close();
+      }
     },
     async createProvider(
       configId: AgentConfigId,
       provider: SorbetCustomProviderInput,
       signal?: AbortSignal
     ) {
-      return await mutate(configId, signal, async () => {
-        const outcome = await runLocalSorbetCredentials(
-          logger,
-          { type: 'providers-create', provider },
-          signal
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const created = await control.providers.createCustom(provider, { signal });
+        return { ...created, models: created.models.map((model) => ({ ...model })) };
+      } finally {
+        await control.close();
+      }
+    },
+    /**
+     * Sorbet's update replaces the whole definition, so the edit is applied over
+     * the stored one: models and catalog references stay what the machine holds.
+     */
+    async updateProvider(
+      configId: AgentConfigId,
+      providerId: string,
+      edit: SorbetCustomProviderEdit,
+      signal?: AbortSignal
+    ) {
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const stored = (await control.providers.listCustom({ signal })).find(
+          (provider) => provider.id === providerId
         );
-        if (outcome.kind !== 'provider') throw new Error('Sorbet custom provider create failed');
-        return outcome.provider;
-      });
+        if (!stored) throw new Error('Custom provider not found');
+        const updated = await control.providers.updateCustom(
+          providerId,
+          {
+            ...edit,
+            models: stored.models,
+            ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
+          },
+          { signal }
+        );
+        return {
+          id: updated.id,
+          name: updated.name,
+          protocol: updated.protocol,
+          baseUrl: updated.baseUrl,
+          models: updated.models.map((model) => ({
+            id: model.id,
+            ...(model.name ? { name: model.name } : {}),
+          })),
+        };
+      } finally {
+        await control.close();
+      }
     },
     async deleteProvider(configId: AgentConfigId, providerId: string, signal?: AbortSignal) {
-      await mutate(configId, signal, async () => {
-        await runLocalSorbetCredentials(logger, { type: 'providers-delete', providerId }, signal);
-      });
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.deleteCustom(providerId, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async refreshProviders(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.refresh({
+          ...(providerId ? { providers: [providerId] } : {}),
+          signal,
+        });
+      } finally {
+        await control.close();
+      }
+    },
+    async listModels(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
+      await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return [...(await control.providers.availableModels({ providerId, signal }))];
+      } finally {
+        await control.close();
+      }
+    },
+    /**
+     * Host settings live in the machine's Sorbet data directory, not on any
+     * config, so they read and patch without the per-config credential check.
+     */
+    async getHostSettings(signal?: AbortSignal) {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return await control.hostSettings.get({ signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async updateHostSettings(patch: SorbetHostSettingsUpdate, signal?: AbortSignal) {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return await control.hostSettings.update(patch, { signal });
+      } finally {
+        await control.close();
+      }
     },
   };
 }

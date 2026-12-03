@@ -1,10 +1,11 @@
 # apps/cli/src/lib/code-collab — file responsibilities
 
 Binding rules live in [AGENTS.md](AGENTS.md); this file is the navigation index.
-Ground truth for the rewrite: specs/code-collab-v2.md. The old v1
+Current behavior and protocol references: [file surfaces](../../../../../.agents/docs/sessions-file-surfaces.md). The old v1
 host/runtime/CRDT capture implementation has been removed from this directory.
 
-Turn completion, error and Stop schedule shared-state refresh without waiting.
+Turn completion, error and Stop await shared-state refresh before Turn release,
+within the execution owner's statistics budget.
 The service owns cancellation and per-attempt deadlines: `taskTimeoutMs` for embedded
 callers, or `LODY_CODE_COLLAB_TASK_TIMEOUT_MS` (default 30,000 ms; invalid/nonpositive
 values use the default). Refreshes coalesce by owner and settle waiters per batch.
@@ -21,15 +22,31 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
   publishes file tree/current All Changes, and opens current or turn-scoped diffs.
   Project groups scan each Member with Git, prefix paths by Member placement, and pin
   each Member merge base for All Changes snapshots. The main directory is not a Git repository.
-  Ordinary Git All Changes uses the owner base; non-Git uses local diff evidence only when a
-  trustworthy base exists. It owns in-memory file-index state replacement and Flock
-  publish even when the scan itself ran in a worker.
-- `file-index-scan-core.ts` — shared scan and Git merge-base resolution. Tracking
-  lookup normalizes qualified local owner refs using `git/git-diff-base.ts`, also
-  consumed by committed summary stats. An owner without a recorded base (a direct
-  local checkout) compares against the remote default branch (`origin/HEAD`) before
-  `main`/`master`, so an abandoned `main` cannot turn repository history into session
-  changes. Batch diffs pin the resolved commit for their list and inline snapshots;
+  Current diff readers verify equal-content candidates against that same Git base
+  so binary replacements and mode-only changes remain visible. Failed comparisons
+  stay retryable per file; turn evidence never queries current Git state.
+  Whole-list manifests return descriptors and statistics. Remote patches are prepared
+  by single-file reads when a viewer opens that file.
+  Ordinary Git All Changes uses the workspace `CodeCollabAllChangesPolicy`; non-Git and
+  unborn repositories use local diff evidence only when a trustworthy base exists. It owns
+  in-memory file-index state replacement and Flock publish even when the scan itself ran in
+  a worker. Local `code-collab/get-file-index` scans/builds the initial tree and All Changes
+  snapshot without awaiting Flock publication, then queues a force-reconcile of that fresh
+  in-memory state so a stale durable file-index Flock repairs in the background while Flock
+  remains the replication and renderer-invalidation path. Full comparison totals, before
+  index trimming, feed `WorkspaceGitService.publishDiffStats` for all Sessions and
+  Project Members; identical indexes do not suppress requested statistics reconciliation.
+  [Statistics ownership](../../../../../.agents/notes/implemented/architecture/2026-11-14-workspace-diff-stat-ownership.md)
+  explains the shared workspace meaning and why Git finalization cannot replace it.
+- `file-index-scan-core.ts` — shared scan, `CodeCollabAllChangesPolicy`, and Git diff-base
+  resolution (`resolveGitDiffBase` and `resolveGitDiffBaseVersion`). Worktree Sessions
+  receive `{ scope: 'branch', baseBranch? }` and resolve `merge-base(baseRef, HEAD)` via
+  `git/git-diff-base.ts` (falling back to `origin/HEAD` before `main`/`master` when no base
+  is recorded). Non-worktree Sessions (direct local checkouts, plain chats, and extra
+  `additional`/`link` roots) receive `{ scope: 'uncommitted' }` from `message-handler.ts`
+  and compare directly against `HEAD` (still falling back to `diff-store` outside Git or
+  before the first commit), so committed branch history never appears as session changes.
+  Batch diffs and manifests pin the resolved commit once for their list and inline snapshots;
   refreshed refs take effect on the next read.
 - `code-collab-v2-diff-store.ts` / `turn-diff-store-worker.ts` — CLI adapter and the
   mandatory production Worker for local ACP turn evidence. The adapter returns
@@ -37,9 +54,13 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
   associated user-history timestamp/order key for turn/GC order and the calibrated
   recorded time separately. Storage/FastCDC/GC invariants live in
   [packages/turn-diff-store/AGENTS.md](../../../../../packages/turn-diff-store/AGENTS.md).
+  Per-turn cards use the summaries returned by this same evidence write. Missing
+  evidence produces no new card; Git workspace statistics never fill turn history.
+  Terminal-only edits remain visible in current All Changes. See the
+  [turn evidence decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md#sources-and-authority).
 - `file-index-scan-worker.ts` / `file-index-scan-pool.ts` — off-main-thread directory
-  scanning and full file-index state refresh. For Git worktrees the worker computes
-  Git-backed All Changes; for non-Git/no-Git workspaces it first requests
+  scanning and full file-index state refresh. For Git worktrees with a resolved commit the
+  worker computes Git-backed All Changes; for non-Git or unborn workspaces it requests
   service-provided All Changes, then `code-collab-v2-service.ts` supplies diff-store
   state for the second worker call.
 - `workspace-watch-coordinator.ts` / `workspace-watch-worker.ts` /

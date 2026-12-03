@@ -4,6 +4,27 @@ Binding rules for this directory live in [AGENTS.md](AGENTS.md); this file keeps
 the reasoning behind them so the rules can stay short. It explains only the hooks
 that carry an invariant — the directory itself is the list of hooks.
 
+## Workspace sync diagnostics
+
+`useWorkspaceSyncStuckReport` observes readiness without changing sync or retry
+ownership. One continuous wait for a route target reports once, even as its blocker
+or connection changes; recovery ends that episode so a new wait can report again.
+Its exception carries only fixed operation/stage/failure/handling/retry diagnostics.
+A rejected initial metadata scan has no scheduled retry; other retry states and
+unproven causes remain `unknown`. Restricted capture and transport reprojection
+preserve those fields through `@lody/platform/telemetry`, rejecting unknown values
+and excluding workspace content and raw error metadata. Existing analytics also
+omit workspace IDs and raw error names; detailed local diagnostics remain local.
+
+## Electron state snapshots
+
+`use-electron-updater-state.ts` and `use-electron-cli-daemon.ts` subscribe before
+requesting their initial IPC snapshot. The snapshot seeds a subscription only
+until its first push: a late initial response cannot replace live update progress
+or daemon readiness. Cleanup retires that subscription's response and listener;
+a later mount starts its own initial read. The main process remains the state
+owner; renderer observation neither restarts a process nor retries an update.
+
 ## Explicit plaintext copies
 
 `use-plaintext-copy.tsx` borrows the existing runtime admission and mode atom for
@@ -53,6 +74,43 @@ See the [attachment draft Spec](../../../../specs/session-files.md).
 | Workspace catalogs     | [`use-agent-role-schema-reconciliation.ts`](use-agent-role-schema-reconciliation.ts)                               | Reconcile owned Roles after matching runtime probes.                                       |
 | Conversation rendering | [`use-conversation-stream-items.ts`](use-conversation-stream-items.ts), [`use-session-doc.ts`](use-session-doc.ts) | Coordinate the hydration window and history publication.                                   |
 
+## Session access room
+
+`useSessionAccess` is only a React projection of the shared session-access room.
+`acquireSessionAccessStore` owns one ref-counted room per platform port, account and
+workspace; the room owns its live port subscription, browser resume/online listeners
+and refresh single-flight. Consumers subscribe to its snapshot, so mounting another
+sidebar or history surface does not add another resume request. A notification that
+arrives during a read queues one follow-up rather than starting overlapping reads.
+The room preserves snapshot identity when grants are unchanged, so a successful
+resume read does not force a React render. Keep browser lifecycle listeners and
+refresh ownership in the room, not in session-access consumers.
+
+## Auth and session supervisors
+
+`getStableSessionSupervisor` and `acquireStableSessionSupervisor` share one
+ref-counted Better Auth supervisor per auth client. The supervisor owns the session
+atom and stable-session policy: retry/grace state, current-credential 401
+verification, boot-failure publication, browser resume and keepalive refreshes.
+`StableSessionProvider` only borrows/releases that room and projects its external
+snapshot, so another auth consumer does not add listeners or retry budgets.
+Convex's auth mismatch recovery is a separate ref-counted room from
+`getAuthRecoverySupervisor`/`acquireAuthRecoverySupervisor`; it owns the per-session
+attempt budget, deadlines, visibility/network pause, pending Convex reset and
+automatic-command fence. `AuthenticatedConvexProvider` only bridges the SDK auth
+snapshot, borrows/releases the room, projects its snapshot and renders the existing
+nonmodal recovery notice. The Convex adapter may still observe SDK auth state because
+`ConvexProviderWithAuth` is a React API, but it does not own session reads, retry
+budgets or browser lifecycle work.
+
+React projections of these rooms go through `lib/external-snapshot.ts`'s
+`useExternalSnapshot`, the single adapter over React's `useSyncExternalStore`:
+business modules must not hand-wire the primitive, because its lease ordering
+and subscribe/re-seed sequence are easy to get wrong. The adapter keys the room
+lease on the room itself, so a fresh inline `acquire` closure per render does
+not release and re-acquire the supervisor (that churn used to drop in-flight
+401 verification).
+
 ## MCP default readiness
 
 `use-session-mcp-selection.ts` allows default-derived sends after the local catalog
@@ -88,30 +146,56 @@ reports its own list. See the [command ownership decision](../../../../.agents/n
 
 ## Avatar sources
 
-`use-stable-avatar-src.ts` keeps the initial remote URL on a cold mount while
-filling the byte cache, then asks `lib/avatar-cache.ts` to preload and asynchronously
-decode that local blob for a return visit. Only avatars used by this hook are
+`use-stable-avatar-src.ts` resolves cached avatars from `lib/avatar-cache.ts`
+(URL-keyed memory map backed by IndexedDB `lody:avatar-image-cache` with
+CacheStorage migration/fallback and a synchronous `lody:avatar-cache-index`
+key set). On a new page or Electron `file://` window, persisted URLs hold off
+emitting a remote image request while the local blob resolves in milliseconds;
+truly cold URLs paint immediately while filling the cache, and active workspace
+members warm their cached blobs when the directory loads. Only used avatars are
 decoded; startup restoration does not decode the entire persistent cache. The
 cache entry retains the off-DOM image for the same lifetime as its blob URL.
 Source changes select the current URL synchronously, including delayed profile
 arrival and image removal, while background callbacks remain tied to their source.
-First paint and cache reads never await decoding. Fully cold images and missing
+First paint and cache reads never await decoding. Fully cold images and genuinely absent
 profile data can still show a fallback. Evidence and limits:
-[avatar continuity](../../../../.agents/notes/proposed/bug-fix/2026-10-20-message-avatar-switch-continuity.md).
+[avatar continuity](../../../../.agents/notes/implemented/bug-fix/2026-10-20-message-avatar-switch-continuity.md).
 
 ## Cloud query recovery
 
-`use-recoverable-convex-query.ts` owns the authenticated query adapter. Each client,
-session and semantic query shares one watch and three retries after 1, 2 and 4 seconds.
-All consumers release the failed watch before a new one starts, which waits for a
-server update rather than reading the SDK's cached error. Opaque server failures
-return loading during bounded recovery; application errors and exhausted failures throw to the nearest
-boundary. Auth expiry continues through the central supervisor and retains only a
-matching committed snapshot. Brief success and temporary auth skips do not replenish
-attempts; 30 seconds of continuously observed success resets the budget. Skipped or
-unmounted queries stop retries, and session/query identity fences callbacks and results.
-Public queries, mutations/actions and local-only clients keep their existing behavior.
+`use-recoverable-convex-query.ts` owns both the authenticated and public query adapters
+(`useRecoverableConvexQuery`, `useOptionalRecoverableConvexQuery`,
+`usePublicConvexQuery`, `useOptionalPublicConvexQuery`). Raw `convex/react` `useQuery`
+is forbidden by the platform boundary check so backend errors can never throw into React
+render. Each client, session and semantic query shares one watch and three retries after
+1, 2 and 4 seconds. All consumers release the failed watch before a new one starts, which
+waits for a server update rather than reading the SDK's cached error. Opaque server
+failures return loading during bounded recovery; structured errors (such as `ConvexError`)
+and exhausted failures are reported once per outage episode to `client-log.ts` and
+redacted telemetry, then contained as `undefined` in `useCloudQuery` (never throwing into
+render, and never returning stale authorization rows). Consumers that display an inline
+failure notice or retry action read `useCloudQueryState` from `@lody/platform/react`.
+Auth expiry continues through the central supervisor and retains only a matching
+committed snapshot. Brief success and temporary auth skips do not replenish attempts;
+30 seconds of continuously observed success resets the budget. Skipped or unmounted
+queries stop retries, and session/query identity fences callbacks and results. Local-only
+clients keep their existing behavior.
 See the [decision](../../../../.agents/notes/implemented/bug-fix/2026-10-10-cloud-query-server-recovery.md).
+
+`providers/cloud-platform-api.ts` also admits imperative queries, subscriptions,
+and React action/mutation commands through the same authenticated Convex state.
+Structured `unauthenticated` failures report to the existing supervisor and stop
+new protected requests. Imperative subscriptions release their watches while auth
+is unavailable and resume for the same session after recovery. Confirmed logout or
+account replacement retires those subscriptions; provider cleanup stops their
+watches. Reattachment does not treat an old SDK-cached auth rejection as a fresh
+server rejection. Commands preserve their rejected result and never replay.
+Intentionally public operations stay available without authentication.
+
+`CloudPlatformProvider` also wraps standalone login without authenticated Convex
+context. Its optional authenticated child owns organization queries and E2EE email
+inbox hosts. The shared router supplies that context; standalone login must still
+render without it.
 
 Authentication recovery status is presented separately from query retries:
 `AuthenticatedConvexProvider` owns its budget and actions; `AuthRecoveryEntryProvider`
@@ -193,7 +277,8 @@ own rendered row is a placeholder. See the
 
 ## `useWorkspaceBadge`
 
-`workspaceBadgeAtom` derives an absolute count from complete active-session metadata
+`createWorkspaceBadgeAtom` binds the workspace-local account and owned machine IDs
+from the visible access index, then derives an absolute count from active-session metadata
 and fresh presence, sharing the sidebar's parent/child activity summary. The elected
 workspace window publishes changes immediately, reasserts the snapshot every 30 seconds,
 and reconciles on focus or visibility restoration. The interval reads the current atom
@@ -304,7 +389,11 @@ snapshot. Permission candidates only accelerate that snapshot; they never add an
 alert. Ordinary Push owns reminders. The previous alert-key Set and early return
 were removed because they both duplicated reminders and froze other conversations
 while one request was pending. The optional bridge alert field remains for legacy
-native clients, but this hook never sends it.
+native clients, but this hook never sends it. GA permits notification summaries from admitted
+E2EE workspaces through push providers. Both renderer and CLI remove permission request IDs
+from those summaries so taps open the session for signed in-App approval. Native HTTP
+approval is disabled for E2EE; token registration retains its independent authentication.
+Home Screen widget publication remains plaintext-only.
 
 `iosLiveActivitiesEnabledAtom` defaults to true, so without the native-shell check
 every desktop build would rebuild a summary it can never show. The activity id is
@@ -314,7 +403,9 @@ the payload no longer describes.
 ## Public PR reads
 
 `use-github-pr-identity.ts` keeps hosted repository identity separate from public
-read access. When a session association is unresolved, an anonymous GitHub metadata
+read access. When a session association is unresolved — or when viewing an
+unassociated PR whose workspace has no hosted token (`repo_not_linked`,
+`installation_not_found`, or `repo_not_authorized`) — an anonymous GitHub metadata
 request may establish a public repository ID for details, reviews and diffs. It
 never grants write access or mints a token. An existing numeric ID must still match;
 redirects, private repositories and failed probes retain the recoverable error.
@@ -343,3 +434,51 @@ are exhausted. Local changes preserve the warning and do not mark a retry active
 Only successful first sync clears the sync warning. An initial local scan failure
 releases the unusable observer so the next attempt can reopen it. Workspace changes
 or unmount release both subscriptions and retire pending results.
+
+## Read-only session actions and containment
+
+Sidebar pin/unread actions use `useSessionActions`' checked preference path, while
+read-only rows omit management controls. The action layer still refuses management
+writes and rechecks preference access after asynchronous reads.
+
+`isContainedSession` owns read-grant inheritance, history tab projection, deep-link
+selection and sharing-target resolution. It accepts direct same-machine containment:
+the existing sparse default is a Tab, and `side-panel` is the supported override.
+Unknown placements and nested/cross-machine links do not inherit. Opener provenance
+alone grants nothing; malformed parent links do not redirect a sharing mutation away
+from the current session. This client check cannot authenticate a forged otherwise
+valid containment relation or provide an authoritative session-to-machine binding.
+
+## Live member directory
+
+`useWorkspaceMembers` reads the capability-gated `workspaceMembers:list` descriptor
+through the existing shared authenticated query source. Convex dependency updates
+replace the whole directory on member joins, departures, replacements and profile
+changes. The response contains only account ID, display name (email fallback) and
+avatar; it is never a membership or sharing authority. Unsupported/local assemblies
+retain their existing organization projection.
+
+The directory query key includes the expected account, which the server compares
+with its authenticated user before any directory read. This prevents an old-account
+SDK cache from being accepted under a new account.
+
+Same-account/workspace labels survive optional-query failures, component remounts,
+and cold page reloads through `lib/workspace-sender-identity.ts` (`clear-local-cache.ts`
+clears both display caches). `useWorkspaceSenderProfile` resolves human message
+senders from live `auth:getUserById`, then the same-scope retained sender profile,
+member directory, and matching current user, so virtualized scroll and send-to-history
+handoff do not drop sender names or avatars while queries reconnect; explicit `null`
+responses clear deleted accounts. The sharing panel
+shows a local retry using the query owner's bounded retry budget, shared across all
+mounted consumers; no polling or second watch owner is added. Account, workspace or
+API changes discard retained labels. Team/public sharing and grant writes keep their
+independent permission checks even while labels are unavailable.
+
+## Local project script loading
+
+`useLocalProjectsAdmin(worktreeProjectKey)` keeps project listing and sharing independent
+of script reads. The default `null` key issues no script RPC. Desktop passes the
+project key while its Worktree tab is visible; mobile passes it when the script
+sheet or inline editor opens. Each visited project refreshes setup and cleanup once
+per hook mount, retaining persisted values during background refresh and on refresh
+failure. Offline remote projects remain unprobed.

@@ -15,6 +15,10 @@ import {
   type LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import {
+  LOCAL_WORKSPACE_BUNDLE_PATH,
+  WorkspaceBundleControlRequestSchema,
+  type WorkspaceBundleControlRequest,
+  type WorkspaceBundleControlResponse,
   LOCAL_SCHEDULE_CONTROL_PATH,
   ScheduleControlRequestSchema,
   type ScheduleControlRequest,
@@ -28,13 +32,16 @@ import {
 } from '@lody/shared/automations';
 import {
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
   LocalSessionControlResponseSchema,
+  safeParseLocalMachineRpcProxyRequest,
   safeParseLocalMachineRpcRequest,
   safeParseLocalProjectControlRequest,
   safeParseLocalSessionControlRequest,
+  type LocalMachineRpcProxyRequestValidated,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalProjectControlRequestValidated,
@@ -62,6 +69,9 @@ export interface LocalSessionControlConfig {
     message: LocalE2eePairingRequest
   ) => Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse>;
   dispatchSchedule?: (message: ScheduleControlRequest) => Promise<ScheduleControlResponse>;
+  dispatchWorkspaceBundle?: (
+    message: WorkspaceBundleControlRequest
+  ) => Promise<WorkspaceBundleControlResponse>;
   machineId: MachineId;
   logger: Logger;
   dispatchSession: (
@@ -73,6 +83,10 @@ export interface LocalSessionControlConfig {
   ) => Promise<LocalProjectControlResponse>;
   dispatchMachineRpc?: (
     message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal
+  ) => Promise<LocalMachineRpcResponse>;
+  dispatchMachineRpcProxy?: (
+    message: LocalMachineRpcProxyRequestValidated,
     signal?: AbortSignal
   ) => Promise<LocalMachineRpcResponse>;
 }
@@ -315,6 +329,75 @@ async function handleMachineRpcRequest(
   }
 }
 
+async function handleMachineRpcProxyRequest(
+  config: LocalSessionControlConfig,
+  rawBody: string,
+  requestId: number,
+  signal?: AbortSignal
+): Promise<LocalControlHandlerResponse> {
+  const parsed = safeParseLocalMachineRpcProxyRequest(rawBody);
+  if (!parsed.success) {
+    config.logger.debug(`[local-control:${requestId}] machine rpc proxy rejected: invalid_request`);
+    return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  }
+  const message = parsed.data;
+  if (message.requesterMachineId !== config.machineId) {
+    config.logger.debug(
+      `[local-control:${requestId}] machine rpc proxy requester mismatch: expected=${config.machineId} actual=${message.requesterMachineId}`
+    );
+    return handlerResponse(200, {
+      ok: false,
+      code: 'daemon_identity_mismatch',
+      error: 'Daemon identity mismatch',
+    });
+  }
+  if (!config.dispatchMachineRpcProxy) {
+    return handlerResponse(501, { ok: false, error: 'method_unavailable' });
+  }
+  try {
+    const response = await config.dispatchMachineRpcProxy(message, signal);
+    const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
+    if (!validated) {
+      config.logger.error('Local machine RPC proxy produced invalid response payload');
+      return handlerResponse(500, { ok: false, error: 'invalid_response' });
+    }
+    return handlerResponse(200, response as unknown as Record<string, unknown>);
+  } catch (error) {
+    const failureMessage = formatErrorMessage(error);
+    config.logger.debug(`Local machine RPC proxy dispatch failed: ${failureMessage}`);
+    return handlerResponse(500, { ok: false, error: failureMessage });
+  }
+}
+
+/**
+ * A control route whose request names this machine: invalid JSON or schema is 400,
+ * another machine 403, an absent dispatcher 501 and a thrown dispatcher 500.
+ */
+async function handleMachineScopedControl<T extends { machineId: string }>(
+  machineId: MachineId,
+  rawBody: string,
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  dispatch: ((message: T) => Promise<Record<string, unknown>>) | undefined,
+  errors: { unsupported: string; failed: string }
+): Promise<LocalControlHandlerResponse> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawBody);
+  } catch {
+    return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  if (parsed.data.machineId !== machineId)
+    return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
+  if (!dispatch) return handlerResponse(501, { ok: false, error: errors.unsupported });
+  try {
+    return handlerResponse(200, await dispatch(parsed.data));
+  } catch {
+    return handlerResponse(500, { ok: false, error: errors.failed });
+  }
+}
+
 export class LocalControlHandler {
   constructor(private readonly config: LocalSessionControlConfig) {}
 
@@ -417,27 +500,22 @@ export class LocalControlHandler {
         }
       })();
     }
-    if (request.path === LOCAL_SCHEDULE_CONTROL_PATH) {
-      return (async () => {
-        let raw: unknown;
-        try {
-          raw = JSON.parse(request.rawBody);
-        } catch {
-          return handlerResponse(400, { ok: false, error: 'invalid_request' });
-        }
-        const parsed = ScheduleControlRequestSchema.safeParse(raw);
-        if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
-        if (parsed.data.machineId !== this.config.machineId)
-          return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
-        if (!this.config.dispatchSchedule)
-          return handlerResponse(501, { ok: false, error: 'schedules_unsupported' });
-        try {
-          return handlerResponse(200, await this.config.dispatchSchedule(parsed.data));
-        } catch {
-          return handlerResponse(500, { ok: false, error: 'schedule_control_failed' });
-        }
-      })();
-    }
+    if (request.path === LOCAL_WORKSPACE_BUNDLE_PATH)
+      return handleMachineScopedControl(
+        this.config.machineId,
+        request.rawBody,
+        WorkspaceBundleControlRequestSchema,
+        this.config.dispatchWorkspaceBundle,
+        { unsupported: 'workspace_bundle_unsupported', failed: 'workspace_bundle_failed' }
+      );
+    if (request.path === LOCAL_SCHEDULE_CONTROL_PATH)
+      return handleMachineScopedControl(
+        this.config.machineId,
+        request.rawBody,
+        ScheduleControlRequestSchema,
+        this.config.dispatchSchedule,
+        { unsupported: 'schedules_unsupported', failed: 'schedule_control_failed' }
+      );
     if (request.path === LOCAL_SESSION_CONTROL_PATH) {
       return handleSessionControlRequest(this.config, request.rawBody, request.requestId, {
         onResponse: request.onSessionResponse,
@@ -445,6 +523,14 @@ export class LocalControlHandler {
     }
     if (request.path === LOCAL_MACHINE_RPC_PATH) {
       return handleMachineRpcRequest(
+        this.config,
+        request.rawBody,
+        request.requestId,
+        request.signal
+      );
+    }
+    if (request.path === LOCAL_MACHINE_RPC_PROXY_PATH) {
+      return handleMachineRpcProxyRequest(
         this.config,
         request.rawBody,
         request.requestId,

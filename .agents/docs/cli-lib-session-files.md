@@ -83,7 +83,7 @@ transfers, not to the `local_attachment` path flow.
 ## Ingest
 
 `message-handler.ts` has two entry points: `handleSessionFileUpload` (cloud, and MCP
-`lody_upload_files`) and `handleSessionFileSendLocal`. Local bytes live in
+`lody_upload` with `kind: "files"`) and `handleSessionFileSendLocal`. Local bytes live in
 `session-file-blob-store.ts` under `~/.lody/session-files/<ws>/<sess>/<fileId>` and are
 persisted as `transport:'local'`.
 
@@ -141,6 +141,8 @@ fixed Session/Turn IDs; daemon recovery consumes these instead of source paths.
 ## Encrypted workspace attachments
 
 The transfer selects the encrypted-file route only for an admitted encrypted workspace and obtains a short-lived attachment grant from its host-owned device credential. Paired machine ports receive the relay URL explicitly from cloud startup, without restoring an account CLI token. Files and images upload bounded opaque parts; the protected conversation stores the secret manifest. Downloads authenticate parts before materialization, and local backfill retains that manifest with its crash-recovery receipt. The [file-key decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains rotation, retention and failure trade-offs. Ordinary transfer paths remain unchanged.
+
+Session exports keep each image manifest and source Session ID in a separate in-memory download map, then use the existing authenticated image byte reader to write decrypted bytes. Exported attachment indexes and transcripts contain no attachment encryption metadata, including when image downloads are disabled. Missing protected manifests or attachment credentials produce a warning and no local attachment link; they never select ordinary image routes. Public shares likewise use the bounded protected attachment reader and recursively strip secret manifests from all detached history fields before encoding, including incomplete blocks and opaque tool or notice metadata. Protected image sizes above the encrypted-image limit report the share image size error before manifest schema validation; callers may impose a smaller byte budget.
 
 ### Local reference integration boundaries
 

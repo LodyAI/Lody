@@ -7,7 +7,12 @@
   userTurnId journal claim. Both handoff and actual start require the definition's
   verified original signer, and manual runs also require the request signer.
   Schedule ownership fields and machine-derived turn signatures never grant that
-  authority. [Origin contract](../../../../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-schedule-origin-authorization.md).
+  authority by themselves. Local human CLI commands may sign declarations with the
+  admitted machine key only for that same machine; cross-machine edits require a
+  personal device. Pause preserves declarations without signing; resume signs the
+  current definition again. Pause rotates activation to revoke older queued runs.
+  Disabled definitions block automatic execution; a later human Run now retains
+  the paused state and requires matching definition and manual-request signatures. [Origin contract](../../../../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-schedule-origin-authorization.md).
 - Schedule definitions live in `schedule-<id>` Loro docs. The workspace `:sr`
   Flock Registry is the execution gate. A definition must match its published
   fingerprint; existence discovery must never republish or enable an orphan.
@@ -37,10 +42,14 @@
   its fixed dispatch age. Only unprepared pending automatic runs may be superseded.
 - The command service is transport-neutral. Local CLI/MCP uses the authenticated
   user's private daemon socket; cloud one-shot commands use their workspace repo.
-  Official MCP has list/show/propose/pause only and is registered for every
+  Official MCP has list/show/propose/propose_edit/pause only and is registered for every
   Agent session; the service re-checks that the caller owns the invoking
   Session on this machine. A proposal takes effect only after the person
-  confirms its card. Human commands are not a security boundary against an Agent with shell access.
+  confirms its card. Only the command client resolves `LODY_AGENT_SESSION_ID`
+  from Agent/script children; human desktop terminals clear that marker. The
+  service uses only the explicit requester and waits for workspace metadata before
+  cloud Session-owner checks. Daemon environment never supplies request identity.
+  These restrictions do not isolate arbitrary shell access.
   `propose` takes a NAMED rule (`ScheduleProposalRuleSchema`), never cron, and
   validates it as a trigger before writing; it publishes one idempotent
   `schedule_proposal` system notice per `requestId` through
@@ -48,6 +57,10 @@
   The tool description tells the agent to ask rather than guess when the
   prompt, rule or destination is unclear — that guidance is the product
   behaviour, so keep it in step with what the card can resolve.
+  `propose_edit` publishes a `schedule_edit_proposal` notice for an owned,
+  prompt-only Schedule. It carries only the proposed title, prompt or rule and
+  the content revision it read (`scheduleContentRevision`), never a copy of the
+  Schedule; a repeated call matches on Schedule id and patch alone. [Decision](../../../../../.agents/notes/implemented/feature/2026-09-24-machine-owned-scheduled-tasks.md).
 - Schedule v2 preserves ACP string/boolean values. At handoff, exact legacy
   boolean literals are projected for declared boolean options and for the
   semantic Fast IDs `fast`/`fast-mode` only when the probe omits those IDs;

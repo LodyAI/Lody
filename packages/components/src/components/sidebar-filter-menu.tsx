@@ -2,6 +2,7 @@ import { type ComponentProps, type ReactElement, useState } from 'react';
 import {
   Check,
   CheckCheck,
+  CircleDot,
   ClipboardList,
   Clock,
   Eye,
@@ -21,25 +22,27 @@ import { cn } from '@/lib/utils';
 import { Button, type ButtonSize } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { Menu } from '@/ui/menu';
+import { UserAvatar } from '@/components/user-avatar';
 import type { LucideIcon } from 'lucide-react';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import type { SidebarChatScope } from '@/atoms/sidebar-state';
+import type { SidebarFilterMember } from '@/components/sidebar-owner-filter';
 
-export type { SidebarOrganizeMode, SidebarChatScope };
+export type { SidebarOrganizeMode, SidebarChatScope, SidebarFilterMember };
 
 export type SidebarFilterLabels = {
   triggerAriaLabel: string;
-  /** Row label of the organize picker: the dimension the list is grouped by. */
   groupLabel: string;
-  /** Row label of the task-scope picker. */
   tasksLabel: string;
   organizeProject: string;
   organizeUpdated: string;
+  organizeStatus: string;
   updatedProjectNames: string;
   showBranchNames: string;
   hideEmptyProjects: string;
   showMyTasks: string;
   showAllTasks: string;
+  memberYou: string;
   emptyMyTasks: string;
   emptyMyTasksHint: string;
   emptyAllTasks: string;
@@ -55,11 +58,13 @@ const defaultLabels: SidebarFilterLabels = {
   tasksLabel: 'Tasks',
   organizeProject: 'Project',
   organizeUpdated: 'Updated',
+  organizeStatus: 'Status',
   updatedProjectNames: 'Show Project',
   showBranchNames: 'Show Branch',
   hideEmptyProjects: 'Hide Empty Projects',
   showMyTasks: 'My Tasks',
   showAllTasks: 'All Tasks',
+  memberYou: 'You',
   emptyMyTasks: 'No tasks match this view',
   emptyMyTasksHint: 'Try showing every task in this workspace.',
   emptyAllTasks: 'No tasks yet',
@@ -74,20 +79,21 @@ export type SidebarFilterMenuProps = {
   scope: SidebarChatScope;
   onOrganizeChange?: (next: SidebarOrganizeMode) => void;
   onScopeChange?: (next: SidebarChatScope) => void;
-  /** Whether Updated-mode rows show their project identity line. */
+  /** Owner candidates in the Tasks submenu, shown with two or more members. */
+  members?: readonly SidebarFilterMember[];
+  /** People chosen in the team scope; empty means every owner. */
+  selectedMemberIds?: readonly string[];
+  /** Ticks or unticks one person without closing the menu. */
+  onToggleMember?: (userId: string) => void;
   showUpdatedProjectNames?: boolean;
   onShowUpdatedProjectNamesChange?: (next: boolean) => void;
-  /** Whether rows with a branch show the branch segment on their meta line. */
   showBranchNames?: boolean;
   onShowBranchNamesChange?: (next: boolean) => void;
-  /** Project view only: whether projects without Session rows are hidden.
-      The switch renders only while {@link organize} is 'workspace'. */
+  /** The switch renders only while {@link organize} is 'workspace'. */
   hideEmptyProjects?: boolean;
   onHideEmptyProjectsChange?: (next: boolean) => void;
-  /** Marks every unread row in the current scope read. The row renders only
-      when this handler is provided, and is disabled while nothing is unread. */
+  /** The row renders only with this handler, disabled while nothing is unread. */
   onMarkAllRead?: () => void;
-  /** Whether any row in the current scope carries unread messages. */
   hasUnreadItems?: boolean;
   labels?: Partial<SidebarFilterLabels>;
   className?: string;
@@ -96,20 +102,16 @@ export type SidebarFilterMenuProps = {
   triggerSize?: ButtonSize;
   /** Render a custom trigger instead of the default IconButton-style filter button. */
   trigger?: ReactElement;
-  /** Controlled open state. Provide both props when the trigger can remount at a
-      different slot, so visibility survives the remount. */
+  /** Provide both props when the trigger can remount at a different slot,
+      so visibility survives the remount. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  /** Where to anchor the menu. Defaults to top-start since the trigger lives in the footer. */
   side?: 'top' | 'bottom' | 'left' | 'right';
   align?: 'start' | 'center' | 'end';
 };
 
 const styles = stylex.create({
-  /**
-   * A submenu trigger's current value, right-aligned before the chevron: the
-   * secondary label, truncating, giving way to the row's own label first.
-   */
+  /** A picker row's current value: the secondary label, truncating first. */
   valueText: {
     flexShrink: 1,
     minWidth: 0,
@@ -121,37 +123,36 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontWeight: 400,
   },
-  /**
-   * The pick mark on a chosen option: the hint gray every resting glyph on the
-   * row already wears — the icon at its start, the chevron at its end — rather
-   * than the label ink the ui package's tick indicator carries.
-   */
+  /** The pick mark wears the hint gray of the row's other resting glyphs. */
   checkMark: {
     display: 'block',
     width: '14px',
     height: '14px',
     color: colors.tertiaryLabel,
   },
+  triggerGlyphWrap: { position: 'relative', display: 'inline-flex' },
+  triggerActiveDot: {
+    position: 'absolute',
+    top: -2,
+    right: -3,
+    width: 6,
+    height: 6,
+    borderRadius: '50%',
+    backgroundColor: colors.accent,
+  },
+  youHint: {
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+    fontSize: 'calc(var(--ui-font-size, 14px) * 11 / 14)',
+  },
 });
 
-/** Submenus open beside their trigger row; flip sides rather than cover it. */
 const SUBMENU_PLACEMENT = {
   align: 'start',
   collisionAvoidance: { side: 'flip', align: 'shift', fallbackAxisSide: 'none' },
 } satisfies Pick<ComponentProps<typeof Menu.Content>, 'align' | 'collisionAvoidance'>;
 
-/* Menu rows in this filter wear the lighter iconography the sidebar used
-   before the Menu migration: 14px at a 1.75 stroke rather than the ui box's
-   16px default, which read heavy next to the small switch and chevron.
-
-   Lucide centers every glyph's ink on the same point inside the frame — the
-   centers need no correction — but the inks are different widths: measured
-   at the rendered 14px, Eye/FolderX/CheckCheck span 12.7px while LayoutGrid
-   and GitBranch span 11.6px and ClipboardList only 10.3px. Width is what the
-   eye compares across rows, so the wide family renders slightly smaller and
-   the narrow glyphs slightly larger, landing every icon inside ~12.2–12.4px.
-   ClipboardList stays a touch narrower: it is a tall rectangle already, and
-   widening it further reads as heavier rather than wider. */
+/* Sizes are tuned per glyph: Lucide ink widths differ, these land inside ~12.2–12.4px. */
 const ICON_SIZE = new Map<LucideIcon, number>([
   [LayoutGrid, 15],
   [GitBranch, 15],
@@ -176,13 +177,7 @@ function useControllableOpen(open: boolean | undefined, onOpenChange?: (open: bo
   };
 }
 
-/* Switch row that keeps the menu open on click. The whole row is the control;
-   the Switch is a purely visual state indicator (clicks land on the item).
-
-   The track's right edge rests 12px off the menu's edge, while the leading
-   icon ink starts 14px in — measured across a row the trailing side read
-   tighter than the leading one. The 2px shift lands both ink edges on the
-   same 14px line, the way the reference menu airs its trailing controls. */
+/* The row is the control; the visual-only switch shifts 2px onto the icons' 14px ink line. */
 function ToggleRow({
   icon,
   label,
@@ -221,7 +216,6 @@ function ToggleRow({
   );
 }
 
-/* Submenu trigger row: icon and label left, current value + chevron right. */
 function ValueSubTrigger({
   icon,
   label,
@@ -234,9 +228,7 @@ function ValueSubTrigger({
   return (
     <Menu.SubmenuTrigger
       icon={icon}
-      /* The submenu chevron shares the toggle rows' trailing line: the 12px
-         resting inset plus its glyph's uneven box land the ink 1.3px short of
-         the switch track's shifted edge, so the nudge here is negative. */
+      /* The chevron's uneven box needs this nudge onto the 14px line. */
       className="[&>span:last-child]:-translate-x-[1.3px]"
       endContent={<span {...stylex.props(styles.valueText)}>{value}</span>}
     >
@@ -245,10 +237,7 @@ function ValueSubTrigger({
   );
 }
 
-/* One option inside a picker's submenu. A radio row in role, rendered as a
-   plain item so the selection mark is the hint-gray tick at the end rather
-   than the ui package's label-ink indicator. Picking one value answers the
-   question the menu asked, so the click still closes it. */
+/* A plain item in radio role: the hint-gray end tick is the mark; the click closes. */
 function PickRow({
   icon,
   label,
@@ -275,11 +264,47 @@ function PickRow({
   );
 }
 
+/* Several ticks narrow a team, so the row never closes the menu. */
+function MemberRow({
+  member,
+  checked,
+  you,
+  onToggle,
+}: {
+  member: SidebarFilterMember;
+  checked: boolean;
+  you: string;
+  onToggle?: (userId: string) => void;
+}) {
+  return (
+    <Menu.Item
+      role="menuitemcheckbox"
+      aria-checked={checked}
+      closeOnClick={false}
+      onClick={() => onToggle?.(member.userId)}
+      icon={<UserAvatar user={member} size="mini" />}
+      data-sidebar-filter-owner-row=""
+      endContent={
+        checked ? (
+          <Check {...stylex.props(styles.checkMark)} aria-hidden="true" />
+        ) : member.isCurrentUser ? (
+          <span {...stylex.props(styles.youHint)}>{you}</span>
+        ) : null
+      }
+    >
+      {member.name}
+    </Menu.Item>
+  );
+}
+
 export function SidebarFilterMenu({
   organize,
   scope,
   onOrganizeChange,
   onScopeChange,
+  members,
+  selectedMemberIds = [],
+  onToggleMember,
   showUpdatedProjectNames = true,
   onShowUpdatedProjectNamesChange,
   showBranchNames = false,
@@ -301,6 +326,25 @@ export function SidebarFilterMenu({
   const merged = { ...defaultLabels, ...labels };
   const { open, handleOpenChange } = useControllableOpen(controlledOpen, onOpenChange);
 
+  const ownerMembers = members && members.length > 1 ? members : null;
+  const filtersByMember = scope === 'team' && selectedMemberIds.length > 0;
+  // My Tasks is "owner is you": ticking a teammate keeps you (see `toggleTaskOwnerSelection`).
+  const currentUserId = members?.find((member) => member.isCurrentUser)?.userId;
+  const ownerSelectedIds =
+    scope === 'my' ? (currentUserId ? [currentUserId] : []) : selectedMemberIds;
+  // You first — the person most often toggled sits where the submenu opens.
+  const orderedMembers = ownerMembers
+    ? [...ownerMembers].sort(
+        (a, b) => Number(b.isCurrentUser ?? false) - Number(a.isCurrentUser ?? false)
+      )
+    : null;
+  const organizeValue =
+    organize === 'workspace'
+      ? merged.organizeProject
+      : organize === 'updated'
+        ? merged.organizeUpdated
+        : merged.organizeStatus;
+
   return (
     <Menu.Root open={open} onOpenChange={handleOpenChange}>
       <Menu.Trigger
@@ -312,16 +356,20 @@ export function SidebarFilterMenu({
               size={triggerSize}
               icon
               aria-label={merged.triggerAriaLabel}
+              data-state-open={open || undefined}
+              data-filter-active={filtersByMember || undefined}
               className={triggerClassName}
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span {...stylex.props(styles.triggerGlyphWrap)}>
+                <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {filtersByMember ? (
+                  <span {...stylex.props(styles.triggerActiveDot)} aria-hidden="true" />
+                ) : null}
+              </span>
             </Button>
           )
         }
       />
-      {/* One flat menu: no separators between a handful of rows. It is wider
-          than the 200px floor so the value column of the picker rows reads at
-          a glance instead of truncating. */}
       <Menu.Content
         side={side}
         align={align}
@@ -332,7 +380,7 @@ export function SidebarFilterMenu({
           <ValueSubTrigger
             icon={menuIcon(LayoutGrid)}
             label={merged.groupLabel}
-            value={organize === 'workspace' ? merged.organizeProject : merged.organizeUpdated}
+            value={organizeValue}
           />
           <Menu.Content {...SUBMENU_PLACEMENT}>
             <PickRow
@@ -346,6 +394,12 @@ export function SidebarFilterMenu({
               label={merged.organizeUpdated}
               selected={organize === 'updated'}
               onSelect={() => onOrganizeChange?.('updated')}
+            />
+            <PickRow
+              icon={menuIcon(CircleDot)}
+              label={merged.organizeStatus}
+              selected={organize === 'status'}
+              onSelect={() => onOrganizeChange?.('status')}
             />
           </Menu.Content>
         </Menu.Submenu>
@@ -365,9 +419,20 @@ export function SidebarFilterMenu({
             <PickRow
               icon={menuIcon(Users)}
               label={merged.showAllTasks}
-              selected={scope === 'team'}
+              selected={scope === 'team' && !filtersByMember}
               onSelect={() => onScopeChange?.('team')}
             />
+            {orderedMembers
+              ? orderedMembers.map((member) => (
+                  <MemberRow
+                    key={member.userId}
+                    member={member}
+                    checked={ownerSelectedIds.includes(member.userId)}
+                    you={merged.memberYou}
+                    onToggle={onToggleMember}
+                  />
+                ))
+              : null}
           </Menu.Content>
         </Menu.Submenu>
         <ToggleRow
@@ -395,10 +460,7 @@ export function SidebarFilterMenu({
         ) : null}
         {onMarkAllRead ? (
           <Menu.Group>
-            {/* A caption row in the menu's own rhythm: one 28px slot, flush
-                with the rows beside it — extra air around it is what makes a
-                menu read as gaps rather than sections. The reference caption
-                is sentence case, so the ui uppercase treatment is dropped. */}
+            {/* One 28px row slot: air around the caption reads as gaps. */}
             <Menu.GroupLabel className="normal-case tracking-normal">
               {merged.actionsHeading}
             </Menu.GroupLabel>

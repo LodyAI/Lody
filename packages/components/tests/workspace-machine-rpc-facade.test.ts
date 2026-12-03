@@ -8,6 +8,8 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LocalMachineRpcRequest } from '@lody/shared/local-machine-rpc';
+import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
+import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
 import { createWorkspaceMachineRpcFacade } from '../src/providers/workspace-machine-rpc-facade';
 import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-file-provider';
 import { mintPreviewControlProof } from '../src/lib/preview-control-api';
@@ -26,7 +28,91 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
-  it('negotiates blob persistence while retaining writer-only encrypted diff authority', async () => {
+  it('binds protected history retries to the owner, operation and turn on either plane', async () => {
+    let version: number | undefined;
+    let failure: 'outer' | 'inner' | undefined;
+    const ids: string[] = [];
+    const entry = {
+      id: 'turn-1',
+      role: 'user',
+      userId: 'account',
+      e2eeIntent: 'test-signature',
+      inputConfig: { inputBlocks: [] },
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineProtocolCapabilities: async () =>
+        version === undefined ? {} : { e2eeRoostHistory: version },
+      getMachineRpcClient: async () => {
+        throw new Error('unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request, options) => {
+        expect(request.machineId).toBe(remoteMachineId);
+        expect(request.workspaceId).toBe(workspaceId);
+        if (failure === 'outer') return { ok: false, error: 'denied' };
+        if (request.method === 'session/history-read')
+          return {
+            ok: true,
+            result: {
+              type: 'session/history-read_response',
+              sessionId,
+              success: failure !== 'inner',
+              result: [],
+              historyRevision: 1,
+              historyCount: 0,
+            },
+          };
+        if (request.method !== 'session/history-write') throw new Error('unexpected method');
+        expect(request.params.payload.entry).toEqual(entry);
+        ids.push(options!.requestId);
+        return {
+          ok: true,
+          result: {
+            type: 'session/history-write_response',
+            sessionId,
+            operation: request.params.operation,
+            success: failure !== 'inner',
+            result: { status: 'accepted', turnId: entry.id, active: true },
+            historyRevision: 1,
+            historyCount: 1,
+            historyChange: null,
+          },
+        };
+      },
+    });
+    const read = () =>
+      facade.requestSessionHistoryRead(remoteMachineId, sessionId, { kind: 'readMetadata' });
+    const write = (operation: 'accept_input' | 'accept_input_and_dispatch') =>
+      facade.requestSessionHistoryWrite(remoteMachineId, {
+        sessionId,
+        operation,
+        payload: { entry },
+      });
+    for (version of [undefined, 0]) {
+      await expect(read()).rejects.toThrow();
+      await expect(write('accept_input')).rejects.toThrow();
+    }
+    version = 2;
+    await expect(read()).resolves.toMatchObject({ success: true, result: [] });
+    for (const operation of ['accept_input', 'accept_input', 'accept_input_and_dispatch'] as const)
+      await expect(write(operation)).resolves.toMatchObject({
+        result: { status: 'accepted', turnId: 'turn-1', active: true },
+      });
+    expect(ids[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+    for (failure of ['inner', 'outer'] as const) {
+      await expect(read()).rejects.toThrow();
+      await expect(write('accept_input')).rejects.toThrow();
+    }
+  });
+
+  it('negotiates blob persistence and read-classified encrypted diff calls', async () => {
     for (const [plane, protectedContent, supported, persist] of [
       ['local', false, true, false],
       ['cloud', false, true, true],
@@ -66,35 +152,23 @@ describe('createWorkspaceMachineRpcFacade', () => {
         scope: workspaceId,
       });
       if (protectedContent) {
-        expect(
-          await facade.requestCodeCollabOpenDiffManifest(remoteMachineId, {
-            sessionId,
-            path: 'a.ts',
-          })
-        ).toMatchObject({ status: 'error', code: 'permission_denied' });
-        expect(
-          await facade.requestCodeCollabReadBlob(remoteMachineId, {
-            sessionId,
-            key: `sha256:${'1'.repeat(64)}`,
-            offset: 0,
-            length: 100,
-          })
-        ).toMatchObject({ status: 'error', code: 'permission_denied' });
-        role = 'write';
-        expect(
-          await facade.requestCodeCollabOpenDiffManifest(
-            remoteMachineId,
-            { sessionId, path: 'a.ts' },
-            { ownerSessionId: 'parent' }
-          )
-        ).toEqual({ status: 'ok', entries: [], nextCursor: null });
-        expect(
-          await facade.requestCodeCollabReadBlob(
-            remoteMachineId,
-            { sessionId, key: `sha256:${'1'.repeat(64)}`, offset: 0, length: 100 },
-            { ownerSessionId: 'parent' }
-          )
-        ).toMatchObject({ offset: 0, length: 0, totalBytes: 0 });
+        for (const access of ['read', 'write'] as const) {
+          role = access;
+          expect(
+            await facade.requestCodeCollabOpenDiffManifest(
+              remoteMachineId,
+              { sessionId, path: 'a.ts' },
+              { ownerSessionId: 'parent' }
+            )
+          ).toEqual({ status: 'ok', entries: [], nextCursor: null });
+          expect(
+            await facade.requestCodeCollabReadBlob(
+              remoteMachineId,
+              { sessionId, key: `sha256:${'1'.repeat(64)}`, offset: 0, length: 100 },
+              { ownerSessionId: 'parent' }
+            )
+          ).toMatchObject({ offset: 0, length: 0, totalBytes: 0 });
+        }
       }
     }
   });
@@ -290,6 +364,46 @@ describe('createWorkspaceMachineRpcFacade', () => {
         },
       })
     ).toEqual({ status: 'error', code: 'unsupported_protocol' });
+  });
+
+  it('keeps file search and skill fingerprints away from daemons that cannot parse them', async () => {
+    vi.stubGlobal('window', {});
+    const sent: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({}),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestLocalProjectControl: async ({ request }: { request: { type: string } }) => {
+            sent.push(request);
+            return { ok: true, type: request.type, result: { groups: [] } };
+          },
+        }) as never,
+    });
+
+    const search = await facade.requestLocalProjectControl({
+      type: 'local-project/search-files',
+      machineId: remoteMachineId,
+      workspaceId,
+      localProjectId: 'lp-1' as never,
+      query: 'btn',
+    });
+    expect(search).toMatchObject({ ok: false, data: { reason: 'unsupported_protocol' } });
+
+    await facade.requestLocalProjectControl({
+      type: 'local-project/list-global-skills',
+      machineId: remoteMachineId,
+      workspaceId,
+      magpieGatewayUrl: 'http://127.0.0.1:3425',
+      knownFingerprint: 'fp',
+    });
+    expect(sent).toEqual([
+      { type: 'local-project/list-global-skills', machineId: remoteMachineId, workspaceId },
+    ]);
   });
 
   it('does not fall back to cloud for a local file download without IPC', async () => {
@@ -1383,6 +1497,299 @@ describe('encrypted file and preview routing', () => {
     expect(mintPreviewControlProof).not.toHaveBeenCalled();
   });
 
+  it('omits stopProcess on ordinary preview revoke and signs stopProcess: true only when explicitly requested', async () => {
+    const runtimeNonce = '00000000-0000-4000-8000-000000000009';
+    const rpcRevoke = vi.fn(async () => ({
+      type: 'session/preview-revoke_response' as const,
+      sessionId,
+      success: true,
+    }));
+    vi.mocked(mintPreviewControlProof).mockImplementation(async (intent) => ({
+      runtimeNonce: intent.runtimeNonce,
+      requestId: intent.requestId,
+      requestToken: 'tok-revoke',
+    }));
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getSessionToken: () => 'test-login-token',
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestPreviewControl: async () => ({ success: true, runtimeNonce }),
+          requestSessionPreviewRevoke: rpcRevoke,
+        }) as never,
+    });
+
+    await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {
+      reason: 'user_revoked',
+    });
+    expect(mintPreviewControlProof).toHaveBeenLastCalledWith(
+      expect.objectContaining({ operation: { action: 'revoke' } }),
+      'test-login-token'
+    );
+    expect(rpcRevoke).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ stopProcess: expect.anything() })
+    );
+
+    await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {
+      reason: 'user_revoked',
+      stopProcess: true,
+    });
+    expect(mintPreviewControlProof).toHaveBeenLastCalledWith(
+      expect.objectContaining({ operation: { action: 'revoke', stopProcess: true } }),
+      'test-login-token'
+    );
+    expect(rpcRevoke).toHaveBeenLastCalledWith(expect.objectContaining({ stopProcess: true }));
+  });
+
+  it('forks an encrypted session through the protected feature channel, never ordinary RPC', async () => {
+    const spec = {
+      sourceSessionId: sessionId,
+      sourceTurnId: 'turn-1',
+      targetSessionId: '00000000-0000-4000-8000-0000000000f2' as SessionId,
+      requestedByUserId: 'owner',
+      targetContext: { kind: 'shared' as const },
+    };
+    const requests: unknown[] = [];
+    const facade = (
+      requestEncryptedFeature?: (request: never) => Promise<never>,
+      capabilities: Record<string, number> = {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeSessionFork: 1,
+      }
+    ) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent: true,
+        getMachineProtocolCapabilities: async () => capabilities,
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () => {
+          throw new Error('e2ee_rpc_unavailable');
+        },
+        ...(requestEncryptedFeature ? { requestEncryptedFeature } : {}),
+      });
+    const forked = await facade(async (request) => {
+      requests.push(request);
+      return {
+        ok: true,
+        result: {
+          type: 'session/fork_response',
+          sourceSessionId: spec.sourceSessionId,
+          targetSessionId: spec.targetSessionId,
+          success: true,
+          disposition: 'completed',
+          partial: false,
+          warnings: [],
+        },
+      } as never;
+    }).requestSessionFork(remoteMachineId, spec);
+    expect(forked).toMatchObject({ success: true, targetSessionId: spec.targetSessionId });
+    expect(requests).toEqual([
+      {
+        machineId: remoteMachineId,
+        workspaceId,
+        method: 'session/fork',
+        params: spec,
+        timeoutMs: 120_000,
+      },
+    ]);
+    expect(isE2eeFeatureMethod('session/fork')).toBe(true);
+
+    // The machine's sharing refusal is an access answer, not a transport error to retry.
+    expect(
+      await facade(
+        async () =>
+          ({
+            ok: false,
+            code: 'e2ee_machine_not_shared',
+            error: 'This machine or one of its projects is not shared with you.',
+          }) as never
+      ).requestSessionFork(remoteMachineId, spec)
+    ).toMatchObject({
+      success: false,
+      error: {
+        code: 'MACHINE_ACCESS_DENIED',
+        message: 'This machine or one of its projects is not shared with you.',
+      },
+    });
+    const rejected = await facade(
+      async () => ({ ok: false, error: 'Fork access verification denied.' }) as never
+    ).requestSessionFork(remoteMachineId, spec);
+    expect(rejected).toMatchObject({
+      success: false,
+      error: { message: 'Fork access verification denied.' },
+    });
+    expect(await facade().requestSessionFork(remoteMachineId, spec)).toMatchObject({
+      success: false,
+      error: { message: 'e2ee_feature_unavailable' },
+    });
+    // An older machine drops the unknown method without replying: refuse at once, unsigned.
+    const unsigned: unknown[] = [];
+    expect(
+      await facade(async (request) => {
+        unsigned.push(request);
+        return { ok: true } as never;
+      }, CURRENT_MACHINE_PROTOCOL_CAPABILITIES).requestSessionFork(remoteMachineId, spec)
+    ).toMatchObject({ success: false, error: { code: 'FORK_UNAVAILABLE' } });
+    expect(unsigned).toEqual([]);
+  });
+
+  it('refuses an encrypted steer before sending when no encrypted channel exists', async () => {
+    const steer = {
+      sessionId,
+      expectedTurnId: 'assistant-1',
+      userTurnId: 'user-2',
+      userId: 'owner',
+      timestamp: '2026-11-13T00:00:00.000Z',
+      inputConfig: { prompt: 'SYNTHETIC_STEER' } as never,
+    };
+    const sent: unknown[] = [];
+    const facade = (capabilities: Record<string, number>, feature: boolean) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent: true,
+        getMachineProtocolCapabilities: async () => capabilities,
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestSessionSteer: async (args: unknown) => {
+              sent.push(args);
+              return {
+                type: 'session/steer_response',
+                sessionId,
+                userTurnId: 'user-2',
+                applied: true,
+                disposition: 'applied',
+              };
+            },
+          }) as never,
+        ...(feature ? { requestEncryptedFeature: async () => ({ ok: false, error: 'x' }) } : {}),
+      });
+    expect(
+      await facade(
+        { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRemoteControl: 1 },
+        false
+      ).requestSessionSteer(remoteMachineId, steer)
+    ).toMatchObject({ applied: false, disposition: 'unsupported' });
+    expect(sent).toEqual([]);
+    expect(
+      await facade(
+        { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRemoteControl: 1 },
+        true
+      ).requestSessionSteer(remoteMachineId, steer)
+    ).toMatchObject({ applied: true });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('offers remote encrypted edit and resend only to an updated machine owner', () => {
+    const machine = {
+      ownerUserId: 'owner-account',
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeSessionEditAndResend: 1,
+      },
+    };
+    const available = (
+      overrides: Partial<Parameters<typeof encryptedRemoteEditAndResendAvailable>[0]>
+    ) =>
+      encryptedRemoteEditAndResendAvailable({
+        contentMode: 'e2ee',
+        accountId: 'owner-account',
+        machine,
+        ...overrides,
+      });
+    expect(available({})).toBe(true);
+    // A member's edit would be signed by the machine and could run only as its owner.
+    expect(available({ accountId: 'member-account' })).toBe(false);
+    // An older machine drops the method without answering.
+    expect(
+      available({
+        machine: { ...machine, protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+      })
+    ).toBe(false);
+    expect(available({ machine: undefined })).toBe(false);
+    expect(available({ accountId: null })).toBe(false);
+    // Ordinary workspaces keep their existing RPC gate.
+    expect(available({ contentMode: 'plaintext' })).toBe(false);
+  });
+
+  it('edits and resends an encrypted message through the protected feature channel, never ordinary RPC', async () => {
+    const spec = {
+      sessionId,
+      expectedUserTurnId: 'user-2',
+      replacementUserTurnId: 'user-3',
+      requestedByUserId: 'owner',
+      timestamp: '2026-11-13T00:00:00.000Z',
+      inputConfig: { prompt: 'edited' },
+    };
+    const requests: unknown[] = [];
+    const facade = (
+      requestEncryptedFeature?: (request: never) => Promise<never>,
+      capabilities: Record<string, number> = {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeSessionEditAndResend: 1,
+      }
+    ) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent: true,
+        getMachineProtocolCapabilities: async () => capabilities,
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () => {
+          throw new Error('e2ee_rpc_unavailable');
+        },
+        ...(requestEncryptedFeature ? { requestEncryptedFeature } : {}),
+      });
+    const resent = await facade(async (request) => {
+      requests.push(request);
+      return {
+        ok: true,
+        result: {
+          type: 'session/edit-and-resend_response',
+          sessionId,
+          replacementUserTurnId: spec.replacementUserTurnId,
+          success: true,
+        },
+      } as never;
+    }).requestSessionEditAndResend(remoteMachineId, spec);
+    expect(resent).toMatchObject({ success: true });
+    expect(requests).toEqual([
+      {
+        machineId: remoteMachineId,
+        workspaceId,
+        method: 'session/edit-and-resend',
+        params: spec,
+        timeoutMs: 120_000,
+      },
+    ]);
+    expect(isE2eeFeatureMethod('session/edit-and-resend')).toBe(true);
+    expect(await facade().requestSessionEditAndResend(remoteMachineId, spec)).toMatchObject({
+      success: false,
+      error: { message: 'e2ee_feature_unavailable' },
+    });
+    const unsigned: unknown[] = [];
+    expect(
+      await facade(async (request) => {
+        unsigned.push(request);
+        return { ok: true } as never;
+      }, CURRENT_MACHINE_PROTOCOL_CAPABILITIES).requestSessionEditAndResend(remoteMachineId, spec)
+    ).toMatchObject({ success: false });
+    expect(unsigned).toEqual([]);
+  });
+
   it.each(['create', 'status', 'revoke'] as const)(
     'never falls back to ordinary preview proof without a protected host: %s',
     async (operation) => {
@@ -1727,7 +2134,7 @@ describe('encrypted remote files from a browser or mobile device', () => {
       code: 'permission_denied',
       retryable: false,
       message:
-        'Guests have read-only file access: saving, comparing changes, loading folders and change history are unavailable.',
+        "Guests can view a shared session's changes read-only, but cannot save, load folders or open change history.",
     };
     expect(save).toEqual(denied);
     expect(
@@ -1782,6 +2189,237 @@ describe('encrypted remote files from a browser or mobile device', () => {
       code: 'permission_denied',
       retryable: false,
       message: unavailable.message,
+    });
+  });
+});
+
+it.each(['ios-simulator', 'android-emulator'] as const)(
+  'routes encrypted remote %s previews without ordinary RPC or preview proof',
+  async (platform) => {
+    const requests: unknown[] = [];
+    let access: 'write' | 'read' = 'write';
+    let outcome: unknown = {
+      type: `${platform}/control_response`,
+      sessionId,
+      success: true,
+      preview: {
+        operationId: 'operation',
+        ...(platform === 'ios-simulator'
+          ? { udid: '00000000-0000-4000-8000-000000000001' }
+          : { id: 'Pixel_A' }),
+        phase: 'ready',
+        transport: 'remote',
+        viewerUrl: 'https://preview.example.test/viewer#synthetic',
+      },
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      protectedCodeCollabRole: () => access,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('ordinary RPC must stay closed');
+      },
+      requestEncryptedFeature: async (request) => {
+        requests.push(request);
+        return { ok: true, result: outcome } as never;
+      },
+    });
+    const control =
+      platform === 'ios-simulator'
+        ? facade.requestIosSimulatorControl
+        : facade.requestAndroidEmulatorControl;
+    const args = {
+      machineId: remoteMachineId,
+      sessionId,
+      requestedByUserId: 'owner',
+      command: { action: 'status' as const },
+    };
+    expect(await control(args)).toMatchObject({
+      success: true,
+      preview: { transport: 'remote', viewerUrl: 'https://preview.example.test/viewer#synthetic' },
+    });
+    expect(requests).toEqual([
+      {
+        workspaceId,
+        machineId: remoteMachineId,
+        method: `${platform}/control`,
+        params: { sessionId, requestedByUserId: 'owner', command: args.command },
+        timeoutMs: 15000,
+      },
+    ]);
+    expect(mintPreviewControlProof).not.toHaveBeenCalled();
+    access = 'read';
+    expect(await control(args)).toMatchObject({ success: false });
+    expect(requests).toHaveLength(1);
+    access = 'write';
+    outcome = { type: `${platform}/control_response`, sessionId: 'other-session', success: true };
+    expect(await control(args)).toMatchObject({ success: false });
+    outcome = {
+      type: `${platform}/control_response`,
+      sessionId,
+      success: true,
+      preview: { viewerUrl: 'invalid' },
+    };
+    expect(await control(args)).toMatchObject({ success: false });
+  }
+);
+
+describe('requestSessionLiveStatus', () => {
+  it('routes over local IPC on the local plane', async () => {
+    const invoke = vi.fn(async (channel: string, request: unknown) => {
+      expect(channel).toBe('machineRpc.send');
+      return {
+        ok: true as const,
+        result: {
+          type: 'session/live-status_response' as const,
+          machineId: localMachineId,
+          sessionId,
+          success: true as const,
+          state: 'running' as const,
+          observedAtMs: 1_700_000_000_000,
+        },
+        request,
+      };
+    });
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: { invoke },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('unexpected cloud RPC on local plane');
+      },
+    });
+    const result = await facade.requestSessionLiveStatus(localMachineId, sessionId, {
+      timeoutMs: 2_500,
+    });
+    expect(result).toEqual({
+      type: 'session/live-status_response',
+      machineId: localMachineId,
+      sessionId,
+      success: true,
+      state: 'running',
+      observedAtMs: 1_700_000_000_000,
+    });
+    expect(invoke).toHaveBeenCalledWith('machineRpc.send', {
+      machineId: localMachineId,
+      workspaceId,
+      method: 'session/live-status',
+      params: { sessionId },
+      timeoutMs: 2_500,
+    });
+  });
+
+  it('uses encrypted feature RPC for protected remote machines and never falls back to plaintext', async () => {
+    const requests: LocalMachineRpcRequest[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext RPC forbidden in encrypted workspaces');
+      },
+      requestEncryptedFeature: async (request) => {
+        requests.push(request);
+        return {
+          ok: true,
+          result: {
+            type: 'session/live-status_response',
+            machineId: remoteMachineId,
+            sessionId,
+            success: true,
+            state: 'waiting',
+            observedAtMs: 1_700_000_000_100,
+          },
+        } as never;
+      },
+    });
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: true,
+      state: 'waiting',
+    });
+    expect(requests).toEqual([
+      {
+        machineId: remoteMachineId,
+        workspaceId,
+        method: 'session/live-status',
+        params: { sessionId },
+        timeoutMs: 5_000,
+      },
+    ]);
+
+    const closedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext RPC forbidden in encrypted workspaces');
+      },
+    });
+    expect(await closedFacade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+    });
+  });
+
+  it('uses cloud RPC for plaintext remote machines and converts timeout or failure to unknown', async () => {
+    let reply: unknown = {
+      type: 'session/live-status_response',
+      machineId: remoteMachineId,
+      sessionId,
+      success: true,
+      state: 'unknown',
+      observedAtMs: 1_700_000_000_200,
+      reason: 'No active session presence or pending daemon work was observed.',
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () =>
+        ({
+          requestSessionLiveStatus: async () => {
+            if (reply instanceof Error) throw reply;
+            return reply;
+          },
+        }) as never,
+    });
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: true,
+      state: 'unknown',
+    });
+    reply = null;
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+    });
+    reply = new Error('transport offline');
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+      error: 'transport offline',
     });
   });
 });

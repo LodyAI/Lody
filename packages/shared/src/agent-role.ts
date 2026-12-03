@@ -1,7 +1,16 @@
 import { MemoryBindingSchema, type MemoryBinding } from './memory-provider';
 import type { AgentConfigId, AgentRoleId, MachineId } from './ids';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
-import { summarizeAgentRunConfigCapabilities } from './acp-run-config';
+import { isBuiltinEffortConfigId } from './acp-model-capabilities';
+import { resolveAcpConfigOptionsForModel } from './acp-model-config-options';
+import {
+  ACP_REASONING_EFFORT_CONFIG_ID,
+  getAcpModelEffortChoices,
+  getAcpModelSpeedTiers,
+  isAcpFastModeConfigId,
+  isAcpThoughtLevelConfigOption,
+  summarizeAgentRunConfigCapabilities,
+} from './acp-run-config';
 import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   type AcpCapabilityCacheEntry,
@@ -106,10 +115,6 @@ const isFiniteNumber = (value: unknown): value is number =>
 export const isAgentRoleVisibility = (value: unknown): value is AgentRoleVisibility =>
   value === 'private' || value === 'workspace';
 
-// ---------------------------------------------------------------------------
-// Name, emoji, and the mention token derived from them
-// ---------------------------------------------------------------------------
-
 /** Long enough to stay readable inline, short enough not to dominate a prompt. */
 export const AGENT_ROLE_MENTION_SLUG_MAX_LENGTH = 40;
 export const AGENT_ROLE_NAME_MAX_LENGTH = 60;
@@ -137,6 +142,25 @@ export const AGENT_ROLE_EMOJI_MAX_LENGTH = 8;
  */
 export const getAgentRoleMentionSlug = (role: Pick<AgentRole, 'name'>): string =>
   normalizeAgentRoleMentionSlug(role.name);
+
+/**
+ * The `@` token for one target of a Role.
+ *
+ * A single-target Role is mentioned by its name. On several machines each
+ * target is its own mention — the alias, or the name and machine — so the
+ * token names where the work runs. Settings shows this exact token beside each
+ * machine, and the composer completes it, so the two can never disagree.
+ */
+export const getAgentRoleTargetMentionSlug = (input: {
+  roleName: string;
+  alias?: string;
+  machineName: string;
+  multiTarget: boolean;
+}): string =>
+  input.multiTarget
+    ? normalizeAgentRoleMentionSlug(input.alias || `${input.roleName} ${input.machineName}`) ||
+      normalizeAgentRoleMentionSlug(input.roleName)
+    : normalizeAgentRoleMentionSlug(input.roleName);
 
 /**
  * Normalize a name into a token the composer can carry.
@@ -184,10 +208,6 @@ export const normalizeAgentRoleEmoji = (value: unknown): string | undefined => {
   const capped = Array.from(stripped).slice(0, AGENT_ROLE_EMOJI_MAX_LENGTH).join('');
   return capped || undefined;
 };
-
-// ---------------------------------------------------------------------------
-// Run config
-// ---------------------------------------------------------------------------
 
 /**
  * Option keys a Role may never persist.
@@ -245,6 +265,64 @@ export const normalizeAgentRoleRunConfig = (value: unknown): AgentRoleRunConfig 
 };
 
 /**
+ * Reconciles a Role's `runConfig` against a runtime capability schema.
+ *
+ * Only removes non-permission option keys that the target model's schema
+ * provably does not offer (either from its own observed/snapshot option list or
+ * from per-model control declarations). Values of advertised fields, model pins,
+ * and permission/approval/sandbox pins remain untouched.
+ */
+export const reconcileAgentRoleRunConfig = (
+  runConfig: AgentRoleRunConfig,
+  capability: AcpCapabilityCacheEntry
+): AgentRoleRunConfig => {
+  if (capability.provenance !== 'runtime' || !capability.configOptions) return runConfig;
+  const resolved = resolveAcpConfigOptionsForModel(
+    capability.configOptions,
+    capability.observedModelConfigOptions,
+    runConfig.modelId
+  );
+  const effectiveOptions = resolved.configOptions ?? capability.configOptions;
+  const advertised = new Set(effectiveOptions.map((option) => option.id));
+  const modelSchemaKnown = resolved.source !== 'borrowed';
+  const targetEfforts = getAcpModelEffortChoices(capability, runConfig.modelId);
+  const targetSpeedTiers = getAcpModelSpeedTiers(capability, runConfig.modelId);
+  const snapshotEffortOptionIds = new Set(
+    capability.configOptions.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
+  );
+  const values = { ...runConfig.configOptionValues };
+  let changed = false;
+  const hasPlan = effectiveOptions.some(
+    (option) => option.id === 'plan_mode' && option.type === 'boolean'
+  );
+  if (hasPlan && values.plan_mode === undefined) {
+    const legacy = !advertised.has('collaboration_mode') ? values.collaboration_mode : undefined;
+    if (legacy === 'plan' || legacy === 'default') values.plan_mode = legacy === 'plan';
+    else if (!advertised.has('interaction_mode') && values.interaction_mode === 'plan') {
+      values.plan_mode = true;
+    }
+  }
+  for (const key of Object.keys(values)) {
+    if (/(permission|approval|sandbox)/i.test(key) || key === 'mode') continue;
+    const isEffortKey =
+      snapshotEffortOptionIds.has(key) ||
+      key === ACP_REASONING_EFFORT_CONFIG_ID ||
+      isBuiltinEffortConfigId(key);
+    const provablyUnsupportedModelControl =
+      (isEffortKey && targetEfforts?.length === 0) ||
+      (isAcpFastModeConfigId(key) && targetSpeedTiers?.length === 0);
+    if (advertised.has(key) && !provablyUnsupportedModelControl) continue;
+    const retiredPlanField =
+      hasPlan && (key === 'collaboration_mode' || key === 'interaction_mode');
+    if (!modelSchemaKnown && !retiredPlanField && !provablyUnsupportedModelControl) continue;
+    delete values[key];
+    changed = true;
+  }
+  if (!changed) return runConfig;
+  return { ...runConfig, configOptionValues: values };
+};
+
+/**
  * Stable serialization of a run config, so two configs that differ only in the
  * order their option keys were authored in do not read as an edit — which would
  * bump `revision` even though the effective Role configuration is unchanged.
@@ -264,10 +342,6 @@ const serializeRunConfig = (value: AgentRoleRunConfig): string => {
 
 const runConfigsEqual = (left: AgentRoleRunConfig, right: AgentRoleRunConfig): boolean =>
   serializeRunConfig(left) === serializeRunConfig(right);
-
-// ---------------------------------------------------------------------------
-// Role validation
-// ---------------------------------------------------------------------------
 
 const isStoredRunConfig = (value: unknown): boolean =>
   value === undefined ||
@@ -544,10 +618,6 @@ export const isAgentRoleContentEqual = (left: AgentRole, right: AgentRole): bool
   );
 };
 
-// ---------------------------------------------------------------------------
-// Visibility and ownership
-// ---------------------------------------------------------------------------
-
 /**
  * The authoritative trusted-UI discovery rule for Settings and the mention menu.
  */
@@ -562,10 +632,6 @@ export const listAccessibleAgentRoles = (
   roles: readonly AgentRole[],
   userId: string | null | undefined
 ): AgentRole[] => roles.filter((role) => canReadAgentRole(role, userId));
-
-// ---------------------------------------------------------------------------
-// Availability
-// ---------------------------------------------------------------------------
 
 export type AgentRoleUnavailableReason =
   | 'memory_unsupported'

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
+import { buildChatLandingDraftKey } from '../src/atoms/chat-landing-draft';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
@@ -7,6 +9,7 @@ import { createStaticStore, type PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import {
   getSessionRoomId,
+  type RoostHistorySyncState,
   type SessionHistory,
   type SessionId,
   type WorkspaceId,
@@ -17,10 +20,29 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/w
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view/create-conversation-view-from-history';
-import { SessionHistoryReader } from '../src/components/sessions/session-history-reader';
+import {
+  SessionHistoryReader,
+  SessionHistoryView,
+} from '../src/components/sessions/session-history-reader';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
+vi.mock('../src/hooks/use-workspace-members', () => ({
+  useWorkspaceMembers: () => ({ members: [], isMultiMember: false }),
+}));
+vi.mock('../src/hooks/use-session-sharing', () => ({
+  useSessionSharing: () => ({
+    resolve: () => ({
+      visibility: 'team',
+      access: 'read',
+      canManage: false,
+      machineId: 'unshared-owner-machine',
+      localProjectId: null,
+      machineName: null,
+      projectName: null,
+    }),
+  }),
+}));
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: async () => {} }) }));
 // The browser story exercises the real windowed renderer; these tests exercise the
 // connected reader and real C1 export gate without a jsdom virtual viewport.
@@ -28,6 +50,9 @@ vi.mock('../src/components/ai-gui', () => ({
   default: ({ sessionId }: { sessionId: string }) => <div data-history-stream={sessionId} />,
 }));
 vi.mock('../src/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('../src/hooks/use-machine-online-status', () => ({
+  useMachineOnlineStatus: () => machineStatus,
+}));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const sessionId = 'owner-history' as SessionId;
@@ -56,6 +81,8 @@ const writes: string[] = [];
 let machineOperations = 0;
 let activeReaders = 0;
 let documentAcquisitions = 0;
+let machineStatus: 'unknown' | 'offline';
+let historySync: RoostHistorySyncState | undefined;
 let syncState: 'syncing' | 'synced' = 'synced';
 const syncListeners = new Set<(state: typeof syncState) => void>();
 const platform: PlatformProvider = {
@@ -71,6 +98,8 @@ beforeEach(async () => {
   machineOperations = 0;
   activeReaders = 0;
   documentAcquisitions = 0;
+  machineStatus = 'unknown';
+  historySync = undefined;
   syncState = 'synced';
   syncListeners.clear();
   view = createConversationViewFromHistory({
@@ -80,12 +109,14 @@ beforeEach(async () => {
   });
   const state = { session: { id: sessionId }, mq: [] };
   const sessionStore = {
+    sessionId,
     doc: {},
     get history() {
       return view;
     },
     getState: () => state,
     getSyncState: () => syncState,
+    getHistorySync: () => historySync,
     subscribe: () => () => {},
     subscribeSyncState: (listener: (next: typeof syncState) => void) => {
       syncListeners.add(listener);
@@ -204,10 +235,40 @@ async function selectCopy() {
   );
 }
 
+it.each([true, false])(
+  'opens published read-only Roost history with an offline owner (publication hint: %s)',
+  async (hint) => {
+    const runtime = store.get(runtimeAtom)!;
+    const admission = store.get(workspaceContentModeAtom)!;
+    store.set(runtimeAtom, { ...runtime, contentMode: 'plaintext', cloudStreamsEnabled: true });
+    store.set(workspaceContentModeAtom, {
+      ...admission,
+      descriptor: { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    const metadata = store.get(sessionMetaCacheAtom);
+    const roomId = getSessionRoomId(sessionId);
+    store.set(sessionMetaCacheAtom, {
+      ...metadata,
+      [roomId]: {
+        ...metadata[roomId]!,
+        historyBackend: 'roost',
+        ...(hint && { roostCloudGeneration: 'root', roostCloudAuthor: 'A'.repeat(43) }),
+      },
+    });
+    machineStatus = 'offline';
+    historySync = { source: 'streams', phase: 'ready', newerVersionPending: true };
+    await render();
+
+    expect(container.querySelector('[data-history-stream]')).toBeTruthy();
+    expect(container.textContent).not.toContain('History from');
+    expect(container.textContent).toContain('Showing the previous version');
+  }
+);
+
 it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
   await render();
   expect(container.textContent).toContain('Prior conversation');
-  expect(container.querySelector('[role="status"]')?.textContent).toContain('Read-only history');
+  expect(container.querySelector('[role="status"]')?.textContent).toBe('Read-only');
   expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
   expect(
     container
@@ -290,7 +351,7 @@ it('does not announce an empty cold replica as ready before its first remote syn
   expect(machineOperations).toBe(0);
 });
 
-it('never opens a machine-owned history backend on an unavailable target', async () => {
+it('opens a read-only machine-owned history backend without exposing write controls', async () => {
   const cached = store.get(sessionMetaCacheAtom);
   store.set(sessionMetaCacheAtom, {
     [getSessionRoomId(sessionId)]: {
@@ -299,10 +360,96 @@ it('never opens a machine-owned history backend on an unavailable target', async
     },
   });
   await render();
-  expect(container.textContent).toContain('This history format requires machine access');
-  expect(container.querySelector('[data-window-session-ready]')).toBeNull();
+  expect(container.querySelector('[data-window-session-ready]')).not.toBeNull();
   expect(container.querySelector('textarea, [contenteditable="true"]')).toBeNull();
-  expect(documentAcquisitions).toBe(0);
+  expect(documentAcquisitions).toBe(1);
   expect(machineOperations).toBe(0);
   expect(writes).toEqual([]);
 });
+
+it.each([false, true])(
+  'references a read-shared session while preserving the draft; machine moved=%s',
+  async (moved) => {
+    const runtime = store.get(runtimeAtom)!;
+    let machineId = 'unshared-owner-machine';
+    const grant = { machineId, canManage: false, readSharedSessionIds: [sessionId] };
+    const meta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+    Object.assign(runtime, {
+      repo: { getDocMeta: async () => ({ meta: { ...meta, machineId } }) },
+    });
+    platform.sessionAccess = {
+      list: async () => [grant],
+      read: async () => {
+        if (moved) machineId = 'different-machine';
+        return grant;
+      },
+      set: async () => {
+        throw new Error('not-owner');
+      },
+      subscribe: () => () => {},
+    };
+    const draftAtom = chatLandingSessionStateAtomFamily(
+      buildChatLandingDraftKey('member', 'encrypted-team')
+    );
+    store.set(draftAtom, { ...store.get(draftAtom), prompt: 'Keep my draft', mentionRanges: [] });
+    try {
+      await render();
+      await act(async () =>
+        [...container.querySelectorAll('button')]
+          .find((button) => button.textContent === 'Reference in a new session')!
+          .click()
+      );
+      const draft = store.get(draftAtom);
+      if (moved) expect(draft.prompt).toBe('Keep my draft');
+      else {
+        expect(draft.prompt).toMatch(/^Keep my draft @/);
+        expect(draft.mentionRanges).toEqual([
+          expect.objectContaining({ value: sessionId, kind: 'session' }),
+        ]);
+      }
+      expect(machineOperations).toBe(0);
+    } finally {
+      delete platform.sessionAccess;
+    }
+  }
+);
+
+it.each([false, true])(
+  'shows the current pin action and machine in the read-only footer; pinned=%s',
+  async (pinned) => {
+    let toggled = false;
+    await act(async () =>
+      root.render(
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <SessionHistoryView
+              sessionId={sessionId}
+              title="Prior conversation"
+              history={view}
+              ready
+              machineName="Studio Mac"
+              pinned={pinned}
+              onTogglePin={() => {
+                toggled = true;
+              }}
+            />
+          </Provider>
+        </PlatformContext.Provider>
+      )
+    );
+    expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
+      'Read-only · Runs on Studio Mac'
+    );
+    expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
+    expect(container.querySelector('footer button')).toBeNull();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click()
+    );
+    const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === (pinned ? 'Unpin Session' : 'Pin Session')
+    );
+    expect(action).toBeDefined();
+    await act(async () => action!.click());
+    expect(toggled).toBe(true);
+  }
+);

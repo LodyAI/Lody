@@ -9,7 +9,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk';
 import { Loro } from 'loro-crdt';
 import { createLoroSessionData } from '@lody/shared/session-data';
 
-import { MessageHandler } from '../src/lib/message-handler';
+import { MessageHandler, normalizeSessionFileSourcePath } from '../src/lib/message-handler';
 import {
   ATTACHMENTS_DIR_RELATIVE,
   buildAttachmentFileName,
@@ -207,6 +207,63 @@ describe('MessageHandler session file ACP prompt blocks', () => {
     }
   });
 
+  it('falls back to the relay download when a local blob was backfilled away', async () => {
+    const fileBytes = new TextEncoder().encode('{"backfilled":true}\n');
+    const fileBlock = {
+      type: 'file',
+      fileId: 'file-backfill1',
+      fileName: 'report.json',
+      mimeType: 'application/json',
+      sizeBytes: fileBytes.byteLength,
+      sha256: sha256Hex(fileBytes),
+      textPreview: true,
+      transport: 'local',
+      machineId: 'machine-1',
+      uploadedAt: 123,
+    } satisfies Extract<SessionInputBlock, { type: 'file' }>;
+
+    const dataDir = path.join(tmpDir, 'lody-data');
+    fs.mkdirSync(path.join(dataDir, 'session-files', workspaceId, sessionId), {
+      recursive: true,
+    });
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+
+    const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
+    (handler as unknown as { cloudPort: unknown }).cloudPort = createTestCloudPort({
+      attachmentUpload: { serverBaseUrl: 'https://relay.test' },
+    });
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(fileBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const promptBlocks = await handler.buildAcpPromptBlocks({
+        workspaceId,
+        sessionId,
+        inputBlocks: [{ type: 'text', text: 'read it' }, fileBlock],
+      });
+
+      expect(fetchMock).toHaveBeenCalled();
+      const attachmentName = buildAttachmentFileName(fileBlock.fileId, fileBlock.fileName);
+      const attachmentPath = path.join(tmpDir, ATTACHMENTS_DIR_RELATIVE, attachmentName);
+      expect(fs.readFileSync(attachmentPath)).toEqual(Buffer.from(fileBytes));
+      expect(promptBlocks).toContainEqual(
+        expect.objectContaining({
+          type: 'resource_link',
+          uri: pathToFileURL(attachmentPath).href,
+          name: 'report.json',
+        })
+      );
+    } finally {
+      await handler.cleanup();
+    }
+  });
+
   describe('sender provenance', () => {
     const agentAuthor = {
       v: 1,
@@ -258,6 +315,64 @@ describe('MessageHandler session file ACP prompt blocks', () => {
           turn: { role: 'user', author: { v: 1, kind: 'human', userId: 'user-1' } },
         }))
       ).toEqual([{ type: 'text', text: 'Only report P0/P1.' }]);
+    });
+
+    it('labels a human input only when the speaker changes', async () => {
+      const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
+      const turns: Record<string, unknown> = {
+        t1: { v: 1, kind: 'human', userId: 'user-1', name: 'Owner Olivia' },
+        t2: { v: 1, kind: 'human', userId: 'member-2', name: 'Alice\nChen' },
+        t3: { v: 1, kind: 'human', userId: 'member-2', name: 'Alice Chen' },
+        t4: agentAuthor,
+        t5: { v: 1, kind: 'human', userId: 'user-1', name: 'Owner Olivia' },
+      };
+      const internals = handler as unknown as {
+        workspaceDocument: { repo: { getDocMeta: unknown }; getOrCreateSessionDoc: unknown };
+      };
+      internals.workspaceDocument.getOrCreateSessionDoc = vi.fn(async () => ({}));
+      internals.workspaceDocument.repo.getDocMeta = vi.fn(async () => ({ meta: {} }));
+      vi.spyOn(
+        handler as unknown as { getSessionBackend: () => Promise<unknown> },
+        'getSessionBackend'
+      ).mockResolvedValue({
+        history: {
+          readTurn: async (id: string) => ({
+            state: 'ready',
+            turn: { role: 'user', author: turns[id] },
+          }),
+        },
+      });
+      const text = async (userTurnId: string) => {
+        const [block] = await handler.buildAcpPromptBlocks({
+          workspaceId,
+          sessionId,
+          userTurnId,
+          inputBlocks: [{ type: 'text', text: 'go' }],
+        });
+        return block?.type === 'text' ? block.text : undefined;
+      };
+
+      expect(await text('t1')).toBe('go');
+      expect(await text('t2')).toBe('[Lody] This message is from Alice Chen.\n\ngo');
+      expect(await text('t2')).toBe('[Lody] This message is from Alice Chen.\n\ngo');
+      expect(await text('t3')).toBe('go');
+      expect(await text('t4')).toContain('sent by another agent');
+      expect(await text('t5')).toBe('[Lody] This message is from Owner Olivia.\n\ngo');
+      await handler.cleanup();
+    });
+
+    it('labels a first input from someone other than the machine owner', async () => {
+      expect(
+        await build(async () => ({
+          state: 'ready',
+          turn: { role: 'user', author: { v: 1, kind: 'human', userId: 'member-2' } },
+        }))
+      ).toEqual([
+        {
+          type: 'text',
+          text: '[Lody] This message is from another workspace member.\n\nOnly report P0/P1.',
+        },
+      ]);
     });
 
     it('still delivers the input when its author cannot be read', async () => {
@@ -414,5 +529,25 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       // A retried withdrawal or replace finds it already withdrawn.
       expect(await run('own-canceled')).toMatchObject({ outcome: 'already_withdrawn' });
     });
+  });
+});
+
+describe('normalizeSessionFileSourcePath', () => {
+  it('persists Windows workspace-relative paths with canonical separators', () => {
+    expect(normalizeSessionFileSourcePath('artifacts\\nested\\result.html', path.win32.sep)).toBe(
+      'artifacts/nested/result.html'
+    );
+  });
+
+  it('leaves canonical workspace-relative paths unchanged', () => {
+    expect(normalizeSessionFileSourcePath('artifacts/result.html', path.posix.sep)).toBe(
+      'artifacts/result.html'
+    );
+  });
+
+  it('preserves a literal backslash in a POSIX file name', () => {
+    expect(normalizeSessionFileSourcePath('artifacts/result\\draft.html', path.posix.sep)).toBe(
+      'artifacts/result\\draft.html'
+    );
   });
 });

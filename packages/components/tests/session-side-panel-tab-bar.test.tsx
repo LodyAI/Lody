@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-
-// @vitest-environment jsdom
 import { act, createElement, useState } from 'react';
 import { frame, visualElementStore } from 'framer-motion';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -108,6 +106,11 @@ describe('getSidePanelTabSelection', () => {
       activeSidebarTabId: null,
       activeSideSessionId: null,
       activeViewerTabId: 'file:README.md',
+    });
+    expect(getSidePanelTabSelection('attachment:sess-1:file-1')).toEqual({
+      activeSidebarTabId: null,
+      activeSideSessionId: null,
+      activeViewerTabId: 'attachment:sess-1:file-1',
     });
     expect(getSidePanelTabSelection('files')).toEqual({
       activeSidebarTabId: 'files',

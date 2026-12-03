@@ -1,4 +1,5 @@
-import { getSessionGroupTitle, resolveSessionPrimaryPullRequest } from '@lody/shared';
+import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
+import { hasFailedLatestTurn, resolveSessionPrimaryPullRequest } from '@lody/shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import type {
   LocalProjectHistoryProvider,
@@ -41,6 +42,8 @@ export type WorkspaceMember = {
 
 export type BuildSessionListRowsOptions = {
   scope: SessionListScope;
+  /** Team scope only: the owners whose tasks to list; omitted or `null` lists every owner. */
+  ownerIds?: ReadonlySet<string> | null;
   currentUserId: string | null | undefined;
   defaultTitle: string;
   /** Set of online machine IDs - sessions with machines not in this set are considered offline */
@@ -189,6 +192,8 @@ export type EffectiveSessionActivitySummary = {
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
+  /** The latest turn of the session or one of its child Tabs ended in failure. */
+  hasFailedTurn: boolean;
   latestMessageAt: number;
 };
 
@@ -204,6 +209,7 @@ export function getEffectiveSessionActivitySummary(
   let isWorking = liveStatus != null;
   let isWaitingPermission = liveStatus?.type === 'requestPermission';
   let hasUnreadMessages = sessionHasUnreadMessages(session);
+  let hasFailedTurn = hasFailedLatestTurn(session);
   let latestMessageAt =
     parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
 
@@ -220,6 +226,9 @@ export function getEffectiveSessionActivitySummary(
       if (!hasUnreadMessages && sessionHasUnreadMessages(child)) {
         hasUnreadMessages = true;
       }
+      if (!hasFailedTurn && hasFailedLatestTurn(child)) {
+        hasFailedTurn = true;
+      }
       const childMs = parseTimestamp(child.lastMessageAt) ?? parseTimestamp(child.createdAt) ?? 0;
       if (childMs > latestMessageAt) {
         latestMessageAt = childMs;
@@ -231,6 +240,7 @@ export function getEffectiveSessionActivitySummary(
     isWorking,
     isWaitingPermission,
     hasUnreadMessages,
+    hasFailedTurn,
     latestMessageAt,
   };
 }
@@ -284,7 +294,7 @@ export function mapSessionMetaToSessionListRow(
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
 ): SessionListRow {
-  const title = getSessionGroupTitle(session) || defaultTitle;
+  const title = normalizeString(session.title) || defaultTitle;
   // Align with the info bar (`getSessionGitHubState`): the GitHub repo identity
   // lives on `session.project` for current writes; the legacy top-level
   // `repoFullName` is only a fallback. Reading just the legacy field
@@ -342,6 +352,8 @@ export function mapSessionMetaToSessionListRow(
     hasUnreadMessages,
     isOffline,
     isWaitingPermission: liveStatus?.type === 'requestPermission',
+    hasFailedTurn: hasFailedLatestTurn(session),
+    deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
@@ -381,6 +393,7 @@ function aggregateChildStatus(
     activity.isWorking === task.isWorking &&
     activity.isWaitingPermission === task.isWaitingPermission &&
     activity.hasUnreadMessages === task.hasUnreadMessages &&
+    activity.hasFailedTurn === Boolean(task.hasFailedTurn) &&
     latestMessageAt === task.latestMessageAt
   ) {
     return task;
@@ -391,6 +404,7 @@ function aggregateChildStatus(
     isWorking: activity.isWorking,
     isWaitingPermission: activity.isWaitingPermission,
     hasUnreadMessages: activity.hasUnreadMessages,
+    hasFailedTurn: activity.hasFailedTurn,
     latestMessageAt,
   };
 }
@@ -402,6 +416,7 @@ export function buildSessionListRows(
 ): SessionListRow[] {
   const {
     scope,
+    ownerIds,
     currentUserId,
     defaultTitle,
     onlineMachineIds,
@@ -461,12 +476,14 @@ export function buildSessionListRows(
       return [];
     }
     return sessions
-      .filter((session) => session.userId === currentUserId)
+      .filter((session) => isSessionInMyScope(session, currentUserId))
       .map((session) => mapAndAggregate(session));
   }
 
   // For team scope, include owner info
-  return sessions.map((session) => mapAndAggregate(session, getOwner(session.userId)));
+  return sessions
+    .filter((session) => isSessionInTaskOwnerFilter(session, ownerIds ?? null))
+    .map((session) => mapAndAggregate(session, getOwner(session.userId)));
 }
 
 /** The unpinned rows each Workspace-mode sidebar group renders. */

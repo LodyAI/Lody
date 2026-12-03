@@ -22,19 +22,91 @@ export class E2eeClientUpgradeRequiredError extends Error {
   }
 }
 
+export const E2EE_WORKSPACE_ACTION_TIMEOUT_MS = 30_000;
+
+/** Bounded timeout for critical Convex E2EE actions so a half-open socket cannot lock forms. */
+export class E2eeActionTimeoutError extends Error {
+  readonly code = 'e2ee_timeout';
+  constructor(action: 'create' | 'deleteWorkspace', timeoutMs: number) {
+    super(`e2ee_timeout: ${action} did not respond within ${timeoutMs}ms`);
+    this.name = 'E2eeActionTimeoutError';
+  }
+}
+
+export function isE2eeActionTimeoutError(error: unknown): boolean {
+  if (error instanceof E2eeActionTimeoutError) return true;
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { code?: unknown; name?: unknown; message?: unknown };
+  return (
+    record.code === 'e2ee_timeout' ||
+    record.name === 'E2eeActionTimeoutError' ||
+    (typeof record.message === 'string' && record.message.includes('e2ee_timeout'))
+  );
+}
+
+function withActionTimeout<T>(
+  action: 'create' | 'deleteWorkspace',
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new E2eeActionTimeoutError(action, timeoutMs));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 /** Bind the native creation intent and cloud receipt to the same live account.
  * Raw network calls retain ownership until settlement; a logout only invalidates
  * their UI result. It never deletes a potentially committed local key or intent.
  */
 export function createCloudE2eeWorkspaces(input: {
   session: () => PlatformSessionState;
-  remote: Pick<PlatformE2eeWorkspaces, 'create' | 'describe' | 'history' | 'memberProfiles'>;
+  remote: Pick<
+    PlatformE2eeWorkspaces,
+    | 'create'
+    | 'deleteWorkspace'
+    | 'describe'
+    | 'history'
+    | 'memberProfiles'
+    | 'subscribeLedgerHead'
+    | 'reportDeviceProfile'
+  >;
   prepareCreation?: PlatformE2eeWorkspaces['prepareCreation'];
   runtime?: PlatformE2eeWorkspaces['runtime'];
+  onWorkspaceCreated?: (workspace: {
+    id: string;
+    name: string;
+    slug: string;
+    contentMode: 'e2ee';
+    contentModeVersion: number;
+    cryptoOrgId: string;
+    genesisHash: string;
+  }) => void;
   refreshWorkspaces: () => Promise<void>;
+  actionTimeoutMs?: number;
 }): PlatformE2eeWorkspaces {
   const prepared = new Map<string, E2eeWorkspacePrepared>();
   const prepareCreation = input.prepareCreation;
+  const actionTimeoutMs = input.actionTimeoutMs ?? E2EE_WORKSPACE_ACTION_TIMEOUT_MS;
   const account = () => {
     const session = input.session();
     if (session.status !== 'authenticated') throw new E2eeAccountUnavailableError();
@@ -46,6 +118,32 @@ export function createCloudE2eeWorkspaces(input: {
   const intentKey = (owner: string, requestId: string) => JSON.stringify([owner, requestId]);
 
   return {
+    ...(input.remote.subscribeLedgerHead
+      ? {
+          subscribeLedgerHead: ((request, changed, failed) => {
+            const owner = account();
+            const workspaceId = request.workspaceId;
+            let stopped = false;
+            const current = () => {
+              const session = input.session();
+              return !stopped && session.status === 'authenticated' && session.user.id === owner;
+            };
+            const unsubscribe = input.remote.subscribeLedgerHead!(
+              { workspaceId },
+              (head) => {
+                if (current() && head.workspaceId === workspaceId) changed(head);
+              },
+              (error) => {
+                if (current()) failed(error);
+              }
+            );
+            return () => {
+              stopped = true;
+              unsubscribe();
+            };
+          }) satisfies NonNullable<PlatformE2eeWorkspaces['subscribeLedgerHead']>,
+        }
+      : {}),
     ...(input.remote.memberProfiles
       ? {
           memberProfiles: async (request: { workspaceId: string }) => {
@@ -57,12 +155,28 @@ export function createCloudE2eeWorkspaces(input: {
             // Keep only display fields; callers must resolve IDs through verified ledger state.
             return {
               workspaceId,
+              devices: result.devices?.map(({ signingPublicKey, profile }) => ({
+                signingPublicKey,
+                profile,
+              })),
               profiles: result.profiles.map(({ cryptoUserId, name, image }) => ({
                 cryptoUserId,
                 name,
                 image,
               })),
             };
+          },
+        }
+      : {}),
+    ...(input.remote.reportDeviceProfile
+      ? {
+          reportDeviceProfile: async (
+            request: Parameters<NonNullable<PlatformE2eeWorkspaces['reportDeviceProfile']>>[0]
+          ) => {
+            const owner = account();
+            const result = await input.remote.reportDeviceProfile!(request);
+            assertAccount(owner);
+            return result;
           },
         }
       : {}),
@@ -102,7 +216,11 @@ export function createCloudE2eeWorkspaces(input: {
       ) {
         throw new Error('e2ee_preparation_required');
       }
-      const result = await input.remote.create({ ...request });
+      const result = await withActionTimeout(
+        'create',
+        input.remote.create({ ...request }),
+        actionTimeoutMs
+      );
       assertAccount(owner);
       if (
         result.contentMode !== 'e2ee' ||
@@ -127,15 +245,37 @@ export function createCloudE2eeWorkspaces(input: {
         });
         assertAccount(owner);
       }
-      // Listing is a projection: its failure must not turn a committed, validated
-      // creation into an error. The next listing refresh shows the workspace.
-      try {
-        await input.refreshWorkspaces();
-      } catch {
-        console.warn('Encrypted workspace list refresh pending', { code: 'e2ee_listing_pending' });
-      }
+      // Listing is a projection: show the validated workspace now, refresh in the background.
+      input.onWorkspaceCreated?.({
+        id: result.workspaceId,
+        name: result.name,
+        slug: result.slug,
+        contentMode: result.contentMode,
+        contentModeVersion: result.contentModeVersion,
+        cryptoOrgId: result.cryptoOrgId,
+        genesisHash: result.genesisHash,
+      });
+      void Promise.resolve()
+        .then(() => input.refreshWorkspaces())
+        .catch(() => {
+          console.warn('Encrypted workspace list refresh pending', {
+            code: 'e2ee_listing_pending',
+          });
+        });
       assertAccount(owner);
       return result;
+    },
+    deleteWorkspace: async ({ workspaceId }) => {
+      const owner = account();
+      const receipt = await withActionTimeout(
+        'deleteWorkspace',
+        input.remote.deleteWorkspace({ workspaceId }),
+        actionTimeoutMs
+      );
+      assertAccount(owner);
+      if (receipt.workspaceId !== workspaceId || receipt.deleted !== true)
+        throw new Error('e2ee_deletion_receipt_mismatch');
+      return receipt;
     },
     describe: async (request) => {
       const owner = account();
@@ -187,7 +327,17 @@ export function createCloudE2eeWorkspaces(input: {
       });
       assertAccount(owner);
       if (result.workspaceId !== workspaceId) throw new Error('e2ee_history_scope_mismatch');
-      return result;
+      // Pass on exactly the cloud-api page. A hosted backend may add fields of its own
+      // (such as storage capacity); hosts capture the page strictly and refuse unknown keys.
+      return {
+        workspaceId: result.workspaceId,
+        genesisHash: result.genesisHash,
+        checkpoint: { headHash: result.checkpoint.headHash, length: result.checkpoint.length },
+        startIndex: result.startIndex,
+        recordsHex: [...result.recordsHex],
+        position: result.position,
+        nextCursor: result.nextCursor,
+      };
     },
   };
 }

@@ -16,7 +16,7 @@ import {
 import { InMemoryRemoteCursorStore } from '@loro-dev/streams-crdt';
 import { RepoSyncError, RepoTransportError, type RepoSyncReport } from 'loro-repo';
 
-import { Effect, Layer } from 'effect';
+import { Cause, Effect, Layer } from 'effect';
 import {
   makeLoroStreamsTokenProvider,
   makeLoroStreamsTokenWebPorts,
@@ -26,6 +26,7 @@ import {
 import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
 import {
   PresenceHost,
+  PresenceReleaseFailed,
   PresenceTransport,
   WorkspacePresenceOwnersLive,
 } from '../src/lib/loro/workspace-presence';
@@ -140,6 +141,8 @@ vi.mock('loro-repo/transport/streams', () => {
       mocks.transportOptions.push(options);
     }
 
+    joinFlockDocRoom = vi.fn();
+    syncFlockDoc = vi.fn();
     connect = vi.fn(async () => {});
     close = mocks.transportClose;
     isConnected = vi.fn(() => mocks.transportStatus === 'connected');
@@ -166,6 +169,7 @@ vi.mock('loro-repo/storage/sqlite', () => ({
       save: vi.fn(async () => {}),
       delete: vi.fn(async () => {}),
     };
+    createProcessDocumentCursorStore = () => this.cursorStore;
     close = mocks.sqliteClose;
   },
 }));
@@ -186,7 +190,10 @@ vi.mock('@/utils/http-transport', () => ({
 
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { withWorkspaceManager } from '../src/lib/command-runtime';
-import { createCliSqliteRepoStore } from '../src/lib/loro/sqlite-repo-store';
+import {
+  ProcessDocumentRemoteCursorStore,
+  createCliSqliteRepoStore,
+} from '../src/lib/loro/sqlite-repo-store';
 import * as timeoutUtils from '../src/lib/loro/timeout-utils';
 
 const testStreamsTokens = {
@@ -733,7 +740,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     // One-shot commands do not pass a cursor scope: their LoroDoc progress must
     // stay in this process's memory, never the daemon's shared SQLite cursors.
     expect(mocks.transportOptions[0]).toMatchObject({
-      persistence: { documentRemoteCursorStore: expect.any(InMemoryRemoteCursorStore) },
+      persistence: { documentRemoteCursorStore: expect.any(ProcessDocumentRemoteCursorStore) },
     });
 
     await manager.cleanUp({ fast: true });
@@ -989,6 +996,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     manager.machine = {
       destroy: async () => {
         events.push('machine');
+        throw Object.assign(new Error('private detail TOKEN=synthetic-secret'), { code: 'EACCES' });
       },
     } as never;
     Object.assign(manager, {
@@ -1001,9 +1009,115 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     const failure = await manager.cleanUp({ fast: true }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(AggregateError);
     expect((failure as AggregateError).errors[0].message).toContain(failed);
+    expect((failure as Error).message).toContain('Session unsaved-session: disk is full');
+    expect((failure as Error).message).toContain('Machine document: permission denied');
+    expect((failure as Error).message).toContain('persistence unconfirmed');
+    expect((failure as Error).message).not.toContain('synthetic-secret');
     expect(events).toEqual(['failed', 'sibling', 'machine', 'repo', 'encrypted']);
     await manager.cleanUp({ fast: true });
     expect(manager.getConnectedRoomCount()).toBe(0);
+  });
+
+  it.each([false, true])(
+    'cleans up the local workspace independently of Roost upload drain (local metadata write: %s)',
+    async (hasLocalWrite) => {
+      const upload = Promise.withResolvers<void>();
+      const metadata = Promise.withResolvers<void>();
+      const stages: string[] = [];
+      const manager = new LoroDocumentManager({
+        repo: {
+          destroy: async () => {
+            stages.push('repo');
+          },
+        } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'cleanup-roost' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: createMetaSubscription(),
+        logger: createSilentLogger(),
+        initialTransportStatus: 'connected',
+        initialMetaSyncPromise: Promise.resolve(true),
+        initialMetaSyncCompleted: true,
+      });
+      Object.assign(manager, {
+        roostCloudHistory: {
+          publisher: { close: () => upload.promise },
+          unsubscribe: () => stages.push('unsubscribe'),
+        },
+        roostCloudHistoryMetaWrite: hasLocalWrite ? metadata.promise : undefined,
+        localLoroDataPlaneServer: {
+          disposeLegacy: async () => {
+            stages.push('data plane');
+          },
+        },
+        presenceRuntime: {
+          stop: async () => {
+            stages.push('presence');
+          },
+        },
+      });
+      vi.useFakeTimers();
+      const cleanup = manager.cleanUp({ fast: true }).then(() => stages.push('complete'));
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stages).toEqual([
+          'unsubscribe',
+          'data plane',
+          'presence',
+          ...(hasLocalWrite ? [] : ['repo', 'complete']),
+        ]);
+        metadata.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stages).toEqual(['unsubscribe', 'data plane', 'presence', 'repo', 'complete']);
+      } finally {
+        metadata.resolve();
+        upload.resolve();
+        await cleanup;
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('reports the presence release timeout retained inside the Effect cause', async () => {
+    const manager = new LoroDocumentManager({
+      repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],
+      workspaceId: 'cleanup-presence' as WorkspaceId,
+      userId: 'user-1',
+      metaSub: createMetaSubscription(),
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+    });
+    const presenceFailure = new WorkspacePresenceLegacyFailure(
+      Cause.fail(
+        new PresenceReleaseFailed({
+          cause: Cause.fail(new Cause.TimeoutError()),
+          owner: {} as never,
+          generation: 1,
+        })
+      )
+    );
+    Object.assign(manager, {
+      catalogSync: {
+        close: async () => {
+          throw new Error('unclassified failure with TOKEN=synthetic-secret');
+        },
+      },
+      presenceRuntime: {
+        stop: async () => {
+          throw presenceFailure;
+        },
+      },
+    });
+
+    const failure = await manager.cleanUp({ fast: true }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as Error).message).toContain(
+      'Catalog subscriptions: underlying reason unavailable'
+    );
+    expect((failure as Error).message).toContain('Presence release: timed out');
+    expect((failure as Error).message).not.toContain('synthetic-secret');
+    expect((failure as AggregateError).errors[1].cause).toBe(presenceFailure);
   });
 
   it('settles a queued manual reconnect when cleanup runs first', async () => {
@@ -1277,6 +1391,72 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         cause.report.transports.find((transport) => transport.transportId === 'streams')
       ).toMatchObject({ ok: false, failures: [{ error: failure }] });
     } finally {
+      await manager.cleanUp({ fast: true });
+    }
+  });
+
+  it('reattaches Streams before a Roost append settles and then resumes its pending work', async () => {
+    process.env.LODY_LORO_AUTO_RECONNECT_INTERVAL_MS = '0';
+    const workspaceId = 'workspace-roost-reattach' as WorkspaceId;
+    const sessionId = 'unfinished-roost-session' as SessionId;
+    const removedId = 'removed-roost-session' as SessionId;
+    const upload = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    const pending: { id: SessionId; removed: boolean }[] = [];
+    const manager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {},
+        addTransport: mocks.repoAddTransport,
+        removeTransport: mocks.repoRemoveTransport,
+        transportRooms: mocks.repoTransportRooms,
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      presenceRuntime: await createCliPresenceRuntimeLegacy(workspaceId),
+      streamsTokens: testStreamsTokens,
+      sqliteRepoStore: await createCliSqliteRepoStore(workspaceId),
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+    });
+    Object.assign(manager, {
+      roostCloudHistoryMachineId: 'synthetic-machine',
+      roostCloudHistoryCloud: {},
+      roostCloudHistory: {
+        publisher: {
+          pendingWork: () =>
+            new Map([
+              [sessionId, false],
+              [removedId, true],
+            ]),
+          close: () => upload.promise,
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+        createPublisher: () => ({
+          enqueue: (id: SessionId) => pending.push({ id, removed: false }),
+          remove: (id: SessionId) => {
+            pending.push({ id, removed: true });
+            resumed.resolve();
+          },
+          close: async () => {},
+        }),
+      },
+    });
+    try {
+      await manager.detachRemoteStreamsTransport();
+      await manager.attachRemoteStreamsTransport();
+      expect(pending).toEqual([]);
+      upload.resolve();
+      await resumed.promise;
+      expect(pending).toEqual([
+        { id: sessionId, removed: false },
+        { id: removedId, removed: true },
+      ]);
+    } finally {
+      upload.resolve();
       await manager.cleanUp({ fast: true });
     }
   });

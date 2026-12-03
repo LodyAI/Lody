@@ -2,7 +2,7 @@
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
-Ground truth for the rewrite: specs/code-collab-v2.md.
+Current behavior and protocol references: [file surfaces](../../../../../.agents/docs/sessions-file-surfaces.md).
 File-by-file responsibilities: [README.md](README.md).
 
 ## Invariants
@@ -34,8 +34,10 @@ File-by-file responsibilities: [README.md](README.md).
   and the named Flock bridge in `apps/cli/src/lib/loro/doc.ts` lets Electron
   invalidate and refresh its Machine RPC snapshot. Both streams have 180-day TTL and
   must not enter repo meta. Root activation and terminal turn refresh may mirror only
-  compact aggregate add/del `diffStats`; file/diff watcher refreshes stay Flock-only, and PR
-  sessions retain committed compare totals. The injected `observeWorkspaceGit` observer
+  compact aggregate file counts and text add/del `diffStats` from the complete All Changes set before index
+  trimming, including uncommitted work even with an associated PR. Statistics reconciliation
+  must run when requested even if the index is unchanged. Unknown line counts preserve prior line totals while complete path counts still update; confirmed binary files contribute no text lines.
+  File/diff watcher refreshes stay Flock-only. The injected `observeWorkspaceGit` observer
   runs only on activation/explicit root refresh, never file watcher or terminal diff refresh;
   it must not gate file snapshots.
 - The whole published file index stays within `CODE_COLLAB_FILE_INDEX_LIMITS`
@@ -67,18 +69,23 @@ File-by-file responsibilities: [README.md](README.md).
   Non-recursive refreshes scan the filesystem. Classification stays path-only;
   never read file contents. Root init/full/turn refreshes use the worker
   `full-state` path when available to keep listing and index building off-thread.
-- Machine RPC is the integration boundary. Local/Electron direct transport can be
-  added below that RPC abstraction, but file operations still route to the single CLI
-  service. In particular, local `code-collab/get-file-index` scans/builds the initial
-  tree and All Changes snapshot without awaiting Flock publication, then queues a
-  force-reconcile of that fresh in-memory state without delaying the response. This
-  repairs a durable file-index Flock that became stale while the CLI was stopped;
-  Flock remains the durable replication path for remote consumers and local renderer
-  invalidation after that initial snapshot.
+- Machine RPC is the integration boundary; local/Electron direct transport routes
+  to the same CLI service, and local `code-collab/get-file-index` returns the fresh
+  in-memory snapshot without awaiting Flock publication while queuing background
+  reconciliation (see `README.md`).
 - Non-Git All Changes bounds SQLite decompression: at most four concurrent paths
   and 8 MiB of cached raw snapshots per request by default. Over-limit paths stay
   deferred for single-file loading. Never collect unbounded candidates or
   reconstruct deferred paths twice.
+- Default All Changes uses `CodeCollabAllChangesPolicy` (`{ scope: 'branch', baseBranch? }`
+  for worktree Sessions, `{ scope: 'uncommitted' }` for non-worktree Sessions and extra
+  roots) and falls back to `diff-store` outside Git or before the first commit; explicit
+  `scope: 'uncommitted'` stays strictly Git `HEAD` and reports explicit unavailability
+  (`not_a_git_worktree` / `no_commits`).
+- Git-backed current diffs must check file state against the same resolved repository and
+  pinned base before declaring equal text or binary placeholders unchanged. Content
+  equality does not rule out mode changes. Comparison failures stay retryable per file;
+  historical turn diffs use only stored evidence.
 - File RPCs convert absolute paths to workspace-relative paths only inside the
   target's registered session roots. Reject other paths as `invalid_path`;
   frontend path stripping never grants filesystem access.
@@ -103,9 +110,10 @@ File-by-file responsibilities: [README.md](README.md).
 - Root-scoped file state shares the owner publication and physical-file save chains. Watch subscriptions include root identity; wire keys must be decoded before filesystem access.
 
 - Diff blob handlers are capability-gated reads. They do not start watches, initialize
-  a snapshot database or migrate it. Encrypted calls retain writer authority and
-  execution claims. Reauthorize each page and serve only session-issued handles;
+  a snapshot database or migrate it. Encrypted manifest/blob calls are session reads: a Guest needs a
+  current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
+  Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).

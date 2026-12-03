@@ -56,9 +56,10 @@
   `form` reasons sit beside Save and disable it; everything else lets Save
   run the guard, mark and focus the first empty field. There is no project
   mark: beside the project chip it reads as "a project is required".
-- Time and date are typed only: the native picker button is hidden
-  (`[&::-webkit-calendar-picker-indicator]:hidden`). Prompt: no resize handle;
-  grow from 4 lines to `max(6lh, 50dvh)`, then scroll. Field marks are absolute.
+- Time/date: typed only. `display: none` on
+  `::-webkit-calendar-picker-indicator` removes Chromium's popup. Prompt: no
+  resize handle; grow from 4 lines to `max(6lh, 50dvh)`, then scroll.
+  Absolute field marks never narrow text.
 - No time zone control. Input, preview and kind changes use `MachineMeta.timeZone`
   (device zone for older CLIs). Once retains its instant across machine changes;
   calendar rules retain wall time. [Time contract](../../../../../specs/schedule-time.md).
@@ -81,6 +82,10 @@
   proposing conversation; a named Role/Agent/machine/project overrides only that
   part; a named Agent without a Role gets the builtin default mode. Same save
   rule, same gate, trigger on the target machine's clock.
+- A change to an existing schedule is a separate `schedule_edit_proposal` notice
+  (`ScheduleEditProposalNotice`), never a field on `schedule_proposal`. Apply
+  saves `applyScheduleEditProposal` over the live schedule and refuses once its
+  content revision moved; pause, resume and manual runs do not move it.
 - Owner-only pause/delete stays possible when the machine is gone or outdated;
   create/edit/resume/run require the machine's protocol capability. Never fall
   back to a different Agent.
@@ -90,14 +95,14 @@
   chat destination is a button that opens the chat) and status in words from
   `describeScheduleState`; colour and glyph mark only states needing a look.
   A scheduled message shows its own text (the stored title is fallback only)
-  on the viewer's clock. No status pills or dots, no resizable columns. Project
+  on the viewer's clock. No status pills or dots, no resizable columns. Project, ownership (`ownerId`),
   and status filters and sort sit above the sections. Every row has a ⋯ menu and the same
   context menu (open, run, pause/resume, open chat, last run, delete); delete
   always confirms. The hover action is Run for a manual task, Pause/Resume
   (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
   it is visible by default and hidden only behind `@media (hover: hover)`.
   "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list starts at once with a toast.
+  Run from the list confirms busy or unknown bound chats; otherwise it starts immediately.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

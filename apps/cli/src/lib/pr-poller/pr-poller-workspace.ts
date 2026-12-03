@@ -8,6 +8,7 @@ import {
   type PrStatus,
   type SessionId,
   type SessionMeta,
+  type SessionPullRequestLinkCheck,
   type SessionPullRequestMeta,
   type SessionPullRequestStateMeta,
   type WorkspaceId,
@@ -43,12 +44,16 @@ export type AssociatePullRequestArgs = {
 
 export type PrPollMetaPatch = {
   lifecycle?: PrMetaWritePlan['lifecycle'];
+  /** Per-URL `prLinkCheck:*` results (unreadable explicit links); own keys, never link records. */
+  linkChecks?: Array<{ field: `prLinkCheck:${string}`; value: SessionPullRequestLinkCheck }>;
   pullRequests?: SessionPullRequestMeta[];
   pullRequestState?: Record<string, SessionPullRequestStateMeta>;
 };
 
 export interface PrPollerWorkspaceHandle {
-  wantsWorkflowObservations?(sessionId: string): boolean;
+  workflowObservationOwners?(): ReadonlySet<SessionId>;
+  deliveryObservationOwners?(): ReadonlySet<SessionId>;
+  onPullRequestMetaWritten?(): Promise<void> | void;
   recordWorkflowObservations?(
     meta: SessionMeta,
     repository: string,
@@ -90,7 +95,9 @@ const ASSOCIATE_TIMEOUT_MS = 15_000;
 
 export function createLodyPrPollerWorkspace(options: {
   recordObservations?: PrPollerWorkspaceHandle['recordObservations'];
-  wantsWorkflowObservations?: PrPollerWorkspaceHandle['wantsWorkflowObservations'];
+  workflowObservationOwners?: PrPollerWorkspaceHandle['workflowObservationOwners'];
+  deliveryObservationOwners?: PrPollerWorkspaceHandle['deliveryObservationOwners'];
+  onPullRequestMetaWritten?: PrPollerWorkspaceHandle['onPullRequestMetaWritten'];
   recordWorkflowObservations?: PrPollerWorkspaceHandle['recordWorkflowObservations'];
   documentManager: LoroDocumentManager;
   workspaceId: string;
@@ -117,7 +124,9 @@ export function createLodyPrPollerWorkspace(options: {
     workspaceId,
     machineId,
     recordObservations: options.recordObservations,
-    wantsWorkflowObservations: options.wantsWorkflowObservations,
+    workflowObservationOwners: options.workflowObservationOwners,
+    deliveryObservationOwners: options.deliveryObservationOwners,
+    onPullRequestMetaWritten: options.onPullRequestMetaWritten,
     recordWorkflowObservations: options.recordWorkflowObservations,
 
     async listAliveSessionMetas(): Promise<AliveSessionMeta[]> {
@@ -139,10 +148,11 @@ export function createLodyPrPollerWorkspace(options: {
     },
 
     async writeOwnerMeta(ownerSessionId: SessionId, patch: PrPollMetaPatch): Promise<void> {
-      const { lifecycle = [], ...legacyPatch } = patch;
+      const { lifecycle = [], linkChecks = [], ...legacyPatch } = patch;
       await documentManager.repo.upsertDocMeta(getSessionRoomId(ownerSessionId), {
         ...legacyPatch,
         ...Object.fromEntries(lifecycle.map((write) => [write.field, write.value])),
+        ...Object.fromEntries(linkChecks.map((write) => [write.field, write.value])),
       });
     },
 

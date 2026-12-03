@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Result } from 'effect';
+import { Context, Effect, Layer, Option, Result } from 'effect';
 import {
   LedgerFeed,
   LedgerFeedError,
@@ -15,16 +15,17 @@ import {
   requireLedgerContinuation,
 } from '@lody/e2ee-core/protocol';
 import {
+  LedgerFeedInvalidation,
   LedgerFeedStore,
   LedgerFeedSource,
   LedgerSync,
   LedgerLog,
+  LedgerLogError,
   LedgerPinStore,
   SubmissionJournal,
   WorkspaceScope,
 } from '@lody/e2ee-core/services';
 import { verifyPersonalApproval, verifyPersonalOffer } from './pairing';
-import { verifyPersonalHistory } from './admission';
 import { fromHex } from './bytes';
 import { fail } from './errors';
 import type { PersonalApproval } from './platform';
@@ -64,7 +65,10 @@ export const qualifyPersonalLedgerOrigin = Effect.fnUntraced(function* (
   };
 });
 /** Feed and submission composition over injected ports, preserving a single origin and rollback pin across local identity replacement. */
-export const personalLedgerControl = (input: { readonly approval: PersonalApproval }) =>
+export const personalLedgerControl = (input: {
+  readonly approval: PersonalApproval;
+  readonly preferFeedSuffix?: boolean;
+}) =>
   Layer.effectContext(
     Effect.gen(function* () {
       const approval = input.approval,
@@ -74,9 +78,11 @@ export const personalLedgerControl = (input: { readonly approval: PersonalApprov
         source = yield* LedgerFeedSource,
         pins = yield* LedgerPinStore,
         submissions = yield* SubmissionJournal,
-        log = yield* LedgerLog;
+        log = yield* LedgerLog,
+        invalidation = yield* Effect.serviceOption(LedgerFeedInvalidation);
       const readAfter = source.readAfter.bind(source),
         readLog = log.read.bind(log),
+        injectedReadFrom = log.readFrom?.bind(log),
         append = log.appendCas.bind(log);
       let origin: LedgerFeedOrigin, originView: LedgerView;
       if (approval.kind === 'snapshot') {
@@ -87,8 +93,7 @@ export const personalLedgerControl = (input: { readonly approval: PersonalApprov
         origin = { kind: 'snapshot', snapshot: verified.snapshot };
         originView = verified.view;
       } else {
-        const full = yield* verifyPersonalHistory(approval.offer, approval.pages);
-        yield* Effect.fromResult(requireLedgerContinuation(full, approval.view));
+        yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
         if (approval.originalOrigin) {
           const qualified = yield* qualifyPersonalLedgerOrigin(approval);
           originView = qualified.view;
@@ -97,27 +102,32 @@ export const personalLedgerControl = (input: { readonly approval: PersonalApprov
           origin = { kind: 'genesis', record: fromHex(approval.offer.genesisRecordHex) };
           originView = yield* Effect.fromResult(verifyPersonalOffer(approval.offer));
         }
+        yield* Effect.fromResult(requireLedgerContinuation(originView, approval.view));
       }
       const tail = yield* store.tail();
       const expected = tail
         ? { head: Result.getOrThrow(Bytes.recordHash(tail.head)), length: tail.count }
         : { head: originView.head, length: originView.length };
+      const feedDeps = Layer.mergeAll(
+        Layer.succeed(WorkspaceScope, { genesis }),
+        Layer.succeed(LedgerFeedStore, store),
+        Layer.succeed(LedgerFeedSource, source),
+        Layer.succeed(LedgerPinStore, pins),
+        ...(Option.isSome(invalidation)
+          ? [Layer.succeed(LedgerFeedInvalidation, invalidation.value)]
+          : [])
+      );
       const services = yield* Layer.build(
         LedgerFeed.layer({
           origin,
           expected,
+          // Counts the suffix after the verified origin, not the absolute ledger sequence.
           budget: { maxRecords: 16384, maxBytes: 32 * 1024 * 1024 },
-        }).pipe(
-          Layer.provide(
-            Layer.merge(
-              Layer.succeed(WorkspaceScope, { genesis }),
-              Layer.succeed(LedgerFeedStore, store)
-            )
-          )
-        )
+        }).pipe(Layer.provide(feedDeps))
       );
       const feed = Context.get(services, LedgerFeed);
-      const refresh = Effect.fnUntraced(function* () {
+      const advanceFeed = Effect.fnUntraced(function* () {
+        const suffix: Uint8Array[] = [];
         let total = 0,
           count = 0;
         for (let pageIndex = 0; pageIndex < 256; pageIndex++) {
@@ -133,15 +143,55 @@ export const personalLedgerControl = (input: { readonly approval: PersonalApprov
           }
           if (count > 16384 || total > 32 * 1024 * 1024)
             return yield* new LedgerFeedError({ code: 'read-too-large' });
-          const length =
-            state.view.length +
-            page.records.length -
-            (state.bootstrap && page.records.length ? 1 : 0);
+          const added =
+            state.bootstrap && page.records.length ? page.records.slice(1) : page.records;
+          const length = state.view.length + added.length;
           const head = page.records.length ? hashRecordBytes(page.records.at(-1)) : state.view.head;
           const next = yield* feed.accept(page, { head, length });
-          if (page.upToDate) return next;
+          for (const record of added) suffix.push(new Uint8Array(record));
+          if (page.upToDate) return { next, suffix };
         }
         return yield* new LedgerFeedError({ code: 'read-too-large' });
+      });
+      const refresh = Effect.fnUntraced(function* () {
+        return (yield* advanceFeed()).next;
+      });
+      const readSuffix = Effect.fnUntraced(function* (anchor: Bytes.GenesisHash, base: LedgerView) {
+        if (!anchor.equals(genesis)) return yield* new LedgerLogError({});
+        const start = yield* feed
+          .current()
+          .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })));
+        if (start.view.length !== base.length || !start.view.head.equals(base.head)) {
+          const full = yield* readLog(anchor);
+          if (full.records.length < base.length || full.checkpoint.length < base.length)
+            return yield* new LedgerLogError({});
+          return {
+            records: full.records.slice(base.length),
+            checkpoint: full.checkpoint,
+          };
+        }
+        const { next, suffix } = yield* advanceFeed().pipe(
+          Effect.mapError((cause) => new LedgerLogError({ cause }))
+        );
+        return {
+          records: suffix,
+          checkpoint: { head: next.view.head, length: next.view.length },
+        };
+      });
+      const readFrom = Effect.fnUntraced(function* (anchor: Bytes.GenesisHash, base: LedgerView) {
+        if (!injectedReadFrom) return yield* readSuffix(anchor, base);
+        if (input.preferFeedSuffix) {
+          const start = yield* Effect.result(feed.current());
+          if (
+            Result.isSuccess(start) &&
+            !start.success.bootstrap &&
+            start.success.view.length === base.length &&
+            start.success.view.head.equals(base.head)
+          ) {
+            return yield* readSuffix(anchor, base);
+          }
+        }
+        return yield* injectedReadFrom(anchor, base);
       });
       const current = Effect.fnUntraced(function* () {
         const state = yield* feed.current();
@@ -151,17 +201,43 @@ export const personalLedgerControl = (input: { readonly approval: PersonalApprov
       if (approval.kind === 'history') {
         const local = yield* feed.current();
         if (local.view.length < approval.view.length) {
-          // A missing suffix requires I/O; a conflicting local prefix never does.
           yield* Effect.fromResult(requireLedgerContinuation(local.view, approval.view));
-          yield* refresh();
+          // Acceptance already verified and retained these originals. Feed them
+          // through the same verifier/store instead of downloading them again.
+          for (const page of approval.pages) {
+            const state = yield* feed.current();
+            const start = state.bootstrap ? 0 : state.view.length;
+            const end = page.startIndex + page.recordsHex.length;
+            if (end <= start) continue;
+            if (page.startIndex > start) return yield* fail('conflict');
+            const records = page.recordsHex.slice(start - page.startIndex).map(fromHex);
+            if (!records.length) continue;
+            yield* feed.accept(
+              {
+                requestOffset: state.offset,
+                nextOffset: page.position,
+                records,
+                upToDate: end === approval.view.length,
+              },
+              { head: hashRecordBytes(records.at(-1)!), length: end }
+            );
+          }
         }
         // Re-verified persisted state can satisfy an already installed approval offline.
         yield* current();
       }
-      return Context.make(LedgerSync, { current, refresh }).pipe(
+      return Context.make(LedgerSync, {
+        current,
+        refresh,
+        ingest: (page, checkpoint) => feed.accept(page, checkpoint),
+      }).pipe(
         Context.add(LedgerPinStore, pins),
         Context.add(SubmissionJournal, submissions),
-        Context.add(LedgerLog, { read: readLog, appendCas: append })
+        Context.add(LedgerLog, {
+          read: readLog,
+          readFrom,
+          appendCas: append,
+        })
       );
     })
   );

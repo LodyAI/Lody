@@ -2,6 +2,43 @@ import { z } from 'zod';
 import { createLocalStorageCache } from '@/lib/local-storage-cache';
 import type { BillingOverviewData } from './billing-setting-pure';
 
+const promoNameSchema = z
+  .union([z.string(), z.record(z.string(), z.string())])
+  .nullable()
+  .optional();
+
+const promoPolicySchema = z.object({
+  campaignId: z.string(),
+  name: promoNameSchema,
+  startsAt: z.number(),
+  endsAt: z.number(),
+  monthly: z.object({ discountPercent: z.number() }).nullable().optional(),
+  yearly: z.object({ discountPercent: z.number() }).nullable().optional(),
+  upgradeToYearly: z.boolean(),
+  seatExpansion: z.boolean(),
+  nextChangeAt: z.number().optional(),
+});
+
+const promoCheckoutOfferSchema = z.object({
+  policy: promoPolicySchema.nullable().optional(),
+  nextChangeAt: z.number().optional(),
+  monthlyDiscountPercent: z.number().optional(),
+  yearlyDiscountPercent: z.number().optional(),
+  upgradeToYearlyDiscountPercent: z.number().optional(),
+  retained: z
+    .object({
+      campaignId: z.string(),
+      name: promoNameSchema,
+      interval: z.enum(['month', 'year']),
+      discountPercent: z.number(),
+      startsAt: z.number(),
+      endsAt: z.number(),
+      expiresAt: z.number(),
+    })
+    .nullable()
+    .optional(),
+});
+
 const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   billingAccountId: z.string().nullable(),
   giftStackingSupported: z.boolean().catch(false),
@@ -9,7 +46,6 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   effectivePlanTier: z.enum(['free', 'plus', 'enterprise']),
   entitlementSource: z.enum(['free', 'stripe', 'stripe_gift', 'enterprise']),
   offerKey: z.string().nullable(),
-  yearlyEarlyBirdEligible: z.boolean(),
   promotionalEntitlementEndsAt: z.number().nullable(),
   giftStartsAt: z.number().nullable().catch(null),
   giftEndsAt: z.number().nullable().catch(null),
@@ -32,6 +68,7 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
     yearlyAmountCents: z.number(),
     monthlyOfferKey: z.string().nullable(),
     yearlyOfferKey: z.string().nullable(),
+    promo: promoCheckoutOfferSchema.nullable().optional(),
   }),
 });
 
@@ -57,7 +94,6 @@ export const OPTIMISTIC_BILLING_OVERVIEW: BillingOverviewData = {
   effectivePlanTier: 'free',
   entitlementSource: 'free',
   offerKey: null,
-  yearlyEarlyBirdEligible: false,
   promotionalEntitlementEndsAt: null,
   giftStartsAt: null,
   giftEndsAt: null,
@@ -119,7 +155,6 @@ export function areBillingOverviewsEqual(
     left.effectivePlanTier === right.effectivePlanTier &&
     left.entitlementSource === right.entitlementSource &&
     left.offerKey === right.offerKey &&
-    left.yearlyEarlyBirdEligible === right.yearlyEarlyBirdEligible &&
     left.promotionalEntitlementEndsAt === right.promotionalEntitlementEndsAt &&
     left.giftStartsAt === right.giftStartsAt &&
     left.giftEndsAt === right.giftEndsAt &&
@@ -140,7 +175,8 @@ export function areBillingOverviewsEqual(
     left.pricing.monthlyAmountCents === right.pricing.monthlyAmountCents &&
     left.pricing.yearlyAmountCents === right.pricing.yearlyAmountCents &&
     left.pricing.monthlyOfferKey === right.pricing.monthlyOfferKey &&
-    left.pricing.yearlyOfferKey === right.pricing.yearlyOfferKey
+    left.pricing.yearlyOfferKey === right.pricing.yearlyOfferKey &&
+    JSON.stringify(left.pricing.promo ?? null) === JSON.stringify(right.pricing.promo ?? null)
   );
 }
 

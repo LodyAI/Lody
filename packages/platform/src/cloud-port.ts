@@ -22,6 +22,9 @@ import type {
   MachineId,
   SessionId,
   WorkspaceId,
+  RoostCloudHistoryBinding,
+  RoostCloudHistoryGrant,
+  RoostCloudHistoryTarget,
   createLoroStreamsTokenProviderLegacy,
   LoroStreamsTokenProvider,
 } from '@lody/shared';
@@ -51,9 +54,22 @@ export interface CloudSessionSharingPort {
  * so. Call sites must never construct cloud clients or probe reachability to
  * invent a fallback.
  */
+/**
+ * Lody-operated iroh relays for encrypted-workspace RPC. Supplied only by the
+ * official build composition; never fetched from the control plane. Every dial
+ * names all of them, so no address is published anywhere.
+ */
+export interface E2eeIrohRelays {
+  readonly urls: readonly string[];
+  /** Shared relay access token, sent as a bearer token. */
+  readonly token?: string;
+}
+
 /** Device-scoped cloud transport; local opens and custody stay with its host. */
 export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
+  /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
+  readonly irohRelays?: E2eeIrohRelays;
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(
@@ -66,11 +82,14 @@ export interface CloudE2eePort {
     signal: AbortSignal
   ): Promise<{ messages: readonly Uint8Array[]; before: string; atStart: boolean }>;
 
-  completeMachinePairing?(input: {
-    workspaceId: string;
-    credential: string;
-    pairingSessionId: string;
-  }): Promise<void>;
+  completeMachinePairing?(
+    input: {
+      workspaceId: string;
+      credential: string;
+      pairingSessionId: string;
+    },
+    signal?: AbortSignal
+  ): Promise<void>;
   /** CLI-only native kernel assembled by its optional cloud composition. */
   createContentTokenProvider?(input: {
     workspaceId: string;
@@ -83,16 +102,22 @@ export interface CloudE2eePort {
   >;
 
   getHistory(
-    input: Omit<E2eeWorkspaceHistoryRequest, 'cliToken'> & { credential: string }
+    input: Omit<E2eeWorkspaceHistoryRequest, 'cliToken'> & { credential: string },
+    signal?: AbortSignal
   ): Promise<E2eeWorkspaceHistoryPage>;
-  getContentToken(input: Omit<E2eeContentTokenRequest, 'cliToken'>): Promise<E2eeContentToken>;
+  getContentToken(
+    input: Omit<E2eeContentTokenRequest, 'cliToken'>,
+    signal?: AbortSignal
+  ): Promise<E2eeContentToken>;
   /** Untrusted current publication originals; the native host verifies ledger binding and HPKE. */
   readEpochGroup?(
-    input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>
+    input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>,
+    signal?: AbortSignal
   ): Promise<import('@lody/cloud-api').EpochStagedGroupDto | null>;
   mailboxCall<K extends keyof E2eeMailboxRequests>(
     method: K,
-    input: Omit<E2eeMailboxRequests[K], 'cliToken'>
+    input: Omit<E2eeMailboxRequests[K], 'cliToken'>,
+    signal?: AbortSignal
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
@@ -188,6 +213,43 @@ export type CloudAccessSnapshot =
  * local catalog, the owner is always allowed, and no network I/O happens.
  */
 export interface CloudAccessPort {
+  /** Owner-only, exact-stream upload authority. */
+  roostHistory?: {
+    uploadGrant(
+      request: RoostCloudHistoryTarget & {
+        binding: RoostCloudHistoryBinding;
+      },
+      signal: AbortSignal
+    ): Promise<RoostCloudHistoryGrant>;
+    publish(
+      request: RoostCloudHistoryTarget & {
+        binding: RoostCloudHistoryBinding;
+      },
+      signal: AbortSignal
+    ): Promise<void>;
+    unpublish(request: RoostCloudHistoryTarget, signal: AbortSignal): Promise<void>;
+  };
+  /** Online verification of a short-lived, purpose-bound ordinary history proof. */
+  verifySessionHistoryRead?: (request: {
+    workspaceId: string;
+    machineId: string;
+    sessionId: string;
+    rootSessionId: string;
+    sessionOwnerUserId?: string;
+    localProjectId?: string;
+    requestToken: string;
+  }) => Promise<boolean>;
+  verifySessionHistoryWrite?: (request: {
+    requestId: string;
+    intentDigest: string;
+    workspaceId: string;
+    machineId: string;
+    sessionId: string;
+    rootSessionId: string;
+    sessionOwnerUserId?: string;
+    localProjectId?: string;
+    requestToken: string;
+  }) => Promise<{ expiresAt: number } | null>;
   /**
    * Emits the current workspace set immediately and on every change.
    */
@@ -350,7 +412,10 @@ export interface CloudGithubWriteTokenContext {
 }
 
 export interface CloudGithubTokenManager {
-  getCredentialPolicy(context: CloudGithubWriteTokenContext): Promise<{ personalEnabled: boolean }>;
+  getCredentialPolicy(
+    context: CloudGithubWriteTokenContext,
+    signal?: AbortSignal
+  ): Promise<{ personalEnabled: boolean }>;
   getCredentialCandidate(
     repoFullName: string,
     context: CloudGithubWriteTokenContext,

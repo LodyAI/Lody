@@ -1374,6 +1374,41 @@ describe('ledger-bound signed document workflows', () => {
       )
     );
   });
+  it('rejects post-decrypt ledger forks when opening update_batch frames', async () => {
+    const f = ledgerFixture(true);
+    const otherWs = ledgerFixture(true);
+    f.addPhone();
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const writer = yield* makeStreamsUpdateBinding({
+            ...bindingOptions(f),
+            signer: f.phone.signer,
+          });
+          const aad = new Uint8Array([1, 2]);
+          const sealed = yield* writer.seal(updateInput);
+          let first = true;
+          const rollingBack = yield* makeStreamsUpdateBinding({
+            ...bindingOptions(f),
+            ledger: () => {
+              if (first) {
+                first = false;
+                return Effect.succeed(f.view());
+              }
+              return Effect.succeed(otherWs.view());
+            },
+          });
+          expect(
+            code(
+              yield* Effect.result(
+                rollingBack.open({ ...sealed, context: updateContext, additionalData: aad })
+              )
+            )
+          ).toBe('unauthorized');
+        })
+      )
+    );
+  });
   it.each(['restart', 'rollback', 'new-clock', 'missing-journal', 'consecutive'] as const)(
     'never renews retained-key grace across %s',
     async (scenario) => {
@@ -2350,6 +2385,26 @@ describe('ledger-bound signed document workflows', () => {
       packet[30] ^= 1;
       bad.rotate(1, bad.k1, bad.k0, packet);
       expect(code(EpochKeys.recoverLedgerHistory(bad.view(), bad.k1))).toBe('history-invalid');
+    });
+    it('authenticates older recovery starting keys, including epoch zero, against the verified ledger', () => {
+      const f = epochFixture();
+      f.rotate(1, f.k1, f.k0);
+      f.rotate(2, f.k2, f.k1);
+      const view = f.view();
+      for (const [epoch, key] of [f.k0, f.k1, f.k2].entries()) {
+        const recovered = read(EpochKeys.recoverLedgerHistory(view, key, epoch));
+        expect([...recovered.keys()]).toEqual(
+          Array.from({ length: epoch + 1 }, (_, i) => epoch - i)
+        );
+        for (const [number, restored] of recovered)
+          expect(copyEpochKeyBytes(restored)).toEqual(new Uint8Array(32).fill(7 + number));
+        expect(code(EpochKeys.recoverLedgerHistory(view, opaque(99), epoch))).toBe(
+          'commitment-mismatch'
+        );
+      }
+      for (const epoch of [-1, 3, 0.5, NaN, Infinity])
+        expect(code(EpochKeys.recoverLedgerHistory(view, f.k1, epoch))).toBe('invalid-input');
+      expect(code(EpochKeys.recoverLedgerHistory({ ...view }, f.k1, 1))).toBe('unauthorized');
     });
     it('wipes operation-owned key buffers on recovery/random failure without touching caller keys', () => {
       const f = epochFixture();

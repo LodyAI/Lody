@@ -10,7 +10,22 @@ import {
   Semaphore,
   Result,
 } from 'effect';
-import { VerifiedLedger } from '@lody/e2ee-core';
+import { VerifiedLedger, makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
+import { wipeRecoveryPackage, accountUserId, prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import type { E2eeMemberOffer } from '@lody/cloud-api';
+import {
+  decodeMemberKeyPackage,
+  encodeMemberKeyPackage,
+  memberPairingOffer,
+  memberPairingOfferFor,
+  MemberOfferSchema,
+} from './member';
+import {
+  prepareVaultRestore,
+  recoveryRestoreProgress,
+  scopedRecoveryVault,
+  type PersonalHostRecoveryInput,
+} from './recovery-restore';
 import { Bytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
 import {
   ClientApprovalEvidenceStore,
@@ -23,6 +38,7 @@ import {
   LedgerSync,
   LedgerViewSource,
   LedgerViewSourceError,
+  type ClientInstallation,
 } from '@lody/e2ee-core/services';
 import {
   PersonalHostPlatform,
@@ -35,7 +51,7 @@ import {
   acquirePersonalCustody,
   decode,
   openPreparedIdentity,
-  preparePersonalIdentity,
+  preparePersonalIdentityWithOpened,
   sameBinding,
   type PreparedPersonalIdentity,
 } from './installation';
@@ -47,7 +63,8 @@ import {
   type PersonalPairingOffer,
 } from './pairing';
 import { openPersonalSession } from './session';
-import { fail } from './errors';
+import { fail, verifiedAccessLoss } from './errors';
+import { boundedBy } from './deadline';
 import { toHex, fromHex } from './bytes';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { qualifyPersonalLedgerOrigin } from './ledger';
@@ -61,8 +78,14 @@ export const ACCOUNT_PAIRING_ENDORSER = '00'.repeat(32);
  * request and reopen finds the same identity and journal. */
 export function accountPairingOffer(
   scope: { readonly workspaceId: string; readonly genesis: Bytes.GenesisHash },
-  pin: { readonly genesisRecordHex: string; readonly membershipId: string }
+  pin: { readonly genesisRecordHex: string; readonly membershipId: string },
+  /** The lowercase signing key of the revoked identity this request replaces. Each
+   * replacement gets its own fixed session, so the revoked key is never reused. */
+  replacing?: string
 ): PersonalPairingOffer {
+  const session = replacing
+    ? `lody-e2ee/account-pairing-session/v1\0${scope.workspaceId}\0replaces\0${replacing}`
+    : `lody-e2ee/account-pairing-session/v1\0${scope.workspaceId}`;
   return {
     version: 1,
     workspaceId: scope.workspaceId,
@@ -70,9 +93,7 @@ export function accountPairingOffer(
     genesisRecordHex: pin.genesisRecordHex,
     endorser: ACCOUNT_PAIRING_ENDORSER,
     membershipId: pin.membershipId,
-    pairingSessionId: toHex(
-      sha256(new TextEncoder().encode(`lody-e2ee/account-pairing-session/v1\0${scope.workspaceId}`))
-    ).slice(0, 32),
+    pairingSessionId: toHex(sha256(new TextEncoder().encode(session))).slice(0, 32),
   };
 }
 const parse = <A>(v: Uint8Array) =>
@@ -119,6 +140,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     serial = yield* Semaphore.make(1);
   let closed = false;
   const guard = Effect.suspend(() => (closed ? Effect.fail(fail('closed')) : Effect.void));
+  // Remote calls run under the host's serial permit: each is bounded so a stalled relay
+  // releases it. Originals are retained before every call; a retry resends those exact
+  // bytes, and an unknown outcome never prepares another identity or key package.
+  const bounded = boundedBy(platform.deadlines);
   const close = yield* Effect.cached(
     Effect.uninterruptible(
       Effect.gen(function* () {
@@ -154,9 +179,25 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     Context.add(ClientCustodyWriter, writer),
     Context.add(ClientPairingOriginalStore, pairings)
   );
-  const prepare = (offer: PersonalPairingOffer, replacement = false, existingOnly = false) =>
+  const prepareScoped = (
+    offer: PersonalPairingOffer,
+    replacement = false,
+    existingOnly = false,
+    verifiedLost = false
+  ) =>
+    preparePersonalIdentityWithOpened(offer, replacement, existingOnly, verifiedLost).pipe(
+      Effect.provide(base)
+    );
+  const prepare = (
+    offer: PersonalPairingOffer,
+    replacement = false,
+    existingOnly = false,
+    verifiedLost = false
+  ) =>
     Effect.scoped(
-      preparePersonalIdentity(offer, replacement, existingOnly).pipe(Effect.provide(base))
+      prepareScoped(offer, replacement, existingOnly, verifiedLost).pipe(
+        Effect.map(({ prepared }) => prepared)
+      )
     );
   const publicPrepared = (p: PreparedPersonalIdentity) =>
     Object.freeze({
@@ -249,8 +290,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       yield* Effect.fromResult(assertPersonalAdmission(p.binding, request, approval.view));
       return approval;
     });
-  const loadApproval = (p: PreparedPersonalIdentity) =>
-    withIdentity(p, (identity) =>
+  const loadApproval = (
+    p: PreparedPersonalIdentity,
+    preopened?: Effect.Success<ReturnType<typeof openPreparedIdentity>>
+  ) => {
+    const body = (identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>) =>
       Effect.gen(function* () {
         const row = yield* pairings.load(key(p, 'approval'));
         if (!row) return yield* fail('approval-required');
@@ -286,7 +330,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         if (chunks) proof = yield* Effect.forEach(chunks, (chunk) => parse(chunk));
         else {
           yield* guard;
-          const source = yield* history(identity.credential);
+          const source = yield* bounded(history(identity.credential));
           yield* guard;
           proof = yield* Effect.fromResult(captureHistoryPages(source));
         }
@@ -307,8 +351,9 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             proof.map((page) => encode(page))
           );
         return qualified;
-      })
-    );
+      });
+    return preopened ? Effect.scoped(body(preopened)) : withIdentity(p, body);
+  };
   const exchangeOriginal = (p: PreparedPersonalIdentity, action: PersonalExchange['action']) =>
     withIdentity(p, (identity) =>
       Effect.gen(function* () {
@@ -334,7 +379,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         if (row.receipt) response = yield* parse<PersonalExchangeResponse>(row.receipt);
         else {
           yield* guard;
-          response = yield* exchange({ ...original, action });
+          response = yield* bounded(exchange({ ...original, action }));
           yield* guard;
           response = yield* Effect.try({
             try: () => {
@@ -514,6 +559,63 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       );
       return undefined;
     });
+  /** This installation's account-pairing originals: the offer its current identity was
+   * requested under, and the replacement candidate requested for it, if any. */
+  const accountOriginals = (current: ClientInstallation) =>
+    Effect.gen(function* () {
+      const self = toHex(current.binding.device.toBytes());
+      const successor = accountPairingOffer(
+        platform.scope,
+        { genesisRecordHex: '', membershipId: '' },
+        self
+      ).pairingSessionId;
+      let own: PersonalPairingOffer | null = null,
+        candidate: PersonalPairingOffer | null = null;
+      let cursor: string | null = null;
+      for (let page = 0; page < 256; page++) {
+        const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
+          yield* pairings.list(current.binding, cursor, 64);
+        for (const entry of listed.entries) {
+          if (entry.key.purpose !== 'request') continue;
+          const saved = yield* parse<{
+            binding?: { device?: unknown; installationId?: unknown };
+            offer?: PersonalPairingOffer;
+          }>(entry.value.original);
+          if (saved.offer?.endorser !== ACCOUNT_PAIRING_ENDORSER) continue;
+          const mine =
+            saved.binding?.device === self &&
+            saved.binding.installationId === current.binding.installationId;
+          if (mine) own = saved.offer;
+          else if (saved.offer.pairingSessionId === successor) candidate = saved.offer;
+        }
+        if (listed.next === null) break;
+        if (page === 255 || listed.next === cursor) return yield* fail('corrupt');
+        cursor = listed.next;
+      }
+      return { own, candidate, self };
+    });
+  /** The identity account pairing works with. A replacement is created only when the
+   * complete signed history, verified here from the pinned genesis, classifies the
+   * current identity as revoked or its member removed; the revoked key is never reused.
+   * Without that evidence the current or pending identity is reused as before. */
+  const accountIdentity = (
+    pin: { genesisRecordHex: string; membershipId: string },
+    history?: unknown
+  ) =>
+    Effect.gen(function* () {
+      const base = accountPairingOffer(platform.scope, pin);
+      const current = yield* installations.read();
+      if (!current) return yield* prepare(base);
+      const { own, candidate, self } = yield* accountOriginals(current);
+      if (candidate) return yield* prepare(candidate, true, true);
+      if (history !== undefined) {
+        const view = yield* verifyPersonalHistory(base, history);
+        if (verifiedAccessLoss(view, self))
+          return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
+      }
+      if (current.phase !== 'ready') return yield* prepare(base);
+      return yield* prepare(own ?? base);
+    });
   /** Account pairing: verify an invitation for the given endorser against this
    * device's prepared identity, and retain it as the approval original. */
   const acceptAccount = (input: {
@@ -521,16 +623,37 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     membershipId: string;
     invitationHex: string;
     endorser: string;
+    history?: unknown;
   }) =>
     Effect.gen(function* () {
-      const p = yield* prepare(accountPairingOffer(platform.scope, input));
+      const p = yield* accountIdentity(input);
       if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
       const descriptor = {
         kind: 'snapshot' as const,
         invitationHex: input.invitationHex,
         endorser: input.endorser,
       };
-      const approval = yield* withIdentity(p, () => verifyApproval(p, descriptor));
+      const approval = yield* withIdentity(p, (identity) =>
+        Effect.gen(function* () {
+          const approved = yield* verifyApproval(p, descriptor);
+          if (input.history === undefined) return approved;
+          const pages = yield* Effect.fromResult(captureHistoryPages(input.history));
+          const qualified = yield* verifyApproval(
+            p,
+            {
+              kind: 'history',
+              origin: { invitationHex: input.invitationHex, endorser: input.endorser },
+            },
+            pages
+          );
+          const store = yield* evidence(p, identity);
+          yield* store.retain(
+            p.offer.pairingSessionId,
+            pages.map((page) => encode(page))
+          );
+          return qualified;
+        })
+      );
       yield* pairings.compareAndSet(key(p, 'approval'), null, {
         revision: 1,
         original: encode({ version: 1, offer: p.offer, requestHex: p.requestHex, ...descriptor }),
@@ -540,15 +663,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     });
   /** Account pairing without an invitation (Member approver): verify the complete
    * signed history and this device's admission, then retain the pages and approval. */
-  const acceptAccountHistory = (input: {
-    genesisRecordHex: string;
-    membershipId: string;
-    pages: unknown;
-  }) =>
+  /** Verify the complete signed history and this identity's admission, then retain
+   * the pages and the approval original. */
+  const acceptHistoryFor = (p: PreparedPersonalIdentity, source: unknown) =>
     Effect.gen(function* () {
-      const p = yield* prepare(accountPairingOffer(platform.scope, input));
       if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
-      const pages = yield* Effect.fromResult(captureHistoryPages(input.pages));
+      const pages = yield* Effect.fromResult(captureHistoryPages(source));
       const descriptor = { kind: 'history' as const };
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
@@ -572,12 +692,413 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         })
       );
     });
+  /** Account pairing without an invitation (Member approver): verify the complete
+   * signed history and this device's admission, then retain the pages and approval. */
+  const acceptAccountHistory = (input: {
+    genesisRecordHex: string;
+    membershipId: string;
+    pages: unknown;
+    offer?: PersonalPairingOffer;
+  }) =>
+    Effect.flatMap(input.offer ? prepare(input.offer) : accountIdentity(input), (p) =>
+      acceptHistoryFor(p, input.pages)
+    );
+  const prepareRetainedScoped = (offer: PersonalPairingOffer) =>
+    prepareScoped(offer, false, true).pipe(
+      Effect.catchIf(
+        (error) => (error as { code?: string }).code === 'conflict',
+        () => prepareScoped(offer, true, true)
+      )
+    );
+  const accountOpenScoped = (offer: PersonalPairingOffer, existingOnly: boolean) =>
+    Effect.gen(function* () {
+      const retainedOrNew = (selected: PersonalPairingOffer) =>
+        existingOnly ? prepareRetainedScoped(selected) : prepareScoped(selected);
+      const current = yield* installations.read();
+      if (!current || current.phase !== 'ready') return yield* retainedOrNew(offer);
+      const { own, candidate } = yield* accountOriginals(current);
+      if (candidate) {
+        const result = yield* prepareScoped(candidate, true, true);
+        if (yield* pairings.load(key(result.prepared, 'approval'))) return result;
+      }
+      return yield* retainedOrNew(own ?? offer);
+    });
+  /** An existing identity for this offer, current or the replacement candidate a member
+   * join after an ended one prepares; never creates one. */
+  const prepareRetained = (offer: PersonalPairingOffer) =>
+    Effect.scoped(prepareRetainedScoped(offer).pipe(Effect.map(({ prepared }) => prepared)));
+  const restoreRecovery = (input: PersonalHostRecoveryInput) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopedVault = yield* scopedRecoveryVault(input.vault, input.reference);
+        // Package authentication precedes allocating a local device or accepting server pins.
+        const pin = yield* Effect.acquireUseRelease(
+          scopedVault.readEntry(input.reference),
+          (bundle) =>
+            Effect.succeed({
+              genesisHash: bundle.genesis,
+              genesisRecordHex: toHex(bundle.trust.genesisRecord),
+              membershipId: bundle.membershipId,
+            }),
+          (bundle) => Effect.sync(() => wipeRecoveryPackage(bundle))
+        );
+        if (pin.genesisHash !== toHex(platform.scope.genesis.toBytes()))
+          return yield* fail('scope-mismatch');
+        const offer = input.offer ? { ...input.offer } : accountPairingOffer(platform.scope, pin);
+        if (
+          offer.workspaceId !== platform.scope.workspaceId ||
+          offer.genesisHash !== pin.genesisHash ||
+          offer.genesisRecordHex !== pin.genesisRecordHex ||
+          offer.membershipId !== pin.membershipId
+        )
+          return yield* fail('scope-mismatch');
+        const history = yield* input.pages();
+        const initial = yield* verifyPersonalHistory(offer, history);
+        let snapshot = { pages: history, view: initial };
+        let dirty = false;
+        const current = () =>
+          Effect.gen(function* () {
+            if (!dirty) return snapshot.view;
+            const nextPages = yield* input.pages();
+            const nextView = yield* verifyPersonalHistory(offer, nextPages);
+            yield* Effect.fromResult(requireLedgerContinuation(snapshot.view, nextView));
+            snapshot = { pages: nextPages, view: nextView };
+            dirty = false;
+            return nextView;
+          });
+        const user = yield* Effect.fromResult(accountUserId(platform.scope.accountId));
+        const member = initial.inspectState().members.get(pin.membershipId);
+        if (!member || !member.userId.equals(user)) return yield* fail('scope-mismatch');
+        const account = offer.endorser === ACCOUNT_PAIRING_ENDORSER;
+        const p = account ? yield* accountIdentity(pin, history) : yield* prepare(offer);
+        const lost = account
+          ? null
+          : verifiedAccessLoss(initial, toHex(p.binding.device.toBytes()));
+        if (lost) return yield* Effect.fail(lost);
+        const progress = recoveryRestoreProgress(input.local, platform.scope.workspaceId);
+        yield* progress.begin();
+        const keys = memoryRecoveryEpochKeys();
+        yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()));
+        const result = yield* withIdentity(p, (identity) =>
+          Effect.gen(function* () {
+            const plan = yield* prepareVaultRestore({
+              vault: scopedVault,
+              local: input.local,
+              reference: input.reference,
+              ports: (anchor) =>
+                Effect.gen(function* () {
+                  if (
+                    !anchor.genesis.equals(p.binding.genesis) ||
+                    toHex(anchor.membershipId.toBytes()) !== pin.membershipId
+                  )
+                    return yield* fail('scope-mismatch');
+                  return {
+                    personalSigner: identity.device,
+                    ledger: current,
+                    fetchCurrentEnvelope: input.fetchCurrentEnvelope,
+                    installed: keys,
+                    submitOriginalAsRecovery: (record, recovery, credential) =>
+                      input
+                        .submitOriginalAsRecovery(
+                          record,
+                          recovery,
+                          credential,
+                          identity.request.credentialHash
+                        )
+                        .pipe(
+                          Effect.ensuring(
+                            Effect.sync(() => {
+                              dirty = true;
+                            })
+                          )
+                        ),
+                    acquirePersonal: () => Effect.fail(fail('unsupported')),
+                  };
+                }),
+            });
+            const workflow = yield* makeWorkspaceRecovery(plan.workflow);
+            return yield* workflow.restoreFromRecovery({
+              personal: { ...identity.device, encryptionPublicKey: identity.device.enc },
+              submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
+            });
+          })
+        );
+        if (result.outcome !== 'Committed') return { outcome: result.outcome, offer };
+        if (dirty) yield* current();
+        const approval = yield* acceptHistoryFor(p, snapshot.pages);
+        yield* activateReplacement(p, approval);
+        // Only the admitted session installs recovered opaque keys, through the same
+        // InstalledEpochKeys commitment/protection/readback boundary as normal reception.
+        yield* openPersonalSession({ ...p, replacing: null }, approval, {
+          recovered: keys.entries(),
+        }).pipe(Effect.provide(base));
+        yield* progress.finish(result.partialEpochKey);
+        return {
+          outcome: 'Committed' as const,
+          partialEpochKey: result.partialEpochKey,
+          offer,
+        };
+      })
+    );
+  /** The member join retained for this identity: the exact invitation and its public
+   * key package, written once before any network and reused on every retry. */
+  type MemberOriginal = {
+    version: 1;
+    kind: 'member';
+    offer: E2eeMemberOffer;
+    keyPackageHex: string;
+  };
+  const memberOriginal = (p: PreparedPersonalIdentity) =>
+    Effect.gen(function* () {
+      const row = yield* pairings.load(key(p, 'claim'));
+      // A settled join (its terminal receipt written) is over: never pending or claimable.
+      if (!row || row.receipt) return null;
+      const saved = yield* parse<MemberOriginal>(row.original);
+      if (saved.version !== 1 || saved.kind !== 'member') return yield* fail('conflict');
+      return saved;
+    });
+  /** Earlier member joins of this identity that the relay confirms ended (rejected,
+   * cancelled, expired or revoked) get the exact terminal receipt the installation
+   * accepts as settled, so the never-admitted device can request another membership.
+   * An admitted join or a still-live request keeps refusing the new invitation. */
+  const settleOtherMembers = (keep: string) =>
+    Effect.gen(function* () {
+      const current = yield* installations.read();
+      if (!current) return undefined;
+      let cursor: string | null = null;
+      for (let page = 0; page < 256; page++) {
+        const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
+          yield* pairings.list(current.binding, cursor, 64);
+        for (const entry of listed.entries) {
+          if (
+            entry.key.purpose !== 'claim' ||
+            entry.key.pairingSessionId === keep ||
+            entry.value.receipt
+          )
+            continue;
+          const saved = yield* parse<{ kind?: string } & Partial<MemberOriginal>>(
+            entry.value.original
+          );
+          if (saved.kind !== 'member') continue;
+          if (yield* pairings.load({ ...entry.key, purpose: 'approval' }))
+            return yield* fail('conflict');
+          const request = yield* pairings.load({ ...entry.key, purpose: 'request' });
+          if (!request) return yield* fail('corrupt');
+          const { requestHex } = yield* parse<{ requestHex: string }>(request.original);
+          const port = platform.members;
+          if (!port?.retire) return yield* fail('unsupported');
+          yield* guard;
+          const reply = yield* bounded(
+            port.retire({
+              token: saved.offer!.token,
+              keyPackageHex: saved.keyPackageHex!,
+            })
+          );
+          yield* guard;
+          if (reply.state !== 'cancelled') return yield* fail('conflict');
+          yield* pairings.compareAndSet(entry.key, entry.value.revision, {
+            ...entry.value,
+            revision: entry.value.revision + 1,
+            receipt: encode({
+              version: 1,
+              accountId: entry.key.accountId,
+              workspaceId: entry.key.workspaceId,
+              genesisHash: toHex(entry.key.genesis.toBytes()),
+              pairingSessionId: entry.key.pairingSessionId,
+              requestHex,
+              status: 'cancelled',
+            }),
+          });
+        }
+        if (listed.next === null) break;
+        if (page === 255 || listed.next === cursor) return yield* fail('corrupt');
+        cursor = listed.next;
+      }
+      return undefined;
+    });
+  const relay = () => {
+    const port = platform.members;
+    return port?.submit && port.claim
+      ? Effect.succeed({ submit: port.submit.bind(port), claim: port.claim.bind(port) })
+      : Effect.fail(fail('unsupported'));
+  };
+  /** Joining a team: sign a core JoinRequest with this workspace's prepared device and
+   * submit its key package. The original is retained before the network; a retry of the
+   * same invitation resubmits it and never signs another. */
+  const prepareMember = (source: E2eeMemberOffer) =>
+    Effect.gen(function* () {
+      const ports = yield* relay();
+      const { offer, pairingOffer, saved } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const offer = yield* Effect.try({
+            try: () => MemberOfferSchema.parse(source),
+            catch: (cause) => fail('invalid-input', cause),
+          });
+          if (
+            offer.workspaceId !== platform.scope.workspaceId ||
+            offer.genesisHash !== toHex(platform.scope.genesis.toBytes())
+          )
+            return yield* fail('scope-mismatch');
+          const pairingOffer = yield* Effect.try({
+            try: () => memberPairingOffer(platform.scope.accountId, offer),
+            catch: (cause) => fail('invalid-input', cause),
+          });
+          yield* settleOtherMembers(pairingOffer.pairingSessionId);
+          const { prepared: p, opened } = yield* preparePersonalIdentityWithOpened(
+            pairingOffer
+          ).pipe(
+            Effect.provide(base),
+            Effect.catchIf(
+              (error) => (error as { code?: string }).code === 'conflict',
+              () => preparePersonalIdentityWithOpened(pairingOffer, true).pipe(Effect.provide(base))
+            )
+          );
+          let saved = yield* memberOriginal(p);
+          if (saved && JSON.stringify(saved.offer) !== JSON.stringify(offer))
+            return yield* fail('conflict');
+          if (!saved) {
+            const buildKeyPackage = (
+              identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>
+            ) =>
+              Effect.gen(function* () {
+                const request = yield* prepareJoinRequest({
+                  genesis: p.binding.genesis,
+                  requestId: Result.getOrThrow(
+                    Bytes.requestId(fromHex(pairingOffer.pairingSessionId))
+                  ),
+                  userId: yield* Effect.fromResult(accountUserId(platform.scope.accountId)),
+                  encryptionPublicKey: identity.device.enc,
+                  expiresAt: offer.expiresAt,
+                  signer: identity.device,
+                });
+                // The identity already bound its credential to this request id.
+                return encodeMemberKeyPackage({
+                  request,
+                  credentialHash: identity.request.credentialHash,
+                  bindingSignature: fromHex(identity.request.bindingSignature),
+                });
+              });
+            // Reused identity buffers are wiped when this Scope closes before network I/O.
+            const keyPackageHex = opened
+              ? yield* buildKeyPackage(opened)
+              : yield* withIdentity(p, buildKeyPackage);
+            const original: MemberOriginal = { version: 1, kind: 'member', offer, keyPackageHex };
+            yield* pairings.compareAndSet(key(p, 'claim'), null, {
+              revision: 1,
+              original: encode(original),
+              receipt: null,
+            });
+            saved = yield* memberOriginal(p);
+            if (!saved || saved.keyPackageHex !== keyPackageHex) return yield* fail('conflict');
+          }
+          return { offer, pairingOffer, saved };
+        })
+      );
+      yield* guard;
+      const reply = yield* bounded(
+        ports.submit({ token: offer.token, keyPackageHex: saved.keyPackageHex })
+      );
+      yield* guard;
+      if (
+        reply.accountId !== platform.scope.accountId ||
+        reply.workspaceId !== offer.workspaceId ||
+        reply.keyPackageHex !== saved.keyPackageHex ||
+        reply.requestId !== pairingOffer.pairingSessionId
+      )
+        return yield* fail('scope-mismatch');
+      return { request: reply, offer: pairingOffer };
+    });
+  /** The join retained behind an identity offer: only an offer this account derived from
+   * the retained invitation qualifies, so a personal pairing identity never reads as one. */
+  const retainedMember = (pairingOffer: PersonalPairingOffer) =>
+    Effect.gen(function* () {
+      const p = yield* prepareRetained(pairingOffer);
+      const saved = yield* memberOriginal(p);
+      if (!saved) return null;
+      // Compare with the request id this join was signed for, not a fresh derivation: a join
+      // retained before email ids became token-derived, or before offers were signed, keeps
+      // its original request and stays claimable.
+      const derived = yield* Effect.try({
+        try: () =>
+          memberPairingOfferFor(
+            MemberOfferSchema.parse(saved.offer),
+            toHex(decodeMemberKeyPackage(saved.keyPackageHex).request.requestId.toBytes())
+          ),
+        catch: (cause) => fail('corrupt', cause),
+      });
+      if (JSON.stringify(derived) !== JSON.stringify(p.offer)) return yield* fail('conflict');
+      return { p, saved };
+    });
+  /** The relay's `committed` is only a hint: admission is accepted from this device's
+   * own verified full signed history, through the same approval original as pairing. */
+  const claimMember = (pairingOffer: PersonalPairingOffer, requestId: string) =>
+    Effect.gen(function* () {
+      const ports = yield* relay();
+      const found = yield* retainedMember(pairingOffer);
+      if (!found || found.p.offer.pairingSessionId !== requestId)
+        return yield* fail('approval-required');
+      const { p, saved } = found;
+      if (yield* pairings.load(key(p, 'approval'))) {
+        yield* loadApproval(p);
+        return { state: 'committed' as const };
+      }
+      yield* guard;
+      const reply = yield* bounded(ports.claim({ workspaceId: p.binding.workspaceId, requestId }));
+      yield* guard;
+      if (
+        reply.accountId !== platform.scope.accountId ||
+        reply.workspaceId !== p.binding.workspaceId ||
+        reply.requestId !== requestId ||
+        reply.keyPackageHex !== saved.keyPackageHex
+      )
+        return yield* fail('scope-mismatch');
+      if (reply.state !== 'committed') return { state: reply.state };
+      if (!history) return yield* fail('unsupported');
+      const pages = yield* withIdentity(p, (identity) =>
+        Effect.gen(function* () {
+          yield* guard;
+          const pages = yield* bounded(history(identity.credential));
+          yield* guard;
+          return pages;
+        })
+      );
+      yield* acceptHistoryFor(p, pages);
+      return { state: 'committed' as const };
+    });
   return Object.freeze({
     close: () => close,
+    /** Join a team from an independently transferred member invitation. Returns the
+     * relay's request and the identity offer to retain for this workspace. */
+    prepareMember: (offer: E2eeMemberOffer) => run(prepareMember(offer)),
+    /** Accept this device's admission once its signed history shows it; the retained
+     * identity offer then opens the workspace like any approved pairing. */
+    claimMember: (pairingOffer: PersonalPairingOffer, requestId: string) =>
+      run(claimMember(pairingOffer, requestId)),
+    /** The retained invitation behind an identity offer, or null for a personal pairing. */
+    memberJoin: (pairingOffer: PersonalPairingOffer) =>
+      run(
+        Effect.gen(function* () {
+          const found = yield* retainedMember(pairingOffer);
+          if (!found) return null;
+          // This device's retained approval original exists only after its admission was
+          // accepted from the verified history. It is a display hint for a reopened page,
+          // which still claims once; it grants nothing.
+          const joined = !!(yield* pairings.load(key(found.p, 'approval')));
+          return {
+            offer: found.saved.offer,
+            requestId: found.p.offer.pairingSessionId,
+            ...(joined ? { joined: true as const } : {}),
+          };
+        })
+      ),
+    /** Recover this pinned workspace from an authenticated vault; no private key escapes. */
+    restoreRecovery: (input: PersonalHostRecoveryInput) => run(restoreRecovery(input)),
     /** Account pairing: create or reuse this workspace's identity for a verified
      * genesis record and membership. Protection comes from the platform's custody. */
-    prepareAccount: (pin: { genesisRecordHex: string; membershipId: string }) =>
-      run(prepare(accountPairingOffer(platform.scope, pin)).pipe(Effect.map(publicPrepared))),
+    /** `history`, when given, is the complete public signed history; it is verified here
+     * and only decides whether a revoked identity gets its replacement. */
+    prepareAccount: (pin: { genesisRecordHex: string; membershipId: string; history?: unknown }) =>
+      run(accountIdentity(pin, pin.history).pipe(Effect.map(publicPrepared))),
     acceptAccount: (input: Parameters<typeof acceptAccount>[0]) =>
       run(Effect.asVoid(acceptAccount(input))),
     acceptAccountHistory: (input: Parameters<typeof acceptAccountHistory>[0]) =>
@@ -586,10 +1107,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       run(prepare(offer, replacement).pipe(Effect.map(publicPrepared))),
     begin: (offer: PersonalPairingOffer, replacement = false) =>
       run(Effect.flatMap(prepare(offer, replacement), (p) => exchangeOriginal(p, 'begin'))),
-    claim: (offer: PersonalPairingOffer, replacement = false) =>
+    claim: (offer: PersonalPairingOffer, replacement = false, existingOnly = false) =>
       run(
         Effect.gen(function* () {
-          const p = yield* prepare(offer, replacement);
+          const p = yield* prepare(offer, replacement, existingOnly);
           const existing = yield* pairings.load(key(p, 'approval'));
           if (existing) {
             yield* loadApproval(p);
@@ -600,25 +1121,61 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return result;
         })
       ),
-    cancel: (offer: PersonalPairingOffer, replacement = false) =>
-      run(Effect.flatMap(prepare(offer, replacement), (p) => exchangeOriginal(p, 'cancel'))),
+    cancel: (offer: PersonalPairingOffer, replacement = false, existingOnly = false) =>
+      run(
+        Effect.flatMap(prepare(offer, replacement, existingOnly), (p) =>
+          exchangeOriginal(p, 'cancel')
+        )
+      ),
     scope: platform.scope,
     capabilities: Object.freeze({
       rpc: !!platform.rpc,
+      iroh: !!(platform.rpc && platform.iroh),
       contentToken: !!platform.contentToken,
       machineSharing: !!platform.machineSharing,
+      members: !!platform.members,
+      memberJoin: !!(platform.members?.submit && platform.members.claim && history),
     }),
     open: (offer: PersonalPairingOffer, replacement = false, existingOnly = false) =>
       run(
         Effect.gen(function* () {
-          const p = yield* prepare(offer, replacement, existingOnly),
-            approval = yield* loadApproval(p);
-          yield* activateReplacement(p, approval);
-          yield* guard;
-          return yield* Scope.provide(
-            openPersonalSession({ ...p, replacing: null }, approval).pipe(Effect.provide(base)),
-            owner
-          );
+          let ownedScope: Scope.Closeable | null = yield* Scope.fork(owner);
+          const takeScope = (): Scope.Closeable => {
+            const scope = ownedScope;
+            ownedScope = null;
+            return scope!;
+          };
+          const closeOwned = () =>
+            ownedScope ? Scope.close(takeScope(), Exit.void).pipe(Effect.orDie) : Effect.void;
+          return yield* Effect.gen(function* () {
+            // A member join's replacement identity opens, and is activated, from its offer.
+            const { prepared: p, opened } = yield* (
+              !replacement && offer.endorser === ACCOUNT_PAIRING_ENDORSER
+                ? accountOpenScoped(offer, existingOnly)
+                : existingOnly && !replacement
+                  ? prepareRetainedScoped(offer)
+                  : prepareScoped(offer, replacement, existingOnly)
+            ).pipe(Scope.provide(ownedScope!));
+            const approval = yield* loadApproval(p, opened);
+            if (p.replacing) {
+              yield* closeOwned();
+              yield* activateReplacement(p, approval);
+              yield* guard;
+              return yield* Scope.provide(
+                openPersonalSession({ ...p, replacing: null }, approval).pipe(Effect.provide(base)),
+                owner
+              );
+            }
+            yield* guard;
+            const preopened = opened ? { identity: opened, scope: takeScope() } : undefined;
+            if (!preopened) yield* closeOwned();
+            return yield* Scope.provide(
+              openPersonalSession({ ...p, replacing: null }, approval, { preopened }).pipe(
+                Effect.provide(base)
+              ),
+              owner
+            );
+          }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? closeOwned() : Effect.void)));
         })
       ),
   });

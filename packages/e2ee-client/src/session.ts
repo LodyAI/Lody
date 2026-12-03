@@ -1,6 +1,8 @@
-import { makePersonalKeyMaintenance } from './maintenance';
+import { makeRemoteMachinePairing } from './remote-machine';
+import { makePersonalKeyMaintenance, type PersonalKeyRoundMode } from './maintenance';
 import {
   Cause,
+  Clock,
   Context,
   Effect,
   Exit,
@@ -12,6 +14,7 @@ import {
   Result,
 } from 'effect';
 import {
+  makeWorkspaceRecovery,
   InstalledEpochHistory,
   InstalledEpochKeys,
   KeyReceiver,
@@ -23,12 +26,16 @@ import {
   WorkspaceControl,
 } from '@lody/e2ee-core';
 import {
+  epochHistoryPacket,
   getCommittedEpochStagingKey,
   requireLedgerContinuation,
   decodeRecord,
+  hashRecordBytes,
   prepareLedgerCommand,
   signLedgerRecord,
   signLedgerSnapshot,
+  signExecutionIntent,
+  verifyDeviceCredentialBinding,
   type LedgerCommand,
   Bytes,
 } from '@lody/e2ee-core/protocol';
@@ -48,6 +55,7 @@ import {
   LedgerSync,
   LedgerLog,
   LedgerPinStore,
+  LedgerFeedInvalidation,
   SubmissionJournal,
   LedgerViewSource,
   LedgerViewSourceError,
@@ -69,29 +77,128 @@ import {
   type PreparedPersonalIdentity,
 } from './installation';
 import { PersonalHostPlatform, PersonalMachineSharing, type PersonalApproval } from './platform';
-import { assertPersonalAdmission } from './admission';
+import { boundedBy } from './deadline';
+import { assertPersonalAdmission, captureHistoryPages } from './admission';
+import { accountPairingMailboxPreview } from './account-requester';
+import type { E2eeAccountPairingMailboxPreview } from '@lody/cloud-api';
+import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import { fail } from './errors';
+import type { PersonalRecoverySetupInput } from './recovery-restore';
 import { fromHex, toHex } from './bytes';
+// The subpath, never the package index: this host runs in browsers.
+import {
+  encodeE2eeIntentRecord,
+  scheduleDeclarationSubject,
+} from '@lody/shared/e2ee-execution-intent';
+import type { ScheduleDocument } from '@lody/shared';
 import { encodePersonalInvitation } from './pairing';
+import { decodeMemberKeyPackage, signMemberOffer } from './member';
+import { irohTargetDevice, makePersonalIrohRoute } from './iroh-route';
+import type { PersonalIrohEndpoint } from './platform';
 
+/** How far ahead of the verified epoch an unverified content frame may point and still
+ * count as ledger lag (Streams faster than the ledger feed) rather than forgery. Desktop
+ * applies the same bound. */
+const LEDGER_LOOKAHEAD_EPOCHS = 4;
+type TurnSyncCell = {
+  current: { readonly length: number; readonly head: Bytes.RecordHash } | null;
+};
+const TurnSyncRef = Context.Reference<TurnSyncCell | null>('@lody/e2ee-client/TurnSyncRef', {
+  defaultValue: () => null,
+});
+type ReadCycleCell = {
+  installationChecked: boolean;
+  view: import('@lody/e2ee-core').LedgerView | null;
+  version: number;
+};
+const ReadCycleRef = Context.Reference<ReadCycleCell | null>('@lody/e2ee-client/ReadCycleRef', {
+  defaultValue: () => null,
+});
+function makeSessionReadCycle() {
+  let version = 0;
+  let onInvalidate: (() => void) | undefined;
+  let lastHead: Bytes.RecordHash | null = null;
+  let lastLength = -1;
+  const invalidate = () => {
+    version++;
+    onInvalidate?.();
+  };
+  return {
+    version: () => version,
+    invalidate,
+    bindKeyInvalidation: (fn: () => void) => {
+      onInvalidate = fn;
+    },
+    noteFeedState: (state: import('@lody/e2ee-core').LedgerFeedState) => {
+      if (
+        lastLength !== -1 &&
+        (state.view.length !== lastLength || !lastHead || !state.view.head.equals(lastHead))
+      ) {
+        invalidate();
+      }
+      lastLength = state.view.length;
+      lastHead = state.view.head;
+      return state;
+    },
+    run: <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.suspend(() =>
+        Effect.provideService(effect, ReadCycleRef, {
+          installationChecked: false,
+          view: null,
+          version,
+        })
+      ),
+    untilStable: <A, E>(
+      first: () => Effect.Effect<A, E>,
+      recheck: () => Effect.Effect<A, E>,
+      onConflict: () => E
+    ): Effect.Effect<A, E> =>
+      Effect.gen(function* () {
+        const before = version;
+        const initial = yield* first();
+        if (version === before) return initial;
+        for (let attempt = 0; ; attempt++) {
+          const stable = version;
+          const next = yield* recheck();
+          if (version === stable) return next;
+          if (attempt >= 15) return yield* Effect.fail(onConflict());
+        }
+      }),
+  };
+}
+export interface OpenPersonalSessionOptions {
+  readonly recovered?: readonly (readonly [number, Bytes.EpochKey])[];
+  readonly preopened?: {
+    readonly identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>;
+    readonly scope: Scope.Closeable;
+  };
+}
 /** Private composition. Product callers receive narrow operations, never signer/credential/core services. */
 export const openPersonalSession = Effect.fnUntraced(function* (
   prepared: PreparedPersonalIdentity,
-  approval: PersonalApproval
+  approval: PersonalApproval,
+  options: OpenPersonalSessionOptions = {}
 ) {
+  const recovered = options.recovered ?? [];
+  const preopened = options.preopened;
   const platform = yield* PersonalHostPlatform,
     installation = yield* ClientInstallationStore;
   const parent = yield* Scope.Scope;
   const owner = yield* Scope.fork(parent),
     operationsScope = yield* Scope.fork(parent);
   let closed = false;
+  const readCycle = makeSessionReadCycle();
+  let clearDocuments: (() => void) | undefined;
   const close = yield* Effect.cached(
     Effect.uninterruptible(
       Effect.gen(function* () {
         closed = true;
+        readCycle.invalidate();
+        clearDocuments?.();
         const exits = [
           yield* Effect.exit(Scope.close(operationsScope, Exit.void)),
           yield* Effect.exit(Scope.close(owner, Exit.void)),
+          ...(preopened ? [yield* Effect.exit(Scope.close(preopened.scope, Exit.void))] : []),
         ];
         const reasons = exits.flatMap((e) => (Exit.isFailure(e) ? e.cause.reasons : []));
         if (reasons.length) yield* Effect.failCause(Cause.fromReasons(reasons));
@@ -100,33 +207,86 @@ export const openPersonalSession = Effect.fnUntraced(function* (
   );
   yield* Effect.addFinalizer(() => close.pipe(Effect.orDie));
   const guard = Effect.gen(function* () {
-    if (closed) return yield* fail('closed');
+    if (closed) {
+      readCycle.invalidate();
+      return yield* fail('closed');
+    }
+    const cell = yield* ReadCycleRef;
+    if (cell && cell.installationChecked && cell.version === readCycle.version()) return undefined;
     const current = yield* installation.read();
-    if (!current || current.phase !== 'ready' || !sameBinding(current.binding, prepared.binding))
+    if (!current || current.phase !== 'ready' || !sameBinding(current.binding, prepared.binding)) {
+      readCycle.invalidate();
       return yield* fail('identity-lost');
+    }
+    if (cell && cell.version === readCycle.version()) cell.installationChecked = true;
     return undefined;
   });
   const work = Effect.gen(function* () {
     yield* guard;
     const { custody } = yield* acquirePersonalCustody(prepared);
-    const { device, credential, request } = yield* openPreparedIdentity(prepared, custody);
+    const { device, credential, request } = preopened
+      ? preopened.identity
+      : yield* openPreparedIdentity(prepared, custody);
     yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, approval.view));
     const identity = Layer.merge(
       Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption }),
       Layer.succeed(WorkspaceScope, { genesis: prepared.binding.genesis })
     );
-    const rawControl = yield* Layer.build(platform.control(prepared.binding, credential, approval));
+    const rawControl = yield* Layer.build(
+      platform
+        .control(prepared.binding, credential, approval)
+        .pipe(
+          Layer.provide(Layer.succeed(LedgerFeedInvalidation, { invalidate: readCycle.invalidate }))
+        )
+    );
     // Keep only owned ports: an adapter cannot replace the host's signer or verifier through an extra Layer output.
     const rawSync = Context.get(rawControl, LedgerSync),
       rawLog = Context.get(rawControl, LedgerLog);
     const sync = Object.freeze({
-      current: rawSync.current.bind(rawSync),
-      refresh: rawSync.refresh.bind(rawSync),
+      current: () => rawSync.current().pipe(Effect.map(readCycle.noteFeedState)),
+      ingest: rawSync.ingest
+        ? (
+            page: Parameters<NonNullable<typeof rawSync.ingest>>[0],
+            checkpoint: Parameters<NonNullable<typeof rawSync.ingest>>[1]
+          ) => rawSync.ingest!(page, checkpoint).pipe(Effect.map(readCycle.noteFeedState))
+        : undefined,
+      refresh: () =>
+        Effect.gen(function* () {
+          const cell = yield* TurnSyncRef;
+          if (cell?.current) {
+            const local = yield* Effect.result(rawSync.current());
+            if (
+              Result.isSuccess(local) &&
+              local.success.view.length === cell.current.length &&
+              local.success.view.head.equals(cell.current.head)
+            )
+              return readCycle.noteFeedState(local.success);
+            cell.current = null;
+          }
+          const refreshed = readCycle.noteFeedState(yield* rawSync.refresh());
+          if (cell) cell.current = { length: refreshed.view.length, head: refreshed.view.head };
+          return refreshed;
+        }),
     });
     const log = Object.freeze({
       read: rawLog.read.bind(rawLog),
+      readFrom: rawLog.readFrom?.bind(rawLog),
       appendCas: rawLog.appendCas.bind(rawLog),
     });
+    const refreshCheckpoint = (value: { checkpoint: import('@lody/e2ee-core').LedgerCheckpoint }) =>
+      Effect.gen(function* () {
+        const cell = yield* TurnSyncRef;
+        const local = yield* rawSync.current();
+        if (
+          local.view.length !== value.checkpoint.length ||
+          !local.view.head.equals(value.checkpoint.head)
+        ) {
+          if (cell) cell.current = null;
+          yield* sync.refresh();
+        } else if (cell) {
+          cell.current = { length: local.view.length, head: local.view.head };
+        }
+      });
     const controlPorts = Layer.succeedContext(
       Context.pick(
         LedgerSync,
@@ -136,10 +296,55 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       )(rawControl).pipe(
         Context.add(LedgerSync, sync),
         Context.add(LedgerLog, {
-          appendCas: log.appendCas.bind(log),
+          appendCas: (anchor, point, record) =>
+            Effect.gen(function* () {
+              const cell = yield* TurnSyncRef;
+              if (cell) cell.current = null;
+              yield* log.appendCas(anchor, point, record);
+              if (cell) {
+                const local = yield* Effect.result(rawSync.current());
+                if (Result.isSuccess(local) && local.success.view.length > point.length)
+                  cell.current = {
+                    length: local.success.view.length,
+                    head: local.success.view.head,
+                  };
+              }
+            }),
+          ...(log.readFrom
+            ? {
+                readFrom: (anchor: Bytes.GenesisHash, base: import('@lody/e2ee-core').LedgerView) =>
+                  Effect.gen(function* () {
+                    const cell = yield* TurnSyncRef;
+                    if (
+                      cell?.current &&
+                      cell.current.length === base.length &&
+                      cell.current.head.equals(base.head)
+                    ) {
+                      const local = yield* Effect.result(rawSync.current());
+                      if (
+                        Result.isSuccess(local) &&
+                        local.success.view.length === base.length &&
+                        local.success.view.head.equals(base.head)
+                      )
+                        return {
+                          records: [],
+                          checkpoint: { head: base.head, length: base.length },
+                        };
+                      cell.current = null;
+                    }
+                    const value = yield* log.readFrom!(anchor, base);
+                    yield* refreshCheckpoint(value);
+                    return value;
+                  }).pipe(
+                    Effect.mapError((cause) =>
+                      cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                    )
+                  ),
+              }
+            : {}),
           read: (anchor) =>
             log.read(anchor).pipe(
-              Effect.tap(() => sync.refresh()),
+              Effect.tap(refreshCheckpoint),
               Effect.mapError((cause) =>
                 cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
               )
@@ -155,22 +360,45 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         ),
     });
     const controlLayer = WorkspaceControl.layer.pipe(
-      Layer.provideMerge(Layer.merge(VerifiedLedger.layer, LedgerSubmission.layer)),
+      Layer.provideMerge(LedgerSubmission.layer.pipe(Layer.provideMerge(VerifiedLedger.layer))),
       Layer.provideMerge(Layer.mergeAll(identity, controlPorts, source))
     );
     const controlServices = yield* Layer.build(controlLayer);
-    const verified = Context.get(controlServices, VerifiedLedger),
+    const rawVerified = Context.get(controlServices, VerifiedLedger),
       control = Context.get(controlServices, WorkspaceControl);
+    const verified: VerifiedLedger['Service'] = VerifiedLedger.of({
+      ...rawVerified,
+      current: () =>
+        Effect.gen(function* () {
+          const cell = yield* ReadCycleRef;
+          if (cell && cell.view && cell.version === readCycle.version()) return cell.view;
+          const view = yield* rawVerified.current();
+          if (cell && cell.version === readCycle.version()) cell.view = view;
+          return view;
+        }),
+    });
+    const readLedgerView = (
+      source: () => Effect.Effect<import('@lody/e2ee-core').LedgerView, unknown>
+    ) =>
+      Effect.gen(function* () {
+        const view = yield* source();
+        yield* Effect.fromResult(requireLedgerContinuation(approval.view, view));
+        yield* guard;
+        return view;
+      });
     const ledger = Effect.fnUntraced(function* () {
       yield* guard;
-      const view = yield* verified.current();
-      yield* Effect.fromResult(requireLedgerContinuation(approval.view, view));
-      yield* guard;
-      return view;
+      return yield* readCycle.untilStable(
+        () => readLedgerView(() => verified.current()),
+        () => readLedgerView(() => rawVerified.current()),
+        () => fail('conflict')
+      );
     });
     const admitted = Effect.fnUntraced(function* () {
       const view = yield* ledger();
-      yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, view));
+      yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, view)).pipe(
+        Effect.tapError(() => Effect.sync(readCycle.invalidate))
+      );
       return view;
     });
     const submission = Context.get(controlServices, LedgerSubmission);
@@ -188,7 +416,15 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     // Readable ledger precedes lazy acquisition of every key store/backend.
     yield* ledger();
     const fibers = yield* Scope.provide(FiberSet.make(), operationsScope),
-      serial = yield* Semaphore.make(1);
+      serial = yield* Semaphore.make(1),
+      recoverySerial = yield* Semaphore.make(1);
+    // Every round held under the serial permit is bounded: a stalled remote call is
+    // interrupted at its deadline and releases the permit, so later refreshes, key rounds
+    // and management are never blocked behind it. Core keeps an interrupted write's
+    // original journaled for its exact resume; nothing is re-signed or regenerated.
+    const bounded = boundedBy(platform.deadlines);
+    const serialRound = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+      serial.withPermit(bounded(Effect.provideService(work, TurnSyncRef, { current: null })));
     const run = <A, E>(effect: Effect.Effect<A, E>, dispose?: (value: A) => void) =>
       Effect.gen(function* () {
         yield* guard;
@@ -218,68 +454,81 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     type Keys =
       | Layer.Success<typeof keyLayer>
       | EpochStagingStore
+      | ReceiveJournal
+      | DistributionJournal
       | EpochCandidateStore
       | KeyMailbox;
     let keyServices: Context.Context<Keys> | undefined;
     let maintenance: Effect.Success<ReturnType<typeof makePersonalKeyMaintenance>> | undefined;
     const keySerial = yield* Semaphore.make(1);
     const keys = () =>
-      keySerial
-        .withPermit(
-          Effect.uninterruptibleMask((restore) =>
-            Effect.gen(function* () {
-              yield* restore(admitted());
-              if (keyServices) return keyServices;
-              const child = yield* Scope.fork(owner);
-              const rawResult = yield* Effect.exit(
-                restore(
-                  Scope.provide(
-                    Layer.build(
-                      platform
-                        .keys(prepared.binding, credential)
-                        .pipe(Layer.provide(Layer.succeedContext(controlServices)))
+      keyServices
+        ? Effect.succeed(keyServices)
+        : keySerial
+            .withPermit(
+              Effect.uninterruptibleMask((restore) =>
+                Effect.gen(function* () {
+                  yield* restore(admitted());
+                  if (keyServices) return keyServices;
+                  const child = yield* Scope.fork(owner);
+                  const rawResult = yield* Effect.exit(
+                    restore(
+                      Scope.provide(
+                        Layer.build(
+                          platform
+                            .keys(prepared.binding, credential)
+                            .pipe(Layer.provide(Layer.succeedContext(controlServices)))
+                        ),
+                        child
+                      )
+                    )
+                  );
+                  if (Exit.isFailure(rawResult)) {
+                    yield* Scope.close(child, rawResult);
+                    return yield* Effect.failCause(rawResult.cause);
+                  }
+                  const rawPorts = rawResult.value;
+                  const ports = Layer.succeedContext(
+                    Context.pick(
+                      InstalledKeyStore,
+                      ReceiveJournal,
+                      RepairJournal,
+                      DistributionJournal,
+                      DeliveryOutbox,
+                      EpochCandidateStore,
+                      KeyMailbox,
+                      EpochStagingStore,
+                      EpochPublicationSource
+                    )(rawPorts)
+                  );
+                  const keyControlServices = Context.add(controlServices, VerifiedLedger, verified);
+                  const all = keyLayer.pipe(
+                    Layer.provideMerge(ports),
+                    Layer.provideMerge(
+                      clientKeyProtectors.pipe(
+                        Layer.provide(Layer.succeed(ClientKeyCustody, custody))
+                      )
                     ),
-                    child
-                  )
-                )
-              );
-              if (Exit.isFailure(rawResult)) {
-                yield* Scope.close(child, rawResult);
-                return yield* Effect.failCause(rawResult.cause);
-              }
-              const rawPorts = rawResult.value;
-              const ports = Layer.succeedContext(
-                Context.pick(
-                  InstalledKeyStore,
-                  ReceiveJournal,
-                  RepairJournal,
-                  DistributionJournal,
-                  DeliveryOutbox,
-                  EpochCandidateStore,
-                  KeyMailbox,
-                  EpochStagingStore,
-                  EpochPublicationSource
-                )(rawPorts)
-              );
-              const all = keyLayer.pipe(
-                Layer.provideMerge(ports),
-                Layer.provideMerge(
-                  clientKeyProtectors.pipe(Layer.provide(Layer.succeed(ClientKeyCustody, custody)))
-                ),
-                Layer.provide(Layer.succeedContext(controlServices))
-              );
-              const result = yield* Effect.exit(restore(Scope.provide(Layer.build(all), child)));
-              if (Exit.isFailure(result)) {
-                yield* Scope.close(child, result);
-                return yield* Effect.failCause(result.cause);
-              }
-              maintenance = yield* makePersonalKeyMaintenance().pipe(Effect.provide(result.value));
-              keyServices = result.value;
-              return keyServices;
-            })
-          )
-        )
-        .pipe(Scope.provide(owner));
+                    Layer.provide(Layer.succeedContext(keyControlServices))
+                  );
+                  const result = yield* Effect.exit(
+                    restore(Scope.provide(Layer.build(all), child))
+                  );
+                  if (Exit.isFailure(result)) {
+                    yield* Scope.close(child, result);
+                    return yield* Effect.failCause(result.cause);
+                  }
+                  maintenance = yield* makePersonalKeyMaintenance().pipe(
+                    Effect.provide(result.value)
+                  );
+                  const historyKeys = Context.get(result.value, InstalledEpochHistory);
+                  readCycle.bindKeyInvalidation(() => historyKeys.invalidate());
+                  keyServices = result.value;
+                  return keyServices;
+                })
+              )
+            )
+            .pipe(Scope.provide(owner));
     const withKeys = <A, E>(use: (context: Context.Context<Keys>) => Effect.Effect<A, E>) =>
       Effect.gen(function* () {
         const ctx = yield* keys();
@@ -288,35 +537,174 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         yield* admitted();
         return value;
       });
-    const keyRound = () =>
-      serial.withPermit(
+    const receiveFromStaging = (
+      ctx: Context.Context<Keys>,
+      view: import('@lody/e2ee-core').LedgerView,
+      epoch: number
+    ) =>
+      Effect.gen(function* () {
+        if (epoch === 0) return undefined;
+        const checked = yield* Effect.result(Context.get(ctx, InstalledEpochKeys).check(epoch));
+        if (Result.isSuccess(checked)) return undefined;
+        const located = getCommittedEpochStagingKey(view, epoch);
+        if (Result.isFailure(located)) {
+          if (view.verification === 'endorsed-snapshot') return undefined;
+          return yield* located.failure;
+        }
+        // Staging availability must not gate the independent verified mailbox path.
+        const group = yield* Context.get(ctx, EpochStagingStore)
+          .readGroup(located.success)
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (
+          group !== null &&
+          group.envelopes.some((row) => row.recipient === toHex(device.publicKey.toBytes()))
+        )
+          yield* Context.get(ctx, KeyReceiver).receiveStagedGroup(group);
+        return undefined;
+      });
+    const receiveStep = (ctx: Context.Context<Keys>) =>
+      Effect.gen(function* () {
+        const view = yield* admitted(),
+          epoch = view.inspectState().epoch.number;
+        const receiver = Context.get(ctx, KeyReceiver);
+        yield* receiveFromStaging(ctx, view, epoch);
+        if (
+          Result.isSuccess(yield* Effect.result(Context.get(ctx, InstalledEpochKeys).check(epoch)))
+        )
+          return { refreshRequired: false };
+        yield* receiver.resume(100, null);
+        const received = yield* receiver.fetchAndInstall(null, 100);
+        return { refreshRequired: received.refreshRequired ?? false };
+      });
+    const confirmedDeliveredDevices = new Map<string, number>();
+    const distributeTo = (
+      ctx: Context.Context<Keys>,
+      recipients?: readonly string[],
+      epoch?: number
+    ) =>
+      Effect.gen(function* () {
+        // Only this device's deliveries, as on the desktop: reconcile targets,
+        // resume pending sends, acknowledge ended tasks. Receive and repair stay
+        // with a full round; every task remains in the core distribution journal.
+        const distributor = Context.get(ctx, KeyDistributor);
+        yield* distributor.reconcileCurrentEpoch(100, null, recipients);
+        yield* distributor.resumePendingDeliveries(100, null);
+        const ended = yield* distributor.results(100, null);
+        const delivered: string[] = [];
+        for (const item of ended.items) {
+          if (item.outcome === 'Observed' && (epoch === undefined || item.epoch === epoch)) {
+            delivered.push(item.recipient);
+            confirmedDeliveredDevices.set(item.recipient, item.epoch);
+          }
+          yield* distributor.acknowledge(item.id);
+        }
+        return delivered;
+      });
+    const keyRound = (mode: PersonalKeyRoundMode = 'full', recipients?: readonly string[]) =>
+      serialRound(
         withKeys((ctx) =>
           Effect.gen(function* () {
             const view = yield* admitted(),
               epoch = view.inspectState().epoch.number;
-            const beforeReceive = Effect.gen(function* () {
-              if (epoch === 0) return undefined;
-              const checked = yield* Effect.result(
-                Context.get(ctx, InstalledEpochKeys).check(epoch)
-              );
-              if (Result.isSuccess(checked)) return undefined;
-              const located = getCommittedEpochStagingKey(view, epoch);
-              if (Result.isFailure(located)) {
-                if (view.verification === 'endorsed-snapshot') return undefined;
-                return yield* located.failure;
-              }
-              // Staging availability must not gate the independent verified mailbox path.
-              const group = yield* Context.get(ctx, EpochStagingStore)
-                .readGroup(located.success)
-                .pipe(Effect.catch(() => Effect.succeed(null)));
-              if (
-                group !== null &&
-                group.envelopes.some((row) => row.recipient === toHex(device.publicKey.toBytes()))
-              )
-                yield* Context.get(ctx, KeyReceiver).receiveStagedGroup(group);
-              return undefined;
-            });
-            return { refreshRequired: yield* maintenance!(epoch, beforeReceive) };
+            if (mode === 'distribute') {
+              const delivered = yield* distributeTo(ctx, recipients, epoch);
+              return { refreshRequired: false, delivered };
+            }
+            if (mode === 'receive') {
+              // Only this device's own key, from a staged group or the mailbox. Reports,
+              // distribution and repair stay with a full round.
+              return { ...(yield* receiveStep(ctx)), delivered: [] as readonly string[] };
+            }
+            return {
+              refreshRequired: yield* maintenance!(
+                epoch,
+                receiveFromStaging(ctx, view, epoch),
+                recipients
+              ),
+              delivered: [] as readonly string[],
+            };
+          })
+        )
+      );
+    const updateKeys = () =>
+      run(
+        serialRound(
+          Effect.gen(function* () {
+            yield* sync.refresh();
+            return yield* withKeys((ctx) =>
+              Effect.gen(function* () {
+                const cell = yield* TurnSyncRef;
+                const installed = Context.get(ctx, InstalledEpochKeys);
+                const initialEpoch = (yield* admitted()).inspectState().epoch.number;
+                const missingCurrent = Result.isFailure(
+                  yield* Effect.result(installed.check(initialEpoch))
+                );
+                if (missingCurrent) {
+                  for (let pass = 0; pass < 4; pass++) {
+                    if (!(yield* receiveStep(ctx)).refreshRequired) break;
+                    if (cell) cell.current = null;
+                    yield* sync.refresh();
+                  }
+                }
+                yield* ownSubmission;
+                const activeCandidate = yield* Effect.result(
+                  Context.get(ctx, EpochCandidateStore).active()
+                );
+                const candidateRow = Result.isSuccess(activeCandidate)
+                  ? activeCandidate.success
+                  : null;
+                const hasCandidate = Result.isSuccess(activeCandidate)
+                  ? candidateRow !== null
+                  : true;
+                const pendingEntry = yield* submission.pending();
+                const publisher = Context.get(ctx, EpochPublisher);
+                const unsubmittedNonPublishDraft =
+                  pendingEntry.record === null &&
+                  candidateRow !== null &&
+                  candidateRow.outcome === null &&
+                  (() => {
+                    const decoded = decodeRecord(candidateRow.record);
+                    return (
+                      Result.isSuccess(decoded) &&
+                      decoded.success.body.type === 'ordinary' &&
+                      decoded.success.body.operation.type !== 'publishEpoch'
+                    );
+                  })();
+                if (unsubmittedNonPublishDraft && candidateRow) {
+                  yield* Effect.ignore(
+                    Context.get(ctx, EpochCandidateStore).replace(candidateRow, {
+                      ...candidateRow,
+                      blob: new Uint8Array(),
+                      outcome: 'Conflict',
+                      binding: null,
+                      consumed: true,
+                    })
+                  );
+                }
+                if (
+                  missingCurrent ||
+                  (hasCandidate && !unsubmittedNonPublishDraft) ||
+                  pendingEntry.record !== null
+                ) {
+                  yield* Context.get(ctx, InstalledEpochHistory).recover();
+                  const pending = yield* publisher.resume();
+                  if (pending) {
+                    if (pending.outcome === 'Conflict')
+                      yield* Effect.ignore(publisher.cleanupStaged());
+                    yield* publisher.acknowledge(pending);
+                    if (pending.outcome !== 'Committed') return yield* fail('conflict');
+                  }
+                }
+                if ((yield* admitted()).inspectState().epoch.rotationRequired) {
+                  const result = yield* publisher.publish();
+                  if (result.outcome === 'Conflict')
+                    yield* Effect.ignore(publisher.cleanupStaged());
+                  yield* publisher.acknowledge(result);
+                  if (result.outcome !== 'Committed') return yield* fail('conflict');
+                }
+                return undefined;
+              })
+            );
           })
         )
       );
@@ -350,11 +738,127 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           const slot = remote.success;
           if (slot.genesis !== genesis || slot.epoch !== epoch || slot.recipient !== recipient)
             return 'e2ee_key_recipient_ineligible';
-          if (slot.status === 'EnvelopeStored' || slot.status === 'InstallationReported')
+          if (slot.status === 'EnvelopeStored' || slot.status === 'InstallationReported') {
+            confirmedDeliveredDevices.set(recipient, epoch);
             return 'delivered';
+          }
           if (slot.status === 'NeedsEnvelope') return 'e2ee_key_not_sent';
           if (slot.status === 'Obsolete') return 'e2ee_key_epoch_changed';
           return 'e2ee_key_recipient_ineligible';
+        })
+      );
+    const pendingMemberKeyDeliveries = () =>
+      withKeys((ctx) =>
+        Effect.gen(function* () {
+          const view = yield* admitted(),
+            state = view.inspectState();
+          const epoch = state.epoch.number;
+          const selfHex = toHex(device.publicKey.toBytes());
+          const own = state.devices.get(selfHex);
+          const selfMembership = own ? toHex(own.membershipId.toBytes()) : null;
+          const ownerMembership = toHex(state.owner.toBytes());
+          if (
+            !own ||
+            own.kind === 'recovery' ||
+            !selfMembership ||
+            !state.members.has(selfMembership)
+          )
+            return [] as readonly {
+              readonly requestId: string;
+              readonly device: string;
+              readonly code: string;
+            }[];
+          const journal = Context.get(ctx, DistributionJournal);
+          const pendingRecipients = new Set<string>();
+          const page = yield* Effect.result(journal.pending(null, 100));
+          if (Result.isSuccess(page)) {
+            const loadedTasks = yield* Effect.forEach(
+              page.success.ids,
+              (taskId) => Effect.result(journal.load(taskId)),
+              { concurrency: 8 }
+            );
+            for (const task of loadedTasks) {
+              if (Result.isSuccess(task) && task.success && task.success.epoch === epoch)
+                pendingRecipients.add(task.success.recipient);
+            }
+          }
+          const candidates: { readonly recipient: string; readonly membershipId: string }[] = [];
+          for (const [recipient, entry] of state.devices.entries()) {
+            if (recipient === selfHex || entry.kind === 'recovery') continue;
+            const membershipId = toHex(entry.membershipId.toBytes());
+            if (membershipId === selfMembership || !state.members.has(membershipId)) continue;
+            if (epoch === 0 && membershipId === ownerMembership) continue;
+            if (
+              confirmedDeliveredDevices.get(recipient) === epoch &&
+              !pendingRecipients.has(recipient)
+            )
+              continue;
+            candidates.push({ recipient, membershipId });
+          }
+          const evidences = yield* Effect.forEach(
+            candidates,
+            (candidate) =>
+              keyDeliveryEvidence(candidate.recipient).pipe(
+                Effect.map((evidence) => ({ ...candidate, evidence }))
+              ),
+            { concurrency: 8 }
+          );
+          const items: {
+            readonly requestId: string;
+            readonly device: string;
+            readonly code: string;
+          }[] = [];
+          const seen = new Set<string>();
+          for (const { recipient, membershipId, evidence } of evidences) {
+            if (seen.has(membershipId) || evidence === 'delivered') continue;
+            if (evidence === 'e2ee_key_not_sent' || pendingRecipients.has(recipient)) {
+              seen.add(membershipId);
+              items.push({ requestId: membershipId, device: recipient, code: evidence });
+            }
+          }
+          return items;
+        })
+      );
+    const memberDeliveryDevice = (requestId: string) =>
+      Effect.gen(function* () {
+        const view = yield* admitted(),
+          state = view.inspectState();
+        const selfHex = toHex(device.publicKey.toBytes());
+        for (const [recipient, entry] of state.devices.entries()) {
+          if (recipient === selfHex || entry.kind === 'recovery') continue;
+          if (toHex(entry.membershipId.toBytes()) === requestId && state.members.has(requestId))
+            return recipient;
+        }
+        return null;
+      });
+    /** True only for an active member device of this device's own verified ledger, when
+     * either that ledger already holds `epoch` and the installed key store genuinely lacks
+     * it (a rotation not received yet), or the frame is ledger lag: `epoch` is at most
+     * {@link LEDGER_LOOKAHEAD_EPOCHS} ahead of the verified epoch, or at it while its author
+     * is unknown (`unknownAuthority`), because Streams delivered it before the ledger feed.
+     * Unreadable keys, older unknown authors, epochs further ahead and access loss are
+     * never pending. */
+    const keyPending = (epoch: number, unknownAuthority = false) =>
+      withKeys((ctx) =>
+        Effect.gen(function* () {
+          const state = (yield* admitted()).inspectState();
+          const own = state.devices.get(toHex(device.publicKey.toBytes()));
+          if (
+            !Number.isSafeInteger(epoch) ||
+            epoch < 0 ||
+            !own ||
+            !state.members.has(toHex(own.membershipId.toBytes()))
+          )
+            return false;
+          const current = state.epoch.number;
+          if (
+            epoch <= current + LEDGER_LOOKAHEAD_EPOCHS &&
+            (epoch > current || (epoch === current && unknownAuthority))
+          )
+            return true;
+          if (unknownAuthority || epoch > current) return false;
+          const checked = yield* Effect.result(Context.get(ctx, InstalledEpochKeys).check(epoch));
+          return Result.isFailure(checked) && checked.failure.reason === 'missing-key';
         })
       );
     const readKey = (epoch: number) =>
@@ -372,6 +876,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           const installed = Context.get(ctx, InstalledEpochKeys);
           let usableEpoch: number | null = null;
           for (let epoch = state.epoch.number; epoch >= 0; epoch--) {
+            const packet = epochHistoryPacket(view, epoch);
+            if (Result.isFailure(packet) || packet.success.abandoned) continue;
             const checked = yield* Effect.result(installed.check(epoch));
             if (Result.isSuccess(checked)) {
               usableEpoch = epoch;
@@ -389,20 +895,35 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         })
       );
     type Document = Effect.Success<ReturnType<typeof makeStreamsUpdateBinding>>;
-    const documents = new Map<string, Document>(),
+    type DocumentWrapper = Readonly<{
+      seal: (
+        input: Parameters<Document['seal']>[0]
+      ) => Effect.Effect<Effect.Success<ReturnType<Document['seal']>>, unknown>;
+      open: (
+        input: Parameters<Document['open']>[0]
+      ) => Effect.Effect<Effect.Success<ReturnType<Document['open']>>, unknown>;
+      openAuthenticated: (
+        input: Parameters<Document['openAuthenticated']>[0]
+      ) => Effect.Effect<Effect.Success<ReturnType<Document['openAuthenticated']>>, unknown>;
+    }>;
+    const documents = new Map<string, DocumentWrapper>(),
       documentSerial = yield* Semaphore.make(1);
-    const documentBinding = (
+    clearDocuments = () => documents.clear();
+    const document = Effect.fnUntraced(function* (
       resource: string,
       model: 'loro' | 'flock',
-      epoch: number | 'current'
-    ) =>
-      documentSerial.withPermit(
+      epoch: number | 'current' = 'current'
+    ) {
+      if (closed) return yield* fail('closed');
+      const id = JSON.stringify([resource, model, epoch]);
+      const cached = documents.get(id);
+      if (cached) return cached;
+      return yield* documentSerial.withPermit(
         Effect.gen(function* () {
           yield* admitted();
-          const id = JSON.stringify([resource, model, epoch]);
-          const retained = documents.get(id);
-          if (retained) return retained;
-          const binding = yield* Scope.provide(
+          const existing = documents.get(id);
+          if (existing) return existing;
+          const original = yield* Scope.provide(
             makeStreamsUpdateBinding({
               genesis: prepared.binding.genesis,
               resource,
@@ -421,24 +942,45 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             }).pipe(Effect.provideService(VerifiedLedger, verified)),
             owner
           );
-          documents.set(id, binding);
-          return binding;
+          const wrapper: DocumentWrapper = Object.freeze({
+            seal: (input) => run(original.seal(input)),
+            open: (input) =>
+              readCycle.run(run(original.open(input), (plaintext) => plaintext.fill(0))),
+            openAuthenticated: (input) =>
+              readCycle.run(
+                run(original.openAuthenticated(input), (opened) => opened.plaintext.fill(0))
+              ),
+          });
+          documents.set(id, wrapper);
+          return wrapper;
         })
       );
-    const document = Effect.fnUntraced(function* (
-      resource: string,
-      model: 'loro' | 'flock',
-      epoch: number | 'current' = 'current'
-    ) {
-      const original = yield* documentBinding(resource, model, epoch);
-      return Object.freeze({
-        seal: (input: Parameters<typeof original.seal>[0]) => run(original.seal(input)),
-        open: (input: Parameters<typeof original.open>[0]) =>
-          run(original.open(input), (plaintext) => plaintext.fill(0)),
-        openAuthenticated: (input: Parameters<typeof original.openAuthenticated>[0]) =>
-          run(original.openAuthenticated(input), (opened) => opened.plaintext.fill(0)),
-      });
     });
+    let irohEndpoint: PersonalIrohEndpoint | undefined;
+    const irohSerial = yield* Semaphore.make(1);
+    const irohWarming = new Set<string>();
+    // Opens once per session: the seed copy goes to the native opener only and is
+    // wiped when it settles. The endpoint closes with the session owner.
+    const irohOwner = () =>
+      irohSerial.withPermit(
+        Effect.gen(function* () {
+          yield* admitted();
+          if (irohEndpoint) return irohEndpoint;
+          const port = platform.iroh;
+          if (!port || !platform.rpc) return yield* fail('unsupported');
+          // Acquisition and its close registration are one uninterruptible step:
+          // an endpoint that settles after the session starts closing still closes.
+          const opened = yield* Scope.provide(
+            Effect.acquireRelease(
+              device.withTransportSeed((seed) => port.open(seed)),
+              (endpoint) => Effect.promise(() => endpoint.close().catch(() => undefined))
+            ),
+            owner
+          );
+          irohEndpoint = opened;
+          return opened;
+        })
+      );
     let rpc: ReturnType<typeof makeE2eeRpcClient> | undefined;
     const rpcSerial = yield* Semaphore.make(1);
     const rpcOwner = () =>
@@ -457,6 +999,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             requesterDevice: toHex(device.publicKey.toBytes()),
             originals: store,
             ledger: admitted,
+            signIntent: (request) =>
+              signExecutionIntent({
+                ...request,
+                genesis: prepared.binding.genesis,
+                signer: device,
+              }).pipe(Effect.map((signature) => signature.toBytes())),
             binding: (resource) =>
               makeRealtimeContentBinding({
                 genesis: prepared.binding.genesis,
@@ -474,7 +1022,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         })
       );
     const management = (command: LedgerCommand) =>
-      serial.withPermit(
+      serialRound(
         Effect.gen(function* () {
           yield* admitted();
           // An occupied journal must be explicitly resumed/ACKed, never converted to another user intent.
@@ -528,6 +1076,14 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             );
           })
         );
+        const personalCounts = new Map<string, number>();
+        const recoveryMembers = new Set<string>();
+        for (const device of state.devices.values()) {
+          const membership = toHex(device.membershipId.toBytes());
+          if (device.kind === 'personal')
+            personalCounts.set(membership, (personalCounts.get(membership) ?? 0) + 1);
+          if (device.kind === 'recovery') recoveryMembers.add(membership);
+        }
         return {
           epoch: state.epoch.number,
           rotationRequired: state.epoch.rotationRequired,
@@ -538,6 +1094,13 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           devices: [...state.devices].map(([key, entry]) => ({
             key,
             kind: entry.kind,
+            cryptoUserId: toHex(
+              state.members.get(toHex(entry.membershipId.toBytes()))!.userId.toBytes()
+            ),
+            recoveryDeviceAvailable: recoveryMembers.has(toHex(entry.membershipId.toBytes())),
+            requiresRecoveryConfirmation:
+              entry.kind === 'personal' &&
+              personalCounts.get(toHex(entry.membershipId.toBytes())) === 1,
             machineId: entry.machineId ?? null,
             self: key === toHex(device.publicKey.toBytes()),
             mayRevoke: Result.isSuccess(
@@ -571,7 +1134,134 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       });
     // Account pairing, approver side. The shared workflow journals each original and
     // never asks for a second signature over one request.
+    const ingestPage = Effect.fnUntraced(function* (supplied: E2eeWorkspaceHistoryPage) {
+      const page = (yield* Effect.fromResult(captureHistoryPages([supplied])))[0]!;
+      if (
+        page.workspaceId !== prepared.binding.workspaceId ||
+        page.genesisHash !== toHex(prepared.binding.genesis.toBytes())
+      )
+        return yield* fail('scope-mismatch');
+      if (!sync.ingest) {
+        yield* control.refresh();
+        return;
+      }
+      const before = yield* sync.current();
+      const end = page.startIndex + page.recordsHex.length;
+      if (
+        end > page.checkpoint.length ||
+        (page.nextCursor === null) !== (end === page.checkpoint.length)
+      )
+        return yield* fail('invalid-input');
+      // The feed bootstrap requires genesis even when append inlines only its suffix.
+      const bootstrap = before.bootstrap && page.startIndex === 1 && before.view.length === 1;
+      const start = before.bootstrap ? 0 : before.view.length;
+      if (!bootstrap && (page.startIndex > start || end < start)) return yield* fail('conflict');
+      const allRecords = page.recordsHex.map(fromHex);
+      if (!bootstrap && page.startIndex < start) {
+        const overlap = allRecords[start - page.startIndex - 1];
+        if (!overlap || !hashRecordBytes(overlap).equals(before.view.head))
+          return yield* fail('conflict');
+      }
+      const records =
+        !bootstrap && page.startIndex < start
+          ? allRecords.slice(start - page.startIndex)
+          : allRecords;
+      const head = records.length ? hashRecordBytes(records.at(-1)!) : before.view.head;
+      if (
+        page.nextCursor === null &&
+        (end !== page.checkpoint.length || toHex(head.toBytes()) !== page.checkpoint.headHash)
+      )
+        return yield* fail('conflict');
+      yield* sync.ingest(
+        {
+          requestOffset: before.offset,
+          nextOffset: page.position,
+          records: bootstrap ? [fromHex(approval.offer.genesisRecordHex), ...records] : records,
+          upToDate: page.nextCursor === null,
+        },
+        { head, length: end }
+      );
+      yield* ledger();
+      if (page.nextCursor !== null) yield* control.refresh();
+    });
     const accountApproval = {
+      checkpoint: () =>
+        run(
+          serialRound(
+            Effect.gen(function* () {
+              const view = yield* ledger();
+              const state = yield* sync.current();
+              return {
+                headHash: toHex(view.head.toBytes()),
+                length: view.length,
+                ...(state.offset.startsWith('p1:') ? { position: state.offset } : {}),
+              };
+            })
+          )
+        ),
+      ingest: (page: E2eeWorkspaceHistoryPage) => run(serialRound(ingestPage(page))),
+      activateAccountPairing: (preview?: E2eeAccountPairingMailboxPreview) =>
+        run(
+          Effect.gen(function* () {
+            if (preview?.items.length)
+              yield* serialRound(
+                withKeys((ctx) =>
+                  Effect.scoped(
+                    Effect.gen(function* () {
+                      const receiver = yield* Layer.build(
+                        KeyReceiver.layer.pipe(
+                          Layer.provide(
+                            Layer.succeed(
+                              KeyMailbox,
+                              accountPairingMailboxPreview(Context.get(ctx, KeyMailbox), preview)
+                            )
+                          ),
+                          Layer.provide(Layer.succeedContext(ctx)),
+                          Layer.provide(Layer.succeedContext(controlServices))
+                        )
+                      );
+                      // A rejected preview is never evidence; the ordinary receive/repair path remains available.
+                      const currentReceiver = Context.get(receiver, KeyReceiver);
+                      yield* Effect.result(currentReceiver.fetchAndInstall(null, 100));
+                      const epoch = (yield* admitted()).inspectState().epoch.number;
+                      if (
+                        Result.isFailure(
+                          yield* Effect.result(Context.get(ctx, InstalledEpochKeys).check(epoch))
+                        )
+                      )
+                        yield* Effect.result(currentReceiver.fetchAndInstall(null, 100));
+                    })
+                  )
+                )
+              );
+            for (let pass = 0; pass < 2; pass++) {
+              if ((yield* status()).usableEpoch === (yield* admitted()).inspectState().epoch.number)
+                return;
+              const received = yield* Effect.result(keyRound('receive'));
+              if ((yield* status()).usableEpoch === (yield* admitted()).inspectState().epoch.number)
+                return;
+              if (pass === 0) {
+                if (Result.isSuccess(received) && !received.success.refreshRequired) return;
+                yield* serialRound(control.refresh());
+              } else if (Result.isFailure(received)) return yield* Effect.fail(received.failure);
+            }
+          })
+        ),
+
+      prepareDelivery: (recipient: string) =>
+        run(
+          serialRound(
+            withKeys((ctx) => {
+              const distributor = Context.get(ctx, KeyDistributor);
+              return distributor.prepareDelivery
+                ? Effect.map(distributor.prepareDelivery(recipient), ({ id, frame }) => ({
+                    id,
+                    frameHex: toHex(frame),
+                  }))
+                : Effect.succeed(null);
+            })
+          )
+        ),
       /** Signs one personal `AdmitDevice` against the current verified ledger. No network. */
       sign: (row: {
         signingPublicKey: Uint8Array;
@@ -579,7 +1269,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         possessionProof: Uint8Array;
       }) =>
         run(
-          serial.withPermit(
+          serialRound(
             Effect.gen(function* () {
               const view = yield* admitted();
               const proposal = yield* Effect.fromResult(
@@ -607,11 +1297,11 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       /** Where a signed original stands after a refresh: in the verified ledger,
        * displaced (its parent is no longer the head and its device is absent), or
        * not yet decided. */
-      settle: (record: Uint8Array) =>
+      settle: (record: Uint8Array, refresh = true) =>
         run(
-          serial.withPermit(
+          serialRound(
             Effect.gen(function* () {
-              yield* control.refresh();
+              if (refresh) yield* control.refresh();
               const { view, signed, admittedDevice } = yield* ownAdmission(record);
               if (admittedDevice) return 'committed' as const;
               return signed.previousHash.equals(view.head)
@@ -667,9 +1357,313 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
     };
+    // Member invitations, admin side. This session's credential authenticates the relay and
+    // never leaves it. Each listed key package is pinned on first sight, so approval signs
+    // exactly the applicant that was shown and a later reply cannot swap it.
+    const memberPreviews = new Map<string, string>();
+    const memberAccess = () => ({
+      workspaceId: prepared.binding.workspaceId,
+      credential: toHex(credential),
+    });
+    const membersPort = () =>
+      platform.members ? Effect.succeed(platform.members) : Effect.fail(fail('unsupported'));
+    const memberProof = (keyPackageHex: string) =>
+      Effect.gen(function* () {
+        const proof = yield* Effect.try({
+          try: () => decodeMemberKeyPackage(keyPackageHex),
+          catch: (cause) => fail('invalid-input', cause),
+        });
+        yield* Effect.fromResult(
+          verifyDeviceCredentialBinding(
+            {
+              genesis: prepared.binding.genesis,
+              pairingSessionId: proof.request.requestId.toBytes(),
+              signingPublicKey: proof.request.signingPublicKey,
+              credentialHash: fromHex(proof.credentialHash),
+            },
+            fromHex(proof.bindingSignature)
+          )
+        ).pipe(Effect.mapError((cause) => fail('invalid-input', cause)));
+        return proof;
+      });
+    const admitMember = (request: import('@lody/e2ee-core/protocol').JoinRequest) =>
+      ({
+        _tag: 'AdmitMember',
+        membershipId: Result.getOrThrow(Bytes.membershipId(request.requestId.toBytes())),
+        request,
+      }) as const;
+    const members = {
+      /** A new invitation endorsed by this device; owner or admin personal devices only. */
+      invite: (mode: 'email' | 'link', email?: string) =>
+        run(
+          Effect.gen(function* () {
+            const port = yield* membersPort();
+            const view = yield* admitted(),
+              state = view.inspectState(),
+              own = state.devices.get(toHex(device.publicKey.toBytes()));
+            const role = own && state.members.get(toHex(own.membershipId.toBytes()))?.role;
+            if (own?.kind !== 'personal' || (role !== 'owner' && role !== 'admin'))
+              return yield* fail('unauthorized');
+            const token = globalThis.crypto.getRandomValues(new Uint8Array(32));
+            // The endorsement signature is what lets another approver recognise this
+            // invitation; a relay-written label never can.
+            const offer = yield* signMemberOffer(
+              {
+                version: 1 as const,
+                workspaceId: prepared.binding.workspaceId,
+                genesisHash: toHex(prepared.binding.genesis.toBytes()),
+                genesisRecordHex: prepared.offer.genesisRecordHex,
+                endorser: toHex(device.publicKey.toBytes()),
+                token: toHex(token),
+                mode,
+                expiresAt: (yield* Clock.currentTimeMillis) + 48 * 60 * 60 * 1000,
+              },
+              device
+            );
+            const result = yield* port.createInvitation(memberAccess(), {
+              offer,
+              ...(email === undefined ? {} : { email }),
+            });
+            // Inviting an email that already has a pending invitation re-sends that one, so
+            // the relay answers with it instead of this new offer. Accept it only with this
+            // workspace's own genesis pins; it never grants anything by itself.
+            const resent =
+              mode === 'email' &&
+              result.offer.mode === 'email' &&
+              result.offer.genesisRecordHex === offer.genesisRecordHex;
+            if (
+              result.offer.workspaceId !== offer.workspaceId ||
+              result.offer.genesisHash !== offer.genesisHash ||
+              (result.offer.token !== offer.token && !resent)
+            )
+              return yield* fail('conflict');
+            return result.offer;
+          })
+        ),
+      /** Waiting applicants this device can admit. A malformed, stale or swapped package is
+       * left out without hiding the others. */
+      pending: () =>
+        run(
+          Effect.gen(function* () {
+            const port = yield* membersPort();
+            yield* admitted();
+            const result = yield* port.pending(memberAccess());
+            const items: typeof result.items = [];
+            for (const item of result.items) {
+              if (item.workspaceId !== prepared.binding.workspaceId) return yield* fail('conflict');
+              const checked = yield* Effect.result(
+                Effect.gen(function* () {
+                  const proof = yield* memberProof(item.keyPackageHex);
+                  const view = yield* admitted();
+                  if (
+                    !view
+                      .inspectState()
+                      .devices.has(toHex(proof.request.signingPublicKey.toBytes()))
+                  )
+                    yield* Effect.fromResult(
+                      prepareLedgerCommand(view, device.publicKey, admitMember(proof.request))
+                    );
+                  // The listed id must be the signed request's own id: the pin is keyed by
+                  // the id an approval names, so no listed entry can stand for another.
+                  const id = toHex(proof.request.requestId.toBytes());
+                  if (item.requestId !== id) return yield* fail('conflict');
+                  const pinned = memberPreviews.get(id);
+                  if (pinned !== undefined && pinned !== item.keyPackageHex)
+                    return yield* fail('conflict');
+                  memberPreviews.set(id, item.keyPackageHex);
+                })
+              );
+              if (Result.isSuccess(checked)) items.push(item);
+            }
+            return { ...result, items };
+          })
+        ),
+      /** The ledger command admitting this explicitly approved request, or null when the
+       * verified ledger already admits this device. Unattended automatic admission is refused. */
+      admission: (requestId: string, mode: 'automatic' | 'explicit') =>
+        run(
+          Effect.gen(function* () {
+            if (mode !== 'explicit') return yield* fail('invalid-input');
+            const pinned = memberPreviews.get(requestId);
+            let keyPackageHex: string;
+            if (pinned !== undefined) {
+              keyPackageHex = pinned;
+            } else {
+              const port = yield* membersPort();
+              const material = yield* port.read(memberAccess(), requestId);
+              if (
+                material.workspaceId !== prepared.binding.workspaceId ||
+                material.requestId !== requestId
+              )
+                return yield* fail('conflict');
+              keyPackageHex = material.keyPackageHex;
+            }
+            const proof = yield* memberProof(keyPackageHex);
+            // The signed request's own id must be the approved id.
+            if (toHex(proof.request.requestId.toBytes()) !== requestId)
+              return yield* fail('conflict');
+            const state = (yield* admitted()).inspectState();
+            const existing = state.devices.get(toHex(proof.request.signingPublicKey.toBytes()));
+            if (existing) {
+              const member = state.members.get(toHex(existing.membershipId.toBytes()));
+              if (
+                !member?.userId.equals(proof.request.userId) ||
+                !existing.encryptionPublicKey.equals(proof.request.encryptionPublicKey)
+              )
+                return yield* fail('conflict');
+              return null;
+            }
+            // Only the package this session listed and showed for this very request may be signed.
+            if (memberPreviews.get(requestId) !== keyPackageHex) return yield* fail('conflict');
+            return admitMember(proof.request);
+          })
+        ),
+      read: (requestId: string) =>
+        run(Effect.flatMap(membersPort(), (port) => port.read(memberAccess(), requestId))),
+      reject: (requestId: string) =>
+        run(Effect.flatMap(membersPort(), (port) => port.reject(memberAccess(), requestId))),
+      revoke: (token: string) =>
+        run(Effect.flatMap(membersPort(), (port) => port.revoke(memberAccess(), token))),
+    };
+    const remoteMachinePorts = platform.remoteMachine?.(prepared.binding, credential);
+    const remoteMachine = remoteMachinePorts
+      ? makeRemoteMachinePairing({
+          ...remoteMachinePorts,
+          accountId: prepared.binding.accountId,
+          workspaceId: prepared.binding.workspaceId,
+          genesisRecordHex: approval.offer.genesisRecordHex,
+          credential: toHex(credential),
+          signer: device,
+          current: admitted,
+          local: serialRound,
+          refresh: () => serialRound(control.refresh()),
+          keyRound: (recipient) =>
+            Effect.gen(function* () {
+              const view = yield* admitted();
+              const current = yield* status();
+              return yield* keyRound(
+                current.usableEpoch === view.inspectState().epoch.number ? 'distribute' : 'full',
+                [recipient]
+              );
+            }),
+        })
+      : undefined;
+    if (recovered.length) {
+      yield* withKeys((ctx) =>
+        Effect.forEach(
+          recovered,
+          ([epoch, key]) => Context.get(ctx, InstalledEpochKeys).saveAndReload(epoch, key),
+          { discard: true }
+        )
+      );
+    }
     return Object.freeze({
       binding: Object.freeze({ ...prepared.binding }),
       accountApproval: Object.freeze(accountApproval),
+      remoteMachine: {
+        begin: () => run(remoteMachine ? remoteMachine.begin() : fail('unsupported')),
+        inspect: (session: string) =>
+          run(remoteMachine ? remoteMachine.inspect(session) : fail('unsupported')),
+        approve: (session: string, summary: string) =>
+          run(remoteMachine ? remoteMachine.approve(session, summary) : fail('unsupported')),
+        cancel: (session: string) =>
+          run(remoteMachine ? remoteMachine.cancel(session) : fail('unsupported')),
+      },
+      activateAccountPairing: accountApproval.activateAccountPairing,
+      ingest: (page: E2eeWorkspaceHistoryPage) => run(serialRound(ingestPage(page))),
+      members: Object.freeze(members),
+      /** Set up this workspace's recovery without exposing its signer or epoch keys. */
+      setupRecovery: (input: PersonalRecoverySetupInput) =>
+        run(
+          recoverySerial.withPermit(
+            withKeys((ctx) =>
+              Effect.gen(function* () {
+                if (!input.skipInitialRefresh) {
+                  yield* serialRound(control.refresh());
+                }
+                const view = yield* admitted();
+                const workflow = yield* makeWorkspaceRecovery({
+                  vault: input.vault,
+                  local: input.local,
+                  genesis: prepared.binding.genesis,
+                  membershipId: Result.getOrThrow(
+                    Bytes.membershipId(fromHex(prepared.offer.membershipId))
+                  ),
+                  personalSigner: device,
+                  ledger: admitted,
+                  installed: Context.get(ctx, InstalledEpochKeys),
+                  trust: {
+                    source: 'personal-device',
+                    genesisRecord: fromHex(prepared.offer.genesisRecordHex),
+                    head: toHex(view.head.toBytes()),
+                    length: view.length,
+                  },
+                  submitOriginal: (record, registration) =>
+                    input.submitOriginal(record, registration).pipe(
+                      Effect.tap((reply) =>
+                        serialRound(
+                          Effect.interruptible(
+                            Effect.gen(function* () {
+                              if (reply.historyPage) {
+                                const ingested = yield* Effect.result(
+                                  ingestPage(reply.historyPage)
+                                );
+                                if (Result.isSuccess(ingested)) {
+                                  const latest = yield* ledger();
+                                  const covered =
+                                    reply.outcome === 'Committed'
+                                      ? latest.head.equals(hashRecordBytes(record)) ||
+                                        reply.historyPage.recordsHex.includes(toHex(record))
+                                      : reply.historyPage.nextCursor === null &&
+                                        reply.historyPage.recordsHex.length > 0;
+                                  if (covered) return;
+                                }
+                              }
+                              yield* control.refresh();
+                            })
+                          )
+                        )
+                      ),
+                      Effect.map(({ outcome, record: submitted }) => ({
+                        outcome,
+                        record: submitted,
+                      }))
+                    ),
+                  fetchCurrentEnvelope: (recipient, ...rest) =>
+                    Effect.gen(function* () {
+                      const recipientHex = toHex(recipient.toBytes());
+                      // A failed independent receive/repair must not hide an already delivered R envelope.
+                      yield* Effect.exit(
+                        serialRound(
+                          Effect.interruptible(
+                            Effect.gen(function* () {
+                              const latest = yield* admitted();
+                              const epoch = latest.inspectState().epoch.number;
+                              const installed = yield* Effect.result(
+                                Context.get(ctx, InstalledEpochKeys).check(epoch)
+                              );
+                              if (Result.isSuccess(installed)) {
+                                yield* distributeTo(ctx, [recipientHex]);
+                                return;
+                              }
+                              return yield* maintenance!(
+                                epoch,
+                                receiveFromStaging(ctx, latest, epoch),
+                                [recipientHex]
+                              );
+                            })
+                          )
+                        )
+                      );
+                      return yield* input.fetchCurrentEnvelope(recipient, ...rest);
+                    }),
+                });
+                const result = yield* workflow.setup();
+                return { outcome: result.outcome, recoverable: result.status.recoverable };
+              }).pipe(Effect.scoped)
+            )
+          )
+        ),
       close: () => close,
       ledgerState: () =>
         run(
@@ -698,13 +1692,15 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       managementState: () => run(managementState()),
       readMachineSharing: (machineId: string) =>
         run(
-          Effect.gen(function* () {
-            yield* control.refresh();
-            yield* admitted();
-            const result = yield* (yield* sharingOwner()).read(machineId);
-            yield* admitted();
-            return result;
-          })
+          bounded(
+            Effect.gen(function* () {
+              yield* control.refresh();
+              yield* admitted();
+              const result = yield* (yield* sharingOwner()).read(machineId);
+              yield* admitted();
+              return result;
+            })
+          )
         ),
       updateMachineSharing: (
         machineId: string,
@@ -713,20 +1709,22 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         change: import('@lody/platform').E2eeMachineSharingChange
       ) =>
         run(
-          Effect.gen(function* () {
-            yield* control.refresh();
-            yield* admitted();
-            const result = yield* (yield* sharingOwner()).update(
-              machineId,
-              generation,
-              requestId,
-              change
-            );
-            yield* admitted();
-            return result;
-          })
+          bounded(
+            Effect.gen(function* () {
+              yield* control.refresh();
+              yield* admitted();
+              const result = yield* (yield* sharingOwner()).update(
+                machineId,
+                generation,
+                requestId,
+                change
+              );
+              yield* admitted();
+              return result;
+            })
+          )
         ),
-      ledger: () => run(ledger()),
+      ledger: () => readCycle.run(run(ledger())),
       /** Public signed proof already verified and retained for this approval. */
       approvalOriginals: () =>
         run(
@@ -737,33 +1735,41 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       refresh: (timeoutMs?: number) => {
-        const refresh = serial.withPermit(control.refresh().pipe(Effect.andThen(ledger())));
+        const refresh = serialRound(control.refresh().pipe(Effect.andThen(ledger())));
         return run(timeoutMs === undefined ? refresh : refresh.pipe(Effect.timeout(timeoutMs)));
       },
-      keyRound: () => run(keyRound()),
+      keyRound: (mode?: PersonalKeyRoundMode, recipients?: readonly string[]) =>
+        run(keyRound(mode, recipients)),
       keyDeliveryEvidence: (recipient: string) => run(keyDeliveryEvidence(recipient)),
+      pendingMemberKeyDeliveries: () => run(pendingMemberKeyDeliveries()),
+      memberDeliveryDevice: (requestId: string) => run(memberDeliveryDevice(requestId)),
+      keyPending: (epoch: number, unknownAuthority?: boolean) =>
+        run(keyPending(epoch, unknownAuthority)),
       status: () => run(status()),
       document: (
         resource: string,
         model: 'loro' | 'flock',
         writeEpoch: number | 'current' = 'current'
-      ) => run(document(resource, model, writeEpoch)),
+      ) =>
+        Effect.suspend(() => {
+          if (closed) return Effect.fail(fail('closed'));
+          const cached = documents.get(JSON.stringify([resource, model, writeEpoch]));
+          return cached ? Effect.succeed(cached) : run(document(resource, model, writeEpoch));
+        }),
       execute: (command: LedgerCommand) => run(management(command)),
       resume: () =>
         run(
-          serial.withPermit(
+          serialRound(
             admitted().pipe(Effect.andThen(ownSubmission), Effect.andThen(control.resume()))
           )
         ),
       acknowledge: (result: Parameters<typeof control.acknowledge>[0]) =>
         run(
-          serial.withPermit(
-            ownRecord(result.record).pipe(Effect.andThen(control.acknowledge(result)))
-          )
+          serialRound(ownRecord(result.record).pipe(Effect.andThen(control.acknowledge(result))))
         ),
       removeMember: (membership: import('@lody/e2ee-core/protocol').Bytes.MembershipId) =>
         run(
-          serial.withPermit(
+          serialRound(
             ownSubmission.pipe(
               Effect.andThen(
                 withKeys((ctx) => Context.get(ctx, EpochPublisher).publishRemoving(membership))
@@ -771,19 +1777,30 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             )
           )
         ),
+      abandonEpoch: (baseEpoch: number) =>
+        run(
+          serialRound(
+            ownSubmission.pipe(
+              Effect.andThen(
+                withKeys((ctx) => Context.get(ctx, EpochPublisher).publishAbandoning(baseEpoch))
+              )
+            )
+          )
+        ),
       rotate: () =>
         run(
-          serial.withPermit(
+          serialRound(
             ownSubmission.pipe(
               Effect.andThen(withKeys((ctx) => Context.get(ctx, EpochPublisher).publish()))
             )
           )
         ),
+      updateKeys,
       recoverHistory: () =>
         run(withKeys((ctx) => Context.get(ctx, InstalledEpochHistory).recover())),
       resumeRotation: () =>
         run(
-          serial.withPermit(
+          serialRound(
             ownSubmission.pipe(
               Effect.andThen(withKeys((ctx) => Context.get(ctx, EpochPublisher).resume()))
             )
@@ -791,10 +1808,20 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         ),
       acknowledgeRotation: (result: Parameters<EpochPublisher['Service']['acknowledge']>[0]) =>
         run(
-          serial.withPermit(
+          serialRound(
             ownSubmission.pipe(
               Effect.andThen(
-                withKeys((ctx) => Context.get(ctx, EpochPublisher).acknowledge(result))
+                withKeys((ctx) =>
+                  Effect.gen(function* () {
+                    const publisher = Context.get(ctx, EpochPublisher);
+                    // A lost CAS leaves this device's staged envelope group behind. Core
+                    // deletes it only once a different commitment occupies the epoch;
+                    // cleanup is best effort and never blocks the acknowledgement.
+                    if (result.outcome === 'Conflict')
+                      yield* Effect.ignore(publisher.cleanupStaged());
+                    return yield* publisher.acknowledge(result);
+                  })
+                )
               )
             )
           )
@@ -802,6 +1829,33 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       prepareDispatch: (
         ...args: Parameters<ReturnType<typeof makeE2eeRpcClient>['prepareDispatch']>
       ) => run(Effect.flatMap(rpcOwner(), (r) => r.prepareDispatch(...args))),
+      /** Sign one schedule declaration with this admitted device. The host computes the
+       * definition fingerprint from the document; callers never supply a digest. */
+      signScheduleDeclaration: (
+        document: Pick<ScheduleDocument, 'definition' | 'prompt' | 'message'>,
+        manualRunKey?: string
+      ) =>
+        run(
+          Effect.gen(function* () {
+            yield* admitted();
+            const subject = yield* Effect.try({
+              try: () => scheduleDeclarationSubject(document, manualRunKey),
+              catch: () => fail('invalid-input'),
+            });
+            const signature = yield* signExecutionIntent({
+              ...subject,
+              genesis: prepared.binding.genesis,
+              workspaceId: prepared.binding.workspaceId,
+              contentDigest: fromHex(subject.contentDigest),
+              signer: device,
+            });
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              signer: device.publicKey.toBytes(),
+              signature: signature.toBytes(),
+            });
+          })
+        ),
       acceptResponse: (
         ...args: Parameters<ReturnType<typeof makeE2eeRpcClient>['acceptResponse']>
       ) => run(Effect.flatMap(rpcOwner(), (r) => r.acceptResponse(...args))),
@@ -811,6 +1865,24 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       acceptFeatureResponse: (
         ...args: Parameters<ReturnType<typeof makeE2eeRpcClient>['acceptFeatureResponse']>
       ) => run(Effect.flatMap(rpcOwner(), (r) => r.acceptFeatureResponse(...args))),
+      /** Resolves the machine's route from the admitted ledger; callers run the
+       * returned route's network waits outside every session lock. */
+      irohPath: (machineId: string) =>
+        run(
+          Effect.gen(function* () {
+            const key = irohTargetDevice(yield* admitted(), machineId);
+            if (!key || !irohEndpoint) return undefined;
+            return makePersonalIrohRoute(irohEndpoint, key, irohWarming);
+          })
+        ),
+      irohRoute: (machineId: string) =>
+        run(
+          Effect.gen(function* () {
+            const key = irohTargetDevice(yield* admitted(), machineId);
+            if (!key) return yield* fail('unsupported');
+            return makePersonalIrohRoute(yield* irohOwner(), key, irohWarming);
+          })
+        ),
     });
   });
   return yield* Scope.provide(work, owner).pipe(

@@ -8,7 +8,11 @@ import {
   projectGroupDirectory,
   resolveProjectGroupRepositories,
 } from './worktree/project-worktrees';
-import { resolveGitIdentityPolicyLegacy } from './git-identity-policy';
+import {
+  resolveApprovedOwnerIdentityLegacy,
+  resolveGitIdentityPolicyLegacy,
+} from './git-identity-policy';
+import { sessionUserProfileFromCloud } from './session-user-resolver';
 import {
   acquireSessionCredentialsLegacy,
   nativeSessionCredentials,
@@ -42,11 +46,14 @@ import {
   WorkspaceId,
   type AgentConfigId,
   type LocalProjectId,
+  type McpServerId,
   type ProjectRef,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  resolveSessionAcpTargetId,
   type SessionMeta,
   encodeProjectPreparationProgress,
+  isMissingEmail,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
@@ -73,6 +80,7 @@ import {
   type ManagedRuntimeProgressEvent,
 } from '@/agent/managed-agent-runtime';
 import { buildGitHubCloneUrl, deriveRepoIdFromGitHubRepo, redactUrlAuth } from '@/utils/github';
+import { createSessionPullRequestLinks } from '@/lib/session-pr-links';
 import {
   GitCredentialBroker,
   LODY_GIT_CRED_BROKER_STATE_FILE_ENV,
@@ -93,6 +101,10 @@ import type {
   RateLimitsSnapshot,
   SessionUsageUpdate,
 } from 'acp-extension-core';
+import {
+  clearWorktreeArtifactsCleaned,
+  hasWorktreeArtifactsCleaned,
+} from './worktree/worktree-artifact-cleaner';
 import { getWorktreeManager } from './worktree/worktree-manager';
 import type {
   GitCredentialBrokerAuth,
@@ -119,6 +131,10 @@ import { formatErrorMessage, formatErrorWithCauses } from '@/utils/format-error'
 import { captureCli } from '@/lib/analytics/posthog';
 import { getEffectiveMemoryLimitBytes } from '@/utils/memory';
 import { withSlowOperationWarning } from '@/utils/slow-operation-warning';
+import { setLocalAcpSessionArchived } from '@/agent/acp-runner';
+import { withoutElectronBootstrapCredentials } from '@/electron-bootstrap-env';
+import { withTimeout } from '@/lib/loro/timeout-utils';
+import { TURN_BUDGETS } from './turn-budgets';
 import { resolveGitHubRepoWorktreeConfig } from './worktree/worktree-config-resolver';
 import type { AcpCapabilitiesResult } from '@/agent/acp-capability-normalization';
 import {
@@ -126,13 +142,13 @@ import {
   readMachineLocalProjects,
   readLocalProjectRootResolveSyncTimeoutMs,
 } from '@/lib/local-project-meta';
-import { loadSessionMcpCatalog } from '@/agent/session-mcp-resolver';
-import { waitForMcpCatalogBaseline } from '@/lib/workspace-mcp-store';
 import {
-  claimLegacySpeculativeWorktree,
-  completeLegacySpeculativeWorktreeSetup,
-  recoverLegacySpeculativeWorktrees,
-} from './worktree/legacy-speculative-worktrees';
+  loadSessionMcpCatalog,
+  readSessionMcpAuthRevisions,
+  readSessionMcpConfigFingerprint,
+  type SessionMcpMount,
+} from '@/agent/session-mcp-resolver';
+import { waitForMcpCatalogBaseline } from '@/lib/workspace-mcp-store';
 
 function formatManagedRuntimeProgressDetail(event: ManagedRuntimeProgressEvent): string {
   const runtimeLabel =
@@ -198,6 +214,13 @@ const tryDeriveGitHubRepoFromUrl = (rawUrl?: string): string | null => {
 const PENDING_CREATE_TERMINATE_TIMEOUT_MS = 300_000;
 const PENDING_CREATE_TERMINATE_TIMED_OUT = Symbol('pending-create-terminate-timed-out');
 
+export type GitIdentityOptions = {
+  preferMachineIdentity: boolean;
+  personalIdentityEnabled: boolean;
+  /** The approved owner's account identity; owner dispatch profiles are placeholders. */
+  personalIdentity?: { name: string; email: string };
+};
+
 type SessionWorktreeTarget = {
   manager: WorktreeManager;
   managerConfig: Omit<WorktreeManagerConfig, 'logger'>;
@@ -215,6 +238,8 @@ export interface ISession {
   getAcpCapabilitySourceVersion?(): string | null;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
   getMemoryBinding?(): SessionConfig['memory'];
+  getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
+  getMcpMount?(): SessionMcpMount | undefined;
   getWorkdir(): string;
   /**
    * Host-side working directory for file operations.
@@ -231,6 +256,8 @@ export interface ISession {
   getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo>;
   exec(command: string, args: string[], workdir: string, isAI: boolean): Promise<string>;
   terminate(force?: boolean): Promise<void>;
+  /** False once the agent process has exited or termination has started. */
+  hasLiveAgentProcess?(): boolean;
   /**
    * Update git identity for commits made in this session.
    * This should be called when a new user sends a chat request to an existing session.
@@ -239,7 +266,7 @@ export interface ISession {
     userName: string,
     userEmail: string,
     userId: string | undefined,
-    options: { preferMachineIdentity: boolean }
+    options: GitIdentityOptions
   ): void;
   /**
    * Return the already-resolved effective git identity only when it belongs to
@@ -304,6 +331,7 @@ export interface CreateAgentConfig {
   onThreadGoalUpdated: (goal: Extract<MessageContent, { type: 'goal' }>) => void;
   onThreadGoalCleared: (threadId: string) => void;
   onSessionTitleUpdate: (title: string) => void;
+  onNativeWorkChanged?: (work: import('../agent/agent-client').NativeAgentWork) => void;
   onAgentWarning: (warning: AgentSessionWarning) => void;
   loadExternalMcpServers: NonNullable<AgentClientOptions['loadExternalMcpServers']>;
   releaseExternalMcpServers?: () => Promise<void>;
@@ -362,6 +390,10 @@ interface SessionManagerEvents {
   ) => void;
   onThreadGoalCleared: (sessionId: SessionId, threadId: string) => void;
   onSessionTitleUpdate: (sessionId: SessionId, title: string) => void;
+  onNativeWorkChanged: (
+    sessionId: SessionId,
+    work: import('../agent/agent-client').NativeAgentWork
+  ) => void;
   onAgentWarning: (sessionId: SessionId, warning: AgentSessionWarning) => void;
   onImageGenerationBegin: (sessionId: SessionId, event: ImageGenerationBeginEvent) => void;
   onImageGenerationEnd: (sessionId: SessionId, event: ImageGenerationEndEvent) => void;
@@ -380,20 +412,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   /** Per-instance listener teardown for `detachSession`; see `registerSessionEvents`. */
   private readonly sessionEventDetachers = new WeakMap<ISession, () => void>();
   private readonly pendingSessionCreates = new Map<SessionId, Promise<ISession>>();
+  private readonly pendingCreateParentBySession = new Map<SessionId, SessionId>();
   private readonly pendingCreateControllers = new Map<SessionId, AbortController>();
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
   private readonly sessionSandboxFactory: SessionSandboxFactory;
   private readonly cloudPort: CloudPort;
-  private detachSpeculativeWorktreeRecovery: (() => void) | null = null;
-  private speculativeWorktreeRecoveryChain: Promise<void> = Promise.resolve();
   readonly mcpAuthentication: McpAuthenticationLegacy;
-  /** Coalescing latch for {@link enqueueSpeculativeWorktreeRecovery}. */
-  private speculativeWorktreeRecoveryQueued = false;
-  private speculativeWorktreeRecoveryGeneration = 0;
   // Rebalance requests are serialized because the per-session limit is derived from a
   // shared machine-wide budget. This avoids create/exit races briefly applying stale
   // shares of the 90% execution-plane budget. See docs/exec-sandbox.md.
   private sandboxRebalanceChain: Promise<void> = Promise.resolve();
+  private readonly archiveObservations = new Map<
+    SessionId,
+    { done: Promise<void>; repeat: boolean }
+  >();
+  private readonly nativeArchiveJobs = new Map<SessionId, Promise<unknown>>();
+  // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
+  private readonly archiveTransitionLifetime = new AbortController();
+  private readonly syncAgentSessionArchive: typeof setLocalAcpSessionArchived;
   private requestPermissionHandler?: (
     sessionId: SessionId,
     requestId: string,
@@ -410,6 +446,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     options: {
       sessionSandboxFactory?: SessionSandboxFactory;
       cloudPort: CloudPort;
+      syncAgentSessionArchive?: typeof setLocalAcpSessionArchived;
     }
   ) {
     super();
@@ -421,6 +458,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       throw new Error('SessionManager requires an assembled CloudPort');
     }
     this.cloudPort = options.cloudPort;
+    this.syncAgentSessionArchive = options.syncAgentSessionArchive ?? setLocalAcpSessionArchived;
     this.mcpAuthentication = new McpAuthenticationLegacy({
       machineId,
       workspaceId,
@@ -520,6 +558,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     // Register ownership before any startup work so concurrent creates share one attempt.
     const controller = new AbortController();
     this.pendingCreateControllers.set(sessionId, controller);
+    if (config.parentSessionId) {
+      this.pendingCreateParentBySession.set(sessionId, config.parentSessionId);
+    }
     const promise = Promise.resolve()
       .then(
         async () => await this.createSessionInnerWithAgent(config, agentStart, controller.signal)
@@ -527,6 +568,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       .finally(() => {
         if (this.pendingSessionCreates.get(sessionId) === promise) {
           this.pendingSessionCreates.delete(sessionId);
+          this.pendingCreateParentBySession.delete(sessionId);
         }
         if (this.pendingCreateControllers.get(sessionId) === controller) {
           this.pendingCreateControllers.delete(sessionId);
@@ -601,64 +643,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   async initialize(): Promise<void> {
-    const recoveryGeneration = ++this.speculativeWorktreeRecoveryGeneration;
-    this.detachSpeculativeWorktreeRecovery?.();
-    this.detachSpeculativeWorktreeRecovery = this.workspaceDocument.onMetaRoomSynced((reason) => {
-      if (this.speculativeWorktreeRecoveryGeneration === recoveryGeneration) {
-        this.enqueueSpeculativeWorktreeRecovery(`meta-room-synced:${reason}`);
-      }
-    });
-    void this.workspaceDocument
-      .waitUntilMetaSynced({ reason: 'legacy-speculative-worktree-recovery' })
-      .then((synced) => {
-        if (synced && this.speculativeWorktreeRecoveryGeneration === recoveryGeneration) {
-          this.enqueueSpeculativeWorktreeRecovery('initialize');
-        }
-      })
-      .catch((error: unknown) => {
-        this.logger.debug(
-          `Failed to wait for metadata sync before speculative worktree recovery: ${formatErrorMessage(
-            error
-          )}`
-        );
-      });
     this.logger.debug('Session manager initialized');
-  }
-
-  private enqueueSpeculativeWorktreeRecovery(reason: string): void {
-    // Bound a burst to one running + one queued pass. This is an O(sessions)
-    // filesystem sweep on a recovery signal, and without a latch every
-    // transport edge appended another full pass to the chain — the dispatch
-    // bootstrap scan has had this latch all along, this one was missing it.
-    if (this.speculativeWorktreeRecoveryQueued) {
-      return;
-    }
-    this.speculativeWorktreeRecoveryQueued = true;
-    this.speculativeWorktreeRecoveryChain = this.speculativeWorktreeRecoveryChain
-      .then(async () => {
-        // Released before the sweep runs, so a signal arriving DURING it still
-        // gets its own follow-up pass and nothing is silently skipped.
-        this.speculativeWorktreeRecoveryQueued = false;
-        await recoverLegacySpeculativeWorktrees({
-          workspaceId: this.workspaceId,
-          machineId: this.machineId,
-          logger: this.logger,
-          isActiveSession: (sessionId) =>
-            this.pendingSessionCreates.has(sessionId) || this.sessions.has(sessionId),
-          isDurableSession: async (sessionId) => {
-            const record = await this.workspaceDocument.repo.getDocMeta(
-              getSessionRoomId(sessionId)
-            );
-            return !!record?.meta && !isLoroRepoDocDeleted(record);
-          },
-        });
-      })
-      .catch((error: unknown) => {
-        this.speculativeWorktreeRecoveryQueued = false;
-        this.logger.debug(
-          `Failed speculative worktree recovery (${reason}): ${formatErrorMessage(error)}`
-        );
-      });
   }
 
   private buildCreateAgentConfig(
@@ -790,6 +775,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       onThreadGoalUpdated: (goal) => this.emit('onThreadGoalUpdated', sessionId, goal),
       onThreadGoalCleared: (threadId) => this.emit('onThreadGoalCleared', sessionId, threadId),
       onSessionTitleUpdate: (title) => this.emit('onSessionTitleUpdate', sessionId, title),
+      onNativeWorkChanged: (work) => {
+        if (this.sessions.get(sessionId) === session)
+          this.emit('onNativeWorkChanged', sessionId, work);
+      },
       onAgentWarning: (warning) => this.emit('onAgentWarning', sessionId, warning),
       loadExternalMcpServers: () =>
         loadSessionMcpCatalog({
@@ -800,9 +789,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           sessionId,
           selectedIds: config.mcpServerIds,
           logger: this.logger,
-          env: mcpRequesterUserId === this.cloudPort.identity.userId ? process.env : {},
+          env: this.mcpEnvironmentFor(mcpRequesterUserId),
           prepare: (entry, resolved) =>
             this.mcpAuthentication.prepare(entry, resolved, mcpOwner, mcpRequesterUserId),
+          getAuthRevision: this.mcpAuthRevisionFor(mcpRequesterUserId),
         }),
       releaseExternalMcpServers: () => this.mcpAuthentication.release(mcpOwner),
       onImageGenerationBegin: (event) => this.emit('onImageGenerationBegin', sessionId, event),
@@ -822,6 +812,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     this.reportStartStage(config, 'credentials');
     await this.freezeCodexProfile(config);
     signal?.throwIfAborted();
+    if (config.sessionId && agentStart?.resumeSessionId && !agentStart.forkSessionId) {
+      await this.archiveObservations.get(config.sessionId)?.done;
+      signal?.throwIfAborted();
+    }
     const credentials = await this.prepareGitHubRepoSessionConfig(config);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
@@ -845,7 +839,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       await this.workspaceDocument.getOrCreateSessionDoc(config.sessionId!);
       this.logger.debug(`[${config.sessionId}] Session will enter create inner`);
       session = await withSlowOperationWarning(
-        this.createSessionInner(config, credentials),
+        this.createSessionInner(config, credentials, signal),
         this.logger,
         'session.createSessionInner',
         config.sessionId!
@@ -1121,26 +1115,49 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   /**
    * Commit identity follows the same precedence as GitHub credentials: a
-   * requester who enabled "Act as you" commits as themselves; otherwise the
-   * machine owner may use the machine's global Git identity. Policy lookup
-   * failures degrade to "not enabled" rather than blocking the turn.
+   * requester who approved "Act as you" commits as themselves; otherwise the
+   * machine owner keeps the machine's Git configuration, and everyone else
+   * commits as LodyAI. Lookup failures degrade to "not approved" rather than
+   * blocking the turn.
    */
   async resolveGitIdentityOptions(
     requesterUserId: string,
     signal?: AbortSignal,
     sessionId?: SessionId
-  ): Promise<{ preferMachineIdentity: boolean; personalIdentityEnabled: boolean }> {
+  ): Promise<GitIdentityOptions> {
     signal?.throwIfAborted();
     const preferMachineIdentity = requesterUserId === this.cloudPort.identity.userId;
     const tokenManager = this.getGitHubTokenManager();
     if (!tokenManager) return { preferMachineIdentity, personalIdentityEnabled: false };
+    const context = sessionId ?? 'git-identity';
     const policy = await resolveGitIdentityPolicyLegacy(
-      () => tokenManager.getCredentialPolicy({ requesterUserId, machineId: this.machineId }),
+      (attemptSignal) =>
+        tokenManager.getCredentialPolicy(
+          { requesterUserId, machineId: this.machineId },
+          attemptSignal
+        ),
       this.logger,
-      sessionId ?? 'git-identity',
+      context,
       signal
     );
-    return { preferMachineIdentity, personalIdentityEnabled: policy.personalEnabled };
+    if (!policy.personalEnabled || !preferMachineIdentity) {
+      return { preferMachineIdentity, personalIdentityEnabled: policy.personalEnabled };
+    }
+    const personalIdentity = await resolveApprovedOwnerIdentityLegacy(
+      async () => {
+        const profile = await this.cloudPort.access.resolveWorkspaceUser({
+          workspaceId: this.workspaceId,
+          userId: requesterUserId,
+        });
+        if (!profile) return null;
+        const { name, email } = sessionUserProfileFromCloud(requesterUserId, profile);
+        return isMissingEmail(email) ? null : { name, email };
+      },
+      this.logger,
+      context,
+      signal
+    );
+    return { preferMachineIdentity, personalIdentityEnabled: true, personalIdentity };
   }
 
   private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
@@ -1201,7 +1218,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const brokerEnv = await this.ensureGitCredentialBrokerEnv();
     if (!brokerEnv) return nativeSessionCredentials;
     if (!config.sessionId) throw new Error('SessionId is required for GitHub credentials');
-    const credentialOwner = await this.resolveGitHubOwner(config.sessionId, config.requesterUserId);
+    const credentialOwner = await this.resolveGitHubOwner(
+      config.sessionId,
+      config.resume ? undefined : config.requesterUserId
+    );
     const broker = this.gitCredentialBroker;
     if (!broker) throw new Error('GitHub credential broker is required');
     const credentials = acquireSessionCredentialsLegacy(broker, {
@@ -1292,16 +1312,20 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
   }
 
-  private async resolveGitHubOwner(sessionId: SessionId, initialOwner: string): Promise<string> {
+  private async resolveGitHubOwner(sessionId: SessionId, initialOwner?: string): Promise<string> {
     const record = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
     const owner = record?.meta?.userId;
     if (typeof owner === 'string' && owner) return owner;
-    if (record?.meta) throw new Error('GitHub session owner is missing');
+    if (record?.meta || !initialOwner) throw new Error('GitHub session owner is missing');
     // A new session has not published metadata yet; its creator is the owner.
     return initialOwner;
   }
 
-  async validateSessionCredentials(session: ISession, requesterUserId: string): Promise<void> {
+  async validateSessionCredentials(
+    session: ISession,
+    requesterUserId: string,
+    ownerChange?: 'replace-before-prompt'
+  ): Promise<void | 'retired'> {
     await session.validateMcpRequester?.(requesterUserId);
     const credentials = session.getGitHubCredentials();
     if (credentials.mode === 'native') return;
@@ -1313,20 +1337,27 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     ) {
       throw new GitCredentialContextError({ message: 'github_runtime_context_invalid' });
     }
-    const owner = await this.resolveGitHubOwner(session.sessionId, requesterUserId);
+    const owner = await this.resolveGitHubOwner(
+      session.sessionId,
+      lease.context.requesterUserId === requesterUserId ? requesterUserId : undefined
+    );
     // The runtime may have been retired while trusted metadata was loading.
     if (!lease.active)
       throw new GitCredentialContextError({ message: 'github_runtime_context_released' });
     if (lease.context.requesterUserId !== owner) {
+      const replace =
+        ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
       try {
         lease.revoke();
       } finally {
-        await session.terminate(true);
+        if (replace) {
+          await this.retireSessionForReconfiguration(session);
+        } else {
+          await session.terminate(true);
+        }
       }
-      throw new GitCredentialContextError({
-        message:
-          'github_owner_changed: previous session processes were closed; start a new turn with the new owner',
-      });
+      if (replace) return 'retired';
+      throw new GitCredentialContextError({ message: 'github_owner_changed' });
     }
   }
 
@@ -1366,11 +1397,26 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       return null;
     }
     if (!this.gitCredentialBroker) {
+      const pullRequestLinks = createSessionPullRequestLinks({
+        store: this.workspaceDocument.repo,
+        machineId: this.machineId,
+      });
       this.gitCredentialBroker = new GitCredentialBroker({
         tokenManager,
         workspaceId: this.workspaceId,
         logger: this.logger,
         ownerUserId: this.cloudPort.identity.userId ?? undefined,
+        // The broker's own workspace and this machine: a context token from
+        // another workspace never resolves here.
+        reportPullRequest: async (context, url) => {
+          if (context.machineId !== this.machineId)
+            return { linked: false, reason: 'not_this_machine' };
+          const result = await pullRequestLinks.link(context.sessionId, url, 'shim');
+          this.logger.debug(
+            `[Lody GitHub] PR report for session ${context.sessionId}: ${result.linked ? 'linked' : 'reason' in result ? result.reason : 'unlinked'}`
+          );
+          return result;
+        },
       });
     }
     try {
@@ -1672,16 +1718,21 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   private async createSessionInner(
     config: SessionConfig,
-    credentials: SessionCredentials = nativeSessionCredentials
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
   ): Promise<Session> {
     let workdir: string | undefined = config.workdir;
     const repoId = config.repoId;
     this.reportStartStage(config, 'workdir');
     const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(config.sessionId!);
+    const sessionMeta = await sessionDoc.getMetaState();
+    config.agentRoleId = sessionMeta?.agentRoleId;
+    config.openedBySessionId = sessionMeta?.openedBySessionId;
     const ownerDoc = config.parentSessionId
       ? await this.workspaceDocument.getOrCreateSessionDoc(config.parentSessionId)
       : sessionDoc;
-    config.projectRun = (await ownerDoc.getMetaState())?.projectRun ?? config.projectRun;
+    const ownerMeta = config.parentSessionId ? await ownerDoc.getMetaState() : sessionMeta;
+    config.projectRun = ownerMeta?.projectRun ?? config.projectRun;
     if (config.projectRun)
       await config.authorizeExecutionInputs?.({ projectRun: config.projectRun });
     if (config.githubRepo && !config.projectRun)
@@ -1760,25 +1811,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Preparing worktree (repoId=${worktreeTarget.managerConfig.repoId} sessionId=${config.sessionId}) in host`
       );
-      // An older daemon may have prepared this Session's worktree for a draft.
-      // Claim before probing the directory: a mismatched one is removed here.
-      const legacyTarget = {
-        repoId: worktreeTarget.managerConfig.repoId,
-        source: worktreeTarget.managerConfig.source ?? {
-          kind: 'github' as const,
-          repoUrl: worktreeTarget.managerConfig.repoUrl,
-        },
-        ...(config.branch ? { baseBranch: config.branch } : {}),
-      };
-      const legacyClaim = await claimLegacySpeculativeWorktree({
-        sessionId: config.sessionId!,
-        workspaceId: config.workspaceId,
-        machineId: this.machineId,
-        target: legacyTarget,
-        restoreBranchName: config.restoreBranchName,
-        logger: this.logger,
-      });
-      const legacySetupPending = legacyClaim === 'setup-pending';
       const worktreeAlreadyExisted = worktreeManager.hasWorktree(config.sessionId!);
       const worktreeInfo = await worktreeManager.createWorktree(
         config.sessionId!,
@@ -1800,7 +1832,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Worktree details (branch=${worktreeInfo.branch} head=${worktreeInfo.headSha ?? 'unknown'}): host=${worktreeInfo.hostPath}`
       );
-      if (config.resume && worktreeAlreadyExisted && !legacySetupPending) {
+      const artifactsWereCleaned = hasWorktreeArtifactsCleaned(workdir);
+      if (config.resume && worktreeAlreadyExisted && !artifactsWereCleaned) {
         this.logger.debug(
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
@@ -1835,12 +1868,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             onEnd: (event) => setupHistory.onEnd?.(event),
           },
         });
-        if (legacySetupPending) {
-          await completeLegacySpeculativeWorktreeSetup({
-            sessionId: config.sessionId!,
-            workspaceId: config.workspaceId,
-            machineId: this.machineId,
-          });
+        if (artifactsWereCleaned) {
+          await clearWorktreeArtifactsCleaned(workdir);
         }
       }
     } else if (config.parentSessionId) {
@@ -1850,16 +1879,58 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const parentMeta = await parentSessionDoc.getMetaState();
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
+        if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
+          const setupHistory = createWorktreeScriptHistoryRecorder({
+            sessionDoc,
+            sessionId: config.sessionId!,
+            phase: 'setup',
+            logger: this.logger,
+            backend: await createSessionBackend(sessionDoc),
+            insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
+          });
+          await runWorktreeSetup({
+            config: await this.resolveWorktreeSetupConfig(config),
+            sessionId: config.sessionId!,
+            workspaceId: config.workspaceId,
+            workdir,
+            branch: parentMeta.branchName?.trim() ?? config.branch ?? '',
+            repoFullName: config.githubRepo,
+            localProjectId:
+              config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+            logger: this.logger,
+            events: {
+              onStart: async (event) => {
+                this.reportStartStage(config, 'worktree-setup');
+                await setupHistory.onStart?.(event);
+              },
+              onStepStart: (event) => setupHistory.onStepStart?.(event),
+              onOutput: (event) => setupHistory.onOutput?.(event),
+              onStepEnd: (event) => setupHistory.onStepEnd?.(event),
+              onEnd: (event) => setupHistory.onEnd?.(event),
+            },
+          });
+          await clearWorktreeArtifactsCleaned(workdir);
+        }
       }
       this.logger.debug(
         `[${config.sessionId}] Child session of ${config.parentSessionId}, skipping worktree creation (workdir=${workdir})`
       );
     }
 
+    signal?.throwIfAborted();
     this.reportStartStage(config, 'sandbox');
     const sandbox = await this.sessionSandboxFactory(config.sessionId!);
     this.logger.debug(`[${config.sessionId}] Session sandbox: ${sandbox.description}`);
     const session = new Session(config, this.logger, workdir, sandbox, credentials);
+    if (signal?.aborted) {
+      await session.terminate(true).catch((terminateError: unknown) => {
+        recordIncompleteStartCleanup(signal.reason);
+        this.logger.error(
+          `[${config.sessionId}] Failed to terminate aborted session before registration: ${formatErrorWithCauses(terminateError)}`
+        );
+      });
+      signal.throwIfAborted();
+    }
     this.registerSessionEvents(session);
     this.sessions.set(config.sessionId!, session);
     try {
@@ -1877,13 +1948,57 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
   }
 
+  /** Only the CLI account's own turns may read the daemon environment into MCP connections. */
+  private mcpEnvironmentFor(requesterUserId: string | undefined) {
+    return requesterUserId === this.cloudPort.identity.userId ? process.env : {};
+  }
+
+  /** Local credentials reach only the CLI account's own mounts, so only its turns observe their revisions. */
+  private mcpAuthRevisionFor(requesterUserId: string | undefined) {
+    return requesterUserId === this.cloudPort.identity.userId
+      ? (serverId: string) => this.mcpAuthentication.getAuthRevision(serverId)
+      : undefined;
+  }
+
+  /** What a fresh ACP start would mount now; `undefined` when the catalog is unreadable. */
+  readMcpConfigurationFingerprint(
+    selectedIds: readonly McpServerId[],
+    requesterUserId: string | undefined
+  ): Promise<string | undefined> {
+    return readSessionMcpConfigFingerprint({
+      repo: this.workspaceDocument.repo,
+      workspaceId: this.workspaceId,
+      selectedIds,
+      env: this.mcpEnvironmentFor(requesterUserId),
+    });
+  }
+
+  readMcpAuthRevisions(
+    selectedIds: readonly McpServerId[],
+    requesterUserId: string | undefined
+  ): Record<string, number> {
+    return readSessionMcpAuthRevisions(selectedIds, this.mcpAuthRevisionFor(requesterUserId));
+  }
+
   /** Retire an instance between prompts without ending its execution owner's turn. */
   async retireSessionForReconfiguration(session: ISession): Promise<void> {
-    if (this.sessions.get(session.sessionId) !== session)
-      throw new Error('Session changed before reconfiguration');
-    // Reconfiguration and stale-prompt replacement preserve the live history owner.
+    const current = this.sessions.get(session.sessionId);
+    if (!current || current !== session) throw new Error('Session changed before reconfiguration');
+    // Suppress agent-death events for the continuing turn. Keep custody of the
+    // exact instance until physical retirement succeeds, including on failure.
+    this.sessionEventDetachers.get(session)?.();
+    this.sessionEventDetachers.delete(session);
+    try {
+      await session.terminate(true);
+    } catch (error) {
+      if (
+        this.sessions.get(session.sessionId) === current &&
+        !this.sessionEventDetachers.has(current)
+      )
+        this.registerSessionEvents(current);
+      throw error;
+    }
     this.detachSession(session);
-    await session.terminate(true);
   }
 
   async terminateSession(sessionId: SessionId, force: boolean = false): Promise<void> {
@@ -1898,9 +2013,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   async cleanUp(options: { keepWorkspaceDocumentOpen?: boolean } = {}) {
-    this.speculativeWorktreeRecoveryGeneration += 1;
-    this.detachSpeculativeWorktreeRecovery?.();
-    this.detachSpeculativeWorktreeRecovery = null;
     const failures: unknown[] = [];
     const attempt = async (step: () => Promise<unknown>) => {
       try {
@@ -1909,8 +2021,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         failures.push(error);
       }
     };
-    await attempt(() => this.speculativeWorktreeRecoveryChain);
-    await attempt(() => this.cleanupSessions());
+    // Archive transitions record failures before MessageHandler's final flush.
+    await Promise.all([
+      attempt(() => this.cleanupSessions()),
+      attempt(() => this.joinArchiveTransitions()),
+    ]);
     // MessageHandler drains final callbacks between these two cleanup phases.
     if (!options.keepWorkspaceDocumentOpen) {
       await attempt(() => this.mcpAuthentication.close());
@@ -1946,6 +2061,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   hasSession(sessionId: SessionId): boolean {
     return this.sessions.has(sessionId);
+  }
+
+  isWorktreeSessionBusy(rootSessionId: SessionId): boolean {
+    if (
+      this.isArchiveInFlight(rootSessionId) ||
+      this.sessions.has(rootSessionId) ||
+      this.pendingSessionCreates.has(rootSessionId) ||
+      this.pendingTerminationPromises.has(rootSessionId)
+    ) {
+      return true;
+    }
+    if (this.getActiveChildSessionIds(rootSessionId).length > 0) {
+      return true;
+    }
+    for (const parentId of this.pendingCreateParentBySession.values()) {
+      if (parentId === rootSessionId) return true;
+    }
+    return false;
   }
 
   getSession(sessionId: SessionId): ISession | null {
@@ -2032,8 +2165,199 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return childSessionIds;
   }
 
-  async archiveSession(sessionId: SessionId): Promise<void> {
+  isArchiveInFlight(sessionId: SessionId): boolean {
+    return this.archiveObservations.has(sessionId);
+  }
+
+  observeArchiveChange(sessionId: SessionId, reconcile: () => Promise<void>): Promise<void> {
+    const existing = this.archiveObservations.get(sessionId);
+    if (existing) {
+      existing.repeat = true;
+      return existing.done;
+    }
+
+    const observation = { repeat: false, done: Promise.resolve() };
+    observation.done = Promise.resolve().then(async () => {
+      try {
+        do {
+          observation.repeat = false;
+          await reconcile();
+        } while (observation.repeat);
+      } finally {
+        this.archiveObservations.delete(sessionId);
+      }
+    });
+    this.archiveObservations.set(sessionId, observation);
+    return observation.done;
+  }
+
+  /**
+   * Native sync, its warning and the Lody document release form one transition,
+   * so a restore queued behind it never receives a destroyed document.
+   */
+  async archiveSession(
+    sessionId: SessionId,
+    options: {
+      releaseFailure?: string;
+      recordWarning?: (warning: AgentSessionWarning) => Promise<void>;
+    } = {}
+  ): Promise<void> {
+    await this.enqueueArchiveTransition(sessionId, undefined, async (signal) => {
+      let warning: AgentSessionWarning | undefined;
+      try {
+        warning = options.releaseFailure
+          ? this.nativeArchiveFailureWarning(sessionId, options.releaseFailure)
+          : await this.applyNativeSessionArchive(sessionId, true, signal);
+      } catch (error) {
+        warning = this.nativeArchiveFailureWarning(sessionId, error);
+      }
+      try {
+        if (warning) await options.recordWarning?.(warning);
+      } finally {
+        await this.cleanArchivedSessionDoc(sessionId);
+      }
+    });
+  }
+
+  async syncNativeSessionArchive(
+    sessionId: SessionId,
+    archived: boolean,
+    signal?: AbortSignal
+  ): Promise<AgentSessionWarning | undefined> {
+    return await this.enqueueArchiveTransition(sessionId, signal, (transitionSignal) =>
+      this.applyNativeSessionArchive(sessionId, archived, transitionSignal)
+    );
+  }
+
+  private enqueueArchiveTransition<T>(
+    sessionId: SessionId,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    const lifetime = this.archiveTransitionLifetime.signal;
+    const transitionSignal = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+    const previous = this.nativeArchiveJobs.get(sessionId) ?? Promise.resolve();
+    // The previous caller reports its error; a failed archive must not fence restore.
+    const next = previous.catch(() => {}).then(() => run(transitionSignal));
+    this.nativeArchiveJobs.set(sessionId, next);
+    void next
+      .finally(() => {
+        if (this.nativeArchiveJobs.get(sessionId) === next)
+          this.nativeArchiveJobs.delete(sessionId);
+      })
+      .catch(() => undefined);
+    return next;
+  }
+
+  private async cleanArchivedSessionDoc(sessionId: SessionId): Promise<void> {
+    const snapshot = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+    const meta = snapshot?.meta as SessionMeta | undefined;
+    if (meta && !isLoroRepoDocDeleted(snapshot) && meta.isArchived !== true) {
+      // A restore committed during synchronization owns the document now.
+      this.logger.debug(`[${sessionId}] Archive superseded by restore; keeping session document`);
+      return;
+    }
     await this.workspaceDocument.cleanSessionDoc(sessionId);
+  }
+
+  /** Cancels archive transitions and waits for their ACP process cleanup. */
+  private async joinArchiveTransitions(): Promise<void> {
+    this.archiveTransitionLifetime.abort();
+    const transitions = [
+      ...this.nativeArchiveJobs.values(),
+      ...Array.from(this.archiveObservations.values(), ({ done }) => done),
+    ];
+    if (!transitions.length) return;
+    await withTimeout(
+      Promise.allSettled(transitions),
+      TURN_BUDGETS.agentCleanupMs,
+      'Agent archive synchronization did not stop after shutdown cancellation'
+    );
+  }
+
+  private async applyNativeSessionArchive(
+    sessionId: SessionId,
+    archived: boolean,
+    signal: AbortSignal
+  ): Promise<AgentSessionWarning | undefined> {
+    const snapshot = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+    const meta = snapshot?.meta as SessionMeta | undefined;
+    if (!meta || isLoroRepoDocDeleted(snapshot) || meta.machineId !== this.machineId) return;
+    if ((meta.isArchived === true) !== archived || !meta.agentConfigId) return;
+    const nativeSessionId = resolveSessionAcpTargetId(meta);
+    if (!nativeSessionId) return;
+    const provider = await this.workspaceDocument.getAgentConfigById(
+      meta.agentConfigId,
+      this.machineId
+    );
+    if (!provider || provider.id !== meta.agentConfigId || provider.machineId !== this.machineId)
+      return;
+    const profiles = getCodexProfileStore();
+    const codex = provider.cliType === 'builtin' && provider.agentType === 'codex';
+    if (
+      codex &&
+      !provider.codexAuth &&
+      (await profiles.isAccountBound({
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        configId: provider.id,
+      }))
+    )
+      throw new Error('This Codex provider account reference is missing');
+    const profile = codex ? await profiles.resolve(this.workspaceId, provider) : undefined;
+    const result = await this.syncAgentSessionArchive({
+      cliType: provider.cliType,
+      agentType: provider.agentType,
+      customAcp: provider.customAcp,
+      runtimeOverrides: provider.runtimeOverrides,
+      agentConfigId: provider.id,
+      magpieGatewayUrl: provider.magpieGatewayUrl,
+      codexProfile: profile ? { profile } : undefined,
+      env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
+      nativeSessionId,
+      archived,
+      signal,
+      logger: this.logger,
+      shouldApply: async () => {
+        const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+        const latest = current?.meta as SessionMeta | undefined;
+        return (
+          !isLoroRepoDocDeleted(current) &&
+          latest?.machineId === this.machineId &&
+          latest.agentConfigId === provider.id &&
+          (latest.isArchived === true) === archived &&
+          resolveSessionAcpTargetId(latest) === nativeSessionId
+        );
+      },
+    });
+    if (archived && result === 'unsupported')
+      return {
+        source: 'native-session-archive',
+        message:
+          'This agent does not advertise archive synchronization. The conversation is archived in Lody only.',
+      };
+    if (archived && result === 'title-marker')
+      return {
+        source: 'native-session-archive',
+        message:
+          'The agent marked its native session title as archived. The session may still appear in its native history picker.',
+      };
+    return undefined;
+  }
+
+  reportNativeArchiveFailure(sessionId: SessionId, error: unknown): void {
+    this.emit('onAgentWarning', sessionId, this.nativeArchiveFailureWarning(sessionId, error));
+  }
+
+  private nativeArchiveFailureWarning(sessionId: SessionId, error: unknown): AgentSessionWarning {
+    this.logger.warn(
+      `[${sessionId}] Native session archive synchronization failed: ${formatErrorMessage(error)}`
+    );
+    return {
+      source: 'native-session-archive',
+      message:
+        'Agent archive synchronization failed. The Lody archive state is unchanged. Restore and archive the conversation again to retry.',
+    };
   }
 
   /**
@@ -2125,6 +2449,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     this.sessionEventDetachers.get(session)?.();
     this.sessionEventDetachers.delete(session);
     if (this.sessions.get(session.sessionId) === session) {
+      this.emit('onNativeWorkChanged', session.sessionId, null);
       this.sessions.delete(session.sessionId);
       void this.rebalanceSessionSandboxes().catch((cause: unknown) =>
         this.logger.warn(`Sandbox rebalance after detach failed: ${formatErrorMessage(cause)}`)

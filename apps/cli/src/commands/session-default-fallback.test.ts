@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  E2EE_INTENT_KIND,
+  encodeE2eeIntentRecord,
   getMachineRoomId,
   getWorkspaceFlockDocId,
   getSessionRoomId,
@@ -30,6 +32,7 @@ import {
 } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
 import * as commandRuntime from '@/lib/command-runtime';
+import * as commandEnvironment from '@/lib/session-command-environment';
 import * as workspaceAccess from '@/lib/workspace';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
@@ -102,7 +105,7 @@ const createModelCapability = (): AcpCapabilityCacheEntry => ({
 
 /** Real command resolution and Loro history, with only transport/storage replaced. */
 function createFixture(
-  agentType: 'codex' | 'claude',
+  agentType: 'codex' | 'claude' | 'sorbet',
   capability?: AcpCapabilityCacheEntry,
   skipAutoRead = false
 ) {
@@ -1798,6 +1801,54 @@ it.each(['CLI', 'MCP'] as const)(
   }
 );
 
+it('resolves configured model display names from cached Machine Flock ACP capabilities while preserving protocol IDs', async () => {
+  const providerModelId = '550e8400-e29b-41d4-a716-446655440000/codex%2Fgpt-6.2-sol';
+  const fixture = createFixture('sorbet', {
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    cacheVersion: 11,
+    sourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0',
+    fetchedAt: 1,
+    modes: [],
+    models: [],
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: providerModelId,
+        options: [{ value: providerModelId, name: 'GPT-6.2 Sol' }],
+      },
+    ],
+  });
+  await fixture.seedChat({
+    prompt: 'Hello',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    modelId: providerModelId,
+    configOptionValues: { reasoning_effort: 'medium' },
+  });
+  const meta = fixture.metadata.get(getSessionRoomId(sessionId)) as SessionMeta;
+  const author = await resolveSessionMessageAuthor(
+    fixture.manager,
+    meta,
+    'turn-1',
+    {
+      modelId: providerModelId,
+      configOptionValues: { reasoning_effort: 'medium' },
+    },
+    undefined,
+    workspaceId
+  );
+  expect(author.model).toEqual({
+    id: providerModelId,
+    name: 'GPT-6.2 Sol',
+    source: 'configured',
+  });
+  expect(author.reasoningEffort).toBe('medium');
+});
+
 describe('agent chat to a busy target', () => {
   const inputConfig = { prompt: 'Earlier prompt', cliType: 'builtin', agentType: 'codex' } as const;
 
@@ -1820,6 +1871,79 @@ describe('agent chat to a busy target', () => {
     );
     expect(fixture.dispatched).toEqual([]);
   });
+
+  it.each(['owner', 'member'] as const)(
+    'preserves encrypted %s steering policy with signed root provenance',
+    async (principal) => {
+      const fixture = createFixture('codex', undefined, true);
+      await fixture.seedChat(inputConfig);
+      fixture.setActiveTurn('assistant:earlier-turn');
+      const origin = { sessionId: 'root-session', userTurnId: 'root-turn' };
+      vi.spyOn(fixture.manager, 'isEncryptedWorkspace').mockReturnValue(true);
+      const e2eeIntent = encodeE2eeIntentRecord({
+        kind: E2EE_INTENT_KIND.machineInput,
+        signer: new Uint8Array(32).fill(2),
+        signature: new Uint8Array(64).fill(3),
+      });
+      Object.assign(fixture.manager, { signMachineInput: async () => e2eeIntent });
+      vi.spyOn(commandEnvironment, 'getDaemonWorkspace').mockReturnValue({
+        workspaceId,
+        machineId,
+        userId,
+        manager: fixture.manager,
+        readInvocation: fixture.environment.host.readInvocation,
+        classifyEncryptedDerivation: async (_origin, target) => {
+          expect(target).toEqual({ machineId, userTurnId });
+          return { principal, origin };
+        },
+      });
+      const run = () =>
+        runWithSessionCommandEnvironment(fixture.environment, () =>
+          sendSessionChatResult(
+            fixture.environment.auth,
+            fixture.environment.workspace,
+            fixture.manager,
+            sessionId,
+            'Continue',
+            {},
+            undefined,
+            undefined,
+            { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: true },
+            {
+              userId,
+              author: {
+                v: 1,
+                kind: 'agent',
+                sessionId: 'root-session',
+                turnId: 'root-turn',
+                name: 'Synthetic Agent',
+              },
+            }
+          )
+        );
+      const result = await run();
+      const turn = (await fixture.history()).find((entry) => entry.id === userTurnId);
+      expect(turn).toMatchObject({
+        derivedFrom: origin,
+        e2eeIntent,
+        status: principal === 'owner' ? 'pending_apply' : 'pending',
+      });
+      if (principal === 'owner') {
+        expect(result.delivery).toBe('steered');
+        expect(fixture.dispatched).toEqual([]);
+        await run();
+        expect(fixture.steered).toEqual([
+          { expectedTurnId: 'assistant:earlier-turn', userTurnId, prompt: 'Continue' },
+        ]);
+        expect((await fixture.history()).filter((entry) => entry.id === userTurnId)).toHaveLength(
+          1
+        );
+      } else {
+        expect(fixture.steered).toEqual([]);
+        expect(fixture.dispatched.map((entry) => entry.id)).toEqual([userTurnId]);
+      }
+    }
+  );
 
   it('leaves a refused steer to the daemon instead of activating it twice', async () => {
     const fixture = createFixture('codex');

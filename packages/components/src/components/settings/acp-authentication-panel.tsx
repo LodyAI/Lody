@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy, ExternalLink, LogIn, Square } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
@@ -40,11 +40,14 @@ import { Select } from '@lody/ui/select';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontSize, themeLineHeight } from '../../style/theme-scale.stylex';
 import { isElectronRenderer } from '@/lib/electron';
 import { openExternalUrl } from '@/lib/native-browser';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { SorbetProviderIcon, sorbetAuthProviderId } from './sorbet-provider-icon';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const SM = '@media (min-width: 640px)';
 
@@ -73,6 +76,13 @@ const styles = stylex.create({
   },
   titleHint: { marginTop: '2px' },
   success: { fontSize: '12px', lineHeight: 1.375, color: colors.success },
+  /** The managed-runtime note under the sign-in actions, in the theme's own ink. */
+  runtimeNote: {
+    margin: 0,
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
   error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
   url: {
     display: 'block',
@@ -124,7 +134,7 @@ const styles = stylex.create({
     minHeight: control.large,
     paddingBlock: space[1.5],
   },
-  methodDisabled: { opacity: 0.45, cursor: 'not-allowed' },
+  methodDisabled: { opacity: control.disabledOpacity, cursor: 'not-allowed' },
   methodBody: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
   methodName: { fontSize: '13px', lineHeight: 1.375, color: colors.label },
   methodDescription: { fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
@@ -875,7 +885,7 @@ export function AcpAuthenticationPanel({
   const handleCopyUserCode = async (): Promise<void> => {
     if (!authorization?.userCode) return;
     try {
-      await navigator.clipboard.writeText(authorization.userCode);
+      await copyTextToClipboard(authorization.userCode);
       setUserCodeCopied(true);
     } catch {
       setError(t('agents.authentication.copyCodeFailed', 'Could not copy the code.'));
@@ -965,6 +975,25 @@ export function AcpAuthenticationPanel({
     </>
   );
 
+  const actionMethodId = onlyMethodId ?? advertisedMethods[0]?.id;
+  const actionAuthType = actionMethodId?.endsWith(':oauth')
+    ? 'oauth'
+    : actionMethodId?.endsWith(':api_key')
+      ? 'api_key'
+      : undefined;
+  const actionLabel =
+    actionAuthType === 'oauth'
+      ? t('agents.authentication.signInShort', 'Sign in')
+      : actionAuthType === 'api_key'
+        ? t('lodyAgentConnections.addKey', 'Add API key')
+        : t('agents.authentication.signInShort', 'Sign in');
+  const actionTitle =
+    actionAuthType === 'oauth'
+      ? t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider })
+      : actionAuthType === 'api_key'
+        ? t('lodyAgentConnections.addProviderKey', 'Add {{provider}} API key', { provider })
+        : t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider });
+
   const details = (
     <div {...stylex.props(methodRows ? styles.rowsDetail : styles.detail)}>
       {(methodRows || layout === 'action') && phase === 'authenticated' ? (
@@ -1024,7 +1053,7 @@ export function AcpAuthenticationPanel({
         </p>
       ) : null}
       {runtimeDownloadText ? (
-        <p className="text-xs text-muted-foreground">{runtimeDownloadText}</p>
+        <p {...stylex.props(styles.runtimeNote)}>{runtimeDownloadText}</p>
       ) : null}
       {showAdvertisedMethods && !methodRows && layout !== 'action' ? (
         <AcpAuthenticationInteractionView
@@ -1046,6 +1075,7 @@ export function AcpAuthenticationPanel({
         <AcpAuthenticationAuthorizationView
           provider={provider}
           authorization={authorization}
+          dialog={layout === 'action'}
           authorizationCode={authorizationCode}
           authorizationCodeSubmitted={authorizationCodeSubmitted}
           authorizationCodeUnknown={authorizationCodeUnknown}
@@ -1063,6 +1093,11 @@ export function AcpAuthenticationPanel({
         <AcpAuthenticationInteractionView
           interaction={interaction}
           dialog={layout === 'action'}
+          submitLabel={
+            layout === 'action' && actionMethodId?.endsWith(':api_key')
+              ? t('lodyAgentConnections.saveKey')
+              : t('common.continue', 'Continue')
+          }
           onCancel={() => {
             setActionOpen(false);
             handleCancel();
@@ -1077,7 +1112,6 @@ export function AcpAuthenticationPanel({
     </div>
   );
 
-  const actionMethodId = onlyMethodId ?? advertisedMethods[0]?.id;
   if (layout === 'action' && !actionMethodId) return null;
 
   return (
@@ -1099,7 +1133,7 @@ export function AcpAuthenticationPanel({
             void startAuthenticationFromPersistedConfig(actionMethodId);
           }}
         >
-          {t('lodyAgentConnections.enterKey')}
+          {actionLabel}
         </Button>
       ) : methodRows ? (
         <div {...stylex.props(styles.methodRows)}>
@@ -1160,12 +1194,12 @@ export function AcpAuthenticationPanel({
             <Dialog.Header>
               <Dialog.Title>
                 {layout === 'action'
-                  ? t('lodyAgentConnections.keyTitle', { name: provider })
+                  ? actionTitle
                   : (advertisedMethods.find((method) => method.id === runningMethodId)?.name ??
                     provider)}
               </Dialog.Title>
             </Dialog.Header>
-            {waiting && !interaction ? waitingStatus : null}
+            {waiting && !interaction && !authorization ? waitingStatus : null}
             {details}
             {phase === 'authenticated' ? (
               <Dialog.Footer>
@@ -1184,6 +1218,7 @@ export function AcpAuthenticationPanel({
 export function AcpAuthenticationAuthorizationView({
   provider,
   authorization,
+  dialog = false,
   authorizationCode,
   authorizationCodeSubmitted,
   authorizationCodeUnknown = false,
@@ -1198,6 +1233,7 @@ export function AcpAuthenticationAuthorizationView({
 }: {
   provider: string;
   authorization: AcpAuthorizationDetails;
+  dialog?: boolean;
   authorizationCode: string;
   authorizationCodeSubmitted: boolean;
   authorizationCodeUnknown?: boolean;
@@ -1217,7 +1253,7 @@ export function AcpAuthenticationAuthorizationView({
     : null;
 
   return (
-    <div {...stylex.props(surface.formBlock, styles.block)}>
+    <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
       <div {...stylex.props(styles.blockHead)}>
         <div {...stylex.props(styles.text)}>
           <p {...stylex.props(styles.title)}>
@@ -1290,7 +1326,9 @@ export function AcpAuthenticationAuthorizationView({
       {authorization.acceptsAuthorizationCode ? (
         <div {...stylex.props(styles.stack)}>
           <UiField.Label htmlFor={authorizationCodeInputId}>
-            {t('agents.authentication.authorizationCode', 'Authorization code')}
+            {remoteSorbet
+              ? t('agents.authentication.authorizationResult', 'Authorization result')
+              : t('agents.authentication.authorizationCode', 'Authorization code')}
           </UiField.Label>
           <div {...stylex.props(styles.submitRow)}>
             <div {...stylex.props(styles.submitInput)}>
@@ -1300,10 +1338,17 @@ export function AcpAuthenticationAuthorizationView({
                 disabled={authorizationCodeSubmitted || authorizationCodeUnknown}
                 autoComplete="one-time-code"
                 spellCheck={false}
-                placeholder={t(
-                  'agents.authentication.authorizationCodePlaceholder',
-                  'Paste the code from the browser'
-                )}
+                placeholder={
+                  remoteSorbet
+                    ? t(
+                        'agents.authentication.authorizationResultPlaceholder',
+                        'Paste the code or final redirect URL'
+                      )
+                    : t(
+                        'agents.authentication.authorizationCodePlaceholder',
+                        'Paste the code from the browser'
+                      )
+                }
                 onChange={(event) => onAuthorizationCodeChange(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && authorizationCode.trim()) {
@@ -1358,10 +1403,12 @@ export function AcpAuthenticationInteractionView({
   onValuesChange,
   onSubmit,
   dialog = false,
+  submitLabel,
   onCancel,
 }: {
   interaction: AuthenticationInteraction;
   dialog?: boolean;
+  submitLabel?: ReactNode;
   onCancel?: () => void;
   values: Record<string, string>;
   submitting: boolean;
@@ -1488,7 +1535,7 @@ export function AcpAuthenticationInteractionView({
             onClick={() => onSubmit({ action: 'accept', content: values })}
           >
             {submitting ? <Spinner size="small" /> : null}
-            {t('lodyAgentConnections.saveKey')}
+            {submitLabel ?? t('common.continue', 'Continue')}
           </Button>
         </Dialog.Footer>
       ) : (

@@ -71,6 +71,54 @@ const harness = Effect.fnUntraced(function* (options: SessionActivePresenceOptio
 const close = (scope: Scope.Closeable) => Scope.close(scope, Exit.void);
 
 describe('native session presence leases', () => {
+  it.effect('hands presence between native work and a turn without releasing the turn early', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* harness({ intervalMs: 3_000 });
+        h.owner.setNativeWork(sessionId, 'background');
+        yield* TestClock.adjust(1_000);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+        expect(h.owner.has(sessionId)).toBe(false);
+
+        const turn = yield* Scope.make();
+        yield* Scope.provide(h.owner.hold(sessionId, 'requestPermission'), turn);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+        h.owner.setNativeWork(sessionId, null);
+        yield* TestClock.adjust(1_000);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+        h.owner.setNativeWork(sessionId, 'running');
+        yield* close(turn);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+        yield* TestClock.adjust(3_000);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+        h.owner.setNativeWork(sessionId, null);
+        yield* TestClock.adjust(1_000);
+        expect(h.entries.has(sessionId)).toBe(false);
+      })
+    )
+  );
+
+  it.effect('coalesces rapid native changes and retires native presence', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* harness();
+        h.owner.setNativeWork(sessionId, 'running');
+        h.owner.setNativeWork(sessionId, null);
+        yield* TestClock.adjust(1_000);
+        expect(h.entries.has(sessionId)).toBe(false);
+        expect(h.writes).toEqual([]);
+        h.owner.setNativeWork(sessionId, 'background');
+        yield* TestClock.adjust(1_000);
+        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+        h.owner.retire();
+        expect(h.entries.has(sessionId)).toBe(false);
+        h.owner.setNativeWork(sessionId, 'running');
+        yield* TestClock.adjust(2_000);
+        expect(h.entries.has(sessionId)).toBe(false);
+      })
+    )
+  );
+
   it.effect('latches a deadline detected before the Turn installs its waiter', () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -207,6 +255,58 @@ describe('native session presence leases', () => {
         expect(h.entries.size).toBe(0);
       })
     )
+  );
+
+  it.effect(
+    'publishes running presence for bounded late stream activity, refreshes on updates, and clears on expiry, turn start, explicit clear, or retire',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000, lateStreamActivityTtlMs: 4_000 });
+          h.owner.noteLateActivity(sessionId);
+          expect(h.writes).toEqual([]);
+          expect(h.owner.hasLateActivity(sessionId)).toBe(true);
+          expect(h.owner.getStatus(sessionId)).toEqual({ type: 'running' });
+          expect(h.owner.activeSessionCount()).toBe(1);
+
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          expect(h.writes).toHaveLength(1);
+
+          yield* TestClock.adjust(2_000);
+          h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(2_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+
+          yield* TestClock.adjust(2_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.owner.hasLateActivity(sessionId)).toBe(false);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+          expect(h.owner.activeSessionCount()).toBe(0);
+
+          h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.clearLateActivity(sessionId);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+
+          h.owner.noteLateActivity(sessionId);
+          const turn = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turn);
+          yield* close(turn);
+          expect(h.entries.has(sessionId)).toBe(false);
+
+          h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.retire();
+          expect(h.entries.has(sessionId)).toBe(false);
+          h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(2_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+        })
+      )
   );
 });
 

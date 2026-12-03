@@ -14,6 +14,9 @@ import type {
   LocalMachineRpcRequest as LocalMachineRpcRequestFromModule,
   LocalMachineRpcResponse as LocalMachineRpcResponseFromModule,
 } from './local-machine-rpc';
+import type { SupportedLanguage } from './language';
+
+export type DevicePairingNotificationLanguage = SupportedLanguage | 'zh';
 
 export type CliOutputEvent = {
   runId: string;
@@ -179,18 +182,25 @@ export const LaunchLocalPathInputSchema = z.discriminatedUnion('kind', [
 
 export type LaunchLocalPathInput = z.infer<typeof LaunchLocalPathInputSchema>;
 
+export const PathLauncherRequestSchema = z
+  .object({
+    launcherId: z.string().trim().min(1).max(200),
+    targetPath: LocalPathLauncherStringSchema,
+    targetKind: z.enum(['file', 'directory']).default('directory'),
+  })
+  .strict();
+export type PathLauncherRequest = z.infer<typeof PathLauncherRequestSchema>;
+export const CustomPathLauncherApprovalSchema = z
+  .object({
+    id: z.string().trim().min(1).max(80),
+    label: z.string().trim().min(1).max(48),
+    commandTemplate: z.string().trim().min(1).max(1000),
+  })
+  .strict();
+export type CustomPathLauncherApproval = z.infer<typeof CustomPathLauncherApprovalSchema>;
 export const PathLauncherProbeSchema = z
   .object({
-    launchers: z
-      .array(
-        z
-          .object({
-            launcherId: z.string().trim().min(1).max(200),
-            input: LaunchLocalPathInputSchema,
-          })
-          .strict()
-      )
-      .max(30),
+    launchers: z.array(PathLauncherRequestSchema).max(30),
   })
   .strict();
 
@@ -324,6 +334,20 @@ export const CliRuntimeStateSchema = z
       })
       .strict()
       .optional(),
+    /** Encrypted workspaces whose execution relies on the backend-outage window of
+     * specs/e2ee/execution-freshness-outage.md, keyed by workspace ID. Wall-clock ends
+     * of the window from the last successful ledger read; display only, never authority. */
+    e2eeAccessWindows: z
+      .record(
+        z.string().min(1),
+        z
+          .object({
+            executionUntilMs: z.number().int().nonnegative(),
+            readUntilMs: z.number().int().nonnegative(),
+          })
+          .strict()
+      )
+      .optional(),
     machineId: z.string().min(1).optional(),
     pid: z.number().int(),
     updatedAtMs: z.number(),
@@ -425,24 +449,29 @@ export const ElectronAuthCallbackSessionSchema = z
 
 export type ElectronAuthCallbackSession = z.infer<typeof ElectronAuthCallbackSessionSchema>;
 
-export type ElectronLoginState = {
-  revision: number;
-  attemptId: string | null;
-  phase: 'idle' | 'waiting' | 'exchanging' | 'authenticated' | 'error';
-  session: ElectronAuthCallbackSession | null;
-  error:
-    | 'browser_open_failed'
-    | 'authorization_expired'
-    | 'exchange_failed'
-    | 'exchange_certificate_failed'
-    | 'exchange_rejected'
-    | 'exchange_timeout'
-    | 'secure_storage_unavailable'
-    | 'restart_required'
-    | null;
-  /** Credential-free failure summary (HTTP status/server code or local error) for support. */
-  errorDetail: string | null;
-};
+export const ElectronLoginErrorSchema = z.enum([
+  'browser_open_failed',
+  'authorization_expired',
+  'exchange_failed',
+  'exchange_certificate_failed',
+  'exchange_rejected',
+  'exchange_timeout',
+  'secure_storage_unavailable',
+  'restart_required',
+]);
+
+export const ElectronLoginStateSchema = z
+  .object({
+    revision: z.number().int().nonnegative(),
+    attemptId: z.string().nullable(),
+    phase: z.enum(['idle', 'waiting', 'exchanging', 'authenticated', 'error']),
+    session: ElectronAuthCallbackSessionSchema.nullable(),
+    error: ElectronLoginErrorSchema.nullable(),
+    errorDetail: z.string().nullable(),
+  })
+  .strict();
+
+export type ElectronLoginState = z.infer<typeof ElectronLoginStateSchema>;
 
 /** Which Lody process reported the storage write failure that started a check. */
 export type ElectronStorageGuardSource = 'renderer' | 'cli';
@@ -497,10 +526,7 @@ export type ElectronUpdaterState = {
    * `releaseNotes` blob. Optional: a build whose main process does not publish
    * localized notes keeps falling back to `releaseNotes`.
    */
-  releaseNotesByLocale?: {
-    en?: string;
-    zh_CN?: string;
-  };
+  releaseNotesByLocale?: Partial<Record<SupportedLanguage, string>>;
   percent?: number;
   bytesPerSecond?: number;
   transferred?: number;
@@ -548,6 +574,9 @@ export type SessionCompletionNotificationClickPayload = {
   sessionId: string;
   workspaceSlug?: string;
 };
+
+/** OS power/session transition forwarded from Electron's `powerMonitor`. */
+export type ElectronPowerState = 'suspend' | 'resume' | 'lock-screen' | 'unlock-screen';
 
 export type SendLocalSessionControlResult =
   | {
@@ -747,7 +776,7 @@ export type ElectronLocalPlatformSnapshot = {
   workspace: ElectronImplicitLocalWorkspace;
 };
 
-export type GlobalShortcutId = 'app.focus';
+export type GlobalShortcutId = 'app.focus' | 'today.toggleWindow';
 export const GLOBAL_SHORTCUT_TRIGGERED_CHANNEL = 'app.globalShortcut';
 
 /**
@@ -757,6 +786,7 @@ export const GLOBAL_SHORTCUT_TRIGGERED_CHANNEL = 'app.globalShortcut';
  */
 export const GLOBAL_SHORTCUT_DEFAULTS: Record<GlobalShortcutId, string | null> = {
   'app.focus': 'Mod+Shift+l',
+  'today.toggleWindow': 'Alt+Shift+n',
 };
 
 /** Rewrite the pre-TanStack `$mod` token and normalize surrounding token whitespace. */

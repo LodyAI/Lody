@@ -1,139 +1,651 @@
+import {
+  isLocalStorageFailure,
+  managementFailureKind,
+  requestFailureCode,
+} from '@/lib/e2ee-actionable-failure';
+import { e2eeAccessLoss } from '@/lib/e2ee-member-removal';
+import type { E2eeDeviceProfile, E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
 import type { E2eeManagementState } from '@lody/platform';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { Collapsible } from '@lody/ui/collapsible';
+import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
+import { Avatar } from '@lody/ui/avatar';
+import { CachedAvatarImage } from '@/components/cached-avatar-img';
+import { avatar } from '@lody/ui/avatar/avatar.tokens.stylex';
+import { settingsType } from '../type.stylex';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { Info, KeyRound, ShieldCheck, ShieldQuestion, UserPlus, UserRound } from 'lucide-react';
+import { Tooltip } from '@lody/ui/tooltip';
+import { useState, type ReactNode } from 'react';
+import { Dialog } from '@lody/ui/dialog';
 import { CompactSection, CompactRow } from '../compact-layout';
-import { SettingsPageLead } from '../settings-page-header';
+import { E2eeWaitingRequestsCallout } from '@/components/pages/e2ee-instant-qr';
+
+const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+
 const styles = stylex.create({
+  deviceRow: {
+    display: { default: 'flex', '@media (min-width: 640px)': 'grid' },
+    flexDirection: 'column',
+    gridTemplateColumns: { default: null, '@media (min-width: 640px)': 'minmax(0, 1fr) auto' },
+    alignItems: { default: 'stretch', '@media (min-width: 640px)': 'center' },
+    gap: { default: space[2], '@media (min-width: 640px)': space[4] },
+    paddingInline: space[4],
+    paddingBlock: space[3],
+  },
+  deviceIdentity: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[3],
+    minWidth: 0,
+  },
+  deviceAvatar: {
+    display: 'flex',
+    flexShrink: 0,
+    alignSelf: 'flex-start',
+    paddingBlockStart: `calc((1em * ${settingsType.leading} - ${avatar.sizeMini}) / 2)`,
+  },
+  deviceBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '3px',
+    minWidth: 0,
+    flexGrow: 1,
+  },
+  deviceTitleRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+    minWidth: 0,
+  },
+  deviceTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    fontWeight: 500,
+    lineHeight: settingsType.leading,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  identifiers: { maxWidth: '100%', minWidth: 0 },
+  deviceMetaLine: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[1.5],
+    rowGap: '2px',
+    fontSize: text.footnoteSize,
+    lineHeight: settingsType.leading,
+    color: colors.secondaryLabel,
+  },
+  deviceMetaDot: {
+    color: colors.tertiaryLabel,
+    userSelect: 'none',
+  },
+  deviceActions: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: { default: 'flex-start', '@media (min-width: 640px)': 'flex-end' },
+    marginInlineStart: {
+      default: `calc(${avatar.sizeMini} + ${space[3]})`,
+      '@media (min-width: 640px)': 0,
+    },
+  },
+  revokeButton: {
+    paddingInline: { default: 0, '@media (min-width: 640px)': space[2] },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.destructive,
+      ':focus-visible': colors.destructive,
+    },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+      ':focus-visible': `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+    },
+  },
   panel: { display: 'flex', flexDirection: 'column', gap: space[4] },
-  notice: {
+  glyph: {
+    display: 'inline-grid',
+    placeItems: 'center',
+    flexShrink: 0,
+    width: 28,
+    height: 28,
+    borderRadius: radius.medium,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+  },
+  glyphSecure: { color: colors.success },
+  glyphAttention: { color: colors.warning },
+  error: {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'flex-start',
     gap: space[3],
-    padding: space[4],
-    fontSize: text.subheadlineSize,
+    paddingBlock: space[2],
+  },
+  detail: { display: 'block', overflowWrap: 'anywhere' },
+  identifierTriggerButton: {
+    minHeight: '20px',
+    fontWeight: 400,
+    color: { default: colors.tertiaryLabel, ':hover': colors.secondaryLabel },
+  },
+  identifierTrigger: {
+    fontSize: text.footnoteSize,
+    fontWeight: 400,
+    fontVariantNumeric: 'tabular-nums',
+    letterSpacing: 'normal',
+    lineHeight: settingsType.leading,
+    textAlign: 'start',
+    whiteSpace: 'normal',
+    overflowWrap: 'anywhere',
+  },
+  identifierDetails: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    paddingBlockStart: space[1.5],
   },
   key: {
-    color: colors.secondaryLabel,
-    fontFamily: 'monospace',
-    fontSize: text.footnoteSize,
+    fontFamily: MONO,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+    fontSize: text.captionSize,
     overflowWrap: 'anywhere',
   },
 });
+
+function Glyph(props: { children: ReactNode; tone?: 'secure' | 'attention' }) {
+  return (
+    <span
+      aria-hidden="true"
+      {...stylex.props(
+        styles.glyph,
+        props.tone === 'secure' && styles.glyphSecure,
+        props.tone === 'attention' && styles.glyphAttention
+      )}
+    >
+      {props.children}
+    </span>
+  );
+}
+
+type ErrorAction = 'retry' | 'console';
+/** One card per failure: a conclusion, the reason with what is still safe, and the one
+ * next step that does something. Restart and operator work have no button here. */
+function errorCard(error: unknown): { kind: string; action?: ErrorAction } {
+  const cause = typeof error === 'string' ? new Error(error) : error;
+  const code = requestFailureCode(cause);
+  if (e2eeAccessLoss(cause) || code === 'e2ee_device_revoked' || code === 'e2ee_member_removed')
+    return { kind: 'revoked' };
+  if (code === 'e2ee_restart-required' || code === 'restart-required') return { kind: 'restart' };
+  if (code === 'e2ee_local-history-recovery-required' || code === 'e2ee_trusted-pin-unavailable')
+    return { kind: 'localRecovery', action: 'console' };
+  if (code === 'e2ee_management_operator_required') return { kind: 'operator' };
+  if (/^e2ee_(?:missing-binding|account_unavailable|not_open|account_mismatch)$/.test(code ?? ''))
+    return { kind: 'identity', action: 'console' };
+  if (code === 'e2ee_rotation_candidate_unavailable') return { kind: 'candidate', action: 'retry' };
+  if (code === 'e2ee_invalid-input' || code === 'invalid-input')
+    return { kind: 'invalid', action: 'retry' };
+  if (isLocalStorageFailure(cause)) return { kind: 'storage', action: 'retry' };
+  switch (managementFailureKind(cause)) {
+    case 'unauthorized':
+      return { kind: 'manager' };
+    case 'conflict':
+      return { kind: 'conflict', action: 'retry' };
+    case 'network':
+      return { kind: 'network', action: 'retry' };
+    default:
+      return { kind: 'retry', action: 'retry' };
+  }
+}
+
+interface PanelState {
+  state?: E2eeManagementState;
+  busy?: boolean;
+  error?: unknown;
+  /** A link join request waits for this manager's approval. */
+  joinRequests?: boolean;
+}
+
+/** What needs a decision now: key update and waiting join requests. */
+export function E2eeAttentionRows({
+  state,
+  busy,
+  joinRequests = false,
+  onUpdate,
+  onReview,
+}: PanelState & { onUpdate: () => void; onReview?: () => void }) {
+  const { t } = useTranslation();
+  const needsUpdate = state?.rotationRequired || state?.updatePending;
+  // Another window's command is running: show it busy, not a button that would refuse.
+  const updating = busy || !!state?.updateInProgress;
+  return (
+    <>
+      {needsUpdate && (
+        <CompactRow
+          leading={
+            <Glyph tone="attention">
+              <KeyRound size={16} />
+            </Glyph>
+          }
+          label={t('e2ee.security.attention')}
+          helper={t(state?.mayRotate ? 'e2ee.security.required' : 'e2ee.security.useManager')}
+        >
+          {state?.mayRotate && (
+            <Button variant="primary" disabled={updating} onClick={onUpdate}>
+              {t(updating ? 'e2ee.security.updating' : 'e2ee.security.complete')}
+            </Button>
+          )}
+        </CompactRow>
+      )}
+      {joinRequests && (
+        <CompactRow
+          leading={
+            <Glyph tone="attention">
+              <UserPlus size={16} />
+            </Glyph>
+          }
+          label={t('e2ee.security.joinRequests')}
+          helper={t('e2ee.security.joinRequestsHelp')}
+        >
+          {onReview && (
+            <Button variant="primary" disabled={busy} onClick={onReview}>
+              {t('e2ee.security.review')}
+            </Button>
+          )}
+        </CompactRow>
+      )}
+    </>
+  );
+}
+
+function ErrorRow(props: {
+  error: unknown;
+  busy?: boolean;
+  onRetry: () => void;
+  /** Absent inside the console itself. */
+  onOpenConsole?: () => void;
+}) {
+  const { t } = useTranslation();
+  const card = errorCard(props.error);
+  // Inside the console the console step is already taken; fall back to checking again.
+  const action = card.action === 'console' && !props.onOpenConsole ? 'retry' : card.action;
+  return (
+    <div {...stylex.props(styles.error)}>
+      <Alert.Root tone="warning" data-security-error={card.kind}>
+        <Alert.Title>{t(`e2ee.security.error.${card.kind}.title`)}</Alert.Title>
+        <Alert.Description>{t(`e2ee.security.error.${card.kind}.body`)}</Alert.Description>
+        {action && (
+          <Alert.Actions>
+            {action === 'console' ? (
+              <Button disabled={props.busy} onClick={props.onOpenConsole}>
+                {t('e2ee.security.openConsole')}
+              </Button>
+            ) : (
+              <Button variant="secondary" disabled={props.busy} onClick={props.onRetry}>
+                {t('e2ee.failure.action.refresh')}
+              </Button>
+            )}
+          </Alert.Actions>
+        )}
+      </Alert.Root>
+    </div>
+  );
+}
+
+const effectiveError = (state: E2eeManagementState | undefined, error: unknown) =>
+  error ?? (state?.recoveryIssue ? 'e2ee_rotation_candidate_unavailable' : undefined);
+
+/** Settings entry for an encrypted workspace: one status line, the work that needs a
+ * decision now, and the way into the encryption console. Native facts only. */
 export function E2eeSecurityPanel({
   state,
+  busy,
+  error: actionError,
+  joinRequests = false,
+  onUpdate,
+  onRetry,
+  onOpenConsole,
+}: PanelState & {
+  onUpdate: () => void;
+  onRetry: () => void;
+  /** Opens the console, on a tab when the item names one. */
+  onOpenConsole?: (tab?: 'members' | 'devices') => void;
+}) {
+  const { t } = useTranslation();
+  const error = effectiveError(state, actionError);
+  // When the failure card's one step is the console, the status row neither repeats
+  // the explanation nor offers a second console button.
+  const cardOpensConsole = !!error && errorCard(error).action === 'console' && !!onOpenConsole;
+  const hasAttention = Boolean(state?.rotationRequired || state?.updatePending || joinRequests);
+  return (
+    <div {...stylex.props(styles.panel)}>
+      <CompactSection title={t('e2ee.security.title')}>
+        <CompactRow
+          leading={
+            <Glyph tone={cardOpensConsole ? 'attention' : 'secure'}>
+              {cardOpensConsole ? <ShieldQuestion size={16} /> : <ShieldCheck size={16} />}
+            </Glyph>
+          }
+          label={t('e2ee.security.current')}
+        >
+          {/* The primary step leads, so a wrapped row on a phone never strands the
+              help icon in the glyph column. */}
+          {/* Adding a device is the everyday task; everything else is one step further. */}
+          {onOpenConsole && !cardOpensConsole && (
+            <Button
+              variant={hasAttention ? 'secondary' : 'primary'}
+              data-testid="e2ee-security-add-device"
+              disabled={busy}
+              onClick={() => onOpenConsole('devices')}
+            >
+              {t('e2ee.security.addDevice')}
+            </Button>
+          )}
+          {onOpenConsole && !cardOpensConsole && (
+            <Button variant="secondary" disabled={busy} onClick={() => onOpenConsole()}>
+              {t('e2ee.security.openConsole')}
+            </Button>
+          )}
+          {!cardOpensConsole && (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <Button variant="ghost" size="small" icon aria-label={t('e2ee.security.about')}>
+                    <Info size={15} aria-hidden="true" />
+                  </Button>
+                }
+              />
+              <Tooltip.Content side="left">{t('e2ee.security.aboutHelp')}</Tooltip.Content>
+            </Tooltip.Root>
+          )}
+        </CompactRow>
+        <E2eeAttentionRows
+          state={state}
+          busy={busy}
+          joinRequests={joinRequests}
+          onUpdate={onUpdate}
+          onReview={onOpenConsole && (() => onOpenConsole('members'))}
+        />
+        <E2eeWaitingRequestsCallout />
+        {error != null && (
+          <ErrorRow
+            error={error}
+            busy={busy}
+            onRetry={onRetry}
+            {...(onOpenConsole ? { onOpenConsole: () => onOpenConsole() } : {})}
+          />
+        )}
+      </CompactSection>
+    </div>
+  );
+}
+
+/** Display name and facts a machine already publishes in the workspace machine directory. */
+export type E2eeDeviceMachineLabel = { name?: string; os?: string; cliVersion?: string };
+const MACHINE_OS: Readonly<Record<string, string>> = {
+  darwin: 'macOS',
+  linux: 'Linux',
+  win32: 'Windows',
+};
+
+/**
+ * Display-only profile for one ledger device. This host's own row uses what it
+ * collects locally; a machine row falls back to its workspace machine name. No
+ * other row ever borrows local or machine data.
+ */
+export function resolveE2eeDeviceProfile(
+  device: E2eeManagementState['devices'][number],
+  reported: E2eeDeviceProfile | undefined,
+  localProfile: E2eeDeviceProfile | undefined,
+  machine: E2eeDeviceMachineLabel | undefined
+): E2eeDeviceProfile | undefined {
+  if (device.self && device.kind === 'personal' && localProfile) return localProfile;
+  if (device.kind !== 'machine' || !machine) return reported;
+  const name = machine.name?.trim() || reported?.name;
+  const os = reported?.os ?? (machine.os ? (MACHINE_OS[machine.os] ?? machine.os) : undefined);
+  const appVersion = reported?.appVersion ?? machine.cliVersion;
+  return {
+    ...reported,
+    client: 'daemon',
+    ...(name ? { name } : {}),
+    ...(os ? { os } : {}),
+    ...(appVersion ? { appVersion } : {}),
+  };
+}
+
+/** Console Devices tab: every authorized device and machine, with revoke and the
+ * key update a revoke leaves behind. Native facts only; main rechecks each action. */
+export function E2eeDevicesPanel({
+  state,
+  directory,
+  localProfile,
+  machines,
   busy,
   error: actionError,
   onUpdate,
   onRevoke,
   onRetry,
-  onAuthorize,
-}: {
-  state?: E2eeManagementState;
-  busy?: boolean;
-  error?: string;
+}: PanelState & {
   onUpdate: () => void;
-  onRevoke: (key: string) => void;
+  directory?: E2eeWorkspaceMemberProfiles;
+  /** This host's own collected profile, used only for the row marked as this device. */
+  localProfile?: E2eeDeviceProfile;
+  /** Workspace machine directory keyed by machine ID, used only for machine rows. */
+  machines?: ReadonlyMap<string, E2eeDeviceMachineLabel>;
+  onRevoke: (key: string, confirmation?: { confirmedRecoveryOnly: true }) => void | Promise<void>;
   onRetry: () => void;
-  onAuthorize?: () => void;
 }) {
   const { t } = useTranslation();
-  const error =
-    actionError ?? (state?.recoveryIssue ? 'e2ee_rotation_candidate_unavailable' : undefined);
-  const needsUpdate = state?.rotationRequired || state?.updatePending;
-  // Another window's command is running: show it busy, not a button that would refuse.
-  const updating = busy || !!state?.updateInProgress;
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const error = effectiveError(state, actionError);
+  const updating = busy || revoking || !!state?.updateInProgress;
+  const confirmDevice = confirmKey
+    ? state?.devices.find((device) => device.key === confirmKey)
+    : undefined;
   return (
     <div {...stylex.props(styles.panel)}>
-      <SettingsPageLead>{t('e2ee.security.lead')}</SettingsPageLead>
-      <CompactSection title={t('e2ee.security.title')}>
-        <div {...stylex.props(styles.notice)}>
-          <p aria-live="polite">
-            {t(
-              state
-                ? needsUpdate
-                  ? 'e2ee.security.required'
-                  : 'e2ee.security.current'
-                : 'e2ee.security.identityMissing',
-              { epoch: state?.epoch }
-            )}
-          </p>
-          {needsUpdate &&
-            (state?.mayRotate ? (
-              <Button disabled={updating} onClick={onUpdate}>
-                {t(updating ? 'e2ee.security.updating' : 'e2ee.security.complete')}
-              </Button>
-            ) : (
-              <p>{t('e2ee.security.useManager')}</p>
-            ))}
-          {error && (
-            <Alert.Root>
-              <Alert.Description>
-                {t(
-                  error === 'e2ee_restart-required'
-                    ? 'e2ee.security.restartRequired'
-                    : error === 'e2ee_local-history-recovery-required' ||
-                        error === 'e2ee_trusted-pin-unavailable'
-                      ? 'e2ee.security.localRecovery'
-                      : error === 'e2ee_management_operator_required'
-                        ? 'e2ee.security.operatorRequired'
-                        : /e2ee_(?:custody_unavailable|missing-binding|account_unavailable|not_open|account_mismatch)/.test(
-                              error
-                            )
-                          ? 'e2ee.security.identityMissing'
-                          : error === 'e2ee_rotation_candidate_unavailable'
-                            ? 'e2ee.security.candidateUnavailable'
-                            : error === 'e2ee_management_unauthorized'
-                              ? 'e2ee.security.useManager'
-                              : error === 'e2ee_management_conflict'
-                                ? 'e2ee.security.conflict'
-                                : 'e2ee.security.retryHint'
-                )}
-              </Alert.Description>
-            </Alert.Root>
-          )}
-          <Button variant="secondary" disabled={busy} onClick={onRetry}>
-            {t('e2ee.security.refresh')}
-          </Button>
-          {onAuthorize && (
-            <Button variant="secondary" disabled={busy} onClick={onAuthorize}>
-              {t('e2ee.security.authorizePersonal')}
-            </Button>
-          )}
-        </div>
-      </CompactSection>
-      {state && (
-        <CompactSection title={t('e2ee.security.devices')} boxed>
-          {state.devices.map((device) => (
-            <CompactRow
-              key={device.key}
-              label={device.machineId ?? t(`e2ee.values.${device.kind}`)}
-              helper={
-                <span {...stylex.props(styles.key)}>
-                  {device.key.slice(0, 12)}
-                  {device.self ? ` · ${t('e2ee.security.thisDevice')}` : ''}
-                </span>
-              }
-            >
-              {device.mayRevoke && (
-                <Button
-                  data-testid="e2ee-device-revoke"
-                  data-device-key={device.key}
-                  variant="secondary"
-                  disabled={updating}
-                  onClick={() => onRevoke(device.key)}
-                >
-                  {t('e2ee.security.revoke')}
-                </Button>
-              )}
-            </CompactRow>
-          ))}
+      {(state?.rotationRequired || state?.updatePending || error != null) && (
+        <CompactSection>
+          <E2eeAttentionRows state={state} busy={busy} onUpdate={onUpdate} />
+          {error != null && <ErrorRow error={error} busy={busy} onRetry={onRetry} />}
         </CompactSection>
       )}
+      {state && state.devices.length > 0 && (
+        <CompactSection title={t('e2ee.security.devices')} boxed>
+          {state.devices.map((device) => {
+            const profile = resolveE2eeDeviceProfile(
+              device,
+              directory?.devices?.find((entry) => entry.signingPublicKey === device.key)?.profile,
+              localProfile,
+              device.machineId ? machines?.get(device.machineId) : undefined
+            );
+            const ownerProfile = directory?.profiles.find(
+              (entry) => entry.cryptoUserId === device.cryptoUserId
+            );
+            const owner = ownerProfile?.name?.trim();
+            const hardwareCode =
+              profile?.client === 'mobile' && profile.model?.match(/^(iPhone|iPad)\d+,\d+$/);
+            const model = hardwareCode
+              ? `${hardwareCode[1]} · ${t('e2ee.deviceIdentity.modelUnknown')}`
+              : profile?.model?.trim();
+            const named = profile?.name?.trim() || model;
+            const name = named || t(`e2ee.deviceIdentity.${profile?.client ?? device.kind}`);
+            const title = [owner || t('e2ee.deviceIdentity.ownerUnknown'), name].join(' · ');
+            // The title already names the device kind when nothing was reported; missing
+            // fields are explained once, inside the expandable details.
+            const info =
+              profile &&
+              [
+                // Without a name or model the title already shows the client kind.
+                named ? t(`e2ee.deviceIdentity.${profile.client}`) : '',
+                [profile.os, profile.osVersion].filter(Boolean).join(' '),
+                profile.appVersion ? `Lody ${profile.appVersion}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+            const missing = !profile
+              ? t('e2ee.deviceIdentity.detailsUnavailable')
+              : !profile.osVersion
+                ? t('e2ee.deviceIdentity.osVersionUnavailable')
+                : undefined;
+            return (
+              <div key={device.key} {...stylex.props(styles.deviceRow)}>
+                <div {...stylex.props(styles.deviceIdentity)}>
+                  <span {...stylex.props(styles.deviceAvatar)}>
+                    <Avatar.Root
+                      size="mini"
+                      aria-hidden="true"
+                      data-testid="e2ee-device-owner-avatar"
+                    >
+                      <CachedAvatarImage src={ownerProfile?.image} alt="" />
+                      <Avatar.Fallback>
+                        {owner ? owner.slice(0, 1).toUpperCase() : <UserRound size={12} />}
+                      </Avatar.Fallback>
+                    </Avatar.Root>
+                  </span>
+                  <div {...stylex.props(styles.deviceBody)}>
+                    <div {...stylex.props(styles.deviceTitleRow)}>
+                      <p {...stylex.props(styles.deviceTitle)}>{title}</p>
+                      {device.self && <Badge tone="success">{t('e2ee.security.thisDevice')}</Badge>}
+                    </div>
+                    <Collapsible.Root {...stylex.props(styles.identifiers)}>
+                      <div {...stylex.props(styles.deviceMetaLine)}>
+                        {info && <span {...stylex.props(styles.detail)}>{info}</span>}
+                        {info && (
+                          <span aria-hidden="true" {...stylex.props(styles.deviceMetaDot)}>
+                            ·
+                          </span>
+                        )}
+                        <Collapsible.Trigger
+                          render={
+                            <Button
+                              variant="link"
+                              size="small"
+                              xstyle={styles.identifierTriggerButton}
+                              data-testid="e2ee-device-details"
+                              data-device-key={device.key}
+                            />
+                          }
+                        >
+                          <span {...stylex.props(styles.identifierTrigger)}>
+                            {t('e2ee.deviceIdentity.identifier')} · {device.key.slice(0, 12)}
+                          </span>
+                        </Collapsible.Trigger>
+                      </div>
+                      <Collapsible.Panel>
+                        <div {...stylex.props(styles.identifierDetails)}>
+                          {missing && <span {...stylex.props(styles.detail)}>{missing}</span>}
+                          {hardwareCode && (
+                            <span {...stylex.props(styles.detail, styles.key)}>
+                              {profile?.model}
+                            </span>
+                          )}
+                          <span {...stylex.props(styles.detail, styles.key)}>{device.key}</span>
+                          {device.machineId && (
+                            <span {...stylex.props(styles.detail, styles.key)}>
+                              {device.machineId}
+                            </span>
+                          )}
+                        </div>
+                      </Collapsible.Panel>
+                    </Collapsible.Root>
+                  </div>
+                </div>
+                {device.mayRevoke && (
+                  <span {...stylex.props(styles.deviceActions)}>
+                    <Button
+                      data-testid="e2ee-device-revoke"
+                      data-device-key={device.key}
+                      variant="ghost"
+                      size="small"
+                      xstyle={styles.revokeButton}
+                      disabled={updating}
+                      onClick={() => setConfirmKey(device.key)}
+                    >
+                      {t('e2ee.security.revoke')}
+                    </Button>
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </CompactSection>
+      )}
+      <Dialog.Root
+        open={confirmKey !== null}
+        onOpenChange={(open) => {
+          if (!open && !updating) setConfirmKey(null);
+        }}
+      >
+        <Dialog.Content
+          data-testid={
+            confirmDevice?.requiresRecoveryConfirmation
+              ? 'e2ee-last-personal-confirm'
+              : 'e2ee-device-revoke-confirm'
+          }
+          width={440}
+        >
+          <Dialog.Header>
+            <Dialog.Title>
+              {t(
+                confirmDevice?.requiresRecoveryConfirmation
+                  ? 'e2ee.security.lastPersonalTitle'
+                  : 'e2ee.security.revokeConfirmTitle'
+              )}
+            </Dialog.Title>
+            <Dialog.Description>
+              {t(
+                confirmDevice?.requiresRecoveryConfirmation
+                  ? confirmDevice.recoveryDeviceAvailable === false
+                    ? 'e2ee.security.lastPersonalNoRecovery'
+                    : 'e2ee.security.lastPersonalWarning'
+                  : 'e2ee.security.revokeConfirmBody'
+              )}
+            </Dialog.Description>
+          </Dialog.Header>
+          {confirmDevice?.self && (
+            <Alert.Root tone="danger" data-testid="e2ee-revoke-self-warning">
+              <Alert.Description>{t('e2ee.security.revokeSelfWarning')}</Alert.Description>
+            </Alert.Root>
+          )}
+          <Dialog.Footer>
+            <Button variant="ghost" disabled={updating} onClick={() => setConfirmKey(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              tone="destructive"
+              disabled={updating}
+              data-testid={
+                confirmDevice?.requiresRecoveryConfirmation
+                  ? 'e2ee-last-personal-revoke'
+                  : 'e2ee-device-revoke-confirm-action'
+              }
+              onClick={() => {
+                if (!confirmKey || updating) return;
+                const keyToRevoke = confirmKey;
+                const confirmation = confirmDevice?.requiresRecoveryConfirmation
+                  ? ({ confirmedRecoveryOnly: true } as const)
+                  : undefined;
+                setRevoking(true);
+                void Promise.resolve(onRevoke(keyToRevoke, confirmation)).finally(() => {
+                  setRevoking(false);
+                  setConfirmKey(null);
+                });
+              }}
+            >
+              {t('e2ee.security.revoke')}
+            </Button>
+          </Dialog.Footer>
+        </Dialog.Content>
+      </Dialog.Root>
     </div>
   );
 }

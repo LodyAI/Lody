@@ -34,5 +34,12 @@ export {
   type PersonalHostPorts,
 } from './owned-host';
 
-export { makePersonalWorkspaceRuntime, type PersonalRuntimeOptions } from './runtime';
-export { PersonalMachineSharing } from './platform';
+export {
+  makePersonalWorkspaceRuntime,
+  personalRuntimeAccountRequester,
+  personalRuntimeReceiveKeys,
+  personalRuntimeRecovery,
+  type PersonalRuntimeRecovery,
+  type PersonalRuntimeOptions,
+} from './runtime';
+export { PersonalMachineSharing, type PersonalIrohEndpoint } from './platform';

@@ -1,4 +1,6 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import { userEvent, within } from 'storybook/test';
 import { useState } from 'react';
 import type { LocalProjectId, MachineId } from '@lody/shared';
 
@@ -11,6 +13,16 @@ import {
 } from '@/components/mobile/mobile-new-chat-project-sheet';
 import type { UnifiedProjectSelection } from '@/components/chat/unified-project-selector';
 import { Button } from '@lody/ui/button';
+
+const projectSheetFrame = stylex.create({
+  frame: {
+    display: 'flex',
+    minHeight: '100dvh',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--muted) / 1) 40%, transparent)',
+  },
+});
 
 const spikes = 'spikes-powerbook' as MachineId;
 const zx = 'zx-macbook' as MachineId;
@@ -87,7 +99,7 @@ function Harness({
   const [selection, setSelection] = useState<UnifiedProjectSelection>(initialSelection);
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-muted/40">
+    <div {...stylex.props(projectSheetFrame.frame)}>
       <Button type="button" onClick={() => setOpen(true)}>
         Open project picker
       </Button>
@@ -149,7 +161,48 @@ export const RoleLocked: Story = {
   render: () => <Harness locked />,
 };
 
+const machinesWithResources: MobileProjectMachine[] = [
+  {
+    id: spikes,
+    name: 'spikes-PowerBook.local',
+    online: true,
+    resources: {
+      cp: 340,
+      cc: 14,
+      mu: 184,
+      mt: 360,
+      df: 4120,
+      dt: 10240,
+    },
+  },
+  {
+    id: zx,
+    name: 'build-runner-shanghai',
+    online: true,
+    resources: {
+      cp: 2912,
+      cc: 32,
+      mu: 580,
+      mt: 640,
+      df: 120,
+      dt: 5120,
+    },
+  },
+  { id: lab, name: 'lab-m2', online: false, disabledReason: 'Offline' },
+];
+
 export const TwoMachines: Story = {
   args: Open.args,
   render: () => <Harness initialMachines={machines.slice(0, 2)} />,
+};
+
+export const WithMachineResources: Story = {
+  args: Open.args,
+  render: () => <Harness initialMachines={machinesWithResources} />,
+  play: async () => {
+    const machineButton = await within(document.body).findByRole('button', {
+      name: /Machine/i,
+    });
+    await userEvent.click(machineButton);
+  },
 };

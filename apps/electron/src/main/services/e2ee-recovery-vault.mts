@@ -1,57 +1,91 @@
+export { recoveryHistoryBatcher } from './e2ee-recovery-history.mjs'
 import {
   Bytes,
   memoryRecoveryEpochKeys,
   readWorkspaceRecoveryProgress,
   RecoveryVaults,
   type EpochStagedGroup,
+  type PasswordKdfParams,
   type RecoveryVault,
   type WorkspaceRecoveryInput
 } from '@lody/e2ee-core'
 import {
+  MAX_VAULT_PASSWORD_GENERATIONS,
   getCommittedEpochStagingKey,
   hashRecordBytes,
   parseRecoveryFile,
+  passwordWrapEntryId,
   type DeviceSigner
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
-import { enrollVaultPasskey, unlockVaultWithPasskey } from '@lody/e2ee-client/passkey-unlock'
+import {
+  createVaultWithPasskey,
+  enrollVaultPasskey,
+  unlockVaultWithPasskey
+} from '@lody/e2ee-client/passkey-unlock'
 import {
   readRecoveryHistory,
   recoveryLedger,
   recoveryRestoreIncomplete,
   restoreVaultWorkspaces,
   type RecoveryHistoryPage,
-  type RecoveryRestoreTarget
+  type RecoveryRestoreTarget,
+  type VaultWorkspaceRestoreResult
 } from '@lody/e2ee-client/recovery-restore'
 import {
   abandonVaultReplacement,
+  isVaultWorkspaceAccessLoss,
   planVaultReplacement,
   recoveryFetchEnvelope,
   recoverySubmitOriginal,
   replaceAccountVault,
   type VaultReplacementWorkspace
 } from '@lody/e2ee-client/vault-replacement'
+import {
+  removeVaultPasswordGuarded,
+  setVaultPasswordVerified
+} from '@lody/e2ee-client/recovery-password'
+import { recoveryServiceLocator } from '@lody/e2ee-client/recovery-locator'
 import { sqliteRecoveryVaultLocalStore } from '@lody/e2ee-core/adapters/node-sqlite'
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Effect, Exit, Layer, Result, type Scope } from 'effect'
 
-/** Default-off gate for the post-MVP recovery vault. Proposal: specs/e2ee/recovery-vault.md. */
+/** Missing or `on` enables recovery; `off` and malformed explicit values refuse. */
 export const RECOVERY_VAULT_ENV = 'LODY_E2EE_RECOVERY_VAULT'
-export const recoveryVaultEnabled = (env: NodeJS.ProcessEnv = process.env) =>
-  env[RECOVERY_VAULT_ENV] === 'on'
+export const recoveryVaultEnabled = (env: NodeJS.ProcessEnv = process.env) => {
+  const value = env[RECOVERY_VAULT_ENV]
+  return value === undefined || value.trim() === 'on'
+}
+
+/**
+ * The locator a desktop recovery file names and every open requires: the canonical
+ * origin of this build's product site (`VITE_SITE_URL`), the same value mobile and Web
+ * use, so one file opens on all of them. Cloud builds require the site at build time
+ * (`electron.cloud.config.ts`); a build without a usable site has no recovery service,
+ * so every recovery entry refuses as `disabled` before a passkey ceremony, save dialog
+ * or vault write rather than failing later in core or leaving an orphaned platform
+ * passkey. Never the Convex deployment URL: it may change while the site stays.
+ */
+export const recoveryVaultLocator = (siteUrl: string | undefined): string => {
+  const locator = recoveryServiceLocator(siteUrl)
+  if (locator === null) throw new Error('e2ee_recovery_disabled')
+  return locator
+}
 
 /** A canonical vault-v1 file is about 150 bytes; anything larger is not one. */
 export const MAX_RECOVERY_FILE_BYTES = 4096
 
 const publicCodes = new Set([
+  'disabled',
   'invalid-input',
   'exists',
   'replacing',
   'authentication',
   'rollback',
+  'conflict',
   'storage',
   'missing',
   'random-unavailable',
@@ -63,6 +97,7 @@ export function recoveryVaultFailure(error: unknown): Error {
     typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
   if (error instanceof E2eePasskeyCancelled) return new Error('e2ee_recovery_cancelled')
   if (publicCodes.has(code)) return new Error(`e2ee_recovery_${code}`)
+  if (code === 'locator-mismatch') return new Error('e2ee_recovery_authentication')
   if (typeof error === 'object' && error !== null && '_tag' in error) {
     if (error._tag === 'BackendError') return new Error('e2ee_recovery_unavailable')
     if (error._tag === 'LocalStoreError') return new Error('e2ee_recovery_storage')
@@ -116,6 +151,105 @@ const vaults = (io: RecoveryVaultIo) =>
     )
   )
 
+/** Summary of unlock methods known for the current account vault without holding V. */
+export interface RecoveryVaultMethodsSummary {
+  readonly hasFile: boolean
+  readonly hasPassword: boolean
+  readonly hasPasskey: boolean | null
+}
+
+const methodsSummaryKey = (vaultId: string) => `vault-v1/${vaultId}/methods-summary`
+
+const parseMethodsSummary = (
+  raw: Uint8Array | null
+): {
+  readonly revision: number
+  readonly hasPasskey: boolean
+  readonly hasPassword: boolean
+} | null => {
+  if (!raw) return null
+  try {
+    const value: unknown = JSON.parse(new TextDecoder().decode(raw))
+    if (
+      typeof value !== 'object' ||
+      value === null ||
+      Array.isArray(value) ||
+      !('revision' in value) ||
+      !('hasPasskey' in value) ||
+      !('hasPassword' in value) ||
+      typeof value.revision !== 'number' ||
+      typeof value.hasPasskey !== 'boolean' ||
+      typeof value.hasPassword !== 'boolean'
+    )
+      return null
+    return {
+      revision: value.revision,
+      hasPasskey: value.hasPasskey,
+      hasPassword: value.hasPassword
+    }
+  } catch {
+    return null
+  }
+}
+
+const syncVaultMethodsSummary = (
+  vault: RecoveryVault,
+  known?: { readonly revision: number; readonly hasPasskey: boolean; readonly hasPassword: boolean }
+) =>
+  Effect.gen(function* () {
+    const local = yield* RecoveryVaultLocalStore
+    const summary = known
+      ? known
+      : yield* Effect.map(vault.readIndex(), (current) => ({
+          revision: current.header?.revision ?? -1,
+          hasPasskey: (current.value.passkeys?.length ?? 0) > 0,
+          hasPassword: current.value.password !== undefined
+        }))
+    const encoded = new TextEncoder().encode(JSON.stringify(summary))
+    const key = methodsSummaryKey(vault.vaultId)
+    const before = yield* local.read(key)
+    yield* Effect.ignore(local.compareAndSwap(key, before, encoded))
+  })
+
+const readVaultMethods = (input: {
+  readonly vaultId: string
+  readonly store: RecoveryVaultStore['Service']
+  readonly local: RecoveryVaultLocalStore['Service']
+}): Effect.Effect<RecoveryVaultMethodsSummary, unknown> =>
+  Effect.gen(function* () {
+    const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
+      passwordWrapEntryId(input.vaultId, generation)
+    )
+    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all([
+      input.store.readEntry(input.vaultId, input.vaultId),
+      typeof input.store.readEntries === 'function'
+        ? input.store.readEntries(input.vaultId, slotIds)
+        : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
+            concurrency: 4
+          }),
+      input.local.read(methodsSummaryKey(input.vaultId)),
+      typeof input.store.readIndex === 'function'
+        ? input.store.readIndex(input.vaultId)
+        : Effect.succeed(null)
+    ])
+    const hasFile = fileEntry !== null
+    const summary = parseMethodsSummary(summaryRaw)
+    const remoteRevision = remoteIndex?.revision ?? -1
+    if (summary !== null && summary.revision === remoteRevision) {
+      return {
+        hasFile,
+        hasPassword: summary.hasPassword,
+        hasPasskey: summary.hasPasskey
+      }
+    }
+    const hasPassword = slots.some((entry) => entry !== null)
+    return {
+      hasFile,
+      hasPassword,
+      hasPasskey: summary?.hasPasskey ?? null
+    }
+  })
+
 /** Save a new vault's file, then upload it. `beforeUpload` runs with the saved file. */
 const createVaultWithSavedFile = (
   io: RecoveryVaultIo & {
@@ -142,10 +276,13 @@ const createVaultWithSavedFile = (
           )
       })
       created.recoveryFile.fill(0)
-      const reopened = yield* service.open({ recoveryFile: new Uint8Array(saved) })
+      const reopened = yield* service.open({
+        recoveryFile: new Uint8Array(saved),
+        locator: io.locator
+      })
       if (reopened.vaultId !== created.vault.vaultId)
         return yield* Effect.fail({ code: 'authentication' })
-      yield* reopened.readIndex()
+      yield* syncVaultMethodsSummary(reopened)
       return { vaultId: reopened.vaultId }
     }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))))
   })
@@ -169,6 +306,71 @@ export const createAccountRecoveryVault = (
     Effect.gen(function* () {
       if (yield* io.exists) return yield* Effect.fail({ code: 'exists' })
       return yield* createVaultWithSavedFile(io)
+    }).pipe(Effect.provide(vaults(io)))
+  )
+
+/** Create the account vault directly with a passkey PRF ceremony. */
+export const createAccountRecoveryVaultWithPasskey = (
+  io: RecoveryVaultIo & {
+    readonly locator: string
+    readonly exists: Effect.Effect<boolean, unknown>
+    readonly port: E2eePasskeyPort
+    readonly label: string
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      if (yield* io.exists) return yield* Effect.fail({ code: 'exists' })
+      const label = yield* Effect.try({
+        try: () => passkeyLabel(io.label),
+        catch: () => ({ code: 'invalid-input' })
+      })
+      const service = yield* RecoveryVaults
+      const created = yield* createVaultWithPasskey({
+        port: io.port,
+        label,
+        create: ({ vaultId, registration, assertion, label: verifiedLabel }) =>
+          service.createWithPasskey({
+            vaultId,
+            locator: io.locator,
+            registration,
+            assertion,
+            label: verifiedLabel
+          })
+      })
+      yield* syncVaultMethodsSummary(created.vault, {
+        revision: 0,
+        hasPasskey: true,
+        hasPassword: false
+      })
+      return { vaultId: created.vault.vaultId }
+    }).pipe(Effect.provide(vaults(io)))
+  )
+
+/** Create the account vault with an Argon2id password wrap and prove readback through the wire. */
+export const createAccountRecoveryVaultWithPassword = (
+  io: RecoveryVaultIo & {
+    readonly locator: string
+    readonly exists: Effect.Effect<boolean, unknown>
+    readonly password: string
+    readonly kdf?: PasswordKdfParams
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      if (yield* io.exists) return yield* Effect.fail({ code: 'exists' })
+      const service = yield* RecoveryVaults
+      const created = yield* service.createWithPassword({
+        locator: io.locator,
+        password: io.password,
+        ...(io.kdf ? { kdf: io.kdf } : {})
+      })
+      yield* syncVaultMethodsSummary(created.vault, {
+        revision: 0,
+        hasPasskey: false,
+        hasPassword: true
+      })
+      return { vaultId: created.vault.vaultId }
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -259,6 +461,10 @@ export const recoveryReplacementPlan = (
       const state = yield* io.replacement.state()
       const workspaces = yield* io.accountWorkspaces
       const local = yield* RecoveryVaultLocalStore
+      const methods =
+        state.current !== null && typeof io.store?.readEntry === 'function'
+          ? yield* readVaultMethods({ vaultId: state.current, store: io.store, local })
+          : undefined
       // One workspace whose identity cannot be read right now (a removal still erasing, a
       // busy lease, a failed close) is shown as unknown and not acted on; it must not take
       // the whole plan, and with it every other workspace's controls, down with it.
@@ -307,6 +513,7 @@ export const recoveryReplacementPlan = (
         hasVault: state.current !== null,
         replaceable: state.current !== null,
         replacing: state.replacing !== null,
+        ...(methods ? { methods } : {}),
         ...plan
       }
     }).pipe(Effect.provide(vaults(io)))
@@ -359,6 +566,7 @@ const submitFor = (target: RecoveryWorkspaceTarget) =>
 export const continueAccountVaultReplacement = (
   io: RecoveryVaultIo & {
     readonly file: Uint8Array
+    readonly locator: string
     readonly compromised: boolean
     readonly replacement: RecoveryVaultReplacement
     readonly workspaces: readonly RecoveryWorkspaceTarget[]
@@ -368,25 +576,35 @@ export const continueAccountVaultReplacement = (
     Effect.gen(function* () {
       const { current, replacing } = yield* io.replacement.state()
       if (!current || !replacing) return yield* Effect.fail({ code: 'missing' })
-      const vault = yield* (yield* RecoveryVaults).open({ recoveryFile: new Uint8Array(io.file) })
+      const vault = yield* (yield* RecoveryVaults).open({
+        recoveryFile: new Uint8Array(io.file),
+        locator: io.locator
+      })
       if (vault.vaultId !== replacing) return yield* Effect.fail({ code: 'authentication' })
       const local = yield* RecoveryVaultLocalStore
       const workspaces: VaultReplacementWorkspace[] = []
-      for (const target of io.workspaces)
-        workspaces.push({
-          name: target.name,
-          ...(yield* target.owner({
+      for (const target of io.workspaces) {
+        const opened = yield* Effect.result(
+          target.owner({
             vault,
             local,
             submitOriginal: submitFor(target),
             fetchCurrentEnvelope: recoveryFetchEnvelope(target)
-          }))
-        })
-      return yield* replaceAccountVault({
+          })
+        )
+        if (Result.isFailure(opened)) {
+          if (isVaultWorkspaceAccessLoss(opened.failure)) continue
+          return yield* Effect.fail(opened.failure)
+        }
+        workspaces.push({ name: target.name, ...opened.success })
+      }
+      const outcome = yield* replaceAccountVault({
         workspaces,
         compromised: io.compromised,
         finish: () => io.replacement.finish(current, replacing)
       })
+      yield* syncVaultMethodsSummary(vault)
+      return outcome
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -409,15 +627,20 @@ export const abandonAccountVaultReplacement = (
         readonly name: string
         readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>
       }[] = []
-      for (const target of io.workspaces)
-        workspaces.push({
-          name: target.name,
-          ...(yield* target.abandonOwner({
+      for (const target of io.workspaces) {
+        const opened = yield* Effect.result(
+          target.abandonOwner({
             vaultId: replacing,
             local,
             submitOriginal: submitFor(target)
-          }))
-        })
+          })
+        )
+        if (Result.isFailure(opened)) {
+          if (isVaultWorkspaceAccessLoss(opened.failure)) continue
+          return yield* Effect.fail(opened.failure)
+        }
+        workspaces.push({ name: target.name, ...opened.success })
+      }
       return yield* abandonVaultReplacement({
         workspaces,
         abandon: () => io.replacement.abandon(replacing)
@@ -425,21 +648,124 @@ export const abandonAccountVaultReplacement = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
-/** How a vault opens: the recovery file, or a passkey through a real ceremony. */
+/**
+ * How a vault opens: the recovery file, a passkey ceremony, or a recovery password.
+ * `locator` is the signed-in service's (`recoveryVaultLocator`); a file naming another fails.
+ */
 export type RecoveryUnlock =
-  | { readonly file: Uint8Array }
+  | { readonly file: Uint8Array; readonly locator: string }
   | { readonly passkey: E2eePasskeyPort; readonly locator: string }
+  | {
+      readonly password: string
+      readonly locator: string
+      readonly vaultId?: string
+      readonly replacement?: Pick<RecoveryVaultReplacement, 'state'>
+    }
 
 const openVault = (unlock: RecoveryUnlock) =>
   Effect.gen(function* () {
     const service = yield* RecoveryVaults
-    if ('file' in unlock) return yield* service.open({ recoveryFile: new Uint8Array(unlock.file) })
-    return yield* unlockVaultWithPasskey({
-      port: unlock.passkey,
-      open: ({ vaultId, credential }) =>
-        service.openWithPasskey({ vaultId, locator: unlock.locator, credential })
+    if ('file' in unlock)
+      return yield* service.open({
+        recoveryFile: new Uint8Array(unlock.file),
+        locator: unlock.locator
+      })
+    if ('passkey' in unlock)
+      return yield* unlockVaultWithPasskey({
+        port: unlock.passkey,
+        open: ({ vaultId, credential }) =>
+          service.openWithPasskey({ vaultId, locator: unlock.locator, credential })
+      })
+    const vaultId =
+      unlock.vaultId ?? (unlock.replacement ? (yield* unlock.replacement.state()).current : null)
+    if (!vaultId) return yield* Effect.fail({ code: 'missing' })
+    return yield* service.openWithPassword({
+      vaultId,
+      locator: unlock.locator,
+      password: unlock.password
     })
   })
+
+/** Save and upload an offline recovery file for an existing passkey- or password-created vault. */
+export const saveAccountRecoveryFile = (
+  io: RecoveryVaultIo & {
+    readonly unlock: RecoveryUnlock
+    readonly replacement: Pick<RecoveryVaultReplacement, 'state'>
+    readonly persist: (file: Uint8Array) => Effect.Effect<Uint8Array, unknown>
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const vault = yield* openVault(io.unlock)
+      const { current } = yield* io.replacement.state()
+      if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
+      const service = yield* RecoveryVaults
+      let saved: Uint8Array = new Uint8Array()
+      return yield* Effect.gen(function* () {
+        const created = yield* vault.createRecoveryFile({
+          persistFile: (file) =>
+            io.persist(new Uint8Array(file)).pipe(
+              Effect.flatMap((read) => {
+                saved = read
+                return read.length === file.length && read.every((byte, i) => byte === file[i])
+                  ? Effect.void
+                  : Effect.fail({ code: 'storage' })
+              })
+            )
+        })
+        created.recoveryFile.fill(0)
+        const reopened = yield* service.open({
+          recoveryFile: new Uint8Array(saved),
+          locator: vault.locator
+        })
+        if (reopened.vaultId !== vault.vaultId)
+          return yield* Effect.fail({ code: 'authentication' })
+        yield* syncVaultMethodsSummary(reopened)
+        return { vaultId: reopened.vaultId }
+      }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))))
+    }).pipe(Effect.provide(vaults(io)))
+  )
+
+/** Set or rotate the account vault's Argon2id password wrap, reopening to verify. */
+export const setRecoveryPassword = (
+  io: RecoveryVaultIo & {
+    readonly unlock: RecoveryUnlock
+    readonly replacement: Pick<RecoveryVaultReplacement, 'state'>
+    readonly password: string
+    readonly kdf?: PasswordKdfParams
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const vault = yield* openVault(io.unlock)
+      const { current } = yield* io.replacement.state()
+      if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
+      const reopened = yield* setVaultPasswordVerified(vault, {
+        password: io.password,
+        ...(io.kdf ? { kdf: io.kdf } : {})
+      })
+      yield* syncVaultMethodsSummary(reopened)
+      return { hasPassword: true as const }
+    }).pipe(Effect.provide(vaults(io)))
+  )
+
+/** Remove the account vault's password wrap once at least one other unlock method exists. */
+export const removeRecoveryPassword = (
+  io: RecoveryVaultIo & {
+    readonly unlock: RecoveryUnlock
+    readonly replacement: Pick<RecoveryVaultReplacement, 'state'>
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const vault = yield* openVault(io.unlock)
+      const { current } = yield* io.replacement.state()
+      if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
+      return yield* removeVaultPasswordGuarded(vault).pipe(
+        Effect.tap(() => syncVaultMethodsSummary(vault))
+      )
+    }).pipe(Effect.provide(vaults(io)))
+  )
 
 /** The name a user gives a passkey, as stored in the encrypted index. */
 export function passkeyLabel(input: unknown): string {
@@ -457,23 +783,28 @@ export function defaultPasskeyLabel(input: {
   return input.systemVersion ? `Mac · macOS ${input.systemVersion}` : 'Mac'
 }
 
-/** Add a passkey to the account's vault. Adding one needs V, so the file opens it. */
+/** Add a passkey to the account's vault using any active unlock method. */
 export const enrollRecoveryPasskey = (
   io: RecoveryVaultIo & {
-    readonly file: Uint8Array
     readonly port: E2eePasskeyPort
     readonly label: string
-  }
+  } & (
+      | { readonly file: Uint8Array; readonly locator: string }
+      | { readonly unlock: RecoveryUnlock }
+    )
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const vault = yield* openVault({ file: io.file })
+      const vault = yield* openVault(
+        'unlock' in io ? io.unlock : { file: io.file, locator: io.locator }
+      )
       const label = yield* Effect.try({
         try: () => passkeyLabel(io.label),
         catch: () => ({ code: 'invalid-input' })
       })
       yield* enrollVaultPasskey({ port: io.port, vault, label })
       const passkeys = yield* vault.listPasskeys()
+      yield* syncVaultMethodsSummary(vault)
       return { passkeys: passkeys.length, labels: passkeys.map((row) => row.label) }
     }).pipe(Effect.provide(vaults(io)))
   )
@@ -482,7 +813,10 @@ export const enrollRecoveryPasskey = (
 export const listRecoveryPasskeys = (io: RecoveryVaultIo & { readonly unlock: RecoveryUnlock }) =>
   Effect.scoped(
     Effect.gen(function* () {
-      return yield* passkeyState(yield* openVault(io.unlock))
+      const vault = yield* openVault(io.unlock)
+      const state = yield* passkeyState(vault)
+      yield* syncVaultMethodsSummary(vault)
+      return state
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -507,6 +841,7 @@ export const removeRecoveryPasskey = (
       const vault = yield* openVault(io.unlock)
       const removed = yield* Effect.exit(vault.removePasskey(io.entryId))
       const state = yield* passkeyState(vault)
+      yield* syncVaultMethodsSummary(vault)
       // Unfinished is not removed: report it, so the user does not assume it stopped working.
       if (Exit.isFailure(removed) && !state.pending.some((row) => row.entryId === io.entryId))
         return yield* Effect.failCause(removed.cause)
@@ -514,7 +849,7 @@ export const removeRecoveryPasskey = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
-/** Set up recovery for one workspace, opening the vault with its file or a passkey. */
+/** Set up recovery for one workspace, opening the vault with its file, passkey or password. */
 export const setupWorkspaceRecovery = (
   io: RecoveryVaultIo & {
     readonly unlock: RecoveryUnlock
@@ -527,6 +862,7 @@ export const setupWorkspaceRecovery = (
       const vault = yield* openVault(io.unlock)
       const { current } = yield* io.replacement.state()
       if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
+      yield* syncVaultMethodsSummary(vault)
       const owner = yield* io.target.owner({
         vault,
         local: yield* RecoveryVaultLocalStore,
@@ -535,6 +871,68 @@ export const setupWorkspaceRecovery = (
       })
       const result = yield* owner.setup()
       return { outcome: result.outcome, recoverable: result.status.recoverable }
+    }).pipe(Effect.provide(vaults(io)))
+  )
+
+/** Set up recovery for several workspaces with one vault open, so a passkey, file or
+ * password unlocks once. Each workspace settles on its own: a failure is reported for that
+ * workspace and the rest continue. A vault that is not the current one fails the call. */
+export const setupWorkspacesRecovery = (
+  io: RecoveryVaultIo & {
+    readonly unlock: RecoveryUnlock
+    readonly replacement: Pick<RecoveryVaultReplacement, 'state'>
+    readonly targets: readonly RecoveryWorkspaceTarget[]
+  }
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const vault = yield* openVault(io.unlock)
+      const { current } = yield* io.replacement.state()
+      if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
+      yield* syncVaultMethodsSummary(vault)
+      const local = yield* RecoveryVaultLocalStore
+      const lanes = new Map<string, Array<{ target: RecoveryWorkspaceTarget; position: number }>>()
+      io.targets.forEach((target, position) => {
+        const lane = lanes.get(target.id) ?? []
+        lane.push({ target, position })
+        lanes.set(target.id, lane)
+      })
+      const results = new Map<
+        number,
+        { workspaceId: string; outcome: string; recoverable: boolean }
+      >()
+      yield* Effect.forEach(
+        lanes.values(),
+        (lane) =>
+          Effect.gen(function* () {
+            for (const { target, position } of lane) {
+              const result = Effect.map(
+                Effect.exit(
+                  Effect.flatMap(
+                    target.owner({
+                      vault,
+                      local,
+                      submitOriginal: submitFor(target),
+                      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
+                    }),
+                    (owner) => owner.setup()
+                  )
+                ),
+                (exit) =>
+                  Exit.isSuccess(exit)
+                    ? {
+                        workspaceId: target.id,
+                        outcome: exit.value.outcome,
+                        recoverable: exit.value.status.recoverable
+                      }
+                    : { workspaceId: target.id, outcome: 'Failed' as const, recoverable: false }
+              )
+              results.set(position, yield* result)
+            }
+          }),
+        { concurrency: 4, discard: true }
+      )
+      return [...results].sort(([a], [b]) => a - b).map(([, result]) => result)
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -573,98 +971,122 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly pages: readonly P[]
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }) => Effect.Effect<void, unknown>
-}): RecoveryRestoreTarget => ({
-  id: input.id,
-  name: input.name,
-  genesisHash: input.genesisHash,
-  hasIdentity: input.hasIdentity,
-  connect: (anchor) =>
-    Effect.gen(function* () {
-      const hexOf = (value: Uint8Array) => Buffer.from(value).toString('hex')
-      const genesisRecordHex = hexOf(anchor.genesisRecord)
-      const membershipId = hexOf(anchor.membershipId.toBytes())
-      const { device, credentialHash } = yield* input.identity({
-        genesisHash: input.genesisHash,
-        genesisRecordHex,
-        membershipId
-      })
-      const keys = memoryRecoveryEpochKeys()
-      yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()))
-      const ledger = recoveryLedger({
-        genesis: anchor.genesis,
-        pages: () => readRecoveryHistory(input.history)
-      })
-      let admission = ''
-      return {
-        personalSigner: device,
-        personal: { ...device, encryptionPublicKey: device.enc },
-        ledger,
-        installed: keys,
-        fetchCurrentEnvelope: recoveryFetchEnvelope({
-          mailbox: input.mailbox,
-          // No device of this user is left to deliver; R's own envelope must already exist.
-          deliver: () => Effect.void,
-          staged: (credential, epoch) =>
-            Effect.flatMap(ledger(), (view) => {
-              const key = getCommittedEpochStagingKey(view, epoch)
-              return Result.isSuccess(key)
-                ? input.stagedGroup(credential, key.success)
-                : Effect.succeed(null)
-            })
-        }),
-        submitOriginalAsRecovery: (record, _identity, credential) =>
-          Effect.gen(function* () {
-            admission = hexOf(hashRecordBytes(record).toBytes())
-            // A retry after a failed install: the admission already landed.
-            const pages = yield* readRecoveryHistory(input.history)
-            if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
-              credential.fill(0)
-              return { outcome: 'Committed', record: new Uint8Array(record) } as const
-            }
-            const reply = yield* input.append({
-              workspaceId: input.id,
-              requestId: admission,
-              recordHex: hexOf(record),
-              credentialHash,
-              signerCredential: hexOf(credential)
-            })
-            credential.fill(0)
-            return {
-              outcome: reply.status === 'committed' ? 'Committed' : 'Conflict',
-              record: new Uint8Array(record)
-            } as const
-          }),
-        acquirePersonal: () => Effect.fail({ code: 'invalid-input' }),
-        recovered: keys.entries,
-        adopt: (recovered) =>
-          Effect.flatMap(readRecoveryHistory(input.history), (pages) =>
-            input.adopt({
-              genesisRecordHex,
-              membershipId,
-              endorser: hexOf(anchor.recovery.toBytes()),
-              pairingSessionId: admission.slice(0, 32),
-              pages,
-              recovered
-            })
-          )
-      }
+}): RecoveryRestoreTarget => {
+  let prepared: Exit.Exit<P, unknown> | undefined
+  const read = (next?: Parameters<typeof input.history>[0]) =>
+    Effect.suspend(() => {
+      if (next || prepared === undefined) return input.history(next)
+      const page = prepared
+      prepared = undefined
+      return Exit.isSuccess(page) ? Effect.succeed(page.value) : Effect.failCause(page.cause)
     })
-})
+  return {
+    id: input.id,
+    name: input.name,
+    genesisHash: input.genesisHash,
+    hasIdentity: input.hasIdentity,
+    prepareHistory: () =>
+      Effect.map(Effect.exit(input.history()), (page) => {
+        prepared = page
+      }),
+    connect: (anchor) =>
+      Effect.gen(function* () {
+        const hexOf = (value: Uint8Array) => Buffer.from(value).toString('hex')
+        const genesisRecordHex = hexOf(anchor.genesisRecord)
+        const membershipId = hexOf(anchor.membershipId.toBytes())
+        const { device, credentialHash } = yield* input.identity({
+          genesisHash: input.genesisHash,
+          genesisRecordHex,
+          membershipId
+        })
+        const keys = memoryRecoveryEpochKeys()
+        yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()))
+        const ledger = recoveryLedger({
+          genesis: anchor.genesis,
+          pages: () => readRecoveryHistory(read)
+        })
+        // Identity-bound across first admission, failed adoption and later R-only key repair.
+        const pairingSessionId = createHash('sha256')
+          .update('lody-e2ee/recovery-personal-join/v1\0')
+          .update(anchor.genesis.toBytes())
+          .update(device.publicKey.toBytes())
+          .update(anchor.recovery.toBytes())
+          .digest('hex')
+          .slice(0, 32)
+        return {
+          personalSigner: device,
+          personal: { ...device, encryptionPublicKey: device.enc },
+          ledger,
+          installed: keys,
+          fetchCurrentEnvelope: recoveryFetchEnvelope({
+            mailbox: input.mailbox,
+            // No device of this user is left to deliver; R's own envelope must already exist.
+            deliver: () => Effect.void,
+            staged: (credential, epoch) =>
+              Effect.flatMap(ledger(), (view) => {
+                const key = getCommittedEpochStagingKey(view, epoch)
+                return Result.isSuccess(key)
+                  ? input.stagedGroup(credential, key.success)
+                  : Effect.succeed(null)
+              })
+          }),
+          submitOriginalAsRecovery: (record, _identity, credential) =>
+            Effect.gen(function* () {
+              const admission = hexOf(hashRecordBytes(record).toBytes())
+              // A retry after a failed install: the admission already landed.
+              const pages = yield* readRecoveryHistory(input.history)
+              if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
+                credential.fill(0)
+                return { outcome: 'Committed', record: new Uint8Array(record) } as const
+              }
+              const reply = yield* input.append({
+                workspaceId: input.id,
+                requestId: admission,
+                recordHex: hexOf(record),
+                credentialHash,
+                signerCredential: hexOf(credential)
+              })
+              credential.fill(0)
+              return {
+                outcome: reply.status === 'committed' ? 'Committed' : 'Conflict',
+                record: new Uint8Array(record)
+              } as const
+            }),
+          acquirePersonal: () => Effect.fail({ code: 'invalid-input' }),
+          recovered: keys.entries,
+          adopt: (recovered) =>
+            Effect.flatMap(readRecoveryHistory(input.history), (pages) =>
+              input.adopt({
+                genesisRecordHex,
+                membershipId,
+                endorser: hexOf(anchor.recovery.toBytes()),
+                pairingSessionId,
+                pages,
+                recovered
+              })
+            )
+        }
+      })
+  }
+}
 
-/** Restore every workspace a file or passkey covers. See `restoreVaultWorkspaces`. */
+/** Restore every workspace a file, passkey or password covers. See `restoreVaultWorkspaces`. */
 export const restoreAccountWorkspaces = (
   io: RecoveryVaultIo & {
     readonly unlock: RecoveryUnlock
     readonly workspaces: readonly RecoveryRestoreTarget[]
+    readonly onResult?: (result: VaultWorkspaceRestoreResult) => Effect.Effect<void>
   }
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
       const vault = yield* openVault(io.unlock)
+      yield* syncVaultMethodsSummary(vault)
       return yield* restoreVaultWorkspaces({
         vault,
         local: yield* RecoveryVaultLocalStore,
-        targets: io.workspaces
+        targets: io.workspaces,
+        onResult: io.onResult
       })
     }).pipe(Effect.provide(vaults(io)))
   )
@@ -674,7 +1096,9 @@ export const restoreAccountWorkspaces = (
  * This proves the file and the service ciphertext still unlock together; it does
  * not restore a workspace, confirm a trust anchor or admit a device.
  */
-export const inspectRecoveryFile = (io: RecoveryVaultIo & { readonly file: Uint8Array }) =>
+export const inspectRecoveryFile = (
+  io: RecoveryVaultIo & { readonly file: Uint8Array; readonly locator: string }
+) =>
   Effect.acquireUseRelease(
     Effect.sync(() => new Uint8Array(io.file)),
     (file) =>
@@ -682,7 +1106,10 @@ export const inspectRecoveryFile = (io: RecoveryVaultIo & { readonly file: Uint8
         Effect.gen(function* () {
           if (file.length === 0 || file.length > MAX_RECOVERY_FILE_BYTES)
             return yield* Effect.fail({ code: 'invalid-input' })
-          const vault = yield* (yield* RecoveryVaults).open({ recoveryFile: file })
+          const vault = yield* (yield* RecoveryVaults).open({
+            recoveryFile: file,
+            locator: io.locator
+          })
           const index = yield* vault.readIndex()
           return {
             vaultId: vault.vaultId,
@@ -692,3 +1119,76 @@ export const inspectRecoveryFile = (io: RecoveryVaultIo & { readonly file: Uint8
       ),
     (file) => Effect.sync(() => file.fill(0))
   )
+
+/** Adopt verified recovery history once, or repair keys on the existing completed identity.
+ * Only missing identity permits preparing a join; corruption and foreign pins propagate.
+ * All history is already fetched, so this local owner turn performs no network work. */
+export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
+  readonly workspaceId: string
+  readonly genesisHash: string
+  readonly join: {
+    readonly genesisRecordHex: string
+    readonly membershipId: string
+    readonly endorser: string
+    readonly pairingSessionId: string
+    readonly pages: readonly import('@lody/cloud-api').E2eeWorkspaceHistoryPage[]
+    readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
+  }
+  readonly bootstrap: Pick<
+    Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
+    'creationFor' | 'prepareRecoveryPersonalJoin' | 'acceptPersonalHistory'
+  >
+  readonly host: Pick<
+    Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
+    'open' | 'ingestLedgerRecords' | 'installRecoveredKeys'
+  >
+}) {
+  const { workspaceId, genesisHash, join, bootstrap, host } = input
+  const existing = yield* Effect.result(bootstrap.creationFor(workspaceId))
+  if (Result.isSuccess(existing)) {
+    if (
+      existing.success.genesisHash !== genesisHash ||
+      Buffer.from(existing.success.record).toString('hex') !== join.genesisRecordHex
+    )
+      return yield* Effect.fail({ code: 'conflict' })
+  } else {
+    const error = existing.failure
+    if (
+      !(
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'missing-binding'
+      )
+    )
+      return yield* Effect.fail(error)
+    yield* bootstrap.prepareRecoveryPersonalJoin(
+      {
+        version: 1,
+        workspaceId,
+        genesisHash,
+        genesisRecordHex: join.genesisRecordHex,
+        endorser: join.endorser,
+        membershipId: join.membershipId,
+        pairingSessionId: join.pairingSessionId
+      },
+      join.pages
+    )
+    yield* bootstrap.acceptPersonalHistory(workspaceId, join.pages)
+  }
+  let current = yield* host.open(workspaceId)
+  if (current.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+  for (const page of join.pages) {
+    // A completed snapshot origin need not retain the earlier prefix. Feed only
+    // the verified suffix, retaining each original page's exact end locator.
+    const end = page.startIndex + page.recordsHex.length
+    if (end <= current.length) continue
+    const start = Math.max(page.startIndex, current.length)
+    current = yield* host.ingestLedgerRecords(workspaceId, {
+      ...page,
+      startIndex: start,
+      recordsHex: page.recordsHex.slice(start - page.startIndex)
+    })
+  }
+  yield* host.installRecoveredKeys(workspaceId, join.recovered)
+})

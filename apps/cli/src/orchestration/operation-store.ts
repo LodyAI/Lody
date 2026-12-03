@@ -18,6 +18,7 @@ import { OrchestrationConnection } from './platform/database';
 
 import { discoveryCursor, DiscoveryPageShape } from '@/lib/discovery-query';
 import {
+  describeLodyChainBudget,
   LODY_OPERATION_COMMAND_MAX_BYTES,
   LODY_OPERATION_COMPLETION_MAX_BYTES,
   LodyOperationIdSchema,
@@ -706,16 +707,45 @@ export class LodyOperationStore {
     items: LodyOperationItemResult[]
   ): StoredLodyOperation {
     z.array(OperationItemSchema).parse(items);
-    const result = this.db
-      .prepare(
-        `UPDATE operations SET items_json = ?
-         WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-      )
-      .run(JSON.stringify(items), requesterSessionId, operationId);
-    if (result.changes === 0) {
+    return this.transaction(() => {
+      const current = this.get(requesterSessionId, operationId);
+      if (current.state !== 'active') return current;
+      const merged = items.map((item, index) => {
+        const existing = current.items[index];
+        if (
+          item.status === 'active' &&
+          !item.inputDurable &&
+          existing?.status === 'active' &&
+          existing.inputDurable
+        ) {
+          return { ...item, inputDurable: true };
+        }
+        return item;
+      });
+      this.db
+        .prepare(
+          `UPDATE operations SET items_json = ?
+           WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+        )
+        .run(JSON.stringify(merged), requesterSessionId, operationId);
       return this.get(requesterSessionId, operationId);
-    }
-    return this.get(requesterSessionId, operationId);
+    }).immediate();
+  }
+
+  releaseItemMaterializationClaim(
+    requesterSessionId: SessionId,
+    operationId: string,
+    itemIndex: number,
+    claimToken: string
+  ): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM operation_item_materializations
+           WHERE requester_session_id = ? AND operation_id = ? AND item_index = ? AND claim_token = ?`
+        )
+        .run(requesterSessionId, operationId, itemIndex, claimToken);
+    }).immediate();
   }
 
   claimItemMaterialization(
@@ -894,6 +924,7 @@ export class LodyOperationStore {
   }
 
   snapshot(operation: StoredLodyOperation): LodyOperationSnapshot {
+    const chainBudget = describeLodyChainBudget(operation.initiatorChainDepth);
     if (operation.state === 'finished') {
       if (!operation.completion || !operation.finishedAt) {
         throw new Error('Finished Operation is missing completion fields.');
@@ -906,6 +937,7 @@ export class LodyOperationStore {
         deadlineAt: operation.deadlineAt,
         finishedAt: operation.finishedAt,
         completion: operation.completion,
+        ...(chainBudget ? { chainBudget } : {}),
       };
     }
     const totalItems = operation.items.length;
@@ -918,6 +950,7 @@ export class LodyOperationStore {
       deadlineAt: operation.deadlineAt,
       ...(totalItems > 1 ? { progress: { totalItems, terminalItems } } : {}),
       items: operation.items,
+      ...(chainBudget ? { chainBudget } : {}),
     };
   }
 

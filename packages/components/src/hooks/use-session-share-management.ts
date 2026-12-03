@@ -1,7 +1,7 @@
 import { useWorkspaceFeature } from './use-workspace-feature';
 import { useEffect, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
 import type { SessionShareView, SessionShareManagement } from '@lody/cloud-api';
@@ -30,6 +30,7 @@ import {
 } from '@/lib/session-share-secrets';
 import type { SessionPublicShareStatus } from '@/lib/session-sharing';
 import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const operations = cloudOperations.sessionSharing;
 class ShareCredentialStorageError extends Error {}
@@ -186,7 +187,7 @@ export function useSessionShareLinkActions(workspaceId: WorkspaceId) {
       return run(async () => {
         const link = linkFor(entry);
         if (!link) throw new Error('Share credential unavailable');
-        await navigator.clipboard.writeText(link);
+        await copyTextToClipboard(link);
         capturePostHogEvent(postHog, 'share/link_copied');
         if (current()) setNotice(t('settings.shares.copied', 'Share link copied'));
       }, 'copy');
@@ -382,10 +383,13 @@ export function useSessionShareManagement(
     );
   };
   const canCapture = entry !== undefined && selectionAvailable(selected, candidateIds);
+  // Consent scope is what the human approved, which excludes shareId: on a
+  // request card it is `request.shareId`, a publication output that flips to the
+  // share our own beginDeployment created while the upload is still running.
+  // Manual editors key their mount by shareId, so it cannot drift there either.
   const publicationScopeKey = JSON.stringify([
     workspaceId,
     sessionId,
-    shareId,
     userId,
     selectedSetKey(selected),
     confirmation?.requestId,
@@ -421,16 +425,25 @@ export function useSessionShareManagement(
         sourceMapKey(previousPublication?.sourceIds ?? []),
         sourceMapKey(value.prepared.sourceIds),
       ].includes(sourceMapKey(current.entry.sourceIds));
+    // The shareId our own deployment assigned also activates this hook's
+    // management query on a request card; while that row is still loading there
+    // is nothing external to compare, and the next checkpoint rechecks the
+    // resolved record. Any other unobserved or foreign record still throws.
+    const ownQueryWarmup =
+      current.entry === undefined &&
+      value?.deployment != null &&
+      value.deployment.shareId === shareId;
     if (
       consent.runtime !== store.get(activeWorkspaceRuntimeAtom) ||
       consent.scopeKey !== publicationScopeKey ||
       consent.scopeKey !== current.scopeKey ||
       !scope.enabled ||
       store.get(userAtom)?.id !== userId ||
-      current.entry === undefined ||
+      (current.entry === undefined && !ownQueryWarmup) ||
       !selectionAvailable(current.selected, current.candidateIds) ||
       (!(shareRecordVersion(current.entry) === consent.recordVersion && unchangedSources) &&
-        !ownAdmission)
+        !ownAdmission &&
+        !ownQueryWarmup)
     )
       throw new ShareConsentChangedError();
   };
@@ -590,7 +603,7 @@ export function useSessionShareManagement(
     let copied = false;
     if (url) {
       try {
-        await navigator.clipboard.writeText(url);
+        await copyTextToClipboard(url);
         copied = true;
       } catch {
         copied = false;
@@ -693,7 +706,7 @@ export function useSessionShareManagement(
       result
         ? actions.run(async () => {
             if (!result.url) throw new Error('Share credential unavailable');
-            await navigator.clipboard.writeText(result.url);
+            await copyTextToClipboard(result.url);
             capturePostHogEvent(postHog, 'share/link_copied');
             setResult((value) => (value ? { ...value, copied: true } : value));
           }, 'copy')

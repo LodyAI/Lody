@@ -1,4 +1,5 @@
 import { isWorkspaceCodeCollabFlockDocId } from './code-collab-rooms';
+import { getWorkspaceShortcutIndexStreamId } from './prompt-shortcuts/access';
 import { parseMachineFlockDocId } from './machine-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { getWorkspaceFlockDocId } from './workspace-flock';
@@ -70,7 +71,8 @@ export function encryptedWorkspaceRoom(
       (machine && machine.workspaceId === workspaceId) ||
       room.flockDocId === getWorkspaceFlockDocId(workspaceId as WorkspaceId) ||
       room.flockDocId === getScheduleRegistryFlockDocId(workspaceId as WorkspaceId) ||
-      isWorkspaceCodeCollabFlockDocId(workspaceId, room.flockDocId)
+      isWorkspaceCodeCollabFlockDocId(workspaceId, room.flockDocId) ||
+      room.flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId)
     )
       return { resource: `flock:${room.flockDocId}`, model: 'flock' };
   }
@@ -93,7 +95,9 @@ export function encryptedWorkspaceResolver(
   };
 }
 
-/** Shared feature verdicts: schedules use protected CRDT; minimal presence stays plaintext. */
+/** Shared feature verdicts: schedules use protected CRDT; minimal presence stays plaintext.
+ * Automations run on the local Host with machine-signed inputs; their remote control
+ * rides workspace Machine RPC and therefore follows `rpc`. */
 export type WorkspaceRestrictedFeature =
   | 'schedules'
   | 'automations'
@@ -124,7 +128,9 @@ export function workspaceSupports(
     feature === 'presence' ||
     feature === 'export' ||
     feature === 'attachments' ||
-    feature === 'schedules'
+    feature === 'schedules' ||
+    feature === 'automations' ||
+    feature === 'shortcuts'
   );
 }
 

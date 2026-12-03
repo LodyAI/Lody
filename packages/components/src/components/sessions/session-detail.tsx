@@ -1,25 +1,40 @@
+import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
+import { cn } from '@/lib/utils';
+import { useMySessionScope } from '@/hooks/use-visible-session-metas';
+import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
-import { getSessionGroupTitle, machineSupportsAndroidEmulatorProtocol } from '@lody/shared';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { machineSupportsAndroidEmulatorProtocol } from '@lody/shared';
+import { copyTextToClipboard, writeTextToClipboard } from '@/lib/clipboard';
 import { SessionHistoryAccessBoundary } from './session-history-access-boundary';
 import { useSessionForkCapabilities } from '@/hooks/use-session-fork-capabilities';
 import { requireWorkspaceFeature } from '@/lib/workspace-feature';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { cloudOperations } from '@/lib/cloud-api-operations';
+import { resolveLinkedWorkspaceGitHubRepo, resolveSessionRepoFullName } from '@/lib/session-repo';
+import { usePlatformCapability } from '@lody/platform/react';
 import {
   useArchiveConfirmationRequest,
   useArchiveSessionWithConfirmation,
-} from './session-archive-confirmation';
-import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
+} from './session-sub-conversation-confirmation';
+import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { pendingSessionLinkAtom } from '@/lib/session-deep-link';
 import { windowPreparationAtom } from '@/lib/window-preparation';
 import { useEmptySessionDraft } from '@/hooks/use-empty-session-draft';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
+import { getEffectiveSessionActivitySummary } from './session-list-rows';
+import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import {
+  useCanManageSessionStatus,
+  useMobileStatusActions,
+} from '../mobile/use-mobile-status-actions';
 import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
-  Copy,
+  CircleCheck,
+  Clock,
   Ellipsis,
+  Focus,
   FileText,
   Folder,
   GitBranch,
@@ -33,21 +48,24 @@ import {
   Search,
   Trash2,
   Users,
+  SquareArrowOutUpRight,
 } from 'lucide-react';
 import { CuidaSidebarExpandOutline } from '@lody/ui';
+import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { useRouter } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import {
   getProjectRefBranch,
   getServerNow,
-  getSessionPullRequestLegacyFields,
+  statusViewTier,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   resolveProjectGitHubRepo,
+  resolveSessionPullRequestViews,
   SessionForkOperationSchema,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
@@ -56,6 +74,7 @@ import {
   type LocalProjectId,
   type LocalProjectMeta,
   type ProjectRef,
+  type SessionFilePayload,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
@@ -112,7 +131,7 @@ import {
 } from '@/ui/window-drag-region';
 import {
   getZenAwarePanelToggleState,
-  navigationSidebarVisibleAtom,
+  mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
   zenLayoutModeAtom,
   zenRightPanelAtom,
@@ -195,8 +214,11 @@ import { toast } from '@/lib/toast';
 
 import { SessionConversationDiffPanel } from './session-conversation-diff-panel';
 import { SessionFileContentView, type SessionFileSaveViewState } from './session-file-content-view';
+import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
+import { matchesPrTabUrl, resolveActivePrTab } from './pr-tab-target';
+import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
 import { SessionBrowserPanel } from './session-browser-panel';
 import {
   SessionDevicePreviewPanel,
@@ -218,8 +240,8 @@ import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
-import { allChangesDiffScopeAtom, semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
-import { cn, getBasename } from '@/lib';
+import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { getBasename } from '@/lib';
 
 import {
   resolveSessionFileOpenTarget,
@@ -329,10 +351,7 @@ import {
   resolveSessionDetailPresenceState,
   resolveSessionDetailVisibilityState,
 } from '@/lib/session-detail-presence';
-import {
-  getSessionDetailSkipTargetId,
-  getSessionDetailTouchIconButtonClassName,
-} from '@/lib/session-detail-a11y';
+import { getSessionDetailSkipTargetId } from '@/lib/session-detail-a11y';
 import {
   canUseProjectHistoryProjectControl,
   importProjectHistoryForLocalProject,
@@ -396,7 +415,19 @@ type ViewerTab =
       focusRequestSeq: number;
       mode?: 'conversation' | 'base';
       label: string;
+    }
+  | {
+      /** A message attachment: bytes come from the attachment store, not a workspace path. */
+      id: string;
+      type: 'attachment';
+      file: SessionFilePayload;
+      /** The Session whose message carried it; `file.storageSessionId` wins when set. */
+      sessionId: SessionId;
+      label: string;
     };
+
+const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' =>
+  tabId.startsWith('file:') ? 'file' : tabId.startsWith('attachment:') ? 'attachment' : 'diff';
 
 type SessionDetailOpenFileOptions = {
   /** Analytics only. */
@@ -528,6 +559,26 @@ const PR_SIDEBAR_MIN_WIDTH_PX = 500;
 const DEVICE_SPLIT_SIDEBAR_MIN_WIDTH_PX = 720;
 
 const detailStyles = stylex.create({
+  muted: { color: 'hsl(var(--muted-foreground) / 1)' },
+  confirmSmall: { maxWidth: '24rem' },
+  confirmMedium: { maxWidth: '28rem' },
+  mobileHeader: {
+    position: 'absolute',
+    insetInline: 'calc(var(--spacing) * 0)',
+    top: 'calc(var(--spacing) * 0)',
+    zIndex: 30,
+    borderBottomWidth: 0,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--background) / 1) 55%, transparent)',
+    backdropFilter: 'blur(var(--blur-xl))',
+  },
+  fullDrawer: {
+    width: '100%',
+    maxWidth: 'none',
+    inset: 'calc(var(--spacing) * 0)',
+    borderWidth: 0,
+    borderRadius: 0,
+  },
+  touchBackButton: { marginLeft: 'calc(var(--spacing) * -1)', flexShrink: 0 },
   projectInfo: {
     display: 'flex',
     minWidth: 0,
@@ -850,6 +901,16 @@ const areViewerTabsEquivalent = (prev: ViewerTab, next: ViewerTab): boolean => {
     );
   }
 
+  if (prev.type === 'attachment' && next.type === 'attachment') {
+    // A re-click hands over a fresh payload object for the same upload; keeping
+    // the existing tab avoids refetching the preview it already shows.
+    return (
+      prev.sessionId === next.sessionId &&
+      prev.file.fileId === next.file.fileId &&
+      prev.file.storageSessionId === next.file.storageSessionId
+    );
+  }
+
   if (prev.type === 'diff' && next.type === 'diff') {
     return (
       prev.turnId === next.turnId &&
@@ -994,7 +1055,7 @@ function AdaptiveMobileSessionHeader({
     <BaseHeader
       truncateTitle={false}
       hideMenuButton
-      className="absolute inset-x-0 top-0 z-30 border-b-0 bg-background/55 backdrop-blur-xl"
+      xstyle={detailStyles.mobileHeader}
       style={{ height: inset, paddingTop: 'var(--safe-area-top, 0px)' }}
       leading={sideRailVisible ? undefined : <MobileSessionHeaderBackButton onBack={onBack} />}
       title={title}
@@ -1121,6 +1182,7 @@ const SessionDetail = ({
   sessionId,
   urlTab,
   urlPrNumber,
+  urlPrRepo,
   urlBrowser,
   urlSimulator,
   onMobileBack,
@@ -1129,6 +1191,7 @@ const SessionDetail = ({
   sessionId: SessionId;
   urlTab?: string;
   urlPrNumber?: number;
+  urlPrRepo?: string;
   urlBrowser?: boolean;
   urlSimulator?: boolean;
   onMobileBack?: () => void;
@@ -1198,6 +1261,7 @@ const SessionDetail = ({
   const [restoredPrSidebar, setRestoredPrSidebar] = useState<{
     sessionId: SessionId;
     prNumber: number;
+    repoFullName?: string;
   } | null>(null);
   const [activeSidebarTab, setActiveSidebarTab] = useState<SidebarTab | null>(
     () => initialTabState.sidePanel.tab
@@ -1284,7 +1348,8 @@ const SessionDetail = ({
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
-  const isLeftSidebarHidden = !useAtomValue(navigationSidebarVisibleAtom);
+  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
@@ -1294,6 +1359,13 @@ const SessionDetail = ({
   const localHomeDir = useAtomValue(localHomeDirAtom);
   const user = useAtomValue(userAtom);
   const {
+    members: workspaceMembers,
+    isMultiMember: isMultiMemberWorkspace,
+    isLoading: sharingMembersLoading,
+    error: sharingMembersError,
+    retry: retrySharingMembers,
+  } = useWorkspaceMembers();
+  const {
     accessByMachineId: sharingMachineAccessById,
     accessByProjectKey: sharingProjectAccessByKey,
     machineVisibilityLoading,
@@ -1301,7 +1373,12 @@ const SessionDetail = ({
     showSessionSharing,
     resolve: resolveSessionSharing,
     shareWithTeam: shareSessionWithTeam,
-  } = useSessionSharing();
+  } = useSessionSharing({
+    members: workspaceMembers,
+    membersLoading: sharingMembersLoading,
+    membersError: sharingMembersError,
+    retryMembers: retrySharingMembers,
+  });
   const controlConnectionState = useAtomValue(lodyControlConnectionStateAtom);
   // The local-token route can render before Convex workspace access fills
   // currentWorkspaceIdAtom. The workspace runtime already resolved the same id
@@ -1324,6 +1401,35 @@ const SessionDetail = ({
   const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
   const activeSession = session ?? null;
+  const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
+  const workspaceRepositories = useGithubWorkspaceQuery(
+    cloudOperations.github.getWorkspaceRepositories,
+    currentWorkspaceId ? { workspaceId: currentWorkspaceId } : 'skip'
+  );
+  const activeSessionRepoFullName = useMemo(
+    () => (activeSession ? resolveSessionRepoFullName(activeSession) : ''),
+    [activeSession]
+  );
+  const activeSessionLinkedRepo = useMemo(
+    () => resolveLinkedWorkspaceGitHubRepo(activeSessionRepoFullName, workspaceRepositories),
+    [activeSessionRepoFullName, workspaceRepositories]
+  );
+  const activeSessionIsRepoLinked = useMemo(() => {
+    if (!activeSessionRepoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') {
+      return false;
+    }
+    if (activeSession?.project?.kind === 'local') return Boolean(activeSessionLinkedRepo);
+    if (workspaceRepositories !== undefined) return Boolean(activeSessionLinkedRepo);
+    return undefined;
+  }, [
+    activeSession?.project?.kind,
+    activeSessionLinkedRepo,
+    activeSessionRepoFullName,
+    hasHostedGitHub,
+    legacyQueryStatus,
+    workspaceRepositories,
+  ]);
   const activeSessionSharing = useMemo(
     () => (showSessionSharing && activeSession ? resolveSessionSharing(activeSession) : null),
     [activeSession, resolveSessionSharing, showSessionSharing]
@@ -1342,8 +1448,16 @@ const SessionDetail = ({
     () => viewerTabs.some((tab) => tab.type === 'file' || tab.type === 'diff'),
     [viewerTabs]
   );
+  const isChangesSidebarActive =
+    isSidebarVisible &&
+    (activeSidebarTab === 'changes' ||
+      Boolean(
+        activeSidebarTab &&
+        sidePanelSplit?.includes('changes') &&
+        sidePanelSplit.includes(activeSidebarTab)
+      ));
   const isFileProviderSidebarActive =
-    isSidebarVisible && (activeSidebarTab === 'files' || activeSidebarTab === 'changes');
+    isChangesSidebarActive || (isSidebarVisible && activeSidebarTab === 'files');
   const isSessionStateCurrent = localStateSessionId === sessionId;
   const activeSessionFileProviderRequested = Boolean(
     activeSession &&
@@ -1739,13 +1853,6 @@ const SessionDetail = ({
   const activeSessionMachineId = activeSession?.machineId ?? null;
   const { machine: sessionMachine, machineFlockRows } =
     useResolvedMachineMeta(activeSessionMachineId);
-  const allChangesDiffScope = useAtomValue(allChangesDiffScopeAtom);
-  const setAllChangesDiffScope = useSetAtom(allChangesDiffScopeAtom);
-  const allChangesScopeSupported = machineSupportsProtocolCapability(
-    sessionMachine,
-    MACHINE_PROTOCOL_CAPABILITIES.codeCollabAllChangesScope
-  );
-  const effectiveAllChangesDiffScope = allChangesScopeSupported ? allChangesDiffScope : 'branch';
   const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
     activeSessionMachineId,
     sessionMachine?.acpCapabilities
@@ -1852,20 +1959,44 @@ const SessionDetail = ({
     }
     return sourceByTarget;
   }, [pendingForks]);
+  // `useResolvedMachineMeta` already merged the Machine Flock local-project rows
+  // (honouring deletions) into `sessionMachine`; do not re-scan the raw rows.
+  const sessionMachineLocalProjects = sessionMachine?.localProjects ?? EMPTY_LOCAL_PROJECTS;
+  const getSourceLocalProjectMeta = useCallback(
+    (source: SessionMeta): LocalProjectMeta | null => {
+      if (source.project?.kind !== 'local') return null;
+      if (sessionMachine?.id === source.machineId) {
+        return sessionMachineLocalProjects[source.project.localProjectId] ?? null;
+      }
+      return null;
+    },
+    [sessionMachine?.id, sessionMachineLocalProjects]
+  );
   const getForkWorktreeAvailability = useCallback(
     (source: SessionMeta): SessionForkWorktreeAvailability => {
       if (!canForkSessionToWorktree(source)) return 'hidden';
       if (source.project?.kind === 'github') return 'available';
+      if (source.project?.kind === 'local') {
+        if (source.isWorktree === true || source.project.useWorktree === true) {
+          return 'available';
+        }
+        const projectMeta = getSourceLocalProjectMeta(source);
+        if (projectMeta?.git === true) return 'available';
+        if (projectMeta?.git === false) return 'hidden';
+      }
       const cached = worktreeAvailabilityBySessionId[source.id];
       if (cached === 'unavailable') return 'hidden';
       if (cached === 'available') return 'available';
       return 'checking';
     },
-    [canForkSessionToWorktree, worktreeAvailabilityBySessionId]
+    [canForkSessionToWorktree, getSourceLocalProjectMeta, worktreeAvailabilityBySessionId]
   );
   const resolveForkWorktreeAvailability = useCallback(
     async (source: SessionMeta) => {
       if (!canForkSessionToWorktree(source) || source.project?.kind !== 'local') return;
+      if (source.isWorktree === true || source.project.useWorktree === true) return;
+      const projectMeta = getSourceLocalProjectMeta(source);
+      if (typeof projectMeta?.git === 'boolean') return;
       if (!runtime || !user?.id) return;
       if (worktreeAvailabilityRequestRef.current.has(source.id)) return;
       worktreeAvailabilityRequestRef.current.add(source.id);
@@ -1874,13 +2005,13 @@ const SessionDetail = ({
         [source.id]: 'checking',
       }));
       try {
-        const gitState = await runtime.requestLocalProjectGitState(
+        const response = await runtime.requestLocalProjectBranches(
           source.machineId,
           source.project.localProjectId,
           user.id,
-          { timeoutMs: 15_000 }
+          { limit: 1, timeoutMs: 15_000 }
         );
-        const available = gitState?.success === true && gitState.state.git === true;
+        const available = response?.success === true && response.result.git === true;
         setWorktreeAvailabilityBySessionId((current) => ({
           ...current,
           [source.id]: available ? 'available' : 'unavailable',
@@ -1894,7 +2025,7 @@ const SessionDetail = ({
         });
       }
     },
-    [canForkSessionToWorktree, runtime, user?.id]
+    [canForkSessionToWorktree, getSourceLocalProjectMeta, runtime, user?.id]
   );
   const handleForkDestination = useCallback(
     (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
@@ -1937,9 +2068,6 @@ const SessionDetail = ({
       ),
     [isActiveSessionLocalMachine, localHomeDir, machineFlockRows]
   );
-  // `useResolvedMachineMeta` already merged the Machine Flock local-project rows
-  // (honouring deletions) into `sessionMachine`; do not re-scan the raw rows.
-  const sessionMachineLocalProjects = sessionMachine?.localProjects ?? EMPTY_LOCAL_PROJECTS;
   const sessionMachineSupportsLocalProjectHistoryRpc =
     sessionMachine?.supportsLocalProjectHistoryRpc === true;
   const resolvedLocalProjectMeta = useMemo(() => {
@@ -1953,7 +2081,11 @@ const SessionDetail = ({
     ready: sessionDiffReady,
     synced: sessionDiffSynced,
     unavailableMessage: sessionDiffUnavailableMessage,
+    changesReady = sessionDiffReady,
+    changesSynced = sessionDiffSynced,
+    changesUnavailableMessage = sessionDiffUnavailableMessage,
     revision: allChangesRefreshToken,
+    liveDiffStat,
     summary: {
       changeEntries,
       changeFilePaths,
@@ -1965,16 +2097,15 @@ const SessionDetail = ({
     enabled: activeSessionTabId !== null || isEmptyConversation,
     fileProvider: activeSessionFileProvider,
     fileProviderPending: activeSessionFileProviderPending,
+    refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
   });
   const messageFileDiffEntriesByTurn = useMemo(
     () => (Object.keys(diffEntriesByTurn).length > 0 ? diffEntriesByTurn : undefined),
     [diffEntriesByTurn]
   );
 
-  // Keep the info bar aligned with the left sidebar session row. Both surfaces
-  // use the same durable session-meta snapshot instead of independently
-  // totaling provider entries that can resolve at different times.
-  const changesDiffStat = activeSession?.diffStats?.allChange ?? null;
+  // A completed live Changes list supplies the same totals to the composer.
+  const changesDiffStat = liveDiffStat ?? activeSession?.diffStats?.allChange ?? null;
   // Closing the conversation does not close workspace tools. Keep their owner
   // explicit without making the parent an active conversation again.
   const activeBrowserSession = activeDraftTab ? null : (activeTabSession ?? activeSession);
@@ -1984,7 +2115,8 @@ const SessionDetail = ({
     getMachineMetaByIdAtomFamily(simulatorOwnerSession?.machineId)
   );
   const activeIosSimulatorSession =
-    simulatorOwnerSession && getIosSimulatorPanelAvailability(iosSimulatorMachine) !== 'hidden'
+    simulatorOwnerSession &&
+    getIosSimulatorPanelAvailability(iosSimulatorMachine, runtime?.contentMode) !== 'hidden'
       ? simulatorOwnerSession
       : null;
   const activeAndroidEmulatorSession =
@@ -1999,10 +2131,15 @@ const SessionDetail = ({
     () => {
       activateSidebarTab('android-emulator');
       revealRightSidebar();
-    }
+    },
+    'device'
   );
   const workspaceOwnerSession =
     activeTabSession?.parentSessionId || isEmptyConversation ? activeSession : activeTabSession;
+  const allChangesScopeSupported = machineSupportsProtocolCapability(
+    sessionMachine,
+    MACHINE_PROTOCOL_CAPABILITIES.codeCollabAllChangesScope
+  );
   const activeSessionProject = activeSession?.project;
   const activeSessionProjectKind = activeSessionProject?.kind ?? null;
   const activeSessionProjectRepoFullName =
@@ -2069,8 +2206,8 @@ const SessionDetail = ({
     [postHog]
   );
 
-  // The window names the conversation group, not whichever tab is active.
-  useDocumentTitle(getSessionGroupTitle(activeSession));
+  // Set document title based on session title
+  useDocumentTitle(activeSession?.title);
 
   useEffect(() => {
     attemptedExternalHistoryRefreshKeysRef.current.clear();
@@ -2191,13 +2328,46 @@ const SessionDetail = ({
     sourceSessionId: prSessionId,
     latestPr,
     repoFullName,
-    canShowGitHubActions,
   } = useMemo(
     () => getSessionGitHubState(activeTabSession, workspaceOwnerSession, activeProjectRepository),
     [activeProjectRepository, activeTabSession, workspaceOwnerSession]
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
   const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
+  const [selectedPrTab, setSelectedPrTab] = useState<{
+    sessionId: SessionId;
+    repoFullName: string;
+    prNumber: number;
+    headCommitSha?: string;
+  } | null>(null);
+  const prOwnerSession = workspaceOwnerSession ?? activeTabSession;
+  const associatedPrViews = useMemo(
+    () => resolveSessionPullRequestViews(prOwnerSession),
+    [prOwnerSession]
+  );
+  const activePrTab = useMemo(
+    () =>
+      resolveActivePrTab({
+        selectedPrTab:
+          selectedPrTab && selectedPrTab.sessionId === sessionId ? selectedPrTab : null,
+        urlPrNumber,
+        urlPrRepo,
+        latestPr,
+        latestPrNumber,
+        latestPrRepoFullName,
+        associatedPrViews,
+      }),
+    [
+      associatedPrViews,
+      latestPr,
+      latestPrNumber,
+      latestPrRepoFullName,
+      selectedPrTab,
+      sessionId,
+      urlPrNumber,
+      urlPrRepo,
+    ]
+  );
 
   const writeSessionUrlTab = useCallback(
     (nextTab: string | undefined, { push = false }: { push?: boolean } = {}) => {
@@ -2287,7 +2457,11 @@ const SessionDetail = ({
   ]);
 
   const replaceSessionUrlPr = useCallback(
-    (nextPrNumber: number | undefined, { push = false }: { push?: boolean } = {}) => {
+    (
+      nextPrNumber: number | undefined,
+      nextPrRepo?: string,
+      { push = false }: { push?: boolean } = {}
+    ) => {
       if (!workspaceSlug) {
         return;
       }
@@ -2296,18 +2470,25 @@ const SessionDetail = ({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId },
         search: (prev) => {
-          if (prev.pr === nextPrNumber) {
+          const normalizedRepo = nextPrNumber === undefined ? undefined : nextPrRepo;
+          if (prev.pr === nextPrNumber && prev.prRepo === normalizedRepo) {
             return prev;
           }
           if (nextPrNumber === undefined) {
-            if (prev.pr === undefined) {
+            if (prev.pr === undefined && prev.prRepo === undefined) {
               return prev;
             }
             const next = { ...prev };
             delete next.pr;
+            delete next.prRepo;
             return next;
           }
-          return { ...prev, pr: nextPrNumber };
+          if (normalizedRepo) {
+            return { ...prev, pr: nextPrNumber, prRepo: normalizedRepo };
+          }
+          const next = { ...prev, pr: nextPrNumber };
+          delete next.prRepo;
+          return next;
         },
         replace: !push,
       });
@@ -2384,8 +2565,7 @@ const SessionDetail = ({
     setSessionPinned,
     transferSessionOwner,
   } = useSessionActions();
-  const { members: workspaceMembers, isMultiMember: isMultiMemberWorkspace } =
-    useWorkspaceMembers();
+  const getOwnerAccessReason = useSessionOwnerAccess();
   const handleTransferSessionOwner = useCallback(
     async (targetSessionId: SessionId, nextUserId: string) => {
       try {
@@ -2701,6 +2881,7 @@ const SessionDetail = ({
         const pendingHistoryEntry = buildDraftUserHistoryEntry(
           {
             userId: draftUserId,
+            userName: ownDisplayName(user, draftUserId),
             inputBlocks: payload.inputBlocks,
             timestamp: new Date().toISOString(),
             inputConfig: payload.inputConfig,
@@ -3240,7 +3421,7 @@ const SessionDetail = ({
         if (!currentWorkspaceId || !workspaceSlug || !activeSessionTabId) {
           throw new Error('Session is not ready');
         }
-        await navigator.clipboard.writeText(
+        await copyTextToClipboard(
           linkFormat === 'deeplink'
             ? buildSessionLink({ sessionId: activeSessionTabId, workspaceId: currentWorkspaceId })
             : buildAppSessionUrl(workspaceSlug, activeSessionTabId)
@@ -3304,8 +3485,7 @@ const SessionDetail = ({
 
   const handleCopyText = useCallback(
     (text: string, successMessage?: string) => {
-      void navigator.clipboard
-        .writeText(text)
+      void copyTextToClipboard(text)
         .then(() => {
           if (successMessage) toast.success(successMessage);
         })
@@ -3477,10 +3657,10 @@ const SessionDetail = ({
   );
 
   useEffect(() => {
-    if (activeSidebarTab === 'pr' && (!latestPr || !repoFullName)) {
+    if (activeSidebarTab === 'pr' && !activePrTab) {
       setActiveSidebarTab(null);
     }
-  }, [activeSidebarTab, latestPr, repoFullName]);
+  }, [activePrTab, activeSidebarTab]);
 
   useEffect(() => {
     if (activeSidebarTab === 'browser' && !activeBrowserSession) {
@@ -3535,12 +3715,17 @@ const SessionDetail = ({
      reopen a panel the user had closed. */
   if (!isMobile && urlPrNumber !== undefined) {
     if (
-      latestPr &&
-      repoFullName &&
-      urlPrNumber === latestPrNumber &&
-      (restoredPrSidebar?.sessionId !== sessionId || restoredPrSidebar.prNumber !== urlPrNumber)
+      activePrTab &&
+      matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) &&
+      (restoredPrSidebar?.sessionId !== sessionId ||
+        restoredPrSidebar.prNumber !== urlPrNumber ||
+        restoredPrSidebar.repoFullName?.toLowerCase() !== activePrTab.repoFullName.toLowerCase())
     ) {
-      setRestoredPrSidebar({ sessionId, prNumber: urlPrNumber });
+      setRestoredPrSidebar({
+        sessionId,
+        prNumber: urlPrNumber,
+        repoFullName: activePrTab.repoFullName,
+      });
       setSidebarRestoreSeq((seq) => seq + 1);
       setIsSidebarOpen(true);
       activateSidebarTab('pr');
@@ -3563,20 +3748,19 @@ const SessionDetail = ({
   useEffect(() => {
     if (isMobile) return;
     if (urlPrNumber === undefined) return;
-    if (!latestPr || !repoFullName || urlPrNumber !== latestPrNumber) return;
+    if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)) return;
     if (!isSidebarOpen || activeSidebarTab !== 'pr' || activeViewerTabId !== null) {
       replaceSessionUrlPr(undefined);
     }
   }, [
+    activePrTab,
     activeSidebarTab,
     activeViewerTabId,
     isMobile,
     isSidebarOpen,
-    latestPr,
-    latestPrNumber,
-    repoFullName,
     replaceSessionUrlPr,
     urlPrNumber,
+    urlPrRepo,
   ]);
 
   /* A child session's root URL redirects to its parent. Corrupted meta can
@@ -3980,7 +4164,13 @@ const SessionDetail = ({
 
   const handleOpenPrTab = useCallback(
     (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
-      replaceSessionUrlPr(args.prNumber, { push: true });
+      setSelectedPrTab({
+        sessionId,
+        repoFullName: args.repoFullName,
+        prNumber: args.prNumber,
+        headCommitSha: args.headCommitSha,
+      });
+      replaceSessionUrlPr(args.prNumber, args.repoFullName, { push: true });
       if (!isMobile) {
         /* Expanding a collapsed sidebar restores the default/last panel size,
            and the empty state sits at whatever size it was left at — both are
@@ -4014,12 +4204,16 @@ const SessionDetail = ({
       isSidebarOpen,
       replaceSessionUrlPr,
       revealRightSidebar,
+      sessionId,
     ]
   );
 
   const handleClosePrTab = useCallback(() => {
     replaceSessionUrlPr(undefined);
-  }, [replaceSessionUrlPr]);
+    if (!activePrTab?.isAssociated) {
+      setSelectedPrTab(null);
+    }
+  }, [activePrTab?.isAssociated, replaceSessionUrlPr]);
 
   const handleOpenBrowser = useCallback(
     (tabSessionId?: SessionId, navigateCandidate = isMobile) => {
@@ -4174,6 +4368,21 @@ const SessionDetail = ({
       previewHtml: true,
     });
   });
+
+  /** Desktop opens a message attachment as a side-panel tab; mobile keeps its Drawer. */
+  const handleOpenFileAttachment = useStableCallback(
+    (file: SessionFilePayload, chatSessionId: SessionId): boolean => {
+      if (isMobile) return false;
+      upsertViewerTab({
+        id: `attachment:${file.storageSessionId ?? chatSessionId}:${file.fileId}`,
+        type: 'attachment',
+        file,
+        sessionId: chatSessionId,
+        label: file.fileName,
+      });
+      return true;
+    }
+  );
 
   /**
    * Every entry point whose path came from the file index. Kept stable so the
@@ -4470,7 +4679,7 @@ const SessionDetail = ({
       }
       captureSessionDetailEvent('session/viewer_tab_selected', {
         viewer_tab_id: tabId,
-        viewer_tab_type: tabId.startsWith('file:') ? 'file' : 'diff',
+        viewer_tab_type: getViewerTabAnalyticsType(tabId),
       });
     },
     [captureSessionDetailEvent, isMobile, revealRightSidebar, selectSidePanelTab]
@@ -4483,8 +4692,8 @@ const SessionDetail = ({
       }
       activateSidebarTab(tabId);
       semanticRouterRef.current?.activate('side-panel');
-      if (tabId === 'pr' && latestPrNumber != null) {
-        replaceSessionUrlPr(latestPrNumber, { push: true });
+      if (tabId === 'pr' && activePrTab) {
+        replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, { push: true });
       }
       captureSessionDetailEvent('session/sidebar_tab_selected', {
         sidebar_tab: tabId,
@@ -4493,10 +4702,10 @@ const SessionDetail = ({
     },
     [
       activateSidebarTab,
+      activePrTab,
       captureSessionDetailEvent,
       changeEntries.length,
       isMobile,
-      latestPrNumber,
       replaceSessionUrlPr,
     ]
   );
@@ -4538,7 +4747,7 @@ const SessionDetail = ({
         kind: 'android-emulator',
       });
     }
-    if (latestPr && repoFullName && latestPrNumber != null) {
+    if (activePrTab) {
       options.push({
         id: 'pr',
         label: t('sessions.detailTabs.pr', 'PR'),
@@ -4550,9 +4759,7 @@ const SessionDetail = ({
     activeBrowserSession,
     activeIosSimulatorSession,
     activeAndroidEmulatorSession,
-    latestPr,
-    latestPrNumber,
-    repoFullName,
+    activePrTab,
     t,
   ]);
   const sideChatOption = useMemo<SessionSidePanelOption | null>(() => {
@@ -4604,9 +4811,15 @@ const SessionDetail = ({
     () =>
       viewerTabs.map((tab) => ({
         id: tab.id,
-        type: tab.type,
+        // An attachment tab reads as a file tab: same glyph by name, same strip slot.
+        type: tab.type === 'diff' ? 'diff' : 'file',
         label: tab.label,
-        filePath: tab.type === 'file' ? tab.filePath : undefined,
+        filePath:
+          tab.type === 'file'
+            ? tab.filePath
+            : tab.type === 'attachment'
+              ? tab.file.fileName
+              : undefined,
         dirty: tab.type === 'file' ? viewerTabSaveStates[tab.id]?.dirty === true : false,
         saving: tab.type === 'file' ? viewerTabSaveStates[tab.id]?.saving === true : false,
         conflict:
@@ -4704,12 +4917,16 @@ const SessionDetail = ({
       }
       if (tabId === 'pr') {
         replaceSessionUrlPr(undefined);
+        if (!activePrTab?.isAssociated) {
+          setSelectedPrTab(null);
+        }
       }
       if (tabId === 'browser') {
         setBrowserCandidateNavigationRequest(null);
       }
     },
     [
+      activePrTab?.isAssociated,
       activeSidebarTab,
       activeViewerTabId,
       replaceSessionUrlPr,
@@ -4793,7 +5010,7 @@ const SessionDetail = ({
         }
         captureSessionDetailEvent('session/viewer_tab_closed', {
           viewer_tab_id: tabId,
-          viewer_tab_type: tabId.startsWith('file:') ? 'file' : 'diff',
+          viewer_tab_type: getViewerTabAnalyticsType(tabId),
           remaining_viewer_tab_count: Math.max(0, viewerTabs.length - 1),
         });
       }
@@ -4904,6 +5121,10 @@ const SessionDetail = ({
     });
   }, [activeTabSessionId, isMobile]);
 
+  const mobileStatusActions = useMobileStatusActions();
+  const canManageActiveStatus = useCanManageSessionStatus(activeSession);
+  const [mobileLaterSheetOpen, setMobileLaterSheetOpen] = useState(false);
+
   // Drafts and pending children can resolve to the parent for display only.
   const canRenameCurrentSession =
     activeTabSession?.id === activeTabSessionId &&
@@ -4940,21 +5161,6 @@ const SessionDetail = ({
       const nextIndex =
         (safeCurrentIndex + direction + orderedSessionTabIds.length) % orderedSessionTabIds.length;
       const nextTabId = orderedSessionTabIds[nextIndex];
-      if (!nextTabId || nextTabId === activeTabSessionId) {
-        return;
-      }
-      void handleSessionTabSelect(nextTabId);
-    },
-    [activeTabSessionId, handleSessionTabSelect, orderedSessionTabIds]
-  );
-
-  // ⌘1–⌘8 jump to that conversation tab, ⌘9 to the last one (index < 0) — the
-  // same ordered list next/previousTab steps through, so digit positions match
-  // what the tab strip shows.
-  const handleSwitchSessionTabToIndex = useCallback(
-    (index: number) => {
-      const targetIndex = index < 0 ? orderedSessionTabIds.length - 1 : index;
-      const nextTabId = orderedSessionTabIds[targetIndex];
       if (!nextTabId || nextTabId === activeTabSessionId) {
         return;
       }
@@ -5115,87 +5321,6 @@ const SessionDetail = ({
     run: () => handleSwitchSessionTab(-1),
   });
 
-  useCommand({
-    id: 'session.switchToTab1',
-    title: t('commands.session.switchToTab1', 'Switch to Tab 1'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab1'),
-    when: () => orderedSessionTabIds.length > 0,
-    run: () => handleSwitchSessionTabToIndex(0),
-  });
-
-  useCommand({
-    id: 'session.switchToTab2',
-    title: t('commands.session.switchToTab2', 'Switch to Tab 2'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab2'),
-    when: () => orderedSessionTabIds.length > 1,
-    run: () => handleSwitchSessionTabToIndex(1),
-  });
-
-  useCommand({
-    id: 'session.switchToTab3',
-    title: t('commands.session.switchToTab3', 'Switch to Tab 3'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab3'),
-    when: () => orderedSessionTabIds.length > 2,
-    run: () => handleSwitchSessionTabToIndex(2),
-  });
-
-  useCommand({
-    id: 'session.switchToTab4',
-    title: t('commands.session.switchToTab4', 'Switch to Tab 4'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab4'),
-    when: () => orderedSessionTabIds.length > 3,
-    run: () => handleSwitchSessionTabToIndex(3),
-  });
-
-  useCommand({
-    id: 'session.switchToTab5',
-    title: t('commands.session.switchToTab5', 'Switch to Tab 5'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab5'),
-    when: () => orderedSessionTabIds.length > 4,
-    run: () => handleSwitchSessionTabToIndex(4),
-  });
-
-  useCommand({
-    id: 'session.switchToTab6',
-    title: t('commands.session.switchToTab6', 'Switch to Tab 6'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab6'),
-    when: () => orderedSessionTabIds.length > 5,
-    run: () => handleSwitchSessionTabToIndex(5),
-  });
-
-  useCommand({
-    id: 'session.switchToTab7',
-    title: t('commands.session.switchToTab7', 'Switch to Tab 7'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab7'),
-    when: () => orderedSessionTabIds.length > 6,
-    run: () => handleSwitchSessionTabToIndex(6),
-  });
-
-  useCommand({
-    id: 'session.switchToTab8',
-    title: t('commands.session.switchToTab8', 'Switch to Tab 8'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToTab8'),
-    when: () => orderedSessionTabIds.length > 7,
-    run: () => handleSwitchSessionTabToIndex(7),
-  });
-
-  useCommand({
-    id: 'session.switchToLastTab',
-    title: t('commands.session.switchToLastTab', 'Switch to Last Tab'),
-    category: 'Navigation',
-    keybindings: getCommandKeybindings('session.switchToLastTab'),
-    when: () => orderedSessionTabIds.length > 0,
-    run: () => handleSwitchSessionTabToIndex(-1),
-  });
-
   useEffect(() => {
     /* Only a RESOLVED tab is worth remembering as last-active: persisting a
        still-syncing child would make the next entry restore a tab that may
@@ -5208,7 +5333,8 @@ const SessionDetail = ({
         : activeTabSessionId;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
-      viewerTab: activeViewerTab,
+      // Attachment tabs are not restored: their payload is message data, not a path.
+      viewerTab: activeViewerTab?.type === 'attachment' ? null : activeViewerTab,
       sidePanel: {
         open: isSidebarOpen,
         tab: activeSidebarTab,
@@ -5492,6 +5618,29 @@ const SessionDetail = ({
     [conversationSessionIds]
   );
   const conversationLiveStatusMap = useAtomValue(conversationLiveStatusAtom);
+  /** The conversation's tier, from the same Tab roll-up the home list classifies with. */
+  const activeStatusTier = useMemo(() => {
+    if (!activeSession || activeSession.isArchived || activeSession.isPinned) return null;
+    const live = new Map<string, SessionStatus>();
+    for (const [id, status] of Object.entries(conversationLiveStatusMap))
+      if (status) live.set(id, status);
+    const activity = getEffectiveSessionActivitySummary(
+      activeSession,
+      new Map([[activeSession.id, [...visibleChildSessions, ...visibleSideSessions]]]),
+      live
+    );
+    return statusViewTier(
+      {
+        activityAt: activity.latestMessageAt,
+        isWorking: activity.isWorking,
+        isWaitingPermission: activity.isWaitingPermission,
+        snoozedUntil: activeSession.snoozedUntil ?? null,
+        settledAt: activeSession.settledAt ?? null,
+        focusRestoredAt: activeSession.focusRestoredAt ?? null,
+      },
+      getServerNow()
+    );
+  }, [activeSession, conversationLiveStatusMap, visibleChildSessions, visibleSideSessions]);
 
   const mobileConversations = useMemo<ConversationTabEntry[]>(() => {
     const conversationTabActive = effectiveActiveViewerTabId == null;
@@ -5566,10 +5715,10 @@ const SessionDetail = ({
         active: false,
       });
     }
-    if (canShowGitHubActions && latestPr && latestPrNumber != null && latestPrRepoFullName) {
+    if (activePrTab) {
       list.push({
         id: MOBILE_PR_VIEWER_ID,
-        label: `#${latestPrNumber}`,
+        label: `#${activePrTab.prNumber}`,
         kind: 'pr',
         active: false,
       });
@@ -5587,10 +5736,7 @@ const SessionDetail = ({
     }
     return list;
   }, [
-    canShowGitHubActions,
-    latestPr,
-    latestPrNumber,
-    latestPrRepoFullName,
+    activePrTab,
     activeBrowserSession,
     activeIosSimulatorSession,
     activeAndroidEmulatorSession,
@@ -5638,11 +5784,11 @@ const SessionDetail = ({
   const handleMobileViewerSelect = useCallback(
     (id: string) => {
       if (id === MOBILE_PR_VIEWER_ID) {
-        if (latestPrNumber != null && latestPrRepoFullName) {
+        if (activePrTab) {
           handleOpenPrTab({
-            prNumber: latestPrNumber,
-            repoFullName: latestPrRepoFullName,
-            headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+            prNumber: activePrTab.prNumber,
+            repoFullName: activePrTab.repoFullName,
+            headCommitSha: activePrTab.headCommitSha,
           });
         }
         return;
@@ -5673,9 +5819,7 @@ const SessionDetail = ({
       handleViewerTabSelect(id);
     },
     [
-      latestPr,
-      latestPrNumber,
-      latestPrRepoFullName,
+      activePrTab,
       activeBrowserSession,
       activeIosSimulatorSession,
       activeAndroidEmulatorSession,
@@ -5687,6 +5831,7 @@ const SessionDetail = ({
     ]
   );
 
+  const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
   const visibleMachineIds = useMemo(
     () => new Set(sharingMachineAccessById.keys()),
     [sharingMachineAccessById]
@@ -5712,7 +5857,9 @@ const SessionDetail = ({
       visibleLocalProjectKeys,
       machineVisibilityLoading,
       localProjectVisibilityLoading,
-      currentUserId: user?.id ?? null,
+      currentUserId: myAccountId,
+      ownedMachineIds,
+      workspaceId: currentWorkspaceId,
     });
   }, [
     activeSession,
@@ -5726,6 +5873,8 @@ const SessionDetail = ({
     user?.id,
     visibleLocalProjectKeys,
     visibleMachineIds,
+    ownedMachineIds,
+    myAccountId,
   ]);
 
   /* One compact line per SessionDetail render into the crash-report ring
@@ -5788,6 +5937,7 @@ const SessionDetail = ({
         onDeleteSession: handleRequestDeleteCurrentSession,
         onOpenSearch: handleOpenSearch,
         onCopyConversationHistory: exportAllowed ? handleCopyConversationHistory : undefined,
+        onCopyUrl: (linkFormat) => handleCopyUrl(undefined, undefined, linkFormat),
         onRequestRename: canRenameCurrentSession ? handleRenameCurrentSession : undefined,
         onForkSession:
           !activeDraftTab && activeTabSession && canForkSession(activeTabSession)
@@ -5829,6 +5979,7 @@ const SessionDetail = ({
     handleOpenSearch,
     exportAllowed,
     handleCopyConversationHistory,
+    handleCopyUrl,
     activeDraftTab,
     canRenameCurrentSession,
     handleRenameCurrentSession,
@@ -5920,7 +6071,10 @@ const SessionDetail = ({
     <div {...stylex.props(detailStyles.loading)}>
       {showPendingChildTabState ? (
         <>
-          <Spinner className="h-5 w-5 text-muted-foreground" />
+          <Spinner
+            diameter="calc(var(--spacing) * 5)"
+            className={stylex.props(detailStyles.muted).className}
+          />
           <p {...stylex.props(detailStyles.loadingText)}>
             {t('sessions.tabWaitingForSync', 'Waiting for this conversation to sync…')}
           </p>
@@ -5934,7 +6088,7 @@ const SessionDetail = ({
 
   const deleteConfirmDialog = (
     <Dialog.Root open={deleteConfirmOpen} onOpenChange={(open) => setDeleteConfirmOpen(open)}>
-      <Dialog.Content className={cn(isMobile ? '' : 'max-w-sm')}>
+      <Dialog.Content xstyle={!isMobile && detailStyles.confirmSmall}>
         <Dialog.Header>
           <Dialog.Title>{t('archive.deleteConfirm.title', 'Delete permanently?')}</Dialog.Title>
           <Dialog.Description>
@@ -6002,7 +6156,7 @@ const SessionDetail = ({
         if (!open) cancelDirtyFork();
       }}
     >
-      <Dialog.Content className={cn(isMobile ? '' : 'max-w-md')}>
+      <Dialog.Content xstyle={!isMobile && detailStyles.confirmMedium}>
         <Dialog.Header>
           <Dialog.Title>{t('sessions.forkDirty.title', 'Uncommitted changes found')}</Dialog.Title>
           <Dialog.Description>
@@ -6046,8 +6200,20 @@ const SessionDetail = ({
     />
   );
 
-  const renderViewerTabContent = (tab: ViewerTab, className = 'h-full', active = true) =>
-    tab.type === 'file' ? (
+  const renderViewerTabContent = (
+    tab: ViewerTab,
+    className = stylex.props(detailStyles.rootFill).className,
+    active = true
+  ) =>
+    tab.type === 'attachment' ? (
+      <SessionFileAttachmentPane
+        key={`${activeSession.id}:${tab.id}`}
+        file={tab.file}
+        sessionId={tab.sessionId}
+        active={active}
+        className={className}
+      />
+    ) : tab.type === 'file' ? (
       <SessionFileContentView
         key={`${activeSession.id}:${tab.id}`}
         sessionId={activeSession.id}
@@ -6120,9 +6286,7 @@ const SessionDetail = ({
         focusComment={tab.focusComment}
         focusRequestSeq={tab.focusRequestSeq}
         mode={tab.mode ?? 'conversation'}
-        allChangesScope={effectiveAllChangesDiffScope}
         allChangesScopeSupported={allChangesScopeSupported}
-        onAllChangesScopeChange={setAllChangesDiffScope}
         refreshToken={(tab.mode ?? 'conversation') === 'base' ? allChangesRefreshToken : undefined}
         fileDiffs={(tab.mode ?? 'conversation') === 'base' ? [] : resolveTurnFileDiffs(tab.turnId)}
         fileDiffsPending={!sessionDiffReady}
@@ -6226,7 +6390,7 @@ const SessionDetail = ({
           ) : activeSessionSharing.visibility === 'private' ? (
             <LockKeyhole {...stylex.props(detailStyles.icon14)} />
           ) : (
-            <Spinner className="h-3.5 w-3.5" />
+            <Spinner diameter="calc(var(--spacing) * 3.5)" />
           ),
         label: t('sessions.sharing.visibility', 'Visibility'),
         value: `${getSessionSharingLabel(t, activeSessionSharing)} — ${getSessionSharingDescription(t, activeSessionSharing)}`,
@@ -6250,7 +6414,7 @@ const SessionDetail = ({
           mobileMenuActions.push({
             id: 'fork',
             icon: pendingFork ? (
-              <Spinner className="h-3.5 w-3.5" />
+              <Spinner diameter="calc(var(--spacing) * 3.5)" />
             ) : (
               <GitFork {...stylex.props(detailStyles.icon14)} />
             ),
@@ -6275,6 +6439,32 @@ const SessionDetail = ({
           }
         }
       }
+      if (activeStatusTier && canManageActiveStatus) {
+        const statusSessionId = activeSession.id;
+        mobileMenuActions.push({
+          id: 'later',
+          icon: <Clock {...stylex.props(detailStyles.icon14)} />,
+          label: t('sessions.contextMenu.snooze', 'Later'),
+          onClick: () => setMobileLaterSheetOpen(true),
+          separatorBefore: true,
+        });
+        if (activeStatusTier !== 'settled') {
+          mobileMenuActions.push({
+            id: 'settle',
+            icon: <CircleCheck {...stylex.props(detailStyles.icon14)} />,
+            label: t('sessions.contextMenu.settle', 'Settle'),
+            onClick: () => mobileStatusActions.settle(statusSessionId),
+          });
+        }
+        if (activeStatusTier !== 'focus') {
+          mobileMenuActions.push({
+            id: 'move-to-focus',
+            icon: <Focus {...stylex.props(detailStyles.icon14)} />,
+            label: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
+            onClick: () => mobileStatusActions.moveToFocus(statusSessionId),
+          });
+        }
+      }
       if (canRenameCurrentSession) {
         mobileMenuActions.push({
           id: 'rename',
@@ -6287,7 +6477,7 @@ const SessionDetail = ({
     mobileMenuActions.push(
       {
         id: 'copy-path',
-        icon: <Copy {...stylex.props(detailStyles.icon14)} />,
+        icon: <Folder {...stylex.props(detailStyles.icon14)} />,
         label: t('sessions.copyPath', 'Copy path'),
         onClick: () =>
           handleCopyText(
@@ -6315,7 +6505,7 @@ const SessionDetail = ({
     });
     mobileMenuActions.push({
       id: 'copy-deeplink',
-      icon: <Link {...stylex.props(detailStyles.icon14)} />,
+      icon: <SquareArrowOutUpRight {...stylex.props(detailStyles.icon14)} />,
       label: t('sessions.copyDeepLink', 'Copy deeplink'),
       onClick: () => {
         void handleCopyUrl(undefined, undefined, 'deeplink');
@@ -6345,7 +6535,7 @@ const SessionDetail = ({
         id: 'share-with-team',
         icon:
           activeSessionSharing.visibility === 'unknown' ? (
-            <Spinner className="h-3.5 w-3.5" />
+            <Spinner diameter="calc(var(--spacing) * 3.5)" />
           ) : activeSessionSharing.privateReason === 'machine-not-registered' ? (
             <Monitor {...stylex.props(detailStyles.icon14)} />
           ) : activeSessionSharing.canManage ? (
@@ -6403,6 +6593,8 @@ const SessionDetail = ({
 
     // Floating frosted header: absolutely positioned over the conversation so
     // content scrolls UNDER it and gets frosted by the backdrop blur. The
+    // scrim is 90% opaque: WKWebView often does not blur a sibling scroller,
+    // and at 55% the transcript stayed sharp under the title. The
     // conversation scroll + viewer panels read `--conversation-top-inset` so
     // their content clears the header at rest (see ai-gui/view.tsx VList).
     const mobileHeaderInset = isNativeAppShell()
@@ -6412,302 +6604,315 @@ const SessionDetail = ({
       // The slide / swipe-to-dismiss and the base layer beneath are owned by
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
-      <div
-        {...stylex.props(
-          detailStyles.conversationPage,
-          detailStyles.conversationTopInset(mobileHeaderInset)
-        )}
-      >
-        <AdaptiveMobileSessionHeader
-          inset={mobileHeaderInset}
-          onBack={handleMobileSessionBack}
-          onTabs={() => setMobileTabSheetOpen(true)}
-          onMore={() => setMobileMenuSheetOpen(true)}
-          hasUnread={hasBackgroundUnread(mobileConversations)}
-          title={
-            <MobileProjectInfo
-              session={activeSession}
-              localProjectMeta={resolvedLocalProjectMeta}
-              isSyncing={activeSessionDocIsSyncing}
-            />
-          }
-        />
-        <MobileSessionTabSheet
-          open={mobileTabSheetOpen}
-          onOpenChange={setMobileTabSheetOpen}
-          conversations={mobileConversations}
-          archivedConversations={mobileArchivedConversations}
-          viewers={mobileViewers}
-          onSelectConversation={handleSessionTabSelect}
-          onNewConversation={isWorkspaceArchived ? undefined : handleNewTab}
-          onSelectViewer={handleMobileViewerSelect}
-          onRestoreConversation={handleMobileRestoreConversation}
-          onCloseConversation={(id) => {
-            void handleTabClose(id);
-          }}
-        />
-        <SessionShareMobileMenu
-          key={`${currentWorkspaceId}:${activeTabSessionId}`}
-          workspaceId={currentWorkspaceId}
-          session={activeDraftTab || hasActiveViewerTab ? null : activeTabSession}
-          open={mobileMenuSheetOpen}
-          onOpenChange={setMobileMenuSheetOpen}
-          infoRows={mobileMenuInfoRows}
-          actions={
-            exportAllowed
-              ? mobileMenuActions
-              : mobileMenuActions.filter(
-                  (action) => action.id !== 'copy-md' && action.id !== 'share-image'
-                )
-          }
-          owner={
-            isMultiMemberWorkspace && !activeSession.isArchived
-              ? {
-                  members: workspaceMembers,
-                  ownerUserId: activeSession.userId,
-                  onSelect: (userId) => {
-                    void handleTransferSessionOwner(activeSession.id, userId);
-                  },
-                }
-              : undefined
-          }
-        />
+      <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
         <div
-          id={mobileSkipTargetId}
-          role="main"
-          tabIndex={-1}
-          className={stylex.props(detailStyles.mobileContent).className}
+          {...stylex.props(
+            detailStyles.conversationPage,
+            detailStyles.conversationTopInset(mobileHeaderInset)
+          )}
         >
-          {/* Keep inactive tabs mounted for fast switching; only the active tab holds room sync. */}
-          {[activeSession, ...visibleChildSessions].map((tabSession) => {
-            const isActive = !hasActiveViewerTab && tabSession.id === activeTabSessionId;
-            const pendingForkSourceId = pendingForkSourceByTargetSessionId.get(tabSession.id);
-            const externalHistoryRefresh = externalHistoryRefreshBySessionId[tabSession.id];
-            const externalHistoryProviderLabel = externalHistoryRefresh
-              ? getExternalHistoryProviderLabel(externalHistoryRefresh.provider)
-              : undefined;
-            return (
-              <div
-                key={tabSession.id}
-                className={
-                  stylex.props(isActive ? detailStyles.rootFill : detailStyles.hiddenFill).className
-                }
-                aria-hidden={!isActive}
-              >
-                <SessionChatSurface
-                  registerChatRef={setChatTabRef}
-                  claimNavigationFocus={
-                    isActive && tabSession.id === sessionId ? claimNavigationFocus : undefined
+          <AdaptiveMobileSessionHeader
+            inset={mobileHeaderInset}
+            onBack={handleMobileSessionBack}
+            onTabs={() => setMobileTabSheetOpen(true)}
+            onMore={() => setMobileMenuSheetOpen(true)}
+            hasUnread={hasBackgroundUnread(mobileConversations)}
+            title={
+              <MobileProjectInfo
+                session={activeSession}
+                localProjectMeta={resolvedLocalProjectMeta}
+                isSyncing={activeSessionDocIsSyncing}
+              />
+            }
+          />
+          <MobileSessionTabSheet
+            open={mobileTabSheetOpen}
+            onOpenChange={setMobileTabSheetOpen}
+            conversations={mobileConversations}
+            archivedConversations={mobileArchivedConversations}
+            viewers={mobileViewers}
+            onSelectConversation={handleSessionTabSelect}
+            onNewConversation={isWorkspaceArchived ? undefined : handleNewTab}
+            onSelectViewer={handleMobileViewerSelect}
+            onRestoreConversation={handleMobileRestoreConversation}
+            onCloseConversation={(id) => {
+              void handleTabClose(id);
+            }}
+          />
+          <MobileLaterSheet
+            open={mobileLaterSheetOpen}
+            onOpenChange={setMobileLaterSheetOpen}
+            title={activeSession.title ?? undefined}
+            nowMs={getServerNow()}
+            onPick={(until) => mobileStatusActions.snooze(activeSession.id, until)}
+          />
+          <SessionShareMobileMenu
+            key={`${currentWorkspaceId}:${activeTabSessionId}`}
+            workspaceId={currentWorkspaceId}
+            session={activeDraftTab || hasActiveViewerTab ? null : activeTabSession}
+            open={mobileMenuSheetOpen}
+            onOpenChange={setMobileMenuSheetOpen}
+            infoRows={mobileMenuInfoRows}
+            actions={
+              exportAllowed
+                ? mobileMenuActions
+                : mobileMenuActions.filter(
+                    (action) => action.id !== 'copy-md' && action.id !== 'share-image'
+                  )
+            }
+            owner={
+              isMultiMemberWorkspace && !activeSession.isArchived
+                ? {
+                    members: workspaceMembers,
+                    getDisabledReason: (userId) => getOwnerAccessReason(activeSession, userId),
+                    ownerUserId: activeSession.userId,
+                    onSelect: (userId) => {
+                      void handleTransferSessionOwner(activeSession.id, userId);
+                    },
                   }
-                  session={tabSession}
-                  workspaceSession={activeSession}
-                  className={stylex.props(detailStyles.rootFill).className}
-                  hideHeader
-                  syncEnabled={isActive || pendingForkSourceId !== undefined}
-                  isVisible={isActive}
-                  isChildTab={tabSession.id !== sessionId}
-                  isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
-                  externalHistoryProviderLabel={externalHistoryProviderLabel}
-                  messageFileDiffEntriesByTurn={
-                    tabSession.id === activeSessionTabId ? messageFileDiffEntriesByTurn : undefined
-                  }
-                  onFileDiffClick={handleOpenFileDiffMobileForChat}
-                  onFilePathClick={handleOpenFile}
-                  onOpenHtmlFile={handleOpenHtmlFile}
-                  onNavigateToComment={handleNavigateToCommentMobile}
-                  onCommentReferencesChange={getCommentReferencesChangeHandler(tabSession.id)}
-                  onVisualAnnotationReferencesChange={getVisualAnnotationReferencesChangeHandler(
-                    tabSession.id
-                  )}
-                  onVisualAnnotationReferencesSubmitted={getVisualAnnotationReferencesSubmittedHandler(
-                    tabSession.id
-                  )}
-                  onOpenPrTab={handleOpenPrTab}
-                  onOpenAllChanges={handleOpenAllChanges}
-                  onOpenIosSimulator={() => handleOpenIosSimulator()}
-                  onOpenAndroidEmulator={() => handleOpenAndroidEmulator()}
-                  onOpenBrowser={
-                    previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
-                  }
-                  onOpenExistingBrowser={() => handleOpenBrowser(tabSession.id, false)}
-                  changesDiffStat={changesDiffStat}
-                  onForkLastAssistant={
-                    canForkSession(tabSession)
-                      ? (turnId, destination) =>
-                          handleForkDestination(tabSession, turnId, destination)
-                      : undefined
-                  }
-                  forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
-                  forkingAssistantMessageId={pendingForks[tabSession.id]?.turnId}
-                  onNavigateSession={handleNavigateSession}
-                  onConversationPrepared={
-                    pendingForkSourceId
-                      ? () => handleForkedConversationPrepared(pendingForkSourceId, tabSession.id)
-                      : undefined
-                  }
-                  onConversationPrepareError={
-                    pendingForkSourceId
-                      ? () =>
-                          handleForkedConversationPrepareError(pendingForkSourceId, tabSession.id)
-                      : undefined
-                  }
-                />
-              </div>
-            );
-          })}
-          {draftTabs.map((draft) => {
-            const isActive = !hasActiveViewerTab && draft.id === activeTabSessionId;
-            return (
-              <div
-                key={draft.id}
-                className={
-                  stylex.props(isActive ? detailStyles.rootFill : detailStyles.hiddenFill).className
-                }
-                aria-hidden={!isActive}
-              >
-                <DraftSessionChatInterface
-                  ref={(el) => setChatTabRef(draft.id, el)}
-                  draft={draft}
-                  parentSession={activeSession}
-                  commandsEnabled={isActive}
-                  onDraftChange={handleDraftChange}
-                  onSendDraft={handleSendDraft}
-                  onCommentReferencesChange={getCommentReferencesChangeHandler(draft.id)}
-                />
-              </div>
-            );
-          })}
-          {!hasActiveViewerTab ? pendingChildTabSurface : null}
-          {/* Viewer content — shown when a viewer tab is active (mobile). Solid
-              top padding (not scroll-under) so viewer toolbars clear the
-              floating frosted header. */}
-          {viewerTabs
-            .filter((tab) => tab.type !== 'file')
-            .map((tab) => {
-              const isActive = tab.id === effectiveActiveViewerTabId;
+                : undefined
+            }
+          />
+          <div
+            id={mobileSkipTargetId}
+            role="main"
+            tabIndex={-1}
+            className={stylex.props(detailStyles.mobileContent).className}
+          >
+            {/* Keep inactive tabs mounted for fast switching; only the active tab holds room sync. */}
+            {[activeSession, ...visibleChildSessions].map((tabSession) => {
+              const isActive = !hasActiveViewerTab && tabSession.id === activeTabSessionId;
+              const pendingForkSourceId = pendingForkSourceByTargetSessionId.get(tabSession.id);
+              const externalHistoryRefresh = externalHistoryRefreshBySessionId[tabSession.id];
+              const externalHistoryProviderLabel = externalHistoryRefresh
+                ? getExternalHistoryProviderLabel(externalHistoryRefresh.provider)
+                : undefined;
               return (
                 <div
-                  key={tab.id}
-                  {...stylex.props(
-                    isActive ? detailStyles.rootFill : detailStyles.hiddenFill,
-                    detailStyles.mobileViewerInset
-                  )}
+                  key={tabSession.id}
+                  className={
+                    stylex.props(isActive ? detailStyles.rootFill : detailStyles.hiddenFill)
+                      .className
+                  }
                   aria-hidden={!isActive}
                 >
-                  {renderViewerTabContent(
-                    tab,
-                    stylex.props(detailStyles.rootFill).className,
-                    isActive
-                  )}
+                  <SessionChatSurface
+                    registerChatRef={setChatTabRef}
+                    claimNavigationFocus={
+                      isActive && tabSession.id === sessionId ? claimNavigationFocus : undefined
+                    }
+                    session={tabSession}
+                    workspaceSession={activeSession}
+                    className={stylex.props(detailStyles.rootFill).className}
+                    hideHeader
+                    syncEnabled={isActive || pendingForkSourceId !== undefined}
+                    isVisible={isActive}
+                    isChildTab={tabSession.id !== sessionId}
+                    isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
+                    externalHistoryProviderLabel={externalHistoryProviderLabel}
+                    messageFileDiffEntriesByTurn={
+                      tabSession.id === activeSessionTabId
+                        ? messageFileDiffEntriesByTurn
+                        : undefined
+                    }
+                    onFileDiffClick={handleOpenFileDiffMobileForChat}
+                    onFilePathClick={handleOpenFile}
+                    onOpenHtmlFile={handleOpenHtmlFile}
+                    onNavigateToComment={handleNavigateToCommentMobile}
+                    onCommentReferencesChange={getCommentReferencesChangeHandler(tabSession.id)}
+                    onVisualAnnotationReferencesChange={getVisualAnnotationReferencesChangeHandler(
+                      tabSession.id
+                    )}
+                    onVisualAnnotationReferencesSubmitted={getVisualAnnotationReferencesSubmittedHandler(
+                      tabSession.id
+                    )}
+                    onOpenPrTab={handleOpenPrTab}
+                    onOpenAllChanges={handleOpenAllChanges}
+                    onOpenIosSimulator={() => handleOpenIosSimulator()}
+                    onOpenAndroidEmulator={() => handleOpenAndroidEmulator()}
+                    onOpenBrowser={
+                      previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
+                    }
+                    onOpenExistingBrowser={() => handleOpenBrowser(tabSession.id, false)}
+                    changesDiffStat={changesDiffStat}
+                    onForkLastAssistant={
+                      canForkSession(tabSession)
+                        ? (turnId, destination) =>
+                            handleForkDestination(tabSession, turnId, destination)
+                        : undefined
+                    }
+                    forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                    forkingAssistantMessageId={pendingForks[tabSession.id]?.turnId}
+                    onNavigateSession={handleNavigateSession}
+                    onConversationPrepared={
+                      pendingForkSourceId
+                        ? () => handleForkedConversationPrepared(pendingForkSourceId, tabSession.id)
+                        : undefined
+                    }
+                    onConversationPrepareError={
+                      pendingForkSourceId
+                        ? () =>
+                            handleForkedConversationPrepareError(pendingForkSourceId, tabSession.id)
+                        : undefined
+                    }
+                  />
                 </div>
               );
             })}
-        </div>
-
-        {/* Mobile diff sheet */}
-        <SessionMobileDiffDrawer
-          open={mobileDiffState !== null}
-          onOpenChange={(open) => !open && handleCloseMobileDiff()}
-          view={mobileDiffState?.view}
-          onBackToFiles={mobileDiffState?.mode === 'base' ? handleBackToMobileChanges : undefined}
-          changes={{
-            ready: sessionDiffReady,
-            synced: sessionDiffSynced,
-            unavailableMessage: sessionDiffUnavailableMessage,
-            changeEntries,
-            changeFilePaths,
-            onOpenChangesDiff: handleSelectMobileChange,
-          }}
-        >
-          {mobileDiffState && (
-            <SessionConversationDiffPanel
-              active={mobileDiffState.view === undefined || mobileDiffState.view === 'diff'}
-              sessionId={activeSession.id}
-              turnId={mobileDiffState.turnId}
-              filePaths={mobileDiffState.filePaths}
-              focusFilePath={mobileDiffState.focusFilePath}
-              focusComment={mobileDiffState.focusComment}
-              focusRequestSeq={mobileDiffState.focusRequestSeq}
-              mode={mobileDiffState.mode ?? 'conversation'}
-              allChangesScope={effectiveAllChangesDiffScope}
-              allChangesScopeSupported={allChangesScopeSupported}
-              onAllChangesScopeChange={setAllChangesDiffScope}
-              refreshToken={
-                (mobileDiffState.mode ?? 'conversation') === 'base'
-                  ? allChangesRefreshToken
-                  : undefined
-              }
-              fileDiffs={
-                (mobileDiffState.mode ?? 'conversation') === 'base'
-                  ? []
-                  : resolveTurnFileDiffs(mobileDiffState.turnId)
-              }
-              fileDiffsPending={!sessionDiffReady}
-              session={activeSession}
-              workspaceSession={workspaceOwnerSession}
-              onSendToChat={handleAddCommentReferenceToActiveChatInput}
-              commentReferenceKeys={activeCommentReferenceKeys}
-              fileProvider={
-                (mobileDiffState.mode ?? 'conversation') === 'base' ||
-                canOpenHistoricalDiffs ||
-                activeSessionFileProviderRequested
-                  ? activeSessionFileProvider
-                  : null
-              }
-              fileProviderPending={
-                (mobileDiffState.mode ?? 'conversation') === 'base' ||
-                canOpenHistoricalDiffs ||
-                activeSessionFileProviderRequested
-                  ? activeSessionFileProviderPending
-                  : false
-              }
-              onOpenFile={handleOpenFileFromDiff}
-              className={stylex.props(detailStyles.rootFill).className}
-            />
-          )}
-        </SessionMobileDiffDrawer>
-        {viewerTabs
-          .filter((tab): tab is Extract<ViewerTab, { type: 'file' }> => tab.type === 'file')
-          .map((tab) => {
-            const open = mobileFileViewerOpen && mobileFileViewerTabId === tab.id;
-            return (
-              <MobileFileViewerDrawer
-                key={tab.id}
-                open={open}
-                onOpenChange={(nextOpen) => {
-                  if (mobileFileViewerTabId === tab.id) {
-                    setMobileFileViewerOpen(nextOpen);
+            {draftTabs.map((draft) => {
+              const isActive = !hasActiveViewerTab && draft.id === activeTabSessionId;
+              return (
+                <div
+                  key={draft.id}
+                  className={
+                    stylex.props(isActive ? detailStyles.rootFill : detailStyles.hiddenFill)
+                      .className
                   }
-                }}
-                filePath={tab.filePath}
-                onCopyPath={() =>
-                  handleCopyText(
-                    tab.filePath,
-                    t('sessions.fileViewer.pathCopied', 'File path copied')
-                  )
-                }
-                onCopyMarkdown={
-                  isSessionMarkdownPath(tab.filePath)
-                    ? () => {
-                        setViewerTabSaveStates((prev) => {
-                          const previous = prev[tab.id] ?? EMPTY_VIEWER_TAB_SAVE_STATE;
-                          return {
-                            ...prev,
-                            [tab.id]: {
-                              ...previous,
-                              copyMarkdownRequestSeq: previous.copyMarkdownRequestSeq + 1,
-                            },
-                          };
-                        });
-                      }
+                  aria-hidden={!isActive}
+                >
+                  <DraftSessionChatInterface
+                    ref={(el) => setChatTabRef(draft.id, el)}
+                    draft={draft}
+                    parentSession={activeSession}
+                    isRepoPublic={activeSessionLinkedRepo?.isPublic}
+                    isRepoLinked={activeSessionIsRepoLinked}
+                    commandsEnabled={isActive}
+                    onDraftChange={handleDraftChange}
+                    onSendDraft={handleSendDraft}
+                    onCommentReferencesChange={getCommentReferencesChangeHandler(draft.id)}
+                  />
+                </div>
+              );
+            })}
+            {!hasActiveViewerTab ? pendingChildTabSurface : null}
+            {/* Viewer content — shown when a viewer tab is active (mobile). Solid
+              top padding (not scroll-under) so viewer toolbars clear the
+              floating frosted header. */}
+            {viewerTabs
+              .filter((tab) => tab.type !== 'file')
+              .map((tab) => {
+                const isActive = tab.id === effectiveActiveViewerTabId;
+                return (
+                  <div
+                    key={tab.id}
+                    {...stylex.props(
+                      isActive ? detailStyles.rootFill : detailStyles.hiddenFill,
+                      detailStyles.mobileViewerInset
+                    )}
+                    aria-hidden={!isActive}
+                  >
+                    {renderViewerTabContent(
+                      tab,
+                      stylex.props(detailStyles.rootFill).className,
+                      isActive
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+
+          {/* Mobile diff sheet */}
+          <SessionMobileDiffDrawer
+            open={mobileDiffState !== null}
+            onOpenChange={(open) => !open && handleCloseMobileDiff()}
+            view={mobileDiffState?.view}
+            onBackToFiles={mobileDiffState?.mode === 'base' ? handleBackToMobileChanges : undefined}
+            changes={{
+              ready: changesReady,
+              synced: changesSynced,
+              unavailableMessage: changesUnavailableMessage,
+              changeEntries,
+              changeFilePaths,
+              onOpenChangesDiff: handleSelectMobileChange,
+            }}
+          >
+            {mobileDiffState && (
+              <SessionConversationDiffPanel
+                active={mobileDiffState.view === undefined || mobileDiffState.view === 'diff'}
+                sessionId={activeSession.id}
+                turnId={mobileDiffState.turnId}
+                filePaths={mobileDiffState.filePaths}
+                focusFilePath={mobileDiffState.focusFilePath}
+                focusComment={mobileDiffState.focusComment}
+                focusRequestSeq={mobileDiffState.focusRequestSeq}
+                mode={mobileDiffState.mode ?? 'conversation'}
+                allChangesScopeSupported={allChangesScopeSupported}
+                refreshToken={
+                  (mobileDiffState.mode ?? 'conversation') === 'base'
+                    ? allChangesRefreshToken
                     : undefined
                 }
-              >
-                {renderViewerTabContent(tab, stylex.props(detailStyles.rootFill).className, open)}
-              </MobileFileViewerDrawer>
-            );
-          })}
-        {/* Mobile Files full-screen drawer — the counterpart of the desktop
+                fileDiffs={
+                  (mobileDiffState.mode ?? 'conversation') === 'base'
+                    ? []
+                    : resolveTurnFileDiffs(mobileDiffState.turnId)
+                }
+                fileDiffsPending={!sessionDiffReady}
+                session={activeSession}
+                workspaceSession={workspaceOwnerSession}
+                onSendToChat={handleAddCommentReferenceToActiveChatInput}
+                commentReferenceKeys={activeCommentReferenceKeys}
+                fileProvider={
+                  (mobileDiffState.mode ?? 'conversation') === 'base' ||
+                  canOpenHistoricalDiffs ||
+                  activeSessionFileProviderRequested
+                    ? activeSessionFileProvider
+                    : null
+                }
+                fileProviderPending={
+                  (mobileDiffState.mode ?? 'conversation') === 'base' ||
+                  canOpenHistoricalDiffs ||
+                  activeSessionFileProviderRequested
+                    ? activeSessionFileProviderPending
+                    : false
+                }
+                onOpenFile={handleOpenFileFromDiff}
+                className={stylex.props(detailStyles.rootFill).className}
+              />
+            )}
+          </SessionMobileDiffDrawer>
+          {viewerTabs
+            .filter((tab): tab is Extract<ViewerTab, { type: 'file' }> => tab.type === 'file')
+            .map((tab) => {
+              const open = mobileFileViewerOpen && mobileFileViewerTabId === tab.id;
+              return (
+                <MobileFileViewerDrawer
+                  key={tab.id}
+                  open={open}
+                  onOpenChange={(nextOpen) => {
+                    if (mobileFileViewerTabId === tab.id) {
+                      setMobileFileViewerOpen(nextOpen);
+                    }
+                  }}
+                  filePath={tab.filePath}
+                  onCopyPath={() =>
+                    handleCopyText(
+                      tab.filePath,
+                      t('sessions.fileViewer.pathCopied', 'File path copied')
+                    )
+                  }
+                  onCopyMarkdown={
+                    isSessionMarkdownPath(tab.filePath)
+                      ? () => {
+                          setViewerTabSaveStates((prev) => {
+                            const previous = prev[tab.id] ?? EMPTY_VIEWER_TAB_SAVE_STATE;
+                            return {
+                              ...prev,
+                              [tab.id]: {
+                                ...previous,
+                                copyMarkdownRequestSeq: previous.copyMarkdownRequestSeq + 1,
+                              },
+                            };
+                          });
+                        }
+                      : undefined
+                  }
+                >
+                  {renderViewerTabContent(tab, stylex.props(detailStyles.rootFill).className, open)}
+                </MobileFileViewerDrawer>
+              );
+            })}
+          {/* Mobile Files full-screen drawer — the counterpart of the desktop
            Files side panel, which the mobile branch never renders. Opened from
            the tab sheet's Files viewer entry.
 
@@ -6722,115 +6927,124 @@ const SessionDetail = ({
            delegate) rather than the browser's built-in preview, so a file
            reached from the tree lands in the same viewer tab — with save, LSP
            and tab persistence — as one tapped in the conversation. */}
-        <Drawer
-          direction="right"
-          repositionInputs={isNativeAppShell()}
-          open={mobileFilesBrowserOpen}
-          onOpenChange={setMobileFilesBrowserOpen}
-        >
-          <DrawerContent
-            nativeKeyboardInset
-            className="w-full! max-w-none! inset-0 border-0 border-l-0! rounded-none"
-            data-sidebar-swipe-open-disabled
+          <Drawer
+            direction="right"
+            repositionInputs={isNativeAppShell()}
+            open={mobileFilesBrowserOpen}
+            onOpenChange={setMobileFilesBrowserOpen}
           >
-            <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-              {t('sessions.detailTabs.files', 'Files')}
-            </DrawerTitle>
-            <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-              <div {...stylex.props(detailStyles.columnFill)}>
-                <header {...stylex.props(detailStyles.mobileDrawerHeader)}>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    icon
-                    className={getSessionDetailTouchIconButtonClassName('-ml-1')}
-                    /* Same order as the edge swipe: pop a directory level
-                       first, close the drawer only at the root. */
-                    onClick={() => {
-                      if (mobileFilesBrowserRef.current?.canGoBack()) {
-                        mobileFilesBrowserRef.current.goBack();
-                        return;
-                      }
-                      setMobileFilesBrowserOpen(false);
-                    }}
-                    aria-label={t('common.back', 'Back')}
-                  >
-                    <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                  </Button>
-                  <span {...stylex.props(detailStyles.mobileTitle)}>
-                    {t('sessions.detailTabs.files', 'Files')}
-                  </span>
-                </header>
-                <div {...stylex.props(detailStyles.relativeFill)}>
-                  <MobileProjectFileBrowser
-                    ref={mobileFilesBrowserRef}
-                    provider={activeSessionFileProvider}
-                    pending={activeSessionFileProviderPending}
-                    message={activeSessionFileProviderMessage}
-                    onOpenFile={(filePath) => {
-                      setMobileFilesBrowserOpen(false);
-                      handleOpenIndexedFile(filePath);
-                    }}
-                    /* No bottom tab bar over this drawer — only the safe area
-                       needs clearing. */
-                    bottomTabBarVisible={false}
-                  />
-                </div>
-              </div>
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-        {/* Mobile PR full-screen drawer. Edge-only interactive back: Vaul drives
-           the drag but only from the left-edge zone (the body is wrapped in
-           `data-vaul-no-drag`), so PR diffs scroll horizontally without dragging
-           the drawer toward dismissal. The zone clears the fixed header so the
-           back button stays tappable. See mobile-workspace-stack.tsx. */}
-        {/* Keyboard handling is owned by ui/drawer.tsx: a native keyboard
-           inset on iOS and the live viewport inset on other shells. Mobile web
-           uses browser resizing; see mobile-workspace-stack.tsx. */}
-        <Drawer
-          direction="right"
-          repositionInputs={isNativeAppShell()}
-          open={Boolean(urlPrNumber && latestPr && repoFullName && urlPrNumber === latestPrNumber)}
-          onOpenChange={(open) => {
-            if (!open) handleClosePrTab();
-          }}
-        >
-          <DrawerContent
-            nativeKeyboardInset
-            className="w-full! max-w-none! inset-0 border-0 border-l-0! rounded-none"
-            data-sidebar-swipe-open-disabled
-          >
-            <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-              {t('sessions.detailTabs.pullRequest', 'Pull Request')}
-            </DrawerTitle>
-            <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-              {latestPr && repoFullName && urlPrNumber === latestPrNumber && latestPrNumber && (
-                <PrTabContainer
-                  sessionId={prSessionId}
-                  actionSessionId={activeSessionTabId}
-                  repoFullName={latestPrRepoFullName}
-                  prNumber={latestPrNumber}
-                  headCommitSha={getSessionPullRequestLegacyFields(latestPr).headCommitSha}
-                  className={stylex.props(detailStyles.rootFill).className}
-                  leadingSlot={
+            <DrawerContent
+              nativeKeyboardInset
+              width="full"
+              xstyle={detailStyles.fullDrawer}
+              data-sidebar-swipe-open-disabled
+            >
+              <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
+                {t('sessions.detailTabs.files', 'Files')}
+              </DrawerTitle>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                <div {...stylex.props(detailStyles.columnFill)}>
+                  <header {...stylex.props(detailStyles.mobileDrawerHeader)}>
                     <Button
                       type="button"
                       variant="ghost"
                       icon
-                      className={getSessionDetailTouchIconButtonClassName('-ml-1')}
-                      onClick={handleClosePrTab}
+                      width="calc(var(--spacing) * 11)"
+                      height="calc(var(--spacing) * 11)"
+                      xstyle={detailStyles.touchBackButton}
+                      /* Same order as the edge swipe: pop a directory level
+                       first, close the drawer only at the root. */
+                      onClick={() => {
+                        if (mobileFilesBrowserRef.current?.canGoBack()) {
+                          mobileFilesBrowserRef.current.goBack();
+                          return;
+                        }
+                        setMobileFilesBrowserOpen(false);
+                      }}
                       aria-label={t('common.back', 'Back')}
                     >
                       <ArrowLeft {...stylex.props(detailStyles.icon16)} />
                     </Button>
-                  }
-                />
-              )}
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-        {/* Mobile Browser full-screen drawer — same stack as session ↔ PR:
+                    <span {...stylex.props(detailStyles.mobileTitle)}>
+                      {t('sessions.detailTabs.files', 'Files')}
+                    </span>
+                  </header>
+                  <div {...stylex.props(detailStyles.relativeFill)}>
+                    <MobileProjectFileBrowser
+                      ref={mobileFilesBrowserRef}
+                      provider={activeSessionFileProvider}
+                      pending={activeSessionFileProviderPending}
+                      message={activeSessionFileProviderMessage}
+                      onOpenFile={(filePath) => {
+                        setMobileFilesBrowserOpen(false);
+                        handleOpenIndexedFile(filePath);
+                      }}
+                      /* No bottom tab bar over this drawer — only the safe area
+                       needs clearing. */
+                      bottomTabBarVisible={false}
+                    />
+                  </div>
+                </div>
+              </VaulDrawerBody>
+            </DrawerContent>
+          </Drawer>
+          {/* Mobile PR full-screen drawer. Edge-only interactive back: Vaul drives
+           the drag but only from the left-edge zone (the body is wrapped in
+           `data-vaul-no-drag`), so PR diffs scroll horizontally without dragging
+           the drawer toward dismissal. The zone clears the fixed header so the
+           back button stays tappable. See mobile-workspace-stack.tsx. */}
+          {/* Keyboard handling is owned by ui/drawer.tsx: a native keyboard
+           inset on iOS and the live viewport inset on other shells. Mobile web
+           uses browser resizing; see mobile-workspace-stack.tsx. */}
+          <Drawer
+            direction="right"
+            repositionInputs={isNativeAppShell()}
+            open={Boolean(
+              urlPrNumber && activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)
+            )}
+            onOpenChange={(open) => {
+              if (!open) handleClosePrTab();
+            }}
+          >
+            <DrawerContent
+              nativeKeyboardInset
+              width="full"
+              xstyle={detailStyles.fullDrawer}
+              data-sidebar-swipe-open-disabled
+            >
+              <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
+                {t('sessions.detailTabs.pullRequest', 'Pull Request')}
+              </DrawerTitle>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                {activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) && (
+                  <PrTabContainer
+                    key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
+                    sessionId={activePrTab.isAssociated ? prSessionId : undefined}
+                    actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
+                    repoFullName={activePrTab.repoFullName}
+                    prNumber={activePrTab.prNumber}
+                    headCommitSha={activePrTab.headCommitSha}
+                    className={stylex.props(detailStyles.rootFill).className}
+                    leadingSlot={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        icon
+                        width="calc(var(--spacing) * 11)"
+                        height="calc(var(--spacing) * 11)"
+                        xstyle={detailStyles.touchBackButton}
+                        onClick={handleClosePrTab}
+                        aria-label={t('common.back', 'Back')}
+                      >
+                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                      </Button>
+                    }
+                  />
+                )}
+              </VaulDrawerBody>
+            </DrawerContent>
+          </Drawer>
+          {/* Mobile Browser full-screen drawer — same stack as session ↔ PR:
            right-sliding Vaul surface over the conversation, edge-swipe / back
            to reveal the layer beneath. Do NOT portal a sibling `fixed z-50`
            panel to `document.body`: the session itself is already a Vaul
@@ -6838,194 +7052,210 @@ const SessionDetail = ({
            conversation (invisible until the session drawer closes and flashes
            a few frames). Managed preview iframes survive remount via
            `managed-preview-frame-cache.ts`. */}
-        {/* Keyboard handling is owned by ui/drawer.tsx: a native keyboard
+          {/* Keyboard handling is owned by ui/drawer.tsx: a native keyboard
            inset on iOS and the live viewport inset on other shells. Mobile web
            uses browser resizing; see mobile-workspace-stack.tsx. */}
-        <Drawer
-          direction="right"
-          repositionInputs={isNativeAppShell()}
-          open={Boolean(previewAllowed && urlBrowser && activeBrowserSession)}
-          onOpenChange={(open) => {
-            if (!open) handleCloseBrowserTab();
-          }}
-        >
-          <DrawerContent
-            nativeKeyboardInset
-            className="w-full! max-w-none! inset-0 border-0 border-l-0! rounded-none"
-            data-sidebar-swipe-open-disabled
+          <Drawer
+            direction="right"
+            repositionInputs={isNativeAppShell()}
+            open={Boolean(previewAllowed && urlBrowser && activeBrowserSession)}
+            onOpenChange={(open) => {
+              if (!open) handleCloseBrowserTab();
+            }}
           >
-            <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-              {t('sessions.browser.title', 'Browser')}
-            </DrawerTitle>
-            <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-              {activeBrowserSession && (
-                <SessionBrowserPanel
-                  session={activeBrowserSession}
-                  active={Boolean(urlBrowser)}
-                  className={stylex.props(detailStyles.rootFill).className}
-                  candidateNavigationRequestId={
-                    browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id
-                      ? browserCandidateNavigationRequest.id
-                      : 0
-                  }
-                  onCandidateNavigationRequestHandled={
-                    handleBrowserCandidateNavigationRequestHandled
-                  }
-                  visualAnnotationReferenceKeys={
-                    visualAnnotationReferenceKeysBySession[activeBrowserSession.id] ??
-                    EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
-                  }
-                  onAddVisualAnnotationToChat={(reference) =>
-                    handleAddPreviewAnnotationToChat(activeBrowserSession.id, reference)
-                  }
-                  onToggleVisualAnnotationInChat={(reference) =>
-                    handleTogglePreviewAnnotationInChat(activeBrowserSession.id, reference)
-                  }
-                  leadingSlot={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      icon
-                      className={getSessionDetailTouchIconButtonClassName('-ml-1')}
-                      onClick={handleCloseBrowserTab}
-                      aria-label={t('common.back', 'Back')}
-                    >
-                      <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                    </Button>
-                  }
-                />
-              )}
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-        {/* Mobile iOS Simulator drill: the same right-sliding layer as Browser,
+            <DrawerContent
+              nativeKeyboardInset
+              width="full"
+              xstyle={detailStyles.fullDrawer}
+              data-sidebar-swipe-open-disabled
+            >
+              <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
+                {t('sessions.browser.title', 'Browser')}
+              </DrawerTitle>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                {activeBrowserSession && (
+                  <SessionBrowserPanel
+                    session={activeBrowserSession}
+                    active={Boolean(urlBrowser)}
+                    className={stylex.props(detailStyles.rootFill).className}
+                    candidateNavigationRequestId={
+                      browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id
+                        ? browserCandidateNavigationRequest.id
+                        : 0
+                    }
+                    onCandidateNavigationRequestHandled={
+                      handleBrowserCandidateNavigationRequestHandled
+                    }
+                    visualAnnotationReferenceKeys={
+                      visualAnnotationReferenceKeysBySession[activeBrowserSession.id] ??
+                      EMPTY_VISUAL_ANNOTATION_REFERENCE_KEYS
+                    }
+                    onAddVisualAnnotationToChat={(reference) =>
+                      handleAddPreviewAnnotationToChat(activeBrowserSession.id, reference)
+                    }
+                    onToggleVisualAnnotationInChat={(reference) =>
+                      handleTogglePreviewAnnotationInChat(activeBrowserSession.id, reference)
+                    }
+                    leadingSlot={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        icon
+                        width="calc(var(--spacing) * 11)"
+                        height="calc(var(--spacing) * 11)"
+                        xstyle={detailStyles.touchBackButton}
+                        onClick={handleCloseBrowserTab}
+                        aria-label={t('common.back', 'Back')}
+                      >
+                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                      </Button>
+                    }
+                  />
+                )}
+              </VaulDrawerBody>
+            </DrawerContent>
+          </Drawer>
+          {/* Mobile iOS Simulator drill: the same right-sliding layer as Browser,
            with its own `?simulator=1` state. */}
-        <Drawer
-          direction="right"
-          repositionInputs={isNativeAppShell()}
-          open={Boolean(urlSimulator && activeIosSimulatorSession)}
-          onOpenChange={(open) => {
-            if (!open) handleCloseIosSimulator();
-          }}
-        >
-          <DrawerContent
-            nativeKeyboardInset
-            className="w-full! max-w-none! inset-0 border-0 border-l-0! rounded-none"
-            data-sidebar-swipe-open-disabled
+          <Drawer
+            direction="right"
+            repositionInputs={isNativeAppShell()}
+            open={Boolean(urlSimulator && activeIosSimulatorSession)}
+            onOpenChange={(open) => {
+              if (!open) handleCloseIosSimulator();
+            }}
           >
-            <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-              {t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
-            </DrawerTitle>
-            <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-              {activeIosSimulatorSession && (
-                <SessionIosSimulatorPanel
-                  session={activeIosSimulatorSession}
-                  active={Boolean(urlSimulator)}
-                  controlsLayout="menu"
-                  onAttachScreenshot={(file) =>
-                    handleAttachSimulatorScreenshot(activeIosSimulatorSession.id, file)
-                  }
-                  leadingSlot={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      icon
-                      className={getSessionDetailTouchIconButtonClassName('-ml-1')}
-                      onClick={handleCloseIosSimulator}
-                      aria-label={t('common.back', 'Back')}
-                    >
-                      <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                    </Button>
-                  }
-                />
-              )}
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-        {/* Android owns its mobile drawer independently of iOS and Browser. */}
-        <Drawer
-          direction="right"
-          repositionInputs={isNativeAppShell()}
-          open={Boolean(androidEmulatorOpen && activeAndroidEmulatorSession)}
-          onOpenChange={(open) => {
-            if (!open) setAndroidEmulatorOpen(false);
-          }}
-        >
-          <DrawerContent
-            nativeKeyboardInset
-            className="w-full! max-w-none! inset-0 border-0 border-l-0! rounded-none"
-            data-sidebar-swipe-open-disabled
+            <DrawerContent
+              nativeKeyboardInset
+              width="full"
+              xstyle={detailStyles.fullDrawer}
+              data-sidebar-swipe-open-disabled
+            >
+              <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
+                {t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
+              </DrawerTitle>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                {activeIosSimulatorSession && (
+                  <SessionIosSimulatorPanel
+                    session={activeIosSimulatorSession}
+                    active={Boolean(urlSimulator)}
+                    controlsLayout="menu"
+                    onAttachScreenshot={(file) =>
+                      handleAttachSimulatorScreenshot(activeIosSimulatorSession.id, file)
+                    }
+                    leadingSlot={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        icon
+                        width="calc(var(--spacing) * 11)"
+                        height="calc(var(--spacing) * 11)"
+                        xstyle={detailStyles.touchBackButton}
+                        onClick={handleCloseIosSimulator}
+                        aria-label={t('common.back', 'Back')}
+                      >
+                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                      </Button>
+                    }
+                  />
+                )}
+              </VaulDrawerBody>
+            </DrawerContent>
+          </Drawer>
+          {/* Android owns its mobile drawer independently of iOS and Browser. */}
+          <Drawer
+            direction="right"
+            repositionInputs={isNativeAppShell()}
+            open={Boolean(androidEmulatorOpen && activeAndroidEmulatorSession)}
+            onOpenChange={(open) => {
+              if (!open) setAndroidEmulatorOpen(false);
+            }}
           >
-            <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-              {t('sessions.detailTabs.androidEmulator', 'Android Emulator')}
-            </DrawerTitle>
-            <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-              {activeAndroidEmulatorSession && (
-                <SessionDevicePreviewPanel
-                  platform="android"
-                  session={activeAndroidEmulatorSession}
-                  active={Boolean(androidEmulatorOpen)}
-                  controlsLayout="menu"
-                  onAttachScreenshot={(file) =>
-                    handleAttachSimulatorScreenshot(activeAndroidEmulatorSession.id, file)
-                  }
-                  leadingSlot={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      icon
-                      className={getSessionDetailTouchIconButtonClassName('-ml-1')}
-                      onClick={() => setAndroidEmulatorOpen(false)}
-                      aria-label={t('common.back', 'Back')}
-                    >
-                      <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                    </Button>
-                  }
-                />
-              )}
-            </VaulDrawerBody>
-          </DrawerContent>
-        </Drawer>
-        {fileQuickOpenDialog}
-        {deleteConfirmDialog}
-        {dirtyForkDialog}
-        {worktreeForkObservers}
-        <SessionShareDialog
-          open={showSessionSharing && pendingSessionShare != null}
-          sessionTitle={
-            pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
-          }
-          state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-          isSharing={isSharingSession}
-          onOpenChange={(open) => {
-            if (!open && !isSharingSession) setPendingSessionShare(null);
-          }}
-          onConfirm={() => {
-            void handleConfirmSessionShare();
-          }}
-        />
-        <RenameSessionDialog
-          target={renameDialogTarget}
-          onClose={() => setRenameDialogTarget(null)}
-        />
-        <ChatShareImageDialog
-          open={shareImageTarget != null}
-          onOpenChange={(open) => {
-            if (!open) setShareImageTarget(null);
-          }}
-          onCompleted={handleShareImageCompleted}
-          session={shareImageTarget?.session ?? null}
-          sourceRuntime={shareImageTarget?.runtime ?? null}
-          messages={shareImageTarget?.messages ?? []}
-          agentName={shareImageTarget?.agentName}
-        />
-      </div>
+            <DrawerContent
+              nativeKeyboardInset
+              width="full"
+              xstyle={detailStyles.fullDrawer}
+              data-sidebar-swipe-open-disabled
+            >
+              <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
+                {t('sessions.detailTabs.androidEmulator', 'Android Emulator')}
+              </DrawerTitle>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                {activeAndroidEmulatorSession && (
+                  <SessionDevicePreviewPanel
+                    platform="android"
+                    session={activeAndroidEmulatorSession}
+                    active={Boolean(androidEmulatorOpen)}
+                    controlsLayout="menu"
+                    onAttachScreenshot={(file) =>
+                      handleAttachSimulatorScreenshot(activeAndroidEmulatorSession.id, file)
+                    }
+                    leadingSlot={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        icon
+                        width="calc(var(--spacing) * 11)"
+                        height="calc(var(--spacing) * 11)"
+                        xstyle={detailStyles.touchBackButton}
+                        onClick={() => setAndroidEmulatorOpen(false)}
+                        aria-label={t('common.back', 'Back')}
+                      >
+                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                      </Button>
+                    }
+                  />
+                )}
+              </VaulDrawerBody>
+            </DrawerContent>
+          </Drawer>
+          {fileQuickOpenDialog}
+          {deleteConfirmDialog}
+          {dirtyForkDialog}
+          {worktreeForkObservers}
+          <SessionShareDialog
+            open={showSessionSharing && pendingSessionShare != null}
+            sessionTitle={
+              pendingSessionShare?.session.title?.trim() ||
+              t('sessions.untitled', 'Untitled session')
+            }
+            state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
+            isSharing={isSharingSession}
+            onOpenChange={(open) => {
+              if (!open && !isSharingSession) setPendingSessionShare(null);
+            }}
+            onConfirm={() => {
+              void handleConfirmSessionShare();
+            }}
+          />
+          <RenameSessionDialog
+            target={renameDialogTarget}
+            onClose={() => setRenameDialogTarget(null)}
+          />
+          <ChatShareImageDialog
+            open={shareImageTarget != null}
+            onOpenChange={(open) => {
+              if (!open) setShareImageTarget(null);
+            }}
+            onCompleted={handleShareImageCompleted}
+            session={shareImageTarget?.session ?? null}
+            sourceRuntime={shareImageTarget?.runtime ?? null}
+            messages={shareImageTarget?.messages ?? []}
+            agentName={shareImageTarget?.agentName}
+          />
+        </div>
+      </PrLinkProvider>
     );
   }
 
   // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
   const hasMacOSTitlebarInset =
     !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+
+  // Viewers and side chats render their own absolutely positioned surfaces on
+  // top; the fixed-panel body only shows when neither owns the panel.
+  const showFixedSidePanelBody =
+    effectiveActiveViewerTabId === null && effectiveActiveSideSessionId === null;
 
   const nonBrowserSidebarContent =
     activeSidebarTab === 'files' ? (
@@ -7042,23 +7272,24 @@ const SessionDetail = ({
         // its expanded folders per session so returning to Files restores them.
         viewStateKey={`session-files:${activeSession.id}`}
       />
-    ) : activeSidebarTab === 'pr' && latestPr && repoFullName && latestPrNumber ? (
+    ) : activeSidebarTab === 'pr' && activePrTab ? (
       <PrTabContainer
-        sessionId={prSessionId}
-        actionSessionId={activeSessionTabId}
-        repoFullName={latestPrRepoFullName}
-        prNumber={latestPrNumber}
-        headCommitSha={getSessionPullRequestLegacyFields(latestPr).headCommitSha}
+        key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
+        sessionId={activePrTab.isAssociated ? prSessionId : undefined}
+        actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
+        repoFullName={activePrTab.repoFullName}
+        prNumber={activePrTab.prNumber}
+        headCommitSha={activePrTab.headCommitSha}
         className={stylex.props(detailStyles.background).className}
         // The side panel stays mounted while collapsed, so GitHub polling has
         // to be paused explicitly — same signal SessionBrowserPanel takes.
-        visible={isSidebarVisible}
+        visible={showFixedSidePanelBody && isSidebarVisible}
       />
     ) : activeSidebarTab === 'changes' ? (
       <SessionChangesSidebar
-        ready={sessionDiffReady}
-        synced={sessionDiffSynced}
-        unavailableMessage={sessionDiffUnavailableMessage}
+        ready={changesReady}
+        synced={changesSynced}
+        unavailableMessage={changesUnavailableMessage}
         changeEntries={changeEntries}
         changeFilePaths={changeFilePaths}
         onOpenChangesDiff={handleOpenChangesDiff}
@@ -7087,9 +7318,10 @@ const SessionDetail = ({
       placement === 'hidden' && detailStyles.invisibleFill
     ).className;
 
-  // Keep the browser mounted while another sidebar tab is selected. Managed
-  // pages retain DOM state and Electron's native view is only hidden, so tab
-  // switching behaves like a browser rather than rebuilding the page.
+  // Keep the browser and device previews mounted while another sidebar tab,
+  // file viewer, or side chat is selected. Managed pages and device streams
+  // stay alive in memory and Electron's native view is only hidden, so tab
+  // switching never reconnects an active preview.
   const sidebarContent = (
     <div
       {...stylex.props(detailStyles.sidebarContentRoot)}
@@ -7115,7 +7347,7 @@ const SessionDetail = ({
         >
           <SessionBrowserPanel
             session={activeBrowserSession}
-            active={activeSidebarTab === 'browser' && isSidebarVisible}
+            active={showFixedSidePanelBody && activeSidebarTab === 'browser' && isSidebarVisible}
             candidateNavigationRequestId={
               browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id
                 ? browserCandidateNavigationRequest.id
@@ -7142,7 +7374,9 @@ const SessionDetail = ({
         >
           <SessionIosSimulatorPanel
             session={activeIosSimulatorSession}
-            active={iosSimulatorPlacement !== 'hidden' && isSidebarVisible}
+            active={
+              showFixedSidePanelBody && iosSimulatorPlacement !== 'hidden' && isSidebarVisible
+            }
             onAttachScreenshot={(file) =>
               handleAttachSimulatorScreenshot(activeIosSimulatorSession.id, file)
             }
@@ -7157,41 +7391,30 @@ const SessionDetail = ({
           <SessionDevicePreviewPanel
             platform="android"
             session={activeAndroidEmulatorSession}
-            active={androidEmulatorPlacement !== 'hidden' && isSidebarVisible}
+            active={
+              showFixedSidePanelBody && androidEmulatorPlacement !== 'hidden' && isSidebarVisible
+            }
             onAttachScreenshot={(file) =>
               handleAttachSimulatorScreenshot(activeAndroidEmulatorSession.id, file)
             }
           />
         </div>
       ) : null}
-      {activeSidebarTab !== 'browser' &&
+      {showFixedSidePanelBody &&
+      activeSidebarTab !== 'browser' &&
       activeSidebarTab !== 'ios-simulator' &&
       activeSidebarTab !== 'android-emulator' ? (
         <div {...stylex.props(detailStyles.absoluteFill)}>{nonBrowserSidebarContent}</div>
       ) : null}
     </div>
   );
-
-  // Viewers and side chats render their own absolutely positioned surfaces on
-  // top; the fixed-panel body only shows when neither owns the panel.
-  const showFixedSidePanelBody =
-    effectiveActiveViewerTabId === null && effectiveActiveSideSessionId === null;
   const defaultSizes = showFixedSidePanelBody
     ? { main: 75, sidebar: 25 }
     : { main: 60, sidebar: 40 };
 
+  // The hidden sidebar's own header controls: Toggle, Back and Forward.
   const leftSidebarExpandButton = isLeftSidebarHidden ? (
-    <Button
-      type="button"
-      variant="ghost"
-      size="small"
-      icon
-      onClick={() => showNavigationSidebar()}
-      aria-label={t('sessions.leftSidebar.show', 'Show navigation sidebar')}
-      className={stylex.props(detailStyles.shrink).className}
-    >
-      <CuidaSidebarExpandOutline {...stylex.props(detailStyles.icon16)} aria-hidden="true" />
-    </Button>
+    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
   ) : null;
 
   const desktopHeaderToolbar = <div ref={setDesktopToolbarContainer} />;
@@ -7265,6 +7488,7 @@ const SessionDetail = ({
       onFileDiffClick: handleOpenFileDiffForChat,
       onFilePathClick: handleOpenFile,
       onOpenHtmlFile: handleOpenHtmlFile,
+      onOpenFileAttachment: handleOpenFileAttachment,
       onOpenIosSimulator: () => handleOpenIosSimulator(),
       onOpenAndroidEmulator: () => handleOpenAndroidEmulator(),
       onOpenBrowser: previewAllowed ? () => handleOpenBrowser(chatSession.id, true) : undefined,
@@ -7364,6 +7588,8 @@ const SessionDetail = ({
               ref={(el) => setChatTabRef(draft.id, el)}
               draft={draft}
               parentSession={activeSession}
+              isRepoPublic={activeSessionLinkedRepo?.isPublic}
+              isRepoLinked={activeSessionIsRepoLinked}
               commandsEnabled={isActive}
               onDraftChange={handleDraftChange}
               onSendDraft={handleSendDraft}
@@ -7384,6 +7610,7 @@ const SessionDetail = ({
         className={
           stylex.props(isActive ? detailStyles.rootFill : detailStyles.hiddenFill).className
         }
+        inert={!isActive || !isSidebarVisible}
         aria-hidden={!isActive || !isSidebarVisible}
       >
         {renderViewerTabContent(
@@ -7469,7 +7696,20 @@ const SessionDetail = ({
         )}
       />
       <div {...stylex.props(detailStyles.sidebarBody)}>
-        {showFixedSidePanelBody && activeSidebarTab !== null ? sidebarContent : null}
+        {openedSidebarTabs.length > 0 ? (
+          <div
+            className={
+              stylex.props(
+                detailStyles.absoluteFill,
+                (!showFixedSidePanelBody || activeSidebarTab === null) && detailStyles.invisibleFill
+              ).className
+            }
+            inert={!showFixedSidePanelBody || activeSidebarTab === null}
+            aria-hidden={!showFixedSidePanelBody || activeSidebarTab === null}
+          >
+            {sidebarContent}
+          </div>
+        ) : null}
         {showFixedSidePanelBody && activeSidebarTab === null && sidePanelTabs.length === 0 ? (
           <SessionSidePanelEmptyState
             panels={sidePanelOptions}
@@ -7493,64 +7733,66 @@ const SessionDetail = ({
   };
 
   return (
-    <div
-      ref={desktopActionRootRef}
-      className={stylex.props(detailStyles.rootFill).className}
-      onPointerDownCapture={(event) =>
-        handleDesktopTabRegionInteraction(event.target, event.currentTarget)
-      }
-      onFocusCapture={(event) =>
-        handleDesktopTabRegionInteraction(event.target, event.currentTarget)
-      }
-    >
-      <DesktopSessionDetailLayout
-        defaultSizes={defaultSizes}
-        topBar={tabBar}
-        chatSurfaces={desktopChatSurfaces}
-        terminalDock={<TerminalDockHost />}
-        secondaryPanel={desktopSecondaryPanel}
-        sidebarOpen={isSidebarVisible}
-        onSidebarCollapse={handleToggleSidebar}
-        deleteConfirmDialog={deleteConfirmDialog}
-        sidebarMinWidthRequest={sidebarWidthRequest}
-        sidebarRestoreSeq={sidebarRestoreSeq}
-      />
-      {/* These dialogs live at the desktop root too (the mobile branch renders its own
+    <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
+      <div
+        ref={desktopActionRootRef}
+        className={stylex.props(detailStyles.rootFill).className}
+        onPointerDownCapture={(event) =>
+          handleDesktopTabRegionInteraction(event.target, event.currentTarget)
+        }
+        onFocusCapture={(event) =>
+          handleDesktopTabRegionInteraction(event.target, event.currentTarget)
+        }
+      >
+        <DesktopSessionDetailLayout
+          defaultSizes={defaultSizes}
+          topBar={tabBar}
+          chatSurfaces={desktopChatSurfaces}
+          terminalDock={<TerminalDockHost />}
+          secondaryPanel={desktopSecondaryPanel}
+          sidebarOpen={isSidebarVisible}
+          onSidebarCollapse={handleToggleSidebar}
+          deleteConfirmDialog={deleteConfirmDialog}
+          sidebarMinWidthRequest={sidebarWidthRequest}
+          sidebarRestoreSeq={sidebarRestoreSeq}
+        />
+        {/* These dialogs live at the desktop root too (the mobile branch renders its own
           copies) so keyboard shortcuts such as `session.renameCurrent` have a mounted
           target on desktop. They portal out, so tree position
           doesn't matter. */}
-      {dirtyForkDialog}
-      {worktreeForkObservers}
-      <SessionShareDialog
-        open={showSessionSharing && pendingSessionShare != null}
-        sessionTitle={
-          pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
-        }
-        state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-        isSharing={isSharingSession}
-        onOpenChange={(open) => {
-          if (!open && !isSharingSession) setPendingSessionShare(null);
-        }}
-        onConfirm={() => {
-          void handleConfirmSessionShare();
-        }}
-      />
-      <RenameSessionDialog
-        target={renameDialogTarget}
-        onClose={() => setRenameDialogTarget(null)}
-      />
-      <ChatShareImageDialog
-        open={shareImageTarget != null}
-        onOpenChange={(open) => {
-          if (!open) setShareImageTarget(null);
-        }}
-        onCompleted={handleShareImageCompleted}
-        session={shareImageTarget?.session ?? null}
-        sourceRuntime={shareImageTarget?.runtime ?? null}
-        messages={shareImageTarget?.messages ?? []}
-        agentName={shareImageTarget?.agentName}
-      />
-    </div>
+        {dirtyForkDialog}
+        {worktreeForkObservers}
+        <SessionShareDialog
+          open={showSessionSharing && pendingSessionShare != null}
+          sessionTitle={
+            pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
+          }
+          state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
+          isSharing={isSharingSession}
+          onOpenChange={(open) => {
+            if (!open && !isSharingSession) setPendingSessionShare(null);
+          }}
+          onConfirm={() => {
+            void handleConfirmSessionShare();
+          }}
+        />
+        <RenameSessionDialog
+          target={renameDialogTarget}
+          onClose={() => setRenameDialogTarget(null)}
+        />
+        <ChatShareImageDialog
+          open={shareImageTarget != null}
+          onOpenChange={(open) => {
+            if (!open) setShareImageTarget(null);
+          }}
+          onCompleted={handleShareImageCompleted}
+          session={shareImageTarget?.session ?? null}
+          sourceRuntime={shareImageTarget?.runtime ?? null}
+          messages={shareImageTarget?.messages ?? []}
+          agentName={shareImageTarget?.agentName}
+        />
+      </div>
+    </PrLinkProvider>
   );
 };
 

@@ -30,7 +30,7 @@ access without a new capability/security decision in the owning
 The disk-full guard (`storage-guard.ts`) requires a failed Lody write AND low space
 on a Lody data volume. Space alone never blocks. Only relaunch/quit clears it;
 background agents keep running
-([decision](../../../../../.agents/notes/proposed/feature/2026-10-22-desktop-disk-full-guard.md)).
+([decision](../../../../../.agents/notes/implemented/feature/2026-10-22-desktop-disk-full-guard.md)).
 
 ## Public browser
 
@@ -84,7 +84,12 @@ before main can terminate. Quit diagnostics name phases, never credentials or ca
 
 - Sparkle load failure falls back to electron-updater. Sparkle UI stays silent;
   progress and ready-to-install go through `ElectronUpdaterState` for the renderer
-  banner. Packaging-side updater rules live in the [Electron guide](../../../AGENTS.md).
+  banner. While a Sparkle update is parked waiting for restart, manual
+  `checkForUpdates()` cancels the staged installer and starts a fresh appcast
+  check, and the periodic feed poll triggers the same re-check when a newer
+  release appears so long-running macOS sessions do not step through
+  intermediate versions one at a time. Packaging-side updater rules live in the
+  [Electron guide](../../../AGENTS.md).
 - Linux `.deb` installs go through `app-updater-linux-install.ts`, never
   electron-updater's `DebUpdater`: its `spawnSync` freezes the main process for
   the whole polkit prompt, which no JS-side timeout can interrupt. Spawn
@@ -108,20 +113,22 @@ quit/retry dialog. See the
 
 Read [M1](../../../../../.agents/notes/implemented/architecture/2026-10-21-e2ee-m1-runtime-boundaries.md),
 [M2](../../../../../.agents/notes/proposed/architecture/2026-10-22-e2ee-m2-product-integration.md),
-[join](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-personal-desktop-join.md)
-and [machine](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-machine-pairing-journal.md).
+[join](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-personal-desktop-join.md),
+[machine](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-machine-pairing-journal.md)
+and [bootstrap](../../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 Fence opens/late D03 registration by identity/generation; pin D03 before signing.
 Workspace custody; reset binds account/generation; recheck after lock/drain before archive.
-No network under locks; drain before release.
-Bad keys allow ledger open; core repairs.
-Isolate verification/storage errors; malformed input keeps readers.
+No network or proxy lookup under locks; drain before release. Bad keys allow ledger open; core repairs.
+Account turns share the barrier and lock only their directory; switch, close, cleanup, and reset hold it exclusively, draining and fencing turns without re-entry.
+Recovery keeps completed anchors; unfinished rebinding needs verified same-device admission and archived originals.
+Isolate verification/storage errors; bad input keeps readers.
 Originals precede feed/pin; compare overlaps, retain checkpoints, await history.
+Compaction failures warn only; retry after 64 records, keeping originals/pins.
 Conflicts refuse fallback. Failed close retains its fence; report restart-required.
-Opens join a still-closing workspace's drain once, outside the lock; never `closed`.
-Fixed cloud refs; auth/bound/abort; fence late disposed calls.
-Keep uncertain bytes; raw/SDK causes never leave main.
-Verified reads beat lost ACKs; cleanup retains admission.
-`e2ee_staging_invalid` and `e2ee_staging_corrupt` are terminal.
+Opens join one closing drain outside the lock (`openWithDrain`); `WorkspaceReaderRegistry` tracks refcounts and `senderEpoch`, keeping newer pages across stale teardown and detaching empty workspaces under the lock (`detachWorkspaceIfEmpty`) before draining outside.
+`power-state-broadcast.ts` owns the 2s wake coalescer (`subscribePowerLifecycle`): E2EE binds once at IPC registration, `e2ee-key-delivery.mts` aborts only pre-sleep rounds (`startedAt <= sleptAt`) and retries in-fiber, and `e2ee-runtime.mts` clears `currentRoundMailbox` on exit.
+Fixed cloud refs; auth/bound/abort; fence late disposed calls. Keep uncertain bytes; raw/SDK causes stay in main.
+Verified reads beat lost ACKs; cleanup keeps admission. `e2ee_staging_invalid` and `e2ee_staging_corrupt` are terminal.
 
 Consent pins exact verified proofs/session/record/requestId/keys/credentials/pins.
 Missing credentials block approval; never export them. Failed begin stays discoverable.
@@ -129,14 +136,13 @@ Archive terminal/foreign attempts, including pin-only+relay; fence same-request
 unknown/admitting. Retain installed origins, other sessions and primary/cleanup causes.
 Retirement needs exact superseded socket receipt and atomic all-null local match;
 fresh sessions need consent. Unsigned staged material stays pending across windows/retries
-until verified admission/history settlement (including later revocation); see [rationale](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-local-pairing-recovery.md). Verify pinned endorsement/self-admission before snapshot binding/pin/cursor; allow sparse positions. Keys use verified mailbox/history; committed epochs may use staging. Staging read
-denial/I/O failure cannot gate mailbox receipt. Show file protection; socket timeout stays pending. Await CLI current-key install.
+until verified admission/history settlement (including revocation); see [rationale](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-local-pairing-recovery.md). Verify pinned endorsement/self-admission before snapshot binding/pin/cursor; allow sparse positions. Keys use verified mailbox/history; committed epochs may use staging. Staging read
+denial/I/O cannot gate mailbox receipt. Show file protection; socket timeout stays pending. Await CLI current-key install.
 
 Only rotate resumes candidates. Keep errors transport-free.
 
-Machine sharing uses the lazy native host in `packages/e2ee-machine-sharing`.
-Passive cache inspection uses existing entries only; never call openWorkspace or
-readMachineSharing from that path. Counts are diagnostic, not execution authority.
-Policy errors affect dependent execution only. Invalidate sharing before exposing changed
-verified ledger heads/counts; unchanged ingest preserves cache freshness. Narrow read/update methods keep keys
-and device credentials in main. See the [policy decision](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+Content frames at most four epochs ahead or from an unknown current-epoch author open as retryable `key-pending` (same bound in portable sessions); further-ahead frames keep their original failure, and content-adapter refresh catches up at most once per interval.
+
+`e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
+
+Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)).

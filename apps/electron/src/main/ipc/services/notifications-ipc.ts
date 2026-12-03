@@ -1,6 +1,13 @@
-import { IpcMethod, IpcService } from 'electron-ipc-decorator'
-import type { ShowSessionCompletionNotificationInput } from '@lody/shared/electron-ipc'
+import { ProductWindowIpcService } from '../product-window-ipc-service'
+import { IpcMethod } from 'electron-ipc-decorator'
+import type {
+  DevicePairingNotificationLanguage,
+  ShowSessionCompletionNotificationInput
+} from '@lody/shared/electron-ipc'
+import { SUPPORTED_LANGUAGES } from '@lody/shared/language'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+
+const ALLOWED_DEVICE_PAIRING_LANGUAGES = new Set<string>([...SUPPORTED_LANGUAGES, 'zh'])
 
 function isShowSessionCompletionNotificationInput(
   payload: unknown
@@ -16,7 +23,7 @@ function isShowSessionCompletionNotificationInput(
   )
 }
 
-export class NotificationsIpc extends IpcService {
+export class NotificationsIpc extends ProductWindowIpcService {
   static override readonly groupName = 'notifications'
 
   @IpcMethod()
@@ -27,6 +34,29 @@ export class NotificationsIpc extends IpcService {
   @IpcMethod()
   async openSystemSettings() {
     return await getIpcServiceDeps().notificationService.openSystemSettings()
+  }
+
+  private readonly pairingHints = new Map<string, number>()
+
+  @IpcMethod()
+  async showDevicePairingRequest(input: {
+    requestId: string
+    language: DevicePairingNotificationLanguage
+  }) {
+    if (
+      !input ||
+      typeof input.requestId !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(input.requestId) ||
+      typeof input.language !== 'string' ||
+      !ALLOWED_DEVICE_PAIRING_LANGUAGES.has(input.language)
+    )
+      return { shown: false }
+    const now = Date.now()
+    for (const [id, expiry] of this.pairingHints) if (expiry <= now) this.pairingHints.delete(id)
+    if (this.pairingHints.has(input.requestId) || this.pairingHints.size >= 10)
+      return { shown: false }
+    this.pairingHints.set(input.requestId, now + 600_000)
+    return getIpcServiceDeps().notificationService.showDevicePairingRequest(input.language)
   }
 
   @IpcMethod()

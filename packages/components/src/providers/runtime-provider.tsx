@@ -1,7 +1,9 @@
+import * as stylex from '@stylexjs/stylex';
+import { clearSessionImageCache } from '../lib/session-image-cache';
+import { roostHistoryDatabase } from '../lib/roost-history-cache';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
 import { onIpcEvent } from '@/lib/electron-ipc-client';
-import { useTranslation } from 'react-i18next';
 import { desktopWindowId } from '@/lib/desktop-window';
 import {
   e2eeAccessLoss,
@@ -11,6 +13,7 @@ import {
   retryRetiredEncryptedWorkspaceCleanup,
 } from '@/lib/e2ee-member-removal';
 import {
+  encryptedLocalInstance,
   readEncryptedLocalIdentity,
   retainEncryptedLocalIdentity,
   type E2eeLocalDataIdentity,
@@ -23,12 +26,28 @@ import {
 import { createE2eeContent } from './desktop-e2ee-content';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
 import { SessionPendingSendsHost } from '../components/chat/session-pending-sends-host';
+import { clearAllDevicePreviewCaches } from '../components/sessions/ios-simulator/device-preview-cache';
+import { clearAllManagedPreviewFrames } from '../components/sessions/managed-preview-frame-cache';
+import { clearAllSessionBrowserResumeStates } from '../components/sessions/session-browser-resume-state';
 import {
   WorkspaceKeyReceptionNotice,
   type KeyReceptionWait,
 } from '../components/workspace-key-reception-notice';
+import { WorkspaceHostIdentityNotice } from '../components/workspace-host-identity-notice';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { useAtomValue, useSetAtom, useStore } from 'jotai';
+import { useTranslation } from 'react-i18next';
+import { useRouter } from '@tanstack/react-router';
+import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
+import { Button } from '@lody/ui/button';
+import { Card } from '@lody/ui/card';
+import { Spinner } from '@lody/ui/spinner';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import {
+  getPreferredOrdinaryWorkspaceSlug,
+  isNavigableWorkspaceSlug,
+  readPreferredWorkspaceSlug,
+} from '@/lib/workspace';
 import { LODY_PRESENCE_HEARTBEAT_MS, type MachineId, type WorkspaceId } from '@lody/shared';
 import {
   authTokenAtom,
@@ -63,14 +82,16 @@ import {
 import { API_BASE_URL } from '@/lib';
 import { getCachedWorkspaceId } from '@/lib/local-storage-cache';
 import { recordClientError } from '@/lib/client-log';
-import { usePostHog } from '@posthog/react';
-import { createWorkspaceRuntime } from './create-workspace-runtime';
+import { usePostHog } from '@/lib/posthog-context';
+import type { createWorkspaceRuntime } from './create-workspace-runtime';
 import { reportWorkspaceCloseFailure } from './workspace-close-diagnostics';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
 import type { EagerSyncSurface } from './background-sync-coordinator';
 import { resolveEffectiveWorkspaceId } from './resolve-effective-workspace-id';
 import { getLocalWorkspaceSlug, useImplicitLocalWorkspace } from './local-platform-provider';
-import { isWarmWindow } from '@/lib/desktop-window';
+import { getAppWindowLocation } from '@/lib/app-location';
+import { isTodayWindow, isWarmWindow } from '@/lib/desktop-window';
+import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { maybeClearLodyCacheOnBoot } from '@/lib/clear-local-cache';
 import { describeErrorType } from '@/lib/workspace-data-scope';
@@ -94,7 +115,9 @@ import {
   type WorkspaceModeEvidence,
 } from '@/lib/e2ee-workspace-storage';
 import {
+  assertNoRetainedEncryptedIdentity,
   describeAuthenticatedWorkspace,
+  type HostIdentityStall,
   waitForWorkspaceContentAdmission,
   isWorkspaceModeRejection,
   WORKSPACE_MODE_ADMISSION_TIMEOUT_MS,
@@ -109,6 +132,60 @@ type SavedMode = {
   /** An unresolved encrypted creation intent names this slug. */
   pendingCreation: boolean;
   error: unknown;
+};
+const FIRST_KEY_RECEPTION_RETRY_MS = [1_000, 2_000, 4_000] as const;
+const styles = stylex.create({
+  waitingPage: {
+    display: 'flex',
+    minHeight: '100dvh',
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.background,
+    padding: space[6],
+    boxSizing: 'border-box',
+  },
+  waitingCard: {
+    width: '100%',
+    maxWidth: '28rem',
+  },
+  waitingBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+  },
+  waitingHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+  },
+  waitingTitle: {
+    margin: 0,
+    fontSize: uiText.headlineSize,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  waitingText: {
+    margin: 0,
+    fontSize: uiText.subheadlineSize,
+    color: colors.secondaryLabel,
+  },
+  waitingError: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    color: colors.destructive,
+  },
+  waitingActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[2],
+    paddingTop: space[1],
+  },
+});
+type RuntimeKeyReceptionWait = KeyReceptionWait & {
+  accountId: string | null;
+  workspaceSlug: string;
+  phase: 'open' | 'save';
 };
 const noSavedMode: SavedMode = { evidence: new Map(), pendingCreation: false, error: null };
 
@@ -151,13 +228,17 @@ const resolveRuntimeEagerSyncSurface = (): EagerSyncSurface => {
   return 'web';
 };
 
+const deferredDocMetaSubscriptionAtom = atom(undefined);
+
 export function RuntimeProvider({ children }: { children: ReactNode }) {
   const platform = usePlatform();
-  const { t } = useTranslation();
-  const [snapshotRecoveryWorkspace, setSnapshotRecoveryWorkspace] = useState<string | null>(null);
   const [keyUpdateWorkspace, setKeyUpdateWorkspace] = useState<string | null>(null);
-  const [keyReceptionWait, setKeyReceptionWait] = useState<KeyReceptionWait | null>(null);
-  const retryKeyUpdateRef = useRef<() => void>(() => {});
+  const [keyReceptionWait, setKeyReceptionWait] = useState<RuntimeKeyReceptionWait | null>(null);
+  // Non-terminal: the workspace stays open and unclassified while the host is re-asked.
+  const [hostIdentityWait, setHostIdentityWait] = useState<
+    (Omit<HostIdentityStall, 'error'> & { workspaceId: string }) | null
+  >(null);
+  const retryKeyUpdateRef = useRef<() => Promise<void>>(async () => {});
   // Use workspaceSlug for runtime initialization (available immediately from URL)
   // Use workspaceId for WebSocket connections (requires server response)
   const routeWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
@@ -179,7 +260,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const setControlConnectionState = useSetAtom(lodyControlConnectionStateAtom);
   const setRuntimeInitializing = useSetAtom(runtimeInitializingAtom);
   const setBrowserOnline = useSetAtom(browserOnlineAtom);
-  useAtomValue(docMetaSubscriptionAtom);
+  const isLocalPlatform = platform.sync.mode === 'local';
+  const todayPath = isLocalPlatform && isTodayWindow() ? getAppWindowLocation().pathname : null;
+  const deferDocMeta = todayPath === '/' || todayPath?.endsWith('/today-window');
+  useAtomValue(deferDocMeta ? deferredDocMetaSubscriptionAtom : docMetaSubscriptionAtom);
   useAtomValue(localProbeEffectAtom);
   const clearDocMetaCache = useSetAtom(clearDocMetaCacheAtom);
   const clearPresenceStates = useSetAtom(clearLodyPresenceStatesAtom);
@@ -215,7 +299,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   // Local (open-source) platform: the effective workspace id is the CLI's
   // implicit workspace — no cached/server id arbitration, no auth involved.
-  const isLocalPlatform = platform.sync.mode === 'local';
   const offlineEncryptedCandidate =
     !isLocalPlatform &&
     Boolean(platform.e2eeWorkspaces) &&
@@ -248,7 +331,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     if (token && draftAccountId) setRunConfigDraftAccount(draftAccountId);
   }, [token, draftAccountId, setRunConfigDraftAccount]);
   useEffect(() => {
-    const unsubscribe = subscribeLocalAuthStateCleared(() => setRunConfigDraftAccount(null));
+    const unsubscribe = subscribeLocalAuthStateCleared(() => {
+      setRunConfigDraftAccount(null);
+      clearAllManagedPreviewFrames();
+      clearAllSessionBrowserResumeStates();
+      clearAllDevicePreviewCaches();
+    });
     return () => {
       unsubscribe();
       setRunConfigDraftAccount(null);
@@ -396,6 +484,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const knownEncryptedRef = useRef(knownEncrypted);
   knownEncryptedRef.current = knownEncrypted;
   const savedModeErrorType = savedMode.error ? describeErrorType(savedMode.error) : null;
+  // An encrypted workspace always syncs through the cloud, so the Run local agent
+  // setting (`cloud` <-> `dual`) never changes its runtime: keying the effect on the
+  // platform mode would tear down and reopen its native reader for nothing while the
+  // local agent starts. A verified plaintext descriptor wins over encrypted listing
+  // hints, and ordinary workspaces keep following the setting.
+  const verifiedDescriptor = effectiveWorkspaceId
+    ? savedMode.evidence.get(effectiveWorkspaceId)?.descriptor
+    : undefined;
+  const runtimeSyncMode =
+    modeCloud &&
+    knownEncrypted &&
+    !(verifiedDescriptor && !isEncryptedDescriptor(verifiedDescriptor))
+      ? 'cloud'
+      : platform.sync.mode;
+  // Only a dual runtime waits for the first setting snapshot; its arrival must not
+  // restart a cloud-only (or encrypted) runtime that never waited for it.
+  const runtimeSettingReady = runtimeSyncMode !== 'dual' || localAgentRuntimeReady;
   useWorkspaceModeProofPrefetch(platform, modeCloud ? accountId : null, workspaceSlug);
   const effectiveWorkspaceIdSource = isLocalPlatform
     ? effectiveWorkspaceId
@@ -572,7 +677,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // dual local-first runtime or a cloud-only control runtime. Wait for that
     // first snapshot so a persisted opt-out never opens the local socket even
     // briefly and never flashes a false reconnecting state.
-    if (platform.sync.mode === 'dual' && !localAgentRuntimeReady) {
+    if (!runtimeSettingReady) {
       setControlConnectionState('idle');
       return undefined;
     }
@@ -591,7 +696,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
     setKeyUpdateWorkspace(null);
     setKeyReceptionWait(null);
-    setSnapshotRecoveryWorkspace(null);
+    setHostIdentityWait(null);
+    const waitForKey = (phase: RuntimeKeyReceptionWait['phase']) =>
+      setKeyReceptionWait((previous) =>
+        previous?.workspaceId === effectiveWorkspaceId && previous.phase === phase
+          ? previous
+          : { workspaceId: effectiveWorkspaceId, accountId, workspaceSlug, phase }
+      );
     let disposed = false;
     // Set when background verification closes a provisionally opened runtime.
     let retired = false;
@@ -601,6 +712,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const handleMemberRemoval = (reason: E2eeAccessLoss) => {
       if (disposed || retired) return;
       removed = true;
+      clearSessionImageCache();
       try {
         if (removalScope) retainEncryptedWorkspaceCleanup(removalScope);
       } catch (error) {
@@ -677,47 +789,103 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     let nativeHasUsableKey = false;
     let nativeRefresh: Promise<void> | null = null;
     let nativeRefreshAgain = false;
+    let firstKeyWaiting = false;
+    let firstKeySessionEnded = false;
+    let nativeAccessLossReported = false;
+    let firstKeyPollTimer: ReturnType<typeof setTimeout> | undefined;
+    let firstKeyPollAttempts = 0;
+    let unsubscribeFirstKeySession: (() => void) | undefined;
+    const clearFirstKeyPoll = () => {
+      clearTimeout(firstKeyPollTimer);
+      firstKeyPollTimer = undefined;
+    };
+    const stopFirstKeyReception = () => {
+      clearFirstKeyPoll();
+      unsubscribeFirstKeySession?.();
+      unsubscribeFirstKeySession = undefined;
+      if (firstKeyWaiting) {
+        firstKeyWaiting = false;
+        setKeyReceptionWait(null);
+      }
+    };
+    const scheduleFirstKeyPoll = () => {
+      if (
+        disposed ||
+        retired ||
+        !firstKeyWaiting ||
+        nativeHasUsableKey ||
+        firstKeySessionEnded ||
+        nativeAccessLossReported ||
+        nativeRefresh ||
+        firstKeyPollTimer !== undefined
+      )
+        return;
+      const delay = FIRST_KEY_RECEPTION_RETRY_MS[firstKeyPollAttempts];
+      if (delay === undefined) return;
+      firstKeyPollTimer = setTimeout(() => {
+        firstKeyPollTimer = undefined;
+        // A manual check or ledger hint may have started a check in the meantime.
+        // Its completion schedules the next timer without spending an attempt.
+        if (nativeRefresh) return;
+        firstKeyPollAttempts++;
+        refreshNative();
+      }, delay);
+    };
+    let nativeLedgerStatus: import('@lody/platform').E2eeRuntimeStatus | undefined;
+    let unsubscribeNativeLedger: (() => void) | undefined;
     const acceptStatus = async (status: import('@lody/platform').E2eeRuntimeStatus) => {
       const native = encryptedRuntime;
-      if (!native || !nativeLease || disposed || retired) return;
+      if (!native || !nativeLease || disposed || retired || firstKeySessionEnded) return;
       const leased = nativeLease;
+      nativeLedgerStatus = status;
 
       encryptedAccess?.updateStatus(status);
       if (encryptedAccess && workspaceRuntime && encryptedAccess.needsUpdate()) {
         await encryptedAccess.transition({
-          install: () => (status.hasCurrentKey ? native.status(leased) : native.refresh(leased)),
+          // Explicit reception: omitted options skip the key round on a portable host.
+          install: () =>
+            status.hasCurrentKey
+              ? native.status(leased)
+              : native.refresh(leased, { keyMode: 'receive' }),
         });
         if (disposed || retired) return;
         if (encryptedAccess.phase() === 'ready') setKeyUpdateWorkspace(null);
       }
       if (
+        firstKeyWaiting &&
         !nativeHasUsableKey &&
-        workspaceRuntime === null &&
+        !nativeAccessLossReported &&
         (status.hasCurrentKey || status.writeEpoch != null)
       ) {
         nativeHasUsableKey = true;
+        stopFirstKeyReception();
         retryAdmission((value) => value + 1);
       }
     };
-    const refreshNative = (): void => {
-      if (disposed || !nativeLease) return;
+    const runNativeRefresh = (reportFailure = false): Promise<void> => {
+      if (disposed || retired || firstKeySessionEnded || !nativeLease) return Promise.resolve();
       if (nativeRefresh) {
+        if (reportFailure) return nativeRefresh.then(() => runNativeRefresh(true));
         nativeRefreshAgain = true;
-        return;
+        return Promise.resolve();
       }
       const native = encryptedRuntime;
-      if (!native) return;
+      if (!native) return Promise.resolve();
       const leased = nativeLease;
+      let refreshError: unknown = null;
       const pending = native
-        .refresh(leased, { installKeys: !nativeHasUsableKey && workspaceRuntime === null })
+        .refresh(leased, {
+          keyMode: !nativeHasUsableKey && workspaceRuntime === null ? 'full' : 'none',
+        })
         .then(acceptStatus)
         .catch(async (error: unknown) => {
-          if (disposed || retired) return;
+          if (disposed || retired || firstKeySessionEnded) return;
           const lost = e2eeAccessLoss(error);
           if (lost) {
             handleMemberRemoval(lost);
             return;
           }
+          refreshError = error;
           // Reception failure stays retryable. Local edits remain intact; new
           // seals still require the verified current epoch key.
           try {
@@ -727,44 +895,67 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           }
         });
       nativeRefresh = pending;
-      void pending.finally(() => {
+      const done = pending.finally(() => {
         if (nativeRefresh === pending) nativeRefresh = null;
         if (nativeRefreshAgain && !disposed) {
           nativeRefreshAgain = false;
           refreshNative();
         }
-        if (
-          !disposed &&
-          !retired &&
-          !nativeRefresh &&
-          !nativeHasUsableKey &&
-          workspaceRuntime === null
-        )
-          setRuntimeInitializing(false);
+        scheduleFirstKeyPoll();
+      });
+      if (!reportFailure) {
+        void done;
+        return Promise.resolve();
+      }
+      return done.then(() => {
+        if (refreshError !== null) throw refreshError;
       });
     };
-    retryKeyUpdateRef.current = refreshNative;
+    const refreshNative = (): void => {
+      void runNativeRefresh(false);
+    };
+    retryKeyUpdateRef.current = () => runNativeRefresh(true);
     window.addEventListener('online', refreshNative);
+    let lastPowerWakeAt = 0;
+    const unsubscribePowerState = onIpcEvent('app.powerState', (state) => {
+      if (state !== 'resume' && state !== 'unlock-screen') return;
+      const now = Date.now();
+      if (now - lastPowerWakeAt < 2_000) return;
+      lastPowerWakeAt = now;
+      refreshNative();
+    });
     const unsubscribeLedgerChange = accountId
       ? subscribeE2eeLedgerChanges(accountId, effectiveWorkspaceId, () => {
           const native = encryptedRuntime;
-          if (disposed || retired || !native || !nativeLease) return;
+          if (disposed || retired || firstKeySessionEnded || !native || !nativeLease) return;
           void native
             .status(nativeLease)
             .then(acceptStatus)
-            .catch(() => {
-              if (!disposed && !retired) setKeyUpdateWorkspace(effectiveWorkspaceId);
+            .catch((error: unknown) => {
+              if (disposed || retired || firstKeySessionEnded) return;
+              const lost = e2eeAccessLoss(error);
+              if (lost) handleMemberRemoval(lost);
+              else setKeyUpdateWorkspace(effectiveWorkspaceId);
             });
         })
       : () => {};
     // Main recorded a credential-confirmed loss for this workspace. Revocation keeps
     // membership visible, so only this native refresh can surface the exact reason.
     const unsubscribeAccessLost = onIpcEvent('e2ee.accessLost', ({ workspaceId }) => {
-      if (workspaceId === effectiveWorkspaceId) refreshNative();
+      if (workspaceId !== effectiveWorkspaceId) return;
+      nativeAccessLossReported = true;
+      clearFirstKeyPoll();
+      refreshNative();
     });
     let encryptedAccess: ReturnType<typeof createE2eeContent> | null = null;
     const disposeRuntime = (): Promise<void> => {
       if (disposal) return disposal;
+      try {
+        unsubscribeNativeLedger?.();
+      } catch {
+        // Optional hint cleanup cannot prevent the reader and runtime from closing.
+      }
+      unsubscribeNativeLedger = undefined;
       const pending = (async () => {
         // Fence the native reader while independent renderer cleanup starts.
         // A stuck native call must reach its bounded close; awaiting the content
@@ -884,6 +1075,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           if (disposed) return;
           if (descriptor.workspaceId !== effectiveWorkspaceId)
             throw new WorkspaceModeMismatchError();
+          // Background verification keeps asking a transiently unavailable host
+          // until this initialization ends; the workspace stays unclassified meanwhile.
+          await assertNoRetainedEncryptedIdentity({
+            runtime: encryptedRuntime,
+            storage: localStorage,
+            accountId: accountId!,
+            workspaceId: effectiveWorkspaceId,
+            descriptor,
+            signal: initializationAbort.signal,
+            deadlineMs: null,
+            onStall: ({ code, retry }) => {
+              if (!disposed)
+                setHostIdentityWait({ workspaceId: effectiveWorkspaceId, code, retry });
+            },
+            onRecover: () => {
+              if (!disposed) setHostIdentityWait(null);
+            },
+          });
+          if (disposed) return;
           if (isEncryptedDescriptor(descriptor)) {
             // Never keep the plaintext data plane for an encrypted workspace:
             // retire it first, then record the mode synchronously as sticky
@@ -942,6 +1152,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const retire = () => {
       if (retired) return;
       retired = true;
+      stopFirstKeyReception();
       initializationAbort.abort(new Error('Runtime disposed'));
       setRuntime(null);
       setRuntimeInitializing(false);
@@ -954,6 +1165,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
     const initialization = (async () => {
       let admitting = false;
+      let runtimeModulePromise: Promise<typeof import('./create-workspace-runtime')> | undefined;
       try {
         if (disposed) return;
         if (modeCloud && requiresAdmission) {
@@ -971,6 +1183,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               signal: initializationAbort.signal,
             }));
           if (disposed) return;
+          if (!storedDescriptor) {
+            await assertNoRetainedEncryptedIdentity({
+              runtime: encryptedRuntime,
+              storage: localStorage,
+              accountId: accountId!,
+              workspaceId: effectiveWorkspaceId,
+              descriptor,
+              signal: initializationAbort.signal,
+              deadlineMs: WORKSPACE_MODE_ADMISSION_TIMEOUT_MS,
+            });
+            if (disposed || retired) return;
+          }
           admit(descriptor);
           admitting = false;
           if (isEncryptedDescriptor(descriptor)) {
@@ -994,6 +1218,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             };
             await retirementOwners.drain({ native: targetNative });
             if (disposed || retired) return;
+            // Retire the previous projection even when the next native open is offline.
+            if (removalScope) {
+              await resumeEncryptedWorkspaceCleanup(removalScope);
+              if (disposed || retired) return;
+            }
             nativeResource = targetNative;
             const requestedReader =
               native.readerLeases === 'preallocated-v1' ? crypto.randomUUID() : undefined;
@@ -1002,6 +1231,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               nativeReaderOwner = requestedReader;
               nativeLeasePreallocated = true;
             }
+            // The prefetched Streams token reaches Loro Repo only after open verification.
+            runtimeModulePromise = import('./create-workspace-runtime');
+            const prefetchedStreamsToken =
+              typeof native.contentStreamsToken === 'function'
+                ? native.contentStreamsToken(effectiveWorkspaceId).catch(() => null)
+                : undefined;
             const status = await native.open(
               effectiveWorkspaceId,
               undefined,
@@ -1014,6 +1249,35 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeReaderOwner = status.readerOwner;
             nativeResource = { ...targetNative, signingPublicKey: status.signingPublicKey };
             if (disposed || retired) return;
+            nativeLedgerStatus = status;
+            if (platform.e2eeWorkspaces?.subscribeLedgerHead) {
+              try {
+                unsubscribeNativeLedger = platform.e2eeWorkspaces.subscribeLedgerHead(
+                  { workspaceId: effectiveWorkspaceId },
+                  (head) => {
+                    const local = nativeLedgerStatus;
+                    if (
+                      disposed ||
+                      retired ||
+                      !nativeLease ||
+                      !local ||
+                      head.workspaceId !== effectiveWorkspaceId ||
+                      head.genesisHash !== local.genesisHash
+                    )
+                      return;
+                    if (
+                      head.checkpoint.length > local.length ||
+                      (head.checkpoint.length === local.length &&
+                        head.checkpoint.headHash !== local.headHash)
+                    )
+                      refreshNative();
+                  },
+                  () => {}
+                );
+              } catch {
+                // Hints are optional; ordinary refresh remains available.
+              }
+            }
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
@@ -1031,21 +1295,37 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             void retryRetiredEncryptedWorkspaceCleanup(removalScope).catch((error) => {
               logRuntimeOperationError('retired encrypted workspace cleanup', error);
             });
-            refreshNative();
-            if (!status.hasCurrentKey && status.writeEpoch == null) {
+            if (disposed || retired) return;
+            if (!nativeHasUsableKey) {
+              firstKeyWaiting = true;
+              waitForKey('open');
+              const checkSession = () => {
+                const session = platform.identity.session.get();
+                if (
+                  (session.status === 'unauthenticated' && !session.uncertain) ||
+                  (session.status === 'authenticated' && session.user.id !== accountId)
+                ) {
+                  firstKeySessionEnded = true;
+                  stopFirstKeyReception();
+                }
+              };
+              unsubscribeFirstKeySession = platform.identity.session.subscribe(checkSession);
+              checkSession();
               setRuntime(null);
               clearDocMetaCache();
               clearPresenceStates();
-              // First reception owns initialization until its pending work settles.
-              // Ending it here would redirect the route and retire that same reader.
+              // Keep the route and its manual check available after polling stops.
+              refreshNative();
               return;
             }
+            refreshNative();
             encryptedAccess = createE2eeContent({
               runtime: native,
               workspaceId: effectiveWorkspaceId,
               genesisHash: descriptor.genesisHash,
               epoch: status.writeEpoch ?? status.epoch,
               rotationRequired: status.rotationRequired,
+              ...(prefetchedStreamsToken ? { prefetchedStreamsToken } : {}),
               onKeyUpdateRequired: (source) => {
                 if (disposed || retired) return;
                 if (source === 'seal-complete') {
@@ -1055,12 +1335,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                   return;
                 }
                 setKeyUpdateWorkspace(effectiveWorkspaceId);
-                if (source === 'seal')
-                  setKeyReceptionWait((previous) =>
-                    previous?.workspaceId === effectiveWorkspaceId
-                      ? previous
-                      : { workspaceId: effectiveWorkspaceId }
-                  );
+                if (source === 'seal') waitForKey('save');
               },
               onPhase: (phase) => {
                 if (disposed || retired) return;
@@ -1070,10 +1345,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                   );
               },
               onMemberRemoved: handleMemberRemoval,
-              onSnapshotRecoveryChange: (pending) => {
-                if (!disposed && !retired)
-                  setSnapshotRecoveryWorkspace(pending ? effectiveWorkspaceId : null);
-              },
               authToken: () => tokenRef.current,
             });
             encryptedAccess.updateStatus(status);
@@ -1095,6 +1366,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // lody* IndexedDB + Cache Storage now — before the runtime opens the repo
         // DB, while nothing holds those databases open. No-op on normal boots.
         await maybeClearLodyCacheOnBoot([
+          ...(localIdentity ? [roostHistoryDatabase(encryptedLocalInstance(localIdentity))] : []),
           `lody-loro-repo-db-${effectiveWorkspaceId}`,
           `lody-loro-stream-cursors-${effectiveWorkspaceId}`,
         ]);
@@ -1109,6 +1381,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           eagerSyncSurface,
         });
         repoResource = targetRepo;
+        // loro-repo/streams-crdt/flock stay out of the boot chunk: this provider
+        // module is statically reachable from the root route, so the workspace
+        // runtime stack loads only once a workspace runtime is actually needed.
+        markTodayWindowBoot('runtime-start');
+        const { createWorkspaceRuntime } = await (runtimeModulePromise ??
+          import('./create-workspace-runtime'));
+        markTodayWindowBoot('runtime-module');
         workspaceRuntime = await createWorkspaceRuntime({
           content: encryptedAccess?.content ?? { mode: 'plaintext' },
           ...(!isLocalPlatform && !encryptedAccess && !storedDescriptor
@@ -1123,9 +1402,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
           eagerSyncSurface,
+          backgroundWork: !isTodayWindow(),
           // Platform assembly is the only authority for room topology. Do not
           // re-probe Electron or cloud configuration inside the runtime.
-          syncMode: encryptedAccess ? 'cloud' : platform.sync.mode,
+          syncMode: encryptedAccess ? 'cloud' : runtimeSyncMode,
           getAuthorizedMachineIds: () => {
             const snapshot = authorizedMachineIdsRef.current;
             return snapshot?.workspaceId === effectiveWorkspaceId ? snapshot.machineIds : null;
@@ -1170,11 +1450,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             setPresenceSyncState(state);
           },
         });
-        if (encryptedAccess) refreshNative();
         if (disposed || retired) {
           // The owner's cleanup or the retirement chain disposes it once.
           return;
         }
+        markTodayWindowBoot('runtime-ready');
         setRuntime(workspaceRuntime);
         // Local runtime (IndexedDB-backed Loro repo) is ready — unblock UI
         // rendering immediately. WebSocket sync state is tracked separately
@@ -1220,8 +1500,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         workspaceSlug,
       });
       disposed = true;
+      stopFirstKeyReception();
       window.removeEventListener('online', retryContentAdmission);
       window.removeEventListener('online', refreshNative);
+      unsubscribePowerState();
       unsubscribeLedgerChange();
       unsubscribeAccessLost();
       initializationAbort.abort();
@@ -1241,7 +1523,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     clearPresenceStates,
     isLocalPlatform,
     modeCloud,
-    platform.sync.mode,
+    runtimeSyncMode,
     platform.e2eeWorkspaces,
     platform.identity.session,
     setContentMode,
@@ -1257,7 +1539,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     telemetryEnabled,
     workspaceSlug,
     effectiveWorkspaceId,
-    localAgentRuntimeReady,
+    runtimeSettingReady,
     admissionRetry,
     retryAdmission,
   ]);
@@ -1301,27 +1583,164 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
   }, [setBrowserOnline]);
 
+  const { t } = useTranslation();
+  const router = useRouter({ warn: false });
+  const [checkingKey, setCheckingKey] = useState(false);
+  const [keyCheckError, setKeyCheckError] = useState(false);
+  const keyCheckGenerationRef = useRef(0);
+
+  const openKeyWait = Boolean(
+    keyReceptionWait &&
+    keyReceptionWait.phase === 'open' &&
+    runtime === null &&
+    keyReceptionWait.workspaceId === effectiveWorkspaceId &&
+    keyReceptionWait.accountId === accountId &&
+    keyReceptionWait.workspaceSlug === workspaceSlug
+  );
+  useEffect(() => {
+    keyCheckGenerationRef.current += 1;
+    setCheckingKey(false);
+    setKeyCheckError(false);
+  }, [openKeyWait, keyReceptionWait, effectiveWorkspaceId, accountId]);
+  const triggerKeyCheckAgain = () => {
+    if (checkingKey) return;
+    const generation = ++keyCheckGenerationRef.current;
+    setCheckingKey(true);
+    setKeyCheckError(false);
+    void retryKeyUpdateRef
+      .current()
+      .catch(() => {
+        if (keyCheckGenerationRef.current === generation) setKeyCheckError(true);
+      })
+      .finally(() => {
+        if (keyCheckGenerationRef.current === generation) setCheckingKey(false);
+      });
+  };
+  const saveKeyNotice =
+    keyReceptionWait &&
+    keyReceptionWait.phase === 'save' &&
+    keyReceptionWait.workspaceId === effectiveWorkspaceId &&
+    keyReceptionWait.accountId === accountId &&
+    keyReceptionWait.workspaceSlug === workspaceSlug &&
+    keyUpdateWorkspace === runtime?.workspaceId &&
+    runtime?.workspaceId === effectiveWorkspaceId &&
+    runtime?.workspaceSlug === workspaceSlug ? (
+      <WorkspaceKeyReceptionNotice
+        workspaceId={effectiveWorkspaceId}
+        waiting={keyReceptionWait}
+        checking={checkingKey}
+        checkError={keyCheckError}
+        onCheckAgain={triggerKeyCheckAgain}
+      />
+    ) : null;
+
+  const switchWorkspaceFromKeyWait = () => {
+    if (!router) return;
+    const workspacesState = platform.workspaces?.state.get();
+    const others =
+      workspacesState?.status === 'ready'
+        ? workspacesState.workspaces.filter((item) => item.id !== effectiveWorkspaceId)
+        : [];
+    const ordinarySlug = getPreferredOrdinaryWorkspaceSlug(
+      workspacesState?.status === 'ready'
+        ? others.find((item) => item.id === workspacesState.activeWorkspaceId)
+        : null,
+      others,
+      readPreferredWorkspaceSlug()
+    );
+    const fallbackSlug =
+      ordinarySlug ??
+      others.find(
+        (item): item is typeof item & { slug: string } =>
+          typeof item.slug === 'string' && isNavigableWorkspaceSlug(item.slug)
+      )?.slug;
+    void router.navigate(
+      fallbackSlug
+        ? { to: '/$workspaceName/chat', params: { workspaceName: fallbackSlug } }
+        : { to: '/workspace/create', search: { allowExisting: true } }
+    );
+  };
+
+  if (openKeyWait) {
+    return (
+      <div data-testid="e2ee-waiting-key-view" {...stylex.props(styles.waitingPage)}>
+        <Card.Root {...stylex.props(styles.waitingCard)}>
+          <div {...stylex.props(styles.waitingBody)}>
+            <div {...stylex.props(styles.waitingHeader)}>
+              <Spinner size="small" />
+              <h2 {...stylex.props(styles.waitingTitle)}>{t('e2ee.access.waitingKey.title')}</h2>
+            </div>
+            <p role="status" {...stylex.props(styles.waitingText)}>
+              {t('e2ee.content.receivingNewKeySlow')}
+            </p>
+            {keyCheckError && (
+              <p
+                role="alert"
+                data-testid="e2ee-waiting-key-error"
+                {...stylex.props(styles.waitingError)}
+              >
+                {t('e2ee.access.waitingKey.checkFailed')}
+              </p>
+            )}
+            <div {...stylex.props(styles.waitingActions)}>
+              <Button
+                type="button"
+                variant="primary"
+                data-testid="e2ee-waiting-key-check"
+                disabled={checkingKey}
+                onClick={() => {
+                  if (checkingKey) return;
+                  const generation = ++keyCheckGenerationRef.current;
+                  setCheckingKey(true);
+                  setKeyCheckError(false);
+                  void retryKeyUpdateRef
+                    .current()
+                    .catch(() => {
+                      if (keyCheckGenerationRef.current === generation) setKeyCheckError(true);
+                    })
+                    .finally(() => {
+                      if (keyCheckGenerationRef.current === generation) setCheckingKey(false);
+                    });
+                }}
+              >
+                {checkingKey && <Spinner size="small" />}
+                {t('e2ee.content.retryHostIdentity')}
+              </Button>
+              {router && effectiveWorkspaceId && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() =>
+                    void router.navigate({
+                      to: '/workspace/e2ee/$workspaceId',
+                      params: { workspaceId: effectiveWorkspaceId },
+                    })
+                  }
+                >
+                  {t('e2ee.security.openConsole')}
+                </Button>
+              )}
+              {router && (
+                <Button type="button" variant="ghost" onClick={switchWorkspaceFromKeyWait}>
+                  {t('e2ee.lostAccess.back')}
+                </Button>
+              )}
+            </div>
+          </div>
+        </Card.Root>
+      </div>
+    );
+  }
+
   return (
     <>
-      {keyUpdateWorkspace === runtime?.workspaceId &&
-        runtime?.workspaceId === effectiveWorkspaceId &&
-        runtime?.workspaceSlug === workspaceSlug &&
-        keyReceptionWait?.workspaceId === effectiveWorkspaceId && (
-          <div>
-            <WorkspaceKeyReceptionNotice
-              workspaceId={effectiveWorkspaceId}
-              waiting={keyReceptionWait}
-            />{' '}
-            <button type="button" onClick={() => retryKeyUpdateRef.current()}>
-              {t('e2ee.content.retryKeyUpdate')}
-            </button>
-          </div>
-        )}
-      {snapshotRecoveryWorkspace !== null &&
-        (snapshotRecoveryWorkspace === runtime?.workspaceId ||
-          snapshotRecoveryWorkspace === workspaceId) && (
-          <div role="status">{t('e2ee.content.snapshotRecoveryPending')}</div>
-        )}
+      {saveKeyNotice}
+      {hostIdentityWait?.workspaceId === effectiveWorkspaceId && (
+        <WorkspaceHostIdentityNotice
+          code={hostIdentityWait.code}
+          onRetry={hostIdentityWait.retry}
+        />
+      )}
       {children}
       <SessionPendingSendsHost runtime={runtime} />
     </>

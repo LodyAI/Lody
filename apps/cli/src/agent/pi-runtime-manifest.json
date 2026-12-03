@@ -1,15 +1,15 @@
 {
   "name": "pi",
-  "version": "0.2.0-lody.918b3d61eca1",
+  "version": "0.2.0-lody.9ec828b457df",
   "sourceVersion": "0.2.0",
-  "sourceCommit": "918b3d61eca1dfac91668c3aaead9d6928fd4b7d",
+  "sourceCommit": "9ec828b457dfbf0fc08e9bb7cbe8219c5bd6e358",
   "kind": "node-package",
   "minNodeVersion": "22.19.0",
   "piExtensionsProtocolVersion": 1,
   "artifact": {
-    "fileName": "lody-pi-0.2.0-lody.918b3d61eca1-8ea9b430feb718fe.tar.zst",
-    "sha256": "8ea9b430feb718fedf30c779a7d331d39a463d3644cf8484abe379b04a649efb",
-    "size": 16251499,
+    "fileName": "lody-pi-0.2.0-lody.9ec828b457df-7aa580557648e1ac.tar.zst",
+    "sha256": "7aa580557648e1ac935535802357e865ac0f08957d5c348636477f8ef6b55589",
+    "size": 17317836,
     "compression": "zstd",
     "cmd": "package/dist/index.js"
   }

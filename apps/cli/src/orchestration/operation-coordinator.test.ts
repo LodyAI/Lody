@@ -1,5 +1,5 @@
 import { SessionExecutionService } from '../session/session-execution-service';
-import { Cause, Effect, Exit } from 'effect';
+import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
 import type { CoordinatorActivity } from './coordinator-activity';
 import type { CoordinatorPorts } from './coordinator-ports';
@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getAgentConfigRoomId,
   getSessionRoomId,
+  LODY_MAX_CHAIN_DEPTH,
   machineFlockKeys,
   type AgentConfigMeta,
   type MachineId,
@@ -51,6 +52,7 @@ const makeHarness = async (options?: {
   busy?: boolean;
   activeTurnId?: string;
   agentConfigId?: string;
+  continuationInputConfig?: Record<string, unknown>;
   configurationSyncSucceeds?: boolean;
   configurationSync?: () => Promise<boolean>;
   beforeTurnClaim?: () => Promise<void>;
@@ -402,7 +404,11 @@ const makeHarness = async (options?: {
     frozenContinuationConfig: {
       ...(options?.author ? { sourceTurnId: options.author.turnId } : {}),
       ...(options?.agentConfigId ? { agentConfigId: options.agentConfigId } : {}),
-      inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+      inputConfig: options?.continuationInputConfig ?? {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+      },
     },
     initiatorChainDepth: 0,
     createdAt: '2026-07-19T00:00:00.000Z',
@@ -657,6 +663,293 @@ describe('LodyOperationCoordinator', () => {
       expect(store.get(harness.requesterSessionId, 'review-round-1').author).toEqual(author);
     } finally {
       store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('continues delegated results from an Automation-started Turn as ordinary system input', async () => {
+    const completed = Promise.withResolvers<void>();
+    const harness = await makeHarness({
+      afterTurnComplete: completed.resolve,
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+        _lodyAutomation: {
+          invocationId: 'invocation-1',
+          ruleId: 'rule-1',
+          ruleRevision: 1,
+          eventRef: 'event-1',
+          authorizationUserId: 'user-1',
+          nativeSessionId: 'native-1',
+        },
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      harness.coordinator.start();
+      await completed.promise;
+      await harness.coordinator.stop();
+
+      const [message] = harness.continueSession.mock.calls[0] ?? [];
+      const { acpSessionConfig } = message as { acpSessionConfig: Record<string, unknown> };
+      expect(acpSessionConfig).not.toHaveProperty('_lodyAutomation');
+      expect(acpSessionConfig).toMatchObject({ cliType: 'builtin', agentType: 'codex' });
+      expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toEqual([]);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('tells the requester once when the chain cap holds results back from the agent', async () => {
+    const harness = await makeHarness({
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: LODY_MAX_CHAIN_DEPTH,
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    const notices = () =>
+      (harness.histories.get(harness.requesterSessionId) ?? []).filter((entry) =>
+        entry.items?.some((item) => item.type === 'system_notice' && item.name === 'agent_warning')
+      );
+    try {
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      harness.coordinator.start();
+      await harness.coordinator.idle();
+      harness.triggerOperationStoreWake();
+      await harness.coordinator.idle();
+      harness.triggerOperationStoreWake();
+      await harness.coordinator.idle();
+
+      expect(harness.continueSession).not.toHaveBeenCalled();
+      const [notice] = notices();
+      expect(notices()).toHaveLength(1);
+      expect(notice).toMatchObject({
+        role: 'system',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_warning',
+            meta: { source: 'delegationChainResultsHeld' },
+          },
+        ],
+      });
+      const message = (notice?.items?.[0] as { meta?: { message?: string } }).meta?.message;
+      expect(message).toContain(`${LODY_MAX_CHAIN_DEPTH} hops`);
+      expect(message).toContain('1 delegated result');
+      expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toHaveLength(1);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('isolates slow remote catch-up so unrelated local Operations still finalize and stop cleanly', async () => {
+    let releaseSlowCatchUp: (() => void) | undefined;
+    let slowCatchUpStarted: (() => void) | undefined;
+    const slowCatchUpEntered = new Promise<void>((resolve) => {
+      slowCatchUpStarted = resolve;
+    });
+    const slowCatchUpGate = new Promise<void>((resolve) => {
+      releaseSlowCatchUp = resolve;
+    });
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      confirmTargetReadable: async (docId) => {
+        if (docId === getSessionRoomId(harness.targetSessionId)) {
+          slowCatchUpStarted?.();
+          await slowCatchUpGate;
+        }
+      },
+    });
+    const localTargetId = 'local-fast-target' as SessionId;
+    harness.metas.set(localTargetId, {
+      id: localTargetId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      latestUserMsgId: 'local-turn-1',
+    });
+    harness.histories.set(localTargetId, [
+      {
+        id: 'local-turn-1',
+        role: 'user',
+        timestamp: '2026-07-20T00:00:00.000Z',
+        items: [{ type: 'text', text: 'local work' }],
+        fileDiff: [],
+        status: 'handled',
+      },
+      {
+        id: 'assistant:local-turn-1',
+        role: 'assistant',
+        userTurnId: 'local-turn-1',
+        timestamp: '2026-07-20T00:00:00.500Z',
+        items: [{ type: 'text', text: 'fast local result' }],
+        fileDiff: [],
+        finished: true,
+      },
+    ]);
+    const seedStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    seedStore.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: harness.requesterSessionId,
+      requesterUserId: 'user-1',
+      operationId: 'local-fast-op',
+      kind: 'session_chat',
+      canonicalCommand: { sessionId: localTargetId, prompt: 'local work' },
+      frozenContinuationConfig: {
+        inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+      },
+      initiatorChainDepth: 0,
+      createdAt: '2026-07-19T00:00:00.000Z',
+      deadlineAt: '2026-07-21T00:00:00.000Z',
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: localTargetId, userTurnId: 'local-turn-1' },
+          inputDurable: true,
+        },
+      ],
+    });
+    seedStore.close();
+
+    harness.coordinator.start();
+    try {
+      await slowCatchUpEntered;
+      await harness.coordinator.wake('check-local-op');
+      const inspectStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        expect(inspectStore.get(harness.requesterSessionId, 'local-fast-op')).toMatchObject({
+          state: 'finished',
+          completion: {
+            type: 'result',
+            value: { items: [{ status: 'succeeded', output: { text: 'fast local result' } }] },
+          },
+        });
+        expect(inspectStore.get(harness.requesterSessionId, 'review-round-1').state).toBe('active');
+      } finally {
+        inspectStore.close();
+      }
+    } finally {
+      releaseSlowCatchUp?.();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('bounds hanging catch-up via Effect Clock timeout and retries on bounded backoff', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    let attempts = 0;
+    let releaseHungAttempt: (() => void) | undefined;
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      confirmTargetReadable: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          await new Promise<void>((resolve) => {
+            releaseHungAttempt = resolve;
+          });
+        }
+      },
+    });
+    harness.coordinator.start();
+    try {
+      await harness.coordinator.wake('startup-kick');
+      expect(attempts).toBe(1);
+      expect(harness.materializeTarget).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(8_000);
+      await harness.coordinator.idle();
+      expect(harness.materializeTarget).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await harness.coordinator.idle();
+      expect(attempts).toBe(2);
+      expect(harness.materializeTarget).toHaveBeenCalledTimes(1);
+      const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        expect(store.get(harness.requesterSessionId, 'review-round-1').items[0]).toMatchObject({
+          status: 'active',
+          inputDurable: true,
+        });
+      } finally {
+        store.close();
+      }
+    } finally {
+      releaseHungAttempt?.();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('passes resolved target machine to confirmTargetReadable for cold same-machine creation and does not abort post-pointer flush', async () => {
+    const seenMachineIds: Array<MachineId | undefined> = [];
+    let releasePostPointerFlush: (() => void) | undefined;
+    let pointerWritten!: () => void;
+    const pointerWrittenReady = new Promise<void>((resolve) => {
+      pointerWritten = resolve;
+    });
+    let abortedDuringFlush = false;
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      operationKind: 'session_create',
+      confirmTargetReadable: async (_docId, _reason, targetMachineId) => {
+        seenMachineIds.push(targetMachineId);
+      },
+    });
+    harness.metas.delete(harness.targetSessionId);
+    harness.materializeTarget.mockImplementation(async (_op, item, _index, signal) => {
+      signal.addEventListener('abort', () => {
+        abortedDuringFlush = true;
+      });
+      harness.metas.set(item.target.sessionId, {
+        id: item.target.sessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        latestUserMsgId: item.target.userTurnId,
+      });
+      harness.histories.set(item.target.sessionId, [
+        {
+          id: item.target.userTurnId,
+          role: 'user',
+          timestamp: '2026-07-20T00:00:00.000Z',
+          items: [{ type: 'text', text: 'created work' }],
+          fileDiff: [],
+          status: 'pending',
+        },
+      ]);
+      pointerWritten();
+      await new Promise<void>((resolve) => {
+        releasePostPointerFlush = resolve;
+      });
+    });
+    harness.coordinator.start();
+    try {
+      await pointerWrittenReady;
+      await harness.coordinator.wake('doc-metadata-after-pointer');
+      expect(abortedDuringFlush).toBe(false);
+      releasePostPointerFlush?.();
+      await harness.coordinator.idle();
+      expect(seenMachineIds).toEqual(['machine-1']);
+      expect(abortedDuringFlush).toBe(false);
+    } finally {
+      releasePostPointerFlush?.();
       await harness.coordinator.stop();
     }
   });
@@ -1830,6 +2123,7 @@ describe('native coordinator failure boundaries', () => {
         cancel: () => Effect.void,
         cancelWhere: () => Effect.void,
         has: () => false,
+        hasPending: () => false,
         drain: Effect.void,
       };
       const ports: CoordinatorPorts['Service'] = {
@@ -1839,8 +2133,6 @@ describe('native coordinator failure boundaries', () => {
         metadata: () => Effect.failCause(cause),
         session: () => Effect.fail(new Error('unexpected history access')),
         execution: () => ({}),
-        operation: () => Effect.succeed({ signal: { aborted: false } }),
-        cancelInactive: () => Effect.void,
         receipts: Effect.succeed([]),
         wakeInbox: Effect.void,
         confirmReadable: () => Effect.void,
@@ -1856,12 +2148,16 @@ describe('native coordinator failure boundaries', () => {
             Effect.gen(function* () {
               const repository = yield* OperationRepository;
               const scope = yield* Effect.scope;
+              const materializations = yield* FiberMap.make<string, void, never>();
+              const permits = yield* Semaphore.make(5);
               const core = new CoordinatorWorkflow(
                 { workspaceId: operation.workspaceId, machineId: operation.ownerMachineId },
                 ports,
                 repository,
                 activity,
-                scope
+                scope,
+                materializations,
+                permits
               );
               const exit = yield* Effect.exit(
                 scenario.startsWith('progress')

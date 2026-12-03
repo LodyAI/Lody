@@ -1,14 +1,15 @@
 import type { ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { Archive, ChevronDown, PanelLeft, Trash2, Undo2, X } from 'lucide-react';
+import { Archive, ChevronDown, Trash2, Undo2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
-import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import {
+  WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadClass,
   useWindowDragRegionClass,
   useWindowsCaptionPadClass,
@@ -18,6 +19,8 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
+import { cn } from '@/lib/utils';
+import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';
 
@@ -118,7 +121,8 @@ export function WebArchiveScreen({
   children,
 }: WebArchiveScreenProps) {
   const { t } = useTranslation();
-  const isLeftSidebarHidden = !useAtomValue(navigationSidebarVisibleAtom);
+  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
   const windowDragClass = useWindowDragRegionClass();
@@ -145,6 +149,7 @@ export function WebArchiveScreen({
   ]
     .filter(Boolean)
     .join(' ');
+  const dragExemptClassName = windowDragClass ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
   return (
     <Tooltip.Provider>
@@ -159,17 +164,10 @@ export function WebArchiveScreen({
           )}
         >
           {isLeftSidebarHidden ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              icon
-              onClick={() => showNavigationSidebar()}
-              aria-label={t('sessions.leftSidebar.show', 'Show navigation sidebar')}
-              className={stylex.props(styles.sidebarToggle).className}
-            >
-              <PanelLeft {...stylex.props(styles.glyph)} />
-            </Button>
+            <SidebarHistoryControls
+              onToggleSidebar={() => showNavigationSidebar()}
+              className={cn(stylex.props(styles.sidebarToggle).className, dragExemptClassName)}
+            />
           ) : null}
           {isMultiSelectMode ? (
             <>
@@ -178,6 +176,7 @@ export function WebArchiveScreen({
                 size="small"
                 icon
                 aria-label={t('archive.multiSelect.exit', 'Exit selection')}
+                className={dragExemptClassName}
                 onClick={onExitMultiSelect}
               >
                 <X {...stylex.props(styles.glyph)} />
@@ -193,6 +192,7 @@ export function WebArchiveScreen({
                 size="small"
                 disabled={selectedCount === 0 || isBulkActionBusy || bulkRestoreDisabled}
                 title={bulkRestoreDisabled ? bulkRestoreDisabledReason : undefined}
+                className={dragExemptClassName}
                 onClick={onBulkRestore}
               >
                 <Undo2 {...stylex.props(styles.glyphSmall)} />
@@ -202,6 +202,7 @@ export function WebArchiveScreen({
                 variant="destructive"
                 size="small"
                 disabled={selectedCount === 0 || isBulkActionBusy}
+                className={dragExemptClassName}
                 onClick={onRequestBulkDelete}
               >
                 <Trash2 {...stylex.props(styles.glyphSmall)} />
@@ -218,7 +219,12 @@ export function WebArchiveScreen({
                 <Menu.Root>
                   <Menu.Trigger
                     render={
-                      <Button type="button" variant="ghost" size="small">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="small"
+                        className={dragExemptClassName}
+                      >
                         <span {...stylex.props(styles.scopeLabel)}>{scopeLabel}</span>
                         <ChevronDown {...stylex.props(styles.chevron)} />
                       </Button>

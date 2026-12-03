@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-
-// @vitest-environment jsdom
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -17,13 +15,10 @@ import {
   type PrTabViewData,
   type PrTabViewState,
 } from '../src/components/sessions/pr-tab-view';
+import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-link-context';
+import { createTestI18n, withTestI18n } from './test-i18n';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (_key: string, fallback?: string, opts?: Record<string, unknown>) =>
-      (fallback ?? _key).replace(/\{\{(\w+)\}\}/g, (_m, name: string) => String(opts?.[name])),
-  }),
-}));
+const testI18n = createTestI18n();
 
 // Markdown mounts start browser-only lazy imports (including KaTeX copy-tex).
 // Keep this suite's document alive until those imports finish, even when a
@@ -100,14 +95,17 @@ describe('PrTabView refresh button', () => {
 
     flushSync(() => {
       root?.render(
-        createElement(PrTabView, {
-          repoFullName: 'loro-dev/lody',
-          prNumber: 42,
-          state: props.state,
-          data: 'data' in props ? props.data : data,
-          isRefreshing: props.isRefreshing,
-          onRefresh,
-        })
+        withTestI18n(
+          createElement(PrTabView, {
+            repoFullName: 'loro-dev/lody',
+            prNumber: 42,
+            state: props.state,
+            data: 'data' in props ? props.data : data,
+            isRefreshing: props.isRefreshing,
+            onRefresh,
+          }),
+          testI18n
+        )
       );
     });
 
@@ -153,11 +151,83 @@ describe('PrTabView refresh button', () => {
     expect(stack?.textContent).toContain('Merge this stack on GitHub.');
   });
 
+  it('opens stacked PR layers in the PR panel on primary click and leaves modifier clicks external', () => {
+    const opened: PrLinkTarget[] = [];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(
+            PrLinkProvider,
+            { onOpenPrTab: (target) => opened.push(target) },
+            createElement(PrTabView, {
+              repoFullName: 'loro-dev/lody',
+              prNumber: 42,
+              state: 'ready',
+              data: {
+                ...data,
+                pullRequest: {
+                  ...pullRequest,
+                  stack: {
+                    number: 7,
+                    position: 2,
+                    size: 2,
+                    baseRef: 'main',
+                    pullRequests: [
+                      {
+                        number: 41,
+                        title: 'Foundation',
+                        state: 'closed',
+                        draft: false,
+                        merged: true,
+                      },
+                      { number: 42, title: 'Feature', state: 'open', draft: false, merged: false },
+                    ],
+                  },
+                },
+              },
+            })
+          ),
+          testI18n
+        )
+      );
+    });
+
+    const foundationLink = container.querySelector<HTMLAnchorElement>(
+      'a[aria-label="Merged: Foundation #41"]'
+    )!;
+    const modEvent = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      metaKey: true,
+    });
+    flushSync(() => {
+      foundationLink.dispatchEvent(modEvent);
+    });
+    expect(modEvent.defaultPrevented).toBe(false);
+    expect(opened).toEqual([]);
+
+    const primaryEvent = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+    });
+    flushSync(() => {
+      foundationLink.dispatchEvent(primaryEvent);
+    });
+    expect(primaryEvent.defaultPrevented).toBe(true);
+    expect(opened).toEqual([{ repoFullName: 'loro-dev/lody', prNumber: 41 }]);
+  });
+
   it('keeps the top refresh button clickable while the initial load is spinning', () => {
     const { button, onRefresh } = renderView({ state: 'loading', data: null });
 
     expect(button.disabled).toBe(false);
-    expect(button.querySelector('.animate-spin')).not.toBeNull();
+    expect(button.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')).not.toBeNull();
 
     flushSync(() => {
       button.click();
@@ -229,12 +299,15 @@ describe('PrTabView document', () => {
     root = createRoot(container);
     flushSync(() => {
       root?.render(
-        createElement(PrTabView, {
-          repoFullName: 'loro-dev/lody',
-          prNumber: 42,
-          state: 'ready',
-          data: viewData,
-        })
+        withTestI18n(
+          createElement(PrTabView, {
+            repoFullName: 'loro-dev/lody',
+            prNumber: 42,
+            state: 'ready',
+            data: viewData,
+          }),
+          testI18n
+        )
       );
     });
     return container;
@@ -307,11 +380,14 @@ describe('PrTabView load failure', () => {
     }
     flushSync(() => {
       root?.render(
-        createElement(PrTabView, {
-          repoFullName: 'loro-dev/lody',
-          prNumber: 42,
-          ...props,
-        })
+        withTestI18n(
+          createElement(PrTabView, {
+            repoFullName: 'loro-dev/lody',
+            prNumber: 42,
+            ...props,
+          }),
+          testI18n
+        )
       );
     });
     return container;
@@ -405,15 +481,18 @@ describe('PrTabView merge card', () => {
     root = createRoot(container);
     flushSync(() => {
       root?.render(
-        createElement(PrTabView, {
-          repoFullName: 'loro-dev/lody',
-          prNumber: 42,
-          state: 'ready',
-          data: { ...data, pullRequest: pr },
-          onMerge: vi.fn(),
-          onSetState: vi.fn(),
-          ...extra,
-        })
+        withTestI18n(
+          createElement(PrTabView, {
+            repoFullName: 'loro-dev/lody',
+            prNumber: 42,
+            state: 'ready',
+            data: { ...data, pullRequest: pr },
+            onMerge: vi.fn(),
+            onSetState: vi.fn(),
+            ...extra,
+          }),
+          testI18n
+        )
       );
     });
     const el = container;

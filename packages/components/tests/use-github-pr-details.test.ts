@@ -1,20 +1,28 @@
 // @vitest-environment jsdom
-
-// @vitest-environment jsdom
-// @vitest-environment jsdom
-// @vitest-environment jsdom
 import { act, createElement, useEffect } from 'react';
+import { useStore } from 'jotai';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { GitHubCheckRunsSummary, GitHubMergeResult, GitHubPullRequestDetails } from '@lody/shared';
+import {
+  clearSessionPrMergeStatus,
+  sessionPrMergeStatusesAtom,
+} from '../src/atoms/session-pr-merge-status';
+import type {
+  GitHubCheckRunsSummary,
+  GitHubMergeResult,
+  GitHubPullRequestDetails,
+} from '@lody/shared';
 
 const githubMocks = vi.hoisted(() => ({
   githubBranchExists: vi.fn(),
+  githubCompareCommits: vi.fn(),
   githubCreatePRIssueComment: vi.fn(),
   githubDeleteBranch: vi.fn(),
   githubFetchCheckRuns: vi.fn(),
+  githubFetchFileBytesAtCommit: vi.fn(),
   githubFetchPRIssueComments: vi.fn(),
   githubFetchPRReviewComments: vi.fn(),
+  githubFetchPullRequestCommits: vi.fn(),
   githubFetchPullRequestDetails: vi.fn(),
   githubFetchPullRequestReviews: vi.fn(),
   githubMarkPullRequestReadyForReview: vi.fn(),
@@ -59,6 +67,7 @@ vi.mock('../src/hooks/use-recoverable-convex-query', () => ({
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => convexAuthMock.state,
+  useOptionalAuthenticatedConvex: () => convexAuthMock.state,
 }));
 
 vi.mock('@lody/cloud-api', () => ({
@@ -76,6 +85,8 @@ const githubTokenMockModule = vi.hoisted(() => ({
     _mode: 'read' | 'write',
     run: (token: string) => Promise<unknown>
   ) => run('github-token'),
+  isGitHubOperationTokenConnectionLostError: (error: unknown) =>
+    error instanceof Error && error.message === 'Connection lost while action was in flight',
   isGitHubUnauthorizedTokenError: (error: unknown) =>
     Boolean(
       error &&
@@ -115,11 +126,14 @@ vi.mock('@lody/shared', async (importOriginal) => {
     getServerNow: () => Date.now(),
     GitHubPermissionError,
     githubBranchExists: githubMocks.githubBranchExists,
+    githubCompareCommits: githubMocks.githubCompareCommits,
     githubCreatePRIssueComment: githubMocks.githubCreatePRIssueComment,
     githubDeleteBranch: githubMocks.githubDeleteBranch,
     githubFetchCheckRuns: githubMocks.githubFetchCheckRuns,
+    githubFetchFileBytesAtCommit: githubMocks.githubFetchFileBytesAtCommit,
     githubFetchPRIssueComments: githubMocks.githubFetchPRIssueComments,
     githubFetchPRReviewComments: githubMocks.githubFetchPRReviewComments,
+    githubFetchPullRequestCommits: githubMocks.githubFetchPullRequestCommits,
     githubFetchPullRequestDetails: githubMocks.githubFetchPullRequestDetails,
     githubFetchPullRequestReviews: githubMocks.githubFetchPullRequestReviews,
     githubMarkPullRequestReadyForReview: githubMocks.githubMarkPullRequestReadyForReview,
@@ -128,10 +142,15 @@ vi.mock('@lody/shared', async (importOriginal) => {
   };
 });
 
-import type { GitHubPrDetailsData, UseGitHubPrDetailsInput, UseGitHubPrDetailsResult } from '../src/hooks/use-github-pr-details';
+import type {
+  GitHubPrDetailsData,
+  UseGitHubPrDetailsInput,
+  UseGitHubPrDetailsResult,
+} from '../src/hooks/use-github-pr-details';
 
 const { getAuthRecoveryBackoffMs, useGitHubPrDetails } =
   await import('../src/hooks/use-github-pr-details');
+const { useGitHubPrDiff } = await import('../src/hooks/use-github-pr-diff');
 const { TestCloudPlatformProvider, TestOrdinaryWorkspaceProvider } =
   await import('./test-platform');
 
@@ -206,6 +225,8 @@ function Probe({
   );
 }
 
+let currentStore: ReturnType<typeof useStore> | null = null;
+
 function AdmittedProbe({
   input,
   onResult,
@@ -213,6 +234,7 @@ function AdmittedProbe({
   input: UseGitHubPrDetailsInput;
   onResult: (result: UseGitHubPrDetailsResult) => void;
 }) {
+  currentStore = useStore();
   const result = useGitHubPrDetails(input);
   useEffect(() => {
     onResult(result);
@@ -859,5 +881,280 @@ describe('useGitHubPrDetails target isolation', () => {
     );
 
     expect(githubMocks.githubFetchPullRequestDetails).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps merging and updates session merge status when switching conversations mid-merge', async () => {
+    identityMocks.versions = { repositoryId: 123, repoFullName: 'loro-dev/lody' };
+    const headFetchDeferred = createDeferred<GitHubPullRequestDetails>();
+    const mergeDeferred = createDeferred<GitHubMergeResult>();
+    await renderHook({
+      sessionId: 'session-1',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 1,
+    });
+    await waitForResult((result) => result.data?.pullRequest.number === 1);
+    const store = currentStore!;
+
+    githubMocks.githubFetchPullRequestDetails.mockReturnValueOnce(headFetchDeferred.promise);
+    githubMocks.githubMergePullRequest.mockReturnValueOnce(mergeDeferred.promise);
+
+    let mergePromise: Promise<boolean> | null = null;
+    await act(async () => {
+      mergePromise = currentResult?.mergePullRequest('merge') ?? null;
+    });
+    expect(store.get(sessionPrMergeStatusesAtom)['session-1']).toEqual({
+      phase: 'merging',
+      prNumber: 1,
+      repoFullName: 'loro-dev/lody',
+    });
+
+    await renderHook({
+      sessionId: 'session-2',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 2,
+    });
+    await waitForResult((result) => result.data?.pullRequest.number === 2);
+
+    await act(async () => {
+      headFetchDeferred.resolve(createPullRequest(1, { headSha: 'sha-1-fresh' }));
+    });
+    await waitForResult(() => githubMocks.githubMergePullRequest.mock.calls.length === 1);
+    expect(githubMocks.githubMergePullRequest).toHaveBeenCalledWith(
+      'github-token',
+      'loro-dev/lody',
+      1,
+      { method: 'merge', sha: 'sha-1-fresh' }
+    );
+
+    await renderHook({
+      sessionId: 'session-1',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 1,
+    });
+    expect(currentResult?.isMerging).toBe(true);
+
+    await renderHook({
+      sessionId: 'session-2',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 2,
+    });
+    await waitForResult((result) => result.data?.pullRequest.number === 2);
+
+    await act(async () => {
+      mergeDeferred.resolve({ sha: 'merged-sha', merged: true, message: 'merged' });
+      await mergePromise;
+    });
+
+    expect(currentResult?.data?.pullRequest.number).toBe(2);
+    expect(currentResult?.data?.pullRequest.merged).toBe(false);
+    expect(store.get(sessionPrMergeStatusesAtom)['session-1']).toEqual({
+      phase: 'merged',
+      prNumber: 1,
+      repoFullName: 'loro-dev/lody',
+    });
+    clearSessionPrMergeStatus(store, 'session-1');
+  });
+
+  it('marks session merge failed and rejects when a background merge fails after switching away', async () => {
+    identityMocks.versions = { repositoryId: 123, repoFullName: 'loro-dev/lody' };
+    const mergeDeferred = createDeferred<GitHubMergeResult>();
+    githubMocks.githubMergePullRequest.mockReturnValueOnce(mergeDeferred.promise);
+
+    await renderHook({
+      sessionId: 'session-fail',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 1,
+    });
+    await waitForResult((result) => result.data?.pullRequest.number === 1);
+    const store = currentStore!;
+
+    let mergePromise: Promise<boolean> | null = null;
+    await act(async () => {
+      mergePromise = currentResult?.mergePullRequest('merge') ?? null;
+    });
+    const mergeOutcome = mergePromise!.catch((err: unknown) => err);
+
+    await renderHook({
+      sessionId: 'session-other',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 2,
+    });
+    await waitForResult((result) => result.data?.pullRequest.number === 2);
+
+    let caughtError: unknown;
+    await act(async () => {
+      mergeDeferred.reject(new Error('Required status check failed'));
+      caughtError = await mergeOutcome;
+    });
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toBe('Required status check failed');
+    expect(store.get(sessionPrMergeStatusesAtom)['session-fail']).toEqual({
+      phase: 'failed',
+      prNumber: 1,
+      repoFullName: 'loro-dev/lody',
+      error: 'Required status check failed',
+    });
+    clearSessionPrMergeStatus(store, 'session-fail');
+  });
+
+  it('falls back to anonymous read-only mode when an unassociated cross-repo PR is public and not linked', async () => {
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, options: RequestInit) => {
+        expect(options.credentials).toBe('omit');
+        return new Response(
+          JSON.stringify({ id: 555, private: false, full_name: 'external/public-repo' })
+        );
+      })
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'external/public-repo',
+      prNumber: 300,
+    });
+    await waitForResult((result) => result.state === 'ready');
+
+    expect(currentResult?.data?.pullRequest.number).toBe(300);
+    expect(currentResult?.canWrite).toBe(false);
+    expect(currentResult?.error).toBeNull();
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[0]).toBe('');
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+    await act(async () => {
+      await expect(currentResult!.postComment('nope')).rejects.toThrow('repository identity');
+      await expect(currentResult!.mergePullRequest('merge')).rejects.toThrow('repository identity');
+    });
+  });
+
+  it('surfaces the access error without session repair when an unassociated cross-repo PR is private and not linked', async () => {
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 404 }))
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'external/private-repo',
+      prNumber: 301,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error?.message).toBe('Repository is not linked to this workspace');
+    expect(currentResult?.canWrite).toBe(false);
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+  });
+
+  it('does not touch session merge status when merging an unassociated PR', async () => {
+    identityMocks.versions = null;
+    githubMocks.githubMergePullRequest.mockResolvedValueOnce({
+      sha: 'merged-sha',
+      merged: true,
+      message: 'merged',
+    });
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'other/linked-repo',
+      prNumber: 88,
+    });
+    await waitForResult((result) => result.state === 'ready');
+    const store = currentStore!;
+
+    await act(async () => {
+      await currentResult?.mergePullRequest('squash');
+    });
+
+    expect(store.get(sessionPrMergeStatusesAtom)).toEqual({});
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+  });
+
+  it('loads PR diffs for an unassociated cross-repo PR even without a pre-existing cache row', async () => {
+    identityMocks.versions = null;
+    githubMocks.githubFetchPullRequestCommits.mockResolvedValueOnce([
+      {
+        sha: 'head-1',
+        message: 'feat',
+        authorLogin: 'alice',
+        authoredAt: '2026-11-01T00:00:00Z',
+        htmlUrl: null,
+        parentSha: 'base-1',
+      },
+    ]);
+    githubMocks.githubCompareCommits.mockResolvedValueOnce({
+      mergeBaseSha: 'base-1',
+      files: [
+        {
+          path: 'src/app.ts',
+          status: 'modified',
+          additions: 2,
+          deletions: 1,
+          changes: 3,
+          patch: null,
+          previousPath: null,
+        },
+      ],
+    });
+
+    let diffResult: ReturnType<typeof useGitHubPrDiff> | null = null;
+    const selection = { type: 'all' as const };
+    function DiffProbe() {
+      const value = useGitHubPrDiff({
+        workspaceId: 'workspace-1',
+        repoFullName: 'other/linked-repo',
+        prNumber: 88,
+        baseRef: 'main',
+        baseSha: 'base-1',
+        headSha: 'head-1',
+        selection,
+      });
+      useEffect(() => {
+        diffResult = value;
+      }, [value]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(
+            TestOrdinaryWorkspaceProvider,
+            { workspaceId: 'workspace-1' },
+            createElement(DiffProbe)
+          )
+        )
+      );
+    });
+    for (let i = 0; i < 20 && diffResult?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(diffResult?.state).toBe('ready');
+    expect(diffResult?.files.map((file) => file.path)).toEqual(['src/app.ts']);
   });
 });

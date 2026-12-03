@@ -1,3 +1,4 @@
+import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
 import { daemonLossObserver } from './e2ee/client-loss-observer';
 import type { AuthorizeEncryptedExecution, EncryptedAgentExecution } from './e2ee/agent-execution';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
@@ -6,6 +7,7 @@ import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
   CliType,
@@ -35,6 +37,8 @@ import { traceAsync } from '@/utils/trace-span';
 import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sampler';
 import type { WorkspaceWatchCoordinatorApi } from '@/lib/code-collab/workspace-watch-coordinator';
 import type { CloudPort } from '@lody/platform';
+import { assertRetainedE2eeModeAllowsOpen } from '@/lib/e2ee/retained-binding';
+import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 
 const BUILTIN_AGENT_CONFIG_INITIAL_RETRY_DELAY_MS = 10_000;
@@ -43,8 +47,11 @@ const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
 interface LodyOptions {
   /** A successful authenticated ledger read of this encrypted workspace; see Fleet. */
   onEncryptedAuthorityConfirmed?: (startedAt: AuthorityStamp) => void;
-  /** True while execution relies on an outage window. */
-  onEncryptedWindowNotice?: (active: boolean) => void;
+  /** True while execution relies on an outage window, with that window's ends. */
+  onEncryptedWindowNotice?: (
+    active: boolean,
+    window?: import('./e2ee/execution-authorization').E2eeAccessWindow
+  ) => void;
   remoteAutomation?: {
     handshake: () => Promise<import('@lody/shared/automations').RemoteAutomationHandshake>;
     control: (input: {
@@ -70,7 +77,16 @@ interface LodyOptions {
   localWorkspaceCatalog?: LocalWorkspaceCatalogService;
   memoryPressure: MemoryPressureSnapshotSource;
   machineLifecycleCapability: MachineLifecycleCapability;
+  hostsEncryptedWorkspace?: () => boolean;
+  prepareManagedUpgrade?: (
+    requestId: string,
+    target: string,
+    upgrade?: ManagedDaemonUpgradeOptions
+  ) => Promise<string>;
   closeSessionTerminals?: (sessionId: SessionId) => void;
+  hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
+  /** See `MessageHandlerConfig.readHostedPresenceStates`. */
+  readHostedPresenceStates?: () => LodyPresenceStateMap[];
   cleanupLocalProjectWorktreeSetupIfUnreferenced?: (
     localProjectId: LocalProjectId
   ) => Promise<void>;
@@ -86,9 +102,14 @@ interface LodyOptions {
     reason: 'member-removed' | 'device-revoked'
   ) => Promise<void>;
   onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
+  isMachineIdentityRestoreIdle?: () => boolean;
+  sealMachineIdentityRestore?: () => boolean;
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
   cloudPort: CloudPort;
+  /** A verified encrypted owner promoted in place by local pairing activation. `create`
+   * takes ownership: it closes this handle itself if it fails before returning. */
+  encryptedWorkspace?: CliE2eeWorkspaceLegacy;
 }
 export class Lody {
   private logger: Logger;
@@ -110,8 +131,23 @@ export class Lody {
   private pendingBuiltinAgentConfigRetryCliTypes = new Set<CliType>();
   private builtinAgentConfigRetryAttempt = 0;
   private builtinAgentRegistrationStarted = false;
+  /** Publishes this machine's Sorbet store to its Machine Flock; see `sorbet-store-mirror.ts`. */
+  private readonly sorbetStoreMirror: SorbetStoreMirrorLoop;
 
   static async create(options: LodyOptions): Promise<Lody> {
+    const handed = options.encryptedWorkspace;
+    if (!handed) return Lody.createOwned(options);
+    try {
+      if (options.contentMode !== 'e2ee') throw new Error('e2ee_workspace_unavailable');
+      return await Lody.createOwned(options);
+    } catch (error) {
+      // Close is idempotent: an owner that already closed it returns the same receipt.
+      await handed.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private static async createOwned(options: LodyOptions): Promise<Lody> {
     // Register the optional local Roost adapter before any session document can
     // resolve its backend. The selector remains metadata-driven, so legacy and
     // new Loro sessions continue to use the built-in backend by default.
@@ -122,6 +158,13 @@ export class Lody {
       options.contentMode !== 'e2ee'
     )
       throw new Error('workspace_mode_unsupported');
+    // Every runtime start re-checks the retained pairing binding, so neither a
+    // listing nor a stale cached row can open an encrypted workspace as plaintext.
+    assertRetainedE2eeModeAllowsOpen(options.userId, {
+      id: options.workspaceId,
+      contentMode: options.contentMode,
+      genesisHash: options.genesisHash,
+    });
     const encrypted = options.contentMode === 'e2ee';
     let e2ee: CliE2eeWorkspaceLegacy | undefined;
     let resolveRemovalOwner: (value: Lody | null) => void = () => {};
@@ -131,16 +174,13 @@ export class Lody {
     if (!workspaceSupports({ mode: encrypted ? 'protected' : 'plaintext' }, 'rpc')) {
       if (!options.genesisHash || !options.cloudPort.e2ee)
         throw new Error('e2ee_workspace_unavailable');
-      const { openCliE2eeWorkspaceLegacy } = await import('./e2ee/workspace-legacy');
-      e2ee = await openCliE2eeWorkspaceLegacy({
-        accountId: options.userId,
-        workspaceId: options.workspaceId,
-        genesisHash: options.genesisHash,
-        cloud: options.cloudPort.e2ee,
+      const callbacks = {
         onUnavailable: () => options.logger.debug('e2ee_background_unavailable'),
         onAuthorityConfirmed: options.onEncryptedAuthorityConfirmed,
-        onWindowNotice: options.onEncryptedWindowNotice,
-        onRemoved: async (reason, recorded) => {
+        onRemoved: async (
+          reason: 'member-removed' | 'device-revoked',
+          recorded: boolean
+        ): Promise<void> => {
           const owner = await removalOwner;
           if (!owner) return;
           owner.encryptedRevocation =
@@ -159,21 +199,26 @@ export class Lody {
             throw cause;
           }
         },
-      });
-      // Unimplemented channels cannot inherit their ordinary plaintext sinks.
+      };
+      if (options.encryptedWorkspace) {
+        // Activation already verified admission and the current key on this owner.
+        e2ee = options.encryptedWorkspace;
+        e2ee.adopt(callbacks);
+      } else {
+        const { openCliE2eeWorkspaceLegacy } = await import('./e2ee/workspace-legacy');
+        e2ee = await openCliE2eeWorkspaceLegacy({
+          machineId: options.machineId,
+          accountId: options.userId,
+          workspaceId: options.workspaceId,
+          genesisHash: options.genesisHash,
+          cloud: options.cloudPort.e2ee,
+          onWindowNotice: options.onEncryptedWindowNotice,
+          ...callbacks,
+        });
+      }
       options = {
         ...options,
-        cloudPort: {
-          ...options.cloudPort,
-          streamsTokens: null,
-          notifications: null,
-          attachmentUpload: null,
-          remotePreview: null,
-          remoteAutomation: undefined,
-          sessionSharing: null,
-          prAssociation: null,
-          githubTokens: null,
-        },
+        cloudPort: encryptedRuntimeCloudPort(options.cloudPort, options.userId),
       };
     }
     let manager: LoroDocumentManager | undefined;
@@ -191,6 +236,9 @@ export class Lody {
         machineUserId: options.cloudPort.identity.userId,
         ledgerIdentity: e2ee.ledgerIdentity,
         authorizeMachineTarget: e2ee.authorizeMachineTarget,
+        ...(typeof e2ee.subscribeExecutionEvidence === 'function'
+          ? { subscribeEvidence: e2ee.subscribeExecutionEvidence }
+          : {}),
         journal: lazyExecutionJournal(join(e2ee.repositoryDirectory, 'execution.sqlite'), Date.now),
         authorizeExecution: options.authorizeEncryptedExecution ?? e2ee.authorizeExecution,
         isExecutionOpen: e2ee.isExecutionOpen,
@@ -225,17 +273,38 @@ export class Lody {
           }),
         resolveVerifiedOriginal: (intent, lookup) => {
           const owner = manager;
-          const loaded = owner?.sessions.get(intent.sessionId as SessionId)?.handle?.doc;
+          const loaded = owner?.sessions.get(intent.sessionId as SessionId);
           if (!e2ee || typeof e2ee.resolveVerifiedExecutionOriginal !== 'function')
             return Effect.succeed(undefined);
           const resolve = e2ee.resolveVerifiedExecutionOriginal;
-          if (loaded || !lookup?.origin || !owner) return resolve(intent, loaded, lookup);
+          const fromSession = (session: typeof loaded) => {
+            const backend = session?.getSessionBackend?.();
+            if (backend?.kind !== 'roost') return resolve(intent, session?.handle?.doc, lookup);
+            return resolve(
+              intent,
+              {
+                readUserTurn: async (id) => {
+                  const result = await backend.readTurn(id);
+                  if (
+                    result.state === 'ready' &&
+                    result.turn.role === 'user' &&
+                    result.turn.id === id
+                  )
+                    return result.turn;
+                  if (result.state !== 'missing') throw new Error('e2ee_history_turn_unavailable');
+                  return undefined;
+                },
+              },
+              lookup
+            );
+          };
+          if (loaded || !lookup?.origin || !owner) return fromSession(loaded);
           // A derivation origin may live in a session this daemon has not opened yet.
           return Effect.tryPromise({
             try: () => owner.getOrCreateSessionDoc(intent.sessionId as SessionId),
             catch: (cause) => cause,
           }).pipe(
-            Effect.flatMap((session) => resolve(intent, session.handle?.doc, lookup)),
+            Effect.flatMap(fromSession),
             Effect.catch(() => Effect.succeed(undefined))
           );
         },
@@ -287,6 +356,8 @@ export class Lody {
       throw error;
     });
     const lody = new Lody(options, manager, encryptedExecution);
+    const history = options.cloudPort.access.roostHistory;
+    if (history) manager.enableRoostCloudHistory(options.machineId, history);
     lody.encryptedWorkspace = e2ee;
     if (e2ee)
       lody.clientLossReceipt = daemonLossObserver.register(
@@ -322,6 +393,11 @@ export class Lody {
     this.machineId = options.machineId;
     this.machineName = options.machineName;
     this.supportRegistryAgentTypes = options.supportRegistryAgentTypes ?? [];
+    this.sorbetStoreMirror = startSorbetStoreMirrorLoop({
+      document: documentManager,
+      machineId: this.machineId,
+      logger: this.logger,
+    });
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
         new SessionManager(
@@ -335,11 +411,8 @@ export class Lody {
       workspaceDocument: documentManager,
       memoryPressure: options.memoryPressure,
       handlerConfig: {
-        sorbetCredentials: createSorbetCredentialsHandler(
-          documentManager,
-          this.machineId,
-          this.logger
-        ),
+        sorbetCredentials: createSorbetCredentialsHandler(documentManager, this.machineId),
+        refreshSorbetStoreMirror: () => this.sorbetStoreMirror.refresh(),
         token: this.token,
         encryptedWorkspace: options.contentMode === 'e2ee',
         encryptedExecution: options.contentMode === 'e2ee' ? encryptedExecution : undefined,
@@ -350,16 +423,22 @@ export class Lody {
         machineName: this.machineName,
         cliVersion: pkg.version,
         machineLifecycleCapability: options.machineLifecycleCapability,
+        hostsEncryptedWorkspace: options.hostsEncryptedWorkspace,
+        prepareManagedUpgrade: options.prepareManagedUpgrade,
         supportRegistryAgentTypes: this.supportRegistryAgentTypes,
         ...(options.localWorkspaceCatalog
           ? { localWorkspaceCatalog: options.localWorkspaceCatalog }
           : {}),
         closeSessionTerminals: options.closeSessionTerminals,
+        hasSessionTerminals: options.hasSessionTerminals,
+        readHostedPresenceStates: options.readHostedPresenceStates,
         cleanupLocalProjectWorktreeSetupIfUnreferenced:
           options.cleanupLocalProjectWorktreeSetupIfUnreferenced,
         onInboxAvailabilityChange: options.onInboxAvailabilityChange,
         onFatalAuthFailure: options.onFatalAuthFailure,
         onProcessLifecycleAction: options.onProcessLifecycleAction,
+        isMachineIdentityRestoreIdle: options.isMachineIdentityRestoreIdle,
+        sealMachineIdentityRestore: options.sealMachineIdentityRestore,
         workspaceWatchCoordinator: options.workspaceWatchCoordinator,
         readWorkspaceAccess: options.readWorkspaceAccess,
         remoteAutomation: options.remoteAutomation,
@@ -390,9 +469,12 @@ export class Lody {
       this.machineId,
       (input) => this.runtime.offerEncryptedRpcTurn(input),
       (event) => this.logger.debug('[e2ee-rpc-timing]', event),
-      (request, context) => this.runtime.handleEncryptedFeatureRpc(request, context)
+      (request, context) => this.runtime.handleEncryptedFeatureRpc(request, context),
+      (sessionId) => this.runtime.resolveSessionHistoryAccessTarget(sessionId),
+      (sessionId) => this.runtime.resolveSessionExecutionScope(sessionId)
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
+    this.sorbetStoreMirror.start();
   }
 
   async registerAgent(cliTypes: CliType[]): Promise<void> {
@@ -568,9 +650,11 @@ export class Lody {
   }
 
   prepareForShutdown = () => this.runtime.prepareForShutdown();
+  stopNewIdentityRestoreDispatch = () => this.runtime.stopNewIdentityRestoreDispatch();
 
   cleanup = async () => {
     this.cleanedUp = true;
+    this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
       clearTimeout(this.builtinAgentConfigRetryTimer);
       this.builtinAgentConfigRetryTimer = undefined;
@@ -600,6 +684,14 @@ export class Lody {
     return await this.runtime.dispatchLocalMachineRpc(message, signal);
   }
 
+  async dispatchRemoteMachineRpcProxy(
+    message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    return await this.runtime.dispatchRemoteMachineRpcProxy(message, signal, deadlineAtMs);
+  }
+
   isControlPlaneReady(): boolean {
     // Ready == nothing needs recovering. Deliberately NOT gated on
     // `isTransportConnected()`: that is the raw aggregate status, which reads
@@ -619,6 +711,10 @@ export class Lody {
 
   getActiveSessionCount(): number {
     return this.runtime.getActiveSessionCount();
+  }
+
+  isMachineIdentityRestoreIdle(): boolean {
+    return this.runtime.isMachineIdentityRestoreIdle();
   }
 
   async authorizeScheduleExecution(request: ScheduleAuthorizationRequest): Promise<boolean> {
@@ -714,10 +810,6 @@ export class Lody {
   async resolveAutomationWorkdir(sessionId: SessionId): Promise<string | null> {
     const manager = this.runtime.getSessionManager();
     return manager ? await manager.resolveSessionWorkdir(sessionId) : null;
-  }
-
-  onSessionTerminated(handler: (sessionId: SessionId) => void): () => void {
-    return this.runtime.onSessionTerminated(handler);
   }
 
   getConnectedRoomCount(): number {
