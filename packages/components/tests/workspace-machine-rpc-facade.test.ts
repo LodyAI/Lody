@@ -1127,6 +1127,119 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     expect(networkUsed).toBe(false);
   });
+
+  it('routes MCP App requests over the local bridge and reports bridge failures as unavailable', async () => {
+    const request = { op: 'load' as const, sessionId, toolCallId: 'call-1', userId: 'owner' };
+    const loaded = {
+      type: 'session/mcp-app_response' as const,
+      sessionId,
+      toolCallId: 'call-1',
+      ok: true as const,
+      result: { toolInput: {}, toolResult: null },
+    };
+    const sent: unknown[] = [];
+    const replies = [
+      { ok: true, result: loaded },
+      { ok: false, error: 'request_timeout' },
+    ];
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (_channel: string, message: unknown) => {
+          sent.push(message);
+          return replies.shift();
+        },
+      },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected cloud client');
+      },
+    });
+
+    await expect(facade.requestSessionMcpApp(localMachineId, request)).resolves.toEqual(loaded);
+    await expect(facade.requestSessionMcpApp(localMachineId, request)).resolves.toEqual({
+      type: 'session/mcp-app_response',
+      sessionId,
+      toolCallId: 'call-1',
+      ok: false,
+      code: 'MCP_APP_UNAVAILABLE',
+      error: 'request_timeout',
+    });
+    expect(sent[0]).toMatchObject({ method: 'session/mcp-app', params: request });
+  });
+
+  it('reports a remote MCP App request that got no response as unavailable', async () => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => ({ requestSessionMcpApp: async () => null }) as never,
+    });
+
+    await expect(
+      facade.requestSessionMcpApp(remoteMachineId, {
+        op: 'tool_call',
+        sessionId,
+        toolCallId: 'call-1',
+        userId: 'owner',
+        name: 'expand',
+      })
+    ).resolves.toMatchObject({ ok: false, code: 'MCP_APP_UNAVAILABLE' });
+  });
+
+  it('serves a remote MCP App over Streams only in a plaintext workspace', async () => {
+    const request = {
+      op: 'load' as const,
+      sessionId,
+      toolCallId: 'call-1',
+      userId: 'owner',
+    };
+    const remoteResult = {
+      type: 'session/mcp-app_response' as const,
+      sessionId,
+      toolCallId: 'call-1',
+      ok: true as const,
+      result: { app: { version: 1 }, toolInput: {}, toolResult: { content: [] } },
+    };
+    const forwarded: unknown[] = [];
+    const createFacade = (protectedContent: boolean) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent,
+        getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestSessionMcpApp: async (sent: unknown) => {
+              forwarded.push(sent);
+              return remoteResult;
+            },
+          }) as never,
+      });
+
+    await expect(createFacade(false).requestSessionMcpApp(remoteMachineId, request)).resolves.toBe(
+      remoteResult
+    );
+    expect(forwarded).toEqual([request]);
+
+    await expect(
+      createFacade(true).requestSessionMcpApp(remoteMachineId, request)
+    ).resolves.toMatchObject({ ok: false, code: 'MCP_APP_UNAVAILABLE' });
+    expect(forwarded).toHaveLength(1);
+  });
 });
 
 describe('machine bug report client log', () => {

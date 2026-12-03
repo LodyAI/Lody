@@ -10,6 +10,7 @@ import {
   type ModelInfo,
   type SessionHistoryInput,
   type SessionId,
+  type SessionMcpAppRequest,
   type WorkspaceId,
 } from '@lody/shared';
 
@@ -351,11 +352,22 @@ function createChatStatusHarness(overrides: { sessionDoc?: Record<string, unknow
     isTransportConnected: vi.fn(() => true),
   };
 
+  const mcpAppRequests: SessionMcpAppRequest[] = [];
   const agentClient = {
     isCreated: vi.fn(() => true),
     prompt: vi.fn(async () => ({})),
     setSessionMode: vi.fn(async () => {}),
     unstable_setSessionModel: vi.fn(async () => {}),
+    requestMcpApp: async (request: SessionMcpAppRequest) => {
+      mcpAppRequests.push(request);
+      return {
+        type: 'session/mcp-app_response' as const,
+        sessionId: request.sessionId,
+        toolCallId: request.toolCallId,
+        ok: true as const,
+        result: {},
+      };
+    },
     currentModel: undefined,
   };
 
@@ -409,7 +421,7 @@ function createChatStatusHarness(overrides: { sessionDoc?: Record<string, unknow
     }
   );
 
-  return { handler, sessionId, sessionDoc };
+  return { handler, sessionId, sessionDoc, mcpAppRequests };
 }
 
 describe('MessageHandler chat status transitions', () => {
@@ -450,6 +462,35 @@ describe('MessageHandler chat status transitions', () => {
     } finally {
       read.mockRestore();
     }
+  });
+
+  it('proxies MCP App requests only for callers with session machine access', async () => {
+    const { handler, sessionId, mcpAppRequests } = createChatStatusHarness({});
+    const request = (userId: string) =>
+      handler.handleLocalMachineRpc({
+        method: 'session/mcp-app',
+        machineId: 'm-1',
+        workspaceId: 'ws-1',
+        params: { op: 'load', sessionId, toolCallId: 'tool-1', userId },
+      });
+
+    expect(await request('other-member')).toEqual({
+      ok: true,
+      result: {
+        type: 'session/mcp-app_response',
+        sessionId,
+        toolCallId: 'tool-1',
+        ok: false,
+        code: 'MCP_APP_ACCESS_DENIED',
+        error: 'MCP App access verification denied',
+      },
+    });
+    expect(mcpAppRequests).toEqual([]);
+
+    expect(await request('u-1')).toMatchObject({ ok: true, result: { ok: true } });
+    expect(mcpAppRequests).toEqual([
+      { op: 'load', sessionId, toolCallId: 'tool-1', userId: 'u-1' },
+    ]);
   });
 
   it('updates an existing assistant entry with the latest model info', async () => {

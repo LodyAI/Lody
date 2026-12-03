@@ -117,6 +117,7 @@ function mount(
     disclosure,
     mobile = false,
     deferDisclosure = false,
+    keepMounted,
   }: {
     strict?: boolean;
     suppress?: { current: boolean };
@@ -133,6 +134,8 @@ function mount(
     disclosure?: { key: string; headerOffset: number; headerHeight: number };
     mobile?: boolean;
     deferDisclosure?: boolean;
+    /** Row keys held mounted wherever the viewport is. */
+    keepMounted?: readonly string[];
   } = {}
 ): Ctx {
   let keys = initialKeys;
@@ -259,6 +262,7 @@ function mount(
         ))}
         rowMeta={shown.map((key, index) => meta(key, index))}
         item={Row}
+        keepMounted={keepMounted?.map((key) => shown.indexOf(key))}
         initialWindowReady
         hidden={isHidden()}
         onScroll={(offset) => {
@@ -350,6 +354,29 @@ function keysOnScreen(keys: string[], scrollTop: number): string[] {
   const last = Math.ceil((scrollTop + VIEWPORT) / ROW) - 1;
   return keys.slice(first, last + 1);
 }
+
+it('keeps a far-off row element through scrolling and older rows without moving the reader', async () => {
+  const keys = rowKeys(60);
+  const ctx = mount('kept-row' as SessionId, keys, undefined, { keepMounted: ['r5'] });
+  try {
+    await ctx.settle();
+    const kept = rowElement(ctx, 'r5');
+    expect(mountedKeys(ctx)).not.toContain('r6');
+
+    act(() => ctx.handle.current?.scrollRowToTop(20, { smooth: false }));
+    await ctx.settle();
+    expect(rowElement(ctx, 'r5')).toBe(kept);
+    expect(screenTopOf(ctx, 'r20')).toBe(0);
+
+    ctx.setKeys([...Array.from({ length: 10 }, (_, i) => `older${i}`), ...keys]);
+    await ctx.settle();
+    expect(rowElement(ctx, 'r5')).toBe(kept);
+    expect(screenTopOf(ctx, 'r20')).toBe(0);
+    expect(screenTopOf(ctx, 'r5')).toBe(-15 * ROW);
+  } finally {
+    unmount(ctx);
+  }
+});
 
 it.each([
   { mobile: false, headerOffset: 80, shift: 0 },

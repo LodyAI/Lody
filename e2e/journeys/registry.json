@@ -985,6 +985,80 @@
       "estimatedMinutes": 3
     },
     {
+      "id": "LODY-MCPAPP-001",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Open an MCP App card and round-trip an app-initiated tool call",
+      "owner": "mcp-app-host",
+      "feature": "src/features/mcp-app.feature",
+      "fixture": "mcp-app-scripted-acp",
+      "fingerprint": "021fc3e69d883fbd05965bd3150ca8155caf60ca410cb07d521a47221d793874",
+      "ownerPaths": [
+        "packages/components/src/components/ai-gui/mcp-app/",
+        "packages/components/src/hooks/use-mcp-app-host.ts",
+        "apps/electron/src/main/services/mcp-app-sandbox.ts",
+        "apps/electron/src/main/services/mcp-app-frame-theme.ts",
+        "apps/electron/src/main/ipc/services/app-ipc.ts",
+        "apps/cli/src/agent/agent-client.ts",
+        "apps/cli/src/lib/message-handler.ts",
+        "apps/cli/src/session/session-execution-service.ts",
+        "packages/shared/src/mcp-app.ts",
+        "packages/shared/src/acp/history-apply.ts"
+      ],
+      "actions": [
+        {
+          "id": "settings.createMcpAppCapableAgent"
+        },
+        {
+          "id": "appearance.commitDarkTheme"
+        },
+        {
+          "id": "session.sendMcpAppToolPrompt"
+        },
+        {
+          "id": "mcpApp.callAppVisibleTool"
+        },
+        {
+          "id": "desktop.reloadMainWindow"
+        },
+        {
+          "id": "session.scrollMcpAppOutOfView"
+        },
+        {
+          "id": "appearance.commitLightTheme"
+        }
+      ],
+      "checkpoints": [
+        "initialize advertises client mcpApps version 1 and the tool call renders an Opened Synthetic Board card",
+        "the credentialless frame loads lody-mcp-app://sandbox/, is sandboxed to allow-scripts only, and shows the loaded tool result in inline mode",
+        "with Dark committed, the app reads prefers-color-scheme dark in its first script and paints its dark @media background while the frame element stays transparent",
+        "the app runs in the opaque null origin and can write and read localStorage, sessionStorage, and document.cookie",
+        "one app-initiated add_card call reaches the ACP extension method and its result updates the frame",
+        "after a main window reload the app starts with empty localStorage, and its earlier values never reach the Electron user-data directory while a renderer control value does",
+        "scrolling far away and back keeps the same app document without another load or resource read",
+        "committing Light switches the same app document live to prefers-color-scheme light and its light background"
+      ],
+      "cleanup": ["owned ACP process exits with the isolated desktop"],
+      "coverage": {
+        "renderer": "MCP App card, sandboxed frame, and postMessage bridge",
+        "electronIpc": "Real window, app protocol, and Session RPC",
+        "bundledCli": "MCP App load, resource, and tool-call proxy",
+        "durableState": "Tool-call MCP App descriptor in history",
+        "externalWire": "MCP App-capable scripted ACP"
+      },
+      "signals": {
+        "criticality": 3,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3
+    },
+    {
       "id": "LODY-PROJECT-002",
       "state": "active",
       "priority": "P1",

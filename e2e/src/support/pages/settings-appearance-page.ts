@@ -12,9 +12,13 @@ export class SettingsAppearancePage {
   constructor(private readonly page: Page) {}
 
   async commitLightTheme(): Promise<void> {
+    await this.commitTheme('light');
+  }
+
+  async commitTheme(theme: 'dark' | 'light'): Promise<void> {
     const settings = await this.openAppearanceSettings();
-    await this.selectTheme(settings, 'light');
-    await this.expectThemeState('light');
+    await this.selectTheme(settings, theme);
+    await this.expectThemeState(theme);
     await this.closeSettings(settings);
   }
 
