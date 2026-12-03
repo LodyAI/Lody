@@ -21,9 +21,15 @@ import {
 } from '@/agent/drivers/negotiate-connection';
 import type { V1WireConnection } from '@/agent/drivers/v1/v1-driver';
 import type { V2WireConnection } from '@/agent/drivers/v2/v2-driver';
-import { asKnownV2 } from '@/agent/drivers/v2/v2-event-mapper';
 import {
-  projectV2NotificationToLegacyNotifications,
+  applyDomainEventToEntityStore,
+  asAgentWireSessionId,
+  createAcpEntityStore,
+  resolveEntitySessionScope,
+} from '@lody/shared/agent-domain';
+import { asKnownV2, mapV2SessionNotification } from '@/agent/drivers/v2/v2-event-mapper';
+import {
+  projectEntityTransitionsToLegacyNotifications,
   toLegacyConfigOptions,
 } from '@/agent/drivers/v2/v2-legacy-compat';
 import { parseLodyExtensionCapabilities } from '@/agent/drivers/extensions/lody-extensions';
@@ -106,7 +112,8 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
 
 class AcpReplayCollectorClient {
   readonly notifications: AcpSessionNotification[] = [];
-  private readonly seenV2ToolCallIds = new Set<string>();
+  private readonly entityStore = createAcpEntityStore();
+  private rootSessionId: string | null = null;
   private replayCompleted = false;
   private replayCompleteWaiters: Array<() => void> = [];
 
@@ -123,6 +130,9 @@ class AcpReplayCollectorClient {
   }
 
   async v2SessionUpdate(params: V2UpdateSessionNotification): Promise<void> {
+    if (this.rootSessionId === null) {
+      this.rootSessionId = params.sessionId;
+    }
     const known = asKnownV2(params.update);
     if (known.sessionUpdate === 'replay_complete') {
       this.replayCompleted = true;
@@ -131,7 +141,16 @@ class AcpReplayCollectorClient {
       }
       return;
     }
-    const projected = projectV2NotificationToLegacyNotifications(params, this.seenV2ToolCallIds);
+    const domainEvents = mapV2SessionNotification(params, (wireSessionId) =>
+      resolveEntitySessionScope(this.entityStore, asAgentWireSessionId(wireSessionId))
+    );
+    const transitions = domainEvents.map((ev) =>
+      applyDomainEventToEntityStore(this.entityStore, ev)
+    );
+    const projected = projectEntityTransitionsToLegacyNotifications(
+      transitions,
+      this.rootSessionId
+    );
     for (const notification of projected) {
       this.notifications.push(parseSessionNotification(notification));
     }

@@ -45,7 +45,6 @@ import {
 } from '@lody/shared';
 import {
   asAgentWireSessionId,
-  childSessionScope,
   rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
@@ -141,7 +140,7 @@ import {
 } from './drivers/v2/v2-event-mapper';
 import {
   domainConfigOptionsToLegacy,
-  projectV2NotificationToLegacyNotifications,
+  projectEntityTransitionsToLegacyNotifications,
   toLegacyAuthMethods,
   toLegacyConfigOptions,
   toLegacyRequestPermission,
@@ -598,8 +597,6 @@ export type AcpWriteTextFileEvidence = {
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
   private activitySnapshot: SessionActivitySnapshot | null = null;
-  private readonly seenV2ToolCallIds = new Set<string>();
-  private readonly childSessionParents = new Map<string, string>();
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
   logger: Logger;
@@ -1154,22 +1151,14 @@ export class AgentClient {
     return true;
   }
 
-  private resolveV2SessionScope = (wireSessionId: string): SessionScope => {
-    const parentId = this.childSessionParents.get(wireSessionId);
-    if (parentId && parentId !== wireSessionId) {
-      return childSessionScope(
-        this.resolveV2SessionScope(parentId),
-        asAgentWireSessionId(wireSessionId)
-      );
-    }
-    return rootSessionScope(asAgentWireSessionId(wireSessionId));
-  };
-
   private isAcceptedV2SessionId(wireSessionId: string): boolean {
     if (this.acpSessionId === null) {
       return true;
     }
-    return wireSessionId === this.acpSessionId || this.childSessionParents.has(wireSessionId);
+    if (wireSessionId === this.acpSessionId) {
+      return true;
+    }
+    return this.sessionRuntime.isKnownSessionSync(asAgentWireSessionId(wireSessionId));
   }
 
   private convertAcpMcpServersToDomain(
@@ -1266,17 +1255,16 @@ export class AgentClient {
       return;
     }
 
+    const rootSessionId = this.acpSessionId ?? params.sessionId;
     const isRootSession = this.acpSessionId === null || params.sessionId === this.acpSessionId;
     const update = asKnownV2(params.update);
+    const resolvedScope = await this.sessionRuntime.resolveSessionScope(
+      asAgentWireSessionId(params.sessionId)
+    );
 
-    if (update.sessionUpdate === 'subagent_update') {
-      this.childSessionParents.set(update.sessionId, params.sessionId);
-    }
-
-    const domainEvents = mapV2SessionNotification(params, this.resolveV2SessionScope);
-    if (domainEvents.length > 0) {
-      await this.sessionRuntime.ingestEvents(domainEvents);
-    }
+    const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
+    const transitions =
+      domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
 
     if (isRootSession) {
       if (update.sessionUpdate === 'state_update') {
@@ -1344,9 +1332,9 @@ export class AgentClient {
       }
     }
 
-    const projected = projectV2NotificationToLegacyNotifications(params, this.seenV2ToolCallIds);
+    const projected = projectEntityTransitionsToLegacyNotifications(transitions, rootSessionId);
     for (const notification of projected) {
-      if (isRootSession) {
+      if (isRootSession && notification.update.sessionUpdate !== 'subagent_event') {
         this.handleGoalSessionInfoUpdate(notification);
         this.handleCodexWarningSessionInfoUpdate(notification);
         this.handleAgentSessionTitleUpdate(notification);
@@ -1559,7 +1547,9 @@ export class AgentClient {
     if (!sessionId || this.transport.kind === 'disconnected') {
       throw new Error('[ACP_SUBAGENT_UNAVAILABLE] ACP session is not connected');
     }
-    const isV2Child = this.transport.kind === 'v2' && this.childSessionParents.has(taskId);
+    const isV2Child =
+      this.transport.kind === 'v2' &&
+      (await this.sessionRuntime.isChildSession(asAgentWireSessionId(taskId)));
     if (!isV2Child && this.lodyCapabilities.subagents?.cancel !== true) {
       throw new Error('[ACP_SUBAGENT_UNSUPPORTED] Agent did not advertise subagent management');
     }
@@ -1660,7 +1650,8 @@ export class AgentClient {
   }
 
   private markSubagentsDisconnected(): void {
-    if (!this.acpSessionId) return;
+    const rootSessionId = this.acpSessionId;
+    if (!rootSessionId) return;
     for (const [runId, previous] of this.subagentSnapshots) {
       if (previous.state !== 'pending' && previous.state !== 'running') continue;
       const snapshot: LodySubagentSnapshot = {
@@ -1671,13 +1662,25 @@ export class AgentClient {
       };
       this.subagentSnapshots.set(runId, snapshot);
       this.options.onUpdateMessage({
-        sessionId: this.acpSessionId,
+        sessionId: rootSessionId,
         update: {
           sessionUpdate: 'subagent_event',
-          event: { version: 1, sessionId: this.acpSessionId, runId, type: 'snapshot', snapshot },
+          event: { version: 1, sessionId: rootSessionId, runId, type: 'snapshot', snapshot },
         },
       });
     }
+    void this.sessionRuntime
+      .markSubagentsDisconnected()
+      .then((transitions) => {
+        if (transitions.length === 0) return;
+        for (const notification of projectEntityTransitionsToLegacyNotifications(
+          transitions,
+          rootSessionId
+        )) {
+          this.options.onUpdateMessage(notification);
+        }
+      })
+      .catch(() => {});
   }
 
   private isKnownSubagentInteraction(meta: Record<string, unknown> | null | undefined): boolean {
@@ -1989,11 +1992,9 @@ export class AgentClient {
     this.availableCommands = undefined;
     this.antigravitySessionCwd = null;
     this.activitySnapshot = null;
-    this.seenV2ToolCallIds.clear();
-    this.childSessionParents.clear();
-    await this.sessionRuntime.resetSessionStartup();
     this.markSubagentsDisconnected();
     this.subagentSnapshots.clear();
+    await this.sessionRuntime.resetSessionStartup();
 
     const grokClientIdentifier = getV1GrokClientIdentifier(
       this.options.sessionId,
@@ -2912,6 +2913,11 @@ export class AgentClient {
     const outcome: Promise<SteerOutcomeResult> = submitPromise.then(
       (verdict): SteerOutcomeResult => {
         if (verdict.status === 'inserted') {
+          if (verdict.messageId) {
+            void this.sessionRuntime
+              .recordSubmittedUserMessageId(wireSessionId, verdict.messageId)
+              .catch(() => {});
+          }
           void this.sessionRuntime.withSteerBarrier(() => releasedPromise).catch(() => {});
           return {
             outcome: 'applied',
