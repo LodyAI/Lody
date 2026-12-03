@@ -257,6 +257,36 @@ export class AgentSessionRuntimeLegacy {
     );
   }
 
+  async runUserMessageSubmission(
+    wireSessionId: AgentWireSessionId,
+    submit: (signal: AbortSignal) => Promise<SubmissionOutcome>,
+    signal?: AbortSignal
+  ): Promise<SubmissionOutcome> {
+    this.assertNotDisposed('session/prompt');
+    const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
+      rt.submitUserMessage({
+        wireSessionId,
+        submitEffect: Effect.tryPromise({
+          try: (effSignal) => Promise.resolve().then(() => submit(effSignal)),
+          catch: (cause) =>
+            new AgentWireOperationError({
+              operationName: 'session/prompt',
+              cause,
+            }),
+        }),
+      })
+    );
+    const exit = await this.managed.runPromiseExit(program, signal ? { signal } : undefined);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    const squashed = Cause.squash(exit.cause);
+    if (squashed instanceof AgentWireOperationError) {
+      throw squashed.cause instanceof Error ? squashed.cause : squashed;
+    }
+    throw squashed;
+  }
+
   async resolveSessionScope(wireSessionId: AgentWireSessionId): Promise<SessionScope> {
     if (this.disposed) {
       return rootSessionScope(wireSessionId);
