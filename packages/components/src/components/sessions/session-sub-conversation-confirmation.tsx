@@ -246,6 +246,16 @@ export function SessionSubConversationConfirmationView({
   onAnswer: (choice: SubConversationChoice) => void;
 }) {
   const { t } = useTranslation();
+  const returnTarget = useRef<{ row: HTMLElement; scope: HTMLElement; index: number } | null>(null);
+  const wasOpen = useRef(false);
+  if (pending && !wasOpen.current) {
+    const row = document.activeElement?.closest<HTMLElement>('[data-scope-item]');
+    const scope = row?.closest<HTMLElement>('[data-focus-scope]');
+    returnTarget.current = row && scope ? {
+      row, scope, index: Array.from(scope.querySelectorAll('[data-scope-item]')).indexOf(row),
+    } : null;
+  }
+  wasOpen.current = pending !== null;
   // Keep the last counts while the dialog animates out.
   const shown = useRef(pending);
   if (pending) shown.current = pending;
@@ -284,7 +294,16 @@ export function SessionSubConversationConfirmationView({
       }}
     >
       {/* The plain question focuses Archive so Enter confirms; Esc cancels. */}
-      <AlertDialog.Content initialFocus={count === 0 ? () => plainConfirmRef.current : undefined}>
+      <AlertDialog.Content
+        initialFocus={count === 0 ? () => plainConfirmRef.current : undefined}
+        finalFocus={() => {
+          const target = returnTarget.current;
+          if (!target || target.row.isConnected || !target.scope.isConnected) return true;
+          const rows = Array.from(target.scope.querySelectorAll<HTMLElement>('[data-scope-item]'))
+            .filter((row) => row.closest('[data-focus-scope]') === target.scope && !row.hasAttribute('disabled'));
+          return rows[Math.min(target.index, rows.length - 1)] ?? target.scope;
+        }}
+      >
         <AlertDialog.Header>
           {count === 0 ? (
             <>

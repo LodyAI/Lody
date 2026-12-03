@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react';
+import { SessionSubConversationConfirmationView } from '../src/components/sessions/session-sub-conversation-confirmation';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -100,6 +101,46 @@ describe('focus-scope keyboard navigation', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     document.body.innerHTML = '';
+  });
+
+  it.each([false, true])('restores an archived row only while focus is unclaimed (%s)', async (moveAway) => {
+    const render = (ids: string[]) => (
+      <Provider><FocusScope id="archive-list">
+        {ids.map((id) => <button key={id} data-scope-item="row" data-id={id}>{id}</button>)}
+      </FocusScope><button data-outside>Elsewhere</button></Provider>
+    );
+    await act(async () => root.render(render(['first', 'archived', 'next'])));
+    const archived = container.querySelector<HTMLElement>('[data-id="archived"]')!;
+    const outside = container.querySelector<HTMLElement>('[data-outside]')!;
+    await act(async () => { archived.focus(); if (moveAway) outside.focus(); });
+    await act(async () => root.render(render(['first', 'next'])));
+    expect(document.activeElement).toBe(moveAway ? outside : container.querySelector('[data-id="next"]'));
+  });
+
+  it.each([['first'], []])('keeps the list reachable after removing its final row (%j)', async (...remaining) => {
+    const ids = remaining as string[];
+    const render = (rows: string[]) => <Provider><FocusScope id="archive-last">
+      {rows.map((id) => <button key={id} data-scope-item="row" data-id={id}>{id}</button>)}
+    </FocusScope></Provider>;
+    await act(async () => root.render(render(['first', 'last'])));
+    await act(async () => container.querySelector<HTMLElement>('[data-id="last"]')!.focus());
+    await act(async () => root.render(render(ids)));
+    expect(document.activeElement).toBe(container.querySelector(ids.length ? '[data-id="first"]' : '[data-focus-scope="archive-last"]'));
+  });
+
+  it('returns from archive confirmation to a surviving row when the trigger was removed', async () => {
+    const render = (open: boolean, removed = false) => <Provider>
+      <FocusScope id="confirm-archive">
+        {!removed && <button data-scope-item="row" data-id="archive-trigger">Archive</button>}
+        <button data-scope-item="row" data-id="survivor">Survivor</button>
+      </FocusScope>
+      <SessionSubConversationConfirmationView pending={open ? { action: 'archive', count: 0, workingCount: 0 } : null} onAnswer={() => {}} />
+    </Provider>;
+    await act(async () => root.render(render(false)));
+    await act(async () => container.querySelector<HTMLElement>('[data-id="archive-trigger"]')!.focus());
+    await act(async () => root.render(render(true)));
+    await act(async () => root.render(render(false, true)));
+    expect(document.activeElement).toBe(container.querySelector('[data-id="survivor"]'));
   });
 
   it('moves only inside the active list and restores its item across scope switches', async () => {

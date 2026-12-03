@@ -270,6 +270,7 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
   forwardedRef
 ) {
   const localRef = useRef<HTMLDivElement | null>(null);
+  const focusedRow = useRef<{ element: HTMLElement; index: number } | null>(null);
   const activeScopeId = useAtomValue(activeFocusScopeAtom);
   const setActiveScopeId = useSetAtom(activeFocusScopeAtom);
 
@@ -281,11 +282,33 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
     [id, setActiveScopeId]
   );
 
+  useEffect(() => {
+    const root = localRef.current;
+    if (!root) return;
+    const observer = new MutationObserver(() => {
+      const remembered = focusedRow.current;
+      if (!remembered || root.contains(remembered.element)) return;
+      focusedRow.current = null;
+      // Async removals must not pull focus back from a dialog or another control.
+      if (document.activeElement !== document.body || !root.isConnected || !isVisible(root)) return;
+      const items = getScopeItems(root, DEFAULT_ITEM_SELECTOR);
+      const next = items[Math.min(remembered.index, items.length - 1)];
+      if (next) focusScopeItem(id, next);
+      else root.focus({ preventScroll: true });
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [id]);
+
   const activate = (target: EventTarget | null) => {
     setActiveScopeId(id);
     if (!(target instanceof HTMLElement)) return;
     const item = target.closest<HTMLElement>(DEFAULT_ITEM_SELECTOR);
     if (item?.closest('[data-focus-scope]') === localRef.current) {
+      focusedRow.current = {
+        element: item,
+        index: getScopeItems(localRef.current!, DEFAULT_ITEM_SELECTOR).indexOf(item),
+      };
       rememberScopeItem(id, item);
       return;
     }
