@@ -529,7 +529,11 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     const room = { kind: 'loro_doc' as const, id: docId }
     await createDocRoom(client, workspaceId, docId)
     const pulled = await pullNativeRooms(client, workspaceId, [room])
-    return { pulled, version: (await client.inspectDocCausal(workspaceId, room)).version }
+    return {
+      pulled,
+      version: (await client.inspectDocCausal(workspaceId, room)).version,
+      deleted: (await (await workspaceMeta(workspaceId)).readDoc(docId))?.deleted === true
+    }
   }
 
   /** Resolves true once the workspace's content remote replicates, false after `timeoutMs`. */

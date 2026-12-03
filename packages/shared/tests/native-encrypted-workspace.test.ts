@@ -43,10 +43,12 @@ import { LoroRepo, type JsonObject } from 'loro-repo';
 import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createHistoryWriter } from '../src/history-writer';
 import {
+  deferredScope,
   legacyConfirmedVersions,
   replayLegacyBacklog,
   replayLegacyBacklogUntilDone,
   type LegacyBacklogReplay,
+  type LegacyBacklogScope,
 } from '../src/native-legacy-backlog';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
 import { createRemoteHistoryCommands } from '../src/session-data/remote-document';
@@ -713,8 +715,22 @@ describe("a desktop's legacy backlog on the native engine", () => {
     return { dir, cursors, offline, repo, url };
   };
   /** The window's replay, with main's checks, progress and writer as in production. */
-  const replay = async (d: Device, replica: Awaited<ReturnType<typeof legacyReplica>>) => {
-    const storage = new FileSystemStorageAdaptor({ baseDir: replica.dir });
+  const replay = async (
+    d: Device,
+    replica: Awaited<ReturnType<typeof legacyReplica>>,
+    options: {
+      scope?: LegacyBacklogScope;
+      loaded?: string[];
+      failOnce?: string;
+    } = {}
+  ) => {
+    const files = new FileSystemStorageAdaptor({ baseDir: replica.dir });
+    const storage = Object.assign(Object.create(files) as FileSystemStorageAdaptor, {
+      loadDoc: (docId: string) => {
+        options.loaded?.push(docId);
+        return files.loadDoc(docId);
+      },
+    });
     const meta = metaOf(d);
     const settled = await readLegacyBacklogProgress(d.client, ws, source);
     return replayLegacyBacklog({
@@ -747,6 +763,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
       ownsFlock: (id) => isNativeFlockDocId(ws, id),
       isSessionDoc: isNativeSessionDocId,
       isReplicaDoc: isNativeReplicaDocId,
+      ...(options.scope ? { scope: options.scope } : {}),
       ports: {
         commitMeta: (command) => meta.commit(command),
         commitFlock: (id, bundle) => commitFlockPayloads(d.client, ws, id, [bundle]),
@@ -756,6 +773,10 @@ describe("a desktop's legacy backlog on the native engine", () => {
           return {
             ...port,
             applyPatch: async (ops, precondition) => {
+              if (options.failOnce === docId) {
+                delete options.failOnce;
+                throw new Error('connection closed');
+              }
               authorizeSessionPatch(ops as never, 'member-a');
               return port.applyPatch(ops, precondition);
             },
@@ -764,7 +785,11 @@ describe("a desktop's legacy backlog on the native engine", () => {
         sessionVersion: async (docId) => {
           await createDocRoom(d.client, ws, docId);
           const pulled = await pullNativeRooms(d.client, ws, [room(docId)]);
-          return { pulled, version: (await d.client.inspectDocCausal(ws, room(docId))).version };
+          return {
+            pulled,
+            version: (await d.client.inspectDocCausal(ws, room(docId))).version,
+            deleted: (await meta.readDoc(docId))?.deleted === true,
+          };
         },
       },
     });
@@ -779,7 +804,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const controller = new AbortController();
     cleanups.push(async () => controller.abort());
     return replayLegacyBacklogUntilDone({
-      round: () => replay(d, replica),
+      round: (scope) => replay(d, replica, scope ? { scope } : {}),
       waitForRemote: async (timeoutMs) => {
         const deadline = Date.now() + timeoutMs;
         while (!(await nativeRemoteReady(d.client, ws)) && Date.now() < deadline)
@@ -983,5 +1008,85 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const wo = await other.attach();
     cleanups.push(async () => wo.close());
     expect((await historyOn(other, docId)).map((each) => each.id)).toEqual(['before', 'between']);
+  }, 90_000);
+
+  it('once a replica is replayed in full, a later start reads none of its documents', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const replica = await legacyReplica();
+    await replica.offline(async (repo) => {
+      for (const docId of ['session-one', 'session-two']) {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(`${docId}-turn`));
+        await repo.persistDocNow(docId, doc);
+      }
+    });
+    const first: string[] = [];
+    expect((await replay(desktop, replica, { loaded: first })).deferred).toEqual([]);
+    expect(first.sort()).toEqual(['session-one', 'session-two']);
+    const later: string[] = [];
+    expect(await replay(desktop, replica, { loaded: later })).toEqual({
+      written: 0,
+      refused: [],
+      deferred: [],
+      unrecognized: [],
+    });
+    expect(later).toEqual([]);
+  }, 90_000);
+
+  it('a retry round reads only the documents the previous round deferred', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const replica = await legacyReplica();
+    await replica.offline(async (repo) => {
+      for (const docId of ['session-ready', 'session-flaky']) {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(`${docId}-turn`));
+        await repo.persistDocNow(docId, doc);
+      }
+    });
+    const options: Parameters<typeof replay>[2] = { failOnce: 'session-flaky' };
+    const first = await replay(desktop, replica, options);
+    expect(first.deferred).toEqual(['turn:session-flaky:session-flaky-turn']);
+    const loaded: string[] = [];
+    const retry = await replay(desktop, replica, {
+      scope: deferredScope(first.deferred),
+      loaded,
+    });
+    expect(loaded).toEqual(['session-flaky']);
+    expect(retry.deferred).toEqual([]);
+    expect(retry.written).toBe(1);
+  }, 90_000);
+
+  it('a confirmed Session the remote no longer holds is refused as deleted, not deferred forever', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const desktop = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-gone';
+    await serverSession(writer, docId, [turn('t1')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t2'));
+      await repo.persistDocNow(docId, doc);
+    });
+    const stream = createLoroStreamUrl({
+      bucketId,
+      streamId: getLoroStreamIdForDocId(ws as WorkspaceId, docId),
+      baseUrl,
+    });
+    expect((await fetch(stream, { method: 'DELETE' })).ok).toBe(true);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const result = await replay(desktop, replica);
+    expect(result.refused).toEqual([{ key: `session:${docId}`, reason: 'session_deleted' }]);
+    expect(result.deferred).toEqual([]);
+    expect((await replay(desktop, replica)).refused).toEqual([]);
   }, 90_000);
 });
