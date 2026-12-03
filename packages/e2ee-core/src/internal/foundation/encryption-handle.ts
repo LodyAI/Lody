@@ -12,7 +12,13 @@ type HandleState = {
 };
 
 const handles = new WeakMap<CryptoKey, HandleState>();
+let openHandles = 0;
 const fail = (code: string) => new ContentError({ code });
+
+/** Test-only observer of live (unwiped) in-isolate X-Wing encryption handles. */
+export function openEncryptionHandleCountForTests(): number {
+  return openHandles;
+}
 
 const opaqueHandle = (type: KeyType) =>
   Object.freeze({
@@ -63,11 +69,13 @@ export function createEncryptionHandle(
     closed: false,
   };
   handles.set(privateHandle, state);
+  openHandles++;
   let closing: Promise<void> | undefined;
   const closeAsync = () => {
     state.closed = true;
     return (closing ??= Promise.all([...state.active]).then(() => {
       state.seed.fill(0);
+      openHandles--;
     }));
   };
   const close = Effect.uninterruptible(Effect.promise(closeAsync));

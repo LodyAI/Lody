@@ -283,12 +283,14 @@ export function proposalOf(
     };
   });
 }
-/** Digest of protocol, genesis, length, head and actual authorization state; it names no signer. */
+/** Digest of protocol, genesis, length, head and actual authorization state; it names no signer.
+ * Uses the retained-state CBOR budget so active X-Wing key tables larger than the 2 MiB endorsed
+ * snapshot wire limit still produce their exact canonical digest. */
 export function stateDigestOf(s: InternalState): Result.Result<Bytes.RecordHash, LedgerError> {
   return Result.gen(function* () {
     const head = hashAt(s, s.hashes.length - 1)!;
     const body = yield* lift(
-      encodeSnapshotCbor([
+      encodeRetainedCbor([
         SNAPSHOT_BODY_VERSION,
         s.genesis.toBytes(),
         s.hashesOffset + s.hashes.length,

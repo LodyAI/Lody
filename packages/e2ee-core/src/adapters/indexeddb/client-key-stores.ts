@@ -10,6 +10,7 @@ import {
 } from '../../services/stores';
 import { DeviceIdentity } from '../../services/workspace';
 import type { ClientCustodyBinding } from '../../services/client-custody';
+import { MAX_CANDIDATE_ENVELOPES_BYTES } from '../../internal/foundation/cbor';
 import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import {
   openClientDatabase,
@@ -131,7 +132,7 @@ const candidate = (v: unknown) =>
       !epochOk(r.epoch) ||
       r.commitment.length !== 32 ||
       !boundedBytes(r.record, 8192) ||
-      !boundedBytes(r.envelopes, 8 * 1024 * 1024) ||
+      !boundedBytes(r.envelopes, MAX_CANDIDATE_ENVELOPES_BYTES) ||
       !boundedBytes(r.blob, 24576, r.outcome === 'Conflict' ? 0 : 1) ||
       (r.binding !== null && r.outcome !== 'Committed') ||
       (r.consumed && r.outcome === null)

@@ -2338,6 +2338,82 @@ describe('retained verified state', () => {
     );
   });
 
+  it('computes stateDigest and exports retained state when active X-Wing keys exceed 2 MiB', () => {
+    const o = org();
+    o.append(owner, o.device(phone, 0));
+    const base = ok(Ledger.exportVerifiedState(ok(o.verify())));
+    const root = ok(decodeRetainedCbor(base.bytes)) as CborValue[];
+    const state = root[4] as CborValue[];
+    const existingDevices = state[1] as Uint8Array;
+    const existingActiveEnc = state[9] as Uint8Array;
+    const existingCount = existingDevices.length / 70;
+
+    const rows: { pk: Uint8Array; row: Uint8Array; enc: Uint8Array }[] = [];
+    for (let i = 0; i < existingCount; i++) {
+      const row = existingDevices.slice(i * 70, (i + 1) * 70);
+      rows.push({
+        pk: row.slice(0, 32),
+        row,
+        enc: existingActiveEnc.slice(i * 1216, (i + 1) * 1216),
+      });
+    }
+    const baseEnc = deriveXWingPublicKey(filled(77))!;
+    for (let i = 0; i < 1650; i++) {
+      const pk = new Uint8Array(32);
+      pk[0] = 0xfe;
+      pk[1] = (i >> 8) & 0xff;
+      pk[2] = i & 0xff;
+      pk[3] = 1;
+      const enc = new Uint8Array(baseEnc);
+      enc[0] = i & 0xff;
+      enc[1] = (i >> 8) & 0x07;
+      enc[2] = 0;
+      const digest = createHash('sha256').update(enc).digest();
+      const row = new Uint8Array(70);
+      row.set(pk, 0);
+      row.set(digest, 32);
+      row[69] = 1;
+      rows.push({ pk, row, enc });
+    }
+    rows.sort((a, b) => Buffer.compare(a.pk, b.pk));
+    const devices = new Uint8Array(rows.length * 70);
+    const activeEnc = new Uint8Array(rows.length * 1216);
+    rows.forEach((item, index) => {
+      devices.set(item.row, index * 70);
+      activeEnc.set(item.enc, index * 1216);
+    });
+    const targetLength = rows.length + 10;
+    const largeState = [...state];
+    largeState[1] = devices;
+    largeState[9] = activeEnc;
+    const largeRoot = [...root];
+    largeRoot[2] = targetLength;
+    largeRoot[4] = largeState;
+    largeRoot[6] = targetLength - 1;
+    largeRoot[7] = base.head.toBytes();
+    largeRoot[8] = new Uint8Array(0);
+    const largeBytes = ok(encodeRetainedCbor(largeRoot));
+    expect(largeBytes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+
+    const restored = ok(
+      Ledger.restoreVerifiedState({
+        genesis: base.genesis,
+        head: base.head,
+        length: targetLength,
+        bytes: largeBytes,
+      })
+    );
+    const exported = ok(Ledger.exportVerifiedState(restored));
+    expect(exported.bytes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    expect(hex(exported.stateDigest)).toBe(hex(ok(Snapshots.ledgerStateDigest(restored))));
+    expect(hex(ok(Snapshots.comparisonNote(restored, publicKey(owner))).stateDigest)).toBe(
+      hex(exported.stateDigest)
+    );
+    const roundtripped = ok(Ledger.restoreVerifiedState(exported));
+    expect(roundtripped.inspectState().devices.size).toBe(rows.length);
+    expect(code(Snapshots.prepareLedgerSnapshot(restored, publicKey(owner)))).toBe('oversize');
+  });
+
   it('keeps every author and original epoch publication for pending workflows', () => {
     const o = history(),
       full = ok(o.verify()),

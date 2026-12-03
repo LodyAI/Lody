@@ -172,17 +172,15 @@ export function jsXWingOpen(
   let sharedSecret: Uint8Array | undefined;
   let key: Uint8Array | undefined;
   let nonce: Uint8Array | undefined;
+  let pt: Uint8Array | undefined;
   try {
     // Rejects non-contributory X25519 ciphertexts (throws on low-order ct_x).
     sharedSecret = ml_kem768_x25519.decapsulate(enc, seedCopy);
     const derived = deriveKeyAndNonce(sharedSecret, info);
     key = derived.key;
     nonce = derived.nonce;
-    const pt = chacha20poly1305(key, nonce, aad).decrypt(ct);
-    if (pt.length !== 32) {
-      pt.fill(0);
-      return null;
-    }
+    pt = chacha20poly1305(key, nonce, aad).decrypt(ct);
+    if (pt.length !== 32) return null;
     return new Uint8Array(pt);
   } catch {
     return null;
@@ -191,5 +189,6 @@ export function jsXWingOpen(
     sharedSecret?.fill(0);
     key?.fill(0);
     nonce?.fill(0);
+    pt?.fill(0);
   }
 }

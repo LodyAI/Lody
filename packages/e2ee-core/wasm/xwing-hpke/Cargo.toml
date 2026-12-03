@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha"] }
+x-wing = { version = "0.1.1", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.8", default-features = false }
 
 [profile.release]

@@ -188,7 +188,7 @@ Rotates the epoch key (`publish`), or removes a member and rotates in one
 signed record (`publishRemoving`, owner only).
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
-envelopes and 2 MiB encoded bytes. Ledger records and endorsed snapshots keep
+envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
 their 32-item array limit.
 
 `publishAbandoning(baseEpoch)` requires capability 2 and an Owner personal device. It reads the held, non-abandoned base key and signs tag11 through the same candidate/staging flow, skipping abandoned epochs in history recovery. The caller owns explicit confirmation. Every retry retains original bytes. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).

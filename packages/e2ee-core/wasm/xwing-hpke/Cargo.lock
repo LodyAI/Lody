@@ -240,6 +240,7 @@ name = "lody-xwing-hpke"
 version = "0.1.0"
 dependencies = [
  "hpke",
+ "x-wing",
  "zeroize",
 ]
 

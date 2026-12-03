@@ -214,7 +214,6 @@ describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () =
         await failure(Public.openEpochKeyHpke(keys, recipient, context, changed))
       ).toMatchObject({ code: 'open-failed' });
     }
-    // Non-contributory / low-order X25519 tail in enc (bytes 1088..1120) must be rejected in both WASM and JS.
     for (const wasm of [true, false]) {
       setXWingHpkeWasmEnabled(wasm);
       const lowEnc = bytes(v.enc);
@@ -231,12 +230,10 @@ describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () =
       await failure(Public.openEpochKeyHpke(other.encryption, recipient, context, payload()))
     ).toMatchObject({ code: 'recipient-mismatch' });
     await other.closeAsync();
-    // Invalid ML-KEM-768 modulus (>= 3329) in bytes 0..1152 is rejected.
     const badModulus = bytes(v.pkR);
     badModulus[0] = 0x01;
-    badModulus[1] = 0x0d; // 0x0d01 = 3329
+    badModulus[1] = 0x0d;
     expect(Result.isFailure(Public.Bytes.encryptionPublicKey(badModulus))).toBe(true);
-    // Low-order X25519 tail in bytes 1184..1216 is rejected.
     const badTail = bytes(v.pkR);
     badTail.fill(0, 1184, 1216);
     badTail[1184] = 1;

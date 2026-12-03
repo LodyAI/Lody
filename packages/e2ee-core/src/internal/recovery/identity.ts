@@ -127,7 +127,9 @@ export const validateRecoveryPackage = Effect.fnUntraced(function* (value: Recov
     )
       throw vaultError('invalid-input');
   });
-  const identity = yield* importRecoveryIdentity(value);
-  yield* disposeRecoveryIdentity(identity);
-  return identity;
+  return yield* Effect.acquireUseRelease(
+    importRecoveryIdentity(value),
+    (identity) => Effect.succeed(identity),
+    (identity) => disposeRecoveryIdentity(identity)
+  );
 });

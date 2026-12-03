@@ -16,6 +16,7 @@ import {
   decodeCandidateEnvelopesCbor,
   encodeCbor,
   encodeCandidateEnvelopesCbor,
+  MAX_CANDIDATE_ENVELOPES_BYTES,
 } from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
@@ -132,7 +133,7 @@ export interface EpochPublishResult extends SubmissionResult {
 }
 
 const MAX_BLOB = 24576;
-const MAX_ENVELOPES = 2 * 1024 * 1024;
+const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = (

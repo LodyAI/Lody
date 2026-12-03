@@ -36,6 +36,7 @@ import {
   encodeCandidateEnvelopesCbor,
   decodeSnapshotCbor,
   encodeSnapshotCbor,
+  MAX_CANDIDATE_ENVELOPES_BYTES,
   MAX_SNAPSHOT_BYTES,
 } from '../src/internal/foundation/cbor';
 import vector from './content-vector.json';
@@ -149,16 +150,35 @@ describe('bounded canonical CBOR', () => {
     ])
       expect(Result.isFailure(result) && result.failure.code).toBe('oversize');
 
+    const xwingEntry = [new Uint8Array(32).fill(0x11), new Uint8Array(1370).fill(0x22)];
+    const xwingEnvelopes = Array.from({ length: 4096 }, () => xwingEntry);
+    const xwingBytes = ok(encodeCandidateEnvelopesCbor(xwingEnvelopes));
+    expect(xwingBytes.byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    expect(xwingBytes.byteLength).toBeLessThanOrEqual(MAX_CANDIDATE_ENVELOPES_BYTES);
+    const decodedXwing = ok(decodeCandidateEnvelopesCbor(xwingBytes)) as readonly Uint8Array[][];
+    expect(decodedXwing).toHaveLength(4096);
+    expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
+    expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    const snapshotAttempt = decodeSnapshotCbor(xwingBytes);
+    expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
+
     // Array header + bstr header + payload exactly fills the local candidate budget.
-    const exact = [new Uint8Array(MAX_SNAPSHOT_BYTES - 6)];
+    const exact = [new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES - 6)];
     const full = ok(encodeCandidateEnvelopesCbor(exact));
-    expect(full.byteLength).toBe(MAX_SNAPSHOT_BYTES);
-    expect(ok(decodeCandidateEnvelopesCbor(full))).toEqual(exact);
+    expect(full.byteLength).toBe(MAX_CANDIDATE_ENVELOPES_BYTES);
+    const decodedFull = ok(decodeCandidateEnvelopesCbor(full)) as readonly Uint8Array[];
+    expect(decodedFull).toHaveLength(1);
+    expect(Buffer.from(decodedFull[0]!).equals(exact[0]!)).toBe(true);
     expect(
-      Result.isFailure(encodeCandidateEnvelopesCbor([new Uint8Array(MAX_SNAPSHOT_BYTES - 5)]))
+      Result.isFailure(
+        encodeCandidateEnvelopesCbor([new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES - 5)])
+      )
     ).toBe(true);
     expect(
-      Result.isFailure(decodeCandidateEnvelopesCbor(new Uint8Array(MAX_SNAPSHOT_BYTES + 1)))
+      Result.isFailure(
+        decodeCandidateEnvelopesCbor(new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES + 1))
+      )
     ).toBe(true);
     for (const wire of ['9817' + '80'.repeat(23), '9f80ff', '80ff', '824100'])
       expect(Result.isFailure(decodeCandidateEnvelopesCbor(hex(wire)))).toBe(true);

@@ -121,7 +121,7 @@ _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpoch
 
 换代纪元密钥（`publish`），或在一条签名记录中移除成员并换代（`publishRemoving`，仅 owner）。
 
-本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 2 MiB。
+本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 8 MiB。
 账本记录和背书快照仍保留数组最多 32 项的限制。
 
 `publishAbandoning(baseEpoch)` 仅允许已声明 capability 2 的 Owner 个人设备：读取本地持有的未废弃 baseEpoch 密钥，沿同一候选／暂存流程签署 tag11，历史钥链跳过废弃区间；调用方负责明确确认。所有重试保留原始字节。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。

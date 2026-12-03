@@ -523,7 +523,11 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   const decodeDevice = async (
     genesis: Bytes.GenesisHash,
     kind: 'personal' | 'machine',
-    blob: Uint8Array
+    blob: Uint8Array,
+    options?: {
+      readonly retain?: boolean;
+      readonly expected?: { readonly publicKey: Uint8Array; readonly enc: Uint8Array };
+    }
   ): Promise<NodeE2eeDevice> => {
     const opened = unseal(blob);
     try {
@@ -557,19 +561,32 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           roundtrip?.fill(0);
         }
       } catch (cause) {
-        if (managed && Result.isSuccess(managed)) void managed.success.closeAsync();
+        if (managed && Result.isSuccess(managed)) await managed.success.closeAsync();
         throw cause;
       } finally {
         ed.fill(0);
         x.fill(0);
       }
-      const publicSigning = await importKey('raw', key, 'Ed25519', true, ['verify']);
-      const proof = new Uint8Array([69, 50, 69, 69]);
-      if (!(await verify('Ed25519', publicSigning, await sign('Ed25519', signing, proof), proof))) {
+      try {
+        const publicSigning = await importKey('raw', key, 'Ed25519', true, ['verify']);
+        const proof = new Uint8Array([69, 50, 69, 69]);
+        if (!(await verify('Ed25519', publicSigning, await sign('Ed25519', signing, proof), proof)))
+          throw fail('corrupt');
+        if (
+          options?.expected &&
+          (!equal(key, options.expected.publicKey) ||
+            !equal(managed.success.enc.toBytes(), options.expected.enc))
+        )
+          throw fail('corrupt');
+      } catch (cause) {
         await managed.success.closeAsync();
-        throw fail('corrupt');
+        throw cause;
       }
-      openedEncryptionClosers.add(managed.success.closeAsync);
+      if (options?.retain === false) {
+        await managed.success.closeAsync();
+      } else {
+        openedEncryptionClosers.add(managed.success.closeAsync);
+      }
       return Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(key)),
         enc: managed.success.enc,
@@ -671,13 +688,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       // A committed local original remains recoverable even if readback fails.
       value.bound = id;
     }
-    const actual = await decodeDevice(genesis, value.kind, await readOwned(file, 32768));
-    if (
-      !equal(actual.publicKey.toBytes(), value.publicKey) ||
-      !equal(actual.enc.toBytes(), value.encryptionPublicKey)
-    )
-      throw fail('corrupt');
-    return actual;
+    return await decodeDevice(genesis, value.kind, await readOwned(file, 32768), {
+      expected: { publicKey: value.publicKey, enc: value.encryptionPublicKey },
+    });
   }
   const credentialContext = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
     new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), key.toBytes()]));
@@ -838,7 +851,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           const genesis = ownGenesis(inputGenesis);
           const file = pathFor(genesis, kind);
           try {
-            const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768));
+            const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768), {
+              retain: false,
+            });
             if (!retained.publicKey.equals(key)) return false;
           } catch (cause) {
             if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;

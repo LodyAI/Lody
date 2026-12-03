@@ -1,5 +1,5 @@
 import { Effect, Layer, Schema } from 'effect';
-import { bytesEqual } from '../../internal/foundation/cbor';
+import { bytesEqual, MAX_CANDIDATE_ENVELOPES_BYTES } from '../../internal/foundation/cbor';
 import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
@@ -8,7 +8,7 @@ import { openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c455243;
 const MAX_BLOB = 24576;
-const MAX_ENVELOPES = 8 * 1024 * 1024;
+const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const fail = (reason: LocalStoreError['reason']) =>
   new LocalStoreError({ store: 'EpochCandidateStore', reason });
 const Row = Schema.Struct({

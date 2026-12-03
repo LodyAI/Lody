@@ -1040,4 +1040,143 @@ describe('recovery admission during an undelivered epoch', () => {
       )
     );
   });
+
+  it('disposes and wipes imported X-Wing recovery handles when cancelled during importRecoveryIdentity', async () => {
+    const { envelopeFixture } = await import('./keys/fixture');
+    const { Bytes, makeWorkspaceRecovery } = await import('@lody/e2ee-core');
+    const { hashRecordBytes, verifyLedger } = await import('@lody/e2ee-core/protocol');
+    const { validateRecoveryPackage } = await import('../src/internal/recovery/identity');
+    const { openEncryptionHandleCountForTests } =
+      await import('../src/internal/foundation/encryption-handle');
+    const ok = Result.getOrThrow;
+    const f = envelopeFixture();
+    const records = f.records();
+    const view = () =>
+      ok(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const stores = memoryStores();
+          const { vault } = yield* createRecoveryVault({ locator: 'cancel-test', ...stores });
+          const bundle = yield* generateRecoveryPackage({
+            genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
+            membershipId: '0a'.repeat(16),
+            generation: 0,
+            trust: {
+              source: 'synthetic',
+              genesisRecord: records[0]!,
+              head: Buffer.from(view().head.toBytes()).toString('hex'),
+              length: view().length,
+            },
+          });
+          const reference = yield* vault.upload(bundle);
+          yield* vault.reserve(reference);
+
+          const interceptSecondImport = () => {
+            const subtle = globalThis.crypto.subtle;
+            const original = subtle.importKey.bind(subtle);
+            let entered!: () => void;
+            let release!: () => void;
+            const paused = new Promise<void>((resolve) => {
+              entered = resolve;
+            });
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            let blocked = false;
+            subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+              if (!blocked && args[0] === 'pkcs8' && args[3] === false) {
+                blocked = true;
+                entered();
+                await gate;
+              }
+              return await original(...args);
+            }) as SubtleCrypto['importKey'];
+            return {
+              paused,
+              release,
+              restore: () => {
+                subtle.importKey = original;
+                release();
+              },
+            };
+          };
+
+          const beforeValidate = openEncryptionHandleCountForTests();
+          const hook1 = interceptSecondImport();
+          try {
+            const fiber = yield* Effect.forkChild(validateRecoveryPackage(bundle));
+            yield* Effect.promise(() => hook1.paused);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeValidate + 1);
+            const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+            yield* Effect.yieldNow;
+            hook1.release();
+            yield* Fiber.await(interrupting);
+            const exit = yield* Fiber.await(fiber);
+            expect(Exit.hasInterrupts(exit)).toBe(true);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeValidate);
+          } finally {
+            hook1.restore();
+          }
+
+          const workflow = yield* makeWorkspaceRecovery({
+            vault,
+            local: stores.local,
+            genesis: f.context.genesis,
+            membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
+            personalSigner: f.owner.signer,
+            ledger: () => Effect.sync(view),
+            trust: {
+              source: 'synthetic',
+              genesisRecord: records[0]!,
+              head: Buffer.from(view().head.toBytes()).toString('hex'),
+              length: view().length,
+            },
+            submitOriginal: () => Effect.die('unexpected submit'),
+            fetchCurrentEnvelope: () => Effect.die('unexpected fetch'),
+            installed: {
+              saveAndReload: () => Effect.void,
+              read: () => Effect.die('unexpected read'),
+            },
+          });
+          const beforeUseIdentity = openEncryptionHandleCountForTests();
+          const hook2 = interceptSecondImport();
+          try {
+            const fiber = yield* Effect.forkChild(
+              workflow.restoreFromRecovery({
+                personal: {
+                  ...f.owner.signer,
+                  encryptionPublicKey: ok(Bytes.encryptionPublicKey(bundle.encryptionPublic)),
+                },
+                submitOriginalAsRecovery: () => Effect.die('unexpected submit'),
+              })
+            );
+            const reached = yield* Effect.race(
+              Effect.promise(() => hook2.paused).pipe(Effect.as('paused' as const)),
+              Fiber.await(fiber).pipe(Effect.map((early) => ({ early })))
+            );
+            expect(reached).toBe('paused');
+            expect(openEncryptionHandleCountForTests()).toBe(beforeUseIdentity + 1);
+            const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+            yield* Effect.yieldNow;
+            hook2.release();
+            yield* Fiber.await(interrupting);
+            const exit = yield* Fiber.await(fiber);
+            expect(Exit.hasInterrupts(exit)).toBe(true);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeUseIdentity);
+          } finally {
+            hook2.restore();
+            wipeRecoveryPackage(bundle);
+          }
+        })
+      )
+    );
+  });
 });

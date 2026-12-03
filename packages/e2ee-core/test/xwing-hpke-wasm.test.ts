@@ -80,7 +80,6 @@ describe('WebAssembly X-Wing HPKE', () => {
     expect(wasmXWingOpen(sk, sealedJs.enc, info, aad, sealedJs.ct)).toEqual(pt);
     expect(jsXWingOpen(sk, sealedWasm.enc, info, aad, sealedWasm.ct)).toEqual(pt);
 
-    // Random keypairs and ciphertexts agree across both backends.
     for (let i = 0; i < 4; i++) {
       const seed = new Uint8Array(randomBytes(32));
       const randEkm = new Uint8Array(randomBytes(64));
@@ -95,16 +94,14 @@ describe('WebAssembly X-Wing HPKE', () => {
       expect(jsXWingOpen(seed, wSeal.enc, info, aad, wSeal.ct)).toEqual(randPt);
     }
 
-    // Invalid ML-KEM-768 modulus coefficient (>= 3329) rejected by both.
     const badMod = pkWasm.slice();
     badMod[0] = 0x01;
-    badMod[1] = 0x0d; // 3329
+    badMod[1] = 0x0d;
     expect(wasmXWingPublicKeyValid(badMod)).toBe(false);
     expect(Result.isSuccess(encryptionPublicKey(badMod))).toBe(false);
     expect(wasmXWingSeal(badMod, ekm, info, aad, pt)).toBeNull();
     expect(jsXWingSeal(badMod, ekm, info, aad, pt)).toBeNull();
 
-    // Non-contributory X25519 public key and ciphertext rejected by both.
     const lowPk = pkWasm.slice();
     lowPk.fill(0, 1184, 1216);
     expect(wasmXWingPublicKeyValid(lowPk)).toBe(false);
