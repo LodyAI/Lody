@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
+import { xwingPk } from './ledger-fixture';
 import { prepareDeviceAdmission } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import type { LedgerSubmissionStream } from '@lody/e2ee-core/adapters/loro-streams';
@@ -40,7 +41,7 @@ async function admission(f: Awaited<ReturnType<typeof fixture>>) {
     prepareDeviceAdmission({
       genesis: f.anchor,
       membershipId: f.membership,
-      encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(62))),
+      encryptionPublicKey: xwingPk(62),
       kind: 'personal',
       signer: {
         publicKey,

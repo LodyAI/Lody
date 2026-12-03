@@ -1,7 +1,7 @@
 # Recovery vault
 
-Status: approved · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-file-service-locator)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
+Status: draft · pre-freeze X-Wing / credentialSecret revision ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md))
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-file-service-locator) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
 Translation: current
 
 [中文](recovery-vault.zh.md)
@@ -10,7 +10,7 @@ Translation: current
 
 On 2026-10-28, owner Zixuan Chen (zxch3n) approved only these boundaries, recorded in the [approval note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md) ([approval update #2032](https://github.com/LodyAI/Lody/pull/2032)). Recovery admission keeps the existing ledger tag 4 and `lody-e2ee/possess/v2\0` bytes; genesis is unchanged. The encrypted recovery package uses `formatVersion: 1` and contains the recovery generation and trusted ledger material; the trust anchor comes from an authenticated package, as [set out below](#trust-anchor). A source locator or a server response alone does not establish that anchor, and no package proves the latest ledger head.
 
-Before recovery is accepted, import R's keys, replay the ledger from the package's genesis, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. The R signature binds the encryption public key but alone does not prove possession of its private key. The package version and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. The core package carries `formatVersion: 1` and rejects any other or missing version; its private keys must be the exact 48-byte RFC 8410 PKCS#8 encodings for Ed25519 and X25519 (accepted by the owner on 2026-10-31, see the approval note). Approval does not establish deployed or real-device behavior.
+Before recovery is accepted, import R's keys, replay the ledger from the package's genesis, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. The R signature binds the encryption public key but alone does not prove possession of its private key. The package version and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. The core package carries `formatVersion: 1` and rejects any other or missing version; `signingPrivate` is the exact 48-byte RFC 8410 PKCS#8 Ed25519 encoding, `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate` is the 32-byte X-Wing seed, and `credentialSecret` is an independent 32-byte random secret. Approval does not establish deployed or real-device behavior.
 
 ## Recovery material and ciphertext
 
@@ -154,13 +154,14 @@ recovery file whenever V is needed. V is never stored silently. Retaining V lets
 setup of a new workspace and per-epoch tests run without the file.
 
 **Recovery-device authentication.** R's service access credential is derived with
-HKDF-SHA256 from R's 32-byte Ed25519 private seed, salt = genesis hash and info =
-`lody-e2ee/recovery-credential/v1\0` followed by R's signing public key. The
-personal device registers SHA-256 of the derived credential through the existing
-`credentialHash` field when it appends R's admission. On restore the new device
-derives the same credential from the decrypted package, uses it for R's mailbox
-read and C's admission append, then discards it. The package format is unchanged;
-holding R's private key already confers R's ledger authority, so the credential adds
+HKDF-SHA256 from R's independent random 32-byte `credentialSecret` stored in the
+encrypted recovery package, salt = genesis hash and info =
+`lody-e2ee/recovery-credential/v2\0` followed by `membershipId` (decoupled from
+R's Ed25519 signing seed). The personal device registers SHA-256 of the derived
+credential through the existing `credentialHash` field when it appends R's admission.
+On restore the new device derives the same credential from the decrypted package,
+uses it for R's mailbox read and C's admission append, then discards it. Holding
+R's recovery package already confers R's ledger authority, so the credential adds
 no new capability.
 
 **Restore and notification.** On a device without an identity for a workspace,
@@ -177,8 +178,11 @@ The R-signed admission remains visible in the verified ledger.
 module, as part of [passkey unlock](#passkey-unlock). Windows and Linux
 desktops use the file.
 
-**Package keys.** The owner accepted the exact 48-byte RFC 8410 PKCS#8 encodings for
-both private keys ([#2124](https://github.com/LodyAI/Lody/pull/2124)).
+**Package keys.** `signingPrivate` uses the exact 48-byte RFC 8410 PKCS#8 Ed25519
+encoding, `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate`
+is the 32-byte X-Wing seed, and `credentialSecret` is an independent 32-byte random
+secret (pre-freeze X-Wing revision; supersedes the earlier 48-byte X25519 PKCS#8
+choice in [#2124](https://github.com/LodyAI/Lody/pull/2124)).
 
 **Service and current gap.** The service stores only opaque immutable entries and
 the index CAS declared in `packages/cloud-api`, isolated per account. CAS checks in

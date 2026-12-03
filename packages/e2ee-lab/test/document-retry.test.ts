@@ -5,7 +5,7 @@ import { Bytes } from '@lody/e2ee-core';
 import { signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { makeLabLoroSession } from '../src/platform/content-session';
-import { fixture } from './ledger-fixture';
+import { fixture, xwingPk } from './ledger-fixture';
 import { makeLabDocumentSession } from '../src/platform/document-session';
 import { LoroDoc } from 'loro-crdt';
 import { createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
@@ -21,7 +21,7 @@ it('retries failed uploads with their original ciphertext without stopping or re
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(82))),
             membershipId: f.membership,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(83))),
+            encryptionPublicKey: xwingPk(83),
             initialKey: ok(Bytes.epochKey(key)),
             signer: f.owner,
           });
@@ -142,7 +142,7 @@ it('rejected uploads retain exact ciphertext across owner restart', async () => 
       signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(82))),
         membershipId: f.membership,
-        encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(83))),
+        encryptionPublicKey: xwingPk(83),
         initialKey: ok(Bytes.epochKey(key)),
         signer: f.owner,
       })

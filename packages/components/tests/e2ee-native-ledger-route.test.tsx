@@ -6,13 +6,17 @@ import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createPrivateKey, createPublicKey, sign as nodeSign } from 'node:crypto';
 import vector from '../../e2ee-core/test/ledger-v1-vector.json';
 import {
   Bytes,
+  encodeCbor,
   exportVerifiedState,
   hashRecordBytes,
+  recordSigningBytes,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import type {
   PlatformE2eeWorkspaces,
   E2eeRuntimeLedgerView,
@@ -156,9 +160,34 @@ import { capturePage } from '../../e2ee-client/src/runtime-input';
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 const workspaceId = 'workspace-native';
-const raw =
-  '82860158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c58200202020202020202020202020202020202020202020202020202020202020202500303030303030303030303030303030358200404040404040404040404040404040404040404040404040404040404040404582005050505050505050505050505050505050505050505050505050505050505055840116dc6d18360ac4d1020a255f4c4589f2bd533b045db20794f431079f298523ab37223a4d861f55ca506abb41876e2aefada1ee6931e9ca7e89c6a6235901a03';
-const bytes = new Uint8Array(raw.match(/../g)!.map((value) => Number.parseInt(value, 16)));
+const bytes = (() => {
+  const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([
+      Buffer.from('302e020100300506032b657004220420', 'hex'),
+      Buffer.from(fill(32, 1)),
+    ]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const publicKey = new Uint8Array(
+    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
+  );
+  const body = [
+    1,
+    1,
+    publicKey,
+    fill(32, 2),
+    fill(16, 3),
+    deriveXWingPublicKey(fill(32, 4))!,
+    fill(32, 5),
+  ];
+  const bodyBytes = Result.getOrThrow(encodeCbor(body));
+  return Result.getOrThrow(
+    encodeCbor([body, new Uint8Array(nodeSign(null, recordSigningBytes(bodyBytes), privateKey))])
+  );
+})();
+const raw = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 const hash = hashRecordBytes(bytes);
 const genesisHash = Array.from(hash.toBytes(), (value) => value.toString(16).padStart(2, '0')).join(
   ''

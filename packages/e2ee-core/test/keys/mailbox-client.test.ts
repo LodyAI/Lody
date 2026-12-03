@@ -41,7 +41,7 @@ describe('real recipient receive/repair/fetch composition', () => {
         dir = directory(),
         pair = await recipientPair();
       const third = f.ed(12),
-        enc = new Uint8Array(32).fill(12);
+        enc = new Uint8Array(1216).fill(12);
       const membershipId = f.view().inspectState().devices.get(hex(f.owner.raw))!.membershipId;
       const admit = () =>
         f.append([
@@ -489,7 +489,7 @@ describe('real recipient receive/repair/fetch composition', () => {
                         frame,
                       });
                       if (fault === 'shrink-rows')
-                        items.push({ sender: row.sender, frame: new Uint8Array(513) });
+                        items.push({ sender: row.sender, frame: new Uint8Array(2049) });
                       return { items, next: 'unchecked-next' };
                     }
                     if (fault === 'revoked-during-fetch') {
@@ -499,7 +499,7 @@ describe('real recipient receive/repair/fetch composition', () => {
                     if (fault === 'empty-next') return { items: [], next: 'unproven-next' };
                     if (fault === 'too-many')
                       return { items: Array.from({ length: 101 }, () => row), next: null };
-                    const items = [row, { sender: hex(f.owner.raw), frame: new Uint8Array(513) }];
+                    const items = [row, { sender: hex(f.owner.raw), frame: new Uint8Array(2049) }];
                     if (fault === 'hidden-bad-row')
                       Object.defineProperty(items, Symbol.iterator, {
                         value: function* () {

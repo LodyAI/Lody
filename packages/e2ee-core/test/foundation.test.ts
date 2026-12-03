@@ -86,9 +86,10 @@ describe('owned public bytes and secrets', () => {
       expect(Result.isFailure(Bytes.encryptionPublicKey(value))).toBe(true);
     }
   );
-  it('checks X25519 wire shape without claiming a key agreement', () => {
-    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(32)))).toBe(true);
-    expect(Result.isSuccess(Bytes.encryptionPublicKey(new Uint8Array(32).fill(1)))).toBe(true);
+  it('checks X-Wing wire shape without claiming a key agreement', () => {
+    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(1216)))).toBe(true);
+    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(32).fill(1)))).toBe(true);
+    expect(Result.isSuccess(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(1)))).toBe(true);
   });
   it.each([-1, 1.5, NaN, Infinity, 2 ** 32])('rejects invalid epoch %s', (epoch) => {
     expect(Result.isFailure(Bytes.epochNumber(epoch))).toBe(true);
@@ -113,11 +114,11 @@ describe('bounded canonical CBOR', () => {
     for (const wire of [
       '81'.repeat(10) + '00',
       '9821' + '00'.repeat(33),
-      '590101' + '00'.repeat(257),
+      '590801' + '00'.repeat(2049),
     ])
       expect(Result.isFailure(decodeCbor(hex(wire)))).toBe(true);
     expect(Result.isFailure(decodeCbor(new Uint8Array(8193)))).toBe(true);
-    expect(Result.isFailure(encodeCbor([new Uint8Array(257)]))).toBe(true);
+    expect(Result.isFailure(encodeCbor([new Uint8Array(2049)]))).toBe(true);
   });
   it('keeps candidate envelopes compatible while isolating their count and byte budgets', () => {
     const entry = [new Uint8Array(32), new Uint8Array(256)];
@@ -959,7 +960,14 @@ describe('account user ID encoding', () => {
   });
 });
 
-it('rejects the complete canonical X25519 low-order set and noncanonical field aliases', () => {
+it('rejects the complete canonical X25519 low-order set, noncanonical aliases, and invalid ML-KEM moduli in X-Wing keys', () => {
+  const validPrefix = new Uint8Array(1184).fill(1);
+  const withTail = (tail: Uint8Array) => {
+    const out = new Uint8Array(1216);
+    out.set(validPrefix, 0);
+    out.set(tail, 1184);
+    return out;
+  };
   const rejected = [
     '00'.repeat(32),
     '01' + '00'.repeat(31),
@@ -970,6 +978,11 @@ it('rejects the complete canonical X25519 low-order set and noncanonical field a
     'ff'.repeat(32),
   ];
   for (const value of rejected)
-    expect(Result.isFailure(Bytes.encryptionPublicKey(hex(value)))).toBe(true);
-  expect(Result.isSuccess(Bytes.encryptionPublicKey(hex('09' + '00'.repeat(31))))).toBe(true);
+    expect(Result.isFailure(Bytes.encryptionPublicKey(withTail(hex(value))))).toBe(true);
+  const validKey = withTail(hex('09' + '00'.repeat(31)));
+  expect(Result.isSuccess(Bytes.encryptionPublicKey(validKey))).toBe(true);
+  const badModulus = validKey.slice();
+  badModulus[0] = 0x01;
+  badModulus[1] = 0x0d; // 0x0d01 = 3329 >= q
+  expect(Result.isFailure(Bytes.encryptionPublicKey(badModulus))).toBe(true);
 });

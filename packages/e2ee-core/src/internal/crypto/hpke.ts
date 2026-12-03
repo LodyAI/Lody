@@ -1,16 +1,19 @@
-import { CipherSuite, DhkemX25519HkdfSha256, HkdfSha256, OpenError } from '@hpke/core';
-import { Chacha20Poly1305 } from '@hpke/chacha20poly1305';
-import { DhkemX25519HkdfSha256 as JsX25519 } from '@hpke/dhkem-x25519';
 import { Data, Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { encodeCbor } from '../foundation/cbor';
 import { copyEpochKeyBytes } from '../foundation/epoch-key';
 import { ValidationError } from '../foundation/errors';
-import { borrowBrowserEncryption } from '../foundation/browser-device';
+import { borrowEncryptionSeed } from '../foundation/encryption-handle';
+import { openXWingHpkeBase, sealXWingHpkeBase } from './xwing';
+
+/** Size in bytes of an X-Wing HPKE encapsulated key (`enc`). */
+export const HPKE_ENC_BYTES = 1120;
+/** Size in bytes of an encrypted 32-byte epoch key (`ct` + 16-byte tag). */
+export const HPKE_CT_BYTES = 48;
 
 /** The fixed epoch-key HPKE primitive failed; carries no secret detail.
- * `open-failed` identifies AEAD rejection; ambiguous native setup/decapsulation
- * errors are `native-unavailable` and must not authorize rejecting a frame. */
+ * `open-failed` identifies AEAD/decapsulation rejection; closed or foreign
+ * handles fail as `native-unavailable` and must not authorize rejecting a frame. */
 export class HpkePrimitiveError extends Data.TaggedError('HpkePrimitiveError')<{
   readonly code:
     | 'native-unavailable'
@@ -60,29 +63,7 @@ export function epochHpkeAad(
   );
 }
 
-// The pinned JS KEM exposes its own secret backing buffer through this internal
-// method. Retain it only for one seal and wipe after actual HPKE settlement.
-class OwnedJsX25519 extends JsX25519 {
-  readonly privateBytes = new Set<Uint8Array>();
-  override async deriveKeyPair(ikm: Parameters<JsX25519['deriveKeyPair']>[0]) {
-    const pair = await super.deriveKeyPair(ikm);
-    this.privateBytes.add(new Uint8Array(await super.serializePrivateKey(pair.privateKey)));
-    return pair;
-  }
-  dispose() {
-    for (const bytes of this.privateBytes) bytes.fill(0);
-    this.privateBytes.clear();
-  }
-}
-
-function suite(js = false) {
-  return new CipherSuite({
-    kem: js ? new OwnedJsX25519() : new DhkemX25519HkdfSha256(),
-    kdf: new HkdfSha256(),
-    aead: new Chacha20Poly1305(),
-  });
-}
-const info = () => new TextEncoder().encode('lody-e2ee/hpke-epoch/v1\0');
+const info = () => new TextEncoder().encode('lody-e2ee/hpke-epoch/v2\0');
 const error = (code: HpkePrimitiveError['code']) => new HpkePrimitiveError({ code });
 
 function publicBytes(key: Bytes.EncryptionPublicKey) {
@@ -92,10 +73,9 @@ function publicBytes(key: Bytes.EncryptionPublicKey) {
   );
 }
 
-/** Base mode only. Does not sign, check a ledger, publish or install a key.
- * Every new seal requires host secure randomness; retries retain the exact payload.
- * Native crypto has no cancellation API: interruption waits for this one operation
- * and its temporary-buffer cleanup, without starting another runtime or fiber. */
+/** Base mode only (X-Wing 0x647A / HKDF-SHA256 / ChaCha20Poly1305). Does not sign,
+ * check a ledger, publish or install a key. Every new seal requires 64 bytes of
+ * host secure randomness; retries retain the exact payload. */
 export function sealEpochKeyHpke(
   recipientKey: Bytes.EncryptionPublicKey,
   key: Bytes.EpochKey,
@@ -109,10 +89,9 @@ export function sealEpochKeyHpke(
     });
     return Effect.flatMap(Effect.fromResult(validated), ({ aad, recipient }) =>
       Effect.uninterruptible(
-        Effect.tryPromise({
-          try: async () => {
-            const ikm = new Uint8Array(32);
-            let ownedKem: OwnedJsX25519 | undefined;
+        Effect.try({
+          try: () => {
+            const ekm = new Uint8Array(64);
             let plaintext: Uint8Array | undefined;
             try {
               try {
@@ -122,25 +101,21 @@ export function sealEpochKeyHpke(
                 throw error('invalid-input');
               }
               try {
-                globalThis.crypto.getRandomValues(ikm);
+                globalThis.crypto.getRandomValues(ekm);
               } catch {
                 throw error('random-unavailable');
               }
-              const cipher = suite(true);
-              if (cipher.kem instanceof OwnedJsX25519) ownedKem = cipher.kem;
-              const recipientPublicKey = await cipher.kem.deserializePublicKey(recipient);
-              const sealed = await cipher.seal(
-                { recipientPublicKey, info: info(), ekm: ikm },
-                plaintext,
-                aad
-              );
-              if (sealed.enc.byteLength !== 32 || sealed.ct.byteLength !== 48)
+              const sealed = sealXWingHpkeBase(recipient, ekm, info(), aad, plaintext);
+              if (
+                !sealed ||
+                sealed.enc.byteLength !== HPKE_ENC_BYTES ||
+                sealed.ct.byteLength !== HPKE_CT_BYTES
+              )
                 throw error('seal-failed');
-              return { enc: new Uint8Array(sealed.enc), ct: new Uint8Array(sealed.ct) };
+              return { enc: sealed.enc, ct: sealed.ct };
             } finally {
               plaintext?.fill(0);
-              ikm.fill(0);
-              ownedKem?.dispose();
+              ekm.fill(0);
             }
           },
           catch: (cause) => (cause instanceof HpkePrimitiveError ? cause : error('seal-failed')),
@@ -166,9 +141,9 @@ export function openEpochKeyHpke(
       const recipient = yield* publicBytes(expectedRecipientKey);
       if (
         !(payload?.enc instanceof Uint8Array) ||
-        payload.enc.byteLength !== 32 ||
+        payload.enc.byteLength !== HPKE_ENC_BYTES ||
         !(payload?.ct instanceof Uint8Array) ||
-        payload.ct.byteLength !== 48 ||
+        payload.ct.byteLength !== HPKE_CT_BYTES ||
         !pair?.publicKey ||
         !pair?.privateKey
       )
@@ -183,23 +158,22 @@ export function openEpochKeyHpke(
     });
     return Effect.flatMap(Effect.fromResult(validated), ({ aad, recipient, enc, ct, keyPair }) =>
       Effect.uninterruptible(
-        Effect.tryPromise({
-          try: async () => {
+        Effect.try({
+          try: () => {
             let plaintext: Uint8Array | undefined;
-            let lease: ReturnType<typeof borrowBrowserEncryption>;
+            let lease: ReturnType<typeof borrowEncryptionSeed>;
             try {
-              lease = borrowBrowserEncryption(keyPair);
-              const cipher = suite(lease !== undefined);
-              const activePair = lease?.pair ?? keyPair;
-              const actual = new Uint8Array(
-                await cipher.kem.serializePublicKey(activePair.publicKey)
-              );
-              if (actual.byteLength !== 32 || actual.some((byte, i) => byte !== recipient[i]))
+              lease = borrowEncryptionSeed(keyPair);
+              if (!lease) throw error('native-unavailable');
+              const actual = lease.publicKey.toBytes();
+              if (
+                actual.byteLength !== Bytes.ENCRYPTION_PUBLIC_KEY_BYTES ||
+                actual.some((byte, i) => byte !== recipient[i])
+              )
                 throw error('recipient-mismatch');
-              plaintext = new Uint8Array(
-                await cipher.open({ recipientKey: activePair, enc, info: info() }, ct, aad)
-              );
-              if (plaintext.byteLength !== 32) throw error('open-failed');
+              const opened = openXWingHpkeBase(lease.seed, enc, info(), aad, ct);
+              if (!opened || opened.byteLength !== 32) throw error('open-failed');
+              plaintext = opened;
               const result = Bytes.epochKey(plaintext);
               if (Result.isFailure(result)) throw error('open-failed');
               return result.success;
@@ -209,9 +183,7 @@ export function openEpochKeyHpke(
             }
           },
           catch: (cause) =>
-            cause instanceof HpkePrimitiveError
-              ? cause
-              : error(cause instanceof OpenError ? 'open-failed' : 'native-unavailable'),
+            cause instanceof HpkePrimitiveError ? cause : error('native-unavailable'),
         })
       )
     );

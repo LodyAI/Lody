@@ -1,0 +1,20 @@
+[package]
+name = "lody-xwing-hpke"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Fixed RFC 9180 Base HPKE (X-Wing 0x647A / HKDF-SHA256 / ChaCha20Poly1305) for @lody/e2ee-core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha"] }
+zeroize = { version = "1.8", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

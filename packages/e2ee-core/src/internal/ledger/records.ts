@@ -77,6 +77,7 @@ export const MAX_DECLARED_CAPABILITIES = 16;
 export type RecordBody =
   | {
       readonly type: 'genesis';
+      readonly suiteId: 1;
       readonly signer: Bytes.SigningPublicKey;
       readonly userId: Bytes.UserId;
       readonly membershipId: Bytes.MembershipId;
@@ -260,15 +261,16 @@ export function decodeRecord(input: unknown): Result.Result<DecodedRecord, Ledge
     const root = yield* array(yield* lift(decodeCbor(input)), 2);
     const p = yield* array(root[0]!);
     let body: RecordBody;
-    if (p.length === 6 && typeof p[0] === 'number') {
-      if (p[0] !== 1) return yield* fail('unknown-version');
+    if (p.length === 7 && typeof p[0] === 'number') {
+      if (p[0] !== 1 || p[1] !== 1) return yield* fail('unknown-version');
       body = Object.freeze({
         type: 'genesis',
-        signer: yield* lift(Bytes.signingPublicKey(p[1])),
-        userId: yield* lift(Bytes.userId(p[2])),
-        membershipId: yield* lift(Bytes.membershipId(p[3])),
-        encryptionPublicKey: yield* lift(Bytes.encryptionPublicKey(p[4])),
-        epochCommitment: yield* lift(Bytes.epochCommitment(p[5])),
+        suiteId: 1 as const,
+        signer: yield* lift(Bytes.signingPublicKey(p[2])),
+        userId: yield* lift(Bytes.userId(p[3])),
+        membershipId: yield* lift(Bytes.membershipId(p[4])),
+        encryptionPublicKey: yield* lift(Bytes.encryptionPublicKey(p[5])),
+        epochCommitment: yield* lift(Bytes.epochCommitment(p[6])),
       });
     } else {
       yield* array(p, 3);

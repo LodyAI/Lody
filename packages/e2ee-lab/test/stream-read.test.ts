@@ -10,7 +10,7 @@ import { createServer, type Server } from 'node:http';
 import Database from 'better-sqlite3';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
-import { fixture, options } from './ledger-fixture';
+import { fixture, options, xwingPk } from './ledger-fixture';
 import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
@@ -348,7 +348,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             const admit = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(122))),
+              encryptionPublicKey: xwingPk(122),
               kind: 'machine',
               machineId: 'synthetic-machine',
               signer: machine,

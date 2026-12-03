@@ -58,6 +58,8 @@ import { makeSqliteKeyDistribution } from './harness';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteRecipientMailbox } from './harness';
 import { envelopeFixture, recipientPair } from './fixture';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
+import { createEncryptionHandle } from '../../src/internal/foundation/encryption-handle';
 import { synthetic } from './protection-fixture';
 import { makeWorkspaceControlHandle } from '../../src/internal/testing/workspace';
 const ok = Result.getOrThrow;
@@ -80,22 +82,7 @@ function memberDevice(seed: number) {
   return {
     publicKey,
     encryptionPublicKey: ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(
-          createPublicKey(
-            createPrivateKey({
-              key: Buffer.concat([
-                Buffer.from('302e020100300506032b656e04220420', 'hex'),
-                Buffer.alloc(32, seed),
-              ]),
-              format: 'der',
-              type: 'pkcs8',
-            })
-          )
-            .export({ format: 'der', type: 'spki' })
-            .subarray(-32)
-        )
-      )
+      Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(seed))!)
     ),
     signBytes: (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey)),
     signer: {
@@ -947,14 +934,9 @@ describe('durable local epoch rotation', () => {
   it('includes a genuine Guest personal device in the complete poststate group and opens its real HPKE frame', async () => {
     const f = fixture(),
       guest = memberDevice(47);
-    const pair = (await crypto.subtle.generateKey({ name: 'X25519' }, true, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const encryptionPublicKey = ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
-      )
-    );
+    const guestEncryption = ok(createEncryptionHandle(new Uint8Array(32).fill(47)));
+    const pair = guestEncryption.encryption;
+    const encryptionPublicKey = guestEncryption.enc;
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {

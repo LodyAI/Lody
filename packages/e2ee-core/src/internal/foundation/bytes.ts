@@ -7,7 +7,7 @@ import { OwnedBytes } from './owned-bytes';
 
 /** A device's Ed25519 public key (32 bytes); also its device id in hex. */
 export type SigningPublicKey = OwnedBytes<'SigningPublicKey'>;
-/** A canonical, non-low-order 32-byte X25519 public key; shape validation alone does not establish device membership. */
+/** A canonical 1216-byte X-Wing (ML-KEM-768 + X25519) public key; shape validation alone does not establish device membership. */
 export type EncryptionPublicKey = OwnedBytes<'EncryptionPublicKey'>;
 /** A 64-byte Ed25519 signature frame; its length alone proves neither validity nor authority. */
 export type Signature = OwnedBytes<'Signature'>;
@@ -86,17 +86,33 @@ const lowOrderEncryptionKeys = new Set([
   '5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157',
   'ec' + 'ff'.repeat(30) + '7f',
 ]);
-/** Copy a canonical X25519 key and reject every low-order point; this grants no membership or ownership. */
+/** Size in bytes of an X-Wing (ML-KEM-768 + X25519) encryption public key. */
+export const ENCRYPTION_PUBLIC_KEY_BYTES = 1216;
+const MLKEM768_POLY_BYTES = 1152;
+const MLKEM768_PK_BYTES = 1184;
+const MLKEM_Q = 3329;
+/** Copy a canonical 1216-byte X-Wing key (FIPS 203 ML-KEM-768 modulus check + canonical non-low-order X25519); grants no membership or ownership. */
 export function encryptionPublicKey(
   input: unknown
 ): Result.Result<EncryptionPublicKey, ValidationError> {
   return Result.gen(function* () {
-    const key = yield* exact('EncryptionPublicKey', 32, input);
+    const key = yield* exact('EncryptionPublicKey', ENCRYPTION_PUBLIC_KEY_BYTES, input);
     const bytes = key.toBytes();
+    for (let i = 0; i < MLKEM768_POLY_BYTES; i += 3) {
+      const b0 = bytes[i]!;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      const d0 = b0 | ((b1 & 0x0f) << 8);
+      const d1 = (b1 >> 4) | (b2 << 4);
+      if (d0 >= MLKEM_Q || d1 >= MLKEM_Q) {
+        return yield* Result.fail(new ValidationError({ code: 'invalid-key' }));
+      }
+    }
+    const xBytes = bytes.subarray(MLKEM768_PK_BYTES);
     let coordinate = 0n;
     for (let index = 31; index >= 0; index--)
-      coordinate = (coordinate << 8n) | BigInt(bytes[index]!);
-    if (coordinate >= (1n << 255n) - 19n || lowOrderEncryptionKeys.has(keyId(bytes))) {
+      coordinate = (coordinate << 8n) | BigInt(xBytes[index]!);
+    if (coordinate >= (1n << 255n) - 19n || lowOrderEncryptionKeys.has(keyId(xBytes))) {
       return yield* Result.fail(new ValidationError({ code: 'invalid-key' }));
     }
     return key;

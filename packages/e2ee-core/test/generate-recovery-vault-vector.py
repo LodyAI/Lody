@@ -1,17 +1,20 @@
-"""Frozen recovery vault vault-v1 vector: Python hashlib/hmac SHA256 and PyNaCl==1.6.2.
+"""Frozen recovery vault vault-v1 vector: Python hashlib/hmac SHA256, PyNaCl, and X-Wing.
 
 Independent of the production encoder (@ipld/dag-cbor, noble). It fixes the recovery
 file, the file-wrap, prf-wrap, workspace-entry and index ciphertexts, the
-formatVersion 1 package and the passkey index, plus inputs vault-v1 must reject.
-Nonces are fixed here only so the bytes are reproducible; production draws fresh
-random nonces. After the recovery vault ships, never regenerate it.
+formatVersion 1 package (X-Wing encryption key + independent credentialSecret) and the
+passkey index, plus inputs vault-v1 must reject. Nonces are fixed here only so the bytes
+are reproducible; production draws fresh random nonces. After the recovery vault ships,
+never regenerate it.
+Run: uv run --with cryptography --with kyber-py --with pynacl python test/generate-recovery-vault-vector.py > test/recovery-vault-vector.json
 """
 import hashlib
 import hmac
 import json
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from kyber_py.ml_kem import ML_KEM_768
 from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt as xchacha
-from nacl.bindings import crypto_scalarmult_base
 from nacl.signing import SigningKey
 
 
@@ -77,6 +80,13 @@ def hkdf(secret, salt, info, length=32):
     return out[:length]
 
 
+def xwing_pk(seed):
+    expanded = hashlib.shake_256(seed).digest(96)
+    pk_m, _ = ML_KEM_768.key_derive(expanded[:64])
+    pk_x = X25519PrivateKey.from_private_bytes(expanded[64:96]).public_key().public_bytes_raw()
+    return pk_m + pk_x
+
+
 def derive(secret, vault_id, purpose):
     return hkdf(secret, bytes.fromhex(vault_id), f'lody-e2ee/vault-v1/{purpose}\0'.encode())
 
@@ -114,7 +124,7 @@ vault_id = filled(0xab).hex()
 locator = 'https://vault.example.invalid/v1'
 unlock, master, prf = filled(0x22), filled(0x33), filled(0x44)
 credential_id = 'Y3JlZGVudGlhbC0x'
-signing_seed, encryption_seed = filled(0x55), filled(0x66)
+signing_seed, encryption_seed, credential_secret = filled(0x55), filled(0x66), filled(0x67)
 genesis, membership = filled(0x77).hex(), filled(0x88, 16).hex()
 
 recovery_file = cbor(['vault-v1', 1, vault_id, locator, unlock])
@@ -127,9 +137,10 @@ package = {
     'genesis': genesis,
     'membershipId': membership,
     'signingPublic': bytes(SigningKey(signing_seed).verify_key),
-    'encryptionPublic': crypto_scalarmult_base(encryption_seed),
+    'encryptionPublic': xwing_pk(encryption_seed),
     'signingPrivate': pkcs8(0x70, signing_seed),
-    'encryptionPrivate': pkcs8(0x6e, encryption_seed),
+    'encryptionPrivate': encryption_seed,
+    'credentialSecret': credential_secret,
     'generation': 0,
     'trust': {
         'source': 'https://ledger.example.invalid/workspace',
@@ -152,6 +163,13 @@ index_plain_first = cbor({'entries': [reference]})
 index_first = seal(master, vault_id, index_id, 0, None, 'index', index_plain_first)
 index_plain = cbor({'entries': [reference], 'passkeys': [passkey]})
 index = seal(master, vault_id, index_id, 1, digest_of(index_first), 'index', index_plain)
+
+recovery_credential = hkdf(
+    credential_secret,
+    bytes.fromhex(genesis),
+    b'lody-e2ee/recovery-credential/v2\0' + bytes.fromhex(membership),
+)
+recovery_credential_hash = hashlib.sha256(recovery_credential).digest()
 
 
 def recovery_file_case(name, value):
@@ -210,7 +228,11 @@ packages = [
         ('no format version', changed(formatVersion=None)),
         ('signing key with the X25519 algorithm', changed(
             signingPrivate=pkcs8(0x6e, signing_seed))),
-        ('short encryption key', changed(encryptionPrivate=pkcs8(0x6e, encryption_seed)[:47])),
+        ('short encryption key', changed(encryptionPrivate=encryption_seed[:31])),
+        ('pkcs8 encryption key', changed(encryptionPrivate=pkcs8(0x6e, encryption_seed))),
+        ('short encryption public key', changed(encryptionPublic=filled(0x66, 32))),
+        ('missing credential secret', changed(credentialSecret=None)),
+        ('short credential secret', changed(credentialSecret=credential_secret[:31])),
         ('negative generation', changed(generation=-1)),
         ('empty trusted ledger', changed(trust=dict(package['trust'], length=0))),
         ('unsorted keys', unsorted_map(dict(reversed(list(package.items()))))),
@@ -239,7 +261,7 @@ indexes = [
 ]
 
 print(json.dumps({
-    'source': 'Python hashlib/hmac SHA256 and PyNaCl 1.6.2; independent vault-v1 encoding',
+    'source': 'Python hashlib/hmac SHA256, PyNaCl, kyber-py + cryptography X-Wing; independent vault-v1 encoding',
     'vaultId': vault_id,
     'locator': locator,
     'unlock': unlock.hex(),
@@ -255,6 +277,10 @@ print(json.dumps({
     'package': {**{k: (v.hex() if isinstance(v, bytes) else v) for k, v in package.items()
                    if k != 'trust'},
                 'trust': {**package['trust'], 'genesisRecord': package['trust']['genesisRecord'].hex()}},
+    'recoveryCredential': {
+        'credential': recovery_credential.hex(),
+        'credentialHash': recovery_credential_hash.hex(),
+    },
     'indexFirst': dict(index_first, digest=digest_of(index_first),
                        plaintext=index_plain_first.hex()),
     'index': dict(index, digest=digest_of(index), plaintext=index_plain.hex()),

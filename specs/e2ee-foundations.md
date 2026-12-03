@@ -1,9 +1,10 @@
 # E2EE foundation boundary
 
-Status: approved
+Status: draft
 Translation: current
 
-Approved revision: [`122dfeaf`](https://github.com/LodyAI/Lody/blob/122dfeaf1e88d7c2bb872d4206213e91e0bb6ae1/specs/e2ee-foundations.md)
+Previously approved revision: [`122dfeaf`](https://github.com/LodyAI/Lody/blob/122dfeaf1e88d7c2bb872d4206213e91e0bb6ae1/specs/e2ee-foundations.md)
+(pre-freeze X-Wing HPKE / genesis 7-tuple / Snapshot v6 revision pending Spec approval; see [decision note](../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md))
 Approval: 2026-11-24, owner Zixuan Chen (zxch3n) approved this specification and the
 inline machine-sharing, derived-work, automatic current-workspace pairing, and instant QR join
 increments; [approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval).
@@ -51,9 +52,12 @@ not establish author identity or authority. It does not expose a signer, private
 transport or production feature switch. Platform custody and full content opening
 remain separate work. Spec approval is not product or all-platform acceptance.
 
-The separate HPKE epoch primitive preserves Base X25519/HKDF-SHA-256/ChaCha20-Poly1305,
-info `lody-e2ee/hpke-epoch/v1\0` and canonical four-field ledger AAD. It seals only
-a 32-byte epoch key to `enc32/ct48`, accepts externally owned device key handles,
+The separate HPKE epoch primitive uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) /
+HKDF-SHA-256 / ChaCha20-Poly1305, info `lody-e2ee/hpke-epoch/v2\0` and canonical four-field ledger
+AAD. It seals only a 32-byte epoch key to `enc1120/ct48` under a 1,216-byte X-Wing public key
+(outer signature domain `lody-e2ee/epoch-env/v2\0`, max envelope frame 2,048 bytes, ledger CBOR
+`MAX_BSTR_BYTES = 2048`, genesis 7-tuple `[1, suiteId=1, signer, userId, membershipId,
+encryptionPublicKey(1216B), epochCommitment]`), accepts externally owned opaque device key handles,
 and exposes no delivery or installation workflow. Host secure randomness is
 required; async native completion precedes temporary-buffer cleanup and cancellation
 completion. Outer signatures, current eligibility and epoch commitments remain
@@ -696,7 +700,7 @@ Full replay costs about 5.4 ms per record on an idle desktop-class host (4,096 r
 - **One state encoding.** Retained state, endorsed snapshots and the comparison digest share one authorization-state encoding, so all three sources (full replay, qualified snapshot import, retained restore) agree on the state, its digest and every author at the same position. The retained envelope adds only the verification source, which survives a round trip and is never upgraded; verified hashes before the restore point are not kept. Layout and acceptance: [compact state note](../.agents/notes/proposed/architecture/2026-10-20-e2ee-compact-ledger-state.md).
 - **Digest use.** `stateDigest` identifies a state for cross-party comparison (comparison notes) and for background audits. Restore checks it only when the caller supplies it, which costs one hash and no re-verification.
 - **Background audit (deferred).** A full replay from genesis compared with the retained digest can catch bugs or storage corruption. It is optional, not part of this change, and may run outside the host's request runtime (for example a separate worker that reads the stored ledger and the retained digest). If added, a mismatch is an incident that stops writes for that ledger until resolved.
-- **Format.** The retained encoding is current-format only and versioned: retained envelope version 5, snapshot body version 5 and the `snapshot-digest/v5` digest domain (version 1 was the pre-compact layout). Any other version fails with `unknown-version`; the party then discards its retained state and rebuilds it by one full replay of v1 history. Changing the encoding bumps these versions.
+- **Format.** The retained encoding is current-format only and versioned: retained envelope version 6, snapshot body version 6 and the `snapshot-digest/v6` digest domain (version 1 was the pre-compact layout; version 6 retains 32-byte SHA-256 digests of encryption public keys in the 70-byte `DEVICE_ROW` for all historical devices to preserve `usedEncKeys` replay protection, while storing raw 1,216-byte X-Wing public keys only for active devices in `activeEncryptionKeys`). Any other version fails with `unknown-version`; the party then discards its retained state and rebuilds it by one full replay of v1 history. Changing the encoding bumps these versions.
 - **Reads.** A host serving history pages needs no verification on the read path; clients verify what they receive. Host verification belongs to write admission.
 - **Local stores.** If adopted, clients may restore their local retained state on open instead of revalidating all stored records, which supersedes the full revalidation described below.
 

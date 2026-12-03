@@ -7,8 +7,8 @@ export const MAX_RECORD_BYTES = 8192;
 export const MAX_DEPTH = 8;
 export const MAX_ARRAY_LENGTH = 32;
 export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-/** Per byte string in a record. Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
-export const MAX_BSTR_BYTES = 256;
+/** Per byte string in a record (large enough for 1216-byte X-Wing public keys). Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
+export const MAX_BSTR_BYTES = 2048;
 /** Values accepted by the bounded canonical CBOR codec: integers, byte strings, text, booleans, null and arrays of these. */
 export type CborValue = null | boolean | number | Uint8Array | readonly CborValue[];
 type Result<A> = Result.Result<A, ValidationError>;

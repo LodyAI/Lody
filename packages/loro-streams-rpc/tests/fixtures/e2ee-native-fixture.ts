@@ -7,6 +7,7 @@ import { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-stream
 import { copyEpochKeyBytes } from '../../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../../e2ee-core/test/keys/fixture';
 import { encodeCbor } from '../../../e2ee-core/src/internal/foundation/cbor';
+import { deriveXWingPublicKey } from '../../../e2ee-core/src/internal/crypto/xwing';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '../../src/e2ee-native';
 
 /** Fixed synthetic ledger/signers and real host SQLite, never a keychain or network. */
@@ -21,7 +22,7 @@ export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boole
       membership,
       new Uint8Array(32).fill(13),
       teammate.raw,
-      new Uint8Array(32).fill(13),
+      deriveXWingPublicKey(new Uint8Array(32).fill(13))!,
       null,
     ] as const;
     const body = Result.getOrThrow(encodeCbor([ledger.context.genesis.toBytes(), ...request]));
@@ -37,7 +38,7 @@ export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boole
       membership,
       new Uint8Array(32).fill(12),
       admin.raw,
-      new Uint8Array(32).fill(12),
+      deriveXWingPublicKey(new Uint8Array(32).fill(12))!,
       null,
     ] as const;
     const body = Result.getOrThrow(encodeCbor([ledger.context.genesis.toBytes(), ...request]));

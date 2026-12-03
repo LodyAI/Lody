@@ -35,7 +35,12 @@ import {
   vaultError,
 } from './crypto';
 import { deriveRecoveryAccessCredential } from './credential';
-import { generateRecoveryPackage, importRecoveryIdentity, type RecoveryIdentity } from './identity';
+import {
+  disposeRecoveryIdentity,
+  generateRecoveryPackage,
+  importRecoveryIdentity,
+  type RecoveryIdentity,
+} from './identity';
 import {
   wipeRecoveryPackage,
   type RecoveryEntryReference,
@@ -235,10 +240,16 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           )
             return yield* vaultError('authentication');
           const identity = yield* importRecoveryIdentity(bundle);
-          const derived = yield* attempt(() => deriveRecoveryAccessCredential(bundle));
+          const derived = yield* attempt(() => deriveRecoveryAccessCredential(bundle)).pipe(
+            Effect.onError(() => disposeRecoveryIdentity(identity))
+          );
           credentials.set(identity, derived.credential);
           return yield* work(identity, bundle).pipe(
-            Effect.ensuring(Effect.sync(() => derived.credential.fill(0)))
+            Effect.ensuring(
+              Effect.sync(() => derived.credential.fill(0)).pipe(
+                Effect.andThen(disposeRecoveryIdentity(identity))
+              )
+            )
           );
         }),
       (bundle) => (preverifiedBundle ? Effect.void : Effect.sync(() => wipeRecoveryPackage(bundle)))
