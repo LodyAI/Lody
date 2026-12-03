@@ -2429,7 +2429,9 @@ export class LoroDocumentManager {
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
-        () => this.wakeRoostCloudHistory(sessionId)
+        () => this.wakeRoostCloudHistory(sessionId),
+        undefined,
+        this.workspaceId
       );
       const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
       const historyBackend =
@@ -2495,7 +2497,12 @@ export class LoroDocumentManager {
         (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
         this.logger,
         this.sessionHistoryFactory ?? this.ownerHistoryRouter,
-        this.encryptedWorkspace?.repositoryDirectory
+        this.encryptedWorkspace?.repositoryDirectory,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -2552,7 +2559,8 @@ export class LoroDocumentManager {
         undefined,
         undefined,
         undefined,
-        options.remoteSyncTimeoutMs
+        options.remoteSyncTimeoutMs,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -3353,7 +3361,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       readonly signal?: AbortSignal;
     }) => Promise<boolean>,
     readonly wakeRoostHistory?: () => void,
-    readonly transientRemoteSyncTimeoutMs?: number
+    readonly transientRemoteSyncTimeoutMs?: number,
+    readonly workspaceId?: WorkspaceId
   ) {
     this.roomId = getSessionRoomId(this.sessionId);
   }

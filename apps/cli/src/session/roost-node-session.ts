@@ -337,7 +337,8 @@ const createNodeServicesForLease = async (
   const historyGeneration = new RoostHistoryGeneration(
     lease.client,
     lease.owner,
-    sessionDoc.sessionId
+    sessionDoc.sessionId,
+    sessionDoc.workspaceId
   );
   await historyGeneration.resolve();
   let historyHost = historyGeneration.host;
@@ -962,6 +963,7 @@ const createNodeServicesForLease = async (
 
   await reloadBranch();
 
+  let commitSubscriptionArmed = false;
   let watchedStream: string | undefined;
   let unsubscribeCommits = () => {};
   let pendingCommitHint:
@@ -1013,7 +1015,7 @@ const createNodeServicesForLease = async (
     });
   };
   refreshCommitSubscription = () => {
-    if (closing || disposed) return;
+    if (!commitSubscriptionArmed || closing || disposed) return;
     const stream = historyGeneration.observationStream;
     if (watchedStream === stream) return;
     unsubscribeCommits();
@@ -1925,9 +1927,18 @@ const createNodeServicesForLease = async (
   };
 
   if (totalHistoryCount === 0) {
-    const cursor = await roostHistory.observedEventCursor();
-    if (!(await dispatchIndex().checkpoint(cursor, 0)))
-      await rebuildDispatchIndex(dispatchIndex(), cursor);
+    if (knownCursor !== (await roostHistory.observedEventCursor())) needsRefresh = true;
+    await readStable(async () => {
+      if (totalHistoryCount !== 0) return;
+      const cursor = await roostHistory.observedEventCursor();
+      if (knownCursor !== cursor) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+      if (!(await dispatchIndex().checkpoint(cursor, 0))) {
+        await rebuildDispatchIndex(dispatchIndex(), cursor);
+      }
+    });
   }
 
   const { createRoostSessionData } = await import('@lody/shared/session-data');
@@ -4436,7 +4447,36 @@ const createNodeServicesForLease = async (
     }
   };
 
-  refreshCommitSubscription();
+  try {
+    commitSubscriptionArmed = true;
+    refreshCommitSubscription();
+    const cursorAfterSubscribe = await roostHistory.observedEventCursor();
+    if (knownCursor !== cursorAfterSubscribe) {
+      if (!pendingCommitHint) {
+        pendingCommitHint = {
+          stream: historyGeneration.observationStream,
+          cursor: cursorAfterSubscribe,
+          indexChange: true,
+        };
+      } else {
+        pendingCommitHint.indexChange = true;
+        pendingCommitHint.cursor =
+          pendingCommitHint.cursor === null
+            ? null
+            : pendingCommitHint.cursor < cursorAfterSubscribe
+              ? cursorAfterSubscribe
+              : pendingCommitHint.cursor;
+      }
+      queueCommitRefresh();
+    }
+  } catch (error) {
+    closing = true;
+    historyCatchup.release(catchupOwner);
+    unsubscribeCommits();
+    await writeSerial.catch(() => undefined);
+    disposed = true;
+    throw error;
+  }
   const readHistoryCatchup = async (query: RoostCatchupQuery, signal?: AbortSignal) => {
     const assertAvailable = (readSignal?: AbortSignal) => {
       readSignal?.throwIfAborted();
