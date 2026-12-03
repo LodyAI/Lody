@@ -352,6 +352,32 @@ export interface CreateAgentConfig {
   onWriteTextFile: (event: AcpWriteTextFileEvidence) => void | Promise<void>;
 }
 
+export type ForkWorktreePrepareConfig = Pick<
+  SessionConfig,
+  | 'workspaceId'
+  | 'requesterUserId'
+  | 'machineId'
+  | 'project'
+  | 'githubRepo'
+  | 'branch'
+  | 'worktreeStartPoint'
+  | 'deferWorktreeMetaPersistence'
+  | 'workdir'
+  | 'env'
+  | 'worktreeSetup'
+  | 'onPresencePhase'
+  | 'onStartStage'
+> & {
+  sessionId: SessionId;
+};
+
+export type ForkWorktreeCleanupConfig = Pick<
+  SessionConfig,
+  'project' | 'branch' | 'workdir' | 'repoId' | 'githubRepoUrl'
+> & {
+  sessionId: SessionId;
+};
+
 export type AgentStartConfig = {
   /**
    * ACP session id to resume when starting the agent, if the ACP agent supports it.
@@ -1819,12 +1845,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
-  private async createSessionInner(
+  private async prepareSessionWorkdir(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal
-  ): Promise<Session> {
+  ): Promise<{ workdir: string | undefined; branchName?: string }> {
     let workdir: string | undefined = config.workdir;
+    let branchName: string | undefined;
     const repoId = config.repoId;
     this.reportStartStage(config, 'workdir');
     const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(config.sessionId!);
@@ -1838,7 +1865,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     config.projectRun = ownerMeta?.projectRun ?? config.projectRun;
     if (config.projectRun)
       await config.authorizeExecutionInputs?.({ projectRun: config.projectRun });
-    if (config.githubRepo && !config.projectRun)
+    if (config.githubRepo && !config.projectRun && !config.deferWorktreeMetaPersistence)
       await sessionDoc.setRepoFullName(config.githubRepo);
 
     if (config.projectRun) {
@@ -1935,6 +1962,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           credentials
         )
       );
+      branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);
         await sessionDoc.setIsWorktree(true);
@@ -2035,6 +2063,15 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
 
     signal?.throwIfAborted();
+    return { workdir, ...(branchName ? { branchName } : {}) };
+  }
+
+  private async createSessionInner(
+    config: SessionConfig,
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
+  ): Promise<Session> {
+    const { workdir } = await this.prepareSessionWorkdir(config, credentials, signal);
     this.reportStartStage(config, 'sandbox');
     const sandbox = await this.sessionSandboxFactory(config.sessionId!);
     this.logger.debug(`[${config.sessionId}] Session sandbox: ${sandbox.description}`);
@@ -2250,15 +2287,49 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
   }
 
-  async cleanupForkWorktree(config: SessionConfig): Promise<void> {
-    if (config.project?.kind === 'github' && !config.repoId) {
-      config.repoId = deriveRepoIdFromGitHubRepo(config.project.repoFullName);
-      config.githubRepoUrl = buildGitHubCloneUrl(config.project.repoFullName);
+  /**
+   * Prepare a forked session's git worktree and setup scripts without spawning
+   * an ACP agent process. Used when the fork defers ACP creation to the first
+   * dispatched turn via `SessionMeta.pendingAcpFork`.
+   */
+  async prepareForkWorktree(
+    config: ForkWorktreePrepareConfig,
+    signal?: AbortSignal
+  ): Promise<{ workdir: string; branchName?: string }> {
+    signal?.throwIfAborted();
+    const workdirConfig = {
+      ...config,
+      assumeDocExisting: true,
+    } as SessionConfig;
+    const credentials = await this.prepareGitHubRepoSessionConfig(workdirConfig);
+    try {
+      const prepared = await this.prepareSessionWorkdir(workdirConfig, credentials, signal);
+      if (!prepared.workdir) {
+        throw new Error(`Worktree preparation did not resolve a workdir for ${config.sessionId}`);
+      }
+      return {
+        workdir: prepared.workdir,
+        ...(prepared.branchName ? { branchName: prepared.branchName } : {}),
+      };
+    } finally {
+      await credentials.release().catch((releaseError: unknown) => {
+        this.logger.error(
+          `[${config.sessionId}] Failed to release credentials after fork worktree prepare: ${formatErrorWithCauses(releaseError)}`
+        );
+      });
     }
-    const target = this.resolveSessionWorktreeTarget(config);
-    if (!target || !config.sessionId) return;
-    await target.manager.removeWorktree(config.sessionId, true, undefined, {
-      baseBranchName: config.branch,
+  }
+
+  async cleanupForkWorktree(config: ForkWorktreeCleanupConfig): Promise<void> {
+    const resolved: Partial<SessionConfig> = { ...config };
+    if (resolved.project?.kind === 'github' && !resolved.repoId) {
+      resolved.repoId = deriveRepoIdFromGitHubRepo(resolved.project.repoFullName);
+      resolved.githubRepoUrl = buildGitHubCloneUrl(resolved.project.repoFullName);
+    }
+    const target = this.resolveSessionWorktreeTarget(resolved as SessionConfig);
+    if (!target || !resolved.sessionId) return;
+    await target.manager.removeWorktree(resolved.sessionId, true, undefined, {
+      baseBranchName: resolved.branch,
     });
   }
 

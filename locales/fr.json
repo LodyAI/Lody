@@ -2193,6 +2193,7 @@
   "sessions.messageChip.collapsePastedText": "Réduire le texte collé",
   "sessions.forkSession": "Forker la session",
   "sessions.forkFailed": "Impossible de forker la session",
+  "sessions.forkFinishing": "Finalisation du fork…",
   "sessions.forkNoAssistant": "Aucune réponse de l'assistant disponible pour le fork",
   "sessions.forkOpenFailed": "Session forkée, mais sa conversation n'a pas pu être chargée",
   "sessions.forkPartial": "Session forkée, mais une partie de l'historique est indisponible",

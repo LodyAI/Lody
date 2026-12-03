@@ -2193,6 +2193,7 @@
   "sessions.messageChip.collapsePastedText": "Свернуть вставленный текст",
   "sessions.forkSession": "Ответвить сессию",
   "sessions.forkFailed": "Не удалось ответвить сессию",
+  "sessions.forkFinishing": "Завершение форка…",
   "sessions.forkNoAssistant": "Нет ответа ассистента для ответвления",
   "sessions.forkOpenFailed": "Сессия ответвлена, но не удалось загрузить её диалог",
   "sessions.forkPartial": "Сессия ответвлена, но часть истории диалога недоступна",

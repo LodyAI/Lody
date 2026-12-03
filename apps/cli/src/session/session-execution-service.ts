@@ -143,6 +143,7 @@ import {
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
+  resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
   resolveSessionExecutionInputBlocks,
   serializeCustomAcpLaunchSpec,
@@ -153,6 +154,7 @@ import {
   type SessionGoalResponse,
   SessionHistoryInput,
   type SessionId,
+  type SessionPendingAcpFork,
   type SessionProjectRun,
   type SessionInputBlock,
   type SessionMeta,
@@ -175,6 +177,8 @@ import { join as joinPath } from 'node:path';
 import { getCodexProfileStore, type ResolvedCodexProfile } from '../agent/codex-profile-store';
 import {
   getACPErrorUserMessage,
+  isAcpForkError,
+  isAcpResumeError,
   isAgentDisconnectedError,
   isAuthenticationRequiredACPError,
   mapACPErrorToFailureReason,
@@ -193,7 +197,6 @@ import {
   findLastHistoryEntry,
   isActivationAwaitingHistory,
   resolveDispatchAcpSessionId,
-  resolveResumableAcpSessionId,
 } from './session-dispatch-logic';
 import { buildPrompt } from './session-execution-helpers';
 import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
@@ -214,6 +217,42 @@ import {
   GIT_EXECUTABLE_NOT_FOUND_CODE,
   isGitExecutableNotFoundError,
 } from './worktree/git-process-error';
+
+type RestoreAcpPlan =
+  | { kind: 'resume'; acpSessionId: ACPSessionId; source: 'request' | 'meta' }
+  | { kind: 'materialize-fork'; pendingAcpFork: SessionPendingAcpFork }
+  | { kind: 'fresh' };
+
+function resolveRestoreAcpPlan(input: {
+  requestedResumeSessionId: ACPSessionId | undefined;
+  meta: SessionMeta | undefined;
+}): {
+  plan: RestoreAcpPlan;
+  storedOwnedAcpSessionId: ACPSessionId | undefined;
+} {
+  const identity = resolveSessionAcpIdentity(input.meta);
+  const storedOwnedAcpSessionId = identity.kind === 'owned' ? identity.acpSessionId : undefined;
+  const requested = input.requestedResumeSessionId?.trim() as ACPSessionId | undefined;
+  if (requested) {
+    return {
+      plan: { kind: 'resume', acpSessionId: requested, source: 'request' },
+      storedOwnedAcpSessionId,
+    };
+  }
+  if (identity.kind === 'owned') {
+    return {
+      plan: { kind: 'resume', acpSessionId: identity.acpSessionId, source: 'meta' },
+      storedOwnedAcpSessionId,
+    };
+  }
+  if (identity.kind === 'pending-fork') {
+    return {
+      plan: { kind: 'materialize-fork', pendingAcpFork: identity.pendingAcpFork },
+      storedOwnedAcpSessionId,
+    };
+  }
+  return { plan: { kind: 'fresh' }, storedOwnedAcpSessionId };
+}
 
 type FinalizeTurnContext = {
   sessionId: SessionId;
@@ -7370,20 +7409,30 @@ export class SessionExecutionService {
         `[${sessionId}] Resume env resolved (agentConfigId=${meta?.agentConfigId ?? 'none'} source=${storedLaunchConfig.source} keys=${agentConfigEnv ? Object.keys(agentConfigEnv).length : 0})`
       );
 
-      const requestedResumeSessionId = acpSessionConfig.resume;
-      const storedResumeSessionId = resolveResumableAcpSessionId(meta);
-      const resumeSessionId = requestedResumeSessionId ?? storedResumeSessionId;
+      const { plan: restorePlan, storedOwnedAcpSessionId } = resolveRestoreAcpPlan({
+        requestedResumeSessionId: acpSessionConfig.resume,
+        meta: meta ?? undefined,
+      });
+      const planResumeSessionId =
+        restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined;
       if (
         requiredNativeSessionId &&
-        (storedResumeSessionId !== requiredNativeSessionId ||
-          resumeSessionId !== requiredNativeSessionId)
+        (storedOwnedAcpSessionId !== requiredNativeSessionId ||
+          planResumeSessionId !== requiredNativeSessionId)
       )
         return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
-      const resumeSource = requestedResumeSessionId
-        ? 'request'
-        : storedResumeSessionId
-          ? 'meta'
-          : 'none';
+      const restoreSource =
+        restorePlan.kind === 'resume'
+          ? restorePlan.source
+          : restorePlan.kind === 'materialize-fork'
+            ? 'pending-fork'
+            : 'none';
+      const restoreTargetId =
+        restorePlan.kind === 'resume'
+          ? restorePlan.acpSessionId
+          : restorePlan.kind === 'materialize-fork'
+            ? restorePlan.pendingAcpFork.sourceAcpSessionId
+            : 'none';
 
       self.deps.logger.debug(
         `[${sessionId}] Session not found in memory; restoring (project=${
@@ -7392,7 +7441,7 @@ export class SessionExecutionService {
             : project?.kind === 'local'
               ? `local:${project.localProjectId}`
               : 'none'
-        } resume=${resumeSessionId ? 'yes' : 'no'} resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? 'none'})`
+        } plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
 
       self.deps.setSessionActivePresencePhase(sessionId, 'resuming');
@@ -7401,13 +7450,13 @@ export class SessionExecutionService {
       );
       self.captureStatusChanged(sessionId, 'initializing', 'resuming', 'session_restore');
       self.deps.logger.debug(
-        `[${sessionId}] Resuming status published; preparing session restore (resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? 'none'})`
+        `[${sessionId}] Resuming status published; preparing session restore (plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
       // Resuming an ACP process must not resolve or switch branches in a
       // local project. That is true both for the registered project directory
       // and for an existing session worktree: the user's current branch is
       // part of the workspace state being resumed.
-      const restoreBranch = project?.branch?.trim() || undefined;
+      const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
         sessionId,
@@ -7463,11 +7512,15 @@ export class SessionExecutionService {
         restoreConfig.authorizeExecutionInputs = self.encryptedInputGuard(allowed);
       }
       const restoreAttempt = Effect.gen(function* () {
-        if (resumeSessionId) {
+        if (restorePlan.kind !== 'fresh') {
           yield* acpReplaySuppression.acquire;
         }
         self.deps.logger.debug(
-          `[${sessionId}] Session restore createSession started (resumeSessionId=${resumeSessionId ?? 'none'})`
+          `[${sessionId}] Session restore createSession started (plan=${restorePlan.kind} targetId=${restoreTargetId}${
+            restorePlan.kind === 'materialize-fork'
+              ? ` forkSessionTurnId=${restorePlan.pendingAcpFork.forkSessionTurnId}`
+              : ''
+          })`
         );
         const restoredSession = yield* self.startWithTransientRetry({
           sessionId,
@@ -7477,10 +7530,19 @@ export class SessionExecutionService {
           start: () =>
             ctx.trackPendingSession(
               () =>
-                self.deps.sessionManager.createSession(restoreConfig, {
-                  resumeSessionId,
-                  requireExactResume: !!requiredNativeSessionId,
-                }),
+                self.deps.sessionManager.createSession(
+                  restoreConfig,
+                  restorePlan.kind === 'materialize-fork'
+                    ? {
+                        forkSessionId: restorePlan.pendingAcpFork.sourceAcpSessionId,
+                        forkSessionTurnId: restorePlan.pendingAcpFork.forkSessionTurnId,
+                      }
+                    : {
+                        resumeSessionId:
+                          restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined,
+                        requireExactResume: !!requiredNativeSessionId,
+                      }
+                ),
               { terminateOnCancel: true }
             ),
         });
@@ -7489,13 +7551,16 @@ export class SessionExecutionService {
         );
         ctx.bindSession(restoredSession);
         yield* ctx.abortIfCancelled({ terminateSession: true });
-        const requested = resumeSessionId;
         const actual = restoredSession.acpSessionId ?? null;
         if (requiredNativeSessionId && actual !== requiredNativeSessionId)
           return yield* Effect.fail(new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED'));
-        if (requested) {
+        if (restorePlan.kind === 'resume') {
           self.deps.logger.debug(
-            `[${sessionId}] Session restore result (requestedAcpSessionId=${requested} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === requested ? 'yes' : 'no'})`
+            `[${sessionId}] Session restore result (requestedAcpSessionId=${restorePlan.acpSessionId} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === restorePlan.acpSessionId ? 'yes' : 'no'})`
+          );
+        } else if (restorePlan.kind === 'materialize-fork') {
+          self.deps.logger.debug(
+            `[${sessionId}] Deferred ACP fork materialized (sourceAcpSessionId=${restorePlan.pendingAcpFork.sourceAcpSessionId} forkSessionTurnId=${restorePlan.pendingAcpFork.forkSessionTurnId} actualAcpSessionId=${actual ?? 'null'})`
           );
         } else {
           self.deps.logger.debug(
@@ -7529,11 +7594,6 @@ export class SessionExecutionService {
           Effect.gen(function* () {
             yield* ctx.abortIfCancelled();
             if (requiredNativeSessionId) return yield* Effect.fail(error);
-            const errMessage = formatErrorMessage(error);
-            const lowerMessage = errMessage.toLowerCase();
-            const isAcpResumeError =
-              lowerMessage.includes('acp_resume_unsupported') ||
-              lowerMessage.includes('acp_resume_failed');
             // An expired credential is recoverable and session-scoped: the
             // agent's transcript is still on disk and `loadSession` works
             // again once the user signs back in. The fallback below would
@@ -7544,10 +7604,14 @@ export class SessionExecutionService {
             const needsAuthentication =
               error instanceof AcpAuthenticationRequiredError ||
               isAuthenticationRequiredACPError(error);
+            const shouldFallbackToReplay =
+              !needsAuthentication &&
+              ((restorePlan.kind === 'resume' && isAcpResumeError(error)) ||
+                (restorePlan.kind === 'materialize-fork' && isAcpForkError(error)));
 
-            if (isAcpResumeError && resumeSessionId && !needsAuthentication) {
+            if (shouldFallbackToReplay) {
               self.deps.logger.debug(
-                `[${sessionId}] ACP resume failed, attempting fallback with chat history replay`
+                `[${sessionId}] ACP ${restorePlan.kind === 'materialize-fork' ? 'deferred fork' : 'resume'} failed, attempting fallback with chat history replay`
               );
               yield* acpReplaySuppression.release;
 
@@ -7577,7 +7641,7 @@ export class SessionExecutionService {
                 // what turns "resume failed" into "the agent forgot
                 // everything", so fail the turn and keep the pointer.
                 self.deps.logger.error(
-                  `[${sessionId}] Refusing context-free fallback restore (resumeSessionId=${resumeSessionId} historyEntries=${replayHistory.length})`
+                  `[${sessionId}] Refusing context-free fallback restore (plan=${restorePlan.kind} targetId=${restoreTargetId} historyEntries=${replayHistory.length})`
                 );
                 return yield* self.recordKnownChatFailureAndHaltEffect({
                   sessionId,
@@ -7645,7 +7709,7 @@ export class SessionExecutionService {
 
             yield* acpReplaySuppression.release;
             const failureMessage = needsAuthentication
-              ? errMessage
+              ? formatErrorMessage(error)
               : describeSessionStartFailure(ctx.runtime.startStage, formatReportedError(error));
             self.deps.logger.error(
               `[${sessionId}] Failed to restore session for chat: ${failureMessage}`,

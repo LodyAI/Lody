@@ -2193,6 +2193,7 @@
   "sessions.messageChip.collapsePastedText": "貼り付けたテキストを折りたたむ",
   "sessions.forkSession": "セッションをフォーク",
   "sessions.forkFailed": "セッションをフォークできませんでした",
+  "sessions.forkFinishing": "フォークを完了しています…",
   "sessions.forkNoAssistant": "フォーク可能なアシスタントの応答がありません",
   "sessions.forkOpenFailed": "セッションをフォークしましたが、会話を読み込めませんでした",
   "sessions.forkPartial": "セッションをフォークしましたが、一部の履歴コンテンツを利用できません",

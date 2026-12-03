@@ -436,29 +436,50 @@ space is still spawned directly. The shell is non-interactive and non-login (`sh
 change its environment. A spawn that still fails answers with a JSON-RPC code instead of a bare
 errno, and its error is recorded as an exit status so no waiter is left pending.
 
-### Imported ACP identity
+### Imported and deferred-fork ACP identity
 
-Continuation and fork use the shared `resolveSessionAcpTargetId` projection: a
-Lody-owned runtime supersedes the immutable imported source; an unresolved source
-history conflict cannot authorize native fork. Import does not fabricate a live
-runtime id. Fork copies an ACP runtime configuration baseline only when it belongs
-to the copied last user turn and source ACP identity, rebasing it to the new native
-session id. Ordinary and worktree forks use the same projection and fence.
+`resolveSessionAcpIdentity` establishes strict precedence: `owned` > `pending-fork` >
+`imported` (unless `sync_conflict`) > `none`. Resume, dispatch `resume`, and native
+archive use `resolveSessionAcpTargetId`, which returns ONLY `owned` or `imported`
+identities and NEVER a `pendingAcpFork.sourceAcpSessionId` — otherwise the child
+session's first turn or archive would mutate the parent's native provider thread.
+Dispatch mode (`create` vs `continue`) checks `resolveSessionAcpIdentity(meta).kind !== 'none'`,
+so a deferred fork still routes into `SessionExecutionService.restoreMissingSession`,
+where `resolveRestoreAcpPlan` materializes `pendingAcpFork` via `forkSessionId` +
+`forkSessionTurnId`. Once ACP returns the child's own id, `setACPSessionId` writes
+`{ acpSessionId, pendingAcpFork: undefined }` atomically. Auth failures preserve
+`pendingAcpFork` without fallback, and empty local history refuses context-free
+replay fallback.
+
+Native fork uses `resolveForkableAcpOrigin`, which accepts `owned`, `imported`, and
+unmaterialized `pending-fork` sources (clamping `forkSessionTurnId` to `floorTurnId`
+so re-forking an unmaterialized child cannot cross past the original fork boundary).
+When an exact `acpTurnId` boundary exists and any live source runtime confirms
+`supportsActiveTurnFork()`, `SessionForkService` defers cold ACP spawn via
+`pendingAcpFork` (both shared and worktree forks, using `prepareForkWorktree` for
+worktrees). When eager ACP fork is required on a shared workspace, `createSession`
+overlaps with `importForkHistory` and cancels ACP creation immediately via
+`requestSessionTerminate` if local history import fails first. Fork copies an ACP
+runtime configuration baseline only when it belongs to the copied last user turn and
+source ACP identity.
 
 ### Fork saga recovery
 
 Because a preparing target publishes no Session meta until its final commit, the repo meta
-index cannot name interrupted operations; recovery discovers them from the machine-local
-marker store (`session-fork-operation-store.ts`), recorded fail-closed at accept and cleared
-only after the final commit or rollback persists. The marker carries the worktree-cleanup
-payload, so recovery never opens the source doc. A marker surviving startup is by construction
-an anomaly, so recovery opens the named target doc and judges from it with the client's own
-terminal criteria — never the meta record, whose write is not flush-atomic with the doc's. The
-saga commits doc writes first (history BEFORE the flag clear) and publishes meta last, so a
-durable `acpSessionId` implies the doc writes landed. A stale preparing flag with landed
-history must be cleared, or the client's fork observer can reach neither terminal branch and
-waits forever. Doc-landed-but-meta-missing is repaired by republishing meta from the marker
-payload with `acpSessionId` absent.
+index cannot name interrupted operations; `prepareSessionWorkdir` also suppresses
+`setRepoFullName` while `deferWorktreeMetaPersistence` is set so failed worktrees leave no
+partial meta. Recovery discovers interrupted operations from the machine-local marker store
+(`session-fork-operation-store.ts`), recorded fail-closed at accept and cleared only after
+the final commit or rollback persists. The marker carries the worktree-cleanup payload (and
+`pendingAcpFork` when deferred), so recovery never opens the source doc. A marker surviving
+startup is by construction an anomaly, so recovery opens the named target doc and judges
+from it with the client's own terminal criteria — never the meta record, whose write is not
+flush-atomic with the doc's. The saga commits doc writes first (history BEFORE the flag
+clear) and publishes meta last, so a durable `acpSessionId` or `pendingAcpFork` implies
+the doc writes landed. A stale preparing flag with landed history must be cleared, or the
+client's fork observer can reach neither terminal branch and waits forever.
+Doc-landed-but-meta-missing is repaired by republishing meta from the marker payload
+(republishing `pendingAcpFork` when present, otherwise leaving `acpSessionId` absent).
 
 Recovery must never enumerate session rooms or open docs to find candidates: each open joins
 the room and pulls its stream, so a full scan is O(all historical sessions) of Streams

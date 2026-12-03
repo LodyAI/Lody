@@ -13,6 +13,10 @@ export {
   createConversationViewFromHistory,
   type CreateConversationViewFromHistoryOptions,
 } from './create-conversation-view-from-history';
+export {
+  createForkPreviewConversationView,
+  type CreateForkPreviewConversationViewOptions,
+} from './create-fork-preview-conversation-view';
 export { createHistoryWriter, type HistoryWriter } from '@lody/shared/history-writer';
 export {
   collectConversationConfigSources,

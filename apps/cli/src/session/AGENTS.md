@@ -126,7 +126,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   ([decision](../../../../.agents/notes/implemented/simplification/2026-10-16-remove-draft-session-preparation.md)).
 - Credentials are runtime leases: a failed creation releases that generation; local has none.
 - Nested child Sessions are rejected: ownership resolves one parent hop only.
-- Fork and continuation share `resolveSessionAcpTargetId`; source runtime config copies only at its matching user-turn fence.
+- Resume/archive use `resolveSessionAcpTargetId` (never `pendingAcpFork`); fork uses `resolveForkableAcpOrigin`, and materialization clears `pendingAcpFork` via `setACPSessionId`. Source runtime config copies only at its user-turn fence.
 - Fork commits at `persistPendingChanges()`, never cloud sync. Persist its placeholder
   before ACP; failed commits terminate and durably delete the target. Post-commit
   display projections stay outside compensation.
@@ -135,8 +135,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   New-worktree forks require native support, persist target-doc `forkOperation` before return,
   publish target meta only after final commit, clean ACP/worktree/branch with a durable failed
   receipt, and stay idempotent on retry.
-- Fork recovery fail-closes interrupted operations and finds them ONLY in machine-local markers
-  under `withForkOperationLock`; never enumerate rooms/open docs for candidates or clean an unowned doc.
+- Fork recovery fail-closes via machine-local markers under `withForkOperationLock`; never enumerate rooms or clean unowned docs ([details](README.md#fork-saga-recovery)).
 - Edit-and-resend prepares `forkAtTurn` (`session/new` for the first User), cancels the exact
   turn, waits for release, then commits history/meta. Its barrier excludes queue promotion,
   dispatch and steer. Keep the queue, User attribution/config/attachments; use new turn/ACP ids.

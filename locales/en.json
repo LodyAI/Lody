@@ -2194,6 +2194,7 @@
   "sessions.messageChip.collapsePastedText": "Collapse pasted text",
   "sessions.forkSession": "Fork session",
   "sessions.forkFailed": "Unable to fork session",
+  "sessions.forkFinishing": "Finishing fork…",
   "sessions.forkNoAssistant": "No assistant response is available to fork",
   "sessions.forkOpenFailed": "Session forked, but its conversation could not be loaded",
   "sessions.forkPartial": "Session forked with some historical content unavailable",

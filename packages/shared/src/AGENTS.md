@@ -118,6 +118,7 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   durable history shapes.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
+- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 
 ## ACP history application (acp/history-apply.ts)
 

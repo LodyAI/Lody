@@ -2193,6 +2193,7 @@
   "sessions.messageChip.collapsePastedText": "收合貼上的文字",
   "sessions.forkSession": "分岔工作階段",
   "sessions.forkFailed": "無法分岔工作階段",
+  "sessions.forkFinishing": "正在完成分叉…",
   "sessions.forkNoAssistant": "沒有可供分岔的助理回覆",
   "sessions.forkOpenFailed": "工作階段已分岔，但無法載入其對話內容",
   "sessions.forkPartial": "工作階段已分岔，但部分歷史內容無法使用",

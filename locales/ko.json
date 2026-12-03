@@ -2193,6 +2193,7 @@
   "sessions.messageChip.collapsePastedText": "붙여넣은 텍스트 접기",
   "sessions.forkSession": "세션 포크",
   "sessions.forkFailed": "세션을 포크할 수 없습니다",
+  "sessions.forkFinishing": "포크를 완료하는 중…",
   "sessions.forkNoAssistant": "포크할 어시스턴트 응답이 없습니다",
   "sessions.forkOpenFailed": "세션을 포크했지만 대화를 불러올 수 없습니다",
   "sessions.forkPartial": "세션이 포크되었으나 일부 이전 내용을 사용할 수 없습니다",

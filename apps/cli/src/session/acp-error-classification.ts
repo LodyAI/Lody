@@ -258,6 +258,20 @@ export const shouldRecoverStaleACPConnectionPrompt = (args: {
   !args.hasPromptOutput &&
   (isAgentDisconnectedError(args.error) || isAcpSessionNotFoundError(args.error));
 
+export const isAcpResumeError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return lower.includes('acp_resume_unsupported') || lower.includes('acp_resume_failed');
+};
+
+export const isAcpForkError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return (
+    lower.includes('acp_fork_unsupported') ||
+    lower.includes('acp_fork_at_turn_unsupported') ||
+    lower.includes('acp_fork_failed')
+  );
+};
+
 /** Structured provider evidence only; neither generic 429 nor billing failure authorizes recovery. */
 export function classifyCapacityFailure(
   error: unknown

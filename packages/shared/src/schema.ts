@@ -650,6 +650,11 @@ export function isScheduleImportFenced(
   return fence?.workspaceId === workspaceId && fence.activationId === activationId;
 }
 
+export type SessionPendingAcpFork = {
+  sourceAcpSessionId: ACPSessionId;
+  forkSessionTurnId: string;
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
   lastModel?: { modelId?: string; name?: string } | null;
@@ -711,6 +716,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   /** Schedule provenance only, a UUID of at most 50 UTF-8 bytes. */
   scheduleId?: string;
   acpSessionId?: ACPSessionId;
+  /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
+  pendingAcpFork?: SessionPendingAcpFork;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**

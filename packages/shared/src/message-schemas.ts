@@ -59,6 +59,15 @@ export const AgentConfigIdSchema = z.string();
 export const ACPSessionIdSchema = z.string();
 export const LocalProjectIdSchema = z.string();
 
+export const SessionPendingAcpForkSchema = z
+  .object({
+    sourceAcpSessionId: SharedTrimmedNonEmptyStringSchema.transform(
+      (value) => value as ACPSessionId
+    ),
+    forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
 export const WorktreeSetupScriptConfigSchema = z
   .object({
     scripts: z
