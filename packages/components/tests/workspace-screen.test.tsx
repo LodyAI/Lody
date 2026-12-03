@@ -123,6 +123,66 @@ describe('WorkspaceScreen write recovery', () => {
     expect(onNext).not.toHaveBeenCalled();
   });
 
+  it('defers empty-field errors until blur without enabling creation', async () => {
+    const noop = vi.fn();
+    const retrySlugCheck = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+          <Provider store={createStore()}>
+            <WorkspaceScreenView
+              workspaces={[]}
+              workspacesStatus="ready"
+              workspacesError={null}
+              retryingWorkspaces={false}
+              onRetryWorkspaces={noop}
+              selectedWorkspaceId={null}
+              creating
+              repairingWorkspaceName={null}
+              onStartCreate={noop}
+              onStartRepair={noop}
+              onCancelCreate={noop}
+              newName=""
+              newSlug=""
+              newSlugChecking={false}
+              newSlugAvailable={false}
+              newSlugCheckSlow={false}
+              newSlugCheckError={null}
+              newSlugError="required"
+              canResetSlug={false}
+              onNewNameChange={noop}
+              onNewSlugChange={noop}
+              onResetNewSlug={noop}
+              onRetryNewSlugCheck={retrySlugCheck}
+              saving={false}
+              writePending={false}
+              createError={null}
+              onSelectWorkspace={noop}
+              onConfirmSelection={noop}
+              onSubmitCreate={noop}
+              onBack={noop}
+            />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    expect(container.textContent).not.toContain('Workspace name is required');
+    expect(container.textContent).not.toContain('Workspace handle is required');
+    expect(findButton(container, 'Create & continue').disabled).toBe(true);
+    await act(async () => {
+      container
+        .querySelector('#onboarding-workspace-name')!
+        .dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      container
+        .querySelector('#onboarding-workspace-slug')!
+        .dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Workspace name is required');
+    expect(container.textContent).toContain('Workspace handle is required');
+    expect(findButton(container, 'Create & continue').disabled).toBe(true);
+  });
   it('keeps creation blocked when slug verification is slow', async () => {
     const noop = vi.fn();
     const retrySlugCheck = vi.fn();
