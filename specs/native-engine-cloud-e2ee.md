@@ -151,7 +151,13 @@ confirmed (written offline, or refused). They are not lost or hidden when the
 engine takes over. Each process replays its own: the daemon queues them under its
 machine writer, and the desktop hands them to main as ordinary writes, which main
 checks with its Session write rules and queues under the desktop writer. Writes
-the remote already confirmed are never re-signed.
+the remote already confirmed are never re-signed. A Session's turns are replayed
+only once the engine holds the history the remote confirmed, so they land after
+it; until then they wait, and while offline such a Session can briefly show
+without them. Limit: the desktop replays its Meta edits as new metadata commands,
+stamped when they are replayed, so an offline edit can overwrite a later edit of
+the same field made on another device in between. The daemon imports its own
+with their original clocks.
 
 **Rollback controls and diagnostics.** The owner approved these in the
 coordination session on 2026-11-30, so problems after release are visible and
