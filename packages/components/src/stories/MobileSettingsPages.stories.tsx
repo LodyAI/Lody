@@ -348,10 +348,16 @@ const storyInvitations = [
   },
 ];
 
-function WorkspaceSettingsStory({ showJoinRequests = false }: { showJoinRequests?: boolean }) {
+function WorkspaceSettingsStory({
+  showJoinRequests = false,
+  surface = 'workspace',
+}: {
+  showJoinRequests?: boolean;
+  surface?: 'workspace' | 'members';
+}) {
   return (
     <MobileAccountSettings
-      surface="workspace"
+      surface={surface}
       currentUser={storyUser}
       organization={
         showJoinRequests
@@ -383,12 +389,20 @@ function WorkspaceSettingsStory({ showJoinRequests = false }: { showJoinRequests
   );
 }
 
-/** Workspace sub-page: name/logo, members, invitations, danger zone. */
+/** Workspace General: name/logo, sharing and export, danger zone. */
 export const Workspace: Story = {
   args: { title: 'Workspace', children: <WorkspaceSettingsStory /> },
 };
 
-/** Owner workspace with the join-request card and a long editable name. */
+/** Members: the member list, invitations and the invite action. */
+export const Members: Story = {
+  args: { title: 'Members', children: <WorkspaceSettingsStory surface="members" /> },
+};
+
+/** Owner's Members page with the join-request card. */
 export const WorkspaceJoinRequests: Story = {
-  args: { title: 'Workspace', children: <WorkspaceSettingsStory showJoinRequests /> },
+  args: {
+    title: 'Members',
+    children: <WorkspaceSettingsStory surface="members" showJoinRequests />,
+  },
 };
