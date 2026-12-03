@@ -73,6 +73,8 @@ import {
   SessionEditAndResendSpecSchema,
   SessionForkResponseSchema,
   SessionForkSpecSchema,
+  SessionGenerateTitleResponseSchema,
+  SessionGenerateTitleSpecSchema,
   SessionIdSchema,
   AgentConfigIdSchema,
   SessionPreviewEndpointAcquireResponseSchema,
@@ -777,6 +779,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: SessionForkSpecSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/generate-title'),
+    params: SessionGenerateTitleSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/edit-and-resend'),
     params: SessionEditAndResendSpecSchema,
   }).strict(),
@@ -1079,6 +1085,7 @@ export const LocalMachineRpcResultSchema = z.union([
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionForkResponseSchema,
+  SessionGenerateTitleResponseSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewEndpointReleaseResponseSchema,
   SessionSteerResponseSchema,

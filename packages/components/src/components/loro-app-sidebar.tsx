@@ -586,7 +586,7 @@ import {
   type SidebarNavigationLocalSection,
 } from '@/components/sidebar-navigation-model';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1118,7 +1118,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   );
 
   const renameDialog = (
-    <RenameSessionDialogView
+    <RenameSessionDialog
       target={renameTarget}
       onClose={() => setRenameTarget(null)}
       onRename={(sessionId, nextTitle) => onRename?.(sessionId, nextTitle)}

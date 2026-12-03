@@ -121,6 +121,10 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Strip internal instructions; keep user titles.
   Isolated titles: accept absent phases; prefer final answers; discard commentary/pre-prompt
   text; sanitize. [Rules](README.md#session-titles).
+- On-demand `session/generate-title` always runs an isolated scratch ACP session over recent
+  history (even for providers with built-in initial titles), forwards `userExplicitEnv`,
+  strips thinking/internal instructions, redacts tokens, never writes `SessionMeta` or
+  touches `SessionManager`, and never falls back to raw history text on failure.
 - NEVER derive a git ref from prompt text: refs reach the remote and no filter proves a
   prompt secret-free. Worktree sessions keep their allocated ref unless the agent renames it.
 

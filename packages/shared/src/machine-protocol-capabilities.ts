@@ -87,6 +87,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionInputWithdraw: 'sessionInputWithdraw',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
+  sessionTitleRegeneration: 'sessionTitleRegeneration',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -180,6 +181,8 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+/** Daemon answers `session/generate-title` to draft a title from recent session history. */
+export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -340,6 +343,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
     LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
 };
 
 /**
@@ -851,5 +856,15 @@ export function machineSupportsAndroidEmulatorShutdown(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.androidEmulatorShutdown,
     1
+  );
+}
+
+export function machineSupportsSessionTitleRegeneration(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
   );
 }

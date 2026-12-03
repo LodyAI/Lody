@@ -514,6 +514,14 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+
+On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
+session path for every provider, even when the provider owns built-in first-turn titles. It
+reads recent user/assistant turns via `selectRecentTitleHistoryPositions`, strips thinking and
+internal instructions, redacts token-like values, forwards `userExplicitEnv`, aborts promptly on
+caller cancellation or RPC deadline expiry, returns the candidate title without writing
+`SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
+back to raw history text.
 has no automatic generator, so neither the main nor title session starts an extra
 naming turn. Main conversation settings and Provider authentication are preserved.
 After startup, Codex title configuration and prompting have a five-minute deadline;
