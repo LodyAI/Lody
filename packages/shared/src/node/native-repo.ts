@@ -805,6 +805,51 @@ export async function importLegacyRoom(
   return 'imported';
 }
 
+/**
+ * A replica's legacy backlog progress: items replayed or refused for good, kept
+ * in the migrations room so that a write-back (`clearMigrationMarkers`) resets it
+ * and enabling the engine again replays what the replica holds by then.
+ */
+export async function readLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+): Promise<Set<string>> {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  const settled = new Set<string>();
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      {
+        prefix: ['backlog', source],
+        ...(start ? { start: { bound: 'exclusive', key: start } } : {}),
+      },
+      PAGE_BUDGET
+    );
+    for (const entry of page.entries)
+      if (!entry.deleted && typeof entry.key[2] === 'string') settled.add(entry.key[2]);
+    if (page.eof) return settled;
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
+}
+
+export async function settleLegacyBacklogItem(
+  client: RepoClient,
+  namespace: string,
+  source: string,
+  key: string,
+  outcome: 'written' | 'refused' | 'skipped'
+) {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  await client.flockBatch(namespace, MIGRATIONS_ROOM, [
+    { op: 'put', key: ['backlog', source, key], value: { outcome, at: Date.now() } },
+  ]);
+}
+
 /** Whether a source's replica of a room was already migrated. */
 export async function isLegacyRoomPublished(
   client: RepoClient,

@@ -155,6 +155,20 @@ const findDocumentRemoteCursorUrls = (
     .map(({ stream_url }) => stream_url);
 };
 
+/** Every gateway origin this replica recorded a cursor under for `bucketId`. */
+const bucketCursorOrigins = (store: CliSqliteRepoStore, bucketId: string): string[] => {
+  const marker = `/ds/${encodeURIComponent(bucketId)}/`;
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all(`%${marker}%`) as Array<{ stream_url: string }>;
+  const origins = new Set<string>();
+  for (const { stream_url } of rows)
+    try {
+      origins.add(new URL(stream_url).origin);
+    } catch {}
+  return [...origins];
+};
+
 /** What this encrypted replica's remote confirmed, room by room (`legacyConfirmedVersions`). */
 export const cliLegacyConfirmedVersions = (store: CliSqliteRepoStore, bucketId: string) =>
   legacyConfirmedVersions({
@@ -169,6 +183,7 @@ export const cliLegacyConfirmedVersions = (store: CliSqliteRepoStore, bucketId: 
         docId,
         bucketId
       ),
+    gatewayOrigins: bucketCursorOrigins(store, bucketId),
   });
 
 const initializeNewSqliteAutoVacuum = async (dbPath: string): Promise<void> => {

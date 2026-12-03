@@ -607,16 +607,28 @@ next, so a write made offline or refused reaches other devices once the remote
 accepts it, and nothing already confirmed is re-signed. A stream with no cursor
 was never synced and is queued whole.
 
-A desktop window replays its own legacy replica's backlog once per replica
-(`replayRendererLegacyBacklog`, then a local marker): main still refuses the
-replica as an import, and an encrypted desktop has no local plane to the daemon.
-`replayLegacyBacklog` cuts each room the same way and sends what is unconfirmed
-as the window's ordinary writes: Meta rows as metadata commands, named Flocks
-and Schedule or Preview comment documents as their usual commits, and a
-Session's new or changed turns, receipts and queued inputs as checked patches.
-Main applies its Session write rules and `authorizeSessionPatch` to each, and
-queues them under the desktop writer. Turns and queued inputs are matched by id,
-so a replay that is interrupted and runs again adds nothing.
+A desktop window replays its own legacy replica's backlog through main
+(`replayRendererLegacyBacklog`): main still refuses the replica as an import,
+and an encrypted desktop has no local plane to the daemon. `replayLegacyBacklog`
+cuts each room the same way and sends what is unconfirmed as the window's
+ordinary writes: Meta rows as metadata commands, named Flocks and Schedule or
+Preview comment documents as their usual commits. A Session waits until the
+engine's version (`sessionVersion`, after a pull) covers what the legacy remote
+confirmed, so a turn never lands ahead of the history it followed; then new
+turns, new permission answers on existing turns (`respondPermission`, never a
+whole-turn replacement), receipts, and queued inputs that have not become turns
+are sent as checked patches. Other changes to existing turns are left as they
+are and counted. Main applies its Session write rules and
+`authorizeSessionPatch`, and queues under the desktop writer.
+
+Each item is replayed, refused for good (recorded, never retried) or deferred to
+the next start (offline, the engine behind). Settled items are kept per renderer
+source in the migrations room (`readLegacyBacklogProgress`), so a write-back
+resets them with every other marker and a later enable replays what the replica
+holds then. Main lets one window of a replica replay at a time. Limits: the Meta
+edits are replayed with the replay's timestamp (see the Spec), and a replica
+that never synced a document and has no configured gateway counts all of its
+Meta as unconfirmed.
 
 Limit: content tokens are per remote, not per writer; the gateway checks only
 the token's scope today, and per-writer tokens become an SDK gap if the host ever

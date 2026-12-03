@@ -145,6 +145,28 @@ everything that was uploaded. The legacy store catches up from the cloud. The
 existing write-back hands the legacy store only the rows that were never
 uploaded, so the legacy path uploads them.
 
+For an encrypted workspace, switching off always takes effect, also while the
+engine still holds rows it could not upload. The daemon writes them back into its
+legacy store, and the legacy client uploads them. Limit, approved by the owner in
+the coordination session on 2026-12-03: this happens only when the engine is
+turned off with such a backlog. The backlog can hold rows the desktop's writer
+wrote; the daemon's legacy client then uploads them under the machine's
+signature. Both identities belong to the same member, but the signer of those
+rows becomes the machine.
+
+**Turning native on.** A legacy store can hold writes its remote never
+confirmed (written offline, or refused). They are not lost or hidden when the
+engine takes over. Each process replays its own: the daemon queues them under its
+machine writer, and the desktop hands them to main as ordinary writes, which main
+checks with its Session write rules and queues under the desktop writer. Writes
+the remote already confirmed are never re-signed. A Session's turns are replayed
+only once the engine holds the history the remote confirmed, so they land after
+it; until then they wait, and while offline such a Session can briefly show
+without them. Limit: the desktop replays its Meta edits as new metadata commands,
+stamped when they are replayed, so an offline edit can overwrite a later edit of
+the same field made on another device in between. The daemon imports its own
+with their original clocks.
+
 **Rollback controls and diagnostics.** The owner approved these in the
 coordination session on 2026-11-30, so problems after release are visible and
 reversible.

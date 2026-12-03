@@ -294,6 +294,7 @@ async function replayInto(docId, { receiptUserId, change } = {}) {
       docCursors: { load: async () => null, save: async () => {} },
       docStreamUrls: async () => []
     }),
+    progress: { settled: new Set(), settle: async () => {} },
     ownsFlock: (id) => isNativeFlockDocId('ws', id),
     isSessionDoc: isNativeSessionDocId,
     isReplicaDoc: isNativeReplicaDocId,
@@ -301,7 +302,8 @@ async function replayInto(docId, { receiptUserId, change } = {}) {
       commitMeta: async () => {},
       commitFlock: async () => {},
       commitReplicaDoc: async () => {},
-      sessionPort: () => port
+      sessionPort: () => port,
+      sessionVersion: async () => ({})
     }
   })
   return { replay, engine }
@@ -309,20 +311,34 @@ async function replayInto(docId, { receiptUserId, change } = {}) {
 
 void test("a replayed legacy backlog passes main's Session write checks, and is refused where they refuse", async () => {
   const allowed = await replayInto('session-mine')
-  assert.equal((await allowed.replay).turns, 1)
+  assert.equal((await allowed.replay).written, 1)
   assert.deepEqual(
     allowed.engine.history.map((turn) => turn.id),
     ['offline-turn']
   )
 
-  // Another member's Session, a member who may not write, and a receipt for another user.
-  for (const [docId, options, refused] of [
-    ['session-private', {}, writeDenied],
-    ['session-mine', { change: { mayWrite: false } }, writeDenied],
-    ['session-mine', { receiptUserId: 'other' }, /native_doc_patch_denied:receipt_user/]
+  for (const [docId, options, keys, reason] of [
+    ['session-private', {}, ['turn:session-private:offline-turn'], /native_doc_write_denied/],
+    [
+      'session-mine',
+      { change: { mayWrite: false } },
+      ['turn:session-mine:offline-turn'],
+      /native_doc_write_denied/
+    ],
+    [
+      'session-mine',
+      { receiptUserId: 'other' },
+      ['receipt:session-mine:u-1'],
+      /native_doc_patch_denied:receipt_user/
+    ]
   ]) {
     const { replay, engine } = await replayInto(docId, options)
-    await assert.rejects(replay, refused)
+    const result = await replay
+    assert.deepEqual(
+      result.refused.map((each) => each.key),
+      keys
+    )
+    assert.ok(result.refused.every((each) => reason.test(each.reason)))
     if (!options.receiptUserId) assert.deepEqual(engine.history, [])
     assert.deepEqual(engine.humanInputReceipts, {})
   }
