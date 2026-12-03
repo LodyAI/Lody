@@ -547,4 +547,78 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
       entity: { role: 'user', messageId: 'msg-echo-42' },
     });
   });
+
+  it('suppresses pre-response live user_message_chunk echoes on foreground and steer submissions and releases bracket on rejection', async () => {
+    const rootId = asAgentWireSessionId('v2-pre-response-echo');
+    const scope = rootSessionScope(rootId);
+
+    const results = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession(rootId);
+
+        const rpcStarted = yield* Deferred.make<void>();
+        const releaseRpc = yield* Deferred.make<void>();
+
+        const submitFiber = yield* Effect.forkChild(
+          rt.submitUserMessage({
+            wireSessionId: rootId,
+            submitEffect: Effect.gen(function* () {
+              yield* Deferred.succeed(rpcStarted, undefined);
+              yield* Deferred.await(releaseRpc);
+              return { status: 'inserted' as const, messageId: 'acp-prompt-v1:pre-echo' };
+            }),
+          })
+        );
+
+        yield* Deferred.await(rpcStarted);
+        // Agent emits user_message_chunk on the stream BEFORE session/prompt RPC response arrives.
+        const preResponseEcho = yield* rt.ingestEvent({
+          kind: 'message_chunk',
+          scope,
+          role: 'user',
+          messageId: 'acp-prompt-v1:pre-echo',
+          block: { type: 'text', text: 'hello before rpc response' },
+        });
+
+        yield* Deferred.succeed(releaseRpc, undefined);
+        yield* Fiber.await(submitFiber);
+
+        // Post-response chunk for the same inserted messageId remains suppressed.
+        const postResponseEcho = yield* rt.ingestEvent({
+          kind: 'message_chunk',
+          scope,
+          role: 'user',
+          messageId: 'acp-prompt-v1:pre-echo',
+          block: { type: 'text', text: 'trailing chunk' },
+        });
+
+        // A rejected submission releases the in-flight bracket cleanly so later distinct user messages pass through.
+        yield* rt.submitUserMessage({
+          wireSessionId: rootId,
+          submitEffect: Effect.succeed({
+            status: 'rejected_before_insert' as const,
+            reason: 'invalid params',
+          }),
+        });
+        const externalAfterRejection = yield* rt.ingestEvent({
+          kind: 'message_chunk',
+          scope,
+          role: 'user',
+          messageId: 'other-user-msg',
+          block: { type: 'text', text: 'external user message' },
+        });
+
+        return { preResponseEcho, postResponseEcho, externalAfterRejection };
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer('lody-pre-response-echo')))
+    );
+
+    expect(results.preResponseEcho).toEqual({ kind: 'none' });
+    expect(results.postResponseEcho).toEqual({ kind: 'none' });
+    expect(results.externalAfterRejection).toMatchObject({
+      kind: 'message_delta',
+      role: 'user',
+      messageId: 'other-user-msg',
+    });
+  });
 });

@@ -79,8 +79,10 @@ export {
 export {
   MAX_ENTITY_TERMINAL_TAIL_BYTES,
   applyDomainEventToEntityStore,
+  beginUserMessageSubmission,
   clearAcpEntityStore,
   createAcpEntityStore,
+  endUserMessageSubmission,
   getStoredCompaction,
   getStoredSubagent,
   getStoredTerminal,

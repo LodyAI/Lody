@@ -244,6 +244,7 @@ interface MutableSessionEntityState {
   readonly terminalToToolCall: Map<string, string>;
   readonly compactions: Map<string, StoredCompactionEntity>;
   readonly acknowledgedUserMessageIds: Set<string>;
+  inFlightUserSubmissions: number;
 }
 
 const ENTITY_STORE_INTERNAL = Symbol('AcpEntityStoreInternal');
@@ -268,6 +269,7 @@ const createEmptySessionState = (): MutableSessionEntityState => ({
   terminalToToolCall: new Map(),
   compactions: new Map(),
   acknowledgedUserMessageIds: new Set(),
+  inFlightUserSubmissions: 0,
 });
 
 const getOrCreateSessionState = (
@@ -487,6 +489,28 @@ export const resetSessionEntitiesForReplay = (
 };
 
 /**
+ * Bracket a live `session/prompt` (foreground or steer) RPC so echoed `user_message` /
+ * `user_message_chunk` notifications that arrive on the stream ahead of the JSON-RPC
+ * `{ messageId }` response are suppressed without touching replay frames.
+ */
+export const beginUserMessageSubmission = (
+  store: AcpEntityStore,
+  sessionId: AgentWireSessionId
+): void => {
+  const session = getOrCreateSessionState(store[ENTITY_STORE_INTERNAL], sessionId);
+  session.inFlightUserSubmissions += 1;
+};
+
+export const endUserMessageSubmission = (
+  store: AcpEntityStore,
+  sessionId: AgentWireSessionId
+): void => {
+  const session = store[ENTITY_STORE_INTERNAL].sessions.get(sessionId);
+  if (!session) return;
+  session.inFlightUserSubmissions = Math.max(0, session.inFlightUserSubmissions - 1);
+};
+
+/**
  * Register a `messageId` confirmed by `session/prompt` `{ status: 'inserted', messageId }`
  * so live echoed `user_message` / `user_message_chunk` frames with that ID are suppressed.
  */
@@ -640,7 +664,11 @@ export const applyDomainEventToEntityStore = (
       return { kind: 'replay_completed', scope: event.scope };
 
     case 'message_upserted': {
-      if (event.role === 'user' && session.acknowledgedUserMessageIds.has(event.messageId)) {
+      if (
+        event.role === 'user' &&
+        (session.inFlightUserSubmissions > 0 ||
+          session.acknowledgedUserMessageIds.has(event.messageId))
+      ) {
         return { kind: 'none' };
       }
       const previous = session.messages.get(event.messageId);
@@ -683,8 +711,9 @@ export const applyDomainEventToEntityStore = (
     case 'message_chunk': {
       if (
         event.role === 'user' &&
-        event.messageId !== undefined &&
-        session.acknowledgedUserMessageIds.has(event.messageId)
+        (session.inFlightUserSubmissions > 0 ||
+          (event.messageId !== undefined &&
+            session.acknowledgedUserMessageIds.has(event.messageId)))
       ) {
         return { kind: 'none' };
       }

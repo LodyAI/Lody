@@ -2919,23 +2919,23 @@ export class AgentClient {
     };
 
     const wireSessionId = asAgentWireSessionId(sessionId);
-    const submitPromise = transport.ports.submitPrompt({
-      sessionId: wireSessionId,
-      content: domainBlocks,
-      idempotencyKey: steerId,
-      deliveryIntent: 'steer',
-      signal: options?.signal,
-    });
+    const submitPromise = this.sessionRuntime.runUserMessageSubmission(
+      wireSessionId,
+      () =>
+        transport.ports.submitPrompt({
+          sessionId: wireSessionId,
+          content: domainBlocks,
+          idempotencyKey: steerId,
+          deliveryIntent: 'steer',
+          signal: options?.signal,
+        }),
+      options?.signal
+    );
     this.trackPendingExecution(submitPromise);
 
     const outcome: Promise<SteerOutcomeResult> = submitPromise.then(
       (verdict): SteerOutcomeResult => {
         if (verdict.status === 'inserted') {
-          if (verdict.messageId) {
-            void this.sessionRuntime
-              .recordSubmittedUserMessageId(wireSessionId, verdict.messageId)
-              .catch(() => {});
-          }
           void this.sessionRuntime.withSteerBarrier(() => releasedPromise).catch(() => {});
           return {
             outcome: 'applied',

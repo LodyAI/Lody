@@ -16,8 +16,10 @@ import {
   INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   applyDomainEventToEntityStore,
   areActivitySnapshotsEqual,
+  beginUserMessageSubmission,
   clearAcpEntityStore,
   createAcpEntityStore,
+  endUserMessageSubmission,
   isChildEntitySession,
   isKnownEntitySession,
   markActiveSubagentsDisconnected,
@@ -355,6 +357,10 @@ export interface AgentSessionRuntimeApi {
     wireSessionId: AgentWireSessionId,
     messageId: string
   ) => Effect.Effect<void>;
+  submitUserMessage: <E>(args: {
+    readonly wireSessionId: AgentWireSessionId;
+    readonly submitEffect: Effect.Effect<SubmissionOutcome, E>;
+  }) => Effect.Effect<SubmissionOutcome, E>;
   resolveSessionScope: (wireSessionId: AgentWireSessionId) => Effect.Effect<SessionScope>;
   isKnownSession: (wireSessionId: AgentWireSessionId) => Effect.Effect<boolean>;
   isChildSession: (wireSessionId: AgentWireSessionId) => Effect.Effect<boolean>;
@@ -557,6 +563,29 @@ export class AgentSessionRuntime extends Context.Service<
       registerSubmittedUserMessageId(entityStore, wireSessionId, messageId);
     });
 
+    const submitUserMessage = <E>(args: {
+      readonly wireSessionId: AgentWireSessionId;
+      readonly submitEffect: Effect.Effect<SubmissionOutcome, E>;
+    }): Effect.Effect<SubmissionOutcome, E> =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => beginUserMessageSubmission(entityStore, args.wireSessionId)),
+        () =>
+          args.submitEffect.pipe(
+            Effect.tap((outcome) =>
+              Effect.sync(() => {
+                if (outcome.status === 'inserted' && outcome.messageId) {
+                  registerSubmittedUserMessageId(
+                    entityStore,
+                    args.wireSessionId,
+                    outcome.messageId
+                  );
+                }
+              })
+            )
+          ),
+        () => Effect.sync(() => endUserMessageSubmission(entityStore, args.wireSessionId))
+      );
+
     const resolveSessionScope = Effect.fnUntraced(function* (wireSessionId: AgentWireSessionId) {
       return resolveEntitySessionScope(entityStore, wireSessionId);
     });
@@ -649,10 +678,10 @@ export class AgentSessionRuntime extends Context.Service<
 
       return yield* trackRawExecution(
         Effect.gen(function* () {
-          const outcome = yield* args.submitEffect;
-          if (outcome.status === 'inserted' && outcome.messageId) {
-            registerSubmittedUserMessageId(entityStore, args.scope.sessionId, outcome.messageId);
-          }
+          const outcome = yield* submitUserMessage({
+            wireSessionId: args.scope.sessionId,
+            submitEffect: args.submitEffect,
+          });
           if (args.onOutcome) {
             yield* args.onOutcome(outcome);
           }
@@ -796,6 +825,7 @@ export class AgentSessionRuntime extends Context.Service<
       setActiveWireSession,
       ingestEvent,
       recordSubmittedUserMessageId,
+      submitUserMessage,
       resolveSessionScope,
       isKnownSession,
       isChildSession,
