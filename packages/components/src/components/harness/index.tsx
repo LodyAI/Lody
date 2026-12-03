@@ -26,9 +26,10 @@ import { DeviceGlyph, Kbd, StatusDot, soft, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
 import { Setup } from './setup';
+import { HarnessBootstrap } from './bootstrap';
 import { SorbetBridge } from './sorbet';
 import { useSessionDefaults } from './session-defaults';
-import { harness, useHarness } from './store';
+import { useHarness } from './store';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
@@ -96,22 +97,23 @@ export function Harness() {
         </SettingsPageActions>
 
         <div {...stylex.props(shell.body)}>
-          {stage === 'setup' && setupOpen ? (
-            <SetupPage
-              onSkip={() => {
-                harness.finish();
-                setSetupOpen(false);
-              }}
-            />
-          ) : (
-            <Settings
-              stage={stage}
-              page={page}
-              onPage={setPage}
-              onPair={() => setPairing(true)}
-              renderEmpty={() => <Empty />}
-            />
-          )}
+          <HarnessBootstrap>
+            {stage === 'setup' && setupOpen ? (
+              <SetupPage
+                onSkip={() => {
+                  setSetupOpen(false);
+                }}
+              />
+            ) : (
+              <Settings
+                stage={stage}
+                page={page}
+                onPage={setPage}
+                onPair={() => setPairing(true)}
+                renderEmpty={() => <Empty />}
+              />
+            )}
+          </HarnessBootstrap>
         </div>
 
         <PairSheet

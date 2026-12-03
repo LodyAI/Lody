@@ -131,3 +131,18 @@ export const DimcodeNotInstalled: Story = {
     },
   },
 };
+
+const lodySetup: ProviderSetupTask = {
+  ...baseSetup,
+  config: { ...baseSetup.config, name: 'Lody Agent', agentType: 'sorbet' },
+};
+export const LodyAwaitingAuthentication: Story = {
+  args: { setup: { ...lodySetup, status: 'awaiting-auth' } },
+};
+export const LodyPreparingRuntime: Story = {
+  args: { setup: { ...lodySetup, status: 'preparing-runtime' } },
+};
+export const LodyVerifying: Story = { args: { setup: { ...lodySetup, status: 'verifying' } } };
+export const LodyFailed: Story = {
+  args: { setup: { ...lodySetup, status: 'failed', failureCode: 'verification-failed' } },
+};

@@ -59,6 +59,15 @@ shared label, so equal model names do not hide different model IDs.
 
 ## Lody Agent setup
 
+The Harness page resolves bootstrap before the setup/settings choice. A selected
+machine without a published Sorbet config offers setup and resumes its durable
+ProviderSetupTask after remount. The existing setup row owns authentication, retry
+and cancellation; only publication enters the normal Harness pages. Switching
+workspace or machine resets local action state without discarding durable tasks.
+Skipping the wizard does not mark it complete. Review requires an online device,
+a published config, a readable connected provider and an available selected model;
+optional MCP synchronization does not block completion.
+
 The Lody Agent page exposes saved connections and custom endpoints while the
 initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a

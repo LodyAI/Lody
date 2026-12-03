@@ -74,6 +74,85 @@ describe('AcpAuthenticationAuthorizationView', () => {
     }
   });
 
+  it('ignores an old authenticated result after machine and config change', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const store = createStore();
+    store.set(
+      machineMetaCacheAtom,
+      Object.fromEntries(
+        ['old', 'new'].map((id) => [
+          getMachineRoomId(id as MachineId),
+          {
+            id,
+            protocolCapabilities: { acpAuthenticationInteractions: 2 },
+          },
+        ])
+      ) as never
+    );
+    let settle!: (value: MachineAcpAuthenticateResponse) => void;
+    const promise = new Promise<MachineAcpAuthenticateResponse>((resolve) => {
+      settle = resolve;
+    });
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: () => ({ requestId: 'old-auth', promise }),
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput: vi.fn(),
+    });
+    vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
+    const reconciled: string[] = [];
+    const renderTarget = async (target: string) => {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={target as MachineId}
+              configId={`${target}-config` as AgentConfigId}
+              cliType="builtin"
+              agentType="codex"
+              onAuthenticated={() => {
+                reconciled.push(target);
+              }}
+              onAuthenticatedWithoutCapabilities={() => {
+                reconciled.push(target);
+              }}
+            />
+          </Provider>
+        );
+      });
+    };
+    await renderTarget('old');
+    const start = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Sign in with')
+    );
+    expect(start?.disabled).toBe(false);
+    await act(async () => {
+      start?.click();
+    });
+    await renderTarget('new');
+    await act(async () => {
+      settle({
+        type: 'machine/acp-authenticate_response',
+        machineId: 'old' as MachineId,
+        requestId: 'old-auth',
+        agentType: 'codex',
+        success: true,
+        disposition: 'authenticated',
+        capabilitiesRefreshed: false,
+        error: 'Old verification failed',
+      });
+      await promise;
+    });
+    expect(reconciled).toEqual([]);
+    expect(container.textContent).not.toContain('Old verification failed');
+    expect(container.textContent).not.toContain('sign-in completed');
+    expect(
+      Array.from(container.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Sign in with')
+      )?.disabled
+    ).toBe(false);
+  });
+
   it.each([
     { progress: true, verified: true },
     { progress: true, verified: false },
@@ -108,6 +187,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
       });
       vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
       const onAuthenticated = vi.fn();
+      let credentialsReconciled = false;
       await act(async () => {
         root.render(
           <Provider store={store}>
@@ -117,6 +197,9 @@ describe('AcpAuthenticationAuthorizationView', () => {
               cliType="builtin"
               agentType="codex"
               onAuthenticated={onAuthenticated}
+              onAuthenticatedWithoutCapabilities={() => {
+                credentialsReconciled = true;
+              }}
             />
           </Provider>
         );
@@ -174,6 +257,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
         expect(container.textContent).toContain('sign-in completed');
         expect(onAuthenticated).toHaveBeenCalledOnce();
       } else {
+        expect(credentialsReconciled).toBe(true);
         expect(container.textContent).toContain('Authentication required');
         expect(onAuthenticated).not.toHaveBeenCalled();
       }

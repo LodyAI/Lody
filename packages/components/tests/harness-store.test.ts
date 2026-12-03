@@ -103,3 +103,20 @@ describe('harness store', () => {
     expect(stored.devices).toBeUndefined();
   });
 });
+
+it('retains explicit profile picks across machine loading, failures and empty inventories', () => {
+  harness.setProfileDefault('mainModel', 'chosen-model');
+  for (const status of ['loading', 'error', 'ready'] as const) {
+    harness.applyRemote({ credentials: {}, customs: [], models: [], status });
+    expect(getHarness().profile.mainModel).toBe('chosen-model');
+  }
+});
+
+it('drops the previous machine host settings before the new machine can be edited', () => {
+  harness.select('machine-a');
+  harness.applyHostSettings({ sandboxMode: 'workspace-write' }, true);
+  harness.select('machine-b');
+  expect(getHarness().hostSettings).toBeNull();
+  expect(getHarness().hostSettingsSupported).toBe(false);
+  expect(getHarness().status).toBe('loading');
+});

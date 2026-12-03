@@ -37,15 +37,15 @@ context/message-flow.md "Upstream".
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind, including Sorbet's floating
-  `@sorbetai/acp@alpha` through the isolated npx cache. npm revalidates its tag with
-  a five-second fetch timeout and no fetch retries; network errors can retry a ready
-  tagged install offline. A cold offline install can still fail. The tag is not a
-  capability version: capability refresh probes again because the version is unknown,
-  and the stamped source version reports the installed build when the npx cache can name
-  it, falling back to the tag when it cannot. Its state lives at `<LodyDataDir>/sorbet`:
-  the agent owns that store's format, atomicity and migration, so Lody never parses,
-  rewrites, exports or previews it.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
+  `@sorbetai/acp@0.1.0-alpha.34` Node stdio entry with Lody's packaged Node runtime.
+  Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
+  Desktop and SEA staging include its isolated production and peer dependency closure.
+  Desktop packaging stages the target esbuild executable at its declared exact version;
+  this is a build-time operation, never a launch-time download. ACP initialization,
+  not the connector package version, identifies a reused running service; capabilities
+  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
+  its format and migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -55,7 +55,7 @@ context/message-flow.md "Upstream".
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
-  and model catalog reads directly through `@sorbetai/control@alpha` against the same
+  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
   `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
   Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
   sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores

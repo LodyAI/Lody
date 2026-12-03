@@ -36,13 +36,18 @@ const styles = stylex.create({
   root: { minWidth: 0 },
   head: {
     display: 'flex',
+    flexWrap: { default: 'nowrap', '@media (max-width: 480px)': 'wrap' },
     alignItems: 'center',
     gap: space[3],
     minWidth: 0,
     paddingBlock: space[3],
     paddingInlineStart: space[3],
   },
-  text: { flexGrow: 1, minWidth: 0 },
+  text: {
+    flexGrow: 1,
+    minWidth: 0,
+    flexBasis: { default: 'auto', '@media (max-width: 480px)': 'calc(100% - 52px)' },
+  },
   name: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -58,15 +63,25 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   /** The provider row's status column, reserved so the actions line up with it. */
-  statusSlot: { flexShrink: 0, minWidth: '80px' },
+  statusSlot: {
+    flexShrink: 0,
+    minWidth: '80px',
+    display: { default: 'block', '@media (max-width: 480px)': 'none' },
+  },
   actions: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
     gap: space[1],
     paddingInlineEnd: space[3],
+    flexBasis: { default: 'auto', '@media (max-width: 480px)': '100%' },
+    justifyContent: { default: 'normal', '@media (max-width: 480px)': 'flex-end' },
   },
-  editSlot: { flexShrink: 0, width: '48px' },
+  editSlot: {
+    flexShrink: 0,
+    width: '48px',
+    display: { default: 'block', '@media (max-width: 480px)': 'none' },
+  },
   primarySlot: {
     display: 'flex',
     flexShrink: 0,
@@ -112,6 +127,7 @@ export type ProviderSetupRowProps = {
   /** Layout only. The row draws no surface: a list's card draws it. */
   className?: string;
   showAuthentication?: boolean;
+  compact?: boolean;
 };
 
 export function ProviderSetupRow({
@@ -121,6 +137,7 @@ export function ProviderSetupRow({
   onDelete,
   className,
   showAuthentication = true,
+  compact = false,
 }: ProviderSetupRowProps) {
   const { t } = useTranslation();
   const [actionPending, setActionPending] = useState<'retry' | 'delete' | null>(null);
@@ -253,9 +270,9 @@ export function ProviderSetupRow({
         </div>
         {/* Reserve the provider row's status and edit columns so setup actions
             stay aligned with published providers. Failures are explained below. */}
-        <div {...stylex.props(styles.statusSlot)} aria-hidden="true" />
+        {!compact && <div {...stylex.props(styles.statusSlot)} aria-hidden="true" />}
         <div {...stylex.props(styles.actions)}>
-          <div {...stylex.props(styles.editSlot)} />
+          {!compact && <div {...stylex.props(styles.editSlot)} />}
           <div {...stylex.props(styles.primarySlot)}>
             {active ? (
               <ProviderProgressButton

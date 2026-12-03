@@ -273,6 +273,7 @@ export function AcpAuthenticationPanel({
   providerName,
   onBeforeStart,
   onAuthenticated,
+  onAuthenticatedWithoutCapabilities,
 }: {
   machineId: MachineId | null;
   configId?: AgentConfigId;
@@ -300,6 +301,8 @@ export function AcpAuthenticationPanel({
   /** Persist the exact Provider config that the daemon will resolve before launch. */
   onBeforeStart?: () => void | Promise<void>;
   onAuthenticated?: () => void | Promise<void>;
+  /** Credentials were accepted but capability verification failed; onAuthenticated is not called. */
+  onAuthenticatedWithoutCapabilities?: () => void | Promise<void>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -729,6 +732,16 @@ export function AcpAuthenticationPanel({
             setFormValues({});
             setAuthorizationCode('');
             setPhase(response.authRequired ? 'error' : 'authenticated');
+            await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+              try {
+                await onAuthenticatedWithoutCapabilities?.();
+              } catch (reconcileError) {
+                if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+                  setError((previous) => `${previous} · ${String(reconcileError)}`);
+                }
+              }
+            }
             return;
           }
           closePendingAuthorizationWindow();

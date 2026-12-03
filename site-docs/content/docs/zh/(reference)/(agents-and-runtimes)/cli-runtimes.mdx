@@ -10,6 +10,17 @@ Lody 支持 [ACP Registry](https://agentclientprotocol.com/get-started/registry)
 
 <CliRuntimePreview locale="zh" />
 
+## 内置 Lody Agent
+
+Lody Agent 使用随 Lody CLI 交付的 Sorbet 运行时。打开设置或开始对话时，不会再从 npm
+下载单独的 Sorbet 包。升级所选机器上的 CLI，即可升级其运行时。
+
+在 **设置 → Lody Agent** 中选择机器、准备 Agent 配置并连接模型服务。尚未完成的配置会保留在当前页面，
+可以继续认证或重试失败的步骤。选择可用模型后再完成设置；MCP Server 和 Plugin 都不是必需项。
+
+Provider 登录和模型发现是两个独立结果。如果登录成功但模型发现失败，已保存的凭据会保留，页面会显示刷新错误。
+重试失败的步骤即可，不必重复已经成功的登录。跳过或关闭设置不会把 Agent 标记为已就绪。
+
 ## Registry 运行时
 
 1. 打开 **设置** -> **Agent 配置**。

@@ -1,4 +1,8 @@
 {
+  "harness.bootstrap.description": "在這台機器上設定 Lody Agent，以連接模型供應商。",
+  "harness.bootstrap.unsupported": "請更新這台機器上的 Lody，以設定 Lody Agent。",
+  "harness.bootstrap.failed": "無法完成設定操作，請重試。",
+  "harness.bootstrap.start": "設定 Lody Agent",
   "lodyAgentConnections.addKey": "新增 API 金鑰",
   "lodyAgentConnections.addProviderKey": "新增 {{provider}} API 金鑰",
   "agents.authentication.signInToProvider": "登入 {{provider}}",

@@ -147,17 +147,23 @@ export function supportsSorbetEndpointEdit(
   machine: MachineViewMeta,
   localMachineId: MachineId | null
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetProviders' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
-    machine.id !== localMachineId &&
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,
         MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
         SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      )
-      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      : SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+      ))
   );
 }
 
@@ -170,17 +176,23 @@ export function supportsSorbetHostSettings(
   machine: MachineViewMeta,
   localMachineId: MachineId | null
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetHostSettings' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
-    machine.id !== localMachineId &&
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetHostSettings' : 'sorbetHostSettingsRemote',
+      SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,
         MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
         SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      )
-      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetHostSettings',
+        SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+      ))
   );
 }
 
@@ -438,6 +450,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
       harness.applyHostSettings(null, false);
       return;
     }
+    harness.applyHostSettings(null, false);
     void (async () => {
       try {
         const result = await runtime.requestLocalSorbetHostSettings(machineId, {
@@ -594,6 +607,9 @@ const currentActions: { current: SorbetActions } = { current: noopActions };
 const currentHostSettingsUpdate: { current: (patch: SorbetHostSettingsUpdate) => Promise<void> } = {
   current: noopUpdateHostSettings,
 };
+
+/** Capture one target for a multi-step user action. */
+export const captureSorbetActions = () => currentActions.current;
 
 /** The resolved RPC actions; safe to call from any row's event handler. */
 export const sorbet: SorbetActions = {

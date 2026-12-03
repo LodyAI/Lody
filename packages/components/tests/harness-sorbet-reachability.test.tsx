@@ -5,6 +5,8 @@
  * workspace therefore sees a current daemon that serves nobody but itself, which
  * is neither an old daemon nor an empty machine.
  */
+import { Provider, createStore } from 'jotai';
+import { HarnessBootstrap } from '../src/components/harness/bootstrap';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,7 +17,12 @@ import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
 import { ModelsPanel, ProvidersPanel } from '../src/components/harness/panels';
-import { SorbetBridge, sorbetStoreAccess } from '../src/components/harness/sorbet';
+import {
+  SorbetBridge,
+  sorbetStoreAccess,
+  supportsSorbetEndpointEdit,
+  supportsSorbetHostSettings,
+} from '../src/components/harness/sorbet';
 import { getHarness, harness } from '../src/components/harness/store';
 
 const machineId = 'e20474f8-cbe8-4541-836c-0dd97332bd46' as MachineId;
@@ -64,6 +71,7 @@ const mounted = vi.hoisted(() => ({
   machine: null as unknown,
   calls: [] as string[],
   configs: [] as unknown[],
+  setups: [] as unknown[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
 }));
@@ -153,6 +161,10 @@ vi.mock('@/atoms/agents', async () => {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
     cmdUpdateAgentConfigAtom: atom(null),
+    getAllProviderSetupsAtom: atom(() => mounted.setups),
+    cmdCreateProviderSetupAtom: atom(null),
+    cmdRetryProviderSetupAtom: atom(null),
+    deleteProviderSetupAtom: atom(null),
   };
 });
 
@@ -314,7 +326,50 @@ describe('an unreadable machine store', () => {
     expect(text).not.toContain('Connect a provider first');
   });
 
-  it('lets setup continue past providers it cannot read', async () => {
+  it('does not let completed wizard state bypass missing machine config', async () => {
+    mounted.configs = [];
+    harness.finish();
+    await render(
+      <Provider store={createStore()}>
+        <HarnessBootstrap>
+          <div>Configured settings</div>
+        </HarnessBootstrap>
+      </Provider>
+    );
+    expect(container.textContent).not.toContain('Configured settings');
+    expect(container.textContent).toContain('Set up Lody Agent');
+  });
+
+  it('resumes persisted authentication before opening settings', async () => {
+    mounted.configs = [];
+    mounted.setups = [
+      {
+        v: 1,
+        id: lodyAgent.id,
+        machineId,
+        config: lodyAgent,
+        status: 'awaiting-auth',
+        attempt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    try {
+      await render(
+        <Provider store={createStore()}>
+          <HarnessBootstrap>
+            <div>Configured settings</div>
+          </HarnessBootstrap>
+        </Provider>
+      );
+      expect(container.textContent).not.toContain('Configured settings');
+      expect(container.querySelector('[data-auth-panel]')).not.toBeNull();
+    } finally {
+      mounted.setups = [];
+    }
+  });
+
+  it('blocks setup when provider readiness cannot be read', async () => {
     await render(
       <SorbetBridge>
         <Setup />
@@ -325,7 +380,31 @@ describe('an unreadable machine store', () => {
     const next = [...container.querySelectorAll('button')].find((button) =>
       button.textContent?.trim().startsWith('Continue')
     );
-    expect(next?.hasAttribute('disabled')).toBe(false);
+    expect(next?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('keeps review blocked when required readiness is unreadable', async () => {
+    harness.step(4);
+    await render(
+      <SorbetBridge>
+        <Setup />
+      </SorbetBridge>
+    );
+    const finish = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Start building')
+    );
+    expect(finish?.disabled).toBe(true);
+    expect(container.textContent).not.toContain('Workspace MCP servers read');
+  });
+
+  it('recovers an invalid persisted wizard step', async () => {
+    harness.step(-3);
+    await render(
+      <SorbetBridge>
+        <Setup />
+      </SorbetBridge>
+    );
+    expect(container.textContent).toContain('Connect a model provider');
   });
 
   it('reviews the provider row as unreadable rather than as none', async () => {
@@ -519,6 +598,20 @@ describe('a machine that mirrors its Sorbet store', () => {
     );
 
     expect(getHarness().status).toBe('unsupported');
-    expect(container.textContent).toContain('Endpoints on this machine cannot be read from this app.');
+    expect(container.textContent).toContain(
+      'Endpoints on this machine cannot be read from this app.'
+    );
   });
+});
+
+it('admits remote endpoint edits and host settings only at their operation versions', () => {
+  const encrypted = machine({ protocolCapabilities: ENCRYPTED_DAEMON });
+  expect(supportsSorbetEndpointEdit(encrypted, null)).toBe(true);
+  expect(supportsSorbetHostSettings(encrypted, null)).toBe(true);
+  const ordinary = machine({ protocolCapabilities: { ...PLAINTEXT_DAEMON, sorbetRemoteRpc: 1 } });
+  expect(supportsSorbetEndpointEdit(ordinary, null)).toBe(true);
+  expect(supportsSorbetHostSettings(ordinary, null)).toBe(true);
+  const outdated = machine({ protocolCapabilities: { sorbetRemoteRpc: 1, sorbetProviders: 1 } });
+  expect(supportsSorbetEndpointEdit(outdated, null)).toBe(false);
+  expect(supportsSorbetHostSettings(outdated, null)).toBe(false);
 });

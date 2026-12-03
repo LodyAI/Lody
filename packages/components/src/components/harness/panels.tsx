@@ -67,6 +67,7 @@ import { settingsStyles as page } from './settings.styles';
 import {
   formatMirrorAge,
   sorbet,
+  captureSorbetActions,
   supportsSorbetEndpointEdit,
   useHarnessMachine,
   useSorbetTarget,
@@ -232,6 +233,7 @@ function SignInAction({ provider, method }: { provider: Provider; method: 'api_k
   if (!target) return null;
   return (
     <AcpAuthenticationPanel
+      key={`${target.machineId}:${target.configId}`}
       machineId={target.machineId}
       configId={target.configId}
       cliType={target.config.cliType}
@@ -243,6 +245,7 @@ function SignInAction({ provider, method }: { provider: Provider; method: 'api_k
       layout="action"
       onlyMethodId={`sorbet:${provider.id}:${method}`}
       onAuthenticated={sorbet.refresh}
+      onAuthenticatedWithoutCapabilities={sorbet.refresh}
     />
   );
 }
@@ -315,7 +318,7 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
           >
             <LogOut size={13} />
           </button>
-        ) : locked ? (
+        ) : locked && state.status !== 'error' ? (
           <Button size="sm" variant="secondary" disabled title={lockedReason(state)}>
             <LogIn size={13} /> Sign in
           </Button>
@@ -526,23 +529,38 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
  * is discovered once it answers, and edited afterwards on its row.
  */
 function AddEndpointForm({ onDone }: { onDone: () => void }) {
+  const [created, setCreated] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  if (created)
+    return (
+      <div>
+        <p>
+          {refreshFailed
+            ? 'Endpoint saved, but sign-in methods could not be refreshed. Refresh the provider list before signing in.'
+            : 'Endpoint saved. Refreshing sign-in methods…'}
+        </p>
+        <Button onClick={onDone}>Close</Button>
+      </div>
+    );
   return (
     <EndpointForm
       submitLabel="Add endpoint"
       busyLabel="Adding"
       hint="The endpoint is stored on the agent; its row then takes the key."
-      failure="Could not reach the agent. The endpoint is not stored."
+      failure="Could not finish adding the endpoint. Check the connection list before trying again."
       onCancel={onDone}
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
-        await sorbet.createEndpoint(endpoint);
+        const actions = captureSorbetActions();
+        await actions.createEndpoint(endpoint);
+        setCreated(true);
         try {
-          await sorbet.reprobe();
+          await actions.reprobe();
+          onDone();
         } catch {
-          // The endpoint is stored; its sign-in method simply lands on the next probe.
+          setRefreshFailed(true);
         }
-        onDone();
       }}
     />
   );

@@ -225,16 +225,14 @@ export const storeUnreadable = (s: Pick<HarnessState, 'status'>): boolean =>
   s.status === 'unsupported' || s.status === 'unreachable';
 
 /** The machine's store read through its own mirror rows: readable, never writable. */
-export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean =>
-  s.status === 'mirrored';
+export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean => s.status === 'mirrored';
 
 /**
  * Whether the store's write controls must be drawn disabled. A mirrored view is
  * the machine's last read, not a channel back to it, so every write — sign-in
  * included — happens on the machine that owns the store.
  */
-export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean =>
-  storeUnreadable(s) || storeMirrored(s);
+export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean => s.status !== 'ready';
 
 /* ── derived ───────────────────────────────────────────────────────────── */
 
@@ -272,10 +270,13 @@ export function availableModels(s: HarnessState) {
  * the list with nothing selected rather than a pick it cannot name.
  */
 function reconcileModels(s: HarnessState): HarnessState {
+  if (s.status !== 'ready' && s.status !== 'mirrored') return s;
   const valid = new Set(availableModels(s).map((model) => model.id));
   const profile = { ...s.profile };
-  if (profile.mainModel && !valid.has(profile.mainModel)) profile.mainModel = '';
-  if (profile.subModel && !valid.has(profile.subModel)) profile.subModel = '';
+  if (!s.profileKeys?.includes('mainModel') && profile.mainModel && !valid.has(profile.mainModel))
+    profile.mainModel = '';
+  if (!s.profileKeys?.includes('subModel') && profile.subModel && !valid.has(profile.subModel))
+    profile.subModel = '';
   return { ...s, profile };
 }
 
@@ -310,7 +311,18 @@ export const harness = {
   },
 
   select(device: string) {
-    commit({ ...state, activeDevice: device });
+    if (state.activeDevice === device) return;
+    commit({
+      ...state,
+      activeDevice: device,
+      credentials: {},
+      customs: [],
+      models: [],
+      status: 'loading',
+      mirroredAt: null,
+      hostSettings: null,
+      hostSettingsSupported: false,
+    });
   },
 
   /**

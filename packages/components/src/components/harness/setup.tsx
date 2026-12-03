@@ -54,15 +54,18 @@ const STEPS = [
     id: 'review',
     nav: 'Review and check',
     title: 'Check the harness',
-    lede: 'A dry run against the paired device before the first real session.',
+    lede: 'Review the paired device’s readiness before the first real session.',
   },
 ] as const;
 
 export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
   const state = useHarness();
-  const step = Math.min(state.setupStep, STEPS.length - 1);
+  const step = Number.isInteger(state.setupStep)
+    ? Math.max(0, Math.min(state.setupStep, STEPS.length - 1))
+    : 0;
   const [dir, setDir] = useState(1);
-  const [checked, setChecked] = useState(false);
+  const checks = useSetupChecks();
+  const checked = checks.every((check) => check.ok);
   const { device } = useActiveDevice();
   const current = STEPS[step];
   const [measure, bodyHeight] = useHeight();
@@ -71,7 +74,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
   const connected = Object.keys(state.credentials).length > 0;
   const answered = state.status === 'ready' || storeMirrored(state);
   const canContinue =
-    current.id === 'providers' ? connected || !answered : current.id === 'review' ? checked : true;
+    current.id === 'providers' ? connected && answered : current.id === 'review' ? checked : true;
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
@@ -94,10 +97,6 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
-
-  useEffect(() => {
-    if (current.id !== 'review') setChecked(false);
-  }, [current.id]);
 
   return (
     <div {...stylex.props(s.setup)}>
@@ -174,11 +173,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   {current.id === 'plugins' ? <PluginsPanel /> : null}
                   {current.id === 'permissions' ? <PermissionsPanel scope="profile" /> : null}
                   {current.id === 'review' ? (
-                    <Review
-                      onEdit={go}
-                      onChecked={() => setChecked(true)}
-                      deviceName={device?.name}
-                    />
+                    <Review onEdit={go} deviceName={device?.name} />
                   ) : null}
                 </motion.div>
               </AnimatePresence>
@@ -324,7 +319,11 @@ function useSetupChecks(): SetupCheck[] {
   const { device } = useActiveDevice();
   const target = useSorbetTarget();
   const capabilities = useDeviceCapabilities();
-  const { synced } = useWorkspaceMcpCatalog();
+  const defaults = useSessionDefaults('profile');
+  const modelReady =
+    capabilities.models.length > 0 &&
+    (!defaults.values.mainModel ||
+      capabilities.models.some((model) => model.id === defaults.values.mainModel));
   const answered = state.status === 'ready' || storeMirrored(state);
   return [
     { label: 'Device online', ok: device?.status === 'online' },
@@ -337,38 +336,18 @@ function useSetupChecks(): SetupCheck[] {
           unknown: true,
         },
     answered
-      ? { label: 'Models available', ok: capabilities.models.length > 0 }
+      ? { label: 'Models available', ok: modelReady }
       : { label: 'Models readable from this app', ok: false, unknown: true },
-    { label: 'Workspace MCP servers read', ok: synced },
   ];
 }
 
-function Review({
-  onEdit,
-  onChecked,
-  deviceName,
-}: {
-  onEdit: (step: number) => void;
-  onChecked: () => void;
-  deviceName?: string;
-}) {
+function Review({ onEdit, deviceName }: { onEdit: (step: number) => void; deviceName?: string }) {
   const state = useHarness();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults('profile');
   const { servers } = useWorkspaceMcpCatalog();
   const checks = useSetupChecks();
-  const [at, setAt] = useState(0);
-
-  useEffect(() => {
-    if (at > checks.length) return;
-    if (at === checks.length) {
-      onChecked();
-      return;
-    }
-    const timer = window.setTimeout(() => setAt((index) => index + 1), at === 0 ? 300 : 160);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [at]);
+  const at = checks.length;
 
   const providers = [
     ...PROVIDERS.filter((p) => state.credentials[p.id]).map((p) => p.name),
