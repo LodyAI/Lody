@@ -15,7 +15,7 @@ This scope replaces the third-party plugin platform proposal. Extension points r
 
 Extension implementations are reviewed repository source, statically imported and shipped with Lody. The application composition selects the available definitions. A catalog entry, imported recipe, filesystem directory or remote package cannot introduce executable client or daemon code.
 
-Internal extension surfaces are a developer-only Beta feature, off by default. Worktrees, Sorbet discovery and configuration, and workflow sharing UI require both Developer mode and the explicit internal extensions opt-in. This visibility setting grants no execution authority and does not delete resources or change saved daemon enablement.
+Internal extension surfaces are a developer-only Beta feature, off by default. Worktrees, extension settings and workflow sharing UI require both Developer mode and the explicit internal extensions opt-in. This visibility setting grants no execution authority and does not delete resources or change saved daemon enablement.
 
 The internal contracts cover contributions, registration, configuration and lifetime. They evolve with their callers in the same application release; they are not a public SDK compatibility promise. Keep the existing package name where useful rather than forcing a package rename on consumers.
 

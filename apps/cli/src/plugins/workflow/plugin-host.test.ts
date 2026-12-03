@@ -1,3 +1,7 @@
+import { registerTestExtension } from '../../../tests/internal-extension-fixture';
+import { defineMachinePlugin } from '@lody/plugin-sdk/machine';
+import { defineQuery } from '@lody/plugin-sdk';
+import { z } from 'zod';
 import { onTestFinished } from 'vitest';
 import { describe, expect, it } from '@effect/vitest';
 import { Deferred, Effect, Exit, Fiber, Option, Scope } from 'effect';
@@ -94,8 +98,21 @@ it('keeps workflow children alive across an identical install and replaces them 
   }
 });
 
-it('runs only a registered built-in and routes verifier events through host authorization and storage', async () => {
-  const { sorbet } = await import('../internal/sorbet');
+it('runs only a registered built-in and routes events through scoped host storage', async () => {
+  const status = defineQuery('session', 'test.status', { input: z.object({}), output: z.json() });
+  const definition = registerTestExtension(
+    defineMachinePlugin((machine) => {
+      machine.query(status, async (ctx) => (await ctx.storage.get('observed')) ?? null);
+      machine.events.on(
+        'session.turn.completed',
+        async (ctx, event) => {
+          await ctx.storage.get('checkpoint');
+          await ctx.storage.set('observed', { turnId: event.turnId });
+        },
+        { resumeFromCursor: true }
+      );
+    })
+  );
   const root = await mkdtemp(join(tmpdir(), 'internal-host-'));
   const state = new PluginStateStore(root);
   const requests: unknown[] = [];
@@ -104,12 +121,12 @@ it('runs only a registered built-in and routes verifier events through host auth
       Effect.gen(function* () {
         const host = yield* PluginHost;
         const spec = {
-          pluginId: sorbet.manifest.id,
+          pluginId: definition.manifest.id,
           workspaceId: 'w',
           machineId: 'm',
           dataDir: root,
-          config: { autoVerify: true },
-          manifest: sorbet.manifest,
+          config: { featureEnabled: true },
+          manifest: definition.manifest,
         };
         yield* host.reload(spec);
         const project = { workspaceId: 'w', machineId: 'm', projectId: 'p' },
@@ -123,18 +140,17 @@ it('runs only a registered built-in and routes verifier events through host auth
             session,
             turnId: 't',
             stopReason: 'end_turn',
-            agentRoleId: 'plugin:sorbet-workflow:sorbet-architect',
           },
         });
         const result = yield* host.invoke(spec.pluginId, {
           kind: 'query',
           scope: 'session',
-          descriptorId: 'workflow.status',
+          descriptorId: 'test.status',
           input: {},
           target: session,
           actorUserId: 'owner',
         });
-        expect(result).toEqual({ lastVerifiedTurnId: 't', verifierSessionId: 'verifier' });
+        expect(result).toEqual({ turnId: 't' });
         expect(requests).toHaveLength(1);
         yield* host.disable(spec.pluginId);
         yield* host.broadcast({
@@ -146,7 +162,6 @@ it('runs only a registered built-in and routes verifier events through host auth
             session,
             turnId: 't2',
             stopReason: 'end_turn',
-            agentRoleId: 'plugin:sorbet-workflow:sorbet-architect',
           },
         });
         expect(requests).toHaveLength(1);
@@ -157,12 +172,10 @@ it('runs only a registered built-in and routes verifier events through host auth
       }).pipe(
         Effect.provide(
           makePluginHostLayer(async (call) => {
+            if (call.op === 'storage.set') requests.push(call.payload.input);
             if (call.op.startsWith('storage.'))
               return state.storage(call.pluginId, call.op, call.payload.target, call.payload.input);
-            if (call.origin.type !== 'event' || call.payload.descriptorId !== 'sessionCreate')
-              throw Error('forbidden');
-            requests.push(call.payload.input);
-            return { sessionId: 'verifier' };
+            throw Error('forbidden');
           }, state)
         )
       )
@@ -177,7 +190,20 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
   const { vi } = await import('vitest');
   const { ManagedRuntime } = await import('effect');
   const { internalExtensions } = await import('../internal');
-  const { sorbet } = await import('../internal/sorbet');
+  const status = defineQuery('session', 'test.status', { input: z.object({}), output: z.json() });
+  const definition = registerTestExtension(
+    defineMachinePlugin((machine) => {
+      machine.query(status, async (ctx) => (await ctx.storage.get('observed')) ?? null);
+      machine.events.on(
+        'session.turn.completed',
+        async (ctx, event) => {
+          await ctx.storage.get('checkpoint');
+          await ctx.storage.set('observed', { turnId: event.turnId });
+        },
+        { resumeFromCursor: true }
+      );
+    })
+  );
   vi.useFakeTimers();
   let release!: (value: unknown) => void;
   let entered!: () => void;
@@ -194,19 +220,19 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
   };
   const runtime = ManagedRuntime.make(
     makePluginHostLayer(async (call) => {
-      if (call.op === 'lody.execute') return dispatch();
+      if (call.op === 'storage.get') return dispatch();
       lateWrites++;
       return null;
     })
   );
   const next = ManagedRuntime.make(makePluginHostLayer());
   const spec = {
-    pluginId: sorbet.manifest.id,
+    pluginId: definition.manifest.id,
     workspaceId: 'stalled',
     machineId: 'm',
     dataDir: 'stalled-test',
-    config: { autoVerify: true },
-    manifest: sorbet.manifest,
+    config: { featureEnabled: true },
+    manifest: definition.manifest,
   };
   const previousDefinition = internalExtensions.get('independent');
   onTestFinished(() => {
@@ -235,7 +261,6 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
             session,
             turnId: 't',
             stopReason: 'end_turn',
-            agentRoleId: 'plugin:sorbet-workflow:sorbet-architect',
           },
         })
       )
@@ -269,13 +294,13 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
     await vi.advanceTimersByTimeAsync(2000);
     expect(await disposed).toBeInstanceOf(Error);
     expect(host.inspect('independent').lifecycle).toBe('Faulted');
-    release({ sessionId: 'verifier' });
+    release({ value: null });
     await event;
     await next.runPromise(other.reload(spec));
     expect(other.inspect(spec.pluginId).lifecycle).toBe('Running');
     expect(lateWrites).toBe(0);
   } finally {
-    release({ sessionId: 'verifier' });
+    release({ value: null });
     await next.dispose();
     internalExtensions.delete('independent');
     vi.useRealTimers();

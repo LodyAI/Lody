@@ -449,7 +449,7 @@ export async function verifyExtensibilityAndRawSnapshots(
 
   const incrementalSessions = useLodyQuery(workspace, lodyQueries.sessions, {
     sessionIds: ['sess_1'],
-    agentRoleId: 'plugin:sorbet-workflow:sorbet-architect',
+    agentRoleId: 'plugin:test-extension:test-role',
     updatedAfter: 1_700_000_000_000,
   });
   void incrementalSessions;

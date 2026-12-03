@@ -853,13 +853,7 @@ lody agent-config refresh-capabilities codex --workspace my-team
 
 ## 内部扩展
 
-扩展随 Lody 发布；CLI 不安装或编译第三方扩展代码。在设置中管理内置机器扩展。诊断与生命周期命令：
-
-```sh
-lody plugin logs sorbet-workflow
-lody plugin reload sorbet-workflow
-lody plugin disable sorbet-workflow
-```
+扩展随 Lody 发布；CLI 不安装或编译第三方扩展代码。扩展界面需要同时开启 Developer mode 和 Internal extensions Beta 开关。当前没有内置机器扩展；`lody plugin` 的诊断与生命周期命令仅适用于已注册的机器扩展定义。
 
 操作运行中的加密工作区时，传入 `--encrypted-workspace <id>` 选择对应身份。加密工作区不可用时会报错，不会回退到普通本机工作区。内置 workflow 仍需业务授权；重新加载不签发 workflow 授权。
 

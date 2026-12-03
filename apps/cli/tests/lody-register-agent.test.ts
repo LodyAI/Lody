@@ -1,3 +1,4 @@
+import { registerTestExtension } from './internal-extension-fixture';
 import { mkdirSync, writeFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -541,6 +542,7 @@ describe('Lody.registerAgent', () => {
 
 describe('Lody workspace cloud-port composition', () => {
   it('opens internal extension custody before RPC and isolates enablement by encrypted identity', async () => {
+    registerTestExtension();
     const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-custody-'));
     const controller = new AbortController();
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
@@ -605,15 +607,15 @@ describe('Lody workspace cloud-port composition', () => {
                 machineId: 'm',
                 method: 'plugin/control',
                 params: {
-                  pluginId: 'sorbet-workflow',
+                  pluginId: 'test-extension',
                   action: 'enable',
-                  changes: { autoVerify: false },
+                  changes: { featureEnabled: false },
                 },
               },
               { machineOwner: true, userId: id }
             );
           expect(await catalog()).toMatchObject({
-            installations: [{ manifest: { id: 'sorbet-workflow' }, enabled: index !== 1 }],
+            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
           });
           if (index === 2) {
             controller.abort();

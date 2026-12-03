@@ -204,33 +204,33 @@ export function registryLayer(
           machineConfig(b.manifest, workspaceId, machineId, vault).resolve(item.preferences)
         );
         yield* io(() => mkdir(dataDir, { recursive: true, mode: 0o700 }));
-        const sorbet = internalExtensions.get(pluginId);
-        if (!sorbet) return yield* Effect.fail(new Error('Unknown internal extension'));
+        const definition = internalExtensions.get(pluginId);
+        if (!definition) return yield* Effect.fail(new Error('Unknown internal extension'));
         const qualify = (id: string) => `plugin:${pluginId}:${id}`;
         const rows: Awaited<ReturnType<typeof readWorkflowContributions>> = {
           root: b.directory,
           pluginId,
           skills: new Map(
-            Object.entries(sorbet.skills).map(([name, markdown]) => [
+            Object.entries(definition.skills).map(([name, markdown]) => [
               qualify(name),
               { id: qualify(name), name, markdown },
             ])
           ),
           roles: new Map(
-            (sorbet.manifest.agentRoles ?? []).map((role) => [
+            (definition.manifest.agentRoles ?? []).map((role) => [
               qualify(role.id),
               {
                 ...role,
                 id: qualify(role.id),
                 skills: (role.skills ?? []).map(qualify),
                 mcpServers: [],
-                prompt: z.string().parse(sorbet.roles[role.id]),
+                prompt: z.string().parse(definition.roles[role.id]),
               },
             ])
           ),
           mcpServers: new Map(),
           acpProviders: new Map(
-            (sorbet.manifest.acpProviders ?? []).map((provider) => [
+            (definition.manifest.acpProviders ?? []).map((provider) => [
               qualify(provider.id),
               { ...provider, id: qualify(provider.id) },
             ])
@@ -420,27 +420,27 @@ export function registryLayer(
               (e as NodeJS.ErrnoException).code === 'ENOENT' ? Effect.succeed('[]') : Effect.fail(e)
             )
           );
-          for (const sorbet of internalExtensions.values()) {
+          for (const definition of internalExtensions.values()) {
             const saved = z
               .array(z.unknown())
               .parse(JSON.parse(raw))
               .flatMap((row) => {
                 const parsed = installation.safeParse(row);
-                return parsed.success && parsed.data.current.manifest.id === sorbet.manifest.id
+                return parsed.success && parsed.data.current.manifest.id === definition.manifest.id
                   ? [parsed.data]
                   : [];
               })[0];
-            items.set(sorbet.manifest.id, {
+            items.set(definition.manifest.id, {
               enabled: saved?.enabled ?? false,
               preferences: saved?.preferences,
               declaredGrant: saved?.declaredGrant,
               usedGrantIds: saved?.usedGrantIds,
               current: {
-                manifest: sorbet.manifest,
-                directory: `internal/${sorbet.manifest.id}`,
-                machineEntry: `internal:${sorbet.manifest.id}`,
+                manifest: definition.manifest,
+                directory: `internal/${definition.manifest.id}`,
+                machineEntry: `internal:${definition.manifest.id}`,
                 machineDigest: createHash('sha256')
-                  .update(JSON.stringify(sorbet.manifest))
+                  .update(JSON.stringify(definition.manifest))
                   .digest('hex'),
                 provenance: { kind: 'builtin' },
               },

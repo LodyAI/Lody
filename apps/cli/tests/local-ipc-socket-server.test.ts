@@ -1,3 +1,5 @@
+import { registerTestExtension } from './internal-extension-fixture';
+import { Registry } from '../src/plugins/workflow/plugin-registry';
 import {
   getLocalIpcServerCredentials,
   LOCAL_IPC_TOKEN_HEADER,
@@ -180,7 +182,8 @@ describe('local IPC socket server', () => {
     expect(reply.payload).toEqual({ ok: true, received: { command } });
   });
   it('authenticates builtin controls and retains extension data across reload and disable', async () => {
-    const { makePluginRuntime, Registry } = await import('../src/plugins/plugin-runtime');
+    registerTestExtension();
+    const { makePluginRuntime } = await import('../src/plugins/plugin-runtime');
     const root = makeTempDir(),
       paths = makePaths(),
       config = makeServerConfig(paths);
@@ -190,8 +193,8 @@ describe('local IPC socket server', () => {
         Effect.flatMap(Registry, (r) =>
           r.dispatch({
             action: 'enable',
-            pluginId: 'sorbet-workflow',
-            changes: { autoVerify: false },
+            pluginId: 'test-extension',
+            changes: { featureEnabled: false },
           })
         )
       );
@@ -200,22 +203,23 @@ describe('local IPC socket server', () => {
         control: {
           ...config.control,
           approvePluginAction: async () => true,
-          dispatchPlugin: (raw) => daemon.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(raw.command))),
+          dispatchPlugin: (raw) =>
+            daemon.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(raw.command))),
         },
       });
       const denied = await Effect.runPromise(
         requestLocalPluginControl(
-          { command: { action: 'reload', pluginId: 'sorbet-workflow' } },
+          { command: { action: 'reload', pluginId: 'test-extension' } },
           { socketPath: paths.controlSocketPath, token: '0'.repeat(64) }
         ).pipe(Effect.flip)
       );
       expect(denied).toMatchObject({ status: 401 });
-      const journal = path.join(root, 'data', 'sorbet-workflow', 'journal');
+      const journal = path.join(root, 'data', 'test-extension', 'journal');
       await fs.promises.writeFile(journal, 'keep');
       for (const action of ['reload', 'disable'] as const) {
         const response = await Effect.runPromise(
           requestLocalPluginControl(
-            { command: { action, pluginId: 'sorbet-workflow' } },
+            { command: { action, pluginId: 'test-extension' } },
             { runFilePath: paths.runFilePath }
           )
         );
@@ -223,12 +227,12 @@ describe('local IPC socket server', () => {
       }
       const inspection = await daemon.runPromise(
         Effect.flatMap(Registry, (r) =>
-          r.dispatch({ action: 'inspect', pluginId: 'sorbet-workflow' })
+          r.dispatch({ action: 'inspect', pluginId: 'test-extension' })
         )
       );
       expect(inspection).toMatchObject({
         lifecycle: 'Disabled',
-        preferences: { autoVerify: false },
+        preferences: { featureEnabled: false },
       });
       expect(await fs.promises.readFile(journal, 'utf8')).toBe('keep');
     } finally {
