@@ -123,13 +123,9 @@ function FilterShell({
             <span {...stylex.props(themeStyles.hint)}>Hide empty projects:</span>{' '}
             <span {...stylex.props(themeStyles.layout)}>{hideEmptyProjects ? 'on' : 'off'}</span>
           </div>
-          <div className="mt-1">
-            <span className="text-sidebar-foreground-muted">Hide empty projects:</span>{' '}
-            <span className="font-medium">{hideEmptyProjects ? 'on' : 'off'}</span>
-          </div>
-          <div className="mt-1">
-            <span className="text-sidebar-foreground-muted">Unread rows:</span>{' '}
-            <span className="font-medium">{hasUnreadItems ? 'yes' : 'none'}</span>
+          <div {...stylex.props(themeStyles.spaced)}>
+            <span {...stylex.props(themeStyles.hint)}>Unread rows:</span>{' '}
+            <span {...stylex.props(themeStyles.layout)}>{hasUnreadItems ? 'yes' : 'none'}</span>
           </div>
         </div>
         <p {...stylex.props(storyLayoutStyles.caption2)}>

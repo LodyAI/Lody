@@ -173,9 +173,11 @@ describe('SidebarFilterMenu', () => {
     expect(trigger?.getAttribute('aria-expanded')).toBe('true');
   });
 
-  it('hides the mark-all-read row without a handler', async () => {
+  it('keeps the mark-all-read row disabled without a handler', async () => {
     await renderMenu();
-    expect(document.body.textContent).not.toContain('Mark all as read');
+    expect(document.body.textContent).toContain('Mark all as read');
+    const row = document.body.querySelector<HTMLElement>('[data-sidebar-filter-mark-all-read]');
+    expect(row?.hasAttribute('data-disabled')).toBe(true);
   });
 
   it('groups the mark-all-read row under the Actions caption', async () => {
@@ -234,7 +236,9 @@ describe('SidebarFilterMenu', () => {
     expect(document.body.querySelector('[data-sidebar-filter-hide-empty-projects]')).toBeNull();
 
     await renderFilter('workspace');
-    const row = document.body.querySelector<HTMLElement>('[data-sidebar-filter-hide-empty-projects]');
+    const row = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-hide-empty-projects]'
+    );
     expect(row).not.toBeNull();
     expect(row?.getAttribute('aria-checked')).toBe('true');
     await act(async () => {

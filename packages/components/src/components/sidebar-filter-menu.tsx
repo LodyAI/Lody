@@ -18,7 +18,6 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 
-import { cn } from '@/lib/utils';
 import { Button, type ButtonSize } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { Menu } from '@/ui/menu';
@@ -92,7 +91,7 @@ export type SidebarFilterMenuProps = {
   /** The switch renders only while {@link organize} is 'workspace'. */
   hideEmptyProjects?: boolean;
   onHideEmptyProjectsChange?: (next: boolean) => void;
-  /** The row renders only with this handler, disabled while nothing is unread. */
+  /** The row stays mounted without this handler, disabled like an all-read list. */
   onMarkAllRead?: () => void;
   hasUnreadItems?: boolean;
   labels?: Partial<SidebarFilterLabels>;
@@ -130,6 +129,7 @@ const styles = stylex.create({
     height: '14px',
     color: colors.tertiaryLabel,
   },
+  triggerGlyph: { display: 'block', width: '14px', height: '14px' },
   triggerGlyphWrap: { position: 'relative', display: 'inline-flex' },
   triggerActiveDot: {
     position: 'absolute',
@@ -145,6 +145,16 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontSize: 'calc(var(--ui-font-size, 14px) * 11 / 14)',
   },
+  /** The visual-only switch, shifted onto the icons' ink line. */
+  switchEnd: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    pointerEvents: 'none',
+    transform: 'translateX(-1.5px)',
+  },
+  /* The chevron's negative margin pushes it out of the row's padding; the extra half pixel lands its ink on the switch rows' inset. */
+  submenuRowEnd: { paddingInlineEnd: '8.5px' },
 });
 
 const SUBMENU_PLACEMENT = {
@@ -177,7 +187,7 @@ function useControllableOpen(open: boolean | undefined, onOpenChange?: (open: bo
   };
 }
 
-/* The row is the control; the visual-only switch shifts 2px onto the icons' 14px ink line. */
+/* The row is the control; the visual-only switch shifts onto the icons' ink line. */
 function ToggleRow({
   icon,
   label,
@@ -203,12 +213,9 @@ function ToggleRow({
       data-sidebar-filter-branch-names={kind === 'branch' ? '' : undefined}
       data-sidebar-filter-hide-empty-projects={kind === 'empty-projects' ? '' : undefined}
       endContent={
-        <Switch
-          checked={checked}
-          aria-hidden="true"
-          tabIndex={-1}
-          className="pointer-events-none shrink-0 -translate-x-[2px]"
-        />
+        <span {...stylex.props(styles.switchEnd)}>
+          <Switch checked={checked} aria-hidden="true" tabIndex={-1} />
+        </span>
       }
     >
       {label}
@@ -228,8 +235,7 @@ function ValueSubTrigger({
   return (
     <Menu.SubmenuTrigger
       icon={icon}
-      /* The chevron's uneven box needs this nudge onto the 14px line. */
-      className="[&>span:last-child]:-translate-x-[1.3px]"
+      xstyle={styles.submenuRowEnd}
       endContent={<span {...stylex.props(styles.valueText)}>{value}</span>}
     >
       {label}
@@ -361,7 +367,11 @@ export function SidebarFilterMenu({
               className={triggerClassName}
             >
               <span {...stylex.props(styles.triggerGlyphWrap)}>
-                <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <SlidersHorizontal
+                  {...stylex.props(styles.triggerGlyph)}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
                 {filtersByMember ? (
                   <span {...stylex.props(styles.triggerActiveDot)} aria-hidden="true" />
                 ) : null}
@@ -370,12 +380,7 @@ export function SidebarFilterMenu({
           )
         }
       />
-      <Menu.Content
-        side={side}
-        align={align}
-        sideOffset={6}
-        className={cn('min-w-[240px]', className)}
-      >
+      <Menu.Content side={side} align={align} sideOffset={6} minWidth={240} className={className}>
         <Menu.Submenu>
           <ValueSubTrigger
             icon={menuIcon(LayoutGrid)}
@@ -458,22 +463,17 @@ export function SidebarFilterMenu({
             kind="empty-projects"
           />
         ) : null}
-        {onMarkAllRead ? (
-          <Menu.Group>
-            {/* One 28px row slot: air around the caption reads as gaps. */}
-            <Menu.GroupLabel className="normal-case tracking-normal">
-              {merged.actionsHeading}
-            </Menu.GroupLabel>
-            <Menu.Item
-              icon={menuIcon(CheckCheck)}
-              disabled={!hasUnreadItems}
-              onClick={onMarkAllRead}
-              data-sidebar-filter-mark-all-read=""
-            >
-              {merged.markAllRead}
-            </Menu.Item>
-          </Menu.Group>
-        ) : null}
+        <Menu.Group>
+          <Menu.GroupLabel>{merged.actionsHeading}</Menu.GroupLabel>
+          <Menu.Item
+            icon={menuIcon(CheckCheck)}
+            disabled={!hasUnreadItems || !onMarkAllRead}
+            onClick={onMarkAllRead}
+            data-sidebar-filter-mark-all-read=""
+          >
+            {merged.markAllRead}
+          </Menu.Item>
+        </Menu.Group>
       </Menu.Content>
     </Menu.Root>
   );
