@@ -6505,6 +6505,7 @@
   "storageGuard.relaunch": "重新检查并重启",
   "storageGuard.checking": "正在检查…",
   "storageGuard.quit": "退出 Lody",
+  "storageGuard.ignore": "暂时忽略",
   "settings.projectGroups.selectFolder": "选择此文件夹",
   "settings.projectGroups.selectHomeFolderAnyway": "仍然选择主目录",
   "settings.projectGroups.selectFolders": "选择本机文件夹",

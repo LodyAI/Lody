@@ -6506,6 +6506,7 @@
   "storageGuard.relaunch": "Check again and restart",
   "storageGuard.checking": "Checking…",
   "storageGuard.quit": "Quit Lody",
+  "storageGuard.ignore": "Ignore for now",
   "settings.projectGroups.selectFolder": "Select this folder",
   "settings.projectGroups.selectHomeFolderAnyway": "Select home folder anyway",
   "settings.projectGroups.selectFolders": "Select local folders",

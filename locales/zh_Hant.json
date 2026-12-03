@@ -6501,6 +6501,7 @@
   "storageGuard.relaunch": "重新檢查並重新啟動",
   "storageGuard.checking": "檢查中…",
   "storageGuard.quit": "結束 Lody",
+  "storageGuard.ignore": "暫時忽略",
   "settings.projectGroups.selectFolder": "選擇此資料夾",
   "settings.projectGroups.selectHomeFolderAnyway": "仍然選擇主目錄",
   "settings.projectGroups.selectFolders": "選取本機資料夾",

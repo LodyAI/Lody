@@ -6501,6 +6501,7 @@
   "storageGuard.relaunch": "再確認して再起動",
   "storageGuard.checking": "確認中…",
   "storageGuard.quit": "Lody を終了",
+  "storageGuard.ignore": "今は無視",
   "settings.projectGroups.selectFolder": "このフォルダを選択",
   "settings.projectGroups.selectHomeFolderAnyway": "それでもホームフォルダを選択",
   "settings.projectGroups.selectFolders": "ローカルフォルダを選択",
