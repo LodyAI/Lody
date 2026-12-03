@@ -10,6 +10,7 @@ import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
  * See the class-level doc on `SessionDispatchWatcher` for the full behavioral design.
  */
 import {
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
   resolveSessionAcpTargetId as resolveDispatchAcpSessionId,
   extractPromptPreviewFromInputBlocks,
@@ -408,7 +409,7 @@ export function resolveDispatchTurnInput(
   return { inputBlocks, prompt };
 }
 
-export { resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
+export { resolvePendingAcpFork, resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
 
 /** A queued item (or its promotion) that a workspace import fenced off here. */
 export function isImportFencedQueueItem(

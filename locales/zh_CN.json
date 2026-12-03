@@ -2190,6 +2190,7 @@
   "sessions.messageChip.collapsePastedText": "收起粘贴文本",
   "sessions.forkSession": "分叉会话",
   "sessions.forkFailed": "无法分叉会话",
+  "sessions.forkFinishing": "正在完成分叉…",
   "sessions.forkNoAssistant": "没有可用于分叉的助手回复",
   "sessions.forkOpenFailed": "会话已分叉，但无法加载其对话内容",
   "sessions.forkPartial": "会话已分叉，但部分历史内容不可用",

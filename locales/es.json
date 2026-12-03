@@ -2189,6 +2189,7 @@
   "sessions.messageChip.collapsePastedText": "Contraer texto pegado",
   "sessions.forkSession": "Bifurcar sesión",
   "sessions.forkFailed": "No se pudo bifurcar la sesión",
+  "sessions.forkFinishing": "Finalizando bifurcación…",
   "sessions.forkNoAssistant": "No hay ninguna respuesta del asistente disponible para bifurcar",
   "sessions.forkOpenFailed": "Sesión bifurcada, pero no se pudo cargar su conversación",
   "sessions.forkPartial": "Sesión bifurcada con parte del contenido histórico no disponible",

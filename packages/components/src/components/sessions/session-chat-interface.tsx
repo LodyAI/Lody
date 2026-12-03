@@ -478,8 +478,10 @@ import {
 import {
   collectConversationConfigSources,
   countUserTurns,
+  createForkPreviewConversationView,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
+import type { OptimisticForkHandle } from '@/lib/optimistic-session-fork';
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
@@ -840,6 +842,33 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+  },
+  optimisticForkErrorBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    marginBottom: themeSpace[2],
+    paddingBlock: themeSpace[2],
+    paddingInline: themeSpace[3],
+    borderRadius: sharedRadius.large,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--destructive) / 0.35)',
+    backgroundColor: 'hsl(var(--destructive) / 0.08)',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: 'hsl(var(--destructive))',
+  },
+  optimisticForkErrorText: {
+    minWidth: 0,
+    flex: '1 1 0%',
+  },
+  optimisticForkErrorActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    flexShrink: 0,
   },
   headerPills: {
     display: {
@@ -2513,6 +2542,8 @@ export interface SessionChatInterfaceProps {
   onConversationPrepared?: () => void;
   /** Signals a terminal failure while preparing this conversation surface. */
   onConversationPrepareError?: () => void;
+  /** Optimistic fork state while the forked target doc is being created/synced. */
+  optimisticFork?: OptimisticForkHandle;
 }
 
 function SpinningLoaderIcon({ className }: { className?: string }) {
@@ -2660,6 +2691,7 @@ export const SessionChatInterface = memo(
       onNavigateSession,
       onConversationPrepared,
       onConversationPrepareError,
+      optimisticFork,
     },
     ref
   ) {
@@ -2829,9 +2861,10 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
+    const isOptimisticForkRequesting = optimisticFork?.phase === 'requesting';
     const {
       doc: sessionDoc,
-      history: conversationView,
+      history: rawConversationView,
       addHistory: addSessionHistory,
       pushMessageQueue,
       saveMessageQueueEdit,
@@ -2845,9 +2878,73 @@ export const SessionChatInterface = memo(
       syncState: sessionDocSyncState,
       historySync,
     } = useSessionDoc(session.id, {
-      enabled: !hideMessageArea,
-      syncEnabled: !hideMessageArea && syncEnabled,
+      enabled: !hideMessageArea && !isOptimisticForkRequesting,
+      syncEnabled: !hideMessageArea && !isOptimisticForkRequesting && syncEnabled,
     });
+    const rawConversationVersion = useConversationVersion(rawConversationView);
+    const rawSessionHistoryLength = useMemo(
+      () => rawConversationView?.turnCount ?? 0,
+      // `rawConversationVersion` is the reactive change signal for `rawConversationView`.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [rawConversationView, rawConversationVersion]
+    );
+    const hasRealForkHistory = sessionDocReady && rawSessionHistoryLength > 0;
+    const optimisticForkSourceHistory =
+      optimisticFork && !hasRealForkHistory
+        ? (runtime?.peekSessionStore?.(optimisticFork.sourceSessionId)?.history ?? null)
+        : null;
+    const forkPreviewConversationView = useMemo(() => {
+      if (!optimisticFork || hasRealForkHistory || !optimisticForkSourceHistory) return null;
+      return createForkPreviewConversationView({
+        sourceView: optimisticForkSourceHistory,
+        targetSessionId: session.id,
+        sourceSessionId: optimisticFork.sourceSessionId,
+        sourceTurnId: optimisticFork.sourceTurnId,
+        sourceTitle: optimisticFork.sourceTitle,
+      });
+    }, [
+      hasRealForkHistory,
+      optimisticFork?.sourceSessionId,
+      optimisticFork?.sourceTitle,
+      optimisticFork?.sourceTurnId,
+      optimisticForkSourceHistory,
+      session.id,
+    ]);
+    useEffect(() => {
+      if (!forkPreviewConversationView) return;
+      return () => {
+        forkPreviewConversationView.dispose();
+      };
+    }, [forkPreviewConversationView]);
+    const conversationView = hasRealForkHistory
+      ? rawConversationView
+      : (forkPreviewConversationView ?? rawConversationView);
+    const effectiveDocReady = sessionDocReady || forkPreviewConversationView !== null;
+    const sessionDocReadyRef = useRef(sessionDocReady);
+    sessionDocReadyRef.current = sessionDocReady;
+    const sessionDocReadyWaitersRef = useRef<Set<() => void>>(new Set());
+    useEffect(() => {
+      if (!sessionDocReady || sessionDocReadyWaitersRef.current.size === 0) return;
+      const waiters = [...sessionDocReadyWaitersRef.current];
+      sessionDocReadyWaitersRef.current.clear();
+      for (const resolve of waiters) resolve();
+    }, [sessionDocReady]);
+    useEffect(
+      () => () => {
+        const waiters = [...sessionDocReadyWaitersRef.current];
+        sessionDocReadyWaitersRef.current.clear();
+        for (const resolve of waiters) resolve();
+      },
+      [session.id]
+    );
+    const waitForSessionDocReady = useCallback(() => {
+      if (sessionDocReadyRef.current) return Promise.resolve(true);
+      return new Promise<boolean>((resolve) => {
+        sessionDocReadyWaitersRef.current.add(() => resolve(sessionDocReadyRef.current));
+      });
+    }, []);
+    const waitingForForkSendRef = useRef(false);
+    const [isWaitingForForkSend, setIsWaitingForForkSend] = useState(false);
     // History is read through the conversation view: the hydrated tail (which
     // always reaches the latest user turn) for every "latest turn" reader, the
     // index for counts and timing, and the per-turn fact table for the few
@@ -2883,7 +2980,7 @@ export const SessionChatInterface = memo(
       history: conversationView,
       config: durableConversationConfig,
       sourceFence: durableConversationSourceFence,
-      documentReady: sessionDocReady,
+      documentReady: effectiveDocReady,
     });
     // Runtime attribution needs turn identity, which the index already has;
     // waiting for bodies would temporarily revive the turn's old Plan request.
@@ -2928,7 +3025,7 @@ export const SessionChatInterface = memo(
       selectConfigOption: handleConfigOptionChange,
       captureForSend: captureRunConfigForSend,
     } = useAcpSessionConfigSelectionState({
-      enabled: !hideMessageArea && (sessionDocReady || hasPendingConfig),
+      enabled: !hideMessageArea && (effectiveDocReady || hasPendingConfig),
       targetKey: sessionRunConfigTargetKey,
       preferenceRevision: sessionConversationConfigRevision,
       preferences: sessionConfigPreferences,
@@ -3545,9 +3642,12 @@ export const SessionChatInterface = memo(
         conversationPreparationSignalRef.current = null;
         return;
       }
+      if (isOptimisticForkRequesting) {
+        return;
+      }
       const preparationState = resolveSessionConversationPreparationState({
         docReady: sessionDocReady,
-        historyLength: sessionHistoryLength,
+        historyLength: rawSessionHistoryLength,
         syncState: sessionDocSyncState,
       });
       if (
@@ -3563,16 +3663,17 @@ export const SessionChatInterface = memo(
       }
       onConversationPrepareError?.();
     }, [
+      isOptimisticForkRequesting,
       onConversationPrepareError,
       onConversationPrepared,
+      rawSessionHistoryLength,
       sessionDocReady,
       sessionDocSyncState,
-      sessionHistoryLength,
     ]);
     const isEmptyConversation = useMemo(() => {
-      if (!sessionDocReady) return false;
+      if (!effectiveDocReady) return false;
       return sessionHistoryLength === 0;
-    }, [sessionHistoryLength, sessionDocReady]);
+    }, [effectiveDocReady, sessionHistoryLength]);
 
     const shouldShowTitleLoading = isEmptyConversation && !sessionDocSynced;
     // The header spinner only means "actively catching up". Degraded states
@@ -3595,10 +3696,10 @@ export const SessionChatInterface = memo(
     if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
     const contentSyncState = useDisplayedContentSyncState(
       resolveSessionContentSyncState({
-        docReady: sessionDocReady,
+        docReady: effectiveDocReady,
         historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
+        syncState: forkPreviewConversationView ? 'synced' : sessionDocSyncState,
+        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkPreviewConversationView !== null,
         knownToHaveMessages: session.lastMessageAt != null,
       })
     );
@@ -5019,7 +5120,9 @@ export const SessionChatInterface = memo(
       permissionSessionHistory
     );
     const agentActivityLabel =
-      initStatusLabel && !isEmptyConversation
+      isWaitingForForkSend
+        ? t('sessions.forkFinishing', 'Finishing fork…')
+        : initStatusLabel && !isEmptyConversation
         ? initStatusLabel
         : isSessionActive
           ? isAwaitingQuestion
@@ -5572,7 +5675,7 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    const dispatchInputBlocks = useCallback(
+    const dispatchInputBlocksCore = useCallback(
       async function dispatchWithMcpGuard(
         inputBlocks: SessionInputBlock[],
         options?: DispatchInputBlocksOptions
@@ -5608,6 +5711,42 @@ export const SessionChatInterface = memo(
         session.id,
         t,
       ]
+    );
+    const dispatchInputBlocksCoreRef = useRef(dispatchInputBlocksCore);
+    dispatchInputBlocksCoreRef.current = dispatchInputBlocksCore;
+
+    const dispatchInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: DispatchInputBlocksOptions
+      ): Promise<boolean> => {
+        if (optimisticFork) {
+          if (optimisticFork.phase === 'failed') {
+            return false;
+          }
+          if (waitingForForkSendRef.current) {
+            return false;
+          }
+          waitingForForkSendRef.current = true;
+          setIsWaitingForForkSend(true);
+          try {
+            const forkReady = await optimisticFork.waitUntilReady();
+            if (!forkReady) {
+              return false;
+            }
+            const docReady = await waitForSessionDocReady();
+            if (!docReady) {
+              return false;
+            }
+          } finally {
+            waitingForForkSendRef.current = false;
+            setIsWaitingForForkSend(false);
+          }
+          return await dispatchInputBlocksCoreRef.current(inputBlocks, options);
+        }
+        return await dispatchInputBlocksCore(inputBlocks, options);
+      },
+      [dispatchInputBlocksCore, optimisticFork, waitForSessionDocReady]
     );
 
     useEffect(() => () => toast.dismiss(`mcp-defaults:${session.id}`), [session.id]);
@@ -8472,6 +8611,22 @@ export const SessionChatInterface = memo(
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
+                      {optimisticFork?.phase === 'failed' ? (
+                        <div role="alert" {...stylex.props(styles.optimisticForkErrorBanner)}>
+                          <span {...stylex.props(styles.optimisticForkErrorText)}>
+                            {optimisticFork.errorMessage ??
+                              t('sessions.forkFailed', 'Unable to fork session')}
+                          </span>
+                          <div {...stylex.props(styles.optimisticForkErrorActions)}>
+                            <Button variant="secondary" size="small" onClick={optimisticFork.onRetry}>
+                              {t('common.retry', 'Retry')}
+                            </Button>
+                            <Button variant="ghost" size="small" onClick={optimisticFork.onDismiss}>
+                              {t('common.close', 'Close')}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                       <div
                         {...stylex.props(
                           styles.composerContents,
@@ -8528,7 +8683,7 @@ export const SessionChatInterface = memo(
                                     sessionConversationSourceFence.currentTurnKey,
                                   durableAgentRoleKnownTurnKeys:
                                     sessionConversationSourceFence.knownTurnKeys,
-                                  durableAgentRoleReady: sessionDocReady || hasPendingConfig,
+                                  durableAgentRoleReady: effectiveDocReady || hasPendingConfig,
                                   runConfigHasUserEdits: sessionRunConfigHasUserEdits,
                                   modeOptions,
                                   modelOptions,

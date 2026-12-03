@@ -230,6 +230,10 @@ function createForkHarness(
     terminateSession: vi.fn(async () => undefined),
     resolveSessionWorkdir: vi.fn(async () => '/source/workdir'),
     resolveLocalProjectRootPath: vi.fn(async () => '/source/project-root'),
+    prepareForkWorktree: vi.fn(async () => ({
+      workdir: process.cwd(),
+      branchName: 'lody/target-session',
+    })),
     cleanupForkWorktree: vi.fn(async () => undefined),
   };
   const logger = { error: vi.fn(), warn: vi.fn() };
@@ -652,7 +656,7 @@ describe('SessionForkService durability boundary', () => {
     );
   });
 
-  it('forks through the persisted ACP turn boundary before an active turn', async () => {
+  it('defers ACP spawn via pendingAcpFork when forking through a persisted ACP turn boundary', async () => {
     const harness = createForkHarness(undefined, {
       sourceBusy: true,
       supportsActiveTurnFork: true,
@@ -667,14 +671,87 @@ describe('SessionForkService durability boundary', () => {
 
     const result = await harness.service.fork(forkSpec);
 
-    expect(result.success).toBe(true);
-    expect(harness.sessionManager.createSession).toHaveBeenCalledWith(
-      expect.any(Object),
-      expect.objectContaining({
-        forkSessionId: 'acp-source',
+    expect(result).toMatchObject({ success: true, disposition: 'completed' });
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(harness.userResolver.resolve).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      status: SessionStatusFactory.idle(),
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source',
         forkSessionTurnId: 'turn-previous-answer',
+      },
+    });
+    expect(harness.targetDoc.sessionData.snapshots.copyFrom).toHaveBeenCalledTimes(1);
+    expect(harness.persistPendingChanges.mock.calls.map(([reason]) => reason)).toEqual([
+      'session-fork-commit',
+    ]);
+  });
+
+  it('defers worktree ACP spawn to first turn while preparing the worktree at captured HEAD', async () => {
+    const capturedHead = 'c'.repeat(40);
+    const harness = createForkHarness(undefined, {
+      supportsActiveTurnFork: true,
+      worktree: { dirty: false, headSha: capturedHead },
+      sourceHistory: [
+        sourceHistory[0]!,
+        {
+          ...sourceHistory[1]!,
+          acpTurnId: 'turn-worktree-1',
+        },
+      ],
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({ success: true, disposition: 'accepted' });
+    await vi.waitFor(() =>
+      expect(harness.persistPendingChanges).toHaveBeenCalledWith('session-fork-commit')
+    );
+    expect(harness.sessionManager.prepareForkWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        worktreeStartPoint: capturedHead,
+        deferWorktreeMetaPersistence: true,
       })
     );
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      status: SessionStatusFactory.idle(),
+      branchName: 'lody/target-session',
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source',
+        forkSessionTurnId: 'turn-worktree-1',
+      },
+    });
+    expect(harness.markers).toEqual([]);
+  });
+
+  it('overlaps history import with eager ACP session creation when no turn boundary exists', async () => {
+    const createGate = createDeferred<void>();
+    const importStarted = createDeferred<void>();
+    const harness = createForkHarness(undefined, {
+      createSessionGate: createGate.promise,
+    });
+    const originalCopy = harness.targetDoc.sessionData.snapshots.copyFrom;
+    harness.targetDoc.sessionData.snapshots.copyFrom = vi.fn(async (snapshot, history) => {
+      importStarted.resolve();
+      return await originalCopy(snapshot, history);
+    });
+
+    const forkPromise = harness.service.fork(forkSpec);
+    await importStarted.promise;
+    // History import began while createSession is still blocked on createGate.
+    expect(harness.sessionManager.createSession).toHaveBeenCalledTimes(1);
+    createGate.resolve();
+
+    const result = await forkPromise;
+    expect(result.success).toBe(true);
+    expect(harness.persistPendingChanges.mock.calls.map(([reason]) => reason)).toEqual([
+      'session-fork-prepare',
+      'session-fork-commit',
+    ]);
   });
 
   it('forks an older completed assistant turn through its persisted ACP turn id', async () => {

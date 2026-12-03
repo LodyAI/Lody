@@ -2263,4 +2263,250 @@ describe('SessionExecutionService', () => {
       expect.stringContaining('Cannot switch branches with local changes')
     );
   });
+
+  it('materializes a deferred pendingAcpFork on the first continue turn without history replay', async () => {
+    let priorHistory: SessionHistoryInput[] = [
+      {
+        id: 'turn-origin-user',
+        role: 'user',
+        timestamp: '2026-09-08T05:30:00.000Z',
+        status: 'handled',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'initial question' }],
+      },
+      {
+        id: 'turn-origin-assistant',
+        role: 'assistant',
+        timestamp: '2026-09-08T05:30:10.000Z',
+        finished: true,
+        fileDiff: [],
+        items: [{ type: 'text', text: 'initial answer' }],
+      },
+      {
+        id: 'turn-first-after-fork',
+        role: 'user',
+        timestamp: '2026-09-08T05:31:00.000Z',
+        status: 'pending',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'follow up after fork' }],
+      },
+    ];
+    const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({
+        id: 'session-lazy-fork' as SessionId,
+        repoFullName: 'owner/repo',
+        isArchived: false,
+        cliType: 'builtin' as const,
+        agentType: 'codex' as const,
+        pendingAcpFork: {
+          sourceAcpSessionId: 'acp-source-thread' as ACPSessionId,
+          forkSessionTurnId: 'provider-turn-42',
+        },
+      })),
+      setStatus: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      getHistory: vi.fn(() => priorHistory),
+      updateHistory: vi.fn(
+        async (updater: (prev: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+          priorHistory = updater(priorHistory);
+        }
+      ),
+    });
+    const agentClient = {
+      isCreated: vi.fn(() => true),
+      cancel: vi.fn(async () => {}),
+      prompt: vi.fn(async () => ({})),
+      currentModel: undefined,
+    };
+    const forkedSession = {
+      sessionId: 'session-lazy-fork' as SessionId,
+      acpSessionId: 'acp-forked-thread' as ACPSessionId,
+      agentClient,
+      terminalManager: {} as unknown,
+      getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getHostWorkdir: () => '/tmp',
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      updateGitIdentity: vi.fn(),
+      createAgent: vi.fn(async () => 'acp-forked-thread'),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
+    };
+    const createSession = vi.fn(async () => forkedSession as unknown);
+    const buildAcpPromptBlocks = vi.fn(async () => [
+      { type: 'text' as const, text: 'follow up after fork' },
+    ]);
+    const deps = createBaseDeps({
+      sessionManager: {
+        getSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() => null),
+        createSession,
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager,
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        updateAcpCapabilities: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+      buildAcpPromptBlocks,
+    });
+
+    const service = new SessionExecutionService(deps);
+    await service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-lazy-fork' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: {
+        prompt: 'follow up after fork',
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+      userTurnId: 'turn-first-after-fork',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'session-lazy-fork', resume: true }),
+      expect.objectContaining({
+        forkSessionId: 'acp-source-thread',
+        forkSessionTurnId: 'provider-turn-42',
+      })
+    );
+    expect(buildAcpPromptBlocks).toHaveBeenCalledWith(
+      expect.objectContaining({ replayPromptText: undefined })
+    );
+  });
+
+  it('falls back to history replay when materializing a deferred pendingAcpFork fails', async () => {
+    let priorHistory: SessionHistoryInput[] = [
+      {
+        id: 'turn-origin-user',
+        role: 'user',
+        timestamp: '2026-09-08T05:30:00.000Z',
+        status: 'handled',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'preserve this fork context' }],
+      },
+      {
+        id: 'turn-origin-assistant',
+        role: 'assistant',
+        timestamp: '2026-09-08T05:30:10.000Z',
+        finished: true,
+        fileDiff: [],
+        items: [{ type: 'text', text: 'context answer' }],
+      },
+      {
+        id: 'turn-first-after-fork',
+        role: 'user',
+        timestamp: '2026-09-08T05:31:00.000Z',
+        status: 'pending',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'follow up after fork' }],
+      },
+    ];
+    const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({
+        id: 'session-lazy-fork-fallback' as SessionId,
+        repoFullName: 'owner/repo',
+        isArchived: false,
+        cliType: 'builtin' as const,
+        agentType: 'codex' as const,
+        pendingAcpFork: {
+          sourceAcpSessionId: 'acp-missing-source' as ACPSessionId,
+          forkSessionTurnId: 'provider-turn-42',
+        },
+      })),
+      setStatus: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      getHistory: vi.fn(() => priorHistory),
+      updateHistory: vi.fn(
+        async (updater: (prev: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+          priorHistory = updater(priorHistory);
+        }
+      ),
+    });
+    const agentClient = {
+      isCreated: vi.fn(() => true),
+      cancel: vi.fn(async () => {}),
+      prompt: vi.fn(async () => ({})),
+      currentModel: undefined,
+    };
+    const fallbackSession = {
+      sessionId: 'session-lazy-fork-fallback' as SessionId,
+      acpSessionId: 'acp-fresh-fallback' as ACPSessionId,
+      agentClient,
+      terminalManager: {} as unknown,
+      getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getHostWorkdir: () => '/tmp',
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      updateGitIdentity: vi.fn(),
+      createAgent: vi.fn(async () => 'acp-fresh-fallback'),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
+    };
+    const createSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('[ACP_FORK_FAILED] source thread missing'))
+      .mockResolvedValueOnce(fallbackSession as unknown);
+    const buildAcpPromptBlocks = vi.fn(async () => [
+      { type: 'text' as const, text: 'follow up after fork' },
+    ]);
+    const deps = createBaseDeps({
+      sessionManager: {
+        getSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() => null),
+        createSession,
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager,
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        updateAcpCapabilities: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+      buildAcpPromptBlocks,
+    });
+
+    const service = new SessionExecutionService(deps);
+    await service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-lazy-fork-fallback' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: {
+        prompt: 'follow up after fork',
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+      userTurnId: 'turn-first-after-fork',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    expect(createSession).toHaveBeenCalledTimes(2);
+    expect(buildAcpPromptBlocks).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replayPromptText: expect.stringContaining('preserve this fork context'),
+      })
+    );
+  });
 });

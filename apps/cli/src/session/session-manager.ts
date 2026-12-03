@@ -1819,12 +1819,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
-  private async createSessionInner(
+  private async prepareSessionWorkdir(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal
-  ): Promise<Session> {
+  ): Promise<{ workdir: string | undefined; branchName?: string }> {
     let workdir: string | undefined = config.workdir;
+    let branchName: string | undefined;
     const repoId = config.repoId;
     this.reportStartStage(config, 'workdir');
     const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(config.sessionId!);
@@ -1935,6 +1936,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           credentials
         )
       );
+      branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);
         await sessionDoc.setIsWorktree(true);
@@ -2035,6 +2037,15 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
 
     signal?.throwIfAborted();
+    return { workdir, ...(branchName ? { branchName } : {}) };
+  }
+
+  private async createSessionInner(
+    config: SessionConfig,
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
+  ): Promise<Session> {
+    const { workdir } = await this.prepareSessionWorkdir(config, credentials, signal);
     this.reportStartStage(config, 'sandbox');
     const sandbox = await this.sessionSandboxFactory(config.sessionId!);
     this.logger.debug(`[${config.sessionId}] Session sandbox: ${sandbox.description}`);
@@ -2248,6 +2259,35 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           }),
       }
     );
+  }
+
+  /**
+   * Prepare a forked session's git worktree and setup scripts without spawning
+   * an ACP agent process. Used when the fork defers ACP creation to the first
+   * dispatched turn via `SessionMeta.pendingAcpFork`.
+   */
+  async prepareForkWorktree(
+    config: SessionConfig,
+    signal?: AbortSignal
+  ): Promise<{ workdir: string; branchName?: string }> {
+    signal?.throwIfAborted();
+    const credentials = await this.prepareGitHubRepoSessionConfig(config);
+    try {
+      const prepared = await this.prepareSessionWorkdir(config, credentials, signal);
+      if (!prepared.workdir) {
+        throw new Error(`Worktree preparation did not resolve a workdir for ${config.sessionId}`);
+      }
+      return {
+        workdir: prepared.workdir,
+        ...(prepared.branchName ? { branchName: prepared.branchName } : {}),
+      };
+    } finally {
+      await credentials.release().catch((releaseError: unknown) => {
+        this.logger.error(
+          `[${config.sessionId}] Failed to release credentials after fork worktree prepare: ${formatErrorWithCauses(releaseError)}`
+        );
+      });
+    }
   }
 
   async cleanupForkWorktree(config: SessionConfig): Promise<void> {

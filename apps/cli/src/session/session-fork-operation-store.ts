@@ -87,6 +87,14 @@ const SessionForkOperationMarkerSchema = z
      * Absent on markers whose saga never reached the commit block.
      */
     branchName: z.string().min(1).optional(),
+    /** Deferred ACP fork origin when the worktree fork skips eager ACP spawn. */
+    pendingAcpFork: z
+      .object({
+        sourceAcpSessionId: z.string().min(1),
+        forkSessionTurnId: z.string().min(1),
+      })
+      .strict()
+      .optional(),
     cleanup: SessionForkOperationCleanupSchema,
   })
   .strict();

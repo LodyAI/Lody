@@ -193,6 +193,7 @@ import {
   findLastHistoryEntry,
   isActivationAwaitingHistory,
   resolveDispatchAcpSessionId,
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
 } from './session-dispatch-logic';
 import { buildPrompt } from './session-execution-helpers';
@@ -7431,6 +7432,7 @@ export class SessionExecutionService {
       const requestedResumeSessionId = acpSessionConfig.resume;
       const storedResumeSessionId = resolveResumableAcpSessionId(meta);
       const resumeSessionId = requestedResumeSessionId ?? storedResumeSessionId;
+      const pendingAcpFork = resumeSessionId ? undefined : resolvePendingAcpFork(meta);
       if (
         requiredNativeSessionId &&
         (storedResumeSessionId !== requiredNativeSessionId ||
@@ -7441,7 +7443,9 @@ export class SessionExecutionService {
         ? 'request'
         : storedResumeSessionId
           ? 'meta'
-          : 'none';
+          : pendingAcpFork
+            ? 'pending-fork'
+            : 'none';
 
       self.deps.logger.debug(
         `[${sessionId}] Session not found in memory; restoring (project=${
@@ -7450,7 +7454,7 @@ export class SessionExecutionService {
             : project?.kind === 'local'
               ? `local:${project.localProjectId}`
               : 'none'
-        } resume=${resumeSessionId ? 'yes' : 'no'} resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? 'none'})`
+        } resume=${resumeSessionId ? 'yes' : 'no'} pendingFork=${pendingAcpFork ? 'yes' : 'no'} resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? pendingAcpFork?.sourceAcpSessionId ?? 'none'})`
       );
 
       self.deps.setSessionActivePresencePhase(sessionId, 'resuming');
@@ -7459,7 +7463,7 @@ export class SessionExecutionService {
       );
       self.captureStatusChanged(sessionId, 'initializing', 'resuming', 'session_restore');
       self.deps.logger.debug(
-        `[${sessionId}] Resuming status published; preparing session restore (resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? 'none'})`
+        `[${sessionId}] Resuming status published; preparing session restore (resumeSource=${resumeSource} resumeSessionId=${resumeSessionId ?? pendingAcpFork?.sourceAcpSessionId ?? 'none'})`
       );
       // Resuming an ACP process must not resolve or switch branches in a
       // local project. That is true both for the registered project directory
@@ -7522,11 +7526,11 @@ export class SessionExecutionService {
         restoreConfig.authorizeExecutionInputs = self.encryptedInputGuard(allowed);
       }
       const restoreAttempt = Effect.gen(function* () {
-        if (resumeSessionId) {
+        if (resumeSessionId || pendingAcpFork) {
           yield* acpReplaySuppression.acquire;
         }
         self.deps.logger.debug(
-          `[${sessionId}] Session restore createSession started (resumeSessionId=${resumeSessionId ?? 'none'})`
+          `[${sessionId}] Session restore createSession started (resumeSessionId=${resumeSessionId ?? 'none'} forkSessionId=${pendingAcpFork?.sourceAcpSessionId ?? 'none'} forkSessionTurnId=${pendingAcpFork?.forkSessionTurnId ?? 'none'})`
         );
         const restoredSession = yield* self.startWithTransientRetry({
           sessionId,
@@ -7536,10 +7540,18 @@ export class SessionExecutionService {
           start: () =>
             ctx.trackPendingSession(
               () =>
-                self.deps.sessionManager.createSession(restoreConfig, {
-                  resumeSessionId,
-                  requireExactResume: !!requiredNativeSessionId,
-                }),
+                self.deps.sessionManager.createSession(
+                  restoreConfig,
+                  pendingAcpFork
+                    ? {
+                        forkSessionId: pendingAcpFork.sourceAcpSessionId,
+                        forkSessionTurnId: pendingAcpFork.forkSessionTurnId,
+                      }
+                    : {
+                        resumeSessionId,
+                        requireExactResume: !!requiredNativeSessionId,
+                      }
+                ),
               { terminateOnCancel: true }
             ),
         });
@@ -7555,6 +7567,10 @@ export class SessionExecutionService {
         if (requested) {
           self.deps.logger.debug(
             `[${sessionId}] Session restore result (requestedAcpSessionId=${requested} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === requested ? 'yes' : 'no'})`
+          );
+        } else if (pendingAcpFork) {
+          self.deps.logger.debug(
+            `[${sessionId}] Deferred ACP fork materialized (sourceAcpSessionId=${pendingAcpFork.sourceAcpSessionId} forkSessionTurnId=${pendingAcpFork.forkSessionTurnId} actualAcpSessionId=${actual ?? 'null'})`
           );
         } else {
           self.deps.logger.debug(
@@ -7593,6 +7609,10 @@ export class SessionExecutionService {
             const isAcpResumeError =
               lowerMessage.includes('acp_resume_unsupported') ||
               lowerMessage.includes('acp_resume_failed');
+            const isAcpForkError =
+              lowerMessage.includes('acp_fork_unsupported') ||
+              lowerMessage.includes('acp_fork_at_turn_unsupported') ||
+              lowerMessage.includes('acp_fork_failed');
             // An expired credential is recoverable and session-scoped: the
             // agent's transcript is still on disk and `loadSession` works
             // again once the user signs back in. The fallback below would
@@ -7604,9 +7624,12 @@ export class SessionExecutionService {
               error instanceof AcpAuthenticationRequiredError ||
               isAuthenticationRequiredACPError(error);
 
-            if (isAcpResumeError && resumeSessionId && !needsAuthentication) {
+            if (
+              ((isAcpResumeError && resumeSessionId) || (isAcpForkError && pendingAcpFork)) &&
+              !needsAuthentication
+            ) {
               self.deps.logger.debug(
-                `[${sessionId}] ACP resume failed, attempting fallback with chat history replay`
+                `[${sessionId}] ACP ${pendingAcpFork ? 'deferred fork' : 'resume'} failed, attempting fallback with chat history replay`
               );
               yield* acpReplaySuppression.release;
 

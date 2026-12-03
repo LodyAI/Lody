@@ -5,6 +5,7 @@ import {
   isWorktreeSessionMeta,
 } from '../src/project';
 import {
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
   resolveSessionAcpTargetId,
 } from '../src/session-acp-identity';
@@ -34,6 +35,22 @@ describe('imported ACP session identity', () => {
     expect(resolveSessionAcpTargetId(continued)).toBe('owned-runtime');
     expect(resolveResumableAcpSessionId(continued)).toBe('owned-runtime');
     expect(resolveSessionAcpTargetId(undefined)).toBeUndefined();
+  });
+  it('exposes a deferred ACP fork origin until an owned acpSessionId supersedes it', () => {
+    const deferred = {
+      pendingAcpFork: { sourceAcpSessionId: source, forkSessionTurnId: 'turn-1' },
+    } as SessionMeta;
+    expect(resolvePendingAcpFork(deferred)).toEqual({
+      sourceAcpSessionId: source,
+      forkSessionTurnId: 'turn-1',
+    });
+    expect(resolveResumableAcpSessionId(deferred)).toBeUndefined();
+    expect(resolveSessionAcpTargetId(deferred)).toBe(source);
+
+    const materialized = { ...deferred, acpSessionId: 'acp-child' } as SessionMeta;
+    expect(resolvePendingAcpFork(materialized)).toBeUndefined();
+    expect(resolveResumableAcpSessionId(materialized)).toBe('acp-child');
+    expect(resolveSessionAcpTargetId(materialized)).toBe('acp-child');
   });
   it('separates account catalogs without changing legacy transcript/import identifiers', () => {
     const family = { cliType: 'builtin', agentType: 'codex' } as const;
