@@ -10,10 +10,13 @@ import type {
 } from '@lody/shared';
 import { buildCoordinatorObservabilitySnapshot } from '../src/components/project-mode/coordinator-observability-model';
 import {
+  advanceBotUnreadTracker,
   buildProjectBoard,
   countBotNeedsYouTasks,
+  EMPTY_BOT_UNREAD_TRACKER,
   findWorkspaceBotSession,
   hasMultiplePullRequestRepos,
+  resolveBotSidebarBadgeCount,
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
   summarizeProjectBoardPullRequests,
@@ -835,5 +838,77 @@ describe('project board', () => {
     });
     expect(disconnectedSnapshot.diagnosticsConnected).toBe(false);
     expect(disconnectedSnapshot.cursorAudits.every((c) => c.status === 'unknown')).toBe(true);
+  });
+
+  it('tracks Bot unread message counts across arrivals, clears on read, and combines with needs-you tasks', () => {
+    const readBot = session('bot-1', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 100,
+      lastReadAt: 100,
+    });
+
+    let tracker = advanceBotUnreadTracker(EMPTY_BOT_UNREAD_TRACKER, readBot);
+    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 100, unreadCount: 0 });
+    expect(resolveBotSidebarBadgeCount({ session: readBot, tracker, needsYouCount: 0 })).toBe(0);
+    expect(resolveBotSidebarBadgeCount({ session: readBot, tracker, needsYouCount: 2 })).toBe(2);
+
+    const unreadOne = session('bot-1', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 200,
+      lastReadAt: 100,
+    });
+    expect(resolveBotSidebarBadgeCount({ session: unreadOne, tracker, needsYouCount: 0 })).toBe(1);
+    tracker = advanceBotUnreadTracker(tracker, unreadOne);
+    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 200, unreadCount: 1 });
+    expect(advanceBotUnreadTracker(tracker, unreadOne)).toBe(tracker);
+
+    const unreadTwo = session('bot-1', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 300,
+      lastReadAt: 100,
+    });
+    tracker = advanceBotUnreadTracker(tracker, unreadTwo);
+    expect(tracker.unreadCount).toBe(2);
+    expect(resolveBotSidebarBadgeCount({ session: unreadTwo, tracker, needsYouCount: 0 })).toBe(2);
+    expect(resolveBotSidebarBadgeCount({ session: unreadTwo, tracker, needsYouCount: 5 })).toBe(5);
+
+    const unreadThree = session('bot-1', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 400,
+      lastReadAt: 100,
+    });
+    tracker = advanceBotUnreadTracker(tracker, unreadThree);
+    expect(tracker.unreadCount).toBe(3);
+    expect(resolveBotSidebarBadgeCount({ session: unreadThree, tracker, needsYouCount: 1 })).toBe(
+      3
+    );
+
+    const caughtUp = session('bot-1', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 400,
+      lastReadAt: 400,
+    });
+    expect(resolveBotSidebarBadgeCount({ session: caughtUp, tracker, needsYouCount: 0 })).toBe(0);
+    tracker = advanceBotUnreadTracker(tracker, caughtUp);
+    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 400, unreadCount: 0 });
+    expect(advanceBotUnreadTracker(tracker, caughtUp)).toBe(tracker);
+
+    const replacementUnread = session('bot-2', {
+      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
+      project: undefined,
+      lastMessageAt: 500,
+      lastReadAt: undefined,
+    });
+    tracker = advanceBotUnreadTracker(tracker, replacementUnread);
+    expect(tracker).toEqual({ sessionId: 'bot-2', lastSeenMessageAt: 500, unreadCount: 1 });
+    expect(
+      resolveBotSidebarBadgeCount({ session: replacementUnread, tracker, needsYouCount: 0 })
+    ).toBe(1);
+    expect(advanceBotUnreadTracker(tracker, null)).toBe(EMPTY_BOT_UNREAD_TRACKER);
   });
 });

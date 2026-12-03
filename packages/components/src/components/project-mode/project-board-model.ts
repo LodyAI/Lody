@@ -16,6 +16,10 @@ import {
   type SessionStatus,
 } from '@lody/shared';
 import type { SessionSendState } from '@/lib/session-send-status';
+import {
+  getEffectiveSessionLastMessageAt,
+  sessionHasUnreadMessages,
+} from '@/lib/session-read-receipt';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 
@@ -120,6 +124,93 @@ export function countBotNeedsYouTasks(options: {
     }
   }
   return count;
+}
+
+export type BotUnreadTrackerState = {
+  readonly sessionId: string | null;
+  readonly lastSeenMessageAt: number | null;
+  readonly unreadCount: number;
+};
+
+export const EMPTY_BOT_UNREAD_TRACKER: BotUnreadTrackerState = {
+  sessionId: null,
+  lastSeenMessageAt: null,
+  unreadCount: 0,
+};
+
+type BotUnreadSessionInput = Pick<
+  SessionMeta,
+  'id' | 'lastMessageAt' | 'lastReadAt' | 'snoozedUntil' | 'isTabClosed' | 'isArchived'
+>;
+
+/**
+ * Tracks how many new Bot messages have arrived since the Bot conversation was
+ * last read, clearing back to 0 as soon as `lastReadAt` catches up.
+ */
+export function advanceBotUnreadTracker(
+  prev: BotUnreadTrackerState,
+  session: BotUnreadSessionInput | null | undefined,
+  nowMs?: number
+): BotUnreadTrackerState {
+  if (!session) return EMPTY_BOT_UNREAD_TRACKER;
+  const effectiveMessageAt = getEffectiveSessionLastMessageAt(session, nowMs);
+  if (!sessionHasUnreadMessages(session, nowMs)) {
+    if (
+      prev.sessionId === session.id &&
+      prev.unreadCount === 0 &&
+      prev.lastSeenMessageAt === effectiveMessageAt
+    ) {
+      return prev;
+    }
+    return {
+      sessionId: session.id,
+      lastSeenMessageAt: effectiveMessageAt,
+      unreadCount: 0,
+    };
+  }
+  if (prev.sessionId !== session.id) {
+    return {
+      sessionId: session.id,
+      lastSeenMessageAt: effectiveMessageAt,
+      unreadCount: 1,
+    };
+  }
+  if (
+    effectiveMessageAt !== null &&
+    (prev.lastSeenMessageAt === null || effectiveMessageAt > prev.lastSeenMessageAt)
+  ) {
+    return {
+      sessionId: session.id,
+      lastSeenMessageAt: effectiveMessageAt,
+      unreadCount: prev.unreadCount + 1,
+    };
+  }
+  if (prev.unreadCount === 0) {
+    return {
+      sessionId: session.id,
+      lastSeenMessageAt: effectiveMessageAt,
+      unreadCount: 1,
+    };
+  }
+  return prev;
+}
+
+/**
+ * Resolves the sidebar unread/attention badge count for the Bot row immediately
+ * on the current render (no 1-frame delay when unread state toggles).
+ */
+export function resolveBotSidebarBadgeCount(options: {
+  session: BotUnreadSessionInput | null | undefined;
+  tracker: BotUnreadTrackerState;
+  needsYouCount: number;
+  nowMs?: number;
+}): number {
+  const { session, tracker, needsYouCount, nowMs } = options;
+  if (!session) return Math.max(0, needsYouCount);
+  const unread = sessionHasUnreadMessages(session, nowMs)
+    ? Math.max(1, tracker.sessionId === session.id ? tracker.unreadCount : 1)
+    : 0;
+  return Math.max(unread, needsYouCount);
 }
 
 const createdTime = (session: SessionMeta): number => Date.parse(session.createdAt) || 0;

@@ -408,8 +408,12 @@ import {
 } from '@/atoms';
 import { docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import {
+  advanceBotUnreadTracker,
   countBotNeedsYouTasks,
+  EMPTY_BOT_UNREAD_TRACKER,
   findWorkspaceBotSession,
+  resolveBotSidebarBadgeCount,
+  type BotUnreadTrackerState,
 } from '@/components/project-mode/project-board-model';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
@@ -3827,6 +3831,11 @@ export function LoroAppSidebar({
     () => (workspaceBotSession ? readSessionBotProfile(workspaceBotSession) : null),
     [workspaceBotSession]
   );
+  const [botUnreadTracker, setBotUnreadTracker] =
+    useState<BotUnreadTrackerState>(EMPTY_BOT_UNREAD_TRACKER);
+  useEffect(() => {
+    setBotUnreadTracker((prev) => advanceBotUnreadTracker(prev, workspaceBotSession));
+  }, [workspaceBotSession]);
   const botNeedsYouBadge = useMemo(
     () =>
       botModeEnabled
@@ -3848,6 +3857,17 @@ export function LoroAppSidebar({
       sendStates,
       workspaceBotSession?.id,
     ]
+  );
+  const botBadgeCount = useMemo(
+    () =>
+      botModeEnabled
+        ? resolveBotSidebarBadgeCount({
+            session: workspaceBotSession,
+            tracker: botUnreadTracker,
+            needsYouCount: botNeedsYouBadge,
+          })
+        : 0,
+    [botModeEnabled, botNeedsYouBadge, botUnreadTracker, workspaceBotSession]
   );
   const handleBotClicked = useCallback(() => {
     if (!workspaceSlug) return;
@@ -4972,7 +4992,7 @@ export function LoroAppSidebar({
         // header inset so the sidebar's first row aligns with the top bar.
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
         activeNav={activeNav}
-        botBadge={botNeedsYouBadge}
+        botBadge={botBadgeCount}
         botName={workspaceBotProfile?.name ?? null}
         botAvatarUrl={workspaceBotProfile?.avatarUrl ?? null}
         hasBot={Boolean(workspaceBotSession)}

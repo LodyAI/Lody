@@ -278,6 +278,25 @@ const shellStyles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
+  /** Right-aligned circular unread badge on navigation rows (e.g. Bot). */
+  navUnreadBadge: {
+    marginLeft: 'auto',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: '18px',
+    height: '18px',
+    paddingInline: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+    fontSize: '11px',
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
+  },
   /** The sidebar's own plane. */
   shell: {
     position: 'relative',
@@ -1265,12 +1284,7 @@ function NavButton({
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
         {badge !== undefined && badge > 0 ? (
-          <span
-            className={cn(
-              SIDEBAR_CAPTION_TEXT_CLASS,
-              stylex.props(shellStyles.switcherMeta).className
-            )}
-          >
+          <span data-nav-unread-badge="" {...stylex.props(shellStyles.navUnreadBadge)}>
             {badge > 99 ? '99+' : badge}
           </span>
         ) : null}
