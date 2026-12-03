@@ -1278,4 +1278,110 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       status: 'completed',
     });
   });
+
+  it('unblocks an in-flight V2 turn, marks active V2 subagents disconnected, and disconnects transport on unexpected process exit', async () => {
+    const { clientStream, agentStream } = createDuplexStreams();
+    const notifications: AcpSessionNotification[] = [];
+    let markSubagentActive = () => {};
+    const subagentActiveReady = new Promise<void>((resolve) => {
+      markSubagentActive = resolve;
+    });
+    let markSubagentDisconnected = () => {};
+    const subagentDisconnectedReady = new Promise<void>((resolve) => {
+      markSubagentDisconnected = resolve;
+    });
+
+    const crashAgent = v2
+      .agent({ name: 'v2-crash-peer', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-crash-peer', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-crash-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ client: peerClient }) => {
+        // Announce an active V2 subagent, then never send state_update(idle) (simulating sudden crash).
+        void peerClient.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-crash-sess',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'v2-crash-child',
+            title: 'Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        return { messageId: 'msg-crash-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const agentConn = crashAgent.connect(agentStream);
+
+    const client = new AgentClient({
+      sessionId: 'lody-crash-test' as SessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: (n) => {
+        notifications.push(n);
+        if (n.update.sessionUpdate === 'subagent_event' && n.update.event.type === 'snapshot') {
+          if (n.update.event.snapshot.state === 'running') {
+            markSubagentActive();
+          }
+          if (n.update.event.snapshot.reason?.code === 'disconnected') {
+            markSubagentDisconnected();
+          }
+        }
+      },
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+
+    try {
+      await client.startSession(clientStream, '/tmp');
+      expect(client.isCreated()).toBe(true);
+
+      let markInserted = () => {};
+      const insertedReady = new Promise<void>((resolve) => {
+        markInserted = resolve;
+      });
+      const promptPromise = client.prompt(
+        'v2-crash-sess' as ACPSessionId,
+        [{ type: 'text', text: 'run' }],
+        {
+          onSubmissionOutcome: (outcome) => {
+            if (outcome.status === 'inserted') markInserted();
+          },
+        }
+      );
+
+      await Promise.all([insertedReady, subagentActiveReady]);
+      // Simulate unexpected OS child death while stream stdout is still held open by a grandchild.
+      client.handleUnexpectedProcessExit(null, 'SIGKILL');
+
+      await expect(promptPromise).rejects.toThrow(
+        /ACP connection closed: agent process terminated by signal SIGKILL/
+      );
+      expect(client.isCreated()).toBe(false);
+
+      await subagentDisconnectedReady;
+      expect(notifications).toContainEqual(
+        expect.objectContaining({
+          sessionId: 'v2-crash-sess',
+          update: expect.objectContaining({
+            sessionUpdate: 'subagent_event',
+            event: expect.objectContaining({
+              runId: 'v2-crash-child',
+              type: 'snapshot',
+              snapshot: expect.objectContaining({
+                state: 'unknown',
+                outputIncomplete: true,
+                reason: { code: 'disconnected' },
+              }),
+            }),
+          }),
+        })
+      );
+      await client.shutdownRuntime();
+    } finally {
+      agentConn.close();
+    }
+  });
 });
