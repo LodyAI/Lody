@@ -14,8 +14,9 @@ import {
   clearMigrationMarkers,
   connectNativeRepo,
   readLegacyBacklogProgress,
+  nativeRemoteReady,
+  pullNativeRooms,
   settleLegacyBacklogItem,
-  syncNativeColdRooms,
 } from '../src/node/native-repo';
 import { LoroDoc, LoroMap } from 'loro-crdt';
 import {
@@ -41,7 +42,12 @@ import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websock
 import { LoroRepo, type JsonObject } from 'loro-repo';
 import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createHistoryWriter } from '../src/history-writer';
-import { legacyConfirmedVersions, replayLegacyBacklog } from '../src/native-legacy-backlog';
+import {
+  legacyConfirmedVersions,
+  replayLegacyBacklog,
+  replayLegacyBacklogUntilDone,
+  type LegacyBacklogReplay,
+} from '../src/native-legacy-backlog';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
 import { createRemoteHistoryCommands } from '../src/session-data/remote-document';
 import { commitFlockPayloads } from '../src/node/native-flock-docs';
@@ -757,11 +763,33 @@ describe("a desktop's legacy backlog on the native engine", () => {
         },
         sessionVersion: async (docId) => {
           await createDocRoom(d.client, ws, docId);
-          await syncNativeColdRooms(d.client, ws, [room(docId)]);
-          return (await d.client.inspectDocCausal(ws, room(docId)).catch(() => ({ version: {} })))
-            .version;
+          const pulled = await pullNativeRooms(d.client, ws, [room(docId)]);
+          return { pulled, version: (await d.client.inspectDocCausal(ws, room(docId))).version };
         },
       },
+    });
+  };
+
+  /** The window's loop: rounds until nothing waits, woken when the remote replicates. */
+  const replayUntilDone = (
+    d: Device,
+    replica: Awaited<ReturnType<typeof legacyReplica>>,
+    rounds: LegacyBacklogReplay[] = []
+  ) => {
+    const controller = new AbortController();
+    cleanups.push(async () => controller.abort());
+    return replayLegacyBacklogUntilDone({
+      round: () => replay(d, replica),
+      waitForRemote: async (timeoutMs) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!(await nativeRemoteReady(d.client, ws)) && Date.now() < deadline)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        return nativeRemoteReady(d.client, ws);
+      },
+      signal: controller.signal,
+      onRound: (each) => rounds.push(each),
+      firstDelayMs: 50,
+      maxDelayMs: 500,
     });
   };
 
@@ -789,23 +817,50 @@ describe("a desktop's legacy backlog on the native engine", () => {
       replayer.network.online = false;
       const wr = await replayer.attach();
       cleanups.push(async () => wr.close());
-      const first = await replay(replayer, replica);
-      expect(first.deferred).toEqual([`session:${docId}`]);
+      const rounds: LegacyBacklogReplay[] = [];
+      const done = replayUntilDone(replayer, replica, rounds);
+      await vi.waitFor(() => expect(rounds[0]?.deferred).toEqual([`session:${docId}`]));
       expect(
         (await createNativeRemoteHistoryPort(replayer.client, ws, docId).readPath(['history'])) ??
           []
       ).toEqual([]);
 
-      // Online: the next start replays it after that history.
       replayer.network.online = true;
-      await wr.refresh();
-      const second = await replay(replayer, replica);
-      expect(second.deferred).toEqual([]);
+      replayer.retries.shift()!.retry();
+      expect((await done)?.deferred).toEqual([]);
       await uploaded(replayer);
       expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
     },
     90_000
   );
+
+  it('a Session with history on the remote but no confirmed record in the replica is never replayed twice', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const replayer = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-unrecorded';
+    await serverSession(writer, docId, [turn('t1'), turn('t2')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    replica.cursors.delete(docId);
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t3'));
+      await repo.persistDocNow(docId, doc);
+    });
+    replayer.network.online = false;
+    const wr = await replayer.attach();
+    cleanups.push(async () => wr.close());
+    const rounds: LegacyBacklogReplay[] = [];
+    const done = replayUntilDone(replayer, replica, rounds);
+    await vi.waitFor(() => expect(rounds[0]?.deferred).toEqual([`session:${docId}`]));
+    replayer.network.online = true;
+    replayer.retries.shift()!.retry();
+    expect((await done)?.deferred).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
+  }, 90_000);
 
   it("adds a desktop's permission answer to a turn without undoing what the machine wrote since", async () => {
     const baseUrl = await streamsServer();

@@ -612,17 +612,23 @@ A desktop window replays its own legacy replica's backlog through main
 and an encrypted desktop has no local plane to the daemon. `replayLegacyBacklog`
 cuts each room the same way and sends what is unconfirmed as the window's
 ordinary writes: Meta rows as metadata commands, named Flocks and Schedule or
-Preview comment documents as their usual commits. A Session waits until the
-engine's version (`sessionVersion`, after a pull) covers what the legacy remote
-confirmed, so a turn never lands ahead of the history it followed; then new
+Preview comment documents as their usual commits. Every Session waits for a
+completed pull (`sessionVersion` reports it; a stream the remote does not hold
+completes empty), and one the legacy remote confirmed also until the engine's
+version covers that, so a turn never lands ahead of, or repeats, the history it
+followed; then new
 turns, new permission answers on existing turns (`respondPermission`, never a
 whole-turn replacement), receipts, and queued inputs that have not become turns
 are sent as checked patches. Other changes to existing turns are left as they
 are and counted. Main applies its Session write rules and
 `authorizeSessionPatch`, and queues under the desktop writer.
 
-Each item is replayed, refused for good (recorded, never retried) or deferred to
-the next start (offline, the engine behind). Settled items are kept per renderer
+Each item is replayed, refused for good, or deferred. Only a recognized refusal
+is final (`isPermanentReplayRefusal`: main's Session or patch rules, an invalid
+write, a refused metadata command, a deleted Session); anything else is retried.
+While items are deferred and the window is open, `replayLegacyBacklogUntilDone`
+runs again as soon as the content remote replicates (`waitForContentRemote`), or
+after a backoff bounded at five minutes. Settled items are kept per renderer
 source in the migrations room (`readLegacyBacklogProgress`), so a write-back
 resets them with every other marker and a later enable replays what the replica
 holds then. Main lets one window of a replica replay at a time. Limits: the Meta

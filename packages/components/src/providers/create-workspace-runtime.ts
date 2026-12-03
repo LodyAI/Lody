@@ -750,6 +750,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // Writes the encrypted legacy replica never uploaded reach the engine as this
   // window's ordinary writes; startup never waits for it.
   const legacyBucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
+  const legacyBacklogReplay = new AbortController();
   if (nativeMeta && legacyBucketId)
     void replayRendererLegacyBacklog({
       workspaceId: deps.workspaceId,
@@ -761,12 +762,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
-    }).then(
-      (replay) => {
-        if (
-          replay &&
-          (replay.refused.length || replay.deferred.length || replay.unrecognized.length)
-        )
+      signal: legacyBacklogReplay.signal,
+      onRound: (replay) => {
+        if (replay.refused.length || replay.deferred.length || replay.unrecognized.length)
           console.warn('[native-meta] legacy backlog replay incomplete', {
             workspaceId: deps.workspaceId,
             written: replay.written,
@@ -775,13 +773,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             unrecognized: replay.unrecognized.length,
           });
       },
-      (error: unknown) => {
-        console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
-          workspaceId: deps.workspaceId,
-          error: String((error as Error | undefined)?.message ?? error),
-        });
-      }
-    );
+    }).catch((error: unknown) => {
+      console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
+        workspaceId: deps.workspaceId,
+        error: String((error as Error | undefined)?.message ?? error),
+      });
+    });
 
   const transportReady = createDeferred<void>();
   // Runtime dispose intentionally rejects this deferred; swallow that expected rejection.
@@ -6723,6 +6720,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const dispose = () => {
+    legacyBacklogReplay.abort();
     if (disposeAttempt) return disposeAttempt;
     // loro-repo marks itself destroyed before closing its children. A failed
     // terminal destroy has no retry/drain receipt; its later no-op is not proof.

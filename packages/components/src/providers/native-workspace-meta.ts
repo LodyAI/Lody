@@ -23,7 +23,12 @@ import {
   ownedLegacyFlockDocIds,
 } from '@lody/shared/native-workspace-meta-ipc';
 import { registersToBundle } from '@lody/shared/native-flock-bundle';
-import { legacyConfirmedVersions, replayLegacyBacklog } from '@lody/shared/native-legacy-backlog';
+import {
+  legacyConfirmedVersions,
+  replayLegacyBacklog,
+  replayLegacyBacklogUntilDone,
+  type LegacyBacklogReplay,
+} from '@lody/shared/native-legacy-backlog';
 import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
   RemoteWriteConflictError,
@@ -322,7 +327,8 @@ export function createRendererRemoteSessionPort(
  * rules and signed by the desktop's writer, so other devices receive it once the
  * engine uploads. Main never imports the replica itself. Progress lives in the
  * engine's migrations room, so a write-back resets it; one window replays a
- * replica at a time. Items not possible yet stay for the next start.
+ * replica at a time. While items are deferred and the window is open, it runs
+ * again once the content remote replicates, or after a bounded backoff.
  */
 export async function replayRendererLegacyBacklog(input: {
   workspaceId: string;
@@ -332,42 +338,52 @@ export async function replayRendererLegacyBacklog(input: {
   storage: StorageAdapter;
   docCursors: Parameters<typeof legacyConfirmedVersions>[0]['docCursors'];
   meta: IncrementalExternalMetadataAdapter<JsonObject>;
+  signal: AbortSignal;
+  onRound?: (replay: LegacyBacklogReplay) => void;
 }) {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
-  const { workspaceId, storage } = input;
+  const { workspaceId, storage, signal } = input;
   const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
-  const settled = await api.beginLegacyBacklog({ workspaceId, source });
-  if (!settled) return undefined;
-  try {
-    return await replayLegacyBacklog({
-      storage,
-      confirmed: legacyConfirmedVersions({
-        workspaceId,
-        bucketId: input.bucketId,
+  const once = async () => {
+    const settled = await api.beginLegacyBacklog({ workspaceId, source });
+    if (!settled) return undefined;
+    try {
+      return await replayLegacyBacklog({
         storage,
-        docCursors: input.docCursors,
-        docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
-        gatewayOrigins: input.gatewayOrigins,
-      }),
-      progress: {
-        settled: new Set(settled),
-        settle: (key, outcome) => api.settleLegacyBacklog({ workspaceId, source, key, outcome }),
-      },
-      ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
-      isSessionDoc: isNativeSessionDocId,
-      isReplicaDoc: isNativeReplicaDocId,
-      ports: {
-        commitMeta: (command) => input.meta.commit(command),
-        commitFlock: (flockDocId, bundle) =>
-          api.commitFlockDoc({ workspaceId, flockDocId, payloads: [bundle] }),
-        commitReplicaDoc: (docId, update) =>
-          api.commitDoc({ workspaceId, docId, updates: [update] }),
-        sessionPort: (docId) => createRendererRemoteSessionPort(workspaceId, docId),
-        sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
-      },
-    });
-  } finally {
-    await api.endLegacyBacklog({ workspaceId, source }).catch(() => {});
-  }
+        confirmed: legacyConfirmedVersions({
+          workspaceId,
+          bucketId: input.bucketId,
+          storage,
+          docCursors: input.docCursors,
+          docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
+          gatewayOrigins: input.gatewayOrigins,
+        }),
+        progress: {
+          settled: new Set(settled),
+          settle: (key, outcome) => api.settleLegacyBacklog({ workspaceId, source, key, outcome }),
+        },
+        ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
+        isSessionDoc: isNativeSessionDocId,
+        isReplicaDoc: isNativeReplicaDocId,
+        ports: {
+          commitMeta: (command) => input.meta.commit(command),
+          commitFlock: (flockDocId, bundle) =>
+            api.commitFlockDoc({ workspaceId, flockDocId, payloads: [bundle] }),
+          commitReplicaDoc: (docId, update) =>
+            api.commitDoc({ workspaceId, docId, updates: [update] }),
+          sessionPort: (docId) => createRendererRemoteSessionPort(workspaceId, docId),
+          sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
+        },
+      });
+    } finally {
+      await api.endLegacyBacklog({ workspaceId, source }).catch(() => {});
+    }
+  };
+  return replayLegacyBacklogUntilDone({
+    round: once,
+    waitForRemote: (timeoutMs) => api.waitForContentRemote({ workspaceId, timeoutMs }),
+    signal,
+    ...(input.onRound ? { onRound: input.onRound } : {}),
+  });
 }
