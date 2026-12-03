@@ -100,8 +100,17 @@
   /* Shared content rail — matches `.site-nav__inner` left/right edges. */
   --site-content-max: 1200px;
   --site-content-width: min(var(--site-content-max), 92vw);
+  /* Latin system faces come first, so Latin text keeps SF, Segoe UI or Roboto.
+     CJK text has no glyphs in them and falls to the platform's best CJK face,
+     listed before the generic families that would otherwise pick a low-quality
+     fallback font. `:lang()` blocks below swap in regional forms; no web font
+     is loaded. */
+  --lody-docs-font-cjk:
+    'PingFang SC', 'HarmonyOS Sans SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    'Source Han Sans SC', 'Noto Sans CJK SC', 'Noto Sans SC';
   --lody-docs-font-sans:
-    Manrope, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    Manrope, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, var(--lody-docs-font-cjk),
+    ui-sans-serif, system-ui, sans-serif;
   --lody-docs-font-heading: Sora, var(--lody-docs-font-sans);
   --lody-docs-font-mono:
     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
@@ -180,6 +189,23 @@
   --z-command-palette: 85;
   --z-tooltip: 90;
   --z-toast: 100;
+}
+
+:root:lang(zh-Hant) {
+  --lody-docs-font-cjk:
+    'PingFang TC', 'Microsoft JhengHei UI', 'Microsoft JhengHei', 'Source Han Sans TC',
+    'Noto Sans CJK TC', 'Noto Sans TC';
+}
+
+:root:lang(ja) {
+  --lody-docs-font-cjk:
+    'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', Meiryo, 'Source Han Sans JP',
+    'Noto Sans CJK JP', 'Noto Sans JP';
+}
+
+:root:lang(ko) {
+  --lody-docs-font-cjk:
+    'Apple SD Gothic Neo', 'Malgun Gothic', 'Source Han Sans KR', 'Noto Sans CJK KR', 'Noto Sans KR';
 }
 
 /* ---- Embedded product preview theme ---------------------------------------

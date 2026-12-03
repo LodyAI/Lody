@@ -18,8 +18,8 @@ type Node = {
 };
 
 const RENDER_OPTIONS = {
-  fontFamily:
-    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif',
+  // Fallback only: the figure sets `--pele-font` to the docs font stack.
+  fontFamily: 'ui-sans-serif, system-ui, sans-serif',
   responsive: false,
   links: false,
   images: false,

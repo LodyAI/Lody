@@ -7,6 +7,7 @@ import type { CSSProperties } from 'react';
    same way the app's chat renderer maps them to its palette. */
 
 const PELE_THEME = {
+  '--pele-font': 'var(--lody-docs-font-sans)',
   '--pele-bg': 'var(--color-fd-card)',
   '--pele-fg': 'var(--color-fd-foreground)',
   '--pele-muted': 'var(--color-fd-muted-foreground)',
