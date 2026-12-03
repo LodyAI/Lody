@@ -477,6 +477,10 @@ type TurnRuntimeState = {
   activePromptRun?: PromptHandoffRun;
   /** Serialized ancillary finalization for yielded logical turns. */
   yieldedFinalization: Promise<void>;
+  /** Serialized history projection chain for this turn's Inbox completion batch. */
+  inboxBatchHistory?: Promise<void>;
+  /** Cancels deferred RPC batch projection if release times out or fails before freeing the slot. */
+  inboxBatchHistoryAbort?: AbortController;
   afterRelease: Array<() => Promise<unknown>>;
   workspaceFinalizationDeadlineMs?: number;
   pendingSession?: Promise<ISession>;
@@ -5624,61 +5628,115 @@ export class SessionExecutionService {
               }
 
               if (inboxBatch && !runtime.promptStarted) {
+                const batch = inboxBatch;
                 const members = yield* self.tryPromise(() => runtime.inboxOwner!.members());
-                const historyMembers = batchHistoryMembers(inboxBatch, members);
-                const backend = yield* self.tryPromise(() => createSessionBackend(sessionDoc));
-                for (const member of historyMembers) {
-                  const progressId = `operation-progress:${inboxBatch.sessionId}:${member.operationId}`;
-                  const progress = yield* self.tryPromise(async () => backend.readTurn(progressId));
-                  if (progress.state === 'ready') {
-                    const completion = member.completion;
-                    const items =
-                      completion.type === 'result'
-                        ? completion.value.items
-                        : completion.type === 'cancelled'
-                          ? (completion.partial?.items ?? [])
-                          : [];
-                    const linked = findProgressMessageId([progress.turn], {
-                      requesterSessionId: inboxBatch.sessionId as SessionId,
-                      operationId: member.operationId,
-                      kind: member.operationKind,
-                      items,
-                      completion,
-                    });
-                    if (linked) member.progressMessageId = linked;
+                const historyMembers = batchHistoryMembers(batch, members);
+                const batchTurnId =
+                  batch.kind === 'automatic' ? batch.inputId : `operation-batch:${batch.batchId}`;
+                const batchBeforeTurnId = runtime.turnId;
+                const batchTimestamp = new Date(getServerNow()).toISOString();
+                const gateWait = self.deps.awaitTurnHistoryGate?.(sessionId);
+                const batchHistoryAbort =
+                  options.dispatchSource === 'rpc' ? new AbortController() : undefined;
+                if (batchHistoryAbort) runtime.inboxBatchHistoryAbort = batchHistoryAbort;
+                const projectBatchTurn = async (): Promise<void> => {
+                  if (gateWait) {
+                    if (batchHistoryAbort) {
+                      try {
+                        await waitForSteer(gateWait, batchHistoryAbort.signal);
+                      } catch (cause) {
+                        if (batchHistoryAbort.signal.aborted) return;
+                        throw cause;
+                      }
+                    } else {
+                      await gateWait;
+                    }
                   }
-                }
-
-                yield* self.tryPromise(() =>
-                  backend.applyHistoryAction({
+                  if (batchHistoryAbort?.signal.aborted) return;
+                  const backend = await createSessionBackend(sessionDoc);
+                  if (batchHistoryAbort?.signal.aborted) return;
+                  for (const member of historyMembers) {
+                    if (batchHistoryAbort?.signal.aborted) return;
+                    const progressId = `operation-progress:${batch.sessionId}:${member.operationId}`;
+                    try {
+                      const progress = await backend.readTurn(progressId);
+                      if (progress.state === 'ready') {
+                        const completion = member.completion;
+                        const items =
+                          completion.type === 'result'
+                            ? completion.value.items
+                            : completion.type === 'cancelled'
+                              ? (completion.partial?.items ?? [])
+                              : [];
+                        const linked = findProgressMessageId([progress.turn], {
+                          requesterSessionId: batch.sessionId as SessionId,
+                          operationId: member.operationId,
+                          kind: member.operationKind,
+                          items,
+                          completion,
+                        });
+                        if (linked) member.progressMessageId = linked;
+                      }
+                    } catch (cause) {
+                      self.deps.logger.warn(
+                        `[${sessionId}] Failed to link operation progress ${progressId} for batch ${batch.batchId}: ${formatErrorMessage(cause)}`
+                      );
+                    }
+                  }
+                  if (batchHistoryAbort?.signal.aborted) return;
+                  if (batchHistoryAbort) {
+                    const [assistantAnchor, userAnchor] = await Promise.all([
+                      backend.readTurn(batchBeforeTurnId),
+                      userTurnId ? backend.readTurn(userTurnId) : Promise.resolve(undefined),
+                    ]);
+                    if (
+                      batchHistoryAbort.signal.aborted ||
+                      assistantAnchor.state !== 'ready' ||
+                      (userAnchor !== undefined && userAnchor.state !== 'ready')
+                    ) {
+                      batchHistoryAbort.abort();
+                      return;
+                    }
+                  }
+                  await backend.applyHistoryAction({
                     kind: 'upsert-turn',
+                    beforeTurnId: batchBeforeTurnId,
                     turn: {
-                      id:
-                        inboxBatch!.kind === 'automatic'
-                          ? inboxBatch!.inputId
-                          : `operation-batch:${inboxBatch!.batchId}`,
+                      id: batchTurnId,
                       role: 'system',
                       author: { v: 1, kind: 'system' },
-                      userId: inboxBatch!.userId,
-                      timestamp: new Date(getServerNow()).toISOString(),
+                      userId: batch.userId,
+                      timestamp: batchTimestamp,
                       finished: true,
                       fileDiff: [],
                       items: [
                         {
                           type: 'operation_completion_batch',
-                          batchId: inboxBatch!.batchId,
-                          memberCount: inboxBatch!.memberCount,
+                          batchId: batch.batchId,
+                          memberCount: batch.memberCount,
                           members: historyMembers,
                           deliveryStatus: 'prepared',
                         },
                       ],
                     },
-                  })
-                );
+                  });
+                };
                 promptBlocks = [
                   ...promptBlocks,
-                  { type: 'text', text: batchPreview(inboxBatch, members) },
+                  { type: 'text', text: batchPreview(batch, members) },
                 ];
+                if (batchHistoryAbort) {
+                  const write = projectBatchTurn().catch((cause: unknown) => {
+                    if (batchHistoryAbort.signal.aborted) return;
+                    self.deps.logger.warn(
+                      `[${sessionId}] Inbox history batch projection failed: ${formatErrorMessage(cause)}`
+                    );
+                  });
+                  runtime.inboxBatchHistory = write;
+                  void self.ownBookkeeping(sessionId, write);
+                } else {
+                  yield* self.tryPromise(projectBatchTurn);
+                }
               }
               runtime.inboxOwner?.register(sessionExecutionResource(activeSession));
               runtime.terminateSessionOnCancel = false;
@@ -5761,23 +5819,39 @@ export class SessionExecutionService {
                             promptPromise: submitted.value,
                           });
                           if (inboxBatch) {
-                            await (
-                              await createSessionBackend(sessionDoc)
-                            )
-                              .applyHistoryAction({
+                            const batch = inboxBatch;
+                            const batchHistorySignal = runtime.inboxBatchHistoryAbort?.signal;
+                            const markSubmitted = async (): Promise<void> => {
+                              if (batchHistorySignal?.aborted) return;
+                              await (
+                                await createSessionBackend(sessionDoc)
+                              ).applyHistoryAction({
                                 kind: 'operation-batch-status',
-                                batchId: inboxBatch.batchId,
+                                batchId: batch.batchId,
                                 turnId:
-                                  inboxBatch.kind === 'automatic'
-                                    ? inboxBatch.inputId
-                                    : `operation-batch:${inboxBatch.batchId}`,
+                                  batch.kind === 'automatic'
+                                    ? batch.inputId
+                                    : `operation-batch:${batch.batchId}`,
                                 status: 'submitted',
-                              })
-                              .catch((cause) =>
+                              });
+                            };
+                            if (runtime.inboxBatchHistory) {
+                              const next = runtime.inboxBatchHistory
+                                .then(markSubmitted)
+                                .catch((cause: unknown) =>
+                                  self.deps.logger.warn(
+                                    `Inbox history status projection failed: ${formatErrorMessage(cause)}`
+                                  )
+                                );
+                              runtime.inboxBatchHistory = next;
+                              void self.ownBookkeeping(sessionId, next);
+                            } else {
+                              await markSubmitted().catch((cause) =>
                                 self.deps.logger.warn(
                                   `Inbox history status projection failed: ${formatErrorMessage(cause)}`
                                 )
                               );
+                            }
                           }
                           await self.awaitPromptHandoffTail(runtime, initialRun);
                         }
@@ -5964,6 +6038,7 @@ export class SessionExecutionService {
       }
     } finally {
       if (!runtime.promptStarted) {
+        runtime.inboxBatchHistoryAbort?.abort();
         this.deps.clearConversationTurn(sessionId, runtime.turnId);
       }
       span.end({ outcome, turnId });
@@ -6123,10 +6198,16 @@ export class SessionExecutionService {
               : 'failed',
           runtime.releaseFailure
         );
-        if (inboxBatch)
+        if (inboxBatch) {
+          const pendingBatchHistory = runtime.inboxBatchHistory;
+          const batchHistorySignal = runtime.inboxBatchHistoryAbort?.signal;
           runtime.afterRelease.push(() =>
-            this.runBookkeepingStage(sessionId, 'operation-batch-status', async () =>
-              (await createSessionBackend(sessionDoc)).applyHistoryAction({
+            this.runBookkeepingStage(sessionId, 'operation-batch-status', async () => {
+              await pendingBatchHistory;
+              if (batchHistorySignal?.aborted) return;
+              await (
+                await createSessionBackend(sessionDoc)
+              ).applyHistoryAction({
                 kind: 'operation-batch-status',
                 batchId: inboxBatch.batchId,
                 turnId:
@@ -6138,12 +6219,26 @@ export class SessionExecutionService {
                   : outcome === 'completed' && !runtime.promptFailed
                     ? 'settled'
                     : 'unknown',
-              })
-            )
+              });
+            })
           );
+        }
         if (runtime.inboxOwner!.failure) runtime.releaseFailure = runtime.inboxOwner!.failure;
       }
+      if (runtime.inboxBatchHistory) {
+        await withTimeout(
+          waitForSteer(runtime.inboxBatchHistory, this.shutdownAbort.signal),
+          TURN_BUDGETS.bookkeepingMs,
+          'Inbox batch history projection timed out'
+        ).catch((cause: unknown) => {
+          runtime.inboxBatchHistoryAbort?.abort();
+          this.deps.logger.warn(
+            `[${sessionId}] Inbox batch history projection did not finish before release; skipping late write: ${formatErrorMessage(cause)}`
+          );
+        });
+      }
     } catch (cause) {
+      runtime.inboxBatchHistoryAbort?.abort();
       runtime.releaseFailure ??= cause;
       this.deps.logger.warn(
         `[${sessionId}] Inbox release incomplete: ${formatErrorMessage(cause)}`
