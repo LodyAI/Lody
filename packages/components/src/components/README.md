@@ -64,14 +64,29 @@ explains why exact opener navigation and root-row indentation use separate ids.
 A child Tab may open an independent Session: the row sits under the root, but its
 navigation must still return to the precise creating Tab.
 
-Updated organize mode is a mixed recency list. The sidebar view popover hosts a
-`Details` group under the View and Tasks groups with a switch per second-line
-segment: `Show Project` (folder / muted GitHub owner mark + project name) and
+Updated organize mode is a mixed recency list. The sidebar filter menu is one
+flat list: the View and Tasks pickers open submenus that carry the current
+value beside their labels, and each second-line segment has a switch row —
+`Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
 interactive in every organize mode — each segment appears on the rows that
 carry it, and the Workspace branch/time line collapses entirely when the
-branch switch is off. A new or unset branch preference starts off; a previously
-saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
+branch switch is off. In the Project (Workspace) view a third switch, `Hide
+Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
+while that view is active: on, a project is listed only while it has Session
+rows after pinned-tree separation and opener placement, and an emptied machine
+section is hidden unless it still holds a multi-repository project with
+conversations; off, every registered project under each machine stays listed.
+The selection lives in `selectVisibleLocalProjectSections`
+(`lib/project-group-placement.ts`); multi-repository projects that run anywhere
+sit with the GitHub repositories and stay listed only while they have
+conversations, whatever the switch says. `Mark all as read` closes the menu
+without a section heading — one caption row in the menu's uniform rhythm reads
+as dead air.
+It writes a read receipt for every unread row in the
+current task scope (in either organize mode, including collapsed groups) and
+stays disabled while nothing is unread. A new or unset branch preference
+starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
 60% opacity in every row state. Nested opened Sessions stay one title line so
 the tree trunk still meets. Workspace-mode Pinned omits the project line.

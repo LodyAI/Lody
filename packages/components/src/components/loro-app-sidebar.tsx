@@ -469,9 +469,9 @@ import {
   type LoroSidebarWorkspace,
 } from '@/components/loro-sidebar';
 import {
-  SidebarFilterPopover,
+  SidebarFilterMenu,
   type SidebarFilterMember,
-} from '@/components/sidebar-filter-popover';
+} from '@/components/sidebar-filter-menu';
 import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
 import { Button } from '@lody/ui/button';
 import { ContextMenu } from '@lody/ui/context-menu';
@@ -2245,6 +2245,7 @@ export function LoroAppSidebar({
   const sessionSidebarCodeChangesOnly = useAtomValue(sessionSidebarCodeChangesOnlyAtom);
   const {
     archiveSession,
+    markSessionRead,
     markSessionUnread,
     runStatusViewCommand,
     snoozeSession,
@@ -2522,6 +2523,25 @@ export function LoroAppSidebar({
     () => tasks.filter((task) => !task.repoFullName && !task.projectGroup),
     [tasks]
   );
+  // `tasks` is scope-filtered already, so the sweep matches the sidebar in any mode.
+  const unreadScopedTasks = useMemo(() => tasks.filter((task) => task.hasUnreadMessages), [tasks]);
+  const handleMarkAllRead = useCallback(() => {
+    if (unreadScopedTasks.length === 0) return;
+    capturePostHogEvent(postHog, 'settings/changed', {
+      key: 'sidebar_mark_all_read',
+      value: unreadScopedTasks.length,
+    });
+    for (const task of unreadScopedTasks) {
+      // The receipt pins the row's latest message, so a mid-sweep message stays unread.
+      const latestMs =
+        typeof task.latestMessageAt === 'number' && Number.isFinite(task.latestMessageAt)
+          ? task.latestMessageAt
+          : null;
+      markSessionRead(task.sessionId as SessionId, latestMs).catch((error: unknown) => {
+        console.warn('[sidebar] Failed to mark session read:', task.sessionId, error);
+      });
+    }
+  }, [markSessionRead, postHog, unreadScopedTasks]);
   const repoSessions = useMemo(
     () => tasks.filter((task) => Boolean(task.repoFullName) && !task.projectGroup),
     [tasks]
@@ -3552,17 +3572,17 @@ export function LoroAppSidebar({
   const filterLabels = useMemo(
     () => ({
       triggerAriaLabel: t('sidebar.filter.trigger', 'Filter sidebar'),
-      organizeHeading: t('sidebar.filter.organizeHeading', 'View'),
-      showHeading: t('sidebar.filter.showHeading', 'Tasks'),
+      groupLabel: t('sidebar.filter.groupLabel', 'View'),
+      tasksLabel: t('sidebar.filter.tasksLabel', 'Tasks'),
       organizeProject: t('sidebar.filter.organizeProject', 'Project'),
       organizeUpdated: t('sidebar.filter.organizeUpdated', 'Updated'),
       organizeStatus: t('sidebar.filter.organizeStatus', 'Status'),
-      detailsHeading: t('sidebar.filter.detailsHeading', 'Details'),
       updatedProjectNames: t('sidebar.filter.updatedProjectNames', 'Show Project'),
       showBranchNames: t('sidebar.filter.showBranchNames', 'Show Branch'),
       hideEmptyProjects: t('sidebar.filter.hideEmptyProjects', 'Hide Empty Projects'),
       showMyTasks: t('sessions.sidebar.my', 'My Tasks'),
       showAllTasks: t('sessions.sidebar.team', 'All Tasks'),
+      memberYou: t('sidebar.filter.memberYou', 'You'),
       emptyMyTasks: t('sidebar.filter.emptyMyTasks', 'No tasks match this view'),
       emptyMyTasksHint: t(
         'sidebar.filter.emptyMyTasksHint',
@@ -3574,6 +3594,8 @@ export function LoroAppSidebar({
         'Tasks in this workspace will appear here.'
       ),
       showAllTasksAction: t('sidebar.filter.showAllTasks', 'Show all tasks'),
+      actionsHeading: t('sidebar.filter.actionsHeading', 'Actions'),
+      markAllRead: t('sidebar.filter.markAllRead', 'Mark all as read'),
     }),
     [t]
   );
@@ -3589,25 +3611,19 @@ export function LoroAppSidebar({
     }),
     [t]
   );
-  // The filter trigger renders in-flow as the action of whichever section
-  // header is first, so alignment comes from the header row itself — no
-  // overlay or placeholder. `open` is owned here, the common ancestor of every
-  // candidate slot, so remounting the one instance at a new slot does not
-  // close an open popover.
+  // `open` is owned here, the common ancestor of every candidate slot, so
+  // remounting the one trigger instance at a new slot does not close the menu.
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const closeFilterOnHide = useCallback(() => setSidebarFilterOpen(false), []);
-  const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
   const [ownerBarOpen, setOwnerBarOpen] = useState(false);
   const handleSidebarFilterOpenChange = useCallback((next: boolean) => {
     setSidebarFilterOpen(next);
-    if (!next) setOwnerMenuOpen(false);
   }, []);
   const handleClearTaskOwners = useCallback(
     () => setTaskOwnerSelection({ scope: 'team', memberIds: [] }),
     [setTaskOwnerSelection]
   );
-  // `F`, as in Linear: reopen the applied filter's people list, or open the
-  // menu straight onto the Owner list.
+  // `F`, as in Linear: reopen the applied filter's bar, or open the menu.
   const canFilterByOwner = filterMembers.length > 1;
   const handleFilterShortcut = useCallback(() => {
     if (!canFilterByOwner) return;
@@ -3616,7 +3632,6 @@ export function LoroAppSidebar({
       return;
     }
     setSidebarFilterOpen(true);
-    setOwnerMenuOpen(true);
   }, [canFilterByOwner, selectedTaskOwnerIds.length]);
   const sidebarOwnerFilterBar =
     !isMobile && canFilterByOwner ? (
@@ -3630,8 +3645,8 @@ export function LoroAppSidebar({
         onOpenChange={setOwnerBarOpen}
       />
     ) : null;
-  const sidebarFilterPopover = !isMobile ? (
-    <SidebarFilterPopover
+  const sidebarFilterMenu = !isMobile ? (
+    <SidebarFilterMenu
       organize={organizeMode}
       scope={chatScope}
       onOrganizeChange={handleOrganizeModeChange}
@@ -3639,15 +3654,14 @@ export function LoroAppSidebar({
       members={filterMembers}
       selectedMemberIds={selectedTaskOwnerIds}
       onToggleMember={handleToggleTaskOwner}
-      ownerLabels={ownerFilterLabels}
-      ownerOpen={ownerMenuOpen}
-      onOwnerOpenChange={setOwnerMenuOpen}
       showUpdatedProjectNames={showUpdatedProjectNames}
       onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
       showBranchNames={showBranchNames}
       onShowBranchNamesChange={handleShowBranchNamesChange}
       hideEmptyProjects={hideEmptyProjects}
       onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+      onMarkAllRead={handleMarkAllRead}
+      hasUnreadItems={unreadScopedTasks.length > 0}
       labels={filterLabels}
       open={sidebarFilterOpen}
       onOpenChange={handleSidebarFilterOpenChange}
@@ -3859,7 +3873,7 @@ export function LoroAppSidebar({
   // The pinned area takes the filter whenever it renders, including when it only
   // holds empty pin sections.
   const firstSectionFilterAction =
-    pinnedItems.length === 0 && pinSections.length === 0 ? sidebarFilterPopover : null;
+    pinnedItems.length === 0 && pinSections.length === 0 ? sidebarFilterMenu : null;
   const localProjectsTopContent =
     localProjectSections.length === 0 ? null : (
       // Sections carry their own bottom margin: 12px expanded (wider than the
@@ -4854,7 +4868,7 @@ export function LoroAppSidebar({
             {localProjectsTopContent}
           </>
         }
-        desktopFilterAction={sidebarFilterPopover ?? undefined}
+        desktopFilterAction={sidebarFilterMenu ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
         bottomFloatingContent={
           sidebarBottomFloatingContent ??

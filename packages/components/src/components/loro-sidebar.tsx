@@ -97,7 +97,7 @@ import {
   type SidebarPinSectionActions,
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
-import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -948,9 +948,8 @@ const defaultLabels: LoroSidebarLabels = {
   workspaceSyncing: 'Syncing workspace…',
   filter: {
     triggerAriaLabel: 'Filter sidebar',
-    organizeHeading: 'View',
-    showHeading: 'Tasks',
-    detailsHeading: 'Details',
+    groupLabel: 'View',
+    tasksLabel: 'Tasks',
     organizeProject: 'Project',
     organizeUpdated: 'Updated',
     organizeStatus: 'Status',
@@ -959,11 +958,14 @@ const defaultLabels: LoroSidebarLabels = {
     hideEmptyProjects: 'Hide Empty Projects',
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
+    memberYou: 'You',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
     emptyAllTasksHint: 'Tasks in this workspace will appear here.',
     showAllTasksAction: 'Show all tasks',
+    actionsHeading: 'Actions',
+    markAllRead: 'Mark all as read',
   },
   updated: {
     heading: 'Chats',
@@ -1546,7 +1548,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   // local fallback covers direct uses (e.g. stories) that do not pass one.
   const sectionHeaderFilterAction = !isMobile
     ? (desktopFilterAction ?? (
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organizeMode}
           scope={chatScope}
           onOrganizeChange={onOrganizeModeChange}
@@ -2425,7 +2427,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           </div>
 
           {isMobile ? (
-            <SidebarFilterPopover
+            <SidebarFilterMenu
               organize={organizeMode}
               scope={chatScope}
               onOrganizeChange={onOrganizeModeChange}

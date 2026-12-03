@@ -335,7 +335,7 @@ async function createSeedProducer(dir: string, seedByte: number) {
     owner,
     openStream(workspaceId: WorkspaceId, sessionId: SessionId) {
       const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
-      const localStream = client.stream(`producer:${sessionId}`);
+      const localStream = client.stream(physicalStreamId);
       const history = new NodeLodyHistory(localStream, owner);
       const scope = {
         remoteId: roostStreamsSyncRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId),
@@ -502,6 +502,20 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         expect(server.requests.filter((r) => r.direction === 'backward').length).toBe(3);
 
         expect(await backend.readHistoryCount()).toBe(45);
+        const inspectLease = await acquireRoostRemoteReadClient(cacheDbPath);
+        try {
+          const cachedStream = inspectLease.client.stream(
+            roostRemoteLocalStreamId(workspaceId, sessionId)
+          );
+          const headers = await cachedStream.latestTurnHeaders(5n);
+          expect(headers.length).toBeGreaterThan(0);
+          for (const hdr of headers) {
+            expect(hdr.sealed).not.toBeNull();
+            expect(hdr.bodyVerified).toBe(true);
+          }
+        } finally {
+          await inspectLease.release();
+        }
         const mcpForward = await buildSessionHistoryForReader({
           sessionId,
           history: backend.history,
