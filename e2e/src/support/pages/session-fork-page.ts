@@ -234,7 +234,7 @@ export class SessionForkPage {
       this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u)
     ).toBeVisible();
     await this.page
-      .locator('#chat-prompt')
+      .locator('[data-keyboard-nav="composer"]')
       .fill('Continue the fork to materialize its ACP session.');
     await this.page.getByRole('button', { name: /^(Send|发送)$/u }).click();
     await expect
