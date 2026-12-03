@@ -6,10 +6,14 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { useIsCompactDesktop, useIsMobile } from '../src/hooks/use-mobile';
 
-function setViewportWidth(width: number) {
+function setViewportSize(width: number, height = 800) {
   Object.defineProperty(window, 'innerWidth', {
     configurable: true,
     value: width,
+  });
+  Object.defineProperty(window, 'innerHeight', {
+    configurable: true,
+    value: height,
   });
 }
 
@@ -57,6 +61,7 @@ describe('mobile layout selection', () => {
     Reflect.deleteProperty(window, '__LODY_ELECTRON__');
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(document.documentElement, 'clientWidth');
+    Reflect.deleteProperty(document.documentElement, 'clientHeight');
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -65,7 +70,9 @@ describe('mobile layout selection', () => {
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
-        matches: query.includes('max-width') && window.innerWidth < 768,
+        matches:
+          (query.includes('max-width') && window.innerWidth < 600) ||
+          (query.includes('max-height') && window.innerHeight < 480),
         media: query,
         onchange: null,
         addEventListener: vi.fn(),
@@ -82,31 +89,54 @@ describe('mobile layout selection', () => {
     flushSync(() => root?.render(<LayoutProbe />));
   }
 
-  it('rotates a phone past the breakpoint into the desktop renderer', () => {
+  it('switches an unfolded Android foldable into the desktop renderer at 600px+ width', () => {
     setNavigatorIdentity(
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
+      'Mozilla/5.0 (Linux; Android 15; PKH110) AppleWebKit/537.36 Chrome/140 Mobile Safari/537.36',
+      true
     );
-    setViewportWidth(430);
+    setViewportSize(404, 900);
     renderLayoutProbe();
 
     expect(container?.textContent).toBe('mobile:full');
 
-    // A phone is a non-desktop device, so the breakpoint still applies:
-    // rotated wide enough it earns the full desktop renderer instead of a
-    // stretched mobile stack.
-    setViewportWidth(932);
+    // Unfolding an OPPO/Samsung/Huawei book-style foldable crosses 600dp with
+    // full height, switching to the side-by-side desktop layout.
+    setViewportSize(700, 820);
     flushSync(() => window.dispatchEvent(new Event('resize')));
 
     expect(container?.textContent).toBe('desktop:full');
   });
 
-  it('uses the resized iOS document when innerWidth lags during a fold', () => {
-    setNavigatorIdentity('Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) Mobile/15E148');
+  it('keeps a landscape slab phone on the mobile renderer when height is below 480px', () => {
+    setNavigatorIdentity(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
+    );
+    setViewportSize(430, 932);
+    renderLayoutProbe();
+
+    expect(container?.textContent).toBe('mobile:full');
+
+    // Rotated sideways, a slab phone is wide enough (>600px) but too short
+    // (<480px) for a usable two-pane desktop layout.
+    setViewportSize(932, 430);
+    flushSync(() => window.dispatchEvent(new Event('resize')));
+
+    expect(container?.textContent).toBe('mobile:full');
+  });
+
+  it('uses the resized native document when innerWidth lags during a fold', () => {
+    setNavigatorIdentity(
+      'Mozilla/5.0 (Linux; Android 15; PKH110) AppleWebKit/537.36 Chrome/140 Mobile Safari/537.36'
+    );
     Object.defineProperty(window, '__LODY_NATIVE__', { configurable: true, value: true });
-    setViewportWidth(594);
+    setViewportSize(594, 800);
     Object.defineProperty(document.documentElement, 'clientWidth', {
       configurable: true,
       value: 594,
+    });
+    Object.defineProperty(document.documentElement, 'clientHeight', {
+      configurable: true,
+      value: 800,
     });
     const observers: ResizeObserverCallback[] = [];
     vi.stubGlobal(
@@ -123,21 +153,20 @@ describe('mobile layout selection', () => {
     expect(container?.textContent).toBe('mobile:full');
     Object.defineProperty(document.documentElement, 'clientWidth', {
       configurable: true,
-      value: 867,
+      value: 749,
     });
     flushSync(() => observers.forEach((callback) => callback([], {} as ResizeObserver)));
     expect(container?.textContent).toBe('desktop:full');
   });
 
-  it('keeps a portrait iPad on the desktop renderer at 834', () => {
+  it('keeps a portrait iPad on the desktop renderer at 744', () => {
     setNavigatorIdentity(
       'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
     );
-    setViewportWidth(834);
+    setViewportSize(744, 1133);
     renderLayoutProbe();
 
-    // A large tablet is a desktop interaction surface, not a stretched phone:
-    // the mobile new-chat sheet is reserved for the narrow split-view case.
+    // iPad mini portrait (744pt) and larger tablets use the desktop renderer.
     expect(container?.textContent).toBe('desktop:full');
   });
 
@@ -145,7 +174,7 @@ describe('mobile layout selection', () => {
     setNavigatorIdentity(
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36'
     );
-    setViewportWidth(600);
+    setViewportSize(560, 800);
     renderLayoutProbe();
 
     // A desktop-class device stays in the desktop family at every width —
@@ -158,7 +187,7 @@ describe('mobile layout selection', () => {
     setNavigatorIdentity(
       'Mozilla/5.0 (Linux; Android 16; Pixel Tablet) AppleWebKit/537.36 Chrome/140 Safari/537.36'
     );
-    setViewportWidth(600);
+    setViewportSize(500, 800);
     renderLayoutProbe();
 
     // Split-view width on a touch tablet still gets the mobile renderer.
@@ -170,19 +199,19 @@ describe('mobile layout selection', () => {
     setNavigatorIdentity(
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36'
     );
-    setViewportWidth(480);
+    setViewportSize(480, 800);
     renderLayoutProbe();
 
     // A narrow desktop window keeps the desktop layout family and switches to
     // the compact presentation instead of remounting the mobile renderer.
     expect(container?.textContent).toBe('desktop:compact');
 
-    setViewportWidth(1200);
+    setViewportSize(1200, 800);
     flushSync(() => window.dispatchEvent(new Event('resize')));
 
     expect(container?.textContent).toBe('desktop:full');
 
-    setViewportWidth(400);
+    setViewportSize(400, 800);
     flushSync(() => window.dispatchEvent(new Event('resize')));
 
     expect(container?.textContent).toBe('desktop:compact');
