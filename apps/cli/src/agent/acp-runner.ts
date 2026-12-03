@@ -247,6 +247,17 @@ export async function terminateAcpProcessTree(
     nodeProcess?: NodeProcessApi;
   }
 ): Promise<void> {
+  // Deliver stdin EOF before signalling the process group so stdio ACP adapters
+  // that stop child runtimes on `stdin` close (e.g. codex-acp) begin graceful
+  // teardown immediately instead of waiting out the SIGTERM grace window.
+  try {
+    const stdin = child.stdin;
+    if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+      stdin.end();
+    }
+  } catch {
+    /** Best-effort EOF before process-group termination. */
+  }
   await terminateChildTreeLegacy(
     child,
     {
@@ -1014,6 +1025,14 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
     }
   }
 
+  if (typeof options.client?.shutdownRuntime === 'function') {
+    try {
+      await options.client.shutdownRuntime();
+    } catch {
+      /** Best-effort runtime scope teardown before process termination. */
+    }
+  }
+
   try {
     await terminateAcpProcessTree(options.agentProcess, {
       logger: options.logger,
@@ -1027,14 +1046,6 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
     options.logger.warn(
       `[${options.sessionLabel}] ACP agent process could not be terminated: ${formatErrorMessage(error)}`
     );
-  }
-
-  if (typeof options.client?.shutdownRuntime === 'function') {
-    try {
-      await options.client.shutdownRuntime();
-    } catch {
-      /** Best-effort runtime scope teardown after process termination. */
-    }
   }
 }
 import {

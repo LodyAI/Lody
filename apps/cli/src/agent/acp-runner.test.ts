@@ -366,6 +366,46 @@ describe('shutdownLocalAcpAgent', () => {
       '[test-local-agent] ACP agent process could not be terminated'
     );
   });
+
+  it('closes stdin and shuts down runtime before signalling the process group, even if runtime shutdown rejects', async () => {
+    const table = new FakeProcessTable('linux');
+    const child = spawnAgent(table);
+    const leader = child.pid ?? -1;
+    const events: string[] = [];
+
+    const fakeStdin = {
+      destroyed: false,
+      writableEnded: false,
+      writable: true,
+      end: () => {
+        fakeStdin.writableEnded = true;
+        events.push(`stdin.end(signals=${table.delivered.length})`);
+      },
+    };
+    Object.defineProperty(child, 'stdin', { value: fakeStdin, configurable: true });
+
+    const failingClient = {
+      shutdownRuntime: async () => {
+        events.push(`shutdownRuntime(signals=${table.delivered.length})`);
+        throw new Error('Synthetic runtime shutdown failure');
+      },
+    } as never;
+
+    await expect(
+      shutdownLocalAcpAgent({
+        agentProcess: child,
+        client: failingClient,
+        logger: createSilentLogger(),
+        sessionLabel: 'test-stdin-first',
+        nodeProcess: table.api,
+      })
+    ).resolves.toBeUndefined();
+
+    expect(events).toEqual(['shutdownRuntime(signals=0)', 'stdin.end(signals=0)']);
+    expect(fakeStdin.writableEnded).toBe(true);
+    expect(table.delivered).toEqual([{ target: -leader, signal: 'SIGTERM' }]);
+    expect(table.isAlive(leader)).toBe(false);
+  });
 });
 
 describe('read-only quota ACP handshake', () => {
