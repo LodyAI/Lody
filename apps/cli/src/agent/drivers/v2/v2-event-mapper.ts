@@ -13,7 +13,6 @@ import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { parseLodyMessagePhase } from '@lody/shared';
 import {
   asAgentWireSessionId,
-  patchFromWire,
   rootSessionScope,
   type AgentDomainEvent,
   type BackgroundEntityRef,
@@ -26,9 +25,7 @@ import {
   type DomainStopReason,
   type DomainToolCallContentBlock,
   type DomainToolCallLocation,
-  type DomainToolKind,
   type NegotiatedAgentCapabilities,
-  type PermissionInteraction,
   type SessionActivitySnapshot,
   type SessionScope,
 } from '@lody/shared/agent-domain';
@@ -76,24 +73,15 @@ export const encodeDomainContentBlockToV2 = (
 ): v2.ContentBlock[] => {
   if (block.type === 'skill') {
     if (!allowSkillBlocks) {
-      return [
-        {
-          type: 'text',
-          text: block.argumentsText ? `/${block.name} ${block.argumentsText}` : `/${block.name}`,
-        },
-      ];
+      return [{ type: 'text', text: `/${block.name}` }];
     }
-    const blocks: v2.ContentBlock[] = [
+    return [
       {
         type: 'skill',
         name: block.name,
         ...(block.meta ? { _meta: block.meta } : {}),
       },
     ];
-    if (block.argumentsText && block.argumentsText.trim().length > 0) {
-      blocks.push({ type: 'text', text: block.argumentsText });
-    }
-    return blocks;
   }
   return [encodeNonSkillContentBlockToWire(block) as unknown as v2.ContentBlock];
 };
@@ -140,24 +128,27 @@ export const mapV2AuthMethod = (rawMethod: v2.AuthMethod): DomainAuthMethod =>
 
 const mapV2DiffToCanonical = (diff: v2.Diff): CanonicalDiff => {
   const changes: Extract<CanonicalDiff, { kind: 'changes' }>['changes'][number][] = [];
+  const hasPatch = typeof diff.patch?.text === 'string' && diff.patch.text.length > 0;
   for (const rawCh of diff.changes) {
     const ch = asKnownV2(rawCh);
     if (ch.operation === 'add') {
-      changes.push({ type: 'create', path: ch.path, newText: diff.patch?.text ?? '' });
+      changes.push({ type: 'create', path: ch.path, newText: '' });
     } else if (ch.operation === 'delete') {
       changes.push({ type: 'delete', path: ch.path, oldText: '' });
     } else if (ch.operation === 'modify') {
-      changes.push({ type: 'modify', path: ch.path, oldText: '', newText: diff.patch?.text ?? '' });
+      changes.push({ type: 'modify', path: ch.path, oldText: '', newText: '' });
     } else if (ch.operation === 'move') {
       changes.push({ type: 'rename', oldPath: ch.oldPath, newPath: ch.path });
     } else if (ch.operation === 'copy') {
-      changes.push({ type: 'create', path: ch.path, newText: diff.patch?.text ?? '' });
+      changes.push({ type: 'create', path: ch.path, newText: '' });
     }
   }
-  if (changes.length === 0 && diff.patch?.text) {
+  if (hasPatch) {
+    // Preserve unified patch once instead of duplicating full patch text into every changed file.
     return {
       kind: 'git_patch',
-      patch: diff.patch.text,
+      patch: diff.patch!.text,
+      ...(changes.length > 0 ? { changes } : {}),
       ...(isPlainRecord(diff._meta) ? { meta: diff._meta } : {}),
     };
   }
@@ -273,11 +264,20 @@ export const mapV2StateUpdateToSnapshot = (rawUpdate: v2.StateUpdate): SessionAc
       }
     : undefined;
 
+  if (stopReason === 'error') {
+    return {
+      state: 'idle',
+      stopReason: 'error',
+      background,
+      ...(errorObj ? { error: errorObj } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  }
+
   return {
     state: 'idle',
     background,
     ...(stopReason ? { stopReason } : {}),
-    ...(errorObj ? { error: errorObj } : {}),
     ...(usage ? { usage } : {}),
   };
 };
@@ -325,8 +325,6 @@ export const mapV2ToolCallUpdateEvent = (
 
   const toolKind = normalizeDomainToolKind(update.kind);
   const status = normalizeDomainToolStatus(update.status);
-  const rawInput = patchFromWire(update.rawInput);
-  const rawOutput = patchFromWire(update.rawOutput);
 
   return {
     kind: 'tool_call_upserted',
@@ -338,8 +336,8 @@ export const mapV2ToolCallUpdateEvent = (
     ...(status !== undefined ? { status } : {}),
     ...(content !== undefined ? { content } : {}),
     ...(locations !== undefined ? { locations } : {}),
-    ...(rawInput !== undefined ? { rawInput } : {}),
-    ...(rawOutput !== undefined ? { rawOutput } : {}),
+    ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}),
+    ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
     ...(cancellable !== undefined ? { cancellable } : {}),
     ...(mergedMeta !== undefined ? { meta: mergedMeta } : {}),
   };
@@ -394,11 +392,21 @@ export const mapV2SessionNotification = (
           : update.content === null
             ? null
             : update.content.map(mapV2ContentBlock);
-      const phase =
-        role === 'assistant'
-          ? parseLodyMessagePhase(isPlainRecord(update._meta) ? update._meta : undefined)
-          : undefined;
       const meta = normalizeMetaPatch(update._meta);
+      if (role === 'assistant') {
+        const phase = parseLodyMessagePhase(isPlainRecord(update._meta) ? update._meta : undefined);
+        return [
+          {
+            kind: 'message_upserted',
+            scope,
+            messageId: update.messageId,
+            role: 'assistant',
+            ...(content !== undefined ? { content } : {}),
+            ...(phase ? { phase } : {}),
+            ...(meta !== undefined ? { meta } : {}),
+          },
+        ];
+      }
       return [
         {
           kind: 'message_upserted',
@@ -406,7 +414,6 @@ export const mapV2SessionNotification = (
           messageId: update.messageId,
           role,
           ...(content !== undefined ? { content } : {}),
-          ...(phase ? { phase } : {}),
           ...(meta !== undefined ? { meta } : {}),
         },
       ];
@@ -469,7 +476,7 @@ export const mapV2SessionNotification = (
         {
           kind: 'message_chunk',
           scope,
-          role: 'assistant',
+          role: 'session_message',
           messageId: update.messageId,
           block: mapV2ContentBlock(update.content),
           ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
@@ -658,20 +665,8 @@ export const mapV2SessionNotification = (
         },
       ];
 
-    case 'notice': {
-      const level =
-        update.severity === 'warning' || update.severity === 'error' ? update.severity : 'info';
-      const message = update.description ? `${update.title}: ${update.description}` : update.title;
-      return [
-        {
-          kind: 'notice',
-          scope,
-          level,
-          message,
-          ...(isPlainRecord(update._meta) ? { meta: update._meta } : {}),
-        },
-      ];
-    }
+    case 'notice':
+      return [];
 
     case 'compaction_update': {
       const status =
@@ -832,61 +827,5 @@ export const mapV2NegotiatedCapabilities = (args: {
         subagentEventsLegacy: false,
       }
     ),
-  };
-};
-
-/** Map a V2 `RequestPermissionRequest` into `PermissionInteraction` + optional `tool_call_upserted` side event. */
-export const mapV2PermissionRequest = (
-  requestId: string,
-  params: v2.RequestPermissionRequest,
-  resolveScope: (sessionId: string) => SessionScope = (id) =>
-    rootSessionScope(asAgentWireSessionId(id))
-): {
-  readonly interaction: PermissionInteraction;
-  readonly toolUpsertEvent?: Extract<AgentDomainEvent, { kind: 'tool_call_upserted' }>;
-} => {
-  const scope = resolveScope(params.sessionId);
-  let subject: PermissionInteraction['subject'] = {
-    kind: 'unstructured',
-    syntheticId: requestId,
-  };
-  let toolUpsertEvent: Extract<AgentDomainEvent, { kind: 'tool_call_upserted' }> | undefined;
-
-  const rawSubject = params.subject ? asKnownV2(params.subject) : undefined;
-  if (rawSubject?.type === 'tool_call') {
-    const tc = rawSubject.toolCall;
-    toolUpsertEvent = mapV2ToolCallUpdateEvent(scope, tc, false);
-    subject = {
-      kind: 'tool_call',
-      toolCallId: tc.toolCallId,
-      ...(tc.title != null ? { title: tc.title } : {}),
-      ...(tc.kind != null ? { toolKind: tc.kind as DomainToolKind } : {}),
-      ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
-    };
-  } else if (rawSubject?.type === 'command') {
-    subject = {
-      kind: 'command',
-      command: rawSubject.command,
-      cwd: rawSubject.cwd,
-      ...(rawSubject.toolCallId != null ? { toolCallId: rawSubject.toolCallId } : {}),
-    };
-  }
-
-  return {
-    interaction: {
-      requestId,
-      scope,
-      promptTitle: params.title,
-      ...(params.description != null ? { promptDescription: params.description } : {}),
-      subject,
-      options: params.options.map((opt) => ({
-        optionId: opt.optionId,
-        name: opt.name,
-        kind: opt.kind,
-        ...(isPlainRecord(opt._meta) ? { meta: opt._meta } : {}),
-      })),
-      ...(isPlainRecord(params._meta) ? { meta: params._meta } : {}),
-    },
-    ...(toolUpsertEvent ? { toolUpsertEvent } : {}),
   };
 };

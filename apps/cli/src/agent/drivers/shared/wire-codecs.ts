@@ -20,6 +20,25 @@ import type { LodyExtensionCapabilities } from 'acp-extension-core';
 export const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+export const asRecord = (value: unknown): Record<string, unknown> =>
+  isPlainRecord(value) ? value : {};
+
+/** Convert an optional `AbortSignal` into ACP SDK `SendRequestOptions`. */
+export const toSendOptions = (
+  signal?: AbortSignal
+): { readonly cancellationSignal: AbortSignal; readonly stopWaitingOnCancel: true } | undefined =>
+  signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
+
+/** Serialize async tasks strictly in arrival order without letting one failure stall the queue. */
+export const createSerialQueue = (): ((task: () => Promise<void>) => Promise<void>) => {
+  let chain: Promise<void> = Promise.resolve();
+  return async (task) => {
+    const next = chain.then(task);
+    chain = next.catch(() => {});
+    await next;
+  };
+};
+
 export const normalizeMetaPatch = (
   meta: Record<string, unknown> | null | undefined
 ): Record<string, unknown> | null | undefined => {

@@ -1,20 +1,17 @@
 /**
  * `@lody/shared/agent-domain` — Protocol-neutral V2-native Agent Domain layer.
  *
- * Exposes curated canonical domain types, events, interactions, capability ports,
- * and the pure `AcpEntityStore` state machine with zero dependencies on
- * `@agentclientprotocol/sdk` or `acp-extension-core`.
+ * Exposes curated canonical domain types, events, capability ports, and the
+ * pure `ForkCursorStore` with zero dependencies on `@agentclientprotocol/sdk`
+ * or `acp-extension-core`.
  */
 
 export {
   applyMetaKeyPatch,
   asAgentWireSessionId,
   childSessionScope,
-  clearPatch,
-  patchFromWire,
   readLodyExtensionMeta,
   rootSessionScope,
-  setPatch,
   type AgentProtocolVersion,
   type AgentWireSessionId,
   type CanonicalDiff,
@@ -25,7 +22,7 @@ export {
   type DomainConfigSelectChoice,
   type DomainContentBlock,
   type DomainEmbeddedResource,
-  type DomainModelUsageBreakdown,
+  type DomainGoalControl,
   type DomainPlanDocument,
   type DomainPlanEntry,
   type DomainTerminalExitStatus,
@@ -34,7 +31,7 @@ export {
   type DomainToolCallStatus,
   type DomainToolKind,
   type DomainUsageBreakdown,
-  type Patch,
+  type DomainWorktreeProject,
   type SessionScope,
 } from './types';
 
@@ -45,6 +42,7 @@ export {
   type BackgroundEntityRef,
   type DomainMessagePhase,
   type DomainMessageRole,
+  type DomainMessageUpsertedEvent,
   type DomainRpcErrorInfo,
   type DomainStopReason,
   type SessionActivitySnapshot,
@@ -54,50 +52,26 @@ export {
 } from './events';
 
 export type {
-  ElicitationFieldSchema,
-  ElicitationInteraction,
-  ElicitationResolution,
-  PermissionInteraction,
-  PermissionOptionChoice,
-  PermissionResolution,
-  PermissionSubject,
-} from './interactions';
-
-export type {
   AgentPromptSubmission,
   AgentSessionPorts,
-  CancellationPort,
-  ConfigOptionsDiscoveryPort,
   CreateAgentSessionParams,
+  DomainGoalControlResponse,
   DomainMcpServerConfig,
+  DomainRateLimitsRequest,
   DomainSystemPromptInput,
   EstablishedAgentSession,
-  GoalControlPort,
+  ForkAgentSessionParams,
+  LegacySessionModeState,
+  LegacySessionModelState,
   NegotiatedAgentCapabilities,
-  PromptSubmissionPort,
-  RateLimitsPort,
   ResumeAgentSessionParams,
-  SessionArchivePort,
-  SessionConfigPort,
-  SessionForkPort,
-  SessionLifecyclePort,
-  SessionTitleSyncPort,
 } from './ports';
 
 export {
-  acknowledgePromptMessageId,
-  applyDomainEvent,
-  createAcpEntityStore,
-  getForkCursorId,
-  resetSessionForReplay,
+  applyForkCursorEvent,
+  createForkCursorStore,
+  resetSessionCursorsForReplay,
   resolveForkCursorId,
-  type AcpEntityStore,
-  type SessionEntityPartition,
-  type StoredCompactionEntity,
+  type ForkCursorStore,
   type StoredCursorRecord,
-  type StoredMessageEntity,
-  type StoredSessionInfo,
-  type StoredSubagentEntity,
-  type StoredTerminalEntity,
-  type StoredToolCallEntity,
-} from './entity-store';
+} from './fork-cursor-store';

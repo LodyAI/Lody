@@ -36,7 +36,8 @@ const connectionMocks = vi.hoisted(() => ({
   cancel: vi.fn(),
 }));
 
-vi.mock('./drivers/v1/v1-driver', () => ({
+vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./drivers/v1/v1-driver')>()),
   connectV1WireDriver: () => ({
     protocolVersion: 1 as const,
     signal: new AbortController().signal,
@@ -45,14 +46,14 @@ vi.mock('./drivers/v1/v1-driver', () => ({
     rawRequest: vi.fn(),
     request: vi.fn(),
     rawNotify: vi.fn(),
-    initialize: connectionMocks.initialize,
-    newSession: connectionMocks.newSession,
-    loadSession: connectionMocks.loadSession,
-    resumeSession: connectionMocks.resumeSession,
-    setSessionConfigOption: connectionMocks.setSessionConfigOption,
-    forkSession: connectionMocks.forkSession,
-    closeSession: connectionMocks.closeSession,
-    cancel: connectionMocks.cancel,
+    initialize: (params: unknown) => connectionMocks.initialize(params),
+    newSession: (params: unknown) => connectionMocks.newSession(params),
+    loadSession: (params: unknown) => connectionMocks.loadSession(params),
+    resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    setSessionConfigOption: (params: unknown) => connectionMocks.setSessionConfigOption(params),
+    forkSession: (params: unknown) => connectionMocks.forkSession(params),
+    closeSession: (params: unknown) => connectionMocks.closeSession(params),
+    cancel: (params: unknown) => connectionMocks.cancel(params),
   }),
 }));
 
@@ -581,8 +582,7 @@ describe('AgentClient session startup', () => {
     expect(connectionMocks.initialize).toHaveBeenCalledWith(
       expect.objectContaining({
         _meta: { clientIdentifier: 'lody:session-grok' },
-      }),
-      expect.objectContaining({ stopWaitingOnCancel: true })
+      })
     );
     expect(connectionMocks.newSession).toHaveBeenCalledWith({
       cwd: '/workdir',
@@ -1169,10 +1169,7 @@ describe('AgentClient session startup', () => {
 
     client.adoptPreparedSession(prepared);
     await client.closeDetachedSession('acp-session-1' as never);
-    expect(connectionMocks.closeSession).toHaveBeenCalledWith(
-      { sessionId: 'acp-session-1' },
-      expect.objectContaining({ stopWaitingOnCancel: true })
-    );
+    expect(connectionMocks.closeSession).toHaveBeenCalledWith({ sessionId: 'acp-session-1' });
   });
 });
 

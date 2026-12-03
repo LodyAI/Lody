@@ -1,7 +1,8 @@
 /**
  * Deterministic `TestClock` unit suite for L3 `AgentSessionRuntime`:
- * deadlines, transport retries, reactive activity deduplication, atomic
- * unblock-before-join shutdown, single-active-turn fast-idle race, and abort wakeup.
+ * deadlines, `Schedule` transport retries, reactive activity deduplication,
+ * bounded unblock-before-join shutdown, steer barrier auto-release,
+ * single-active-turn fast-idle race, and abort wakeup.
  */
 
 import {
@@ -15,10 +16,13 @@ import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import {
   AgentOperationTimeoutError,
+  AgentPromptRejectedBeforeInsertError,
+  AgentPromptTransportAmbiguousError,
   AgentRuntimeClosedError,
   AgentSessionRuntime,
   AgentTurnAbortedError,
   AgentTurnAlreadyActiveError,
+  getSubmissionOutcomeFromError,
   withAgentTransportRetry,
   withBoundedAgentOperation,
 } from './session-runtime';
@@ -97,7 +101,6 @@ describe('withBoundedAgentOperation and withAgentTransportRetry (TestClock)', ()
   });
 
   it('retries transient transport errors with linear TestClock backoff and fails fast on protocol errors', async () => {
-    const logs: string[] = [];
     const finals: Array<{ op: string; err: unknown }> = [];
 
     const recovered = await Effect.runPromise(
@@ -117,8 +120,8 @@ describe('withBoundedAgentOperation and withAgentTransportRetry (TestClock)', ()
               operationName: 'setSessionConfigOption',
               maxRetries: 2,
               diagnostics: {
-                debug: (m) => logs.push(m),
-                warn: (m) => logs.push(m),
+                debug: () => {},
+                warn: () => {},
                 onTransportFailureFinal: (op, err) => finals.push({ op, err }),
               },
             }
@@ -132,7 +135,6 @@ describe('withBoundedAgentOperation and withAgentTransportRetry (TestClock)', ()
     );
 
     expect(recovered).toBe('applied');
-    expect(logs).toHaveLength(2);
     expect(finals).toEqual([]);
 
     const exhausted = await Effect.runPromise(
@@ -143,8 +145,8 @@ describe('withBoundedAgentOperation and withAgentTransportRetry (TestClock)', ()
             operationName: 'setSessionMode',
             maxRetries: 1,
             diagnostics: {
-              debug: (m) => logs.push(m),
-              warn: (m) => logs.push(m),
+              debug: () => {},
+              warn: () => {},
               onTransportFailureFinal: (op, err) => finals.push({ op, err }),
             },
           })
@@ -174,7 +176,7 @@ describe('withBoundedAgentOperation and withAgentTransportRetry (TestClock)', ()
   });
 });
 
-describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-before-join shutdown', () => {
+describe('AgentSessionRuntime state, reactive SubscriptionRef, and bounded shutdown', () => {
   it('publishes deduplicated root activity snapshots and wakes command waiters via Deferred', async () => {
     const wire1 = asAgentWireSessionId('wire-1');
     const detachedWire = asAgentWireSessionId('detached-wire');
@@ -199,13 +201,12 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
         const cmdWaiter = yield* Effect.forkChild(rt.waitForAvailableCommands(5_000));
         yield* TestClock.adjust(0);
 
-        /** Commands arriving BEFORE setActiveWireSession (during session/new or session/load) are retained. */
         yield* rt.ingestEvent({
           kind: 'commands_updated',
           scope: rootSessionScope(wire1),
           commands: [{ kind: 'command', name: 'compact', description: 'Compact context' }],
         });
-        yield* rt.setActiveWireSession(wire1, '/workspace');
+        yield* rt.setActiveWireSession(wire1);
 
         const resolvedCommands = yield* Fiber.join(cmdWaiter);
         expect(resolvedCommands).toEqual([
@@ -217,19 +218,16 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
         });
-        /** Duplicate snapshot must be suppressed. */
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: rootSessionScope(wire1),
           snapshot: { state: 'running', background: [] },
         });
-        /** Child-session activity must not overwrite root activityRef. */
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: childSessionScope(rootSessionScope(wire1), child1),
           snapshot: { state: 'idle', background: [] },
         });
-        /** Detached wire session must be ignored. */
         yield* rt.ingestEvent({
           kind: 'activity_changed',
           scope: rootSessionScope(detachedWire),
@@ -262,7 +260,7 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
     ]);
   });
 
-  it('executes atomic unblock-before-join shutdown in bounded order and memoizes concurrent calls', async () => {
+  it('executes bounded unblock-before-join shutdown even when close hooks hang and memoizes concurrent calls', async () => {
     const sequence: string[] = [];
 
     await Effect.runPromise(
@@ -285,9 +283,11 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
 
         const hooks = {
           drainBudgetMs: 1_500,
+          closeProtocolSessionTimeoutMs: 500,
           closeProtocolSession: () =>
-            Effect.sync(() => {
-              sequence.push('hook:closeProtocolSession');
+            Effect.gen(function* () {
+              sequence.push('hook:closeProtocolSession:hung');
+              yield* Effect.never;
             }),
           closeWireTransport: () =>
             Effect.gen(function* () {
@@ -300,7 +300,6 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
         const s2 = yield* Effect.forkChild(rt.shutdown(hooks));
         yield* TestClock.adjust(0);
 
-        /** New executions after shutdown starts must fail immediately with AgentRuntimeClosedError. */
         const rejectedExit = yield* Effect.exit(rt.trackRawExecution(Effect.succeed('late')));
         expect(Exit.isFailure(rejectedExit)).toBe(true);
         if (Exit.isFailure(rejectedExit)) {
@@ -311,11 +310,13 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
           }
         }
 
-        /** Before drainBudgetMs elapses, close hooks have not fired yet. */
         yield* TestClock.adjust(1_000);
         expect(sequence).toEqual(['execution:start']);
 
-        /** Advancing past drainBudgetMs triggers closeProtocolSession -> closeWireTransport -> final join. */
+        /** Drain expires (500ms more) -> closeProtocolSession starts & times out after 500ms -> closeWireTransport runs. */
+        yield* TestClock.adjust(500);
+        expect(sequence).toEqual(['execution:start', 'hook:closeProtocolSession:hung']);
+
         yield* TestClock.adjust(500);
         yield* Fiber.join(s1);
         yield* Fiber.join(s2);
@@ -327,15 +328,55 @@ describe('AgentSessionRuntime state, reactive SubscriptionRef, and unblock-befor
 
     expect(sequence).toEqual([
       'execution:start',
-      'hook:closeProtocolSession',
+      'hook:closeProtocolSession:hung',
       'hook:closeWireTransport',
       'execution:unblocked',
     ]);
   });
+
+  it('auto-releases steerBarrierRef on abortActiveTurns and tracks ForkCursorStore cursors', async () => {
+    const rootId = asAgentWireSessionId('wire-barrier');
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const rt = yield* AgentSessionRuntime;
+        yield* rt.setActiveWireSession(rootId);
+        yield* rt.ingestEvent({
+          kind: 'cursor_updated',
+          scope: rootSessionScope(rootId),
+          cursorId: 'cur-1',
+          targetType: 'turn',
+          targetId: 'turn-1',
+          canFork: true,
+        });
+        expect(yield* rt.resolveForkCursorId(rootId, 'turn-1')).toBe('cur-1');
+
+        const barrierInstalled = yield* Deferred.make<void>();
+        const holder = yield* Effect.forkChild(
+          rt.withSteerBarrier(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(barrierInstalled, undefined);
+              yield* Effect.never;
+            })
+          )
+        );
+        yield* Deferred.await(barrierInstalled);
+
+        const waiter = yield* Effect.forkChild(rt.awaitSteerBarrier);
+        yield* TestClock.adjust(0);
+        yield* rt.abortActiveTurns(new Error('peer closed'));
+        yield* Fiber.join(waiter);
+        yield* Fiber.interrupt(holder);
+
+        yield* rt.setActiveWireSession(rootId, true);
+        expect(yield* rt.resolveForkCursorId(rootId, 'turn-1')).toBeUndefined();
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeTestLayer()))
+    );
+  });
 });
 
 describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
-  it('handles 0-chunk fast-idle race, ignores subagent idle, and rejects overlapping foreground turns', async () => {
+  it('handles 0-chunk fast-idle race, ignores subagent idle, rejects overlap, and classifies SubmissionOutcome errors', async () => {
     const rootId = asAgentWireSessionId('v2-turn-1');
     const scope = rootSessionScope(rootId);
     const subScope = childSessionScope(scope, asAgentWireSessionId('v2-sub-1'));
@@ -343,13 +384,11 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
     const snapshot = await Effect.runPromise(
       Effect.gen(function* () {
         const rt = yield* AgentSessionRuntime;
-        yield* rt.setActiveWireSession(rootId, '/workspace');
+        yield* rt.setActiveWireSession(rootId);
 
-        /** Case 1: `state_update(idle)` arrives INSIDE `submitEffect` (0-chunk fast turn race). */
         const fastIdle = yield* rt.submitForegroundTurn({
           scope,
           submitEffect: Effect.gen(function* () {
-            /** Overlapping foreground turn must fail with AgentTurnAlreadyActiveError. */
             const overlapExit = yield* Effect.exit(
               rt.submitForegroundTurn({
                 scope,
@@ -378,27 +417,41 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
             return { status: 'inserted' as const, messageId: 'msg-fast-1' };
           }),
         });
-        expect(fastIdle).toEqual({ state: 'idle', stopReason: 'max_tokens', background: [] });
-
-        const store = yield* rt.ingestEvent({
-          kind: 'message_chunk',
-          scope,
-          role: 'user',
-          messageId: 'msg-fast-1',
-          block: { type: 'text', text: 'echoed user prompt' },
-        });
-        expect(
-          store.partitions.get(rootId)?.messages.get('msg-fast-1')?.isAcknowledgedLocalEcho
-        ).toBe(true);
-
         return fastIdle;
       }).pipe(Effect.provide(makeRuntimeTestLayer('lody-turn-1')))
     );
 
-    expect(snapshot.state).toBe('idle');
-    if (snapshot.state === 'idle') {
-      expect(snapshot.stopReason).toBe('max_tokens');
-    }
+    expect(snapshot).toEqual({ state: 'idle', stopReason: 'max_tokens', background: [] });
+
+    expect(
+      getSubmissionOutcomeFromError(
+        new Error('wrapped', {
+          cause: new AgentPromptRejectedBeforeInsertError({
+            sessionId: rootId,
+            code: -32000,
+            reason: 'Auth required',
+            isAuthRequired: true,
+          }),
+        })
+      )
+    ).toEqual({
+      status: 'rejected_before_insert',
+      code: -32000,
+      reason: 'Auth required',
+      isAuthRequired: true,
+    });
+    expect(
+      getSubmissionOutcomeFromError(
+        new AgentPromptTransportAmbiguousError({
+          sessionId: rootId,
+          message: 'stdio closed',
+        })
+      )
+    ).toEqual({
+      status: 'transport_ambiguous',
+      message: 'stdio closed',
+      cause: undefined,
+    });
   });
 
   it('unblocks active submitForegroundTurn waiter immediately on abortActiveTurns', async () => {
@@ -408,7 +461,7 @@ describe('AgentSessionRuntime submitForegroundTurn state machine', () => {
     const exit = await Effect.runPromise(
       Effect.gen(function* () {
         const rt = yield* AgentSessionRuntime;
-        yield* rt.setActiveWireSession(rootId, '/workspace');
+        yield* rt.setActiveWireSession(rootId);
         const insertedGate = yield* Deferred.make<void>();
 
         const turnFiber = yield* Effect.forkChild(

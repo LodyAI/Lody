@@ -1,10 +1,8 @@
 /**
- * End-to-end in-memory wire integration suite for ACP v2 negotiation, P1/P2/P3
- * capability routing, unified `session/prompt` + mid-turn `steerPrompt`, `state_update`
- * background work, child-session `subagent_update`, and `$/cancel_request` cancellation.
- *
- * Exercises real `@agentclientprotocol/sdk` `v2.agent()`, `v1.agent()`, and
- * `agentProtocolRouter()` over duplex Web `TransformStream` pairs without mocks or timers.
+ * Two-tier test suite for ACP v2 drivers:
+ * - Real in-memory wire E2E tests over `@agentclientprotocol/sdk` (`v2.agent()`,
+ *   `v1.agent()`, `agentProtocolRouter()`) with duplex Web `TransformStream` pairs.
+ * - Pure unit tests for V2 event mapping, legacy diff projection, and valve abort cleanup.
  */
 
 import http from 'node:http';
@@ -21,7 +19,7 @@ import type {
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
-import { asAgentWireSessionId } from '@lody/shared/agent-domain';
+import { asAgentWireSessionId, rootSessionScope } from '@lody/shared/agent-domain';
 import { describe, expect, it } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
@@ -35,14 +33,20 @@ import {
   AcpAuthenticationRequiredError,
   AgentClient,
   AgentSteerNotDeliveredError,
+  type AgentClientOptions,
   type NativeAgentWork,
 } from '../../agent-client';
-import { getSubmissionOutcomeFromError } from '../../runtime/legacy-facade';
+import { getSubmissionOutcomeFromError } from '../../runtime/session-runtime';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
-} from '../extensions/lody-extension-ports';
-import { createProtocolVersionCacheStore } from '../negotiate-connection';
+} from '../extensions/lody-extensions';
+import {
+  createProtocolVersionCacheStore,
+  negotiateWireDriverOnStream,
+} from '../negotiate-connection';
+import { mapV2SessionNotification } from './v2-event-mapper';
+import { projectV2NotificationToLegacyNotifications } from './v2-legacy-compat';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -93,10 +97,50 @@ const createDeferred = <T = void>() => {
   return { promise, resolve, reject };
 };
 
-describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routing', () => {
-  it('negotiates V2 in 1 RTT against a dual-stack router, filters MCP transports, and queries session/options', async () => {
+interface ConnectableAgent<Conn extends { readonly closed: Promise<void>; close?: () => void }> {
+  connect(stream: v1.Stream): Conn;
+}
+
+const withTestClient = async <Conn extends { readonly closed: Promise<void>; close?: () => void }>(
+  agent: ConnectableAgent<Conn>,
+  options: Omit<
+    AgentClientOptions,
+    'logger' | 'terminalManager' | 'onUpdateMessage' | 'onRequestPermission'
+  > &
+    Partial<Pick<AgentClientOptions, 'onUpdateMessage' | 'onRequestPermission'>>,
+  run: (ctx: {
+    readonly client: AgentClient;
+    readonly clientStream: v1.Stream;
+    readonly agentConn: Conn;
+    readonly clientSentMessages: v1.AnyMessage[];
+  }) => Promise<void>
+): Promise<void> => {
+  const { clientStream, agentStream, clientSentMessages } = createDuplexStreams();
+  const agentConn = agent.connect(agentStream);
+  const client = new AgentClient({
+    logger: createSilentLogger(),
+    terminalManager: {} as never,
+    onUpdateMessage: () => {},
+    onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    ...options,
+  });
+  try {
+    await run({ client, clientStream, agentConn, clientSentMessages });
+  } finally {
+    await client.shutdownRuntime();
+    if (typeof agentConn.close === 'function') {
+      agentConn.close();
+    } else {
+      await agentConn.closed;
+    }
+  }
+};
+
+describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
+  it('negotiates V2 in 1 RTT, probes session/options without session/new, filters MCP transports, and encodes /skill blocks', async () => {
     const v1Calls: string[] = [];
     const v2Calls: string[] = [];
+    const observedPrompts: v2.ContentBlock[][] = [];
 
     const legacyV1Agent = v1
       .agent({ name: 'dual-agent', version: '2.0.0' })
@@ -150,7 +194,12 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
             },
           ],
           availableCommands: [
-            { type: 'command', name: 'compact', description: 'Compact context' },
+            {
+              type: 'command',
+              name: 'compact',
+              description: 'Compact context',
+              input: { type: 'text', hint: '<branch>' },
+            },
             {
               type: 'skill',
               name: 'effect-ts',
@@ -175,70 +224,91 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
             },
           ],
           availableCommands: [
+            { type: 'command', name: 'compact', description: 'Compact context' },
             { type: 'skill', name: 'effect-ts', description: 'Effect workflows' },
           ],
         };
       })
-      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'm1' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        observedPrompts.push(params.prompt);
+        queueMicrotask(() => {
+          void client.notify(v2.methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+          });
+        });
+        return { messageId: `m-${observedPrompts.length}` };
+      })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
     const router = v2.agentProtocolRouter().withV1(legacyV1Agent).withV2(modernV2Agent);
-    const { clientStream, agentStream } = createDuplexStreams();
-    const routerConn = router.connect(agentStream);
 
-    const client = new AgentClient({
-      sessionId: 'lody-v2-1' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-      loadExternalMcpServers: async () => () => ({
-        servers: [
-          /** Unsupported stdio transport (agent only advertised `mcp.http`) must be filtered out for V2! */
-          { name: 'local-stdio', command: '/usr/local/bin/mcp-stdio', args: [], env: [] },
-          {
-            type: 'http' as const,
-            name: 'remote-http',
-            url: 'https://mcp.example.com',
-            headers: [],
-          },
-        ],
-        problems: [],
-      }),
-    });
+    /** Phase 1: `probeOptionsOnly: true` calls `session/options` and never `session/new`. */
+    await withTestClient(
+      router,
+      { sessionId: 'lody-probe-only' as SessionId, probeOptionsOnly: true },
+      async ({ client, clientStream }) => {
+        const probeRes = await client.startSession(clientStream, '/probe-dir');
+        expect(client.getProtocolVersion()).toBe(2);
+        expect(probeRes.sessionId).toBe('');
+        expect(v1Calls).toEqual([]);
+        expect(v2Calls).toEqual(['v2:initialize:2', 'v2:options:/probe-dir']);
+        const normalized = normalizeAcpSessionCapabilities(probeRes);
+        expect(normalized.models).toEqual([{ modelId: 'pro-v2', name: 'Pro V2' }]);
+        expect(normalized.availableCommands).toEqual([
+          { name: 'compact', description: 'Compact context', inputHint: '<branch>' },
+          { name: 'effect-ts', description: 'Effect workflows', kind: 'skill' },
+        ]);
+      }
+    );
 
-    try {
-      const response = await client.startSession(clientStream, '/workspace');
-      expect(client.getProtocolVersion()).toBe(2);
-      expect(response.sessionId).toBe('v2-sess-1');
-      expect(v1Calls).toEqual([]);
-      expect(v2Calls).toEqual(['v2:initialize:2', 'v2:new:1']);
-      expect(client.currentModel).toMatchObject({ modelId: 'pro-v2', name: 'Pro V2' });
-      expect(client.getAvailableCommands()).toEqual([
-        { name: 'effect-ts', description: 'Effect workflows', kind: 'skill' },
-      ]);
+    /** Phase 2: Live session filters unsupported stdio MCP and expands leading `/skill` prompts. */
+    await withTestClient(
+      router,
+      {
+        sessionId: 'lody-v2-1' as SessionId,
+        loadExternalMcpServers: async () => () => ({
+          servers: [
+            { name: 'local-stdio', command: '/usr/local/bin/mcp-stdio', args: [], env: [] },
+            {
+              type: 'http' as const,
+              name: 'remote-http',
+              url: 'https://mcp.example.com',
+              headers: [],
+            },
+          ],
+          problems: [],
+        }),
+      },
+      async ({ client, clientStream }) => {
+        const response = await client.startSession(clientStream, '/workspace');
+        expect(response.sessionId).toBe('v2-sess-1');
+        expect(v2Calls).toEqual([
+          'v2:initialize:2',
+          'v2:options:/probe-dir',
+          'v2:initialize:2',
+          'v2:new:1',
+        ]);
+        expect(client.currentModel).toMatchObject({ modelId: 'pro-v2', name: 'Pro V2' });
 
-      const discovered = await client.querySessionOptions('/workspace');
-      expect(discovered?.configOptions).toHaveLength(2);
-      expect(discovered?.availableCommands).toEqual([
-        { kind: 'command', name: 'compact', description: 'Compact context' },
-        {
-          kind: 'skill',
-          name: 'effect-ts',
-          description: 'Effect workflows',
-          path: '/skills/effect',
-        },
-      ]);
-    } finally {
-      await client.shutdownRuntime();
-      await routerConn.closed;
-    }
+        await client.prompt('v2-sess-1' as ACPSessionId, [
+          { type: 'text', text: '/effect-ts refactor runtime' },
+        ]);
+        await client.prompt('v2-sess-1' as ACPSessionId, [{ type: 'text', text: '/compact' }]);
+        expect(observedPrompts).toEqual([
+          [
+            { type: 'skill', name: 'effect-ts' },
+            { type: 'text', text: 'refactor runtime' },
+          ],
+          [{ type: 'text', text: '/compact' }],
+        ]);
+      }
+    );
   });
 
   it('downgrades to V1 in 1 RTT against v1.agent(), preserves V1 fs capabilities, and caches V1 for subsequent connects', async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'acp-v1-downgrade-'));
-    const sampleFile = path.join(tempDir, 'hello.txt');
-    await writeFile(sampleFile, 'hello from v1 fs', 'utf8');
+    await writeFile(path.join(tempDir, 'hello.txt'), 'hello from v1 fs', 'utf8');
 
     const sharedCache = createProtocolVersionCacheStore();
     let observedClientFsReadCap: boolean | undefined;
@@ -271,129 +341,131 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         })
         .onNotification(v1.methods.agent.session.cancel, async () => {});
 
-    const pair1 = createDuplexStreams();
-    const agentConn1 = makeV1Agent().connect(pair1.agentStream);
-    const receivedUpdates: AcpSessionNotification[] = [];
-
-    const client1 = new AgentClient({
-      sessionId: 'lody-downgrade-1' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      agentConfig: { cliType: 'custom', agentType: 'legacy-cli' },
-      agentVersionKey: '1.2.0',
-      versionCache: sharedCache,
-      onUpdateMessage: (u) => receivedUpdates.push(u),
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-
     try {
-      const started = await client1.startSession(pair1.clientStream, tempDir);
-      expect(client1.getProtocolVersion()).toBe(1);
-      expect(started.sessionId).toBe('v1-live-1');
-      expect(observedClientFsReadCap).toBe(true);
+      const receivedUpdates: AcpSessionNotification[] = [];
+      await withTestClient(
+        makeV1Agent(),
+        {
+          sessionId: 'lody-downgrade-1' as SessionId,
+          agentConfig: { cliType: 'custom', agentType: 'legacy-cli' },
+          agentVersionKey: '1.2.0',
+          versionCache: sharedCache,
+          onUpdateMessage: (u) => receivedUpdates.push(u),
+        },
+        async ({ client, clientStream, clientSentMessages }) => {
+          const started = await client.startSession(clientStream, tempDir);
+          expect(client.getProtocolVersion()).toBe(1);
+          expect(started.sessionId).toBe('v1-live-1');
+          expect(observedClientFsReadCap).toBe(true);
+          expect(
+            clientSentMessages.filter((m) => 'method' in m && m.method === 'initialize')
+          ).toHaveLength(1);
 
-      /** Only 1 `initialize` request was sent on the wire! */
-      const initRequests1 = pair1.clientSentMessages.filter(
-        (m) => 'method' in m && m.method === 'initialize'
+          const promptRes = await client.prompt('v1-live-1' as ACPSessionId, [
+            { type: 'text', text: 'read file' },
+          ]);
+          expect(promptRes?.stopReason).toBe('end_turn');
+          expect(receivedUpdates[0]?.update).toMatchObject({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'hello from v1 fs' },
+          });
+        }
       );
-      expect(initRequests1).toHaveLength(1);
 
-      const promptRes = await client1.prompt('v1-live-1' as ACPSessionId, [
-        { type: 'text', text: 'read file' },
-      ]);
-      expect(promptRes?.stopReason).toBe('end_turn');
-      expect(receivedUpdates).toHaveLength(1);
-      expect(receivedUpdates[0]?.update).toMatchObject({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'hello from v1 fs' },
-      });
-
-      /** Cache recorded protocolVersion 1; second connection skips V2 probe directly! */
       expect(sharedCache.exportSnapshot()).toEqual({ 'custom:legacy-cli@1.2.0': 1 });
 
-      const pair2 = createDuplexStreams();
-      const agentConn2 = makeV1Agent().connect(pair2.agentStream);
-      const client2 = new AgentClient({
-        sessionId: 'lody-downgrade-2' as SessionId,
-        logger: createSilentLogger(),
-        terminalManager: {} as never,
-        agentConfig: { cliType: 'custom', agentType: 'legacy-cli' },
-        agentVersionKey: '1.2.0',
-        versionCache: sharedCache,
-        onUpdateMessage: () => {},
-        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-      });
-
-      try {
-        await client2.startSession(pair2.clientStream, tempDir);
-        expect(client2.getProtocolVersion()).toBe(1);
-        const initRequests2 = pair2.clientSentMessages.filter(
-          (m) => 'method' in m && m.method === 'initialize'
-        );
-        expect(initRequests2).toHaveLength(1);
-        expect(
-          (initRequests2[0] as { params?: { protocolVersion?: number } }).params?.protocolVersion
-        ).toBe(1);
-      } finally {
-        await client2.shutdownRuntime();
-        agentConn2.close();
-      }
+      await withTestClient(
+        makeV1Agent(),
+        {
+          sessionId: 'lody-downgrade-2' as SessionId,
+          agentConfig: { cliType: 'custom', agentType: 'legacy-cli' },
+          agentVersionKey: '1.2.0',
+          versionCache: sharedCache,
+        },
+        async ({ client, clientStream, clientSentMessages }) => {
+          await client.startSession(clientStream, tempDir);
+          expect(client.getProtocolVersion()).toBe(1);
+          const initRequests = clientSentMessages.filter(
+            (m) => 'method' in m && m.method === 'initialize'
+          ) as Array<{ params?: { protocolVersion?: number } }>;
+          expect(initRequests.map((m) => m.params?.protocolVersion)).toEqual([1]);
+        }
+      );
     } finally {
-      await client1.shutdownRuntime();
-      agentConn1.close();
       await rm(tempDir, { recursive: true, force: true });
     }
   });
 
-  it('recovers cleanly to V1 when a strict V1 peer rejects V2 initialize with -32022', async () => {
+  it('recovers to V1 on strict -32022 rejection and closes underlying stream on negotiation abort', async () => {
     const strictV1Agent = v1
       .agent({ name: 'strict-v1', version: '1.0.0' })
       .onRequest(v1.methods.agent.initialize, async ({ params }) => {
         if (params.protocolVersion !== 1) {
           throw new v1.RequestError(
             -32022,
-            `Unsupported protocol version: ${params.protocolVersion}`,
-            {
-              requested: params.protocolVersion,
-              supported: [1],
-            }
+            `Unsupported protocol version: ${params.protocolVersion}`
           );
         }
-        return {
-          protocolVersion: 1,
-          agentCapabilities: {},
-        };
+        return { protocolVersion: 1, agentCapabilities: {} };
       })
       .onRequest(v1.methods.agent.session.new, async () => ({ sessionId: 'strict-v1-sess' }))
       .onRequest(v1.methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }))
       .onNotification(v1.methods.agent.session.cancel, async () => {});
 
-    const { clientStream, agentStream, clientSentMessages } = createDuplexStreams();
-    const strictConn = strictV1Agent.connect(agentStream);
+    await withTestClient(
+      strictV1Agent,
+      { sessionId: 'lody-strict-v1' as SessionId },
+      async ({ client, clientStream, clientSentMessages }) => {
+        const res = await client.startSession(clientStream, '/workspace');
+        expect(client.getProtocolVersion()).toBe(1);
+        expect(res.sessionId).toBe('strict-v1-sess');
+        const initMessages = clientSentMessages.filter(
+          (m) => 'method' in m && m.method === 'initialize'
+        ) as Array<{ params: { protocolVersion: number } }>;
+        expect(initMessages.map((m) => m.params.protocolVersion)).toEqual([2, 1]);
+      }
+    );
 
-    const client = new AgentClient({
-      sessionId: 'lody-strict-v1' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    /** Verify P0 valve abort fix: aborting during V2 initialize cancels & closes underlying stream. */
+    let underlyingCancelled = false;
+    let underlyingAborted = false;
+    const rawStream: v1.Stream = {
+      readable: new ReadableStream({
+        cancel() {
+          underlyingCancelled = true;
+        },
+      }),
+      writable: new WritableStream({
+        abort() {
+          underlyingAborted = true;
+        },
+      }),
+    };
+    const controller = new AbortController();
+    const pending = negotiateWireDriverOnStream({
+      target: rawStream,
+      signal: controller.signal,
+      v2InitRequest: {
+        protocolVersion: 2,
+        info: { name: 'test', version: '1.0.0' },
+        capabilities: {},
+      },
+      v1InitRequest: { protocolVersion: v1.PROTOCOL_VERSION, clientCapabilities: {} },
+      v2Callbacks: {
+        sessionUpdate: async () => {},
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      },
+      v1Callbacks: {
+        sessionUpdate: async () => {},
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      },
     });
-
-    try {
-      const res = await client.startSession(clientStream, '/workspace');
-      expect(client.getProtocolVersion()).toBe(1);
-      expect(res.sessionId).toBe('strict-v1-sess');
-      const initMessages = clientSentMessages.filter(
-        (m) => 'method' in m && m.method === 'initialize'
-      ) as Array<{ params: { protocolVersion: number } }>;
-      expect(initMessages.map((m) => m.params.protocolVersion)).toEqual([2, 1]);
-    } finally {
-      await client.shutdownRuntime();
-      strictConn.close();
-    }
+    queueMicrotask(() => controller.abort(new Error('cancelled by caller')));
+    await expect(pending).rejects.toThrow();
+    expect(underlyingCancelled || underlyingAborted).toBe(true);
   });
 
-  it('routes overlapping capabilities to V2 (archive, cursorId fork, set_title) while retaining Lody-only goal extension', async () => {
+  it('routes overlapping capabilities to V2 (P2 > P3), retains Lody-only goal, and falls back to P3 archive when V2 archive is omitted', async () => {
     const wireLog: string[] = [];
 
     const v2AgentWithOverlap = v2
@@ -402,12 +474,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         protocolVersion: 2,
         info: { name: 'overlap-v2', version: '2.1.0' },
         capabilities: {
-          session: {
-            archive: {},
-            fork: {},
-            title: {},
-            status: {},
-          },
+          session: { archive: {}, fork: {}, title: {}, status: {} },
           _meta: {
             'ai.lody/session_archive': { version: 1, mode: 'native' },
             'ai.lody/fork_at_turn': { version: 1 },
@@ -459,90 +526,102 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         });
         return { messageId: 'turn-1' };
       })
-      .onRequest('*', async ({ method, params }) => {
+      .onRequest('*', async ({ method }) => {
         wireLog.push(`ext:${method}`);
         if (method === LODY_EXTENSION_METHODS.sessionGoal) {
-          return {
-            goal: {
-              objective: 'Keep shipping',
-              status: 'paused',
-              ...(typeof params === 'object' && params !== null ? {} : {}),
-            },
-          };
+          return { goal: { objective: 'Keep shipping', status: 'paused' } };
         }
         return {};
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
-    const { clientStream, agentStream } = createDuplexStreams();
-    const agentConn = v2AgentWithOverlap.connect(agentStream);
+    await withTestClient(
+      v2AgentWithOverlap,
+      { sessionId: 'lody-overlap' as SessionId },
+      async ({ client, clientStream }) => {
+        await client.startSession(clientStream, '/workspace');
+        await client.prompt('v2-root' as ACPSessionId, [{ type: 'text', text: 'first turn' }]);
+        await client.setSessionArchived('v2-root' as ACPSessionId, true);
+        await client.setSessionArchived('v2-root' as ACPSessionId, false);
+        expect(await client.setSessionTitle('v2-root' as ACPSessionId, 'Clean V2 Title')).toBe(
+          true
+        );
+        const forked = await client.prepareReplacementSession('turn-1');
+        expect(forked.sessionId).toBe('v2-forked');
+        await client.controlGoal('pause');
+      }
+    );
 
-    const client = new AgentClient({
-      sessionId: 'lody-overlap' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
+    expect(wireLog).toEqual([
+      'v2:archive:v2-root',
+      'v2:unarchive:v2-root',
+      'v2:set_title:Clean V2 Title',
+      'v2:fork:cur-after-turn-1:false',
+      `ext:${LODY_EXTENSION_METHODS.sessionGoal}`,
+    ]);
 
-    try {
-      await client.startSession(clientStream, '/workspace');
-      await client.prompt('v2-root' as ACPSessionId, [{ type: 'text', text: 'first turn' }]);
+    /** When V2 omits `capabilities.session.archive`, P3 `_lody/session/archive` handles archive/unarchive. */
+    const p3ArchiveLog: string[] = [];
+    const p3FallbackAgent = v2
+      .agent({ name: 'p3-archive-v2', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'p3-archive-v2', version: '2.0.0' },
+        capabilities: {
+          session: {},
+          _meta: { 'ai.lody/session_archive': { version: 1, mode: 'native' } },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-p3-sess' }))
+      .onRequest('*', async ({ method, params }) => {
+        p3ArchiveLog.push(`${method}:${String((params as { sessionId?: unknown })?.sessionId)}`);
+        return {};
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
 
-      await client.setSessionArchived('v2-root' as ACPSessionId, true);
-      await client.setSessionArchived('v2-root' as ACPSessionId, false);
-      const updatedTitle = await client.setSessionTitle(
-        'v2-root' as ACPSessionId,
-        'Clean V2 Title'
-      );
-      expect(updatedTitle).toBe(true);
-
-      const forked = await client.prepareReplacementSession('turn-1');
-      expect(forked.sessionId).toBe('v2-forked');
-
-      /** Lody-unique Goal control still uses `_lody/session/goal` on V2! */
-      await client.controlGoal('pause');
-
-      expect(wireLog).toEqual([
-        'v2:archive:v2-root',
-        'v2:unarchive:v2-root',
-        'v2:set_title:Clean V2 Title',
-        'v2:fork:cur-after-turn-1:false',
-        `ext:${LODY_EXTENSION_METHODS.sessionGoal}`,
-      ]);
-    } finally {
-      await client.shutdownRuntime();
-      agentConn.close();
-    }
+    await withTestClient(
+      p3FallbackAgent,
+      { sessionId: 'lody-p3-archive' as SessionId },
+      async ({ client, clientStream }) => {
+        await client.startSession(clientStream, '/workspace');
+        expect(client.getSessionPorts()?.archive?.strategy).toBe('lody-extension-native');
+        await client.setSessionArchived('v2-p3-sess' as ACPSessionId, true);
+        await client.setSessionArchived('v2-p3-sess' as ACPSessionId, false);
+      }
+    );
+    expect(p3ArchiveLog).toEqual([
+      `${LODY_EXTENSION_METHODS.sessionArchive}:v2-p3-sess`,
+      `${LODY_EXTENSION_METHODS.sessionUnarchive}:v2-p3-sess`,
+    ]);
   });
 
-  it('executes V2 foreground prompt, mid-turn steerPrompt, background state_update, child-session subagent_update, and $/cancel_request', async () => {
+  it('handles V2 prompt receipt ordering, pre-insert auth refusal, mid-turn steerPrompt, background work, child subagent, and $/cancel_request', async () => {
     const allowFinishTurn = createDeferred<void>();
     const runningObserved = createDeferred<void>();
     const idleClearedObserved = createDeferred<void>();
     const permissionStarted = createDeferred<void>();
     const cancelPermController = new AbortController();
     let promptCallCount = 0;
-    let rejectNextPrompt = false;
+    let promptErrorMode: 'none' | 'refuse_steer' | 'require_auth' = 'none';
     let permissionOutcomeObserved: string | undefined;
     let agentTurnTask: Promise<void> = Promise.resolve();
-    let agentConnectionRef: v2.AgentConnection | null = null;
+    const eventsOrder: string[] = [];
 
     const v2StreamingAgent = v2
       .agent({ name: 'streaming-v2', version: '2.0.0' })
       .onRequest(v2.methods.agent.initialize, async () => ({
         protocolVersion: 2,
         info: { name: 'streaming-v2', version: '2.0.0' },
-        capabilities: {
-          session: {
-            prompt: { image: {}, embeddedContext: {}, skill: {} },
-          },
-        },
+        capabilities: { session: { prompt: { image: {}, embeddedContext: {}, skill: {} } } },
+        authMethods: [{ methodId: 'oauth', name: 'Sign in with OAuth' }],
       }))
       .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-live' }))
       .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
-        if (rejectNextPrompt) {
+        if (promptErrorMode === 'refuse_steer') {
           throw v2.RequestError.invalidRequest('Turn just closed before steer arrived');
+        }
+        if (promptErrorMode === 'require_auth') {
+          throw new v2.RequestError(-32000, 'Authentication required');
         }
         promptCallCount += 1;
         if (promptCallCount === 1) {
@@ -554,14 +633,6 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
             await client.notify(v2.methods.client.session.update, {
               sessionId: params.sessionId,
               update: {
-                sessionUpdate: 'user_message',
-                messageId: 'u-1',
-                content: [{ type: 'text', text: 'initial user prompt' }],
-              },
-            });
-            await client.notify(v2.methods.client.session.update, {
-              sessionId: params.sessionId,
-              update: {
                 sessionUpdate: 'subagent_update',
                 sessionId: 'child-sess-1',
                 title: 'Explorer Subagent',
@@ -569,16 +640,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
                 capabilities: { cancel: {} },
               },
             });
-            await client.notify(v2.methods.client.session.update, {
-              sessionId: 'child-sess-1',
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                messageId: 'child-msg-1',
-                content: { type: 'text', text: 'child finding' },
-              },
-            });
 
-            /** Trigger a permission request that the agent cancels via $/cancel_request! */
             const permPromise = client.request(
               v2.methods.client.session.requestPermission,
               {
@@ -599,8 +661,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
             );
             await permissionStarted.promise;
             cancelPermController.abort();
-            const permRes = await permPromise;
-            permissionOutcomeObserved = permRes.outcome.outcome;
+            permissionOutcomeObserved = (await permPromise).outcome.outcome;
 
             await allowFinishTurn.promise;
             await client.notify(v2.methods.client.session.update, {
@@ -623,354 +684,105 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
           })();
           return { messageId: 'u-1' };
         }
-
-        /** Second `session/prompt` during active turn is mid-turn V2 steer! */
         expect(params.idempotencyKey).toBeTruthy();
         return { messageId: 'u-steer-2' };
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
-    const { clientStream, agentStream } = createDuplexStreams();
-    agentConnectionRef = v2StreamingAgent.connect(agentStream);
-
     const nativeWorkLog: NativeAgentWork[] = [];
-    const client = new AgentClient({
-      sessionId: 'lody-v2-turn' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onNativeWorkChanged: (w) => {
-        nativeWorkLog.push(w);
-        if (w === 'running') runningObserved.resolve();
-        if (w === null) idleClearedObserved.resolve();
+    await withTestClient(
+      v2StreamingAgent,
+      {
+        sessionId: 'lody-v2-turn' as SessionId,
+        onUpdateMessage: (u) => {
+          if (u.update.sessionUpdate === 'agent_message_chunk') {
+            eventsOrder.push('assistant_chunk');
+          }
+        },
+        onNativeWorkChanged: (w) => {
+          nativeWorkLog.push(w);
+          if (w === 'running') runningObserved.resolve();
+          if (w === null) idleClearedObserved.resolve();
+        },
+        onRequestPermission: async () => {
+          permissionStarted.resolve();
+          return await new Promise<never>(() => {});
+        },
       },
-      onRequestPermission: async () => {
-        permissionStarted.resolve();
-        /** Never resolves on its own — cancelled by agent's `$/cancel_request`! */
-        return await new Promise<never>(() => {});
-      },
-    });
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+        expect(client.supportsAcknowledgedSteer()).toBe(true);
 
-    try {
-      await client.startSession(clientStream, '/workspace');
-      expect(client.supportsAcknowledgedSteer()).toBe(true);
-
-      const fgTurn = client.prompt('v2-live' as ACPSessionId, [
-        { type: 'text', text: 'initial user prompt' },
-      ]);
-      await runningObserved.promise;
-      expect(client.getNativeWork()).toBe('running');
-
-      /** Mid-turn V2 steer via standard `session/prompt`. */
-      const steerRun = client.steerPrompt('v2-live' as ACPSessionId, [
-        { type: 'text', text: 'also check cancellation' },
-      ]);
-      const steerVerdict = await steerRun.outcome;
-      expect(steerVerdict.outcome).toBe('applied');
-      if (steerVerdict.outcome === 'applied') {
-        steerVerdict.application.release();
-      }
-
-      /** Provable V2 steer refusal (`-32600`) maps to `not-applied`. */
-      rejectNextPrompt = true;
-      const refusedSteer = client.steerPrompt('v2-live' as ACPSessionId, [
-        { type: 'text', text: 'too late' },
-      ]);
-      const refusedVerdict = await refusedSteer.outcome;
-      expect(refusedVerdict.outcome).toBe('not-applied');
-      if (refusedVerdict.outcome === 'not-applied') {
-        expect(refusedVerdict.error).toBeInstanceOf(AgentSteerNotDeliveredError);
-      }
-
-      allowFinishTurn.resolve();
-      await agentTurnTask;
-      const completed = await fgTurn;
-      expect(completed?.stopReason).toBe('end_turn');
-      expect(permissionOutcomeObserved).toBe('cancelled');
-
-      /** Background terminal work keeps `getNativeWork() === 'background'` until cleared! */
-      expect(client.getNativeWork()).toBe('background');
-      await agentConnectionRef.client.notify(v2.methods.client.session.update, {
-        sessionId: 'v2-live',
-        update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
-      });
-      await idleClearedObserved.promise;
-      expect(client.getNativeWork()).toBeNull();
-      expect(nativeWorkLog).toEqual(['running', 'background', null]);
-
-      /** Entity store isolated root vs child session partitions cleanly and marked prompt echoes! */
-      const store = await client.getSessionRuntime().getEntityStore();
-      const rootPart = store.partitions.get(asAgentWireSessionId('v2-live'));
-      const childPart = store.partitions.get(asAgentWireSessionId('child-sess-1'));
-      expect(rootPart?.messages.get('u-1')?.isAcknowledgedLocalEcho).toBe(true);
-      expect(rootPart?.acknowledgedPromptMessageIds.has('u-steer-2')).toBe(true);
-      expect(rootPart?.subagents.get('child-sess-1')?.childSessionId).toBe('child-sess-1');
-      expect(childPart?.messages.get('child-msg-1')?.blocks).toEqual([
-        { type: 'text', text: 'child finding' },
-      ]);
-    } finally {
-      await client.shutdownRuntime();
-      agentConnectionRef.close();
-    }
-  });
-
-  it('replays V2 history via session/resume (replayFrom: start + content: [] reset + replay_complete) and falls back to P3 archive when V2 archive is omitted', async () => {
-    const archiveCalls: string[] = [];
-
-    const replayV2Agent = v2
-      .agent({ name: 'replay-v2', version: '2.0.0' })
-      .onRequest(v2.methods.agent.initialize, async () => ({
-        protocolVersion: 2,
-        info: { name: 'replay-v2', version: '2.0.0' },
-        capabilities: {
-          session: {
-            status: {},
-          },
-          _meta: {
-            'ai.lody/session_archive': { version: 1, mode: 'native' },
-          },
-        },
-      }))
-      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-replay-sess' }))
-      .onRequest(v2.methods.agent.session.resume, async ({ params, client }) => {
-        if (
-          params.replayFrom &&
-          'type' in params.replayFrom &&
-          params.replayFrom.type === 'start'
-        ) {
-          await client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: 'agent_message',
-              messageId: 'replayed-a1',
-              content: [],
+        const insertedReceiptSeen = createDeferred<void>();
+        const fgTurn = client.prompt(
+          'v2-live' as ACPSessionId,
+          [{ type: 'text', text: 'initial user prompt' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              eventsOrder.push(
+                `outcome:${outcome.status}:${'messageId' in outcome ? outcome.messageId : ''}`
+              );
+              insertedReceiptSeen.resolve();
             },
-          });
-          await client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              messageId: 'replayed-a1',
-              content: { type: 'text', text: 'Replayed cleanly' },
-            },
-          });
-          await client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: { sessionUpdate: 'replay_complete' },
-          });
+          }
+        );
+
+        await insertedReceiptSeen.promise;
+        expect(eventsOrder).toEqual(['outcome:inserted:u-1']);
+        await runningObserved.promise;
+        expect(client.getNativeWork()).toBe('running');
+
+        /** Mid-turn V2 steer via standard `session/prompt`. */
+        const steerVerdict = await client.steerPrompt('v2-live' as ACPSessionId, [
+          { type: 'text', text: 'also check cancellation' },
+        ]).outcome;
+        expect(steerVerdict.outcome).toBe('applied');
+        if (steerVerdict.outcome === 'applied') steerVerdict.application.release();
+
+        /** Provable V2 steer refusal (`-32600`) maps to `not-applied`. */
+        promptErrorMode = 'refuse_steer';
+        const refusedVerdict = await client.steerPrompt('v2-live' as ACPSessionId, [
+          { type: 'text', text: 'too late' },
+        ]).outcome;
+        expect(refusedVerdict.outcome).toBe('not-applied');
+        if (refusedVerdict.outcome === 'not-applied') {
+          expect(refusedVerdict.error).toBeInstanceOf(AgentSteerNotDeliveredError);
         }
-        await client.notify(v2.methods.client.session.update, {
-          sessionId: params.sessionId,
-          update: { sessionUpdate: 'state_update', state: 'idle' },
+
+        allowFinishTurn.resolve();
+        await agentTurnTask;
+        const completed = await fgTurn;
+        expect(completed?.stopReason).toBe('end_turn');
+        expect(eventsOrder).toEqual(['outcome:inserted:u-1', 'assistant_chunk']);
+        expect(permissionOutcomeObserved).toBe('cancelled');
+
+        expect(client.getNativeWork()).toBe('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-live',
+          update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
         });
-        return {};
-      })
-      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'm1' }))
-      .onRequest('*', async ({ method, params }) => {
-        if (
-          method === LODY_EXTENSION_METHODS.sessionArchive ||
-          method === LODY_EXTENSION_METHODS.sessionUnarchive
-        ) {
-          archiveCalls.push(
-            `p3:${method}:${String((params as { sessionId?: unknown })?.sessionId)}`
-          );
-        }
-        return {};
-      })
-      .onNotification(v2.methods.agent.session.cancel, async () => {});
+        await idleClearedObserved.promise;
+        expect(nativeWorkLog).toEqual(['running', 'background', null]);
 
-    const { clientStream, agentStream } = createDuplexStreams();
-    const agentConn = replayV2Agent.connect(agentStream);
-
-    const client = new AgentClient({
-      sessionId: 'lody-v2-replay' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-
-    try {
-      await client.startSession(clientStream, '/workspace');
-      const ports = client.getSessionPorts();
-      expect(ports?.archive?.strategy).toBe('lody-extension-native');
-
-      await client.setSessionArchived('v2-replay-sess' as ACPSessionId, true);
-      await client.setSessionArchived('v2-replay-sess' as ACPSessionId, false);
-      expect(archiveCalls).toEqual([
-        `p3:${LODY_EXTENSION_METHODS.sessionArchive}:v2-replay-sess`,
-        `p3:${LODY_EXTENSION_METHODS.sessionUnarchive}:v2-replay-sess`,
-      ]);
-
-      const replaySessionId = asAgentWireSessionId('v2-replay-sess');
-      await client.getSessionRuntime().ingestEvents([
-        {
-          kind: 'message_upserted',
-          scope: {
-            kind: 'root',
-            rootSessionId: replaySessionId,
-            sessionId: replaySessionId,
-            parentSessionId: null,
-          },
-          role: 'assistant',
-          messageId: 'replayed-a1',
-          content: [{ type: 'text', text: 'stale pre-replay content' }],
-        },
-      ]);
-
-      await ports?.lifecycle.resumeSession?.({
-        sessionId: replaySessionId,
-        cwd: '/workspace',
-        mcpServers: [],
-        mode: 'replay_from_start',
-      });
-
-      const store = await client.getSessionRuntime().getEntityStore();
-      const part = store.partitions.get(replaySessionId);
-      expect(part?.replayCompleted).toBe(true);
-      expect(part?.messages.get('replayed-a1')?.blocks).toEqual([
-        { type: 'text', text: 'Replayed cleanly' },
-      ]);
-    } finally {
-      await client.shutdownRuntime();
-      agentConn.close();
-    }
-  });
-
-  it('probes V2 capabilities via session/options without session/new and encodes leading /skill prompts as V2 skill blocks', async () => {
-    const agentLog: string[] = [];
-    const observedPrompts: v2.ContentBlock[][] = [];
-
-    const skillV2Agent = v2
-      .agent({ name: 'skill-probe-v2', version: '2.2.0' })
-      .onRequest(v2.methods.agent.initialize, async () => ({
-        protocolVersion: 2,
-        info: { name: 'skill-probe-v2', version: '2.2.0' },
-        capabilities: {
-          session: {
-            options: {},
-            prompt: { skill: {} },
-          },
-        },
-      }))
-      .onRequest(v2.methods.agent.session.options, async ({ params }) => {
-        agentLog.push(`options:${params.cwd}`);
-        return {
-          configOptions: [
-            {
-              configId: 'model',
-              name: 'Model',
-              category: 'model',
-              type: 'select',
-              currentValue: 'v2-fast',
-              options: [{ value: 'v2-fast', name: 'V2 Fast' }],
-            },
-          ],
-          availableCommands: [
-            {
-              type: 'command',
-              name: 'compact',
-              description: 'Compact context',
-              input: { type: 'text', hint: '<branch>' },
-            },
-            {
-              type: 'skill',
-              name: 'review-pr',
-              description: 'Review PR changes',
-            },
-          ],
-        };
-      })
-      .onRequest(v2.methods.agent.session.new, async () => {
-        agentLog.push('new_session');
-        return {
-          sessionId: 'v2-skill-sess',
-          availableCommands: [
-            {
-              type: 'command',
-              name: 'compact',
-              description: 'Compact context',
-              input: { type: 'text', hint: '<branch>' },
-            },
-            {
-              type: 'skill',
-              name: 'review-pr',
-              description: 'Review PR changes',
-            },
-          ],
-        };
-      })
-      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
-        observedPrompts.push(params.prompt);
-        queueMicrotask(() => {
-          void client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
-          });
+        /** Pre-insertion auth refusal (`-32000`) raises `AcpAuthenticationRequiredError` with verdict. */
+        promptErrorMode = 'require_auth';
+        const authOutcomes: unknown[] = [];
+        const caughtAuthError = await client
+          .prompt('v2-live' as ACPSessionId, [{ type: 'text', text: 'needs auth' }], {
+            onSubmissionOutcome: (o) => authOutcomes.push(o),
+          })
+          .catch((e: unknown) => e);
+        expect(caughtAuthError).toBeInstanceOf(AcpAuthenticationRequiredError);
+        expect(getSubmissionOutcomeFromError(caughtAuthError)).toMatchObject({
+          status: 'rejected_before_insert',
+          code: -32000,
+          isAuthRequired: true,
         });
-        return { messageId: `msg-${observedPrompts.length}` };
-      })
-      .onNotification(v2.methods.agent.session.cancel, async () => {});
-
-    /** Phase 1: `probeOptionsOnly: true` calls `session/options` and never `session/new`. */
-    const probePair = createDuplexStreams();
-    const probeConn = skillV2Agent.connect(probePair.agentStream);
-    const probeClient = new AgentClient({
-      sessionId: 'lody-probe-only' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      probeOptionsOnly: true,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-    try {
-      const probeRes = await probeClient.startSession(probePair.clientStream, '/probe-dir');
-      expect(probeRes.sessionId).toBe('');
-      expect(agentLog).toEqual(['options:/probe-dir']);
-      const normalized = normalizeAcpSessionCapabilities(probeRes);
-      expect(normalized.models).toEqual([{ modelId: 'v2-fast', name: 'V2 Fast' }]);
-      expect(normalized.availableCommands).toEqual([
-        { name: 'compact', description: 'Compact context', inputHint: '<branch>' },
-        {
-          name: 'review-pr',
-          description: 'Review PR changes',
-          kind: 'skill',
-        },
-      ]);
-    } finally {
-      await probeClient.shutdownRuntime();
-      probeConn.close();
-    }
-
-    /** Phase 2: Real session encodes `/review-pr focus on auth` as `{ type: 'skill' }` + text, while `/compact` stays text. */
-    const livePair = createDuplexStreams();
-    const liveConn = skillV2Agent.connect(livePair.agentStream);
-    const liveClient = new AgentClient({
-      sessionId: 'lody-skill-live' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-    try {
-      await liveClient.startSession(livePair.clientStream, '/workspace');
-      await liveClient.prompt('v2-skill-sess' as ACPSessionId, [
-        { type: 'text', text: '/review-pr focus on auth' },
-      ]);
-      await liveClient.prompt('v2-skill-sess' as ACPSessionId, [
-        { type: 'text', text: '/compact' },
-      ]);
-      expect(observedPrompts).toEqual([
-        [
-          { type: 'skill', name: 'review-pr' },
-          { type: 'text', text: 'focus on auth' },
-        ],
-        [{ type: 'text', text: '/compact' }],
-      ]);
-    } finally {
-      await liveClient.shutdownRuntime();
-      liveConn.close();
-    }
+        expect(authOutcomes).toEqual([
+          expect.objectContaining({ status: 'rejected_before_insert', code: -32000 }),
+        ]);
+      }
+    );
   });
 
   it('bridges V2 mcp/message requests and SSE notifications out-of-process to lody-mcp-http-host and enforces session admission', async () => {
@@ -1030,11 +842,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       .onRequest(v2.methods.agent.initialize, async () => ({
         protocolVersion: 2,
         info: { name: 'sandboxed-v2-agent', version: '2.0.0' },
-        capabilities: {
-          session: {
-            mcp: { acp: {} },
-          },
-        },
+        capabilities: { session: { mcp: { acp: {} } } },
       }))
       .onRequest(v2.methods.agent.session.new, async ({ params }) => {
         mountedServers = params.mcpServers;
@@ -1042,20 +850,14 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       })
       .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
         const acpServer = mountedServers.find(v2.isMcpServerAcp);
-        if (!acpServer) {
-          throw new Error('Expected built-in Lody MCP server mounted with type=acp');
-        }
-        const outcome = await mcpCaller.request(
+        if (!acpServer) throw new Error('Expected built-in Lody MCP server mounted with type=acp');
+        await mcpCaller.request(
           client,
           acpServer.serverId,
           'tools/call',
           { name: 'lody_catalog', arguments: { action: 'projects' } },
-          {
-            sessionId: params.sessionId,
-            onNotification: (n) => receivedNotifications.push(n),
-          }
+          { sessionId: params.sessionId, onNotification: (n) => receivedNotifications.push(n) }
         );
-
         await mcpCaller
           .request(
             client,
@@ -1067,17 +869,6 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
           .catch((err: { code?: number }) => {
             spoofedErrorCode = err.code;
           });
-
-        const text =
-          'result' in outcome ? JSON.stringify(outcome.result) : `err:${outcome.error.message}`;
-        await client.notify(v2.methods.client.session.update, {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: 'agent_message',
-            messageId: 'a-mcp',
-            content: [{ type: 'text', text }],
-          },
-        });
         await client.notify(v2.methods.client.session.update, {
           sessionId: params.sessionId,
           update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
@@ -1086,32 +877,28 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
-    const { clientStream, agentStream } = createDuplexStreams();
-    const agentConn = sandboxedAgent.connect(agentStream);
-
-    const client = new AgentClient({
-      sessionId: 'lody-mcp-bridge' as SessionId,
-      workspaceId: 'ws-123' as WorkspaceId,
-      machineId: 'mach-456' as MachineId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      mcpHttpEndpointOverride: () => ({
-        url: `http://127.0.0.1:${port}/mcp`,
-        token: 'secret-host-bearer-token',
-      }),
-      onUpdateMessage: () => {},
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
-
     try {
-      await client.startSession(clientStream, '/sandbox/project');
-      expect(mountedServers).toHaveLength(1);
-      expect(mountedServers[0]).toMatchObject({ type: 'acp', name: 'lody' });
+      await withTestClient(
+        sandboxedAgent,
+        {
+          sessionId: 'lody-mcp-bridge' as SessionId,
+          workspaceId: 'ws-123' as WorkspaceId,
+          machineId: 'mach-456' as MachineId,
+          mcpHttpEndpointOverride: () => ({
+            url: `http://127.0.0.1:${port}/mcp`,
+            token: 'secret-host-bearer-token',
+          }),
+        },
+        async ({ client, clientStream }) => {
+          await client.startSession(clientStream, '/sandbox/project');
+          expect(mountedServers).toEqual([expect.objectContaining({ type: 'acp', name: 'lody' })]);
+          const promptRes = await client.prompt('v2-mcp-sess' as ACPSessionId, [
+            { type: 'text', text: 'call mcp' },
+          ]);
+          expect(promptRes?.stopReason).toBe('end_turn');
+        }
+      );
 
-      const promptRes = await client.prompt('v2-mcp-sess' as ACPSessionId, [
-        { type: 'text', text: 'call mcp' },
-      ]);
-      expect(promptRes?.stopReason).toBe('end_turn');
       expect(observedHeaders).toHaveLength(1);
       expect(observedHeaders[0]).toMatchObject({
         authorization: 'Bearer secret-host-bearer-token',
@@ -1126,15 +913,10 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         ),
       });
       expect(receivedNotifications).toEqual([
-        {
-          method: 'notifications/progress',
-          params: { step: 'querying-out-of-process-host' },
-        },
+        { method: 'notifications/progress', params: { step: 'querying-out-of-process-host' } },
       ]);
       expect(spoofedErrorCode).toBe(-32602);
     } finally {
-      await client.shutdownRuntime();
-      agentConn.close();
       await new Promise<void>((resolve) => {
         httpHost.closeAllConnections();
         httpHost.close(() => resolve());
@@ -1142,7 +924,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     }
   });
 
-  it('supports standalone sessionless V2 archive/unarchive and rate-limit queries', async () => {
+  it('supports standalone sessionless V2 archive and rate-limit queries', async () => {
     const standaloneLog: string[] = [];
     const standaloneV2Agent = v2
       .agent({ name: 'standalone-v2', version: '2.0.0' })
@@ -1151,9 +933,7 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
         info: { name: 'standalone-v2', version: '2.0.0' },
         capabilities: {
           session: { archive: {} },
-          _meta: {
-            'ai.lody/rate_limits': { version: 1, query: true },
-          },
+          _meta: { 'ai.lody/rate_limits': { version: 1, query: true } },
         },
       }))
       .onRequest(v2.methods.agent.session.archive, async ({ params }) => {
@@ -1187,12 +967,13 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     const archivePair = createDuplexStreams();
     const archiveConn = standaloneV2Agent.connect(archivePair.agentStream);
     try {
-      const res = await initializeAndSetStandaloneSessionArchived(archivePair.clientStream, {
-        nativeSessionId: 'native-s-42',
-        archived: true,
-        shouldApply: async () => true,
-      });
-      expect(res).toBe('native');
+      expect(
+        await initializeAndSetStandaloneSessionArchived(archivePair.clientStream, {
+          nativeSessionId: 'native-s-42',
+          archived: true,
+          shouldApply: async () => true,
+        })
+      ).toBe('native');
     } finally {
       archiveConn.close();
     }
@@ -1201,146 +982,102 @@ describe('ACP v2 wire protocol driver, V2-first negotiation, and P1/P2/P3 routin
     const quotaConn = standaloneV2Agent.connect(quotaPair.agentStream);
     try {
       const snapshot = await initializeAndQueryAcpRateLimits(quotaPair.clientStream);
-      expect(snapshot.rateLimits).toHaveLength(1);
-      expect(snapshot.rateLimits[0]).toMatchObject({
-        limitId: '5h',
-        scope: { providerId: 'synthetic' },
-      });
+      expect(snapshot.rateLimits).toEqual([
+        expect.objectContaining({ limitId: '5h', scope: { providerId: 'synthetic' } }),
+      ]);
     } finally {
       quotaConn.close();
     }
 
     expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
   });
+});
 
-  it('surfaces V2 prompt SubmissionOutcome receipt before turn completion and classifies pre-insert auth refusal', async () => {
-    let requireAuth = false;
-    let releaseTurnIdle: (() => void) | undefined;
-    const turnIdleGate = new Promise<void>((resolve) => {
-      releaseTurnIdle = resolve;
-    });
+describe('V2 event mapper & legacy compat pure unit invariants', () => {
+  it('maps session_message_chunk with role session_message and preserves multi-file diffs without duplicating patches', () => {
+    const scope = rootSessionScope(asAgentWireSessionId('v2-unit-1'));
 
-    const v2TurnAgent = v2
-      .agent({ name: 'v2-receipt-agent', version: '2.0.0' })
-      .onRequest(v2.methods.agent.initialize, async () => ({
-        protocolVersion: 2,
-        info: { name: 'v2-receipt-agent', version: '2.0.0' },
-        capabilities: { session: {} },
-        authMethods: [
+    const sessionMsgEvents = mapV2SessionNotification(
+      {
+        sessionId: 'v2-unit-1',
+        update: {
+          sessionUpdate: 'session_message_chunk',
+          messageId: 'sm-1',
+          content: { type: 'text', text: 'System notice' },
+        },
+      },
+      () => scope
+    );
+    expect(sessionMsgEvents).toEqual([
+      {
+        kind: 'message_chunk',
+        scope,
+        role: 'session_message',
+        messageId: 'sm-1',
+        block: { type: 'text', text: 'System notice' },
+      },
+    ]);
+
+    const multiFileUpdate: v2.UpdateSessionNotification = {
+      sessionId: 'v2-unit-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-diff-1',
+        title: 'Edit two files',
+        content: [
           {
-            methodId: 'oauth',
-            name: 'Sign in with OAuth',
+            type: 'diff',
+            changes: [
+              { operation: 'add', path: 'src/a.ts' },
+              { operation: 'modify', path: 'src/b.ts' },
+            ],
+            patch: { format: 'git', text: 'diff --git a/src/a.ts b/src/a.ts' },
           },
         ],
-      }))
-      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-receipt-sess' }))
-      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
-        if (requireAuth) {
-          throw new v2.RequestError(-32000, 'Authentication required');
-        }
-        void (async () => {
-          await turnIdleGate;
-          await client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              messageId: 'a-1',
-              content: { type: 'text', text: 'completed after receipt' },
-            },
-          });
-          await client.notify(v2.methods.client.session.update, {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: 'state_update',
-              state: 'idle',
-              stopReason: 'end_turn',
-            },
-          });
-        })();
-        return { messageId: 'u-inserted-1' };
-      })
-      .onNotification(v2.methods.agent.session.cancel, async () => {});
-
-    const { clientStream, agentStream } = createDuplexStreams();
-    const agentConn = v2TurnAgent.connect(agentStream);
-    const eventsOrder: string[] = [];
-
-    const client = new AgentClient({
-      sessionId: 'lody-receipt-1' as SessionId,
-      logger: createSilentLogger(),
-      terminalManager: {} as never,
-      onUpdateMessage: (u) => {
-        if (u.update.sessionUpdate === 'agent_message_chunk') {
-          eventsOrder.push('assistant_chunk');
-        }
       },
-      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-    });
+    };
 
-    try {
-      await client.startSession(clientStream, '/workspace');
-
-      let resolveInsertedReceipt: (() => void) | undefined;
-      const insertedReceiptSeen = new Promise<void>((resolve) => {
-        resolveInsertedReceipt = resolve;
-      });
-
-      const promptPromise = client.prompt(
-        'v2-receipt-sess' as ACPSessionId,
-        [{ type: 'text', text: 'hello receipt' }],
-        {
-          onSubmissionOutcome: (outcome) => {
-            eventsOrder.push(
-              `outcome:${outcome.status}:${'messageId' in outcome ? outcome.messageId : ''}`
-            );
-            resolveInsertedReceipt?.();
-          },
-        }
-      );
-
-      await insertedReceiptSeen;
-      /** Receipt arrives immediately upon `session/prompt` response, BEFORE assistant chunk or idle! */
-      expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1']);
-
-      releaseTurnIdle?.();
-      const res = await promptPromise;
-      expect(res?.stopReason).toBe('end_turn');
-      expect(eventsOrder).toEqual(['outcome:inserted:u-inserted-1', 'assistant_chunk']);
-
-      /** Pre-insertion refusal (`-32000`) emits `rejected_before_insert`, raises `AcpAuthenticationRequiredError`, and carries outcome on the thrown error. */
-      requireAuth = true;
-      const authOutcomes: unknown[] = [];
-      let caughtAuthError: unknown;
-      try {
-        await client.prompt(
-          'v2-receipt-sess' as ACPSessionId,
-          [{ type: 'text', text: 'needs auth' }],
+    const domainDiffEvents = mapV2SessionNotification(multiFileUpdate, () => scope);
+    expect(domainDiffEvents).toEqual([
+      expect.objectContaining({
+        kind: 'tool_call_upserted',
+        content: [
           {
-            onSubmissionOutcome: (outcome) => {
-              authOutcomes.push(outcome);
+            type: 'diff',
+            diff: {
+              kind: 'git_patch',
+              patch: 'diff --git a/src/a.ts b/src/a.ts',
+              changes: [
+                { type: 'create', path: 'src/a.ts', newText: '' },
+                { type: 'modify', path: 'src/b.ts', oldText: '', newText: '' },
+              ],
             },
-          }
-        );
-      } catch (error) {
-        caughtAuthError = error;
-      }
+          },
+        ],
+      }),
+    ]);
 
-      expect(caughtAuthError).toBeInstanceOf(AcpAuthenticationRequiredError);
-      expect(getSubmissionOutcomeFromError(caughtAuthError)).toMatchObject({
-        status: 'rejected_before_insert',
-        code: -32000,
-        isAuthRequired: true,
-      });
-      expect(authOutcomes).toEqual([
-        expect.objectContaining({
-          status: 'rejected_before_insert',
-          code: -32000,
-          isAuthRequired: true,
+    const legacyProjected = projectV2NotificationToLegacyNotifications(multiFileUpdate, new Set());
+    expect(legacyProjected).toEqual([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          sessionUpdate: 'tool_call',
+          content: [
+            {
+              type: 'diff',
+              path: 'src/a.ts',
+              oldText: null,
+              newText: 'diff --git a/src/a.ts b/src/a.ts',
+            },
+            {
+              type: 'diff',
+              path: 'src/b.ts',
+              oldText: '',
+              newText: '',
+            },
+          ],
         }),
-      ]);
-    } finally {
-      await client.shutdownRuntime();
-      agentConn.close();
-    }
+      }),
+    ]);
   });
 });

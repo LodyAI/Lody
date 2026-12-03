@@ -2,14 +2,12 @@
  * Temporary Promise compatibility facade over L3 `AgentSessionRuntime`
  * (`runtime/legacy-facade.ts`).
  *
- * @deprecated Consumers: `AgentClient`, `Session`, and `SessionExecutionService`.
- * Delete this facade once L4/L5 (`Session` and `SessionExecutionService`) compose
- * `AgentSessionRuntime` Effects directly.
+ * @deprecated Consumers: `AgentClient` and `Session`.
+ * Delete this facade once L4/L5 compose `AgentSessionRuntime` Effects directly.
  */
 
 import type { AcpCommandSummary } from '@lody/shared';
 import type {
-  AcpEntityStore,
   AgentDomainEvent,
   AgentWireSessionId,
   SessionActivitySnapshot,
@@ -28,6 +26,7 @@ import {
   AgentWireOperationError,
   withAgentTransportRetry,
   withBoundedAgentOperation,
+  withSlowOperationWarning,
   type AgentRuntimeDiagnostics,
   type RuntimeShutdownHooks,
 } from './session-runtime';
@@ -39,41 +38,6 @@ export {
   AgentTurnAbortedError,
   AgentTurnAlreadyActiveError,
   AgentWireOperationError,
-};
-
-/** Extract a provable `SubmissionOutcome` failure verdict directly from a thrown turn error. */
-export const getSubmissionOutcomeFromError = (
-  error: unknown
-):
-  | Extract<
-      SubmissionOutcome,
-      { readonly status: 'rejected_before_insert' | 'transport_ambiguous' }
-    >
-  | undefined => {
-  if (error instanceof AgentPromptRejectedBeforeInsertError) {
-    return {
-      status: 'rejected_before_insert',
-      code: error.code,
-      reason: error.reason,
-      isAuthRequired: error.isAuthRequired,
-    };
-  }
-  if (error instanceof AgentPromptTransportAmbiguousError) {
-    return {
-      status: 'transport_ambiguous',
-      message: error.message,
-      cause: error.cause,
-    };
-  }
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'cause' in error &&
-    (error as { cause?: unknown }).cause !== undefined
-  ) {
-    return getSubmissionOutcomeFromError((error as { cause?: unknown }).cause);
-  }
-  return undefined;
 };
 
 /**
@@ -139,6 +103,15 @@ export class AgentSessionRuntimeLegacy {
     );
   }
 
+  private assertNotDisposed(operationName: string): void {
+    if (this.disposed) {
+      throw new AgentRuntimeClosedError({
+        sessionId: this.lodySessionId,
+        operationName,
+      });
+    }
+  }
+
   /** Run a Promise-producing wire call under the runtime's Effect `Clock` timeout & warning loop. */
   async runBounded<T>(
     thunk: (signal: AbortSignal) => Promise<T>,
@@ -146,6 +119,7 @@ export class AgentSessionRuntimeLegacy {
     timeoutMs: number,
     warningIntervalMs = 10_000
   ): Promise<T> {
+    this.assertNotDisposed(operationName);
     const program = withBoundedAgentOperation(
       Effect.tryPromise({
         try: (signal) => Promise.resolve().then(() => thunk(signal)),
@@ -170,12 +144,39 @@ export class AgentSessionRuntimeLegacy {
     throw squashed;
   }
 
+  /** Run an unbounded Promise-producing call with Effect `Clock` periodic slow-operation warnings. */
+  async runSlowWarning<T>(
+    thunk: (signal: AbortSignal) => Promise<T>,
+    operationName: string,
+    warningIntervalMs = 60_000
+  ): Promise<T> {
+    this.assertNotDisposed(operationName);
+    const program = withSlowOperationWarning(
+      Effect.tryPromise({
+        try: (signal) => Promise.resolve().then(() => thunk(signal)),
+        catch: (cause) => cause,
+      }),
+      {
+        sessionId: this.lodySessionId,
+        operationName,
+        warningIntervalMs,
+        diagnostics: this.diagnostics,
+      }
+    );
+    const exit = await this.managed.runPromiseExit(program);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    throw Cause.squash(exit.cause);
+  }
+
   /** Run a Promise-producing wire call with Effect `Clock` linear transport-error backoff. */
   async runTransportRetry<T>(
     thunk: (signal: AbortSignal) => Promise<T>,
     operationName: string,
     maxRetries = 2
   ): Promise<T | undefined> {
+    this.assertNotDisposed(operationName);
     const program = withAgentTransportRetry(
       Effect.tryPromise({
         try: (signal) => Promise.resolve().then(() => thunk(signal)),
@@ -191,6 +192,27 @@ export class AgentSessionRuntimeLegacy {
     return await this.managed.runPromise(program);
   }
 
+  /** Track a raw Promise execution (such as V1 `session/prompt`) in `lifecycleRef` for drain-on-shutdown. */
+  async runRawExecution<T>(
+    thunk: (signal: AbortSignal) => Promise<T>,
+    operationName = 'trackRawExecution'
+  ): Promise<T> {
+    this.assertNotDisposed(operationName);
+    const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
+      rt.trackRawExecution(
+        Effect.tryPromise({
+          try: (signal) => Promise.resolve().then(() => thunk(signal)),
+          catch: (cause) => cause,
+        })
+      )
+    );
+    const exit = await this.managed.runPromiseExit(program);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    throw Cause.squash(exit.cause);
+  }
+
   async resetSessionStartup(): Promise<void> {
     if (this.disposed) return;
     await this.managed.runPromise(
@@ -200,13 +222,12 @@ export class AgentSessionRuntimeLegacy {
 
   async setActiveWireSession(
     wireSessionId: AgentWireSessionId,
-    cwd?: string | null,
     resetReplay = false
   ): Promise<void> {
     if (this.disposed) return;
     await this.managed.runPromise(
       Effect.flatMap(AgentSessionRuntime, (rt) =>
-        rt.setActiveWireSession(wireSessionId, cwd, resetReplay)
+        rt.setActiveWireSession(wireSessionId, resetReplay)
       )
     );
   }
@@ -220,10 +241,37 @@ export class AgentSessionRuntimeLegacy {
     );
   }
 
-  async acknowledgePromptEcho(scope: SessionScope, messageId: string): Promise<void> {
+  async resolveForkCursorId(
+    wireSessionId: AgentWireSessionId,
+    targetId: string
+  ): Promise<string | undefined> {
+    if (this.disposed) return undefined;
+    return await this.managed.runPromise(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.resolveForkCursorId(wireSessionId, targetId))
+    );
+  }
+
+  async withSteerBarrier<T>(thunk: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.assertNotDisposed('withSteerBarrier');
+    const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
+      rt.withSteerBarrier(
+        Effect.tryPromise({
+          try: (signal) => Promise.resolve().then(() => thunk(signal)),
+          catch: (cause) => cause,
+        })
+      )
+    );
+    const exit = await this.managed.runPromiseExit(program);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    throw Cause.squash(exit.cause);
+  }
+
+  async awaitSteerBarrier(): Promise<void> {
     if (this.disposed) return;
     await this.managed.runPromise(
-      Effect.flatMap(AgentSessionRuntime, (rt) => rt.acknowledgePromptEcho(scope, messageId))
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.awaitSteerBarrier)
     );
   }
 
@@ -233,6 +281,7 @@ export class AgentSessionRuntimeLegacy {
     readonly onOutcome?: (outcome: SubmissionOutcome) => void;
     readonly signal?: AbortSignal;
   }): Promise<SessionActivitySnapshot> {
+    this.assertNotDisposed('session/prompt');
     const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
       rt.submitForegroundTurn({
         scope: args.scope,
@@ -301,19 +350,6 @@ export class AgentSessionRuntimeLegacy {
       Effect.flatMap(AgentSessionRuntime, (rt) => rt.getAvailableCommands)
     );
     return toCommandSummaries(cmds);
-  }
-
-  async getActivitySnapshot(): Promise<SessionActivitySnapshot> {
-    if (this.disposed) {
-      return { state: 'unknown', background: [] };
-    }
-    return await this.managed.runPromise(
-      Effect.flatMap(AgentSessionRuntime, (rt) => Effect.sync(() => rt.activityRef.value))
-    );
-  }
-
-  async getEntityStore(): Promise<AcpEntityStore> {
-    return await this.managed.runPromise(Effect.flatMap(AgentSessionRuntime, (rt) => rt.getStore));
   }
 
   shutdown(hooks?: RuntimeShutdownHooks): Promise<void> {
