@@ -229,20 +229,8 @@ const shellStyles = stylex.create({
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
-  /**
-   * The focus state these rows had before the migration. The header's icon
-   * button carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`,
-   * the footer's icon button carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`, the navigation
-   * row carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`, and
-   * the footer's workspace row carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused row painted NO focus indicator of its own.
-   * Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
+
+  focusRing: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   /** A navigation row's own box. */
   navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
   /** The navigation row's icon slot. */
@@ -1138,7 +1126,7 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
             active && sidebarSurface.selected,
             shellStyles.unselectable,
             shellStyles.nativeControl,
-            shellStyles.noFocusRing
+            shellStyles.focusRing
           ).className,
           className
         )}
@@ -1242,7 +1230,7 @@ function NavButton({
             // truncate under it.
             Boolean(action) && sidebarSurface.navAction
           ).className,
-          stylex.props(shellStyles.noFocusRing).className
+          stylex.props(shellStyles.focusRing).className
         )}
       >
         {/* The slot is the 16px icon box itself, not a padded frame. On desktop,
@@ -1731,7 +1719,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         interactive && sidebarSurface.hover
       ).className,
       stylex.props(shellStyles.desktopIdentity).className,
-      interactive && stylex.props(shellStyles.noFocusRing).className
+      interactive && stylex.props(shellStyles.focusRing).className
     );
   const windowDrag = isElectron && !isElectronFullscreen;
   const mobileWorkspaceIdentityClassName = cn(
