@@ -214,7 +214,6 @@ describe('desktop settings navigation', () => {
         } as Parameters<typeof ProjectSettingsView>[0]['githubSections'][number],
       ])
     );
-    // The GitHub section's own "Manage GitHub connection" button leads there instead.
     expect(container!.querySelector('[data-settings-subpage="github"]')).toBeNull();
     expect(container!.textContent).toContain('Manage GitHub connection');
   });

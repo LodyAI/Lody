@@ -125,7 +125,6 @@ describe('mobile-seat-consequences', () => {
     async (operation) => {
       const change = vi.fn(async () => {});
       const props: AccountSettingsPureProps = {
-        // Removing someone happens on Members; leaving stays in General's danger zone.
         surface: operation === 'remove' ? 'members' : 'workspace',
         currentUser: { id: 'me', name: 'Me' },
         organization: { id: 'workspace', name: 'Team' },

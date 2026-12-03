@@ -58,7 +58,6 @@ import type {
  * fixture with the real page. Other runtime-heavy tabs need a live workspace.
  */
 function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNode }) {
-  // The workspace the product has open: its id, slug and ordinary content mode.
   useHydrateAtoms([
     [settingsDialogOpenAtom, true],
     [settingsActiveTabAtom, tab],
@@ -601,7 +600,6 @@ function SettingsModalStory({
   machinesListOnly?: boolean;
 }) {
   return (
-    // Every cloud capability, as the hosted product has, so the nav lists what it lists.
     <SettingsStoryProviders
       multiMember={
         (tab === 'machines' && !solo) || tab === 'agents' || tab === 'people' || tab === 'workspace'
