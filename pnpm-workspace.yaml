@@ -75,6 +75,12 @@ managePackageManagerVersions: true
 minimumReleaseAge: 10080
 
 minimumReleaseAgeExclude:
+  # Explicit GA delivery: only the selected ACP release bypasses the seven-day window.
+  - '@sorbetai/acp@0.1.0-alpha.34'
+  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.34'
+  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.34'
+  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.34'
+  - '@sorbetai/acp-linux-x64@0.1.0-alpha.34'
   # Sorbet control follows the explicitly approved alpha channel with its same-release runtime packages.
   - '@sorbetai/control'
   - '@sorbetai/artifacts'

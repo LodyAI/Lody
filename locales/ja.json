@@ -1,4 +1,5 @@
 {
+  "harness.bootstrap.failed": "設定操作を完了できませんでした。もう一度お試しください。",
   "lodyAgentConnections.addKey": "APIキーを追加",
   "lodyAgentConnections.addProviderKey": "{{provider}} のAPIキーを追加",
   "agents.authentication.signInToProvider": "{{provider}} にサインイン",

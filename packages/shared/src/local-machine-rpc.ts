@@ -159,11 +159,24 @@ const SorbetCredentialSchema = z
     type: SorbetCredentialTypeSchema,
   })
   .strict();
+export const SorbetAuthenticationMethodSchema = z
+  .object({
+    id: z.string().min(1).max(4096),
+    providerId: SorbetProviderIdSchema,
+    providerName: z.string().min(1).max(1024),
+    type: z.enum(['api_key', 'oauth']),
+    name: z.string().min(1).max(1024),
+    isCustom: z.boolean(),
+  })
+  .strict();
+export type SorbetAuthenticationMethod = z.infer<typeof SorbetAuthenticationMethodSchema>;
+
 export const SorbetCredentialsResultSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('sorbet/credentials-list'),
       credentials: z.array(SorbetCredentialSchema).max(SORBET_CREDENTIALS_MAX_COUNT),
+      authenticationMethods: z.array(SorbetAuthenticationMethodSchema).max(2000).optional(),
     })
     .strict(),
   z.object({ type: z.literal('sorbet/credentials-logout') }).strict(),
@@ -295,7 +308,7 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/credentials-list'),
-      params: z.object({ configId: AgentConfigIdSchema }).strict(),
+      params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
     })
     .strict(),
   z
@@ -480,7 +493,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-list'),
-    params: z.object({ configId: AgentConfigIdSchema }).strict(),
+    params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-logout'),

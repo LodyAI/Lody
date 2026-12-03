@@ -1,4 +1,5 @@
 {
+  "harness.bootstrap.failed": "无法完成设置操作，请重试。",
   "lodyAgentConnections.addKey": "添加 API 密钥",
   "lodyAgentConnections.addProviderKey": "添加 {{provider}} API 密钥",
   "agents.authentication.signInToProvider": "登录 {{provider}}",

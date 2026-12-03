@@ -266,9 +266,9 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       const before = diskSnapshot();
       const installed = await runtime.getRuntimeStatus('pi');
       const outcome = await readFeature('machine/pi-extensions', {}).then(
-          () => 'allowed',
-          () => 'denied'
-        );
+        () => 'allowed',
+        () => 'denied'
+      );
       expect({
         outcome,
         disk: diskSnapshot(),
@@ -742,12 +742,14 @@ describe('MessageHandler file preview workspace lifecycle', () => {
   it('checks the Sorbet config before dispatching local credential requests', async () => {
     const internals = handler as unknown as {
       sorbetCredentials: {
+        catalog: () => Promise<{ credentials: []; authenticationMethods: [] }>;
         list: (id: string) => Promise<Array<{ providerId: string; type: string }>>;
         logout: (id: string, providerId: string) => Promise<void>;
       };
     };
     const removed: string[] = [];
     internals.sorbetCredentials = {
+      catalog: async () => ({ credentials: [], authenticationMethods: [] }),
       list: async () => [{ providerId: 'openai', type: 'oauth' }],
       logout: async (_id, providerId) => {
         removed.push(providerId);
@@ -774,6 +776,13 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         requestId: 1,
       });
     const base = { machineId, workspaceId };
+    expect(await send({ ...base, method: 'sorbet/credentials-list', params: {} })).toMatchObject({
+      status: 200,
+      payload: {
+        ok: true,
+        result: { type: 'sorbet/credentials-list', credentials: [], authenticationMethods: [] },
+      },
+    });
     expect(
       await send({ ...base, method: 'sorbet/credentials-list', params: { configId: 'config' } })
     ).toMatchObject({

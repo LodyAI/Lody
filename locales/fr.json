@@ -1,4 +1,5 @@
 {
+  "harness.bootstrap.failed": "Impossible de terminer cette opération. Réessayez.",
   "lodyAgentConnections.addKey": "Ajouter une clé API",
   "lodyAgentConnections.addProviderKey": "Ajouter une clé API {{provider}}",
   "agents.authentication.signInToProvider": "Se connecter à {{provider}}",
