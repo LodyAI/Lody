@@ -127,7 +127,7 @@ import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -2565,7 +2565,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
           )}
         </div>
       )}
-      <RenameSessionDialogView
+      <RenameSessionDialog
         target={renameTarget}
         onClose={() => setRenameTarget(null)}
         onRename={(sessionId, nextTitle) => onRenameSession?.(sessionId, nextTitle)}

@@ -16,12 +16,17 @@ vi.mock('@/agent/title-generator', async () => {
   return {
     ...actual,
     generateTitleIsolated: vi.fn(async () => 'Generated Title'),
+    generateTitleFromHistoryIsolated: vi.fn(async () => ({
+      success: true as const,
+      title: 'Regenerated Title',
+    })),
   };
 });
 
-import { generateTitleIsolated } from '@/agent/title-generator';
+import { generateTitleFromHistoryIsolated, generateTitleIsolated } from '@/agent/title-generator';
 
 const mockedGenerateTitleIsolated = vi.mocked(generateTitleIsolated);
+const mockedGenerateTitleFromHistoryIsolated = vi.mocked(generateTitleFromHistoryIsolated);
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -110,6 +115,7 @@ const createHandler = async (
 describe('MessageHandler title generation', () => {
   beforeEach(() => {
     mockedGenerateTitleIsolated.mockClear();
+    mockedGenerateTitleFromHistoryIsolated.mockClear();
   });
 
   it('skips a bound Codex account with corrupt metadata and a missing reference, then recovers', async () => {
@@ -367,7 +373,7 @@ describe('MessageHandler title generation', () => {
         'Do something cool'
       );
 
-      expect(workspaceDocument.getAgentConfigById).toHaveBeenCalledWith('agent-config-1');
+      expect(workspaceDocument.getAgentConfigById).toHaveBeenCalledWith('agent-config-1', 'm-1');
       expect(mockedGenerateTitleIsolated).toHaveBeenCalledTimes(1);
       expect(mockedGenerateTitleIsolated).toHaveBeenCalledWith(
         expect.objectContaining({ titleConfig: titleGeneration })
@@ -458,5 +464,149 @@ describe('MessageHandler title generation', () => {
     expect(mockedGenerateTitleIsolated).toHaveBeenCalledWith(
       expect.objectContaining({ titleConfig: undefined })
     );
+  });
+
+  it('regenerates a draft title from recent history for Claude without writing SessionMeta or touching active SessionManager', async () => {
+    const provider: AgentConfigMeta = {
+      id: 'claude-provider' as AgentConfigMeta['id'],
+      machineId: 'm-1' as AgentConfigMeta['machineId'],
+      name: 'Claude',
+      description: undefined,
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: { ANTHROPIC_API_KEY: 'synthetic' },
+    };
+    const { handler, sessionDoc, workspaceDocument } = await createHandler('Old Title', 'user', undefined, {
+      agentConfigId: provider.id,
+      agentConfigMeta: provider,
+    });
+    const sessionId = 'session-claude-1' as SessionId;
+    workspaceDocument.repo.getDocMeta.mockResolvedValue({
+      meta: {
+        id: sessionId,
+        machineId: 'm-1',
+        title: 'Old Title',
+        titleSource: 'user',
+        isArchived: false,
+        cliType: 'builtin',
+        agentType: 'claude',
+        agentConfigId: provider.id,
+      },
+    } as never);
+    const setHistory = (
+      doc: unknown,
+      rows: Array<{
+        id: string;
+        role: 'user' | 'assistant';
+        timestamp: string;
+        items: Array<{ type: 'text'; text: string }>;
+      }>
+    ) => {
+      (doc as { sessionData?: unknown }).sessionData = {
+        writer: {
+          readSelected: (select: (items: readonly { role?: unknown }[]) => readonly number[]) =>
+            select(rows.map((entry) => ({ role: entry.role }))).map((index) => rows[index]!),
+        },
+      };
+    };
+
+    setHistory(sessionDoc, [
+      {
+        id: 'u-1',
+        role: 'user',
+        timestamp: '2026-12-01T00:00:00.000Z',
+        items: [{ type: 'text', text: 'Refactor session rename dialog' }],
+      },
+      {
+        id: 'a-1',
+        role: 'assistant',
+        timestamp: '2026-12-01T00:00:05.000Z',
+        items: [{ type: 'text', text: 'Added AI title draft button.' }],
+      },
+    ]);
+
+    const result = await handler.handleLocalMachineRpc({
+      machineId: 'm-1',
+      workspaceId: 'ws-1',
+      method: 'session/generate-title',
+      params: { sessionId, requestedByUserId: 'u-1' },
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      result: {
+        type: 'session/generate-title_response',
+        sessionId,
+        success: true,
+        title: 'Regenerated Title',
+      },
+    });
+    expect(sessionDoc.setTitle).not.toHaveBeenCalled();
+    expect(sessionDoc.setTitleIfSourceIn).not.toHaveBeenCalled();
+  });
+
+  it('rejects archived sessions and empty history without spawning an isolated title agent', async () => {
+    const { handler, sessionDoc, workspaceDocument } = await createHandler('Archived', 'user');
+    const sessionId = 'session-archived' as SessionId;
+    workspaceDocument.repo.getDocMeta.mockResolvedValue({
+      meta: {
+        id: sessionId,
+        machineId: 'm-1',
+        isArchived: true,
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    } as never);
+
+    const archivedResult = await handler.handleLocalMachineRpc({
+      machineId: 'm-1',
+      workspaceId: 'ws-1',
+      method: 'session/generate-title',
+      params: { sessionId, requestedByUserId: 'u-1' },
+    });
+    expect(archivedResult).toEqual({
+      ok: true,
+      result: expect.objectContaining({
+        type: 'session/generate-title_response',
+        sessionId,
+        success: false,
+        error: expect.objectContaining({ code: 'SESSION_ARCHIVED' }),
+      }),
+    });
+    expect(mockedGenerateTitleFromHistoryIsolated).not.toHaveBeenCalled();
+
+    workspaceDocument.repo.getDocMeta.mockResolvedValue({
+      meta: {
+        id: sessionId,
+        machineId: 'm-1',
+        isArchived: false,
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    } as never);
+    (
+      sessionDoc as unknown as {
+        sessionData: { writer: { readSelected: () => unknown[] } };
+      }
+    ).sessionData = {
+      writer: { readSelected: () => [] },
+    };
+
+    const emptyResult = await handler.handleLocalMachineRpc({
+      machineId: 'm-1',
+      workspaceId: 'ws-1',
+      method: 'session/generate-title',
+      params: { sessionId, requestedByUserId: 'u-1' },
+    });
+    expect(emptyResult).toEqual({
+      ok: true,
+      result: expect.objectContaining({
+        type: 'session/generate-title_response',
+        sessionId,
+        success: false,
+        error: expect.objectContaining({ code: 'EMPTY_HISTORY' }),
+      }),
+    });
+    expect(mockedGenerateTitleFromHistoryIsolated).not.toHaveBeenCalled();
   });
 });
