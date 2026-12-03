@@ -314,7 +314,6 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
       const remembered = focusedRow.current;
       if (!remembered || root.contains(remembered.element)) return;
       focusedRow.current = null;
-      // Async removals must not pull focus back from a dialog or another control.
       if (document.activeElement !== document.body || !root.isConnected || !isVisible(root)) return;
       const items = getScopeItems(root, DEFAULT_ITEM_SELECTOR);
       const next = items[Math.min(remembered.index, items.length - 1)];
