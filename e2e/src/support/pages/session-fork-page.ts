@@ -228,6 +228,15 @@ export class SessionForkPage {
       })
       .not.toBe(sourceSessionId);
     const targetSessionId = this.currentSessionId();
+    await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
+    await expect(this.assistantResponse()).toBeVisible();
+    await expect(
+      this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u)
+    ).toBeVisible();
+    await this.page
+      .locator('#chat-prompt')
+      .fill('Continue the fork to materialize its ACP session.');
+    await this.page.getByRole('button', { name: /^(Send|发送)$/u }).click();
     await expect
       .poll(
         () => this.fixture.readEvents().filter((entry) => entry.event === 'session-fork').length,
@@ -244,11 +253,6 @@ export class SessionForkPage {
     expect(forkEvent.pid).not.toBe(source.agentPid);
     expect(forkEvent.cwd).toEqual(expect.any(String));
 
-    await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
-    await expect(this.assistantResponse()).toBeVisible();
-    await expect(
-      this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u)
-    ).toBeVisible();
     await expect.poll(() => existsSync(forkEvent.cwd!)).toBe(true);
 
     return {
