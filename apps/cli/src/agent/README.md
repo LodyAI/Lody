@@ -37,15 +37,15 @@ context/message-flow.md "Upstream".
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind, including Sorbet's floating
-  `@sorbetai/acp@alpha` through the isolated npx cache. npm revalidates its tag with
-  a five-second fetch timeout and no fetch retries; network errors can retry a ready
-  tagged install offline. A cold offline install can still fail. The tag is not a
-  capability version: capability refresh probes again because the version is unknown,
-  and the stamped source version reports the installed build when the npx cache can name
-  it, falling back to the tag when it cannot. Its state lives at `<LodyDataDir>/sorbet`:
-  the agent owns that store's format, atomicity and migration, so Lody never parses,
-  rewrites, exports or previews it.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
+  `@sorbetai/acp@0.1.0-alpha.34` Node stdio entry with Lody's packaged Node runtime.
+  Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
+  Desktop and SEA staging include its isolated production and peer dependency closure.
+  Desktop packaging stages the target esbuild executable at its declared exact version;
+  this is a build-time operation, never a launch-time download. ACP initialization,
+  not the connector package version, identifies a reused running service; capabilities
+  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
+  its format and migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -55,7 +55,7 @@ context/message-flow.md "Upstream".
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
-  and model catalog reads directly through `@sorbetai/control@alpha` against the same
+  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
   `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
   Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
   sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
@@ -300,11 +300,20 @@ the old fixed binary launch definition and show a Legacy label; neither Provider
 identity nor native session IDs are rewritten. Create a builtin Provider for new
 work. Compatibility of old server sessions with agy is not assumed.
 
-Lody does not query or display subscription quota for builtin Antigravity or legacy
-registry `antigravity-acp`, and readers ignore previously cached Antigravity quota
-entries and capability flags. Normal Antigravity connections, authentication, and
-per-turn token usage accounting remain unchanged. See the
-[Antigravity quota removal decision](../../../../.agents/notes/implemented/simplification/2026-11-30-remove-antigravity-quota.md).
+Quota refresh runs the selected agy executable with `--print /usage
+--output-format json` and its launch environment. This command reports zero model
+turns; its model-group weekly and five-hour fractions become the existing Provider
+quota windows. The ACP `/usage` prompt belongs only to the legacy server reader:
+agy does not advertise it and would send that text to the model. The legacy reader
+deletes its scratch `/usage` session when the server advertises `session/delete`, within
+three seconds and without affecting the reading.
+
+Capability probes and real new/load/resume session snapshots use the same
+normalizer to project the builtin and legacy Antigravity quota readers. Session
+startup must not erase that declaration while updating the Provider cache;
+native Core declarations remain authoritative. Builtin quota display accepts
+only audited proxy and locale environment overrides. Credential/home overrides,
+unknown environment keys, and Magpie routing remain ineligible.
 
 Native `ask_question` forms use each `qN.title` as the prompt, numbered option
 IDs with labels in `oneOf[].title` / `items.anyOf[].title`, and a `qN_other`
@@ -505,6 +514,14 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+
+On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
+session path for every provider, even when the provider owns built-in first-turn titles. It
+reads recent user/assistant turns via `selectRecentTitleHistoryPositions`, strips thinking and
+internal instructions, redacts token-like values, forwards `userExplicitEnv`, aborts promptly on
+caller cancellation or RPC deadline expiry, returns the candidate title without writing
+`SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
+back to raw history text.
 has no automatic generator, so neither the main nor title session starts an extra
 naming turn. Main conversation settings and Provider authentication are preserved.
 After startup, Codex title configuration and prompting have a five-minute deadline;
@@ -589,7 +606,7 @@ five seconds. Unconfirmed process release retains its owner and prevents a secon
 
 [Ownership decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
 
-Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup. Unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md) and [Antigravity quota removal](../../../../.agents/notes/implemented/simplification/2026-11-30-remove-antigravity-quota.md).
+Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup. The official registry Antigravity server uses `antigravity-quota.ts` instead when Core query support is absent: create a scratch session with no MCP servers, wait for its advertised `usage` command, and parse the official `/usage` reply into named weekly and five-hour windows. Its existing launcher and account environment are preserved; no separate CLI or credential reader is used. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
 
 Account eligibility for both renderer display and daemon refresh lives in
 [`subscription-quota.ts`](../../../../packages/shared/src/subscription-quota.ts).

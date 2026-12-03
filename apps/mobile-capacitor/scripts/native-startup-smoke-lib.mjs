@@ -262,6 +262,31 @@ export function injectSmokeProbeHtml(html, probeScript) {
   );
 }
 
+// Emulator QEMU children inherit the job's stdout; the CI step ends only once all exit.
+export async function stopProcessGroup(child, { graceMs = 10_000 } = {}) {
+  if (!child?.pid) return;
+  const exited =
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise((resolveExit) => child.once('exit', resolveExit));
+  const signalGroup = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if (error?.code !== 'ESRCH') throw error;
+    }
+  };
+  signalGroup('SIGTERM');
+  let timer;
+  const graceElapsed = new Promise((resolveGrace) => {
+    timer = setTimeout(resolveGrace, graceMs);
+  });
+  await Promise.race([exited, graceElapsed]);
+  clearTimeout(timer);
+  signalGroup('SIGKILL');
+  await exited;
+}
+
 export function findFatalStartupMarker(bodyText) {
   if (typeof bodyText !== 'string' || bodyText.length === 0) return null;
   for (const marker of FATAL_STARTUP_MARKERS) {
@@ -359,6 +384,47 @@ export function selectIosSimulatorTarget(simctlData) {
   }
 
   throw new Error('No compatible iPhone Simulator device type found for installed iOS runtimes');
+}
+
+const TRANSIENT_COCOAPODS_PATTERNS = [
+  /\bcurl:\s*\((?:6|7|18|28|35|52|55|56|92)\)/i,
+  /\bThe requested URL returned error:\s*(?:429|5\d{2}|6\d{2})\b/i,
+  /\bCDN:\s*\S+\s+(?:URL couldn't be downloaded|Repo update failed)\b/i,
+  /\b(?:Connection reset by peer|Could not resolve host|Operation timed out|TLS connect error|SSL_read|unexpected EOF|early EOF|Failed to connect to)\b/i,
+];
+
+export function isTransientCocoaPodsError(output) {
+  if (typeof output !== 'string' || output.trim().length === 0) return false;
+  return TRANSIENT_COCOAPODS_PATTERNS.some((pattern) => pattern.test(output));
+}
+
+export async function runWithTransientRetry(
+  runAttempt,
+  {
+    maxRetries = 2,
+    baseDelayMs = 3_000,
+    isRetryable = isTransientCocoaPodsError,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    onRetry,
+  } = {}
+) {
+  const maxAttempts = Math.max(1, maxRetries + 1);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const result = await runAttempt(attempt);
+    if (result.error) throw result.error;
+    if (result.status === 0) return result;
+    const output = typeof result.output === 'string' ? result.output : '';
+    const canRetry = attempt < maxAttempts && isRetryable(output);
+    if (!canRetry) {
+      throw new Error(
+        result.errorMessage ||
+          `Command exited with code ${result.status ?? 'unknown'} after ${attempt} attempt(s)`
+      );
+    }
+    const delayMs = baseDelayMs * attempt;
+    await onRetry?.({ attempt, maxRetries, delayMs, status: result.status, output });
+    await sleep(delayMs);
+  }
 }
 
 export function parseSmokeCliArgs(argv) {
@@ -647,6 +713,7 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
     },
     async close() {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      server.closeAllConnections();
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };

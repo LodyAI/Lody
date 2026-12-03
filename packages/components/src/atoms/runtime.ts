@@ -248,8 +248,12 @@ export type WorkspaceRuntime = {
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
+  readonly streamsWebSocketAuth?: NonNullable<
+    import('@lody/shared').LoroStreamsWebSocketOptions['auth']
+  >;
   readonly getWorkspaceStreamsGrant?: (options?: {
     forceRefresh?: boolean;
+    previousToken?: string;
     signal?: AbortSignal;
     write?: boolean;
   }) => Promise<{
@@ -464,6 +468,11 @@ export type WorkspaceRuntime = {
     args: import('@lody/shared').SessionForkSpec,
     options?: { timeoutMs?: number }
   ) => Promise<import('@lody/shared').SessionForkResponse | null>;
+  requestSessionGenerateTitle: (
+    machineId: MachineId,
+    args: import('@lody/shared').SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ) => Promise<import('@lody/shared').SessionGenerateTitleResponse | null>;
   requestSessionEditAndResend: (
     machineId: MachineId,
     args: import('@lody/shared').SessionEditAndResendSpec,

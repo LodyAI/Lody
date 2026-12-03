@@ -140,6 +140,13 @@ export interface ConversationView {
   readonly ready: Promise<void>;
   /** True when this backend can page toward older history. */
   readonly hasMoreOlder?: boolean;
+  readonly directoryReady?: boolean;
+  /**
+   * Lowest loaded position of a paged view; every position below it is an
+   * unloaded sentinel. Whole-history loops start here (`loadedStart`), so
+   * opening a long conversation never walks its unloaded prefix. Absent = 0.
+   */
+  readonly loadedFrom?: number;
   index(i: number): TurnIndexRow | undefined;
   /** -1 when the id is unknown. */
   indexOf(turnId: string): number;
@@ -153,6 +160,22 @@ export interface ConversationView {
   isHydrated(i: number): boolean;
   /** Captures `[from, to)` now. Release the returned handle when done. */
   acquireRange(from: number, to: number): ConversationRange;
+  /**
+   * Bodies at `positions` for a one-off reader (a fact derivation), read
+   * without hydrating, retaining or announcing them: hydrated turns are
+   * returned as held, the rest are read once. With `itemTypes` and a reader
+   * that can select items, a read turn holds only those items. A read that a
+   * membership or content change invalidated while pending is omitted and
+   * `stale` is set.
+   */
+  readDetached?(
+    positions: readonly number[],
+    options?: {
+      readonly itemTypes?: readonly string[];
+      /** Checked before each read slice; stops reading unread turns when true. */
+      readonly isCancelled?: () => boolean;
+    }
+  ): Promise<{ bodies: ReadonlyMap<string, SessionHistory>; stale: boolean }>;
   /** Prepends one older directory page when the backend supports paging. */
   loadOlder?(): Promise<boolean>;
   /** Load the complete directory, or stop once a requested turn is found.

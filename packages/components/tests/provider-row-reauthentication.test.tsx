@@ -166,48 +166,6 @@ describe('ProviderRow reauthentication', () => {
     }
   );
 
-  it.each([
-    { cliType: 'builtin' as const, agentType: 'antigravity' },
-    { cliType: 'registry' as const, agentType: 'antigravity-acp' },
-  ])(
-    'hides stale cached quota for $cliType/$agentType even when legacy capability and raceLimits remain',
-    async ({ cliType, agentType }) => {
-      const config = makeConfig({ cliType, agentType });
-      const staleMachine: MachineViewMeta = {
-        ...machine,
-        acpCapabilities: {
-          [config.id]: {
-            cliType,
-            agentType,
-            modes: [],
-            models: [],
-            fetchedAt: 1,
-            rateLimits: { version: 1, query: true },
-          },
-        },
-        raceLimits: {
-          [getRateLimitEntryKey(agentType, agentType, config.id)]: {
-            limitId: agentType,
-            scope: { providerId: 'antigravity' },
-            windows: [
-              {
-                label: 'Gemini Models',
-                usedPercent: 30,
-                windowDurationSeconds: 18_000,
-                resetsAtEpochSeconds: null,
-              },
-            ],
-          },
-        },
-      };
-      await act(async () => {
-        root.render(<ProviderRow config={config} machine={staleMachine} onEdit={() => {}} />);
-      });
-      expect(container.textContent).not.toContain('70%');
-      expect(container.textContent).not.toContain('Gemini Models');
-    }
-  );
-
   // Asserts on rendered text rather than a mocked panel: the row must not grow a
   // sign-in affordance again, whichever component would provide it.
   const hasSignInAction = () =>

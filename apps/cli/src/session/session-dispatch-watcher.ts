@@ -31,6 +31,7 @@ import {
   normalizeMcpServerIdSelection,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  readMessageAuthor,
   resolveSessionHistoryStatus,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -2411,6 +2412,8 @@ export class SessionDispatchWatcher {
     const automation = normalizeSessionTurnInputConfig(
       queuedItem.acpSessionConfig
     )?._lodyAutomation;
+    /** Preserve queued external author on promotion; automation turns stay system-authored. */
+    const queuedAuthor = readMessageAuthor(queuedItem.author);
     const pendingEntry = buildPendingUserHistoryEntry({
       userId: queuedItem.userId ?? meta.userId,
       userName: queuedItem.userId ? queuedItem.userName : undefined,
@@ -2422,7 +2425,11 @@ export class SessionDispatchWatcher {
       ? {
           ...pendingEntry,
           id: queuedTurnId,
-          ...(automation ? { author: { v: 1 as const, kind: 'system' as const } } : {}),
+          ...(automation
+            ? { author: { v: 1 as const, kind: 'system' as const } }
+            : queuedAuthor
+              ? { author: queuedAuthor }
+              : {}),
           ...(this.deps.encryptedWorkspace ? { queuedInput: true as const } : {}),
           // The author's signed intent covers this content without the `resume` added above.
           ...(this.deps.encryptedWorkspace && queuedItem.e2eeIntent
@@ -2938,6 +2945,8 @@ export class SessionDispatchWatcher {
       let unsubscribeLifecycle: (() => void) | undefined;
       let progressTimer: ReturnType<typeof setInterval> | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let roostCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
+      const roostCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
       const finish = (turn: SessionHistoryInput | null) => {
@@ -2945,6 +2954,11 @@ export class SessionDispatchWatcher {
           return;
         }
         settled = true;
+        roostCatchUpAbort.abort();
+        if (roostCatchUpTimer) {
+          clearTimeout(roostCatchUpTimer);
+          roostCatchUpTimer = null;
+        }
         if (timer) {
           clearTimeout(timer);
         }
@@ -3136,6 +3150,37 @@ export class SessionDispatchWatcher {
       // Close the check-to-subscribe race, then let CRDT readiness feed the
       // same coordinator. The recovery timeout covers this entire preflight;
       // neither join retries nor waitUntilSynced extend it.
+      let roostCatchUpAttempt = 0;
+      const scheduleRoostCatchUp = (delayMs: number) => {
+        if (
+          settled ||
+          !isActive() ||
+          roostCatchUpAbort.signal.aborted ||
+          sessionDoc.historyBackend !== 'roost' ||
+          !sessionDoc.syncRoostHistory
+        ) {
+          return;
+        }
+        if (roostCatchUpTimer) clearTimeout(roostCatchUpTimer);
+        roostCatchUpTimer = SessionDispatchWatcher.setUnrefTimeout(() => {
+          roostCatchUpTimer = null;
+          if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+          void sessionDoc
+            .syncRoostHistory?.({ timeoutMs: 2_000, signal: roostCatchUpAbort.signal })
+            .catch(() => false)
+            .finally(() => {
+              if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+              requestTurnCheck();
+              const rawDelay = Math.min(2_000, 100 * 2 ** Math.min(roostCatchUpAttempt, 8));
+              roostCatchUpAttempt += 1;
+              scheduleRoostCatchUp(rawDelay + Math.floor(Math.random() * Math.min(250, rawDelay)));
+            });
+        }, delayMs);
+      };
+      if (sessionDoc.historyBackend === 'roost') {
+        sessionDoc.wakeRoostHistory?.();
+        scheduleRoostCatchUp(0);
+      }
       requestTurnCheck();
       void (async () => {
         try {

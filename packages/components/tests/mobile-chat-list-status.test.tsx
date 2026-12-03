@@ -489,19 +489,28 @@ describe('phone Status grouping', () => {
     expect(sheetButtons()).toContain('Settle');
   });
 
-  it('marks a woken conversation unread and counts the folded tiers', () => {
+  it('shows unread status on rows and only the conversation count on folded Later and Settled', () => {
     render({
       chats: [
         item({ id: 'woken', snoozedUntil: NOW - 60_000, lastReadAt: NOW - HOUR }),
         item({ id: 'l1', snoozedUntil: NOW + HOUR }),
         item({ id: 'l2', snoozedUntil: NOW + 2 * HOUR, lastReadAt: NOW - 2 * HOUR }),
+        item({ id: 's1', settledAt: NOW, lastReadAt: NOW - 2 * HOUR }),
       ],
       sections: [],
     });
     expect(rowElement('woken').querySelector('[data-unread-dot]')).not.toBeNull();
-    const later = container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
-    expect(later.textContent).toContain('Later2');
-    expect(later.querySelector('[aria-label="Unread messages"]')).not.toBeNull();
+    for (const [title, count, unreadRow] of [
+      ['Later', 2, 'l2'],
+      ['Settled', 1, 's1'],
+    ] as const) {
+      const toggle = heading(title);
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(toggle.textContent).toContain(`${title}${count}`);
+      expect(toggle.querySelector('[aria-label="Unread messages"]')).toBeNull();
+      act(() => toggle.click());
+      expect(rowElement(unreadRow).querySelector('[data-unread-dot]')).not.toBeNull();
+    }
   });
 
   it('asks before deleting a pin section and keeps section menus to the Status grouping', () => {

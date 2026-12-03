@@ -9,6 +9,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import { currentWorkspaceIdAtom } from '@/atoms';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useLocalProjectsAdmin } from '@/hooks/use-local-projects-admin';
 import { useRemoveLocalProject } from '@/hooks/use-remove-local-project';
@@ -104,6 +105,7 @@ export function MobileLocalProjectSettings({
 }: MobileLocalProjectSettingsProps) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const machineMeta = useAtomValue(getMachineMetaMapAtom).get(machineId as MachineId);
   // Team sharing is cloud-only; the whole sharing section hides on the local
   // (open-source) platform.
@@ -184,6 +186,7 @@ export function MobileLocalProjectSettings({
           <>
             {intro}
             {teamSharingAvailable &&
+              legacyQueriesEnabled &&
               (() => {
                 const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
                 const machinePrivate = row.machineSharedWithTeam === false;

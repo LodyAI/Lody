@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CloudOff, Lock, type LucideIcon } from 'lucide-react';
 import type {
   LocalProjectBrowseDirectoryEntry,
@@ -8,6 +8,7 @@ import type {
   MachineId,
 } from '@lody/shared';
 import type { AddLocalProjectResult } from '@/lib/local-project-import';
+import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
 
 /**
  * Result wrapper for the injected directory-browsing operations. Keeps the
@@ -57,6 +58,8 @@ export interface RemoteDirectoryPickerArgs {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading?: boolean;
   initialMachineId?: MachineId | null;
+  /** Folder to open first; the home folder when absent or unreadable. */
+  initialPath?: string | null;
   ops: RemoteDirectoryOps;
   onAdded: (info: {
     machineId: MachineId;
@@ -114,6 +117,29 @@ export function splitPathForTailPriority(
   if (segments.length === 0) return { head: '', tail: crumbs[0].label };
   const tail = segments.slice(-2).join(sep);
   return { head: fullPath.slice(0, fullPath.length - tail.length), tail };
+}
+
+function trimTrailingSeparators(fullPath: string): string {
+  const trimmed = fullPath.replace(/[\\/]+$/, '');
+  if (!trimmed) return fullPath.slice(0, 1);
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}${fullPath.charAt(trimmed.length) || '\\'}`;
+  return trimmed;
+}
+
+export function isSameBrowsePath(left: string, right: string, sep: '/' | '\\'): boolean {
+  const a = trimTrailingSeparators(left);
+  const b = trimTrailingSeparators(right);
+  return sep === '\\' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export function getBrowseParentPath(fullPath: string): string {
+  const trimmed = trimTrailingSeparators(fullPath);
+  const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (index < 0) return trimmed;
+  const parent = trimmed.slice(0, index);
+  if (!parent) return trimmed.slice(0, 1);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}${trimmed.charAt(index)}`;
+  return parent;
 }
 
 export function getTailPriorityBreadcrumbs<T>(
@@ -208,6 +234,18 @@ export function describeCreateDirectoryError(
   return fallback || t('localProjects.add.createFailed', "Couldn't create the folder. Try again.");
 }
 
+/**
+ * The current folder's subfolders that match `query`, best match first. Only
+ * names are matched: the list shows nothing else, and the path prefix every
+ * entry shares would match any query. An empty query keeps the listing order.
+ */
+export function filterDirectoryEntries(
+  entries: readonly LocalProjectBrowseDirectoryEntry[],
+  query: string
+): readonly LocalProjectBrowseDirectoryEntry[] {
+  return filterFuzzyOptions(entries, query, (entry) => ({ primary: entry.name }));
+}
+
 export function mergeRemoteDirectoryPage(
   current: LocalProjectBrowseDirectoryResult | null,
   page: LocalProjectBrowseDirectoryResult
@@ -227,6 +265,7 @@ export function useRemoteDirectoryPicker({
   machines,
   machinesLoading = false,
   initialMachineId,
+  initialPath,
   ops,
   onAdded,
   onLocateRegistered,
@@ -250,7 +289,13 @@ export function useRemoteDirectoryPicker({
   const [folderName, setFolderName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<{ code?: string; message: string } | null>(null);
+  const [homeFolderConfirmPending, setHomeFolderConfirmPending] = useState(false);
+  // A query belongs to the folder it was typed in: once the listing shows
+  // another folder, the stored query no longer applies and reads as empty.
+  const [entryFilter, setEntryFilter] = useState<{ path: string; query: string } | null>(null);
   const mutationInFlight = useRef(false);
+  const initialPathRef = useRef(initialPath);
+  initialPathRef.current = initialPath;
   const initialMachineLoadRef = useRef<MachineId | null>(null);
 
   // Guards against out-of-order responses when the user navigates quickly.
@@ -273,6 +318,7 @@ export function useRemoteDirectoryPicker({
       setEditingPath(false);
       setNewFolderOpen(false);
       setCreateError(null);
+      setHomeFolderConfirmPending(false);
       let res: RemoteDirectoryOpResult<LocalProjectBrowseDirectoryResult>;
       try {
         res = await ops.browseDir(machineId, { absolutePath });
@@ -285,7 +331,12 @@ export function useRemoteDirectoryPicker({
         setBrowseError({ code: res.errorCode, message: res.message });
         return;
       }
-      setCurrent(res.value);
+      const listing = res.value;
+      // Reloading the same folder (retry, a created subfolder) keeps the
+      // query; arriving anywhere else starts unfiltered, so returning to a
+      // folder later never replays a stale filter.
+      setEntryFilter((prev) => (prev?.path === listing.path ? prev : null));
+      setCurrent(listing);
       setStatus('ready');
     },
     [ops]
@@ -297,6 +348,7 @@ export function useRemoteDirectoryPicker({
       setStatus('loading');
       setBrowseError(null);
       setCurrent(null);
+      setEntryFilter(null);
       setNewFolderOpen(false);
       setCreateError(null);
       let rootsRes: RemoteDirectoryOpResult<LocalProjectBrowseRootsResult>;
@@ -312,6 +364,24 @@ export function useRemoteDirectoryPicker({
         return;
       }
       setRoots(rootsRes.value);
+      const startPath = initialPathRef.current?.trim();
+      if (
+        startPath &&
+        !isSameBrowsePath(startPath, rootsRes.value.homeDir, rootsRes.value.pathSeparator)
+      ) {
+        let startRes: RemoteDirectoryOpResult<LocalProjectBrowseDirectoryResult>;
+        try {
+          startRes = await ops.browseDir(machineId, { absolutePath: startPath });
+        } catch (error) {
+          startRes = { ok: false, errorCode: 'daemon_unavailable', message: String(error) };
+        }
+        if (seq !== requestSeq.current) return;
+        if (startRes.ok) {
+          setCurrent(startRes.value);
+          setStatus('ready');
+          return;
+        }
+      }
       await browseTo(machineId, rootsRes.value.homeDir);
     },
     [ops, browseTo]
@@ -383,6 +453,7 @@ export function useRemoteDirectoryPicker({
 
   const startEditPath = useCallback(() => {
     if (mutationInFlight.current) return;
+    setHomeFolderConfirmPending(false);
     setNewFolderOpen(false);
     setCreateError(null);
     setPathDraft(current?.path ?? '');
@@ -399,6 +470,9 @@ export function useRemoteDirectoryPicker({
   }, [pathDraft, selectedMachineId, browseTo]);
 
   const selectedMachine = machines.find((m) => m.id === selectedMachineId) ?? null;
+  const isHomeFolder = Boolean(
+    current && roots && isSameBrowsePath(current.path, roots.homeDir, roots.pathSeparator)
+  );
   const canCreateFolder = Boolean(
     selectedMachine?.canAddProjects &&
     selectedMachine.online &&
@@ -422,6 +496,7 @@ export function useRemoteDirectoryPicker({
 
   const startNewFolder = useCallback(() => {
     if (!canCreateFolder || mutationInFlight.current) return;
+    setHomeFolderConfirmPending(false);
     setFolderName('');
     setCreateError(null);
     setNewFolderOpen(true);
@@ -485,6 +560,11 @@ export function useRemoteDirectoryPicker({
   // confirmation step. The host derives the project name from the path.
   const addCurrentFolder = useCallback(async () => {
     if (!current || !selectedMachineId || !canAddCurrentFolder || mutationInFlight.current) return;
+    if (isHomeFolder && !homeFolderConfirmPending) {
+      setHomeFolderConfirmPending(true);
+      return;
+    }
+    setHomeFolderConfirmPending(false);
     mutationInFlight.current = true;
     setAdding(true);
     setAddError(null);
@@ -513,7 +593,17 @@ export function useRemoteDirectoryPicker({
       rootPath: res.value.rootPath,
     });
     onClose();
-  }, [current, selectedMachineId, canAddCurrentFolder, ops, onAdded, onLocateRegistered, onClose]);
+  }, [
+    current,
+    selectedMachineId,
+    canAddCurrentFolder,
+    isHomeFolder,
+    homeFolderConfirmPending,
+    ops,
+    onAdded,
+    onLocateRegistered,
+    onClose,
+  ]);
 
   const back = useCallback(() => {
     // From the directory browser, step back to machine selection.
@@ -527,6 +617,7 @@ export function useRemoteDirectoryPicker({
     setBrowseError(null);
     setNewFolderOpen(false);
     setCreateError(null);
+    setHomeFolderConfirmPending(false);
   }, []);
 
   const retry = useCallback(() => {
@@ -541,6 +632,18 @@ export function useRemoteDirectoryPicker({
     onClose();
   }, [onClose]);
 
+  const entryQuery = current && entryFilter?.path === current.path ? entryFilter.query : '';
+  const setEntryQuery = useCallback(
+    (query: string) => {
+      if (current) setEntryFilter({ path: current.path, query });
+    },
+    [current]
+  );
+  const visibleEntries = useMemo(
+    () => (current ? filterDirectoryEntries(current.entries, entryQuery) : []),
+    [current, entryQuery]
+  );
+
   return {
     phase,
     machines,
@@ -549,6 +652,9 @@ export function useRemoteDirectoryPicker({
     blockedMachine,
     roots,
     current,
+    entryQuery,
+    setEntryQuery,
+    visibleEntries,
     sep,
     status,
     browseError,
@@ -563,6 +669,8 @@ export function useRemoteDirectoryPicker({
     createError,
     canCreateFolder,
     canAddCurrentFolder,
+    isHomeFolder,
+    homeFolderConfirmPending,
     setFolderName,
     startNewFolder,
     cancelNewFolder,

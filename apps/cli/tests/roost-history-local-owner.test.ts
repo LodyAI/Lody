@@ -64,8 +64,8 @@ describe('application-managed Roost writer identity', () => {
         ],
         'synthetic-branch'
       );
-      const before = await generation.history.readActiveBranch('shared-session');
-      expect(before.messages).toHaveLength(2);
+      const before = await generation.history.readVisiblePrimaries();
+      expect(before).toHaveLength(2);
       await client.close();
       client = undefined;
 
@@ -82,14 +82,15 @@ describe('application-managed Roost writer identity', () => {
       await client.ready;
       const reopened = new RoostHistoryGeneration(client, owner, 'shared-session');
       await reopened.resolve();
-      const after = await reopened.history.readActiveBranch('shared-session');
-      expect(after).toEqual(before);
-      const reader = createRoostHistoryReader(
-        createRoostReadPort(reopened.history, () => ({
-          initial: reopened.history.readProjectedMessages(),
-          unsubscribe: () => {},
-        }))
+      const after = await reopened.history.readVisiblePrimaries();
+      expect(after.map((item) => item.primary.businessId)).toEqual(
+        before.map((item) => item.primary.businessId)
       );
+      const port = createRoostReadPort(reopened.history, () => ({
+        initial: port.readProjectedMessages(),
+        unsubscribe: () => {},
+      }));
+      const reader = createRoostHistoryReader(port);
       expect((await reader.readAll()).map(({ userId, author }) => ({ userId, author }))).toEqual([
         { userId: 'member-a', author: { v: 1, kind: 'human', userId: 'member-a' } },
         { userId: 'member-b', author: { v: 1, kind: 'human', userId: 'member-b' } },
@@ -380,7 +381,7 @@ describe('local Roost owner adapter', () => {
           content: fromApplicationJson(content),
         });
 
-      await accept('user-1', '0', {
+      await accept('user-1', 'primary', {
         role: 'user',
         timestamp: '2026-10-03T00:00:00.000Z',
         items: [{ type: 'text', text: 'hello' }],
@@ -397,13 +398,12 @@ describe('local Roost owner adapter', () => {
         finished: true,
       });
 
-      const physical = await history.readProjectedMessages();
-      const reader = createRoostHistoryReader(
-        createRoostReadPort(history, () => ({
-          initial: history.readProjectedMessages(),
-          unsubscribe: () => {},
-        }))
-      );
+      const port = createRoostReadPort(history, () => ({
+        initial: port.readProjectedMessages(),
+        unsubscribe: () => {},
+      }));
+      const physical = await port.readProjectedMessages();
+      const reader = createRoostHistoryReader(port);
       const logical = await reader.readAll();
 
       expect(physical).toHaveLength(3);

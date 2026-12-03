@@ -14,6 +14,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
@@ -21,7 +22,20 @@ type Runtime = Pick<
   | 'approveRemoteMachinePairing'
   | 'cancelRemoteMachinePairing'
 >;
+export type CompleteE2eeRemoteMachinePairingRuntime = {
+  [K in keyof Runtime]-?: NonNullable<Runtime[K]>;
+};
 type Preview = Awaited<ReturnType<NonNullable<Runtime['inspectRemoteMachinePairing']>>>;
+export function hasE2eeRemoteMachinePairing(
+  runtime: Runtime | null | undefined
+): runtime is CompleteE2eeRemoteMachinePairingRuntime {
+  return Boolean(
+    runtime?.beginRemoteMachinePairing &&
+    runtime.inspectRemoteMachinePairing &&
+    runtime.approveRemoteMachinePairing &&
+    runtime.cancelRemoteMachinePairing
+  );
+}
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const styles = stylex.create({
   disclosure: { display: 'flex', flexDirection: 'column', gap: space[2] },
@@ -65,6 +79,224 @@ function remotePairingFailureKey(cause: unknown) {
   if (isRequestUnavailable(cause)) return 'e2ee.accountPair.error.unavailable';
   return 'e2ee.remoteMachine.error';
 }
+function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime) {
+  const [session, setSession] = useState<{ pairingSessionId: string; command: string } | null>(
+    null
+  );
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  // A revoked identity cannot be readmitted; the machine must create a new one.
+  const [error, setError] = useState<ReturnType<typeof remotePairingFailureKey> | null>(null);
+  const generation = useRef(0);
+  useEffect(() => {
+    generation.current += 1;
+    setSession(null);
+    setPreview(null);
+    setBusy(false);
+    setCopied(false);
+    setError(null);
+    return () => {
+      generation.current += 1;
+    };
+  }, [workspaceId]);
+  if (!hasE2eeRemoteMachinePairing(runtime)) return null;
+  const begin = runtime.beginRemoteMachinePairing;
+  const inspect = runtime.inspectRemoteMachinePairing;
+  const approve = runtime.approveRemoteMachinePairing;
+  const cancel = runtime.cancelRemoteMachinePairing;
+  const run = async (work: (currentGen: number) => Promise<void>) => {
+    if (busy) return;
+    const currentGen = generation.current;
+    setBusy(true);
+    setError(null);
+    try {
+      await work(currentGen);
+    } catch (cause) {
+      if (generation.current === currentGen) setError(remotePairingFailureKey(cause));
+    } finally {
+      if (generation.current === currentGen) setBusy(false);
+    }
+  };
+  const refresh = async (currentGen: number) => {
+    if (!session) return;
+    const next = await inspect(workspaceId, session.pairingSessionId);
+    if (generation.current === currentGen) setPreview(next);
+  };
+  const copyCommand = () => {
+    if (!session) return;
+    const currentGen = generation.current;
+    void copyTextToClipboard(session.command).then(
+      () => {
+        if (generation.current === currentGen) setCopied(true);
+      },
+      // Denied clipboard: the command stays selectable.
+      () => undefined
+    );
+  };
+  const create = () =>
+    void run(async (currentGen) => {
+      const next = await begin(workspaceId);
+      if (generation.current === currentGen) {
+        setSession(next);
+        setPreview(null);
+        setCopied(false);
+      }
+    });
+  const check = () => void run(refresh);
+  const approveMachine = () => {
+    if (!session) return;
+    const summary = preview?.summary ?? '';
+    void run(async (currentGen) => {
+      try {
+        await approve(workspaceId, session.pairingSessionId, summary);
+      } catch (cause) {
+        // Show why approval stopped (e.g. another machine used the command);
+        // a failed refresh never replaces the original error.
+        await refresh(currentGen).catch(() => undefined);
+        throw cause;
+      }
+      await refresh(currentGen);
+    });
+  };
+  const cancelPairing = () => {
+    if (!session) return;
+    void run(async (currentGen) => {
+      await cancel(workspaceId, session.pairingSessionId);
+      if (generation.current === currentGen) {
+        setSession(null);
+        setPreview(null);
+        setCopied(false);
+      }
+    });
+  };
+  return {
+    session,
+    preview,
+    busy,
+    copied,
+    error,
+    copyCommand,
+    create,
+    check,
+    approveMachine,
+    cancelPairing,
+  };
+}
+
+type PairingController = NonNullable<ReturnType<typeof useE2eeRemoteMachinePairing>>;
+
+function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingController }) {
+  const { t } = useTranslation();
+  const {
+    session,
+    preview,
+    busy,
+    copied,
+    error,
+    copyCommand,
+    create,
+    check,
+    approveMachine,
+    cancelPairing,
+  } = controller;
+  const terminal =
+    preview && ['cancelled', 'expired', 'conflict', 'ready'].includes(preview.status);
+  const location =
+    [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
+    t('e2ee.remoteMachine.unknown');
+  return (
+    <div {...stylex.props(styles.body)}>
+      {error && <p role="alert">{t(error)}</p>}
+      {session && (
+        <>
+          <div {...stylex.props(styles.command)}>
+            <span
+              aria-label={t('e2ee.remoteMachine.command')}
+              {...stylex.props(styles.commandText)}
+            >
+              {session.command}
+            </span>
+            <Button
+              variant="ghost"
+              size="small"
+              icon
+              aria-label={t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
+              onClick={copyCommand}
+              {...stylex.props(styles.copy)}
+            >
+              {copied ? <Check size={14} /> : <Copy size={14} />}
+            </Button>
+          </div>
+          <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.commandHelp')}</p>
+        </>
+      )}
+      {preview && (
+        <p role="status">
+          {t(
+            preview.status === 'conflict' && preview.noAdmissionReserved
+              ? 'e2ee.remoteMachine.status.claimedByAnotherMachine'
+              : preview.status === 'expired' || preview.status === 'conflict'
+                ? 'e2ee.remoteMachine.expiredOrConflict'
+                : `e2ee.remoteMachine.status.${preview.status}`
+          )}
+        </p>
+      )}
+      {preview?.summary && (
+        <>
+          <div {...stylex.props(styles.machine)}>
+            <Server size={16} aria-hidden="true" />
+            <span {...stylex.props(styles.machineName)}>
+              {t('e2ee.remoteMachine.machine', { id: preview.material?.machineId })}
+            </span>
+          </div>
+          <p {...stylex.props(styles.message)}>
+            {t('e2ee.remoteMachine.location', { location })} ·{' '}
+            {t(
+              preview.material?.protection === 'file'
+                ? 'e2ee.localAgent.fileProtection'
+                : 'e2ee.remoteMachine.osProtection'
+            )}
+          </p>
+          <p>{t('e2ee.remoteMachine.compare')}</p>
+          <p data-testid="e2ee-remote-machine-summary" {...stylex.props(styles.code)}>
+            {preview.summary}
+          </p>
+          <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.locationHelp')}</p>
+        </>
+      )}
+      <div {...stylex.props(styles.actions)}>
+        {!session && (
+          <Button disabled={busy} onClick={create}>
+            {t('e2ee.remoteMachine.create')}
+          </Button>
+        )}
+        {session && !terminal && (
+          <Button variant="secondary" disabled={busy} onClick={check}>
+            {t('e2ee.remoteMachine.check')}
+          </Button>
+        )}
+        {session &&
+          preview?.summary &&
+          ['claimed', 'admitting', 'admitted'].includes(preview.status) && (
+            <Button disabled={busy} onClick={approveMachine}>
+              {t(
+                preview.status === 'claimed'
+                  ? 'e2ee.remoteMachine.allow'
+                  : 'e2ee.remoteMachine.resume'
+              )}
+            </Button>
+          )}
+        {session && (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
+          <Button variant="secondary" disabled={busy} onClick={cancelPairing}>
+            {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** An expiring command transfers pins. A separate, material-bound click grants consent. */
 export function E2eeRemoteMachinePairing({
   workspaceId,
@@ -74,195 +306,48 @@ export function E2eeRemoteMachinePairing({
   runtime: Runtime;
 }) {
   const { t } = useTranslation();
-  const [session, setSession] = useState<{ pairingSessionId: string; command: string } | null>(
-    null
-  );
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
-  // A revoked identity cannot be readmitted; the machine must create a new one.
-  const [error, setError] = useState<ReturnType<typeof remotePairingFailureKey> | null>(null);
-  const active = useRef(true);
-  useEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-    };
-  }, []);
-  if (
-    !runtime.beginRemoteMachinePairing ||
-    !runtime.inspectRemoteMachinePairing ||
-    !runtime.approveRemoteMachinePairing ||
-    !runtime.cancelRemoteMachinePairing
-  )
-    return null;
-  const begin = runtime.beginRemoteMachinePairing,
-    inspect = runtime.inspectRemoteMachinePairing,
-    approve = runtime.approveRemoteMachinePairing,
-    cancel = runtime.cancelRemoteMachinePairing;
-  const run = async (work: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await work();
-    } catch (cause) {
-      if (active.current) setError(remotePairingFailureKey(cause));
-    } finally {
-      if (active.current) setBusy(false);
-    }
-  };
-  const refresh = async () => {
-    if (!session) return;
-    const next = await inspect(workspaceId, session.pairingSessionId);
-    if (active.current) setPreview(next);
-  };
-  const terminal =
-    preview && ['cancelled', 'expired', 'conflict', 'ready'].includes(preview.status);
-  const location =
-    [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
-    t('e2ee.remoteMachine.unknown');
+  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime);
+  if (!controller) return null;
   return (
     <Card.Root>
       <Card.Header>
         <Card.Title>{t('e2ee.remoteMachine.title')}</Card.Title>
         <Card.Description>{t('e2ee.remoteMachine.description')}</Card.Description>
       </Card.Header>
-      <div {...stylex.props(styles.body)}>
-        {error && <p role="alert">{t(error)}</p>}
-        {session && (
-          <>
-            <div {...stylex.props(styles.command)}>
-              <span
-                aria-label={t('e2ee.remoteMachine.command')}
-                {...stylex.props(styles.commandText)}
-              >
-                {session.command}
-              </span>
-              <Button
-                variant="ghost"
-                size="small"
-                icon
-                aria-label={t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
-                onClick={() => {
-                  void copyTextToClipboard(session.command).then(
-                    () => {
-                      if (active.current) setCopied(true);
-                    },
-                    // Denied clipboard: the command stays selectable.
-                    () => undefined
-                  );
-                }}
-                {...stylex.props(styles.copy)}
-              >
-                {copied ? <Check size={14} /> : <Copy size={14} />}
-              </Button>
-            </div>
-            <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.commandHelp')}</p>
-          </>
-        )}
-        {preview && (
-          <p role="status">
-            {t(
-              preview.status === 'conflict' && preview.noAdmissionReserved
-                ? 'e2ee.remoteMachine.status.claimedByAnotherMachine'
-                : preview.status === 'expired' || preview.status === 'conflict'
-                  ? 'e2ee.remoteMachine.expiredOrConflict'
-                  : `e2ee.remoteMachine.status.${preview.status}`
-            )}
-          </p>
-        )}
-        {preview?.summary && (
-          <>
-            <div {...stylex.props(styles.machine)}>
-              <Server size={16} aria-hidden="true" />
-              <span {...stylex.props(styles.machineName)}>
-                {t('e2ee.remoteMachine.machine', { id: preview.material?.machineId })}
-              </span>
-            </div>
-            <p {...stylex.props(styles.message)}>
-              {t('e2ee.remoteMachine.location', { location })} ·{' '}
-              {t(
-                preview.material?.protection === 'file'
-                  ? 'e2ee.localAgent.fileProtection'
-                  : 'e2ee.remoteMachine.osProtection'
-              )}
-            </p>
-            <p>{t('e2ee.remoteMachine.compare')}</p>
-            <p data-testid="e2ee-remote-machine-summary" {...stylex.props(styles.code)}>
-              {preview.summary}
-            </p>
-            <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.locationHelp')}</p>
-          </>
-        )}
-        <div {...stylex.props(styles.actions)}>
-          {!session && (
-            <Button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  const next = await begin(workspaceId);
-                  if (active.current) {
-                    setSession(next);
-                    setPreview(null);
-                  }
-                })
-              }
-            >
-              {t('e2ee.remoteMachine.create')}
-            </Button>
-          )}
-          {session && !terminal && (
-            <Button variant="secondary" disabled={busy} onClick={() => void run(refresh)}>
-              {t('e2ee.remoteMachine.check')}
-            </Button>
-          )}
-          {session &&
-            preview?.summary &&
-            ['claimed', 'admitting', 'admitted'].includes(preview.status) && (
-              <Button
-                disabled={busy}
-                onClick={() =>
-                  void run(async () => {
-                    try {
-                      await approve(workspaceId, session.pairingSessionId, preview.summary ?? '');
-                    } catch (cause) {
-                      // Show why approval stopped (e.g. another machine used the command);
-                      // a failed refresh never replaces the original error.
-                      await refresh().catch(() => undefined);
-                      throw cause;
-                    }
-                    await refresh();
-                  })
-                }
-              >
-                {t(
-                  preview.status === 'claimed'
-                    ? 'e2ee.remoteMachine.allow'
-                    : 'e2ee.remoteMachine.resume'
-                )}
-              </Button>
-            )}
-          {session && (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
-            <Button
-              variant="secondary"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await cancel(workspaceId, session.pairingSessionId);
-                  if (active.current) {
-                    setSession(null);
-                    setPreview(null);
-                  }
-                })
-              }
-            >
-              {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
-            </Button>
-          )}
-        </div>
-      </div>
+      <E2eeRemoteMachinePairingBody controller={controller} />
     </Card.Root>
+  );
+}
+
+/** Dialog presentation for encrypted-workspace machine pairing; keeps in-progress state across close/reopen. */
+export function E2eeRemoteMachinePairingDialog({
+  open,
+  onOpenChange,
+  workspaceId,
+  runtime,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  workspaceId: string;
+  runtime: Runtime;
+}) {
+  const { t } = useTranslation();
+  const controller = useE2eeRemoteMachinePairing(workspaceId, runtime);
+  if (!controller) return null;
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Content
+        width="36rem"
+        closeLabel={t('common.close', 'Close')}
+        data-testid="e2ee-remote-machine-pairing-dialog"
+      >
+        <Dialog.Header>
+          <Dialog.Title>{t('e2ee.remoteMachine.title')}</Dialog.Title>
+          <Dialog.Description>{t('e2ee.remoteMachine.description')}</Dialog.Description>
+        </Dialog.Header>
+        <E2eeRemoteMachinePairingBody controller={controller} />
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
 

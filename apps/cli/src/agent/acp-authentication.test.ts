@@ -19,6 +19,9 @@ import * as profileUsage from './codex-profile-process-usage';
 import { CodexProfileStore, getCodexProfileStore } from './codex-profile-store';
 import type { resolveBuiltinAuthenticationProcessLaunch } from './setting';
 
+const sorbetControl = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock('@sorbetai/control', () => ({ openSorbetControl: sorbetControl.open }));
+
 const createSilentLogger = (): Logger => ({
   info: () => {},
   warn: () => {},
@@ -1394,4 +1397,34 @@ describe('probeBuiltinAuthentication', () => {
     ).resolves.toEqual({ status: 'unknown' });
     expect(spawnProcess).not.toHaveBeenCalled();
   });
+});
+
+it('rejects an explicit stale Sorbet method instead of choosing another provider', async () => {
+  const progress: string[] = [];
+  const login = vi.fn();
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        { providerId: 'actual-provider', providerName: 'Actual', type: 'oauth', name: 'Sign in' },
+      ],
+      login,
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const result = await manager.authenticate({
+    requestId: 'stale-sorbet-method',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:stale-provider:oauth',
+    onProgress: (event) => {
+      progress.push(event.status);
+    },
+  });
+  expect(result.success).toBe(false);
+  expect(progress).not.toContain('auth-methods');
+  expect(login).not.toHaveBeenCalled();
 });

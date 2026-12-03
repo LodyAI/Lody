@@ -954,7 +954,6 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               ...(rejectedToken !== undefined ? { rejectedToken } : {}),
               ...(rpcOnly ? { rpcOnly } : {}),
             });
-            const now = yield* Clock.currentTimeMillis;
             if (
               !grant ||
               typeof grant.token !== 'string' ||
@@ -967,7 +966,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               grant.expiresIn <= 0 ||
               grant.expiresIn > 900 ||
               !Number.isFinite(grant.expiresAt) ||
-              grant.expiresAt <= now ||
+              grant.expiresAt <= 0 ||
               (grant.attachmentToken !== undefined &&
                 (typeof grant.attachmentToken !== 'string' ||
                   !grant.attachmentToken ||

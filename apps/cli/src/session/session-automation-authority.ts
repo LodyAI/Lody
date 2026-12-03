@@ -165,9 +165,14 @@ export class SessionAutomationAuthority {
   async settled(
     rootId: SessionId,
     userId: string,
-    excludingInvocationId?: string
+    excludingInvocationId?: string,
+    scope: 'contained' | 'tree' = 'tree'
   ): Promise<ConditionObservation> {
-    const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive-tree');
+    const group = await readSessionOperationTargets(
+      this.deps.manager.repo,
+      rootId,
+      scope === 'contained' ? 'archive' : 'archive-tree'
+    );
     for (const meta of group) {
       const result = await this.inspect(meta, userId, false, excludingInvocationId);
       if (result.value !== 'yes') return result;

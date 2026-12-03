@@ -59,6 +59,15 @@ export const AgentConfigIdSchema = z.string();
 export const ACPSessionIdSchema = z.string();
 export const LocalProjectIdSchema = z.string();
 
+export const SessionPendingAcpForkSchema = z
+  .object({
+    sourceAcpSessionId: SharedTrimmedNonEmptyStringSchema.transform(
+      (value) => value as ACPSessionId
+    ),
+    forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
 export const WorktreeSetupScriptConfigSchema = z
   .object({
     scripts: z
@@ -973,6 +982,67 @@ export function sessionForkFailure(
     success: false,
     partial: false,
     warnings: [],
+    error: { code, message },
+  };
+}
+
+export const SessionGenerateTitleErrorCodeSchema = z.enum([
+  'SESSION_NOT_FOUND',
+  'SESSION_ARCHIVED',
+  'MACHINE_ACCESS_DENIED',
+  'EMPTY_HISTORY',
+  'PROVIDER_UNAVAILABLE',
+  'GENERATION_FAILED',
+  'TIMEOUT',
+  'CANCELLED',
+  'UNSUPPORTED',
+  'INTERNAL_ERROR',
+]);
+
+export const SessionGenerateTitleSpecSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    requestedByUserId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
+export const SessionGenerateTitleResponseSchema = z.discriminatedUnion('success', [
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(true),
+      title: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(false),
+      error: z
+        .object({
+          code: SessionGenerateTitleErrorCodeSchema,
+          message: SharedTrimmedNonEmptyStringSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
+export type SessionGenerateTitleErrorCode = z.infer<typeof SessionGenerateTitleErrorCodeSchema>;
+export type SessionGenerateTitleSpec = z.infer<typeof SessionGenerateTitleSpecSchema>;
+export type SessionGenerateTitleResponse = z.infer<typeof SessionGenerateTitleResponseSchema>;
+
+export function sessionGenerateTitleFailure(
+  sessionId: SessionGenerateTitleResponse['sessionId'],
+  code: SessionGenerateTitleErrorCode,
+  message: string
+): Extract<SessionGenerateTitleResponse, { success: false }> {
+  return {
+    type: 'session/generate-title_response',
+    sessionId,
+    success: false,
     error: { code, message },
   };
 }
@@ -2120,6 +2190,13 @@ export const SessionHistoryReadQuerySchema = z
         atCheckpoint: z.string().min(1).max(1024).optional(),
       })
       .strict(),
+    z
+      .object({
+        kind: z.literal('readTurns'),
+        turnIds: z.array(SharedTrimmedNonEmptyStringSchema).max(500),
+        atCheckpoint: z.string().min(1).max(1024).optional(),
+      })
+      .strict(),
     z.object({ kind: z.literal('inputAcceptance'), entry: z.unknown() }).strict(),
     z
       .object({
@@ -2142,11 +2219,28 @@ export const SessionHistoryReadQuerySchema = z
         kind: z.literal('readLatestPage'),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
       })
       .strict(),
     z
       .object({
         kind: z.literal('readOlderPage'),
+        cursor: z.string().min(1),
+        limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+        withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readOldestPage'),
+        limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+        withCheckpoint: z.boolean().optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readNewerPage'),
         cursor: z.string().min(1),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
@@ -2157,6 +2251,8 @@ export const SessionHistoryReadQuerySchema = z
         kind: z.literal('readChanges'),
         checkpoint: z.string().min(1).max(1024),
         includeBodiesFrom: z.number().int().nonnegative().optional(),
+        includeBodies: z.boolean().optional(),
+        latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
         withPatches: z.literal(true).optional(),
       })
       .strict(),
@@ -2208,8 +2304,9 @@ export const SessionHistoryChangeSchema = z
     z
       .object({
         kind: z.literal('structure'),
-        from: z.number().int().nonnegative(),
-        to: z.number().int().nonnegative(),
+        from: z.number().int().nonnegative().optional(),
+        to: z.number().int().nonnegative().optional(),
+        ids: z.array(SharedTrimmedNonEmptyStringSchema).optional(),
       })
       .strict(),
     z
@@ -2220,7 +2317,16 @@ export const SessionHistoryChangeSchema = z
       .strict(),
   ])
   .superRefine((value, ctx) => {
-    if (value.kind === 'structure' && value.to < value.from) {
+    if (value.kind !== 'structure') return;
+    if ((value.from === undefined) !== (value.to === undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['to'],
+        message: 'Structure range bounds must be provided together',
+      });
+      return;
+    }
+    if (value.from !== undefined && value.to !== undefined && value.to < value.from) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['to'],
@@ -2235,7 +2341,9 @@ export const SessionHistoryChangesSchema = z.discriminatedUnion('state', [
       state: z.literal('ready'),
       checkpoint: z.string().min(1).max(1024),
       from: z.number().int().nonnegative().optional(),
+      structure: z.literal(true).optional(),
       ids: z.array(SharedTrimmedNonEmptyStringSchema),
+      removedIds: z.array(SharedTrimmedNonEmptyStringSchema).optional(),
       patches: z
         .object({
           baseCheckpoint: z.string().min(1).max(1024),
@@ -2260,7 +2368,9 @@ export const SessionHistoryChangesSchema = z.discriminatedUnion('state', [
         .object({
           changed: z.array(z.unknown()),
           from: z.number().int().nonnegative().optional(),
-          suffix: z.array(z.unknown()),
+          suffix: z.array(z.unknown()).optional(),
+          latestPage: z.unknown().optional(),
+          latestTurns: z.array(z.unknown()).optional(),
         })
         .strict()
         .optional(),
@@ -2291,14 +2401,11 @@ export const SessionHistoryReadResponseSchema = z
         message: 'Successful history read must include a result',
       });
     }
-    if (
-      value.success &&
-      (value.historyRevision === undefined || value.historyCount === undefined)
-    ) {
+    if (value.success && value.historyRevision === undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['historyRevision'],
-        message: 'Successful history read must identify its durable revision and count',
+        message: 'Successful history read must identify its durable revision',
       });
     }
   });
@@ -2310,6 +2417,8 @@ export const SessionHistorySubscriptionSchema = z.discriminatedUnion('action', [
       id: z.uuid(),
       checkpoint: z.string().min(1).max(1024).optional(),
       includeBodiesFrom: z.number().int().nonnegative().optional(),
+      includeBodies: z.boolean().optional(),
+      latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
       withPatches: z.literal(true).optional(),
     })
     .strict(),
@@ -2343,7 +2452,9 @@ export const SessionHistorySubscriptionResponseSchema = z.discriminatedUnion('ev
           delta: z
             .object({
               baseCheckpoint: z.string().min(1).max(1024),
-              includeBodiesFrom: z.number().int().nonnegative(),
+              includeBodiesFrom: z.number().int().nonnegative().optional(),
+              includeBodies: z.boolean().optional(),
+              latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
               withPatches: z.literal(true).optional(),
               response: SessionHistoryReadResponseSchema,
             })
@@ -2400,9 +2511,7 @@ export const SessionHistoryWriteResponseSchema = z
   .superRefine((value, ctx) => {
     if (
       value.success &&
-      (value.historyRevision === undefined ||
-        value.historyCount === undefined ||
-        value.historyChange === undefined)
+      (value.historyRevision === undefined || value.historyChange === undefined)
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -3973,7 +4082,12 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
   z.object({
     type: z.literal('operation_progress'),
     operationId: LodyOperationIdSchema,
-    operationKind: z.enum(['session_create', 'session_create_many']),
+    operationKind: z.enum([
+      'session_create',
+      'session_create_many',
+      'session_chat',
+      'session_chat_many',
+    ]),
     items: z.array(
       z
         .object({

@@ -135,10 +135,13 @@ export function createWorkspaceAcceptedInputs(args: {
           if (send.delivery.kind === 'dispatch') {
             const accept = store.sessionData.inputAcceptance.acceptAndDispatch;
             if (!accept) throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            return {
-              ...(await accept.call(store.sessionData.inputAcceptance, send.entry)),
-              dispatchHandled: true,
-            };
+            const accepted = await accept.call(store.sessionData.inputAcceptance, send.entry);
+            return accepted.status === 'accepted' && accepted.localReplica
+              ? accepted
+              : {
+                  ...accepted,
+                  dispatchHandled: true,
+                };
           }
           return store.sessionData.inputAcceptance.accept(send.entry);
         },
@@ -168,8 +171,21 @@ export function createWorkspaceAcceptedInputs(args: {
       if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) return undefined;
       await validateTarget(send);
       throwIfSendAborted(signal);
+      const deliverWithAck = (
+        waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>
+      ) =>
+        deliverUserTurn(
+          args.runtimeForDelivery?.(signal) ?? runtime,
+          send,
+          args.onGuideOutcome,
+          waitForUploadAck ? { waitForUploadAck, signal } : undefined
+        );
       if (send.delivery.kind === 'dispatch') {
-        return runtime.sendResources.withSessionStore(
+        if (receipt.status === 'accepted' && receipt.localReplica) {
+          await deliverWithAck(receipt.waitForUploadAck);
+          return undefined;
+        }
+        const delivered = await runtime.sendResources.withSessionStore(
           send.sessionId,
           (store) => {
             const port = store.sessionData.inputAcceptance;
@@ -179,27 +195,39 @@ export function createWorkspaceAcceptedInputs(args: {
           },
           signal
         );
+        if (delivered.status === 'accepted' && delivered.localReplica && delivered.active) {
+          await deliverWithAck(delivered.waitForUploadAck);
+          return undefined;
+        }
+        return delivered;
       }
+      const replicaWait =
+        receipt.status === 'accepted' && receipt.localReplica
+          ? receipt.waitForUploadAck
+          : undefined;
       const current = await runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => store.sessionData.history.readTurn(send.id),
         signal
       );
       if (current.state !== 'ready') {
-        if (current.state === 'missing') return undefined;
+        if (current.state === 'missing') {
+          if (send.delivery.kind === 'guide' && receipt.status === 'accepted' && receipt.active) {
+            throwIfSendAborted(signal);
+            await deliverWithAck(replicaWait);
+          }
+          return undefined;
+        }
         throw new Error('Accepted Roost input history is not readable');
       }
       if (
         !isSessionHistoryStatusAwaitingStart(current.turn.status) &&
         send.delivery.kind !== 'guide'
-      )
+      ) {
         return undefined;
+      }
       throwIfSendAborted(signal);
-      await deliverUserTurn(
-        args.runtimeForDelivery?.(signal) ?? runtime,
-        send,
-        args.onGuideOutcome
-      );
+      await deliverWithAck(replicaWait);
       return undefined;
     },
     visible: args.visible,

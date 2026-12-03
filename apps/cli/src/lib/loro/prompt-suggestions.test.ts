@@ -135,28 +135,33 @@ describe('workspace suggestion publisher', () => {
       logger: { warn: () => {}, debug: () => {} } as never,
     });
     try {
+      const sharedWsAuth = vi.fn(async () => 'shared-ws-token');
       publisher.attachStreams({
         streamsBaseUrl: 'https://streams.example.test',
         auth: async () => 'test',
         webSocketEnabled: true,
+        webSocketAuth: sharedWsAuth,
       });
       const suggestionTransport = harness.transports.at(-1)!;
       expect(suggestionTransport.options.webSocket).toEqual({
         enabled: true,
         url: 'https://streams.example.test',
         authPoolKey: 'workspace-ws',
+        auth: sharedWsAuth,
       });
 
       monitor.attachStreams({
         streamsBaseUrl: 'https://streams.example.test',
         auth: async () => 'test',
         webSocketEnabled: true,
+        webSocketAuth: sharedWsAuth,
       });
       const monitorTransport = harness.transports.at(-1)!;
       expect(monitorTransport.options.webSocket).toEqual({
         enabled: true,
         url: 'https://streams.example.test',
         authPoolKey: 'workspace-ws',
+        auth: sharedWsAuth,
       });
     } finally {
       await publisher.stop();

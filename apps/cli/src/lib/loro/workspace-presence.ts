@@ -16,8 +16,10 @@ import {
 import {
   LODY_PRESENCE_HEARTBEAT_MS,
   LODY_PRESENCE_TTL_MS,
+  LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenShutdownFailed,
   type LoroStreamsTokenProvider,
+  type LoroStreamsWebSocketOptions,
   type LodyMachinePresenceResources,
   type LodyPresenceInstanceId,
   type WorkspaceId,
@@ -50,7 +52,9 @@ export interface PresenceRemoteOptions {
   readonly webSocketEnabled?: boolean;
   readonly streamsBaseUrl: string;
   readonly bucketId?: string;
+  readonly requireExplicitBucketId?: boolean;
   readonly shardHostSuffix?: string;
+  readonly webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   /** Borrowed from the workspace token owner. Remote detach never closes it. */
   readonly auth: (context?: {
     reason: string;
@@ -67,7 +71,7 @@ export class PresenceTransport extends Context.Service<
       store: EphemeralStore,
       options: PresenceRemoteOptions,
       generation: number
-    ) => Effect.Effect<PresenceStream, never, Scope.Scope>;
+    ) => Effect.Effect<PresenceStream, PresenceUnavailable, Scope.Scope>;
   }
 >()('lody/loro/PresenceTransport') {}
 export interface PresenceDiagnostic {
@@ -333,7 +337,13 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
         if (generation.active) return undefined;
         return yield* Effect.fail(releaseError(generation));
       }
-      if (!remote.streamsBaseUrl)
+      if (
+        !remote.streamsBaseUrl ||
+        (remote.requireExplicitBucketId &&
+          (!remote.bucketId ||
+            remote.bucketId === LORO_STREAMS_BUCKET_ID ||
+            remote.bucketId === 'default'))
+      )
         return yield* Effect.fail(new PresenceUnavailable({ stage: 'configuration' }));
       const g: Generation = {
         id: ++sequence,

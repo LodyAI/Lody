@@ -40,6 +40,7 @@ const isolatedFiles = new Set([
   'tests/session-side-panel-tab-bar.test.tsx',
   'tests/session-tab-bar.test.tsx',
   'tests/dropdown-menu.test.tsx',
+  'tests/sidebar-filter-menu.test.tsx',
   'tests/prompt-shortcut-form.test.tsx',
   'tests/session-access-control.test.tsx',
   'tests/session-file-binary-preview.test.tsx',
@@ -58,6 +59,14 @@ for (const file of testFiles) {
 
 export default defineConfig({
   define: {},
+  server: {
+    fs: {
+      allow: [
+        fileURLToPath(new URL('../..', import.meta.url)),
+        fileURLToPath(new URL('../../../node_modules', import.meta.url)),
+      ],
+    },
+  },
   plugins: [
     stylex.rollup({ ...stylexOptions, dev: false }),
     loroCrdtWasmUrlWorkaround(),

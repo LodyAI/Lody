@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ArrowUpCircle,
   AtSign,
+  CalendarArrowUp,
   CalendarDays,
   Check,
   CheckCircle2,
@@ -332,9 +333,8 @@ const styles = stylex.create({
   batchScroll: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-around',
-    gap: space[1],
-    paddingInline: space[2],
+    justifyContent: 'space-between',
+    paddingInline: space[1],
     paddingBlock: space[2],
     overflowX: 'auto',
     scrollbarWidth: 'none',
@@ -345,16 +345,17 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
-    minWidth: 48,
+    flex: '1 1 0',
+    minWidth: 36,
     height: 44,
-    paddingInline: space[2],
+    paddingInline: 0,
     borderWidth: 0,
     borderRadius: radius.small,
     background: 'none',
     color: colors.label,
     fontSize: 11,
+    whiteSpace: 'nowrap',
     cursor: 'pointer',
-    flexShrink: 0,
   },
   batchBtnDestructive: {
     color: colors.destructive,
@@ -588,7 +589,7 @@ export function TodayMobileHeader(props: {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const active = controller?.getActive() ?? null;
-  const selection = controller?.getBlockSelection() ?? null;
+  const selection = controller?.isMultiSelecting() ? controller.getBlockSelection() : null;
   useSyncExternalStore(
     active?.store.subscribe ?? noopSubscribe,
     active?.store.getSnapshot ?? noSnapshot
@@ -999,7 +1000,7 @@ export function TodayMobileBatchBar(props: {
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
-  const selection = controller?.getBlockSelection() ?? null;
+  const selection = controller?.isMultiSelecting() ? controller.getBlockSelection() : null;
   const snapshot = useSyncExternalStore(
     selection?.store.subscribe ?? noopSubscribe,
     selection?.store.getSnapshot ?? noSnapshot
@@ -1068,6 +1069,17 @@ export function TodayMobileBatchBar(props: {
           <MessageSquarePlus size={18} strokeWidth={1.75} />
           <span>{t('today.mobile.convertShort', 'Task')}</span>
         </button>
+        {controller.canMoveToToday(store) ? (
+          <button
+            type="button"
+            aria-label={t('today.moveToToday', 'Move to today')}
+            {...stylex.props(styles.batchBtn)}
+            onClick={() => void controller.moveSelectionToToday()}
+          >
+            <CalendarArrowUp size={18} strokeWidth={1.75} />
+            <span>{t('today.mobile.moveToTodayShort', 'Today')}</span>
+          </button>
+        ) : null}
         <button
           type="button"
           {...stylex.props(styles.batchBtn)}
@@ -1277,6 +1289,11 @@ export function TodayMobileNodeMenuSheet(props: {
 }) {
   const { t } = useTranslation();
   const { store, nodeId, controller } = props;
+  const actionClosed = useRef(false);
+  const close = (keepSelection: boolean) => {
+    actionClosed.current = true;
+    props.onClose(keepSelection);
+  };
   const node = store.outline.getNode(nodeId);
   if (!node) return null;
   const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
@@ -1296,7 +1313,7 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: <Maximize2 size={16} />,
             label: t('today.zoomIn', 'Zoom in'),
             onClick: () => {
-              props.onClose(false);
+              close(false);
               controller.onZoom?.(store, nodeId);
             },
           },
@@ -1308,7 +1325,7 @@ export function TodayMobileNodeMenuSheet(props: {
       label: todo.label,
       onClick: () => {
         store.undo.structural(() => store.outline.cycleTodo([nodeId]));
-        props.onClose(false);
+        close(false);
       },
     },
     {
@@ -1317,10 +1334,25 @@ export function TodayMobileNodeMenuSheet(props: {
       label: t('today.convertToTask', 'Convert to task'),
       disabled: !canConvert,
       onClick: () => {
-        props.onClose(true);
+        close(true);
         props.onConvert();
       },
     },
+    ...(!isZoomRoot && controller.canMoveToToday(store)
+      ? [
+          {
+            id: 'move-to-today',
+            icon: <CalendarArrowUp size={16} />,
+            label: t('today.moveToToday', 'Move to today'),
+            onClick: () => {
+              close(false);
+              void controller.moveToToday(store, [nodeId]).then((moved) => {
+                if (moved.length > 0) toast.success(t('today.movedToToday', 'Moved to today'));
+              });
+            },
+          },
+        ]
+      : []),
     ...(!isZoomRoot
       ? [
           {
@@ -1329,8 +1361,8 @@ export function TodayMobileNodeMenuSheet(props: {
             label: t('today.mobile.selectBlocks', 'Select'),
             separatorBefore: true,
             onClick: () => {
-              props.onClose(true);
-              controller.selectBlocks(store, [nodeId]);
+              close(true);
+              controller.beginMultiSelect(store, [nodeId]);
             },
           },
         ]
@@ -1343,7 +1375,7 @@ export function TodayMobileNodeMenuSheet(props: {
       onClick: () => {
         controller.copySelection();
         toast.success(t('common.copied', 'Copied'));
-        props.onClose(false);
+        close(false);
       },
     },
     ...(!isZoomRoot
@@ -1355,7 +1387,7 @@ export function TodayMobileNodeMenuSheet(props: {
             destructive: true,
             onClick: () => {
               controller.deleteSelection();
-              props.onClose(true);
+              close(true);
             },
           },
         ]
@@ -1366,7 +1398,7 @@ export function TodayMobileNodeMenuSheet(props: {
     <MobileSessionMenuSheet
       open
       onOpenChange={(open) => {
-        if (!open) props.onClose(false);
+        if (!open && !actionClosed.current) props.onClose(false);
       }}
       title={t('today.nodeMenu', 'Node actions')}
       infoRows={[]}

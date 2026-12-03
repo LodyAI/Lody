@@ -22,7 +22,7 @@ export class QueueSessionPage {
       'true'
     );
 
-    await settings.getByRole('button', { name: /^(Agents|Agent)$/u }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });

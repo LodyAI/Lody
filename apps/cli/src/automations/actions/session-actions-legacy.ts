@@ -1,6 +1,5 @@
 import {
   getMachineRoomId,
-  getServerNow,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
   type ACPSessionId,
@@ -159,24 +158,6 @@ export class AutomationSessionActionsLegacy {
     };
   }
 
-  /** Wake an idle dispatch watcher with causal proof of the queued input. */
-  private async signalQueue(doc: SessionDocument): Promise<void> {
-    if (!doc.handle) throw new Error('AUTOMATION_QUEUE_DOCUMENT_UNAVAILABLE');
-    const frontiers = doc.handle.doc.frontiers();
-    const read = await readSessionMeta(this.manager, doc.sessionId);
-    const meta = read.status === 'ok' ? read.meta : undefined;
-    const updatedAt = Math.max(
-      getServerNow(),
-      (meta?.messageQueueUpdatedAt ?? 0) + 1,
-      (meta?.messageQueueCheckedAt ?? 0) + 1
-    );
-    await this.manager.repo.upsertDocMeta(doc.roomId, {
-      messageQueueUpdatedAt: updatedAt,
-      messageQueueUpdateVersion: { updatedAt, frontiers },
-    });
-    await this.manager.repo.flush();
-  }
-
   authorize(receipt: AutomationReceipt): Promise<ActionAuthorization> {
     return authorizeAutomationReceipt(
       {
@@ -278,7 +259,18 @@ export class AutomationSessionActionsLegacy {
         return { state: 'blocked', reason: 'pending_work_input_unavailable' };
       const rows = work
         ? []
-        : await backend.readHistoryDirectory(0, await backend.readHistoryCount());
+        : backend.history.readLatestDirectoryPage && backend.history.readOlderDirectoryPage
+          ? await (async () => {
+              const collected: import('@lody/shared/session-data').SessionDirectoryRow[][] = [];
+              let page = await backend.history.readLatestDirectoryPage!(100);
+              collected.push([...page.rows]);
+              while (page.hasMoreOlder && page.cursor) {
+                page = await backend.history.readOlderDirectoryPage!(page.cursor, 100);
+                collected.push([...page.rows]);
+              }
+              return collected.reverse().flat();
+            })()
+          : await backend.readHistoryDirectory(0, await backend.readHistoryCount());
       const defaults =
         original?.state === 'ready'
           ? normalizeSessionTurnInputConfig(original.turn.inputConfig)
@@ -419,7 +411,7 @@ export class AutomationSessionActionsLegacy {
     if (promotion || (prior.state === 'ready' && prior.turn.status !== 'prepared'))
       return { state: 'queued' };
     if ((await backend.getMessageQueue()).some((item) => item.operationId === receipt.id)) {
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const preparedInput =
@@ -471,7 +463,7 @@ export class AutomationSessionActionsLegacy {
       acpSessionConfig,
       e2eeIntent,
     });
-    await this.signalQueue(doc);
+    await doc.signalMessageQueue();
     return { state: 'queued' };
   }
 
@@ -516,7 +508,7 @@ export class AutomationSessionActionsLegacy {
       if (verdict.value === 'no' && isDurableSessionDenial(verdict))
         return { state: 'cancelling', reason: verdict.reason, retryAt: Date.now() };
       // A stopped process may have written the row pre-activation; re-signal, never re-enqueue.
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const disposition = this.authority.inputDisposition(

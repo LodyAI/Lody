@@ -192,14 +192,10 @@ export function EngineConversationScroller({
       // getBoundingClientRect() reports the visually scaled height there. Use
       // the untransformed border-box height so later rows keep their real gaps.
       measure: (keys) => keys.map((key) => rowElements.current.get(key)?.offsetHeight),
-      // Older WebKit has no reliable end signal; retain immediate compensation
-      // there. Never infer a fling ending from an idle timer.
       setContentShift:
         typeof navigator !== 'undefined' &&
         (/(?:iPhone|iPad|iPod)/.test(navigator.userAgent) ||
-          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) &&
-        typeof document !== 'undefined' &&
-        'onscrollend' in document.documentElement
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
           ? (px) => {
               if (containerRef.current) containerRef.current.style.marginTop = `${-px}px`;
             }
@@ -457,10 +453,49 @@ export function EngineConversationScroller({
     const element = scrollElement;
     if (!element) return undefined;
     const ownerDocument = element.ownerDocument;
-    const onScrollEvent = () => controller.onScrollEvent();
     const handleScrollEnd = () => {
       controller.onScrollEnd();
       saveScrollState(sessionId, controller.savedState());
+    };
+    const nativeScrollEnd = 'onscrollend' in element;
+    let tail: { timer: ReturnType<typeof setTimeout>; top: number; awaitingFling: boolean } | null =
+      null;
+    let lateFlingUntil = 0;
+    const closeTail = () => {
+      if (tail) clearTimeout(tail.timer);
+      tail = null;
+    };
+    const openTail = (awaitingFling: boolean) => {
+      closeTail();
+      const next = {
+        top: element.scrollTop,
+        awaitingFling,
+        timer: setTimeout(() => {
+          if (tail !== next) return;
+          if (Math.abs(element.scrollTop - next.top) >= 1) {
+            openTail(next.awaitingFling);
+            return;
+          }
+          tail = null;
+          lateFlingUntil = next.awaitingFling ? Date.now() + 1000 : 0;
+          handleScrollEnd();
+        }, 150),
+      };
+      tail = next;
+    };
+    const onScrollEvent = () => {
+      if (!nativeScrollEnd) {
+        if (tail) {
+          openTail(false);
+        } else if (lateFlingUntil > 0) {
+          if (Date.now() <= lateFlingUntil) {
+            controller.setTouchActive(false, true);
+            openTail(false);
+          }
+          lateFlingUntil = 0;
+        }
+      }
+      controller.onScrollEvent();
     };
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.deltaY === 0 || event.ctrlKey) return;
@@ -510,6 +545,8 @@ export function EngineConversationScroller({
       controller.setTouchActive(false, false);
     };
     const onTouchStart = (event: TouchEvent) => {
+      closeTail();
+      lateFlingUntil = 0;
       if (event.touches.length !== 1) {
         cancelTouch();
         return;
@@ -541,12 +578,16 @@ export function EngineConversationScroller({
       if (dy > 0) controller.release('touch-up');
     };
     const onTouchMove = (event: TouchEvent) => observeTouch(event, event.touches);
+    const releaseTouch = () => {
+      controller.setTouchActive(false, touchScrolled);
+      if (touchScrolled && !nativeScrollEnd) openTail(true);
+      touchOrigin = null;
+      touchScrolled = false;
+    };
     const onTouchEnd = (event: TouchEvent) => {
       // A fast swipe may have no delivered touchmove before its final position.
       observeTouch(event, event.changedTouches);
-      controller.setTouchActive(false, touchScrolled);
-      touchOrigin = null;
-      touchScrolled = false;
+      releaseTouch();
     };
     const onOutsideInput = (event: Event) => {
       if (event.target instanceof Node && !element.contains(event.target)) {
@@ -558,10 +599,11 @@ export function EngineConversationScroller({
     element.addEventListener('scrollend', handleScrollEnd, { passive: true });
     element.addEventListener('wheel', onWheel, { passive: true });
     element.addEventListener('pointerdown', onPointerDown, { passive: true });
-    element.addEventListener('touchstart', onTouchStart, { passive: true });
-    element.addEventListener('touchmove', onTouchMove, { passive: true });
-    element.addEventListener('touchend', onTouchEnd, { passive: true });
-    element.addEventListener('touchcancel', cancelTouch, { passive: true });
+    const touchOptions = { passive: true, capture: true };
+    element.addEventListener('touchstart', onTouchStart, touchOptions);
+    element.addEventListener('touchmove', onTouchMove, touchOptions);
+    element.addEventListener('touchend', onTouchEnd, touchOptions);
+    element.addEventListener('touchcancel', releaseTouch, touchOptions);
     ownerDocument.addEventListener('pointerup', onPointerUp, true);
     ownerDocument.addEventListener('pointercancel', onPointerUp, true);
     ownerDocument.addEventListener('keydown', onKeyDown);
@@ -573,10 +615,11 @@ export function EngineConversationScroller({
       element.removeEventListener('scrollend', handleScrollEnd);
       element.removeEventListener('wheel', onWheel);
       element.removeEventListener('pointerdown', onPointerDown);
-      element.removeEventListener('touchstart', onTouchStart);
-      element.removeEventListener('touchmove', onTouchMove);
-      element.removeEventListener('touchend', onTouchEnd);
-      element.removeEventListener('touchcancel', cancelTouch);
+      closeTail();
+      element.removeEventListener('touchstart', onTouchStart, touchOptions);
+      element.removeEventListener('touchmove', onTouchMove, touchOptions);
+      element.removeEventListener('touchend', onTouchEnd, touchOptions);
+      element.removeEventListener('touchcancel', releaseTouch, touchOptions);
       ownerDocument.removeEventListener('pointerup', onPointerUp, true);
       ownerDocument.removeEventListener('pointercancel', onPointerUp, true);
       ownerDocument.removeEventListener('keydown', onKeyDown);

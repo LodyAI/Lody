@@ -6,9 +6,14 @@ draft until the dependencies below are integrated and the owner completes cutove
 It does not change the local-only default build, private web deployment, or legacy
 cross-repository publishers.
 
-`MOBILE_IOS_RELEASE_ENABLED=true` belongs in Repository Variables: the stable
-iOS job checks it before entering `cloud-production`, so an Environment-only
-value cannot enable that job.
+`MOBILE_IOS_RELEASE_ENABLED=true` and `MOBILE_ANDROID_PLAY_RELEASE_ENABLED=true`
+belong in Repository Variables: the stable iOS and Google Play jobs check them
+before entering `cloud-production`, so an Environment-only value cannot enable
+those jobs. Google Play publishing uses GitHub OIDC Workload Identity Federation
+(`GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER`, `GCP_PLAY_SERVICE_ACCOUNT`, and
+`GOOGLE_PLAY_TRACK` in `cloud-production`) to upload the frozen production AAB
+artifact produced by `build-mobile-android` without long-lived service account
+keys.
 
 ## Entry points and order
 
@@ -36,9 +41,11 @@ flowchart TD
   I --> T
 ```
 
-`nightly-cloud.yml` runs at 18:00 UTC. Scheduled runs skip when the latest
+`nightly-cloud.yml` runs at 02:00 UTC. Scheduled runs skip when the latest
 `nightly-*` version tag already points to the admitted main SHA; manual main runs
-may try the same source again. Candidate timestamps come from the original Actions
+may try the same source again. When main changes workflow files during a run,
+Actions' token cannot create the tag; the published run then ends with a warning
+instead of a failure, because the changed main is a new candidate anyway. Candidate timestamps come from the original Actions
 run creation time. A retry requires its original immutable candidate artifact.
 `_nightly-version.json`, immutable build artifacts, installer checks, and the feed
 transaction journal retain the existing recovery behavior.
@@ -52,6 +59,19 @@ runner. Stable keeps the historical `validate-app-redirects` job id, now expande
 into those matrix jobs. Recovery requires complete, terminal validation results,
 at least one failed lane, and untouched publishers. Private website redirect
 validation stays with private deployment.
+
+Both workflows run `release-e2e-gate.yml`. Its `harness` job resolves the private
+self-host harness once and every gate job, the Tonbo machine and every rerun of the
+run test with that commit. A Nightly dispatch with `mode=gate-only` runs validation
+and the gate without publishing, under its own concurrency group; `harness_ref`
+selects an unmerged private harness branch so fixture changes are tried before
+they reach every channel; a publishing run rejects any `harness_ref` other than `main`.
+The gate's iOS job runs only the stub-backed Simulator smoke; the authenticated
+self-host iOS smoke is not a release gate
+([decision](../.agents/notes/implemented/testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md)).
+`release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
+when every failed job either never reached a hosted runner and ran no step, or is a
+publisher whose only failed step was waiting for that run's gate.
 
 The five `publish-*.yml` entry points are independent, commit-pinned dispatches.
 Production dispatches run from `release`, so the environment's release-only branch

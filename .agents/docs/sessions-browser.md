@@ -116,7 +116,8 @@ this page is the full text of the rules summarised there.
   is needed, without a confirmation dialog; the CLI accepts only LOOPBACK targets.
   Enter on a typed loopback address and Share likewise authorize the exact target,
   without a second confirmation. No candidate is required for a user-started server.
-  The approver is the session initiator, the same person the CLI already requires.
+  The approver is any authenticated user with Session machine/project access (machine owner or authorized team member; encrypted workspaces still require a verified writer role).
+  Desktop `SessionDetail` keeps up to five recently-opened `SessionBrowserPanel` instances mounted in stable insertion order (avoiding DOM `insertBefore` iframe reloads) with `active={false}`, `inert`, and `visibility: hidden` across conversation and tab switches for a 10-minute background TTL, while explicit Browser tab close removes that session immediately; `managed-preview-frame-cache.ts` likewise parks frames across full unmount in an inert offscreen non-zero container with the same 10-minute background TTL.
   Consume the request after handling it so a later panel remount cannot replay stale user intent —
   but NOT while the candidate is still in flight. Session meta carries only the candidate status;
   its target lives in the session doc `preview` state, and the two planes sync independently, so a

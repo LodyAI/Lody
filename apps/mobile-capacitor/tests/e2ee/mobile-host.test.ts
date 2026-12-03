@@ -1808,3 +1808,46 @@ it('inherits portable remote CLI command and cancellation on the native mobile h
     vi.unstubAllEnvs();
   }
 });
+
+it.each([
+  ['missing deployment URL', '', 'https://ingress.example'],
+  ['missing ingress URL', 'https://deployment.example', ''],
+  ['malformed deployment URL', 'not-a-url', 'https://ingress.example'],
+  ['non-HTTPS ingress URL', 'https://deployment.example', 'http://ingress.example'],
+])(
+  'disables remote machine pairing capability cleanly on mobile when %s',
+  async (_label, deploymentUrl, ingressUrl) => {
+    vi.stubEnv('VITE_CONVEX_DEPLOY_URL', deploymentUrl);
+    vi.stubEnv('VITE_SERVER_URL', ingressUrl);
+    try {
+      const f = await fixture();
+      const app = f.boot();
+      expect(app.runtime.beginRemoteMachinePairing).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+);
+
+it('normalizes configured mobile remote machine endpoints to HTTPS origins', async () => {
+  vi.stubEnv('VITE_CONVEX_DEPLOY_URL', '  https://deployment.example/convex?v=1  ');
+  vi.stubEnv('VITE_SERVER_URL', ' https://ingress.example/api#hash ');
+  try {
+    const f = await fixture();
+    const app = f.boot();
+    const id = f.offer.workspaceId;
+    await app.runtime.preparePersonalJoin!(f.offer);
+    await f.approve();
+    await app.runtime.claimPersonalJoin!(id, f.offer.pairingSessionId);
+    await app.runtime.open(id, undefined, 'account-A', 'remote-reader');
+    const started = await app.runtime.beginRemoteMachinePairing!(id);
+    const offer = JSON.parse(
+      Buffer.from(started.command.split(' --offer ')[1]!, 'base64url').toString('utf8')
+    ) as RemoteMachineOffer;
+    expect(offer.deploymentUrl).toBe('https://deployment.example');
+    expect(offer.ingressUrl).toBe('https://ingress.example');
+    await app.runtime.cancelRemoteMachinePairing!(id, started.pairingSessionId);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

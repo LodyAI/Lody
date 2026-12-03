@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  installSelfhostWorkspace,
+  isTransientPnpmInstallError,
+  parseSelfhostPnpmInstallArgs,
+  stripSkippedPostinstallPackages,
+} from './selfhost-pnpm-install.mjs';
+
+await test('stripSkippedPostinstallPackages removes @posthog/cli only from onlyBuiltDependencies', () => {
+  const input = [
+    'packages:',
+    '  - apps/*',
+    '',
+    'onlyBuiltDependencies:',
+    "  - '@posthog/cli'",
+    "  - '@swc/core'",
+    '  - esbuild',
+    '',
+    'overrides:',
+    "  '@posthog/cli': 0.7.33",
+    '',
+  ].join('\n');
+
+  const result = stripSkippedPostinstallPackages(input);
+  assert.equal(result.changed, true);
+  assert.equal(
+    result.content,
+    [
+      'packages:',
+      '  - apps/*',
+      '',
+      'onlyBuiltDependencies:',
+      "  - '@swc/core'",
+      '  - esbuild',
+      '',
+      'overrides:',
+      "  '@posthog/cli': 0.7.33",
+      '',
+    ].join('\n')
+  );
+});
+
+await test('isTransientPnpmInstallError matches transient GitHub CDN HTTP 618 and network errors only', () => {
+  assert.equal(
+    isTransientPnpmInstallError(
+      'Error fetching release: HTTP 618 from https://release-assets.githubusercontent.com/...'
+    ),
+    true
+  );
+  assert.equal(isTransientPnpmInstallError('ERR_PNPM_FETCH_503 Service Unavailable'), true);
+  assert.equal(isTransientPnpmInstallError('ERR_PNPM_OUTDATED_LOCKFILE'), false);
+});
+
+await test('installSelfhostWorkspace strips @posthog/cli during install, retries transient HTTP 618, and restores pnpm-workspace.yaml', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-install-'));
+  const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
+  const originalYaml = ['onlyBuiltDependencies:', "  - '@posthog/cli'", '  - esbuild', ''].join(
+    '\n'
+  );
+  writeFileSync(workspaceYamlPath, originalYaml, 'utf8');
+
+  const seenYamlDuringAttempts = [];
+  const sleepDelays = [];
+
+  try {
+    await installSelfhostWorkspace({
+      dir,
+      maxRetries: 2,
+      baseDelayMs: 250,
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+      },
+      runCommand: async () => {
+        seenYamlDuringAttempts.push(readFileSync(workspaceYamlPath, 'utf8'));
+        if (seenYamlDuringAttempts.length === 1) {
+          return {
+            status: 1,
+            output:
+              'Error fetching release: HTTP 618 from https://release-assets.githubusercontent.com/x',
+            error: null,
+            errorMessage: 'corepack pnpm install exited with code 1',
+          };
+        }
+        return { status: 0, output: 'Done', error: null };
+      },
+    });
+
+    assert.equal(seenYamlDuringAttempts.length, 2);
+    for (const content of seenYamlDuringAttempts) {
+      assert.doesNotMatch(content, /@posthog\/cli/u);
+      assert.match(content, /- esbuild/u);
+    }
+    assert.deepEqual(sleepDelays, [250]);
+    assert.equal(readFileSync(workspaceYamlPath, 'utf8'), originalYaml);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('installSelfhostWorkspace fails fast on non-transient lockfile errors and still restores pnpm-workspace.yaml', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-install-fail-'));
+  const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
+  const originalYaml = "onlyBuiltDependencies:\n  - '@posthog/cli'\n";
+  writeFileSync(workspaceYamlPath, originalYaml, 'utf8');
+
+  let attempts = 0;
+  try {
+    await assert.rejects(
+      () =>
+        installSelfhostWorkspace({
+          dir,
+          maxRetries: 2,
+          baseDelayMs: 100,
+          sleep: async () => {
+            throw new Error('should not retry non-transient error');
+          },
+          runCommand: async () => {
+            attempts += 1;
+            return {
+              status: 1,
+              output: 'ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile',
+              error: null,
+              errorMessage: 'corepack pnpm install exited with code 1',
+            };
+          },
+        }),
+      /exited with code 1/u
+    );
+    assert.equal(attempts, 1);
+    assert.equal(readFileSync(workspaceYamlPath, 'utf8'), originalYaml);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('parseSelfhostPnpmInstallArgs forwards filtered pnpm prefix arguments before install', async () => {
+  const parsed = parseSelfhostPnpmInstallArgs([
+    '/tmp/selfhost',
+    '--',
+    '--filter',
+    '{.}',
+    '--fail-if-no-match',
+  ]);
+  assert.deepEqual(parsed, {
+    dir: '/tmp/selfhost',
+    pnpmPrefixArgs: ['--filter', '{.}', '--fail-if-no-match'],
+  });
+
+  const seenArgs = [];
+  await installSelfhostWorkspace({
+    dir: tmpdir(),
+    pnpmPrefixArgs: parsed.pnpmPrefixArgs,
+    runCommand: async (command, args) => {
+      seenArgs.push([command, args]);
+      return { status: 0, output: 'Done', error: null };
+    },
+  });
+  assert.deepEqual(seenArgs, [
+    [
+      'corepack',
+      [
+        'pnpm',
+        '--filter',
+        '{.}',
+        '--fail-if-no-match',
+        'install',
+        '--frozen-lockfile',
+        '--prefer-offline',
+      ],
+    ],
+  ]);
+});

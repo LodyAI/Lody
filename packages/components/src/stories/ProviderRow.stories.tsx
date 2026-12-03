@@ -268,6 +268,7 @@ const crowdedMachine = makeMachine({
       modes: [],
       models: [],
       fetchedAt: getServerNow(),
+      ...quotaCapability,
     },
     'cfg-codex': {
       cliType: 'builtin',
@@ -287,6 +288,37 @@ const crowdedMachine = makeMachine({
     },
   },
   raceLimits: {
+    [getRateLimitEntryKey('antigravity', 'antigravity', 'cfg-antigravity' as AgentConfigId)]: {
+      limitId: 'antigravity',
+      scope: { providerId: 'antigravity' },
+      planName: 'Antigravity Pro',
+      windows: [
+        {
+          label: 'Gemini',
+          usedPercent: 3,
+          windowDurationSeconds: 604_800,
+          resetsAtEpochSeconds: resetIn(86_400),
+        },
+        {
+          label: 'Gemini',
+          usedPercent: 13,
+          windowDurationSeconds: 18_000,
+          resetsAtEpochSeconds: resetIn(7_200),
+        },
+        {
+          label: 'Claude',
+          usedPercent: 0,
+          windowDurationSeconds: 604_800,
+          resetsAtEpochSeconds: resetIn(345_600),
+        },
+        {
+          label: 'Claude',
+          usedPercent: 0,
+          windowDurationSeconds: 18_000,
+          resetsAtEpochSeconds: resetIn(3_600),
+        },
+      ],
+    },
     [getRateLimitEntryKey('codex', 'codex', 'cfg-codex' as AgentConfigId)]: {
       limitId: 'codex',
       scope: { providerId: 'codex' },

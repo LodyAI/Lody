@@ -96,6 +96,7 @@ import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -113,6 +114,7 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1259,6 +1261,7 @@ function ProjectSettingsDesktop({
   }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
     onAddLocalProject || onAddGitHubProject ? (
       <ProjectAddMenu
@@ -1442,7 +1445,7 @@ function ProjectSettingsDesktop({
                       onClick={onOpenGitHubSettings}
                     >
                       <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                     </Button>
                   ) : null
                 }
@@ -1460,6 +1463,13 @@ function ProjectSettingsDesktop({
             ))}
           </div>
         )}
+        {/* Once GitHub repositories are listed, their section's own button leads
+            to the connection, so the row would only repeat it. */}
+        {githubSubpage.length > 0 && githubSections.length === 0 ? (
+          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+            <SettingsSubpageRow tabId="github" />
+          </CompactSection>
+        ) : null}
       </div>
       <Dialog.Root
         open={editingProject != null}
@@ -1710,6 +1720,7 @@ function ProjectWindow({
   }) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1931,6 +1942,7 @@ function ProjectWindow({
                   </CompactSection>
                   <ProjectShareControl
                     row={localRow}
+                    ordinarySharing={legacyQueriesEnabled}
                     onSharedWithTeamChange={onSharedWithTeamChange}
                     onOpenMachineSettings={onOpenMachineSettings}
                   />
@@ -1982,10 +1994,7 @@ function ProjectWindow({
                         size="small"
                         onClick={onOpenGitHubSettings}
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>
@@ -2706,10 +2715,12 @@ function revealProjectPath(path: string, t: TFunction) {
 
 export function ProjectShareControl({
   row,
+  ordinarySharing = true,
   onSharedWithTeamChange,
   onOpenMachineSettings,
 }: {
   readonly row: ProjectSettingsRow;
+  readonly ordinarySharing?: boolean;
   readonly onSharedWithTeamChange?: (
     row: ProjectSettingsRow,
     sharedWithTeam: boolean
@@ -2718,10 +2729,10 @@ export function ProjectShareControl({
 }) {
   const { t } = useTranslation();
   // Sharing is a cloud team surface; hide the control entirely on the local
-  // (open-source) platform instead of rendering a permanently disabled switch.
+  // (open-source) platform or encrypted workspaces (which use E2EE machine sharing).
   const teamSharingAvailable = useAppCapability('teamSharing');
 
-  if (!teamSharingAvailable) {
+  if (!teamSharingAvailable || !ordinarySharing) {
     return null;
   }
 

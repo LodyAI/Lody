@@ -32,7 +32,13 @@ export type RoostHistorySegment = {
  * structural row insertion.
  */
 export type RoostHistoryChange =
-  | { readonly kind: 'structure'; readonly from: number; readonly to: number }
+  | {
+      readonly kind: 'structure';
+      readonly from?: number;
+      readonly to?: number;
+      readonly ids?: readonly string[];
+      readonly removedIds?: readonly string[];
+    }
   | { readonly kind: 'changed'; readonly businessIds: readonly string[] };
 
 export type RoostHistoryObservation = {
@@ -199,14 +205,22 @@ const asReady = (turn: SessionEntry): SessionTurnRead => ({
 const detached = <T>(value: T): T => structuredClone(value);
 
 export const createRoostDirectoryRow = (
-  position: number,
-  turn: import('./domain').SessionTurn
+  position: number | undefined,
+  turn: import('./domain').SessionTurn,
+  cursor?: string
 ): SessionDirectoryRow => {
   const scalars = pickDirectoryScalars(turn);
-  if (!scalars) return { position, state: 'invalid' };
+  if (!scalars) {
+    return {
+      ...(position !== undefined ? { position } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
+      state: 'invalid',
+    };
+  }
   return {
     metadataVersion: 1,
-    position,
+    ...(position !== undefined ? { position } : {}),
+    ...(cursor !== undefined ? { cursor } : {}),
     state: 'ready',
     turnId: turn.id,
     scalars,
@@ -351,7 +365,12 @@ export function createRoostHistoryReader(port: RoostHistoryPort): SessionHistory
         if (!active) return;
         invalidate();
         if (change.kind === 'structure') {
-          listener({ kind: 'structure', from: change.from, to: change.to });
+          listener({
+            kind: 'structure',
+            ...(change.from !== undefined ? { from: change.from } : {}),
+            ...(change.to !== undefined ? { to: change.to } : {}),
+            ...(change.ids !== undefined ? { ids: [...change.ids] } : {}),
+          });
         } else {
           listener({ kind: 'changed', ids: [...change.businessIds] });
         }

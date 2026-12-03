@@ -24,7 +24,10 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRoostHistoryCache } from '../../../packages/components/src/lib/roost-history-cache';
-import { createRemoteRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
+import {
+  createLocalRoostSessionDataFactory,
+  createRemoteRoostSessionDataFactory,
+} from '../../../packages/components/src/lib/roost-session-bridge';
 import { AGENT_RECEIPTS_TABLE } from '../src/session/roost-content-patches';
 import { RoostHistoryCatchup } from '../src/session/roost-history-catchup';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
@@ -351,48 +354,98 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
           }
         };
         for (const [index, peerDoc] of peerDocs.entries()) {
-          const peer = createRemoteRoostSessionDataFactory({
+          const openSubscriptions = new Map<string, AbortController>();
+          const peer = createLocalRoostSessionDataFactory({
             accountId: `synthetic-peer-${index}`,
             workspaceId,
             machineId,
             incremental: true,
             live: true,
             patches: index === 0,
-            subscribeHistory: async (_machine, id, subscription, publish, signal) => {
-              await client.requestSessionHistorySubscription({
-                sessionId: id,
-                readProof: 'synthetic-proof',
-                subscription,
-                signal,
-                onPublication: (publication) => {
-                  const { delta, ...checkpoint } = publication;
-                  if (delta && !lostReadReplies) {
-                    const change = SessionHistoryChangesSchema.parse(delta.response.result);
-                    if (change.state === 'ready' && change.patches) {
-                      expect(index).toBe(0);
-                      receivedContentPatches = true;
-                    }
-                  }
-                  publish(lostReadReplies ? checkpoint : publication);
-                },
-              });
-            },
-            requestHistoryRead: async (_machine, id, query) => {
-              if (query.kind === 'readChanges')
-                expect(query.withPatches).toBe(index === 0 ? true : undefined);
-              const result = await client.requestSessionHistoryRead({ sessionId: id, query });
-              if (!result) throw new Error('Missing history read response');
-              const remaining = remainingReadFailures[index] ?? 0;
-              if (query.kind === 'readChanges' && remaining > 0) {
-                remainingReadFailures[index] = remaining - 1;
-                throw new Error('Synthetic history read reply loss');
+            sendControl: async (request, onEvent) => {
+              if (request.type === 'session/history-subscription') {
+                if (request.subscription.action === 'close') {
+                  openSubscriptions.get(request.subscription.id)?.abort();
+                  openSubscriptions.delete(request.subscription.id);
+                  return {
+                    ok: true,
+                    responses: [
+                      {
+                        type: 'session/history-subscription_response',
+                        sessionId: request.sessionId,
+                        subscriptionId: request.subscription.id,
+                        event: 'closed',
+                      },
+                    ],
+                  };
+                }
+                const controller = new AbortController();
+                openSubscriptions.set(request.subscription.id, controller);
+                try {
+                  await client.requestSessionHistorySubscription({
+                    sessionId: request.sessionId,
+                    readProof: 'synthetic-proof',
+                    subscription: request.subscription,
+                    signal: controller.signal,
+                    onPublication: (publication) => {
+                      const { delta, ...checkpoint } = publication;
+                      if (delta && !lostReadReplies) {
+                        const change = SessionHistoryChangesSchema.parse(delta.response.result);
+                        if (change.state === 'ready' && change.patches) {
+                          expect(index).toBe(0);
+                          receivedContentPatches = true;
+                        }
+                      }
+                      onEvent?.({
+                        type: 'session/history-subscription_response',
+                        sessionId: request.sessionId,
+                        subscriptionId: request.subscription.id,
+                        event: 'publication',
+                        publication: lostReadReplies ? checkpoint : publication,
+                      });
+                    },
+                  });
+                } finally {
+                  openSubscriptions.delete(request.subscription.id);
+                }
+                return {
+                  ok: true,
+                  responses: [
+                    {
+                      type: 'session/history-subscription_response',
+                      sessionId: request.sessionId,
+                      subscriptionId: request.subscription.id,
+                      event: 'closed',
+                    },
+                  ],
+                };
               }
-              return result;
-            },
-            requestHistoryWrite: async (args) => {
-              const result = await client.requestSessionHistoryWrite(args);
-              if (!result) throw new Error('Missing history write response');
-              return result;
+              if (request.type === 'session/history-read') {
+                if (request.query.kind === 'readChanges')
+                  expect(request.query.withPatches).toBe(index === 0 ? true : undefined);
+                const result = await client.requestSessionHistoryRead({
+                  sessionId: request.sessionId,
+                  query: request.query,
+                });
+                if (!result) throw new Error('Missing history read response');
+                const remaining = remainingReadFailures[index] ?? 0;
+                if (request.query.kind === 'readChanges' && remaining > 0) {
+                  remainingReadFailures[index] = remaining - 1;
+                  throw new Error('Synthetic history read reply loss');
+                }
+                return { ok: true, responses: [result] };
+              }
+              if (request.type === 'session/history-write') {
+                const result = await client.requestSessionHistoryWrite({
+                  machineId: request.machineId,
+                  sessionId: request.sessionId,
+                  operation: request.operation,
+                  payload: request.payload,
+                });
+                if (!result) throw new Error('Missing history write response');
+                return { ok: true, responses: [result] };
+              }
+              throw new Error(`Unexpected control request: ${request.type}`);
             },
           })({ sessionId, doc: peerDoc, backendKind: 'roost' });
           peers.push(peer);
@@ -738,11 +791,11 @@ describe('Production Roost dispatch projection', () => {
         read: true,
       });
     const peer = await nativeFixture(fixture.doc.sessionId);
-    const read = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const read = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
     let injected = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
       async function (...args) {
-        if (!injected && args[1].length > 0) {
+        if (!injected && args[0].length > 0) {
           injected = true;
           await peer.backend.applyHistoryAction({
             kind: 'upsert-turn',
@@ -803,15 +856,21 @@ describe('Production Roost dispatch projection', () => {
     await fixture.close();
     const reopened = await nativeFixture(id);
     await reopened.backend.flushLocalWrites();
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranch').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
       new Error('Full branch read forbidden')
     );
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockRejectedValue(
       new Error('Intervening page hydration forbidden')
     );
-    expect(await reopened.backend.history.readDirectory(0, 3)).toEqual(
+    const directoryRows = await reopened.backend.history.readDirectory(0, 3);
+    expect(directoryRows).toMatchObject(
       expected.slice(0, 3).map((turn, position) => createRoostDirectoryRow(position, turn))
     );
+    expect(
+      directoryRows.every(
+        (row) => typeof row.cursor === 'string' && /^[0-9a-f]{32}$/.test(row.cursor)
+      )
+    ).toBe(true);
     const selected = await reopened.backend.history.readRange(0, 3);
     expect(selected.map((read) => (read.state === 'ready' ? read.turn : undefined))).toEqual(
       expected.slice(0, 3)
@@ -881,10 +940,10 @@ describe('Production Roost dispatch projection', () => {
         ).toMatchObject({ success: true });
       };
       let writeDuringPage: Promise<unknown> | undefined;
-      const hydrate = NodeLodyHistory.prototype.readActiveBranchMessages;
-      vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
-        async function (view, ids) {
-          if (!writeDuringPage && ids.length === 500 && ids[0] === 'missing-0') {
+      const hydrate = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
+      vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
+        async function (turnIds) {
+          if (!writeDuringPage && turnIds.length === 500) {
             writeDuringPage = Promise.all([
               backend.applyHistoryAction({
                 kind: 'user-status',
@@ -908,7 +967,7 @@ describe('Production Roost dispatch projection', () => {
             ]);
             void writeDuringPage.catch(() => {});
           }
-          return hydrate.call(this, view, ids);
+          return hydrate.call(this, turnIds);
         }
       );
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1047,12 +1106,12 @@ describe('Production Roost dispatch projection', () => {
           },
         });
       });
-      const hydrate = NodeLodyHistory.prototype.readActiveBranchMessages;
+      const hydrate = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
       let firstPageReads = 0;
-      vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
-        async function (view, ids) {
-          if (ids.length === 500 && ids[0] === 'shared-missed-0') firstPageReads++;
-          return hydrate.call(this, view, ids);
+      vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
+        async function (turnIds) {
+          if (turnIds.length === 500) firstPageReads++;
+          return hydrate.call(this, turnIds);
         }
       );
       const query = {
@@ -1317,10 +1376,8 @@ describe('Production Roost dispatch projection', () => {
       await vi.advanceTimersByTimeAsync(0);
       await committed.promise;
       online = false;
-      expect(await cache.getHead()).toMatchObject({ checkpoint: target, start: 0, count: 502 });
-      expect(await reader.history.readTurn('cached-before-disconnect')).toMatchObject({
-        state: 'ready',
-      });
+      expect(await cache.getHead()).toMatchObject({ checkpoint: target, hasMoreOlder: true });
+      expect((await cache.getHead())?.turnIds).toHaveLength(40);
       expect(await reader.history.readTurn('missed-500')).toMatchObject({ state: 'ready' });
     } finally {
       disposeReader();
@@ -1339,9 +1396,9 @@ describe('Production Roost dispatch projection', () => {
     await fixture.close();
     const reopened = await nativeFixture(id);
     const peer = await nativeFixture(id);
-    const read = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const read = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
     let injected = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
       async function (...args) {
         const result = await read.apply(this, args);
         if (!injected) {
@@ -1363,5 +1420,91 @@ describe('Production Roost dispatch projection', () => {
       state: 'ready',
       turn: { status: 'handled' },
     });
+  });
+
+  it('clamps oversized directory page limits on the local Node Roost reader', async () => {
+    const fixture = await nativeFixture();
+    try {
+      for (let i = 0; i < 45; i++)
+        await fixture.backend.appendHistoryTurn(nativeUser(`clamp-turn-${i}`));
+      await fixture.backend.flushLocalWrites();
+      const latest = await fixture.backend.history.readLatestDirectoryPage!(40);
+      expect(latest.rows).toHaveLength(40);
+      expect(latest.hasMoreOlder).toBe(true);
+      const older = await fixture.backend.history.readOlderDirectoryPage!(latest.cursor!, 8000);
+      expect(older.startPosition).toBeUndefined();
+      expect(older.rows).toHaveLength(5);
+      expect(older.hasMoreOlder).toBe(false);
+      const fullLatest = await fixture.backend.history.readLatestDirectoryPage!(8000);
+      expect(fullLatest.startPosition).toBeUndefined();
+      expect(fullLatest.rows).toHaveLength(45);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('serves legacy v4 positional pages and strips v5 readChanges fields for v4 callers while keeping v5 cursor-addressed', async () => {
+    const fixture = await coldHistoryHandlerFixture(1);
+    const [sessionId] = [...fixture.docs.keys()];
+    const doc = sessionId && fixture.docs.get(sessionId);
+    if (!sessionId || !doc) throw new Error('Missing synthetic session');
+    try {
+      await fixture.ready(sessionId);
+      for (let i = 0; i < 45; i += 1) {
+        expect(
+          await fixture.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
+            entry: nativeUser(`v4-turn-${i}`),
+          })
+        ).toMatchObject({ success: true });
+      }
+
+      const legacyLatest = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readLatestPage',
+        limit: 20,
+        withCheckpoint: true,
+      });
+      expect(legacyLatest.success).toBe(true);
+      const legacyLatestPage = legacyLatest.result as SessionHistoryDirectoryPage;
+      expect(legacyLatestPage.startPosition).toBe(25);
+      expect(legacyLatestPage.totalCount).toBe(45);
+      expect(legacyLatestPage.rows[0]?.position).toBe(25);
+      expect(legacyLatestPage.hasMoreOlder).toBe(true);
+
+      const legacyOlder = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readOlderPage',
+        cursor: legacyLatestPage.cursor!,
+        limit: 20,
+      });
+      expect(legacyOlder.success).toBe(true);
+      const legacyOlderPage = legacyOlder.result as SessionHistoryDirectoryPage;
+      expect(legacyOlderPage.startPosition).toBe(5);
+      expect(legacyOlderPage.totalCount).toBe(45);
+      expect(legacyOlderPage.rows[0]?.position).toBe(5);
+
+      const v5Latest = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readLatestPage',
+        limit: 20,
+        cursorAddressed: true,
+      });
+      expect(v5Latest.success).toBe(true);
+      expect((v5Latest.result as SessionHistoryDirectoryPage).startPosition).toBeUndefined();
+
+      expect(
+        await fixture.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
+          entry: nativeUser('v4-turn-45'),
+        })
+      ).toMatchObject({ success: true });
+      const legacyChanges = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
+        kind: 'readChanges',
+        checkpoint: legacyLatestPage.checkpoint!,
+      });
+      expect(legacyChanges.success).toBe(true);
+      const legacyChangesObj = legacyChanges.result as Record<string, unknown>;
+      expect(legacyChangesObj.state).toBe('ready');
+      expect(legacyChangesObj.structure).toBeUndefined();
+      expect(legacyChangesObj.removedIds).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
   });
 });

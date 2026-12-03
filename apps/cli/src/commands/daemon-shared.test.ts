@@ -78,6 +78,16 @@ describe('daemon PID ownership', () => {
     fs.writeFileSync(filePath, JSON.stringify({ version: 1, pid: 303 }), 'utf8');
     expect(readPidFileRecord(filePath)).toBeNull();
   });
+
+  it('records credential-free start arguments for restarts and still reads older records', () => {
+    const filePath = createPidPath();
+    writePidFile(404, 'paired', 'token', filePath, ['--paired-workspace', 'acme/team']);
+    expect(readPidFileRecord(filePath)?.startArgs).toEqual(['--paired-workspace', 'acme/team']);
+
+    writePidFile(505, 'older', 'token', filePath);
+    expect(readPidFileRecord(filePath)).toMatchObject({ pid: 505, instanceId: 'older' });
+    expect(readPidFileRecord(filePath)?.startArgs).toBeUndefined();
+  });
 });
 
 describe('daemon runner launch cleanup', () => {
@@ -286,6 +296,15 @@ describe('buildDaemonStartPassthroughArgs', () => {
         '--auth=inline-secret',
       ])
     ).toEqual(['--machine-name', 'build-host', '--debug']);
+  });
+
+  it('forwards --paired-workspace alongside machine name and unknown flags', () => {
+    expect(
+      buildDaemonStartPassthroughArgs(
+        { pairedWorkspace: 'acct-1/ws-1', machineName: 'build-host' },
+        ['--debug']
+      )
+    ).toEqual(['--machine-name', 'build-host', '--paired-workspace', 'acct-1/ws-1', '--debug']);
   });
 });
 

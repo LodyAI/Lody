@@ -45,13 +45,14 @@ export class SettingsAppearancePage {
     await this.closeSettings(settings);
   }
 
+  /** Appearance is the first group of Preferences. */
   private async openAppearanceSettings(): Promise<Locator> {
     await this.page.getByRole('button', { name: 'Settings', exact: true }).click();
     const settings = this.settingsDialog();
     await expect(settings).toBeVisible();
-    await settings.locator('[data-settings-tab-id="appearance"]').click();
+    await settings.locator('[data-settings-tab-id="preferences"]').click();
     await expect(
-      settings.getByRole('heading', { name: /^(Appearance|外观)$/u, exact: true })
+      settings.getByRole('heading', { name: /^(Preferences|偏好设置)$/u, exact: true })
     ).toBeVisible();
     return settings;
   }

@@ -15,13 +15,16 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import {
   fetchNativeBinaryPackage,
   roostPrebuildFileName,
   stageRoostBinding,
-  stageLoroRuntimePackage
+  stageLoroRuntimePackage,
+  stageRuntimeClosure,
+  installSorbetEsbuildBinary
 } from './cli-native-deps.mjs'
 import { probeRoostRuntime } from './roost-runtime-probe.mjs'
 
@@ -339,5 +342,95 @@ void test('the inherited environment is preserved except for prefer-offline', ()
     assert.equal(calls[0].options.env.npm_config_prefer_offline, 'false')
   } finally {
     result.cleanup()
+  }
+})
+
+test('runtime closure preserves conflicting dependency versions and rejects missing required packages', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-runtime-closure-'))
+  try {
+    const source = path.join(root, 'source')
+    const output = path.join(root, 'output')
+    const put = async (relative, name, version, dependencies = {}) => {
+      const dir = path.join(source, relative)
+      await mkdir(dir, { recursive: true })
+      await writeFile(
+        path.join(dir, 'package.json'),
+        JSON.stringify({ name, version, dependencies, main: 'index.cjs' })
+      )
+      await writeFile(path.join(dir, 'index.cjs'), `module.exports = ${JSON.stringify(version)}`)
+    }
+    await put('node_modules/agent', 'agent', '1', { a: '1', b: '1' })
+    await put('node_modules/a', 'a', '1', { value: '1', c: '0' })
+    await put('node_modules/c', 'c', '0')
+    await put('node_modules/b', 'b', '1', { value: '2', c: '1' })
+    await put('node_modules/b/node_modules/c', 'c', '1', { value: '1' })
+    await put('node_modules/b/node_modules/c/node_modules/value', 'value', '1')
+    await put('node_modules/value', 'value', '1')
+    await put('node_modules/b/node_modules/value', 'value', '2')
+    stageRuntimeClosure('agent', source, output)
+    const agent = path.join(output, 'agent/node_modules')
+    assert.equal(createRequire(path.join(agent, 'a/index.cjs'))('value'), '1')
+    assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
+    assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
+    await rm(source, { recursive: true, force: true })
+    assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
+    assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
+    assert.throws(
+      () => stageRuntimeClosure('missing', source, output),
+      /Missing runtime dependency/
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('staged Sorbet Node entry reports the selected release outside the workspace', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-package-'))
+  try {
+    const cliRoot = fileURLToPath(new URL('../../cli/', import.meta.url))
+    stageRuntimeClosure('@sorbetai/acp', cliRoot, path.join(root, 'node_modules'))
+    const entry = path.join(root, 'node_modules/@sorbetai/acp/dist/stdio-cli.js')
+    const result = spawnSync(process.execPath, [entry, '--version'], {
+      cwd: root,
+      env: { ...process.env, NODE_PATH: '', npm_config_offline: 'true' },
+      encoding: 'utf8',
+      timeout: 20000
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), '0.1.0-alpha.34')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Sorbet esbuild staging selects the packaging target rather than the build host', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-esbuild-target-'))
+  try {
+    await mkdir(path.join(root, 'esbuild'), { recursive: true })
+    await writeFile(
+      path.join(root, 'esbuild/package.json'),
+      JSON.stringify({ optionalDependencies: { '@esbuild/win32-x64': '0.28.2' } })
+    )
+    const downloaded = path.join(root, 'download')
+    await mkdir(downloaded)
+    await writeFile(
+      path.join(downloaded, 'package.json'),
+      JSON.stringify({ name: '@esbuild/win32-x64', version: '0.28.2' })
+    )
+    await writeFile(path.join(downloaded, 'esbuild.exe'), 'target executable')
+    installSorbetEsbuildBinary({ platform: 'win32', arch: 'x64' }, root, (name, version) => {
+      assert.equal(name, '@esbuild/win32-x64')
+      assert.equal(version, '0.28.2')
+      return { packageDir: downloaded, cleanup() {} }
+    })
+    assert.equal(
+      await readFile(path.join(root, '@esbuild/win32-x64/esbuild.exe'), 'utf8'),
+      'target executable'
+    )
+    installSorbetEsbuildBinary({ platform: 'win32', arch: 'x64' }, root, () => {
+      throw new Error('must reuse exact target')
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

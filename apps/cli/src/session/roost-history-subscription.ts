@@ -27,8 +27,16 @@ export async function publishRoostHistorySubscription(options: {
         ? {
             kind: 'readChanges',
             checkpoint,
-            includeBodiesFrom: subscription.includeBodiesFrom,
-            withPatches: subscription.withPatches,
+            ...(subscription.includeBodiesFrom !== undefined
+              ? { includeBodiesFrom: subscription.includeBodiesFrom }
+              : {}),
+            ...(subscription.includeBodies !== undefined
+              ? { includeBodies: subscription.includeBodies }
+              : {}),
+            ...(subscription.latestLimit !== undefined
+              ? { latestLimit: subscription.latestLimit }
+              : {}),
+            ...(subscription.withPatches ? { withPatches: subscription.withPatches } : {}),
             inlineOnly: true,
           }
         : { kind: 'count', withCheckpoint: true }
@@ -46,11 +54,12 @@ export async function publishRoostHistorySubscription(options: {
     if (emitted === 0 || next !== checkpoint) {
       const changes = SessionHistoryChangesSchema.safeParse(result);
       const from = subscription.includeBodiesFrom;
+      const wantsBodies = from !== undefined || subscription.includeBodies === true;
       await publish({
         checkpoint: next,
         revision: response.historyRevision,
         ...(checkpoint &&
-        from !== undefined &&
+        wantsBodies &&
         next !== checkpoint &&
         changes.success &&
         changes.data.state === 'ready' &&
@@ -59,8 +68,14 @@ export async function publishRoostHistorySubscription(options: {
           ? {
               delta: {
                 baseCheckpoint: checkpoint,
-                includeBodiesFrom: from,
-                withPatches: subscription.withPatches,
+                ...(from !== undefined ? { includeBodiesFrom: from } : {}),
+                ...(subscription.includeBodies !== undefined
+                  ? { includeBodies: subscription.includeBodies }
+                  : {}),
+                ...(subscription.latestLimit !== undefined
+                  ? { latestLimit: subscription.latestLimit }
+                  : {}),
+                ...(subscription.withPatches ? { withPatches: subscription.withPatches } : {}),
                 response,
               },
             }

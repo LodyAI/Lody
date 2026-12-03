@@ -22,6 +22,10 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A conversation mention is one U+FFFC carrying the `mention` mark. Node text is read and
   written only through `readTodayText`/`insertTodayRich` (never `toString()` slices), so
   marks survive split, merge, paste and the binding ([why](../../../../../.agents/notes/implemented/architecture/2026-11-20-today-inline-mentions.md)).
+- Links are recognized from node text at render time and never stored ([Spec](../../../../../specs/today-outline.md#links-and-embeds)).
+  Static rows wrap them in `<a data-today-link>`; the node being edited draws them only through the CSS
+  highlight in `editor/link-highlights.ts`, never as Lexical nodes or extra DOM, so the binding and caret
+  geometry see unchanged text. Embeds come only from `todayEmbedFor` and sit below the text column.
 - Mentions read status from the sidebar's signals and `statusViewTier`, and the status
   menu writes through `useSessionActions`; Today never derives or writes status its own way.
 - A mention is one caret position everywhere: static rows and editor decorators render the
@@ -29,6 +33,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A mention drags out only through `startSessionMentionDrag` with `source: 'today'`, never a private
   channel; the outline surface refuses that source (no line, no drop, no editor text drop), and the
   editor's `DRAGSTART_COMMAND` leaves a drag from `[data-today-mention]` alone.
+- Nodes move between two days' pages only through `moveTodayNodesBetweenPages`, followed by recording
+  the controller's `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete
+  across pages by hand.
 - Folds go through `TodayOutline.setCollapsed` (a `sys:` commit, never an undo step); a peer's fold
   change never refolds an open page's view (`viewFolds` in the outline).
 - `TodayToolbar` takes `surface: 'page' | 'pinned' | 'standalone'`: every surface is a window-top

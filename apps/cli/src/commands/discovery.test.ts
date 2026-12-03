@@ -56,8 +56,9 @@ vi.mock('@lody/shared/node/local-ipc', () => ({
       }),
   }),
 }));
-vi.mock('@/lib/command-runtime', () => ({
-  classifyLocalDaemonIpcError: (error: unknown) => error,
+vi.mock('@/lib/command-runtime', async (importOriginal) => ({
+  // The daemon call itself stays real; it reaches the local IPC double above.
+  localMachineRpc: (await importOriginal<typeof import('@/lib/command-runtime')>()).localMachineRpc,
   getAuthContextOrThrow: () => ({ userId: 'user', machineId: 'machine' }),
   resolveWorkspaceOrThrow: async () => ({ id: 'workspace' }),
   withWorkspaceManager: async (

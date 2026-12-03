@@ -310,13 +310,17 @@ export async function evaluateAutomationCondition(
         return { value: 'no', reason: 'wait_revoked' };
       return { value: 'yes', reason: 'wait_matched' };
     }
-    case 'session.group.settled':
+    case 'session.group.settled': {
       if (typeof parameters.rootId !== 'string') throw new Error('AUTOMATION_CONDITION_INVALID');
+      const handler = receipt.rule.handler;
+      const autoDeliver = handler.kind === 'policy' && handler.policy === 'auto-deliver';
       return authority.settled(
         parameters.rootId as SessionId,
         receipt.rule.ownerUserId,
-        receipt.id
+        receipt.id,
+        autoDeliver ? 'contained' : 'tree'
       );
+    }
     case 'session.turn.finalized': {
       if (typeof parameters.sessionId !== 'string' || typeof parameters.turnId !== 'string')
         throw new Error('AUTOMATION_CONDITION_INVALID');

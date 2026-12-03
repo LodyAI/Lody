@@ -159,7 +159,10 @@ export class PromptShortcutSync {
     };
   }
 
-  private async open(resource: WorkspaceShortcutResource, write: boolean): Promise<ShortcutSyncRoom> {
+  private async open(
+    resource: WorkspaceShortcutResource,
+    write: boolean
+  ): Promise<ShortcutSyncRoom> {
     const streamId = getShortcutResourceStreamId(resource);
     let grant = await this.lifetime.wait(this.options.grant(resource, write, false));
     if (grant.streamId !== streamId)
@@ -235,11 +238,18 @@ export class PromptShortcutSync {
           : this.options.repo.persistFlockDocNow(streamId, lease.flock);
       const authPoolBase =
         this.options.authPoolKey ?? this.options.workspaceId ?? resource.workspaceId;
+      const accessScope = write ? 'w' : 'r';
+      const workspaceSuffix =
+        authPoolBase &&
+        authPoolBase !== resource.workspaceId &&
+        !authPoolBase.startsWith(`${resource.workspaceId}:`)
+          ? `:${resource.workspaceId}`
+          : '';
       const authPoolKey = this.options.webSocketAuth
         ? authPoolBase
         : authPoolBase
-          ? `${authPoolBase}:shortcut:${this.instancePoolId}`
-          : `shortcut:${this.instancePoolId}`;
+          ? `${authPoolBase}:shortcut:${this.instancePoolId}${workspaceSuffix}:${accessScope}`
+          : `shortcut:${this.instancePoolId}:${resource.workspaceId}:${accessScope}`;
       const { webSocket } = loroStreamsWebSocketOptions(
         this.options.webSocketEnabled === true && resource.kind === 'workspace-index',
         gatewayBaseUrl,

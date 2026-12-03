@@ -1,7 +1,7 @@
 import * as React from 'react';
-import { MOBILE_LAYOUT_BREAKPOINT } from '@lody/shared/layout';
+import { MOBILE_LAYOUT_BREAKPOINT, MOBILE_LAYOUT_MIN_HEIGHT } from '@lody/shared/layout';
 import { detectAppDeviceClass, isDesktopLayoutShell } from '@/lib/device-class';
-import { isNativeAppShell, isNativeIOSAppShell } from '@/lib/native-platform';
+import { isNativeAppShell } from '@/lib/native-platform';
 
 /**
  * Which layout family renders: the mobile renderer or the desktop renderer.
@@ -52,10 +52,16 @@ export function ForceDesktopLayoutProvider({ children }: { children: React.React
 }
 
 function viewportWidth(): number {
-  // WKWebView can report the previous innerWidth during a fold while its
-  // document has already resized, especially with the keyboard open.
-  if (isNativeIOSAppShell()) return document.documentElement.clientWidth || window.innerWidth;
+  // Native WebViews (WKWebView / Android WebView) can report the previous
+  // innerWidth during a fold/unfold while the document has already resized,
+  // especially with the keyboard open.
+  if (isNativeAppShell()) return document.documentElement.clientWidth || window.innerWidth;
   return window.innerWidth;
+}
+
+function viewportHeight(): number {
+  if (isNativeAppShell()) return document.documentElement.clientHeight || window.innerHeight;
+  return window.innerHeight;
 }
 
 export function checkIsMobileDevice(): boolean {
@@ -64,7 +70,7 @@ export function checkIsMobileDevice(): boolean {
   }
 
   if (detectAppDeviceClass() === 'desktop' || isDesktopLayoutShell()) return false;
-  return viewportWidth() < MOBILE_LAYOUT_BREAKPOINT;
+  return viewportWidth() < MOBILE_LAYOUT_BREAKPOINT || viewportHeight() < MOBILE_LAYOUT_MIN_HEIGHT;
 }
 
 /**
@@ -102,25 +108,29 @@ function useViewportLayoutFlags(): { isMobile: boolean; belowBreakpoint: boolean
       );
     };
 
-    // matchMedia fires when crossing the breakpoint threshold (efficient for desktop resizing)
-    const mql = window.matchMedia(`(max-width: ${MOBILE_LAYOUT_BREAKPOINT - 1}px)`);
-    mql.addEventListener('change', update);
+    // matchMedia fires when crossing the width or height breakpoint thresholds
+    const widthMql = window.matchMedia(`(max-width: ${MOBILE_LAYOUT_BREAKPOINT - 1}px)`);
+    const heightMql = window.matchMedia(`(max-height: ${MOBILE_LAYOUT_MIN_HEIGHT - 1}px)`);
+    widthMql.addEventListener('change', update);
+    heightMql.addEventListener('change', update);
 
     // resize fires after viewport dimensions are fully updated, which is needed
     // because on mobile orientation changes matchMedia can fire before
     // window.innerWidth reflects the new dimensions
     window.addEventListener('resize', update);
-    // WebKit may update the document after firing resize. Observe the real
-    // document width as well so a fold does not leave the old layout mounted.
+    // Native WebViews (iOS WKWebView / Android WebView) may update the document
+    // after firing resize. Observe the real document box as well so a fold or
+    // unfold does not leave the old layout mounted.
     const observer =
-      isNativeIOSAppShell() && typeof ResizeObserver !== 'undefined'
+      isNativeAppShell() && typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(update)
         : undefined;
     observer?.observe(document.documentElement);
 
     update();
     return () => {
-      mql.removeEventListener('change', update);
+      widthMql.removeEventListener('change', update);
+      heightMql.removeEventListener('change', update);
       window.removeEventListener('resize', update);
       observer?.disconnect();
     };

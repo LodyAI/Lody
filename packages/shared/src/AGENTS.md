@@ -19,6 +19,15 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   into another user's vault or claiming to erase CRDT history.
 - Keep local authentication DTOs separate from workspace catalog DTOs. Never add a
   workspace/remote RPC fallback for authentication configuration or tokens.
+- Each official MCP template is one self-contained entry (connection, sign-in, every
+  language's description, logo); surfaces derive everything from the list, so adding
+  a service never needs per-surface keys or counts.
+- Official MCP templates (`official-mcp-catalog.ts`) only seed ordinary catalog rows;
+  rows never carry a template id, and surfaces recognise them by endpoint. Machine Flock
+  `mcpReadiness` rows hold the machine owner's latest observation (state, tool count,
+  connection fingerprint, time) and nothing else: no token, header, URL, authorization
+  link or account. The only reader, `getMachineFlockMcpReadiness`, takes the entry and
+  ignores a row whose fingerprint no longer matches its connection.
 
 - MCP settings consumers save definitions before authorization and use only supported
   local-daemon authentication RPC. Private values never enter catalog writes; only an
@@ -109,6 +118,7 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   durable history shapes.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
+- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 
 ## ACP history application (acp/history-apply.ts)
 

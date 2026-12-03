@@ -291,47 +291,28 @@ foreground and every 30s while the page is visible. [Decision](../notes/implemen
 
 ## Published Roost history
 
-A remote plaintext Roost session starts by requesting an exact-session Streams
-grant. Metadata publication fields wake the reader. The grant authorizes and
-identifies the replica, including when those fields have yet to arrive. The
-server distinguishes pending publication, access that requires the target
-machine, and refusal. Pending publication, required machine authorization,
-temporary transport failure, or local replica quota exhaustion lets the owning
-machine admit a fresh exact-session read. A backend without the read-grant route
-(HTTP 404) is treated as required machine authorization, so clients released
-before that route is deployed keep the machine read path. A Streams access
-refusal ends that read route.
+A remote plaintext Roost session reads and writes directly through the browser
+`RoostHistoryReplica` (`roost-history-replica.ts`) synced over workspace Loro
+Streams (`{workspaceId}:sh:{sessionId}` in bucket `lody`, using
+`@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
+`tail-join` and `allowMissingStream: true`). Plaintext remote sessions never
+fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) latches terminally, purges the local replica stream,
+and ends that read/write route.
 
-During machine admission and while the machine serves history, Streams can
-prepare a window at a captured tail independently. The route switches when
-that window is readable. The replica renews its exact-session grant before
-serving an expired window. A new grant for a different generation retires the
-old replica and restarts the affected read on Streams. Changing sources wakes
-waiting reads and expires replies and paging cursors from the previous selection.
-The status shows the
-selected source, pending publication, retry or refusal, and whether a prior
-publication is still being served. Electron reads its own machine through
-local session control. A shared snapshot catches up to an observed Streams tail
-before detaching the history.
+Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
+via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
+through the single Web Locks–elected leader tab, while follower tabs delegate
+older-page fetches, full backfills, and upload-ack waits over `BroadcastChannel`.
+On-demand backward paging and automatic same-turn sequence-gap backfill use
+`readBackwardMessages` without fetching unrelated older prefixes.
 
-The Streams replica drains persisted SDK receipts before exposing an applied
-position. Its initial live cursor comes from the observed history window. It
-persists the window hints after the frames and cursor are durable. Losing a hint
-can repeat a window, whose imports deduplicate. Where available, Web Locks
-serialize intake across tabs before each tab reloads shared hints. The Native
-Inbox and Replay transactions own durability. Unknown application envelopes are
-skipped. Storage and admission failures retain the previous event cursor.
-
-Directory metadata reads project scalar rows from the branch seen on the first
-page. The reader allows live intake between local pages and between bounded
-fetches of missing history. An appended message can advance the live view while
-the metadata read finishes. A branch replacement or a change to an unread row
-invalidates the observation.
-
-A cursor from a replaced branch resolves against the active branch. On the
-owner read path, a verified checkpoint interval repairs the retained window
-without rereading its tail. If the interval is no longer available, a bounded
-snapshot establishes the next patch baseline.
+Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
+between local IPC (`local`, backed by `roost-history-cache.ts` and live
+checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
+machine plane changes, expiring cursors across plane switches. Stage 1 encrypted
+workspaces keep `createRemoteRoostSessionDataFactory` over encrypted Machine RPC
+(`protectedContent`) with 5s polling until Stage 2 encrypted Roost sync lands.
 
 ## Locally accepted messages
 
@@ -597,3 +578,16 @@ forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
 tests.
+
+## Session metadata bootstrap and bucketed cache
+
+`docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
+preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
