@@ -12,7 +12,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { ArrowUpRight, Camera, Laptop, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowUpRight, Camera, Laptop, RotateCcw, Sparkles, SquarePen } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceSlugAtom, getAllAgentConfigAtom, settingsDialogOpenAtom } from '@/atoms';
@@ -21,6 +21,7 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { toast } from '@/lib/toast';
 import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
+import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
 import { LodyBotMascot, readLocalBotAvatarDataUrl } from '@/components/project-mode/lody-bot-icon';
 import { findWorkspaceBotSession } from '@/components/project-mode/project-board-model';
 import { settingContainerClass } from '.';
@@ -156,11 +157,13 @@ export interface BotSettingViewProps {
   readonly machineName?: string | null;
   readonly agentName?: string | null;
   readonly saving?: boolean;
+  readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
     name: string;
     customPrompt: string;
     avatarUrl: string | null;
   }) => Promise<void> | void;
+  readonly onNewConversation?: () => void;
   readonly onOpenBot?: () => void;
   readonly onStartOnboarding?: () => void;
 }
@@ -174,7 +177,9 @@ export function BotSettingView({
   machineName,
   agentName,
   saving = false,
+  creatingNewConversation = false,
   onSave,
+  onNewConversation,
   onOpenBot,
   onStartOnboarding,
 }: BotSettingViewProps) {
@@ -397,7 +402,7 @@ export function BotSettingView({
         </div>
       </CompactSection>
 
-      {machineName || agentName ? (
+      {machineName || agentName || onNewConversation ? (
         <CompactSection title={t('settings.bot.runtimeSection', 'Runtime')}>
           {machineName ? (
             <CompactRow label={t('bot.onboarding.machineLabel', 'Machine')}>
@@ -410,6 +415,30 @@ export function BotSettingView({
           {agentName ? (
             <CompactRow label={t('bot.onboarding.agentLabel', 'Lody Agent configuration')}>
               <span {...stylex.props(styles.metaValue)}>{agentName}</span>
+            </CompactRow>
+          ) : null}
+          {onNewConversation ? (
+            <CompactRow
+              label={t('bot.newConversation', 'New chat')}
+              helper={t(
+                'settings.bot.newConversationHelper',
+                'Create a fresh underlying conversation while keeping your assistant’s name, avatar, prompt, and agent configuration.'
+              )}
+            >
+              <Button
+                variant="secondary"
+                size="small"
+                disabled={creatingNewConversation}
+                onClick={onNewConversation}
+                data-bot-settings-new-chat=""
+              >
+                {creatingNewConversation ? (
+                  <Spinner size="small" />
+                ) : (
+                  <SquarePen size={13} aria-hidden="true" />
+                )}
+                {t('bot.newConversation', 'New chat')}
+              </Button>
             </CompactRow>
           ) : null}
         </CompactSection>
@@ -429,6 +458,7 @@ export function BotSetting() {
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { updateSessionMetadata } = useSessionActions();
+  const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
 
   const botSession = useMemo(
@@ -497,6 +527,19 @@ export function BotSetting() {
     });
   };
 
+  const handleNewConversation = () => {
+    if (!botSession || !workspaceSlug) return;
+    void resetBotConversation(botSession, {
+      onCreated: (sessionId) => {
+        setSettingsOpen(false);
+        void router.navigate({
+          to: '/$workspaceName/sessions/$sessionId',
+          params: { workspaceName: workspaceSlug, sessionId },
+        });
+      },
+    });
+  };
+
   return (
     <BotSettingView
       hasBot={Boolean(botSession)}
@@ -506,7 +549,9 @@ export function BotSetting() {
       machineName={machineName}
       agentName={agentName}
       saving={saving}
+      creatingNewConversation={creatingNewConversation}
       onSave={handleSave}
+      onNewConversation={botSession ? handleNewConversation : undefined}
       onOpenBot={botSession ? handleOpenBot : undefined}
       onStartOnboarding={handleStartOnboarding}
     />

@@ -7772,5 +7772,8 @@
   "settings.bot.nameHelper": "Affiché dans la barre latérale et le chat, et inclus dans le prompt système.",
   "settings.bot.runtimeSection": "Exécution",
   "settings.bot.saved": "Paramètres de l’assistant enregistrés",
-  "settings.bot.saveFailed": "Impossible d’enregistrer les paramètres de l’assistant."
+  "settings.bot.saveFailed": "Impossible d’enregistrer les paramètres de l’assistant.",
+  "bot.newConversation": "Nouveau chat",
+  "bot.newConversationTooltip": "Démarrer une nouvelle conversation sous-jacente pour cet assistant",
+  "settings.bot.newConversationHelper": "Crée une nouvelle conversation sous-jacente tout en conservant le nom, l’avatar, le prompt et la configuration de votre assistant."
 }

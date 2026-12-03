@@ -7771,5 +7771,8 @@
   "settings.bot.nameHelper": "사이드바와 대화에 표시되며 시스템 프롬프트에 포함됩니다.",
   "settings.bot.runtimeSection": "실행 환경",
   "settings.bot.saved": "어시스턴트 설정을 저장했습니다",
-  "settings.bot.saveFailed": "어시스턴트 설정을 저장하지 못했습니다."
+  "settings.bot.saveFailed": "어시스턴트 설정을 저장하지 못했습니다.",
+  "bot.newConversation": "새 대화",
+  "bot.newConversationTooltip": "이 어시스턴트의 새 기반 대화를 시작합니다",
+  "settings.bot.newConversationHelper": "어시스턴트의 이름, 아바타, 프롬프트 및 에이전트 구성을 유지한 채 새 기반 대화를 만듭니다."
 }

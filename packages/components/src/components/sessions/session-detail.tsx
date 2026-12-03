@@ -410,6 +410,7 @@ import {
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
 import { SessionChangesSidebar } from './session-changes-sidebar';
 import { botModeFeatureEnabledAtom } from '@/atoms/settings';
+import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
 import { BotSessionTopBar } from '@/components/project-mode/lody-bot-icon';
 import {
   parseBrowserAddress,
@@ -1309,6 +1310,7 @@ const SessionDetail = ({
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
   const { openSettings } = useOpenSettings();
+  const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
   const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -8077,6 +8079,15 @@ const SessionDetail = ({
       machineName={sessionMachine?.name ?? null}
       onIdentityClick={() => openSettings('bot')}
       identityTitle={t('settings.tabs.bot', 'Assistant')}
+      onNewConversation={() => {
+        void resetBotConversation(activeSession, { workspaceSlug });
+      }}
+      newConversationLabel={t('bot.newConversation', 'New chat')}
+      newConversationTitle={t(
+        'bot.newConversationTooltip',
+        'Start a fresh underlying conversation for this assistant'
+      )}
+      creatingNewConversation={creatingFreshBotSession}
       leftSlot={leftSidebarExpandButton}
       rightSlot={desktopHeaderToolbar}
       xstyle={[

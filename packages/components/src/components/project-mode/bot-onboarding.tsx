@@ -3,9 +3,11 @@ import {
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
   isLodyAgentConfig,
+  readSessionBotProfile,
   type AgentConfigMeta,
   type MachineId,
   type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -24,7 +26,7 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
@@ -883,6 +885,119 @@ export function BotOnboardingView({
       </div>
     </div>
   );
+}
+
+/**
+ * Creates a fresh underlying Bot conversation carrying over the existing Bot's
+ * name, avatar, custom prompt, machine, and Lody Agent configuration, seeds the
+ * initial greeting bubble, best-effort archives the previous Bot shell (leaving
+ * child worker tasks untouched), and navigates straight to the new conversation.
+ */
+export function useResetBotConversation() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const userId = useWorkspaceLocalAccountId();
+  const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const { createSession, addSessionHistory, archiveSession } = useSessionActions();
+  const [creating, setCreating] = useState(false);
+
+  const resetBotConversation = useCallback(
+    async (
+      currentSession: SessionMeta,
+      options?: { workspaceSlug?: string | null; onCreated?: (sessionId: SessionId) => void }
+    ): Promise<SessionId | null> => {
+      if (creating || !userId) return null;
+      setCreating(true);
+      try {
+        const profile = readSessionBotProfile(currentSession);
+        const name = profile?.name ?? DEFAULT_BOT_NAME;
+        const matchedConfig =
+          (currentSession.agentConfigId
+            ? allExecutorConfigs.find((cfg) => cfg.id === currentSession.agentConfigId)
+            : undefined) ??
+          allExecutorConfigs.find(
+            (cfg) => cfg.machineId === currentSession.machineId && isLodyAgentConfig(cfg)
+          );
+        const coordinator = createSessionCoordinatorMarker({
+          name,
+          customPrompt: profile?.customPrompt,
+          avatarUrl: profile?.avatarUrl,
+        });
+        const created = await createSession({
+          userId,
+          machineId: currentSession.machineId,
+          agentConfigId: matchedConfig?.id ?? currentSession.agentConfigId,
+          cliType: matchedConfig?.cliType ?? currentSession.cliType,
+          agentType: matchedConfig?.agentType ?? currentSession.agentType,
+          ...(matchedConfig?.customAcp ? { customAcp: matchedConfig.customAcp } : {}),
+          ...(matchedConfig?.runtimeOverrides
+            ? { runtimeOverrides: matchedConfig.runtimeOverrides }
+            : {}),
+          ...(matchedConfig?.env ? { env: matchedConfig.env } : {}),
+          title: name,
+          coordinator,
+        });
+
+        const welcomeBody = t(
+          'bot.welcomeMessage',
+          '你好呀，我是 {{name}}，是 Lody 中的你的私人助手，你有什么事情需要我帮你处理吗？',
+          { name }
+        );
+        await addSessionHistory(
+          created.sessionId,
+          {
+            role: 'assistant',
+            timestamp: new Date().toISOString(),
+            finished: true,
+            read: true,
+            fileDiff: [],
+            items: [
+              {
+                type: 'coordinator_message',
+                id: 'bot-welcome',
+                body: welcomeBody,
+                createdAt: Date.now(),
+              },
+            ],
+          },
+          { dispatch: false }
+        );
+
+        void archiveSession(currentSession.id, { includeOpenedSessions: false }).catch(() => {});
+
+        if (options?.onCreated) {
+          options.onCreated(created.sessionId);
+        } else if (options?.workspaceSlug) {
+          void navigate({
+            to: '/$workspaceName/sessions/$sessionId',
+            params: { workspaceName: options.workspaceSlug, sessionId: created.sessionId },
+          });
+        }
+        return created.sessionId;
+      } catch (error) {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t('bot.onboarding.createFailed', 'Could not start your Bot. Please try again.')
+        );
+        return null;
+      } finally {
+        setCreating(false);
+      }
+    },
+    [
+      addSessionHistory,
+      allExecutorConfigs,
+      archiveSession,
+      createSession,
+      creating,
+      navigate,
+      t,
+      userId,
+    ]
+  );
+
+  return { resetBotConversation, creating };
 }
 
 /**

@@ -1129,6 +1129,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     await initI18n('zh_CN');
     const saved: Array<{ name: string; customPrompt: string; avatarUrl: string | null }> = [];
     const onIdentityClick = vi.fn();
+    const onTopBarNewChat = vi.fn();
+    const onSettingsNewChat = vi.fn();
 
     await act(async () => {
       root!.render(
@@ -1140,6 +1142,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             machineName: 'Mac Studio',
             onIdentityClick,
             identityTitle: '个人助手',
+            onNewConversation: onTopBarNewChat,
+            newConversationLabel: '新建对话',
           }),
           React.createElement(BotSettingView, {
             hasBot: true,
@@ -1148,6 +1152,7 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             initialAvatarUrl: null,
             machineName: 'Mac Studio',
             agentName: 'Lody Agent 主配置',
+            onNewConversation: onSettingsNewChat,
             onSave: (next) => {
               saved.push(next);
             },
@@ -1161,10 +1166,22 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     );
     expect(topBarSettingsBtn).not.toBeNull();
     expect(topBarSettingsBtn?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    const topBarNewChatBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-bot-topbar-new-chat]'
+    );
+    expect(topBarNewChatBtn?.textContent).toContain('新建对话');
+    expect(topBarNewChatBtn?.parentElement?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    const settingsNewChatBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-bot-settings-new-chat]'
+    );
     await act(async () => {
       topBarSettingsBtn!.click();
+      topBarNewChatBtn!.click();
+      settingsNewChatBtn!.click();
     });
     expect(onIdentityClick).toHaveBeenCalledTimes(1);
+    expect(onTopBarNewChat).toHaveBeenCalledTimes(1);
+    expect(onSettingsNewChat).toHaveBeenCalledTimes(1);
 
     const saveBtn = container!.querySelector<HTMLButtonElement>('[data-bot-settings-save]');
     expect(saveBtn?.disabled).toBe(true);

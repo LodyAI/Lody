@@ -7771,5 +7771,8 @@
   "settings.bot.nameHelper": "顯示於側邊欄與對話中，並同步寫入系統提示詞。",
   "settings.bot.runtimeSection": "執行環境",
   "settings.bot.saved": "助手設定已儲存",
-  "settings.bot.saveFailed": "無法儲存助手設定，請重試。"
+  "settings.bot.saveFailed": "無法儲存助手設定，請重試。",
+  "bot.newConversation": "新建對話",
+  "bot.newConversationTooltip": "使用新的底層會話重啟助手對話（保留名稱、頭像、提示詞與設定）",
+  "settings.bot.newConversationHelper": "建立一個全新的底層會話，同時保留目前助手的名稱、頭像、提示詞與 Agent 設定。"
 }

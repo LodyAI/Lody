@@ -7772,5 +7772,8 @@
   "settings.bot.nameHelper": "Se muestra en la barra lateral y el chat, y se incluye en el system prompt.",
   "settings.bot.runtimeSection": "Entorno",
   "settings.bot.saved": "Ajustes del asistente guardados",
-  "settings.bot.saveFailed": "No se pudieron guardar los ajustes del asistente."
+  "settings.bot.saveFailed": "No se pudieron guardar los ajustes del asistente.",
+  "bot.newConversation": "Nuevo chat",
+  "bot.newConversationTooltip": "Iniciar una conversación subyacente nueva para este asistente",
+  "settings.bot.newConversationHelper": "Crea una conversación subyacente nueva conservando el nombre, avatar, prompt y configuración del asistente."
 }

@@ -7771,5 +7771,8 @@
   "settings.bot.nameHelper": "サイドバーとチャットに表示され、システムプロンプトに含まれます。",
   "settings.bot.runtimeSection": "実行環境",
   "settings.bot.saved": "アシスタント設定を保存しました",
-  "settings.bot.saveFailed": "アシスタント設定を保存できませんでした。"
+  "settings.bot.saveFailed": "アシスタント設定を保存できませんでした。",
+  "bot.newConversation": "新規チャット",
+  "bot.newConversationTooltip": "このアシスタントの新しいベース会話を作成します",
+  "settings.bot.newConversationHelper": "名前・アバター・プロンプト・エージェント設定を引き継いだ新しいベース会話を作成します。"
 }

@@ -7914,5 +7914,8 @@
   "settings.bot.nameHelper": "Отображается в боковой панели и чате и добавляется в system prompt.",
   "settings.bot.runtimeSection": "Среда запуска",
   "settings.bot.saved": "Настройки ассистента сохранены",
-  "settings.bot.saveFailed": "Не удалось сохранить настройки ассистента."
+  "settings.bot.saveFailed": "Не удалось сохранить настройки ассистента.",
+  "bot.newConversation": "Новый чат",
+  "bot.newConversationTooltip": "Начать новый базовый диалог для этого ассистента",
+  "settings.bot.newConversationHelper": "Создать новый базовый диалог с сохранением имени, аватара, промпта и конфигурации ассистента."
 }

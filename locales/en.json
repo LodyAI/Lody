@@ -7772,5 +7772,8 @@
   "settings.bot.nameHelper": "Displayed in the sidebar and chat, and included in the system prompt.",
   "settings.bot.runtimeSection": "Runtime",
   "settings.bot.saved": "Assistant settings saved",
-  "settings.bot.saveFailed": "Could not save assistant settings."
+  "settings.bot.saveFailed": "Could not save assistant settings.",
+  "bot.newConversation": "New chat",
+  "bot.newConversationTooltip": "Start a fresh underlying conversation for this assistant",
+  "settings.bot.newConversationHelper": "Create a fresh underlying conversation while keeping your assistant’s name, avatar, prompt, and agent configuration."
 }
