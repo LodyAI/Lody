@@ -1,8 +1,3 @@
-/// <reference path="./semver.d.ts" />
-import compare from 'semver/functions/compare.js';
-export const comparePluginVersions = compare;
-import satisfies from 'semver/functions/satisfies.js';
-import sdkPackage from '../../../plugin-sdk/package.json' with { type: 'json' };
 import { z } from 'zod';
 
 const text = z.string().min(1);
@@ -68,12 +63,7 @@ export const pluginManifestSchema = obj({
       z.enum(['workflow.autonomous', 'sessions.write', 'sessions.approve', 'unstable.rawState'])
     )
     .optional(),
-  sdk: text
-    .max(512)
-    .refine(
-      (range) => Boolean(range.trim()) && satisfies(sdkPackage.version, range),
-      `SDK range must include host version ${sdkPackage.version}`
-    ),
+  sdk: text.max(512).optional(),
   title: text,
   description: opt,
   client: relativePath.optional(),

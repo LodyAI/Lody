@@ -1,3 +1,7 @@
+import { onTestFinished } from 'vitest';
+import { internalExtensions } from './internal';
+import type { MachinePluginRegistry } from '@lody/plugin-sdk/machine';
+import { z } from 'zod';
 import type { MessageHandler as MessageHandlerInstance } from '../lib/message-handler';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -78,28 +82,63 @@ it('preserves the real session metadata on replay after archive and manager rest
   let manager = await open();
   const { Registry, registryLayer } = await import('./workflow/plugin-registry');
   const { makePluginHostLayer } = await import('./workflow/plugin-host');
-  const { DevPluginCompiler } = await import('./workflow/dev-plugin-compiler');
   const { platformLayer } = await import('../platform/process-options');
   const { dispatchMachineHostCall } = await import('./workflow/daemon-command-executor');
   const { Effect, Layer, ManagedRuntime } = await import('effect');
   const { MessageHandler } = await import('../lib/message-handler');
   const { writeFileSync } = await import('node:fs');
-  const worker = join(dir, 'worker.mjs'),
-    machineEntry = join(dir, 'plugin.mjs');
-  const { fileURLToPath } = await import('node:url');
-  await (
-    await import('esbuild')
-  ).build({
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    entryPoints: [fileURLToPath(new URL('./plugin-worker-entry.ts', import.meta.url))],
-    outfile: worker,
+  const machineEntry = 'internal:plugin';
+  const previousDefinition = internalExtensions.get('plugin');
+  onTestFinished(() => {
+    if (previousDefinition) internalExtensions.set('plugin', previousDefinition);
+    else internalExtensions.delete('plugin');
   });
-  writeFileSync(
-    machineEntry,
-    `export default {kind:'machine-plugin',register(m){const schema={safeParse:data=>({success:true,data})};for (const scope of ['session','project']) m.query({id:'inspect-'+scope,scope,input:schema,output:schema},async(ctx,p)=>p.snapshot?ctx.lody.unstable.readSnapshot(p.snapshot):ctx.lody.read(p.target,{id:p.id},p.input));m.mutation({id:'create',scope:'machine',input:schema,output:schema},(ctx,input)=>ctx.lody.sessions.create(ctx.machine,input));m.mutation({id:'rename',scope:'session',input:schema,output:schema},async(ctx,input)=>{await ctx.lody.execute(ctx.target,{id:'sessionUpdateTitle'},{title:input});await ctx.lody.execute(ctx.target,{id:'sessionSetAnnotation'},{value:{label:'reviewed'}});const title=(await ctx.lody.unstable.readSnapshot({kind:'session-meta',session:ctx.target})).doc.title;await ctx.lody.sessions.send(ctx.target,{prompt:'ready for review'});const detail=await ctx.lody.read(ctx.target,{id:'sessionDetail'});return {title,queued:detail.queuedCount,first:detail.recentTurns[0].previewText}})}}`
-  );
+  internalExtensions.set('plugin', {
+    manifest: {
+      id: 'plugin',
+      title: 'Plugin',
+      version: '1.0.0',
+      machine: 'internal',
+      permissions: ['unstable.rawState', 'sessions.write'],
+    },
+    skills: {},
+    roles: {},
+    machine: {
+      kind: 'machine-plugin',
+      register(m: MachinePluginRegistry) {
+        const schema = z.json();
+        for (const scope of ['session', 'project'])
+          m.query(
+            { id: 'inspect-' + scope, scope, input: schema, output: schema },
+            async (ctx, p) =>
+              p.snapshot
+                ? ctx.lody.unstable.readSnapshot(p.snapshot)
+                : ctx.lody.read(p.target, { id: p.id }, p.input)
+          );
+        m.mutation(
+          { id: 'create', scope: 'machine', input: schema, output: schema },
+          (ctx, input) => ctx.lody.sessions.create(ctx.machine, input)
+        );
+        m.mutation(
+          { id: 'rename', scope: 'session', input: schema, output: schema },
+          async (ctx, input) => {
+            await ctx.lody.execute(ctx.target, { id: 'sessionUpdateTitle' }, { title: input });
+            await ctx.lody.execute(
+              ctx.target,
+              { id: 'sessionSetAnnotation' },
+              { value: { label: 'reviewed' } }
+            );
+            const title = (
+              await ctx.lody.unstable.readSnapshot({ kind: 'session-meta', session: ctx.target })
+            ).doc.title;
+            await ctx.lody.sessions.send(ctx.target, { prompt: 'ready for review' });
+            const detail = await ctx.lody.read(ctx.target, { id: 'sessionDetail' });
+            return { title, queued: detail.queuedCount, first: detail.recentTurns[0].previewText };
+          }
+        );
+      },
+    },
+  });
   let dropAcceptedReply = false;
   let unacknowledged: unknown;
   const hostCall: typeof dispatchMachineHostCall = async (call, signal) => {
@@ -117,11 +156,10 @@ it('preserves the real session metadata on replay after archive and manager rest
   };
   const runtime = ManagedRuntime.make(
     registryLayer(dir, workspaceId, 'm', () => {}).pipe(
-      Layer.provide(Layer.merge(makePluginHostLayer(worker, hostCall), DevPluginCompiler.layer)),
+      Layer.provide(makePluginHostLayer(hostCall)),
       Layer.provide(platformLayer({}))
     )
   );
-  const digest = '1'.repeat(64);
   writeFileSync(
     join(dir, 'catalog.json'),
     JSON.stringify([
@@ -130,10 +168,9 @@ it('preserves the real session metadata on replay after archive and manager rest
         dev: false,
         enabled: true,
         current: {
-          provenance: { kind: 'local', origin: 'dir' },
+          provenance: { kind: 'builtin' },
           directory: dir,
           machineEntry,
-          clientDigest: digest,
           manifest: {
             sdk: '^1.0.0',
             permissions: ['unstable.rawState', 'sessions.write'],
@@ -187,7 +224,6 @@ it('preserves the real session metadata on replay after archive and manager rest
         machineId,
         params: {
           pluginId: 'plugin',
-          clientDigest: digest,
           scope: projectId ? 'project' : 'machine',
           target: { workspaceId, machineId, projectId },
           input: { prompt: 'hi', requestId: request, businessKey: 'task', ...extra },

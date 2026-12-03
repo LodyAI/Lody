@@ -625,7 +625,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
   });
 
   it.each(['genesisHash', 'signingPublicKey'] as const)(
-    'retires plugin trust when native %s changes under the same workspace id',
+    'retires built-in extension registrations when native %s changes under the same workspace id',
     async (field) => {
       ordinaryCloud();
       listEncrypted();
@@ -658,6 +658,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
         sourceKey: 'machine:m',
         pluginId: 'demo',
         enabled: false,
+        definition: { kind: 'client-plugin', register: () => undefined },
         digest: 'f'.repeat(64),
         dev: {
           workspaceId: first.workspaceId,
@@ -673,29 +674,24 @@ describe('RuntimeProvider warm workspace preparation', () => {
             client: 'client.js',
           },
         },
-        page: async () => {
-          throw Error('disabled');
-        },
         registry: () => {
           throw Error('disabled');
         },
       };
       await act(async () => {
         await first.update([entry]);
-        await first.trustDev(entry);
       });
-      expect(first.trustState(entry)).toBe('dev');
+      expect(first.installations()).toEqual([entry]);
       current = { ...original, [field]: '33'.repeat(32) };
       await act(async () => notifyE2eeLedgerChanged('local:user', 'local:workspace'));
       expect(pluginOwner).toBeNull();
-      expect(first.trustState(entry)).toBe(false);
       expect(first.installations()).toEqual([]);
       await act(async () => replacement.resolve(current));
       if (field === 'genesisHash') expect(pluginOwner).toBeNull();
       else {
         expect(pluginOwner?.workspaceId).toBe(first.workspaceId);
         expect(pluginOwner).not.toBe(first);
-        expect(pluginOwner?.trustState(entry)).toBe(false);
+        expect(pluginOwner?.installations()).toEqual([]);
       }
     }
   );

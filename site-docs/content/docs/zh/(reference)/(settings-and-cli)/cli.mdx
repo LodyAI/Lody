@@ -851,30 +851,16 @@ lody machine list --workspace my-team --online-only
 lody agent-config refresh-capabilities codex --workspace my-team
 ```
 
-## 本机插件开发
+## 内部扩展
 
-`create` 在新目录中生成 `ui`、`sound`、`renderer` 或 `workflow` 模板。`doctor` 检查清单和声明的文件，不会激活插件。请在机主的交互式终端中链接开发目录；本地守护进程会监听该目录，直到你停用插件。
-
-```sh
-lody plugin create demo --template workflow
-lody plugin doctor ./demo
-lody plugin link --dev ./demo
-lody plugin logs demo
-lody plugin reload demo
-lody plugin disable demo
-```
-
-`lody plugin remove demo` 默认保留数据目录、存储值和事件游标，供重装后继续使用。加上 `--purge-data` 会在插件进程停止后删除这些数据；其他插件的数据和共享事件日志不受影响。
-
-使用 `lody plugin pack ./demo` 生成 npm 兼容的 `demo.tgz`，内含插件声明的文件和 SHA-256 完整性清单。可选后缀 `.lodypkg` 表示相同的 gzip 压缩 tar 格式。在所有者的交互终端运行 `lody plugin install ./demo.tgz`，核对能力与 SHA-256 后确认安装。同 ID 的新包会更新现有安装；`lody plugin rollback demo` 恢复上一代代码，不回退插件数据。`install` 也接受本地源码目录。完整性校验不代表发布者签名。
-
-使用 `lody plugin preview ./demo.tgz` 可在没有源码的情况下校验并预览发布包；也可用 `lody plugin preview ./demo` 预览源码。浏览器中会显示合成的工具调用、消息和会话。切换桌面、Web 或紧凑移动视口，修改命令或代码块语言以测试渲染器匹配。独立页面只在沙箱内运行客户端代码，不激活插件，也不连接工作区。使用 `--no-open --output demo.html` 可保存到新文件。
-
-如果插件要在本机正在运行的加密工作区中开发，链接时以及后续管理操作都要指定该工作区的 ID：
+扩展随 Lody 发布；CLI 不安装或编译第三方扩展代码。在设置中管理内置机器扩展。诊断与生命周期命令：
 
 ```sh
-lody plugin link --dev ./demo --encrypted-workspace "$WORKSPACE_ID"
-lody plugin logs demo --encrypted-workspace "$WORKSPACE_ID"
+lody plugin logs sorbet-workflow
+lody plugin reload sorbet-workflow
+lody plugin disable sorbet-workflow
 ```
 
-加密工作区不会加载普通本机安装的插件。运行 `lody --safe-mode` 可在不加载机器插件的情况下启动；在 Web 工作区地址中加入 `?safeMode=1`，则当前标签页不会加载插件代码和样式。
+操作运行中的加密工作区时，传入 `--encrypted-workspace <id>` 选择对应身份。加密工作区不可用时会报错，不会回退到普通本机工作区。内置 workflow 仍需业务授权；重新加载不签发 workflow 授权。
+
+Workflow 资源通过 awesome-lody recipe 分享，不使用可执行插件包。

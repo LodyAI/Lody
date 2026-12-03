@@ -2,7 +2,6 @@ import {
   pluginSessionCreateParams,
   pluginCatalogParams,
   pluginControlParams,
-  pluginBundleParams,
   pluginInvocationParams,
   pluginRpcResultSchema,
 } from './plugins/machine-rpc';
@@ -504,10 +503,6 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('plugin/catalog'),
     params: pluginCatalogParams,
-  }),
-  BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('plugin/bundle-chunk'),
-    params: pluginBundleParams,
   }),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('plugin/query'),

@@ -1,12 +1,13 @@
+import { onTestFinished } from 'vitest';
+import { internalExtensions } from '../src/plugins/internal';
+import { defineMachinePlugin } from '@lody/plugin-sdk/machine';
 import { Effect } from 'effect';
 import { Registry } from '../src/plugins/workflow/plugin-registry';
 import { makePluginRuntime } from '../src/plugins/plugin-runtime';
 import { dispatchMachineHostCall } from '../src/plugins/workflow/daemon-command-executor';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import { createSessionBackend } from '../src/session/session-backend';
 import { updateTestHistory, withHistoryPort } from './history-port-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -668,41 +669,48 @@ describe('MessageHandler Claude Fable Fast mode compatibility', () => {
   });
 });
 
-it('delivers the committed assistant turn to the installed machine workflow without granting the past input write authority', async () => {
+it('delivers the committed assistant turn to the internal machine workflow without granting the past input write authority', async () => {
   const root = await mkdtemp(join(tmpdir(), 'durable-plugin-event-'));
-  const worker = join(root, 'worker.mjs'),
-    machineEntry = join(root, 'workflow.mjs');
+  const machineEntry = 'internal:observer';
+  const observed: unknown[] = [];
   const daemon = makePluginRuntime(
     root,
     'ws-1',
     'm-1',
     () => {},
     undefined,
-    dispatchMachineHostCall,
-    worker
+    dispatchMachineHostCall
   );
   const sessionId = 'producer-session' as SessionId;
   const { doc, repo, handler } = await createHandlerHarness(sessionId, daemon);
   try {
-    await build({
-      entryPoints: [
-        fileURLToPath(new URL('../src/plugins/plugin-worker-entry.ts', import.meta.url)),
-      ],
-      outfile: worker,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
+    const previousDefinition = internalExtensions.get('observer');
+    onTestFinished(() => {
+      if (previousDefinition) internalExtensions.set('observer', previousDefinition);
+      else internalExtensions.delete('observer');
     });
-    await writeFile(
-      machineEntry,
-      `import {appendFile} from 'node:fs/promises';import {join} from 'node:path';export default {kind:'machine-plugin',register(m){m.events.on('session.turn.completed',async(ctx,event)=>{let denied=false;try{await ctx.lody.sessions.requestStop(ctx.session)}catch{denied=true}await appendFile(join(ctx.dataDir,'observed'),JSON.stringify({event,denied})+'\\n');});}}`
-    );
+    internalExtensions.set('observer', {
+      manifest: { id: 'observer', title: 'Observer', version: '1.0.0', machine: 'internal' },
+      roles: {},
+      skills: {},
+      machine: defineMachinePlugin((m) =>
+        m.events.on('session.turn.completed', async (ctx, event) => {
+          let denied = false;
+          try {
+            await ctx.lody.sessions.requestStop(event.session);
+          } catch {
+            denied = true;
+          }
+          observed.push({ event, denied });
+        })
+      ),
+    });
     await writeFile(
       join(root, 'catalog.json'),
       JSON.stringify([
         {
           current: {
-            provenance: { kind: 'local', origin: 'dir' },
+            provenance: { kind: 'builtin' },
             directory: root,
             machineEntry,
             manifest: {
@@ -737,8 +745,7 @@ it('delivers the committed assistant turn to the installed machine workflow with
     ]);
     await handler.finalizeACPState(sessionId, turnId);
     await handler.pluginTurnEvents.pending(sessionId);
-    const journal = join(root, 'data', 'observer', 'observed');
-    expect(JSON.parse(await readFile(journal, 'utf8'))).toMatchObject({
+    expect(observed[0]).toMatchObject({
       denied: true,
       event: {
         turnId,
@@ -751,9 +758,10 @@ it('delivers the committed assistant turn to the installed machine workflow with
     await updateTestHistory(doc, (history) => [...history, { ...assistantEntry(), id: other }]);
     await handler.finalizeACPState(sessionId, other);
     await handler.pluginTurnEvents.pending(sessionId);
-    expect((await readFile(journal, 'utf8')).trim().split('\n')).toHaveLength(1);
+    expect(observed).toHaveLength(1);
   } finally {
     await daemon.dispose();
+    internalExtensions.delete('observer');
     await repo.destroy();
     await rm(root, { recursive: true, force: true });
   }

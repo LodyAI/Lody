@@ -66,8 +66,7 @@ export async function readPluginCatalog(
     };
     const entry: ClientCatalogInstallation = {
       machinePort: port,
-      source: row.source,
-      packageSha256: row.packageSha256,
+
       ...(row.enabled &&
       row.manifest.permissions?.includes('workflow.autonomous') &&
       row.manifest.permissions.some((p) => p === 'sessions.write' || p === 'sessions.approve') &&
@@ -157,37 +156,16 @@ export async function readPluginCatalog(
       workspaceId,
       pluginId,
       machineId: target,
-      sourceKey: response.transport === 'local' ? 'local' : `machine:${target}`,
+      sourceKey: `machine:${target}`,
       configurationKey: JSON.stringify([row.manifest, row.inspection?.preferences, projectValues]),
       digest: row.clientDigest ?? '',
       invalidations: row.invalidations ?? 0,
-      client: row.manifest.client,
       enabled: row.enabled,
       dev: {
         workspaceId,
         machineId: target,
         manifest: row.manifest,
         owner: machine.owner,
-        devMode: !!row.devSessionNonce,
-        devSessionNonce: row.devSessionNonce,
-      },
-      async page(offset, signal) {
-        signal.throwIfAborted();
-        if (!row.clientDigest) throw Error('No client bundle');
-        const reply = await request(
-          target,
-          {
-            method: 'plugin/bundle-chunk',
-            params: { pluginId, clientDigest: row.clientDigest, offset },
-          },
-          { signal, requireLocal: response.transport === 'local' }
-        );
-        signal.throwIfAborted();
-        if (reply.type !== 'plugin/bundle-chunk') throw Error('Unexpected plugin bundle response');
-        return {
-          bytes: Uint8Array.from(atob(reply.base64), (c) => c.charCodeAt(0)),
-          totalBytes: reply.totalBytes,
-        };
       },
       ...(machine.owner
         ? {

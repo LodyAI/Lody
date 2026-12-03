@@ -4,7 +4,6 @@ import type { DispatchMachineHostCall } from './machine-host-port';
 import type { MachineConfigVault } from './plugin-machine-config';
 import { PluginStateStore } from './plugin-state-store';
 import type { projectConfigStore } from './project-config-store';
-import { DevPluginCompiler } from './workflow/dev-plugin-compiler';
 import { makePluginHostLayer } from './workflow/plugin-host';
 import { registryLayer } from './workflow/plugin-registry';
 
@@ -18,8 +17,7 @@ export function makePluginRuntime(
   warn: (message: string) => void,
   vault?: MachineConfigVault,
   dispatch?: DispatchMachineHostCall,
-  worker?: string,
-  readmit?: Parameters<typeof makePluginHostLayer>[3],
+  readmit?: Parameters<typeof makePluginHostLayer>[2],
   projectStore?: ReturnType<typeof projectConfigStore>
 ) {
   return ManagedRuntime.make(
@@ -30,7 +28,6 @@ export function makePluginRuntime(
           (s) => Effect.sync(() => s.close())
         );
         const host = makePluginHostLayer(
-          worker,
           async (call, signal) => {
             signal.throwIfAborted();
             if (call.op.startsWith('storage.'))
@@ -43,7 +40,6 @@ export function makePluginRuntime(
         );
         return registryLayer(root, workspaceId, machineId, warn, vault, state, projectStore).pipe(
           Layer.provideMerge(host),
-          Layer.provide(DevPluginCompiler.layer),
           Layer.provideMerge(platformLayer({}))
         );
       })

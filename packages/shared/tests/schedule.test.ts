@@ -447,6 +447,63 @@ describe('Chat-mode schedules carry no project', () => {
     return port;
   };
 
+  it('persists imported schedules paused before publication and guards removal against edits during read', async () => {
+    const port = memoryPort();
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    const persisted: boolean[] = [];
+    port.flush = async () => {
+      const value = await repository.read('paused-import');
+      if (value) persisted.push(value.definition.enabled);
+    };
+    const created = await repository.save({
+      scheduleId: 'paused-import',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation',
+      activityId: 'created',
+      create: true,
+      initialEnabled: false,
+    });
+    expect(persisted.length).toBeGreaterThan(0);
+    expect(persisted.every((enabled) => !enabled)).toBe(true);
+    expect((await repository.list())[0]?.enabled).toBe(false);
+    await expect(
+      repository.save({
+        scheduleId: 'paused-import',
+        draft: chatDraft(),
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation',
+        activityId: 'edit',
+        initialEnabled: false,
+      })
+    ).rejects.toThrow('only valid when creating');
+    const open = port.openPersistedDoc;
+    let editDuringRead = true;
+    port.openPersistedDoc = async (id) => {
+      const handle = await open(id);
+      if (editDuringRead) {
+        editDuringRead = false;
+        (handle.doc as LoroDoc).getText('prompt').update('User edited during deletion');
+      }
+      return handle;
+    };
+    await expect(
+      repository.delete('paused-import', 'owner', 3, {
+        expected: { definition: created.definition, prompt: created.prompt },
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect(await repository.list()).toHaveLength(1);
+    const current = await repository.read('paused-import');
+    if (!current) throw Error('Schedule disappeared');
+    expect(current.prompt).toBe('User edited during deletion');
+    await repository.delete('paused-import', 'owner', 4, {
+      expected: { definition: current.definition, prompt: current.prompt },
+    });
+    expect(await repository.list()).toHaveLength(0);
+  });
+
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();

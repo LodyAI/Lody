@@ -123,7 +123,7 @@ describe('LocalControlHandler', () => {
           command: { action: 'install', sha256: 'a'.repeat(64), path: '/tmp/artifact' },
         })
       ).status
-    ).toBe(403);
+    ).toBe(400);
     expect(
       (
         await send('/machine-rpc', {
@@ -141,7 +141,7 @@ describe('LocalControlHandler', () => {
           },
         })
       ).status
-    ).toBe(403);
+    ).toBe(400);
     expect(applied).toEqual([]);
     expect((await send('/plugin/control', expected)).status).toBe(200);
     expect(applied).toEqual([expected]);

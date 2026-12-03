@@ -2,7 +2,7 @@ import { Effect } from 'effect';
 import { z } from 'zod';
 import type { SessionId, SessionMeta } from '@lody/shared';
 import type { LoroDocumentManager } from '../lib/loro/doc';
-import type { HostToChildFrame } from '@lody/shared/plugins/ipc-protocol';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 
 type TurnEvent =
   | { type: 'session.archived'; turnId?: never; userTurnId?: never }
@@ -60,7 +60,7 @@ export class PluginTurnEvents {
         const machine = { ...workspace, machineId: this.machineId };
         const project = projectId ? { ...machine, projectId } : undefined;
         const session = { ...(project ?? machine), sessionId };
-        const frame: Omit<Extract<HostToChildFrame, { type: 'event' }>, 'contextId'> = {
+        const frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'> = {
           type: 'event',
           eventType: event.type,
           eventId: JSON.stringify([

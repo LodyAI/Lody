@@ -1,5 +1,3 @@
-import { pluginInstallationSource } from './workspace-entry';
-import { pluginDecisionParams, pluginDecisionResult } from './proposal';
 import { AgentRoleSnapshotSchema } from '../message-author';
 import { MemoryBindingSchema } from '../memory-provider';
 import { z } from 'zod';
@@ -59,7 +57,6 @@ export const pluginControlParams = z.discriminatedUnion('action', [
     fieldKey: z.string().min(1),
     value: z.string(),
   }),
-  z.strictObject({ action: z.literal('resolve-proposal'), decision: pluginDecisionParams }),
   z.strictObject({ action: z.literal('manage-workflow-grant'), grant: workflowGrantRequest }),
 ]);
 export type WorkflowGrantRequest = z.infer<typeof workflowGrantRequest>;
@@ -73,11 +70,6 @@ export const declaredWorkflowGrant = workflowGrantRequest
   .extend({ signature: declaredGrantSignature });
 export type DeclaredWorkflowGrant = z.infer<typeof declaredWorkflowGrant>;
 export const pluginCatalogParams = z.strictObject({});
-export const pluginBundleParams = z.strictObject({
-  pluginId: pluginIdSchema,
-  clientDigest: digest,
-  offset: z.number().int().nonnegative().lt(4194304),
-});
 export const pluginInvocationParams = z.strictObject({
   pluginId: pluginIdSchema,
   descriptorId: descriptorIdSchema,
@@ -105,7 +97,7 @@ export const pluginInitialRole = z.strictObject({
 });
 export const pluginSessionCreateParams = z.strictObject({
   pluginId: pluginIdSchema,
-  clientDigest: digest,
+  clientDigest: digest.optional(),
   scope: z.enum(['machine', 'project']),
   target: pluginInvocationParams.shape.target,
   input: z.strictObject({
@@ -123,7 +115,6 @@ export const pluginSessionCreateParams = z.strictObject({
   }),
 });
 export const pluginRpcResultSchema = z.union([
-  pluginDecisionResult,
   z.strictObject({
     type: z.literal('plugin/session-create'),
     sessionId: z.string().uuid(),
@@ -145,12 +136,11 @@ export const pluginRpcResultSchema = z.union([
     type: z.literal('plugin/catalog'),
     installations: z.array(
       z.strictObject({
-        source: pluginInstallationSource,
+        source: z.strictObject({ kind: z.literal('builtin') }),
         manifest: pluginManifestSchema,
         enabled: z.boolean(),
         inspection: pluginInspectionSchema.optional(),
         workflowPrompts: z.record(descriptorIdSchema, z.string()).optional(),
-        packageSha256: digest.optional(),
         workflowInstallation: z
           .strictObject({
             installationId: z.string().uuid(),
@@ -162,14 +152,8 @@ export const pluginRpcResultSchema = z.union([
           .optional(),
         clientDigest: digest.optional(),
         invalidations: z.number().int().nonnegative().optional(),
-        devSessionNonce: z.string().optional(),
       })
     ),
-  }),
-  z.strictObject({
-    type: z.literal('plugin/bundle-chunk'),
-    base64: z.string().max(349528),
-    totalBytes: z.number().int().positive().max(4194304),
   }),
   z.strictObject({
     type: z.enum([
@@ -195,7 +179,6 @@ export const pluginMethods: ReadonlySet<string> = new Set([
   'plugin/control',
   'plugin/catalog',
   'plugin/session-create',
-  'plugin/bundle-chunk',
   'plugin/query',
   'plugin/mutate',
   'plugin/attachment-search',

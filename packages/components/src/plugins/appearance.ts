@@ -2,7 +2,7 @@ import type { ClientPluginRegistry, PluginThemeTokens } from '@lody/plugin-sdk/c
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { resolveVSCodeThemeSync } from '../lib/vscode-theme/vscode-theme-loader';
 import type { LodyResolvedVSCodeTheme } from '../lib/vscode-theme/vscode-theme-schemas';
-import type { VerifiedBundle } from './bundle-cache';
+import type { StaticAssetFiles } from './client-host';
 import { pluginSafeMode } from './safe-mode';
 
 type Palette = { theme: LodyResolvedVSCodeTheme; tokens?: PluginThemeTokens };
@@ -34,7 +34,7 @@ export function activatePluginTheme(key: Key, id: string) {
 export function createPluginAppearance(
   key: Key,
   manifest: PluginManifest,
-  files: VerifiedBundle,
+  files: StaticAssetFiles,
   signal: AbortSignal
 ): Pick<ClientPluginRegistry, 'themes' | 'styles'> {
   const styles = new Map<string, HTMLStyleElement>();

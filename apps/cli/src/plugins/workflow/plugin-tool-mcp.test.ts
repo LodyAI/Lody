@@ -1,3 +1,7 @@
+import { onTestFinished } from 'vitest';
+import { internalExtensions } from '../internal';
+import { defineMachinePlugin } from '@lody/plugin-sdk/machine';
+import { z } from 'zod';
 import { Effect, Layer, ManagedRuntime } from 'effect';
 import { Registry, type PluginRuntime } from '../plugin-runtime';
 import { expect, it } from 'vitest';
@@ -56,18 +60,15 @@ it('only lists registered tools to the launched MCP client while its captured tu
   }
 });
 
-it('dispatches a shared turn through MCP and the machine worker without lending its captured authority to a later turn', async () => {
+it('dispatches a shared turn through MCP and the internal host without lending its captured authority to a later turn', async () => {
   const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises'),
     { join } = await import('node:path'),
-    { tmpdir } = await import('node:os'),
-    { fileURLToPath } = await import('node:url'),
-    { build } = await import('esbuild');
+    { tmpdir } = await import('node:os');
   const { makePluginRuntime } = await import('../plugin-runtime'),
     { encryptedPluginDispatch } = await import('../machine-host-port'),
     { composeMachineHostDispatch } = await import('./daemon-command-executor');
   const { MessageHandler } = await import('../../lib/message-handler');
   const root = await mkdtemp(join(tmpdir(), 'lody-tool-dispatch-')),
-    worker = join(root, 'worker.mjs'),
     directory = join(root, 'generations', crypto.randomUUID()),
     entry = join(directory, 'tool.mjs');
   const workspaceId = 'workspace',
@@ -81,8 +82,7 @@ it('dispatches a shared turn through MCP and the machine worker without lending 
     machineId,
     () => {},
     undefined,
-    encryptedPluginDispatch(composeMachineHostDispatch()),
-    worker
+    encryptedPluginDispatch(composeMachineHostDispatch())
   );
   let sourceTurnId = 'first',
     revoked = false,
@@ -186,26 +186,27 @@ it('dispatches a shared turn through MCP and the machine worker without lending 
   };
   try {
     await mkdir(directory, { recursive: true });
-    await Promise.all([
-      build({
-        entryPoints: [fileURLToPath(new URL('../plugin-worker-entry.ts', import.meta.url))],
-        outfile: worker,
-        bundle: true,
-        platform: 'node',
-        format: 'esm',
-      }),
-      build({
-        stdin: {
-          contents:
-            "import {z} from 'zod';export default {kind:'machine-plugin',register(m){m.tool({id:'send',input:z.object({}),output:z.unknown()},ctx=>ctx.lody.sessions.send(ctx.session,{prompt:'hello'}))}}",
-          resolveDir: fileURLToPath(new URL('.', import.meta.url)),
-        },
-        outfile: entry,
-        bundle: true,
-        platform: 'node',
-        format: 'esm',
-      }),
-    ]);
+    const previousDefinition = internalExtensions.get('fixture');
+    onTestFinished(() => {
+      if (previousDefinition) internalExtensions.set('fixture', previousDefinition);
+      else internalExtensions.delete('fixture');
+    });
+    internalExtensions.set('fixture', {
+      manifest: {
+        id: 'fixture',
+        title: 'Fixture',
+        version: '1.0.0',
+        machine: 'internal',
+        permissions: ['sessions.write'],
+      },
+      skills: {},
+      roles: {},
+      machine: defineMachinePlugin((m) =>
+        m.tool({ kind: 'tool', id: 'send', input: z.object({}), output: z.unknown() }, (ctx) =>
+          ctx.lody.sessions.send(ctx.session, { prompt: 'hello' })
+        )
+      ),
+    });
     await writeFile(
       join(root, 'catalog.json'),
       JSON.stringify([
@@ -214,7 +215,7 @@ it('dispatches a shared turn through MCP and the machine worker without lending 
           enabled: true,
           dev: false,
           current: {
-            provenance: { kind: 'local', origin: 'dir' },
+            provenance: { kind: 'builtin' },
             directory,
             machineEntry: entry,
             machineDigest: 'aa'.repeat(32),

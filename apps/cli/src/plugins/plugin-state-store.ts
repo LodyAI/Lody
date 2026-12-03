@@ -2,9 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pluginStorageKey, storedJson } from '@lody/shared/plugins/storage';
-import type { HostToChildFrame } from '@lody/shared/plugins/ipc-protocol';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 import { z } from 'zod';
-type Frame = Omit<Extract<HostToChildFrame, { type: 'event' }>, 'contextId'>;
+type Frame = Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>;
 export class PluginStateStore {
   private connection?: DatabaseSync;
   constructor(private readonly root: string) {}

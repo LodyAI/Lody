@@ -1,22 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { Cause, Context, Deferred, Effect, Exit, Layer, Scope, Stream } from 'effect';
-import { ChildProcessSpawner } from 'effect/process';
-import { NodeProcess, ProcessReleaseFailed } from '@lody/shared/node/process';
-import { z } from 'zod';
+import { makeInternalMachineRuntime } from '../internal-machine-runtime';
+import { Context, Effect, Layer } from 'effect';
 import type { DispatchMachineHostCall, MachineHostOrigin } from '../machine-host-port';
-import {
-  pluginIpcErrorSchema,
-  childToHostSchema,
-  type HostToChildFrame,
-} from '@lody/shared/plugins/ipc-protocol';
-import { lostInvocationCode } from '../pure/call-policy';
-import { makePluginInvocations, type InvocationFailure } from './plugin-invocations';
-
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
+import { invocationDeadlineMs, lostInvocationCode } from '../pure/call-policy';
+import type { InvocationFailure } from './plugin-invocations';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 
-type Init = Extract<HostToChildFrame, { type: 'init' }>;
-type Invoke = Omit<Extract<HostToChildFrame, { type: 'invoke' }>, 'type' | 'callId'>;
+type Init = Extract<InternalMachineInput, { type: 'init' }>;
+type Invoke = Omit<Extract<InternalMachineInput, { type: 'invoke' }>, 'type' | 'callId'>;
 export interface PluginLaunchSpec {
   previousVersion?: string;
   installationId?: string;
@@ -35,7 +27,7 @@ interface Status {
   pid?: number;
   clientDigest?: string;
 }
-type HostEvent = Omit<Extract<HostToChildFrame, { type: 'event' }>, 'contextId'>;
+type HostEvent = Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>;
 interface PluginMcpDescriptor {
   name: string;
   description: string;
@@ -66,8 +58,28 @@ interface Api {
   ) => Effect.Effect<unknown, InvocationFailure>;
 }
 export class PluginHost extends Context.Service<PluginHost, Api>()('lody/plugins/PluginHost') {}
+// A retired host keeps its unresolved generation fenced until actual completion or process exit.
+const retiringGenerations = new Map<string, Promise<void>>();
+const releaseKey = (spec: PluginLaunchSpec) =>
+  JSON.stringify([spec.workspaceId, spec.machineId, spec.pluginId, spec.dataDir]);
+const awaitRelease = async (release: Promise<void>) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      release,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(new Error('Internal extension shutdown incomplete; generation remains fenced')),
+          2000
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
 export const makePluginHostLayer = (
-  worker = fileURLToPath(new URL('./plugin-worker.js', import.meta.url)),
   dispatch?: DispatchMachineHostCall,
   store?: import('../plugin-state-store').PluginStateStore,
   readmit?: (frame: HostEvent) => Promise<boolean>
@@ -75,577 +87,330 @@ export const makePluginHostLayer = (
   Layer.effect(
     PluginHost,
     Effect.gen(function* () {
-      const node = yield* NodeProcess,
-        spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const owner = yield* Effect.scope;
-      type Child = Effect.Success<ReturnType<typeof node.spawnIpcChild>>;
-      type Generation = {
-        scope: Scope.Closeable;
-        child?: Child;
-        spec: PluginLaunchSpec;
-        status: Status;
-        readyForReads?: boolean;
-        faulted: boolean;
-        calls: ReturnType<typeof makePluginInvocations>;
-        lease?: ProcessReleaseFailed;
-        running?: boolean;
-        subscribed?: Set<string>;
-        resume?: string[];
-        draining?: boolean;
-        origins: Map<string, { origin: MachineHostOrigin; controller: AbortController }>;
-        registrations?: string[];
-        tools?: PluginMcpDescriptor[];
-        buffered: { frame: HostEvent; admit?: () => Promise<boolean> }[];
-        eventTail?: Deferred.Deferred<void>;
-        eventReply?: { contextId: string; reply: Deferred.Deferred<void, Error> };
-      };
-      const active = new Map<string, Generation>(),
-        history = new Map<string, readonly string[]>(),
-        invalidations = new Map<string, number>(),
-        tails = new Map<string, Deferred.Deferred<void>>();
+      const active = new Map<
+        string,
+        {
+          spec: PluginLaunchSpec;
+          instance: number;
+          runtime: ReturnType<typeof makeInternalMachineRuntime>;
+          life: AbortController;
+          tasks: Set<Promise<unknown>>;
+          origins: Map<string, MachineHostOrigin>;
+          invalidations: number;
+          events: Promise<void>;
+          faulted: boolean;
+          release?: Promise<void>;
+        }
+      >();
       let generation = 0;
-      const serialize = <A, E>(id: string, op: Effect.Effect<A, E>) =>
-        Effect.uninterruptible(
-          Effect.gen(function* () {
-            const next = yield* Deferred.make<void>();
-            const prev = tails.get(id);
-            tails.set(id, next);
-            return yield* Effect.gen(function* () {
-              if (prev) yield* Deferred.await(prev);
-              return yield* op;
-            }).pipe(
-              Effect.ensuring(
-                Effect.gen(function* () {
-                  if (tails.get(id) === next) tails.delete(id);
-                  yield* Deferred.succeed(next, undefined);
-                })
-              )
-            );
-          })
-        );
-      const stop = Effect.fnUntraced(function* (id: string, remove = false) {
+      const io = <A>(f: () => Promise<A>) => Effect.tryPromise({ try: f, catch: (e) => e });
+      const stop = async (id: string, uninstall = false) => {
         const g = active.get(id);
         if (!g) return;
-        if (g.lease) {
-          yield* g.lease.retryTermination();
-        } else {
-          const child = g.child;
-          const disconnected = g.faulted;
-          g.faulted = true;
-          for (const o of g.origins.values()) o.controller.abort();
-          g.origins.clear();
-          yield* g.calls.close();
-          if (child) {
-            const uninstallContextId = remove ? randomUUID() : undefined;
-            if (uninstallContextId)
-              g.origins.set(uninstallContextId, {
-                origin: { type: 'uninstall' },
-                controller: new AbortController(),
-              });
-            yield* child
-              .send({ type: 'shutdown', graceMs: 2000, uninstallContextId })
-              .pipe(
-                Effect.andThen(child.exit),
-                Effect.timeoutOption(remove ? 10000 : 2000),
-                Effect.ignore
-              );
-            const logs = yield* child.ringBuffer;
-            history.set(id, disconnected ? [...logs, 'Plugin worker disconnected'] : logs);
-          }
-          const result = yield* Effect.exit(Scope.close(g.scope, Exit.void));
-          if (Exit.isFailure(result)) {
-            const failure = Cause.squash(result.cause);
-            if (failure instanceof ProcessReleaseFailed) g.lease = failure;
-            return yield* Effect.fail(failure);
-          }
+        g.faulted = true;
+        g.life.abort();
+        g.runtime.abort();
+        g.origins.clear();
+        if (!g.release) {
+          const key = releaseKey(g.spec);
+          const release = (async () => {
+            await Promise.allSettled([...g.tasks]);
+            const contextId = randomUUID();
+            if (uninstall) g.origins.set(contextId, { type: 'uninstall' });
+            try {
+              await g.runtime.close(uninstall ? contextId : undefined);
+            } finally {
+              g.origins.clear();
+            }
+            if (active.get(id) === g) active.delete(id);
+          })();
+          g.release = release;
+          retiringGenerations.set(key, release);
+          void release.then(
+            () => {
+              if (retiringGenerations.get(key) === release) retiringGenerations.delete(key);
+            },
+            () => {
+              // A failed cleanup remains fenced; a later explicit stop retries it.
+              g.release = undefined;
+            }
+          );
         }
-        active.delete(id);
-      });
+        await awaitRelease(g.release);
+      };
       yield* Effect.addFinalizer(() =>
-        Effect.forEach([...active.keys()], (id) => stop(id).pipe(Effect.orDie), {
-          concurrency: 'unbounded',
-          discard: true,
-        })
+        io(async () => {
+          const results = await Promise.allSettled([...active.keys()].map((id) => stop(id)));
+          const failures = results.flatMap((result) =>
+            result.status === 'rejected' ? [result.reason] : []
+          );
+          if (failures.length)
+            throw new AggregateError(failures, 'Internal extension shutdown incomplete');
+        }).pipe(Effect.orDie)
       );
-      const admissions = new Map<string, () => Promise<boolean>>();
-      const deliverEvent = Effect.fnUntraced(function* (
-        g: Generation,
-        frame: HostEvent,
-        admit?: () => Promise<boolean>
-      ) {
-        const contextId = randomUUID();
-        const previous = g.eventTail;
-        const done = yield* Deferred.make<void>();
-        g.eventTail = done;
-        yield* Effect.uninterruptible(
-          Effect.gen(function* () {
-            if (previous) yield* Deferred.await(previous);
-            const child = g.child;
-            if (!child || g.faulted) return;
+      const locks = new Map<string, Promise<unknown>>();
+      const serialize = <A>(id: string, f: () => Promise<A>) =>
+        io(async () => {
+          const previous = locks.get(id);
+          const next = Promise.resolve(previous)
+            .catch(() => {})
+            .then(f);
+          locks.set(id, next);
+          try {
+            return await next;
+          } finally {
+            if (locks.get(id) === next) locks.delete(id);
+          }
+        });
+      const tracked = async <A>(
+        g: NonNullable<ReturnType<typeof active.get>>,
+        work: Promise<A>
+      ) => {
+        g.tasks.add(work);
+        try {
+          return await work;
+        } finally {
+          g.tasks.delete(work);
+        }
+      };
+      const deliver = async (id: string, frame: HostEvent, admit?: () => Promise<boolean>) => {
+        const g = active.get(id);
+        if (!g || g.faulted || !g.runtime.subscriptions.includes(frame.eventType)) return;
+        const next = g.events
+          .catch(() => {})
+          .then(async () => {
             if (
-              admit &&
-              !(yield* Effect.tryPromise(admit).pipe(
-                Effect.timeout(3000),
-                Effect.orElseSucceed(() => false)
-              ))
+              g.life.signal.aborted ||
+              (admit && !(await admit())) ||
+              (readmit && !(await readmit(frame)))
             )
               return;
-            if (g.faulted) return;
-            const reply = yield* Deferred.make<void, Error>();
-            g.origins.set(contextId, {
-              origin: { type: 'event', frame },
-              controller: new AbortController(),
-            });
-            g.eventReply = { contextId, reply };
-            yield* child
-              .send({ ...frame, contextId })
-              .pipe(Effect.andThen(Deferred.await(reply)), Effect.timeout(30000));
-          }).pipe(
-            Effect.ensuring(
-              Effect.gen(function* () {
-                g.origins.get(contextId)?.controller.abort();
-                g.origins.delete(contextId);
-                g.eventReply = undefined;
-                if (g.eventTail === done) g.eventTail = undefined;
-                yield* Deferred.succeed(done, undefined);
-              })
+            const contextId = randomUUID();
+            g.origins.set(contextId, { type: 'event', frame });
+            try {
+              await g.runtime.event(
+                contextId,
+                { ...frame, contextId },
+                AbortSignal.any([g.life.signal, AbortSignal.timeout(30000)])
+              );
+            } finally {
+              g.origins.delete(contextId);
+            }
+          });
+        g.events = next;
+        await tracked(g, next);
+      };
+      const drains = new Map<string, Promise<void>>();
+      const drainRaw = async (id: string) => {
+        const g = active.get(id);
+        if (!g) return;
+        for (;;) {
+          const row = store?.next(id, g.runtime.resumeEvents);
+          if (!row || g.life.signal.aborted) return;
+          try {
+            await deliver(id, row.frame);
+          } catch (error) {
+            if (
+              !(error instanceof Error) ||
+              !['forbidden', 'not_found'].includes(String(Reflect.get(error, 'code')))
             )
-          )
-        );
-      });
-      const launch = Effect.fnUntraced(function* (spec: PluginLaunchSpec) {
-        const id = spec.pluginId,
-          old = active.get(id);
-        if (
-          old &&
-          !old.faulted &&
-          Boolean(old.spec.machineEntry) === Boolean(spec.machineEntry) &&
-          (spec.machineDigest !== undefined || old.spec.machineEntry === spec.machineEntry) &&
-          JSON.stringify(old.spec.manifest) === JSON.stringify(spec.manifest) &&
-          old.spec.machineDigest === spec.machineDigest &&
-          JSON.stringify(old.spec.config) === JSON.stringify(spec.config) &&
-          old.spec.workspaceId === spec.workspaceId &&
-          old.spec.machineId === spec.machineId &&
-          old.spec.dataDir === spec.dataDir
-        ) {
-          old.spec = spec;
-          old.status = { ...old.status, clientDigest: spec.clientDigest };
-          return old.status;
+              throw error;
+          }
+          store?.ack(id, row.frame.eventType, row.seq);
         }
-        const previousVersion = old?.spec.manifest?.version ?? spec.previousVersion;
-        yield* stop(id);
-        const g: Generation = {
-          spec,
-          scope: yield* Scope.make(),
-          status: { clientDigest: spec.clientDigest },
-          calls: makePluginInvocations(),
-          faulted: false,
-          origins: new Map(),
-          buffered: [],
-        };
-        active.set(id, g);
-        if (!spec.machineEntry) return g.status;
-        const child = yield* Scope.provide(
-          node.spawnIpcChild({
-            command: process.execPath,
-            args: [
-              '--max-old-space-size=256',
-              worker,
-              spec.machineEntry,
+      };
+      const drain = async (id: string) => {
+        const next = (drains.get(id) ?? Promise.resolve()).catch(() => {}).then(() => drainRaw(id));
+        drains.set(id, next);
+        try {
+          await next;
+        } finally {
+          if (drains.get(id) === next) drains.delete(id);
+        }
+      };
+      return PluginHost.of({
+        reload: (spec) =>
+          serialize(spec.pluginId, async () => {
+            const id = spec.pluginId,
+              old = active.get(id);
+            if (old && !old.faulted && JSON.stringify(old.spec) === JSON.stringify(spec))
+              return { instanceId: old.instance };
+            await stop(id);
+            const retiring = retiringGenerations.get(releaseKey(spec));
+            if (retiring) await awaitRelease(retiring);
+            const instance = ++generation,
+              life = new AbortController(),
+              origins = new Map<string, MachineHostOrigin>();
+            const runtime = makeInternalMachineRuntime(
+              id,
               spec.workspaceId,
               spec.machineId,
-            ],
-            options: {
-              cwd: spec.dataDir,
-              env: {
-                ...Object.fromEntries(
-                  ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].flatMap((key) =>
-                    process.env[key] === undefined ? [] : [[key, process.env[key]]]
-                  )
-                ),
-                ELECTRON_RUN_AS_NODE: '1',
-                MALLOC_ARENA_MAX: '2',
-                SystemRoot: process.env.SystemRoot,
-              },
-            },
-          }),
-          g.scope
-        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        g.child = child;
-        g.status = { ...g.status, pid: child.pid, instanceId: ++generation };
-        const startupId = randomUUID();
-        let serviceId: string | undefined;
-        const ready = yield* Deferred.make<void, Error>(),
-          started = yield* Deferred.make<void, Error>();
-        let phase: 'init' | 'ready' | 'running' = 'init';
-        const ended = Effect.gen(function* () {
-          g.faulted = true;
-          for (const o of g.origins.values()) o.controller.abort();
-          g.origins.clear();
-          const err = new Error('Plugin worker disconnected');
-          yield* Deferred.fail(ready, err);
-          yield* Deferred.fail(started, err);
-          yield* g.calls.close();
-          if (g.eventReply) yield* Deferred.fail(g.eventReply.reply, err);
-        });
-        const listen = Stream.runForEach(child.messages, (raw) =>
-          Effect.gen(function* () {
-            const parsed = childToHostSchema.safeParse(raw);
-            if (!parsed.success) return yield* Effect.fail(new Error('Invalid plugin IPC'));
-            const f = parsed.data;
-            if (f.type === 'ready' && phase === 'init') {
-              phase = 'ready';
-              g.tools = f.handlers.flatMap((h) =>
-                h.kind === 'tool' && h.tool
-                  ? [{ name: `plugin__${id}__${h.descriptorId}`, ...h.tool }]
-                  : []
-              );
-              g.registrations = [
-                ...f.handlers.map((h) => `${h.kind}: ${h.descriptorId}`),
-                ...f.subscribedEvents.map((e) => `event: ${e}`),
-              ];
-              g.subscribed = new Set(f.subscribedEvents);
-              g.resume = f.resumeEvents.filter((t) => g.subscribed!.has(t));
-              for (const t of g.resume) store?.subscribe(id, t);
-              g.readyForReads = true;
-              if (f.hasService) serviceId = randomUUID();
-              g.origins.set(startupId, {
-                origin: { type: 'start' },
-                controller: new AbortController(),
-              });
-              yield* Deferred.succeed(ready, undefined);
-            } else if (f.type === 'result' && phase === 'ready' && f.callId === startupId) {
-              if (!f.ok) return yield* Effect.fail(new Error('Plugin startup failed'));
-              g.origins.get(startupId)?.controller.abort();
-              g.origins.delete(startupId);
-              phase = 'running';
-
-              yield* Deferred.succeed(started, undefined);
-            } else if (f.type === 'result' && g.eventReply?.contextId === f.callId) {
-              g.origins.get(g.eventReply.contextId)?.controller.abort();
-              g.origins.delete(g.eventReply.contextId);
-              if (f.ok) yield* Deferred.succeed(g.eventReply.reply, undefined);
-              else yield* Deferred.fail(g.eventReply.reply, new Error('Plugin event failed'));
-            } else if (f.type === 'result' && (phase === 'running' || phase === 'ready')) {
-              const origin = g.origins.get(f.callId);
-              if (origin?.origin.type === 'invoke') {
-                origin.controller.abort();
-                g.origins.delete(f.callId);
-              }
-              yield* g.calls.settle(f.callId, f);
-            } else if (f.type === 'host_call') {
-              const authority = g.origins.get(f.contextId);
-              const instanceId = g.status.instanceId;
-              const descriptor = f.payload.descriptorId;
-              const gated =
-                f.op === 'lody.execute'
-                  ? descriptor === 'sessionRespondInteraction'
-                    ? 'sessions.approve'
-                    : [
-                          'sessionCreate',
-                          'sessionSend',
-                          'sessionStop',
-                          'sessionArchive',
-                          'sessionRestore',
-                          'sessionFork',
-                        ].includes(descriptor ?? '')
-                      ? 'sessions.write'
-                      : undefined
-                  : undefined;
-              if (
-                !authority ||
-                (gated &&
-                  (!spec.manifest?.permissions?.includes(gated) ||
-                    (authority.origin.type !== 'invoke' &&
-                      !spec.manifest?.permissions?.includes('workflow.autonomous')))) ||
-                !dispatch ||
-                !instanceId ||
-                (g.faulted &&
-                  !(authority.origin.type === 'uninstall' && f.op.startsWith('storage.'))) ||
-                (f.op === 'lody.unstable.readSnapshot' &&
-                  !spec.manifest?.permissions?.includes('unstable.rawState'))
-              ) {
-                yield* child.send({
-                  type: 'host_result',
-                  hostCallId: f.hostCallId,
-                  ok: false,
-                  error: { code: 'forbidden', message: 'Host call has no active authority' },
-                });
-                return;
-              }
-              const call = {
-                pluginId: id,
-                workspaceId: spec.workspaceId,
-                machineId: spec.machineId,
-                instanceId,
-                origin: authority.origin,
-                op: f.op,
-                payload: f.payload,
-              };
-              yield* Effect.forkIn(
-                Effect.tryPromise({
-                  try: async (signal) =>
-                    z
-                      .json()
-                      .parse(
-                        (await dispatch(
-                          call,
-                          AbortSignal.any([signal, authority.controller.signal])
-                        )) ?? null
-                      ),
-                  catch: (e) => {
-                    const parsed = pluginIpcErrorSchema.safeParse(
-                      e instanceof Error ? { message: e.message, code: Reflect.get(e, 'code') } : e
-                    );
-                    return parsed.success
-                      ? parsed.data
-                      : { code: 'handler_error' as const, message: 'Host call failed' };
-                  },
-                }).pipe(
-                  Effect.matchEffect({
-                    onSuccess: (data) =>
-                      child.send({ type: 'host_result', hostCallId: f.hostCallId, ok: true, data }),
-                    onFailure: (error) =>
-                      child.send({
-                        type: 'host_result',
-                        hostCallId: f.hostCallId,
-                        ok: false,
-                        error,
-                      }),
-                  })
-                ),
-                g.scope
-              );
-            } else if (f.type === 'invalidate')
-              invalidations.set(id, (invalidations.get(id) ?? 0) + 1);
-            else return yield* Effect.fail(new Error('Unexpected plugin IPC'));
-          })
-        ).pipe(Effect.ensuring(ended));
-        yield* Effect.forkIn(
-          listen.pipe(
-            Effect.ensuring(
-              Effect.forkIn(
-                serialize(
-                  id,
-                  Effect.suspend(() => (active.get(id) === g && !g.lease ? stop(id) : Effect.void))
-                ),
-                owner
-              )
-            )
-          ),
-          g.scope
-        );
-        yield* child
-          .send({
-            type: 'init',
-            pluginId: id,
-            instanceId: g.status.instanceId,
-            dataDir: spec.dataDir,
-            config: spec.config,
-            permissions: spec.manifest?.permissions ?? [],
-          })
-          .pipe(Effect.andThen(Deferred.await(ready)), Effect.timeout(10000));
-        yield* child
-          .send({
-            type: 'start',
-            contextId: startupId,
-
-            ...(previousVersion && spec.manifest && previousVersion !== spec.manifest.version
-              ? {
-                  upgrade: {
-                    fromVersion: previousVersion,
-                    toVersion: spec.manifest.version,
-                  },
-                }
-              : {}),
-          })
-          .pipe(Effect.andThen(Deferred.await(started)), Effect.timeout(30000));
-        yield* drain(g);
-        while (g.buffered.length) {
-          const frame = g.buffered.shift();
-          if (frame) yield* deliverEvent(g, frame.frame, frame.admit);
-        }
-        if (serviceId) {
-          g.origins.set(serviceId, {
-            origin: { type: 'service' },
-            controller: new AbortController(),
-          });
-          yield* child.send({ type: 'service', contextId: serviceId });
-        }
-        g.running = true;
-        return g.status;
-      });
-      const trailing = new Map<
-        string,
-        { spec: PluginLaunchSpec; result: Deferred.Deferred<Status, unknown> }
-      >();
-      const reload = Effect.fnUntraced(function* (spec: PluginLaunchSpec) {
-        const id = spec.pluginId;
-        const pending = trailing.get(id);
-        if (pending) {
-          pending.spec = spec;
-          return yield* Deferred.await(pending.result);
-        }
-        const slot = { spec, result: yield* Deferred.make<Status, unknown>() };
-        trailing.set(id, slot);
-        return yield* serialize(
-          id,
-          Effect.gen(function* () {
-            if (trailing.get(id) === slot) trailing.delete(id);
-            const result = yield* Effect.exit(
-              launch(slot.spec).pipe(
-                Effect.onError(() =>
-                  active.get(id)?.spec === slot.spec && !active.get(id)?.lease
-                    ? stop(id).pipe(Effect.orDie)
-                    : Effect.void
+              spec.config,
+              spec.dataDir,
+              async (contextId, op, payload, signal) => {
+                const origin = origins.get(contextId);
+                const permission =
+                  op === 'lody.execute'
+                    ? payload.descriptorId === 'sessionRespondInteraction'
+                      ? 'sessions.approve'
+                      : [
+                            'sessionCreate',
+                            'sessionSend',
+                            'sessionStop',
+                            'sessionArchive',
+                            'sessionRestore',
+                            'sessionFork',
+                          ].includes(payload.descriptorId ?? '')
+                        ? 'sessions.write'
+                        : undefined
+                    : undefined;
+                if (
+                  !origin ||
+                  !dispatch ||
+                  (life.signal.aborted &&
+                    !(origin.type === 'uninstall' && op.startsWith('storage.'))) ||
+                  (permission &&
+                    (!spec.manifest?.permissions?.includes(permission) ||
+                      (origin.type !== 'invoke' &&
+                        !spec.manifest?.permissions?.includes('workflow.autonomous')))) ||
+                  (op === 'lody.unstable.readSnapshot' &&
+                    !spec.manifest?.permissions?.includes('unstable.rawState'))
                 )
-              )
-            );
-            yield* Deferred.done(slot.result, result);
-            return Exit.isSuccess(result) ? result.value : yield* Effect.failCause(result.cause);
-          })
-        );
-      });
-      const drain = Effect.fnUntraced(function* (g: Generation) {
-        if (!store || !g.resume?.length || g.draining) return;
-        g.draining = true;
-        try {
-          while (!g.faulted) {
-            const next = store.next(g.spec.pluginId, g.resume);
-            if (!next) return;
-            const check =
-              admissions.get(next.frame.eventId) ??
-              (() => readmit?.(next.frame) ?? Promise.resolve(false));
-            if (!(yield* Effect.tryPromise(check))) {
-              // Re-admission rejected the frame against current state, so no later retry can
-              // accept it. Advancing the cursor keeps every later event deliverable.
-              store.ack(g.spec.pluginId, next.frame.eventType, next.seq);
-              continue;
-            }
-            yield* deliverEvent(g, next.frame, async () => {
-              if (!(await check())) throw Error('Event admission lost');
-              return true;
-            });
-            store.ack(g.spec.pluginId, next.frame.eventType, next.seq);
-          }
-        } finally {
-          g.draining = false;
-        }
-      });
-      const event = (id: string, frame: HostEvent, admit?: () => Promise<boolean>) =>
-        Effect.suspend(() => {
-          const g = active.get(id);
-          if (!g || g.faulted || !g.subscribed?.has(frame.eventType)) return Effect.void;
-          if (g.resume?.includes(frame.eventType)) return g.running ? drain(g) : Effect.void;
-          if (!g.running) {
-            g.buffered.push({ frame, admit });
-            return Effect.void;
-          }
-          return deliverEvent(g, frame, admit);
-        });
-      return PluginHost.of({
-        reload,
-        event,
-        broadcast: (frame, admit) =>
-          Effect.gen(function* () {
-            if (admit && !(yield* Effect.tryPromise(admit))) return;
-            store?.record(frame);
-            if (admit) {
-              admissions.set(frame.eventId, admit);
-              if (admissions.size > 1024) admissions.delete(admissions.keys().next().value!);
-            }
-            return yield* Effect.forEach(
-              [...active.keys()],
-              (id) => event(id, frame, admit).pipe(Effect.exit),
-              {
-                concurrency: 'unbounded',
+                  throw Object.assign(Error('Host call has no active authority'), {
+                    code: 'forbidden',
+                  });
+                signal.throwIfAborted();
+                return dispatch(
+                  {
+                    pluginId: id,
+                    workspaceId: spec.workspaceId,
+                    machineId: spec.machineId,
+                    instanceId: instance,
+                    origin,
+                    op,
+                    payload,
+                  },
+                  signal
+                );
+              },
+              () => {
+                const g = active.get(id);
+                if (g) g.invalidations++;
               }
-            ).pipe(
-              Effect.flatMap((exits) => {
-                const failed = exits.find(Exit.isFailure);
-                return failed ? Effect.failCause(failed.cause) : Effect.void;
+            );
+            const g = {
+              spec,
+              instance,
+              runtime,
+              life,
+              origins,
+              tasks: new Set<Promise<unknown>>(),
+              invalidations: 0,
+              events: Promise.resolve(),
+              faulted: false,
+            };
+            active.set(id, g);
+            const contextId = randomUUID();
+            origins.set(contextId, { type: 'start' });
+            try {
+              await tracked(g, runtime.start(contextId, spec.previousVersion));
+            } catch (e) {
+              g.faulted = true;
+              await stop(id);
+              throw e;
+            } finally {
+              origins.delete(contextId);
+            }
+            life.signal.throwIfAborted();
+            for (const type of runtime.resumeEvents) store?.subscribe(id, type);
+            if (runtime.service) {
+              const serviceId = randomUUID();
+              origins.set(serviceId, { type: 'service' });
+              void tracked(g, runtime.service(serviceId))
+                .catch(() => {
+                  g.faulted = true;
+                  life.abort();
+                })
+                .finally(() => origins.delete(serviceId));
+            }
+            await drain(id);
+            return { instanceId: instance };
+          }),
+        remove: (id) => io(() => stop(id, true)),
+        disable: (id) =>
+          io(async () => {
+            await stop(id);
+            store?.unsubscribe(id);
+          }),
+        event: (id, frame) => io(() => deliver(id, frame)),
+        broadcast: (frame, admit) =>
+          io(async () => {
+            if (admit && !(await admit())) return;
+            store?.record(frame);
+            const results = await Promise.allSettled(
+              [...active.keys()].map(async (id) => {
+                const g = active.get(id)!;
+                if (store && g.runtime.resumeEvents.includes(frame.eventType)) await drain(id);
+                else await deliver(id, frame, admit);
               })
             );
-          }),
-        remove: (id) => serialize(id, stop(id, true)),
-        disable: (id) =>
-          Effect.suspend(() => {
-            trailing.delete(id);
-            return serialize(
-              id,
-              stop(id).pipe(Effect.andThen(Effect.sync(() => store?.unsubscribe(id))))
-            );
+            const failed = results.find((r) => r.status === 'rejected');
+            if (failed?.status === 'rejected') throw failed.reason;
           }),
         inspect: (id) => {
           const g = active.get(id);
           return {
-            invalidations: invalidations.get(id) ?? 0,
-            lifecycle:
-              !g || g.faulted
-                ? 'Faulted'
-                : g.readyForReads || !g.spec.machineEntry
-                  ? 'Running'
-                  : 'Starting',
+            lifecycle: !g || g.faulted ? 'Faulted' : 'Running',
+            instanceId: g && !g.faulted ? g.instance : undefined,
             installationId: g?.spec.installationId,
             machineDigest: g?.spec.machineDigest,
-            instanceId: g && !g.faulted && !g.lease ? g.status.instanceId : undefined,
-            pid: g?.status.pid,
-            registrations: g?.registrations ?? [],
+            invalidations: g?.invalidations ?? 0,
+            registrations: g?.runtime.registrations ?? [],
           };
         },
         tools: (id) => {
           const g = active.get(id);
-          return !g?.running || g.faulted || g.lease ? [] : (g.tools ?? []);
+          return g && !g.faulted ? g.runtime.tools : [];
         },
-        logs: (id) => active.get(id)?.child?.ringBuffer ?? Effect.succeed(history.get(id) ?? []),
+        logs: () => Effect.succeed([]),
         invoke: (id, frame, execute, onDispatch) =>
-          Effect.suspend(() => {
-            const g = active.get(id),
-              child = g?.child;
-            if (
-              !g ||
-              !child ||
-              (!g.running && !(g.readyForReads && frame.kind === 'query')) ||
-              g.faulted
-            )
-              return Effect.fail({ code: 'plugin_faulted', message: 'Plugin unavailable' });
-            let dispatched: string | undefined;
-            return g.calls
-              .invoke(
-                frame.kind,
-                (callId) => {
-                  dispatched = callId;
-                  onDispatch?.(callId);
-                  const invocation = { type: 'invoke' as const, callId, ...frame };
-                  g.origins.set(callId, {
-                    origin: { type: 'invoke', frame: invocation, execute },
-                    controller: new AbortController(),
-                  });
-                  return child.send(invocation).pipe(
-                    Effect.mapError(() => ({
-                      code: lostInvocationCode(frame.kind, 'exit'),
-                      message: 'Plugin disconnected',
-                    }))
-                  );
-                },
-                (callId) =>
-                  child
-                    .send({ type: 'cancel', callId })
-                    .pipe(Effect.timeoutOption(100), Effect.ignore)
-              )
-              .pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    if (dispatched) {
-                      g.origins.get(dispatched)?.controller.abort();
-                      g.origins.delete(dispatched);
-                    }
-                  })
-                )
-              );
-          }),
+          Effect.tryPromise({
+            try: async (signal) => {
+              const g = active.get(id);
+              if (!g || g.faulted) throw Error('Extension unavailable');
+              const callId = randomUUID(),
+                invocation = { ...frame, type: 'invoke' as const, callId };
+              onDispatch?.(callId);
+              g.origins.set(callId, { type: 'invoke', frame: invocation, execute });
+              try {
+                return await tracked(
+                  g,
+                  g.runtime.invoke(
+                    callId,
+                    invocation,
+                    AbortSignal.any([
+                      signal,
+                      g.life.signal,
+                      AbortSignal.timeout(frame.kind === 'tool' ? 600000 : 30000),
+                    ])
+                  )
+                );
+              } finally {
+                g.origins.delete(callId);
+              }
+            },
+            catch: () => ({
+              code: lostInvocationCode(frame.kind, 'exit'),
+              message: 'Internal extension invocation failed',
+            }),
+          }).pipe(
+            Effect.timeout(invocationDeadlineMs(frame.kind)),
+            Effect.mapError(() => ({
+              code: lostInvocationCode(frame.kind, 'timeout'),
+              message: 'Internal extension invocation failed or timed out',
+            }))
+          ),
       });
     })
   );
-
 export const pluginHostLayer = makePluginHostLayer();

@@ -443,8 +443,8 @@ export async function verifyExtensibilityAndRawSnapshots(
 
   const pluginsRead = useLodyQuery(workspace, lodyQueries.plugins);
   if (pluginsRead.status === 'ready') {
-    const isDevLinked: boolean | undefined = pluginsRead.data.items[0]?.devMode;
-    void isDevLinked;
+    const enabled: boolean | undefined = pluginsRead.data.items[0]?.enabled;
+    void enabled;
   }
 
   const incrementalSessions = useLodyQuery(workspace, lodyQueries.sessions, {

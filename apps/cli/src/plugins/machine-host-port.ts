@@ -1,14 +1,17 @@
-import type { ChildToHostFrame, HostToChildFrame } from '@lody/shared/plugins/ipc-protocol';
-type Request = Extract<ChildToHostFrame, { type: 'host_call' }>;
+import type {
+  InternalMachineHostCall,
+  InternalMachineInput,
+} from '@lody/shared/plugins/internal-machine-contract';
+type Request = Extract<InternalMachineHostCall, { type: 'host_call' }>;
 export type MachineHostOrigin =
   | { type: 'start' }
   | { type: 'service' }
   | { type: 'uninstall' }
-  | { type: 'event'; frame: Omit<Extract<HostToChildFrame, { type: 'event' }>, 'contextId'> }
+  | { type: 'event'; frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'> }
   | {
       type: 'invoke';
       execute?: DispatchMachineHostCall;
-      frame: Extract<HostToChildFrame, { type: 'invoke' }>;
+      frame: Extract<InternalMachineInput, { type: 'invoke' }>;
     };
 export interface MachineHostCall {
   pluginId: string;

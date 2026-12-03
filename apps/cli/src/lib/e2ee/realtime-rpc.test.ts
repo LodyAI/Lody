@@ -1,16 +1,17 @@
+import { onTestFinished } from 'vitest';
+import { internalExtensions } from '../../plugins/internal';
+import type { MachinePluginRegistry } from '@lody/plugin-sdk/machine';
+import { z } from 'zod';
 import { encryptedPluginDispatch } from '../../plugins/machine-host-port';
 import { dispatchMachineHostCall } from '../../plugins/workflow/daemon-command-executor';
 import { getSessionRoomId, type SessionId } from '@lody/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { build } from 'esbuild';
 import { writeFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { MachineRuntime } from '../machine-runtime';
 import { MessageHandler, type MessageHandlerConfig } from '../message-handler';
 import { Registry, registryLayer } from '../../plugins/workflow/plugin-registry';
 import { makePluginHostLayer } from '../../plugins/workflow/plugin-host';
-import { DevPluginCompiler } from '../../plugins/workflow/dev-plugin-compiler';
 import { platformLayer } from '../../platform/process-options';
 import { Deferred, Effect, Fiber, Layer, ManagedRuntime } from 'effect';
 import { it as effectIt } from '@effect/vitest';
@@ -614,28 +615,71 @@ effectIt.effect(
             ),
         },
       });
-      const worker = join(f.directory, 'worker.mjs');
       const machineEntry = join(f.directory, 'plugin.mjs');
       yield* Effect.promise(async () => {
-        await build({
-          entryPoints: [
-            fileURLToPath(new URL('../../plugins/plugin-worker-entry.ts', import.meta.url)),
-          ],
-          outfile: worker,
-          platform: 'node',
-          format: 'esm',
-          bundle: true,
+        const previousDefinition = internalExtensions.get('sample');
+        onTestFinished(() => {
+          if (previousDefinition) internalExtensions.set('sample', previousDefinition);
+          else internalExtensions.delete('sample');
         });
-        await writeFile(
-          machineEntry,
-          `export default {kind:'machine-plugin', register(m){const schema={safeParse:data=>({success:true,data})};m.mutation({id:'probe',scope:'machine',input:schema,output:schema},async ctx=>{try{await ctx.lody.sessions.create(ctx.machine,{requestId:'must-not-exist',prompt:'forbidden'});return 'unexpected'}catch(e){return e.code}});m.query({id:'read',scope:'session',input:schema,output:schema},async ctx=>{let denied=false;try{await ctx.lody.unstable.readSnapshot({kind:"session-meta",session:{...ctx.target,sessionId:"another"}})}catch{denied=true}if(!denied)throw Error("cross-session access");return (await ctx.lody.unstable.readSnapshot({kind:"session-meta",session:ctx.target})).doc.id})}}`
-        );
+        internalExtensions.set('sample', {
+          manifest: {
+            id: 'sample',
+            title: 'Sample',
+            version: '1.0.0',
+            machine: 'internal',
+            permissions: ['unstable.rawState'],
+          },
+          skills: {},
+          roles: {},
+          machine: {
+            kind: 'machine-plugin',
+            register(m: MachinePluginRegistry) {
+              const schema = z.json();
+              m.mutation(
+                { id: 'probe', scope: 'machine', input: schema, output: schema },
+                async (ctx) => {
+                  try {
+                    await ctx.lody.sessions.create(ctx.machine, {
+                      requestId: 'must-not-exist',
+                      prompt: 'forbidden',
+                    });
+                    return 'unexpected';
+                  } catch (e) {
+                    return e.code;
+                  }
+                }
+              );
+              m.query(
+                { id: 'read', scope: 'session', input: schema, output: schema },
+                async (ctx) => {
+                  let denied = false;
+                  try {
+                    await ctx.lody.unstable.readSnapshot({
+                      kind: 'session-meta',
+                      session: { ...ctx.target, sessionId: 'another' },
+                    });
+                  } catch {
+                    denied = true;
+                  }
+                  if (!denied) throw Error('cross-session access');
+                  return (
+                    await ctx.lody.unstable.readSnapshot({
+                      kind: 'session-meta',
+                      session: ctx.target,
+                    })
+                  ).doc.id;
+                }
+              );
+            },
+          },
+        });
         await writeFile(
           join(f.directory, 'catalog.json'),
           JSON.stringify([
             {
               current: {
-                provenance: { kind: 'local', origin: 'dir' },
+                provenance: { kind: 'builtin' },
                 directory: f.directory,
                 machineEntry,
                 manifest: {
@@ -656,12 +700,7 @@ effectIt.effect(
       });
       const runtime = ManagedRuntime.make(
         registryLayer(f.directory, f.workspaceId, f.machineId, () => {}).pipe(
-          Layer.provide(
-            Layer.merge(
-              makePluginHostLayer(worker, encryptedPluginDispatch(dispatchMachineHostCall)),
-              DevPluginCompiler.layer
-            )
-          ),
+          Layer.provide(makePluginHostLayer(encryptedPluginDispatch(dispatchMachineHostCall))),
           Layer.provide(platformLayer({}))
         )
       );

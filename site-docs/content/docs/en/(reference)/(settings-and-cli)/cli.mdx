@@ -897,30 +897,16 @@ lody machine list --workspace my-team --online-only
 lody agent-config refresh-capabilities codex --workspace my-team
 ```
 
-## Local plugin development
+## Internal extensions
 
-Create a new directory using the `ui`, `sound`, `renderer`, or `workflow` template. `doctor` checks the manifest and declared files without activating the plugin. Link development source only from an interactive owner terminal; the local daemon watches the linked directory until you disable the plugin.
-
-```sh
-lody plugin create demo --template workflow
-lody plugin doctor ./demo
-lody plugin link --dev ./demo
-lody plugin logs demo
-lody plugin reload demo
-lody plugin disable demo
-```
-
-`lody plugin remove demo` keeps the data directory, stored values, and event cursors for reinstallation. Add `--purge-data` to delete them after the plugin processes stop. This does not delete other plugins’ data or the shared event log.
-
-`lody plugin pack ./demo` writes `demo.tgz`, an npm-compatible tarball containing the declared plugin files and their SHA-256 integrity manifest. An optional `.lodypkg` suffix denotes the same gzip-compressed tar format. From an interactive owner terminal, run `lody plugin install ./demo.tgz` and confirm the capabilities and SHA-256. Installing another release with the same ID updates it; `lody plugin rollback demo` restores the previous generation without reverting plugin data. `install` also accepts a local source directory. Archive integrity is not a publisher signature.
-
-Run `lody plugin preview ./demo.tgz` to verify and preview the release without the source checkout, or `lody plugin preview ./demo` to preview source. Both open synthetic tool, message and session fixtures. Switch between Desktop, Web and Compact mobile; change the command or fence language to exercise renderer matching. The standalone page runs client code in a sandbox, without activating the plugin or connecting to a workspace. Use `--no-open --output demo.html` to save a new file instead.
-
-To develop against a running encrypted workspace on this machine, pass its ID to `link` and to each subsequent control command:
+Extensions are bundled with Lody; the CLI does not install or compile third-party extension code. Manage the bundled machine extensions from Settings. For diagnostics and lifecycle controls:
 
 ```sh
-lody plugin link --dev ./demo --encrypted-workspace "$WORKSPACE_ID"
-lody plugin logs demo --encrypted-workspace "$WORKSPACE_ID"
+lody plugin logs sorbet-workflow
+lody plugin reload sorbet-workflow
+lody plugin disable sorbet-workflow
 ```
 
-The encrypted workspace does not load plugins from the ordinary local installation. Launch `lody --safe-mode` to start without machine plugins; on Web, open the workspace with `?safeMode=1` to skip plugin code and styles in that tab.
+For a running encrypted workspace, pass `--encrypted-workspace <id>` to select that identity. An unavailable encrypted workspace is an error, not a fallback to the ordinary local workspace. Bundled workflows still require their business authorization; reloading does not issue a workflow grant.
+
+Workflow resource sharing uses awesome-lody recipes rather than executable plugin packages.

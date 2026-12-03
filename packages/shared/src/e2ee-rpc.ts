@@ -64,7 +64,6 @@ const sessionControl = { lane: 'write', scope: 'session', remoteControl: true } 
 export const E2EE_RPC_POLICIES = {
   'plugin/control': machineWrite,
   'plugin/catalog': machineWrite,
-  'plugin/bundle-chunk': machineWrite,
   'plugin/session-create': machineWrite,
   'plugin/query': machineWrite,
   'plugin/mutate': machineWrite,
