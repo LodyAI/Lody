@@ -169,7 +169,7 @@ describe('WorkspaceScreen write recovery', () => {
     });
 
     expect(container.textContent).not.toContain('Workspace name is required');
-    expect(container.textContent).not.toContain('Workspace handle is required');
+    expect(container.textContent).not.toContain('Workspace slug is required');
     expect(findButton(container, 'Create & continue').disabled).toBe(true);
     await act(async () => {
       container
@@ -186,7 +186,7 @@ describe('WorkspaceScreen write recovery', () => {
       container.querySelector('#onboarding-workspace-slug')?.getAttribute('aria-invalid')
     ).toBe('true');
     expect(container.textContent).toContain('Workspace name is required');
-    expect(container.textContent).toContain('Workspace handle is required');
+    expect(container.textContent).toContain('Workspace slug is required');
     expect(findButton(container, 'Create & continue').disabled).toBe(true);
   });
   it('keeps creation blocked when slug verification is slow', async () => {
