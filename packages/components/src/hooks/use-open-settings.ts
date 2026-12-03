@@ -63,9 +63,6 @@ export function useOpenSettings() {
         case 'preferences':
           void router.navigate({ to: '/$workspaceName/settings/preferences', params });
           return;
-        case 'appearance':
-          void router.navigate({ to: '/$workspaceName/settings/appearance', params });
-          return;
         case 'workspace':
           void router.navigate({ to: '/$workspaceName/settings/workspace', params });
           return;

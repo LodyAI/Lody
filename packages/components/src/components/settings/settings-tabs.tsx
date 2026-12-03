@@ -17,7 +17,6 @@ import {
   Info,
   Keyboard,
   Monitor,
-  Palette,
   Plug,
   FileText,
   SlidersHorizontal,
@@ -60,7 +59,6 @@ export const SETTINGS_NAV_SECTIONS: Array<{
 export type SettingsTabId =
   | 'account'
   | 'preferences'
-  | 'appearance'
   | 'keyboard-shortcuts'
   | 'workspace'
   | 'shares'
@@ -82,7 +80,6 @@ export type SettingsTabId =
 export type SettingsPath =
   | '/$workspaceName/settings/account'
   | '/$workspaceName/settings/preferences'
-  | '/$workspaceName/settings/appearance'
   | '/$workspaceName/settings/keyboard-shortcuts'
   | '/$workspaceName/settings/workspace'
   | '/$workspaceName/settings/shares'
@@ -143,15 +140,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: SlidersHorizontal,
     path: '/$workspaceName/settings/preferences',
   },
-  {
-    id: 'appearance',
-    section: 'personal',
-    labelKey: 'settings.tabs.appearance',
-    descriptionKey: 'settings.categories.appearance.description',
-    icon: Palette,
-    parent: 'preferences',
-    path: '/$workspaceName/settings/appearance',
-  },
+
   {
     id: 'keyboard-shortcuts',
     section: 'personal',
@@ -330,7 +319,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/data', 'data'],
     ['/settings/preferences', 'preferences'],
     ['/settings/general', 'preferences'],
-    ['/settings/appearance', 'appearance'],
+    ['/settings/appearance', 'preferences'],
     ['/settings/keyboard-shortcuts', 'keyboard-shortcuts'],
     ['/settings/my-machines', 'machines'],
     ['/settings/workspace', 'workspace'],

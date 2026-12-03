@@ -76,7 +76,7 @@ export interface GitHubSettingsViewProps {
 }
 
 /**
- * Settings > GitHub on desktop. Three questions, each answered by the surface
+ * Settings > Projects > GitHub connection on desktop. Three questions, each answered by the surface
  * that owns it: is the App installed and what can it reach (the App row states
  * it), who does Lody act as (the identity row names the account), and which
  * repositories may it use (one card per owner, each counting its own).

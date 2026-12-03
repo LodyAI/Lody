@@ -1445,7 +1445,7 @@ function ProjectSettingsDesktop({
                       onClick={onOpenGitHubSettings}
                     >
                       <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                     </Button>
                   ) : null
                 }
@@ -1992,10 +1992,7 @@ function ProjectWindow({
                         size="small"
                         onClick={onOpenGitHubSettings}
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>

@@ -2,7 +2,6 @@ import {
   loadWorkspaceSettings,
   loadMemorySetting,
   loadGeneralSettingsComponent,
-  loadAppearanceSettingsComponent,
   loadAccountSettingsComponent,
   loadBillingSettingsComponent,
   loadStatsSettingsComponent,
@@ -65,7 +64,6 @@ import { SettingsAccountEntry } from './settings-account-entry';
 const WorkspaceSettings = lazy(loadWorkspaceSettings);
 const MemorySetting = lazy(loadMemorySetting);
 const GeneralSettingsComponent = lazy(loadGeneralSettingsComponent);
-const AppearanceSettingsComponent = lazy(loadAppearanceSettingsComponent);
 const AccountSettingsComponent = lazy(loadAccountSettingsComponent);
 const BillingSettingsComponent = lazy(loadBillingSettingsComponent);
 const StatsSettingsComponent = lazy(loadStatsSettingsComponent);
@@ -691,8 +689,6 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   switch (tabId) {
     case 'preferences':
       return <GeneralSettingsComponent />;
-    case 'appearance':
-      return <AppearanceSettingsComponent />;
     case 'account':
       return <AccountSettingsComponent surface="account" />;
     case 'workspace':

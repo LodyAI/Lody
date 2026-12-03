@@ -124,7 +124,8 @@ describe('mobile-seat-consequences', () => {
     async (operation) => {
       const change = vi.fn(async () => {});
       const props: AccountSettingsPureProps = {
-        surface: 'workspace',
+        // Removing someone happens on Members; leaving stays in General's danger zone.
+        surface: operation === 'remove' ? 'members' : 'workspace',
         currentUser: { id: 'me', name: 'Me' },
         organization: { id: 'workspace', name: 'Team' },
         role: operation === 'remove' ? 'owner' : 'member',
@@ -253,22 +254,30 @@ describe('mobile-project-settings', () => {
       const onOpenMultiRepoProject = vi.fn();
       flushSync(() => {
         root?.render(
-          <MobileProjectSettings
-            sections={[]}
-            githubSections={[]}
-            isLoading={false}
-            githubProjectsLoading={false}
-            addableMachines={[
-              { machineId: studio, machineName: 'Studio', online: true, sharedWithTeam: false },
-            ]}
-            onAddLocalProject={() => undefined}
-            multiRepoProjects={[
-              { id: 'shop', name: 'Shop', memberCount: 3, boundMachineId: studio, canManage: true },
-              { id: 'docs', name: 'Docs', memberCount: 2, boundMachineId: null, canManage: true },
-            ]}
-            onCreateMultiRepoProject={onCreateMultiRepoProject}
-            onOpenMultiRepoProject={onOpenMultiRepoProject}
-          />
+          <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+            <MobileProjectSettings
+              sections={[]}
+              githubSections={[]}
+              isLoading={false}
+              githubProjectsLoading={false}
+              addableMachines={[
+                { machineId: studio, machineName: 'Studio', online: true, sharedWithTeam: false },
+              ]}
+              onAddLocalProject={() => undefined}
+              multiRepoProjects={[
+                {
+                  id: 'shop',
+                  name: 'Shop',
+                  memberCount: 3,
+                  boundMachineId: studio,
+                  canManage: true,
+                },
+                { id: 'docs', name: 'Docs', memberCount: 2, boundMachineId: null, canManage: true },
+              ]}
+              onCreateMultiRepoProject={onCreateMultiRepoProject}
+              onOpenMultiRepoProject={onOpenMultiRepoProject}
+            />
+          </PlatformContext.Provider>
         );
       });
       const sections = Array.from(container?.querySelectorAll('section') ?? []);

@@ -42,6 +42,12 @@ import { PreviewSelect, type PreviewSelectOption } from './preview-select';
 export type SystemFontLoadState = 'idle' | 'loading' | 'loaded' | 'error';
 
 export interface AppearanceSettingsViewProps {
+  /**
+   * Preferences shows appearance in two places: the everyday choices first
+   * (`basic`: theme, language, size, width) and the type and terminal details
+   * under Advanced (`display`). Omitted, both are drawn.
+   */
+  part?: 'basic' | 'display';
   theme: Theme;
   onThemePreview: (value: Theme) => void;
   onThemeCommit: (value: Theme) => void;
@@ -245,7 +251,10 @@ export function AppearanceSettingsView({
   onTerminalFontSizeChange,
   fontLigaturesEnabled,
   onFontLigaturesEnabledChange,
+  part,
 }: AppearanceSettingsViewProps) {
+  const showBasic = part !== 'display';
+  const showDisplay = part !== 'basic';
   const { t } = useTranslation();
 
   const themeOptions: PreviewSelectOption<Theme>[] = [
@@ -323,102 +332,106 @@ export function AppearanceSettingsView({
 
   return (
     <div className={settingContainerClass}>
-      <CompactSection>
-        <CompactRow label={t('settings.theme.label')}>
-          <div {...stylex.props(styles.picker)}>
-            <PreviewSelect
-              aria-label={t('settings.theme.label')}
-              value={theme}
-              options={themeOptions}
-              onPreview={onThemePreview}
-              onCommit={onThemeCommit}
-              onCancel={onThemeCancel}
-            />
-          </div>
-        </CompactRow>
-        <CompactRow label={t('settings.language.label')}>
-          <div {...stylex.props(styles.picker)}>
-            <LanguageSelector />
-          </div>
-        </CompactRow>
-      </CompactSection>
-
-      <CompactSection title={t('settings.appearance.sections.text', 'Text')}>
-        {isElectron ? (
-          <CompactRow
-            label={t('settings.interfaceFontFamily.label', 'Interface font')}
-            helper={fontLoadStatus}
-          >
-            <SystemFontCombobox
-              value={interfaceFontFamily}
-              options={interfaceFontOptions}
-              onChange={onInterfaceFontFamilyChange}
-              onOpen={onSystemFontMenuOpen}
-              aria-label={t('settings.interfaceFontFamily.label', 'Interface font')}
-              searchPlaceholder={t(
-                'settings.terminal.fontFamily.searchPlaceholder',
-                'Search system fonts...'
-              )}
-              emptyText={t('settings.terminal.fontFamily.empty', 'No matching fonts')}
+      {showBasic ? (
+        <CompactSection title={t('settings.tabs.appearance', 'Appearance')}>
+          <CompactRow label={t('settings.theme.label')}>
+            <div {...stylex.props(styles.picker)}>
+              <PreviewSelect
+                aria-label={t('settings.theme.label')}
+                value={theme}
+                options={themeOptions}
+                onPreview={onThemePreview}
+                onCommit={onThemeCommit}
+                onCancel={onThemeCancel}
+              />
+            </div>
+          </CompactRow>
+          <CompactRow label={t('settings.language.label')}>
+            <div {...stylex.props(styles.picker)}>
+              <LanguageSelector />
+            </div>
+          </CompactRow>
+          <CompactRow label={t('settings.conversationFontSize.label', 'Font size')}>
+            <div {...stylex.props(styles.picker)}>
+              <PreviewSelect
+                aria-label={t('settings.conversationFontSize.label', 'Font size')}
+                value={String(normalizeConversationFontSize(conversationFontSize))}
+                options={conversationFontSizeOptions}
+                onCommit={(value) => onConversationFontSizeChange(Number(value))}
+              />
+            </div>
+          </CompactRow>
+          <CompactRow label={t('settings.conversationWideMode.label', 'Full width')}>
+            <Switch
+              checked={conversationWideMode}
+              onCheckedChange={onConversationWideModeChange}
+              aria-label={t('settings.conversationWideMode.label', 'Full width')}
             />
           </CompactRow>
-        ) : null}
-        <CompactRow label={t('settings.conversationFontSize.label', 'Font size')}>
-          <div {...stylex.props(styles.picker)}>
-            <PreviewSelect
-              aria-label={t('settings.conversationFontSize.label', 'Font size')}
-              value={String(normalizeConversationFontSize(conversationFontSize))}
-              options={conversationFontSizeOptions}
-              onCommit={(value) => onConversationFontSizeChange(Number(value))}
-            />
-          </div>
-        </CompactRow>
-        <CompactRow label={t('settings.conversationWideMode.label', 'Full width')}>
-          <Switch
-            checked={conversationWideMode}
-            onCheckedChange={onConversationWideModeChange}
-            aria-label={t('settings.conversationWideMode.label', 'Full width')}
-          />
-        </CompactRow>
-        <CompactRow
-          label={t('settings.inlineMath.label', 'Render inline math')}
-          info={t('settings.inlineMath.helper', 'Typeset $...$ and \\(...\\) in Markdown.')}
-        >
-          <Switch
-            checked={inlineMathEnabled}
-            onCheckedChange={onInlineMathEnabledChange}
-            aria-label={t('settings.inlineMath.label', 'Render inline math')}
-          />
-        </CompactRow>
-        <CompactRow
-          label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
-          info={t(
-            'settings.extendedCodeLanguages.helper',
-            'Adds syntax grammars for more code languages. Each grammar loads when first used and can slow that render.'
-          )}
-        >
-          <Switch
-            checked={extendedCodeLanguagesEnabled}
-            onCheckedChange={onExtendedCodeLanguagesEnabledChange}
-            aria-label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
-          />
-        </CompactRow>
-        <CompactRow
-          label={t('settings.fontLigatures.label', 'Font ligatures')}
-          info={t(
-            'settings.fontLigatures.helper',
-            'Applies to conversation, code, and tool output.'
-          )}
-        >
-          <Switch
-            checked={fontLigaturesEnabled}
-            onCheckedChange={onFontLigaturesEnabledChange}
-            aria-label={t('settings.fontLigatures.label', 'Font ligatures')}
-          />
-        </CompactRow>
-      </CompactSection>
+        </CompactSection>
+      ) : null}
 
-      {isElectron ? (
+      {showDisplay ? (
+        <CompactSection title={t('settings.appearance.sections.text', 'Text')}>
+          {isElectron ? (
+            <CompactRow
+              label={t('settings.interfaceFontFamily.label', 'Interface font')}
+              helper={fontLoadStatus}
+            >
+              <SystemFontCombobox
+                value={interfaceFontFamily}
+                options={interfaceFontOptions}
+                onChange={onInterfaceFontFamilyChange}
+                onOpen={onSystemFontMenuOpen}
+                aria-label={t('settings.interfaceFontFamily.label', 'Interface font')}
+                searchPlaceholder={t(
+                  'settings.terminal.fontFamily.searchPlaceholder',
+                  'Search system fonts...'
+                )}
+                emptyText={t('settings.terminal.fontFamily.empty', 'No matching fonts')}
+              />
+            </CompactRow>
+          ) : null}
+          <CompactRow
+            label={t('settings.inlineMath.label', 'Render inline math')}
+            info={t('settings.inlineMath.helper', 'Typeset $...$ and \\(...\\) in Markdown.')}
+          >
+            <Switch
+              checked={inlineMathEnabled}
+              onCheckedChange={onInlineMathEnabledChange}
+              aria-label={t('settings.inlineMath.label', 'Render inline math')}
+            />
+          </CompactRow>
+          <CompactRow
+            label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
+            info={t(
+              'settings.extendedCodeLanguages.helper',
+              'Adds syntax grammars for more code languages. Each grammar loads when first used and can slow that render.'
+            )}
+          >
+            <Switch
+              checked={extendedCodeLanguagesEnabled}
+              onCheckedChange={onExtendedCodeLanguagesEnabledChange}
+              aria-label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
+            />
+          </CompactRow>
+          <CompactRow
+            label={t('settings.fontLigatures.label', 'Font ligatures')}
+            info={t(
+              'settings.fontLigatures.helper',
+              'Applies to conversation, code, and tool output.'
+            )}
+          >
+            <Switch
+              checked={fontLigaturesEnabled}
+              onCheckedChange={onFontLigaturesEnabledChange}
+              aria-label={t('settings.fontLigatures.label', 'Font ligatures')}
+            />
+          </CompactRow>
+        </CompactSection>
+      ) : null}
+
+      {showDisplay && isElectron ? (
         <CompactSection title={t('settings.terminal.title', 'Terminal')}>
           <CompactRow
             label={t('settings.terminal.fontFamily.label', 'Font')}
@@ -489,12 +502,13 @@ export function AppearanceSettingsView({
           </div>
         </CompactSection>
       ) : null}
-      <MobileAppIconSettings layout={isElectron ? 'desktop' : 'mobile'} />
+      {showBasic ? <MobileAppIconSettings layout={isElectron ? 'desktop' : 'mobile'} /> : null}
     </div>
   );
 }
 
-function DesktopAppearanceSettings() {
+/** Appearance settings with their live state, for Preferences. */
+export function DesktopAppearanceSettings({ part }: { part?: 'basic' | 'display' }) {
   const { theme, setTheme, previewTheme } = useTheme();
   const [conversationFontSize, setConversationFontSize] = useAtom(conversationFontSizeAtom);
   const [conversationWideMode, setConversationWideMode] = useAtom(conversationWideModeAtom);
@@ -584,6 +598,7 @@ function DesktopAppearanceSettings() {
       onTerminalFontSizeChange={setTerminalFontSize}
       fontLigaturesEnabled={fontLigaturesEnabled}
       onFontLigaturesEnabledChange={setFontLigaturesEnabled}
+      part={part}
     />
   );
 }
