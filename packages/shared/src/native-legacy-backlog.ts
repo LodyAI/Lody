@@ -147,9 +147,12 @@ export interface LegacyBacklogPorts {
   /** A Session document: checked patches only. */
   sessionPort(docId: string): RemoteSessionDocPort;
   /** A bounded pull of a Session from its remote: whether it completed, and the engine's version. */
-  sessionVersion(
-    docId: string
-  ): Promise<{ pulled: boolean; version: Readonly<Record<string, number>> }>;
+  sessionVersion(docId: string): Promise<{
+    pulled: boolean;
+    version: Readonly<Record<string, number>>;
+    /** Workspace Meta marks the Session deleted. */
+    deleted?: boolean;
+  }>;
 }
 
 /** Items already replayed or refused for good, keyed per item; kept by the engine. */
@@ -221,6 +224,33 @@ function newPermissionAnswers(base: Item, local: Item) {
   );
 }
 
+/** Settled once a run defers nothing: later runs read no document until a write-back resets it. */
+export const LEGACY_BACKLOG_DONE = 'replica-done';
+
+/** The part of a replica a run covers: all of it, or what an earlier run deferred. */
+export interface LegacyBacklogScope {
+  readonly meta: boolean;
+  readonly flocks: ReadonlySet<string>;
+  readonly docs: ReadonlySet<string>;
+}
+
+/** The scope of a retry: the rooms behind `deferred` keys (`kind:id[:item]`). */
+export function deferredScope(deferred: readonly string[]): LegacyBacklogScope {
+  const flocks = new Set<string>();
+  const docs = new Set<string>();
+  let meta = false;
+  for (const key of deferred) {
+    const at = key.indexOf(':');
+    const kind = key.slice(0, at);
+    const rest = key.slice(at + 1);
+    if (kind === 'meta' || kind === 'meta-flock') meta = true;
+    else if (kind === 'flock') flocks.add(rest);
+    else if (kind === 'doc' || kind === 'session') docs.add(rest);
+    else docs.add(rest.includes(':') ? rest.slice(0, rest.indexOf(':')) : rest);
+  }
+  return { meta, flocks, docs };
+}
+
 /**
  * Replays what a legacy replica holds beyond what its remote confirmed as
  * ordinary writes, so another device receives it once the engine uploads:
@@ -243,9 +273,12 @@ export async function replayLegacyBacklog(input: {
   ownsFlock(flockDocId: string): boolean;
   isSessionDoc(docId: string): boolean;
   isReplicaDoc(docId: string): boolean;
+  /** Absent: the whole replica. */
+  scope?: LegacyBacklogScope;
 }): Promise<LegacyBacklogReplay> {
-  const { storage, confirmed, ports, progress } = input;
+  const { storage, confirmed, ports, progress, scope } = input;
   const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
+  if (progress.settled.has(LEGACY_BACKLOG_DONE)) return result;
   /** Runs one item unless settled; a transient failure defers it, any other refuses it. */
   const item = async (key: string, write: () => Promise<'written' | 'skipped'>) => {
     if (progress.settled.has(key)) return;
@@ -266,7 +299,7 @@ export async function replayLegacyBacklog(input: {
     }
   };
 
-  const meta = await confirmed.meta();
+  const meta = !scope || scope.meta ? await confirmed.meta() : undefined;
   if (meta) {
     const delta = new FlockClass();
     delta.importJson(unconfirmedFlock(meta.flock, meta.confirmed));
@@ -306,7 +339,7 @@ export async function replayLegacyBacklog(input: {
 
   const inventory = await storage.inventory?.();
   for (const flockDocId of inventory?.flockDocIds ?? []) {
-    if (!input.ownsFlock(flockDocId)) continue;
+    if (!input.ownsFlock(flockDocId) || (scope && !scope.flocks.has(flockDocId))) continue;
     await item(`flock:${flockDocId}`, async () => {
       const replica = await confirmed.flock(flockDocId);
       if (!replica) return 'skipped';
@@ -320,6 +353,7 @@ export async function replayLegacyBacklog(input: {
   for (const docId of inventory?.docIds ?? []) {
     const session = input.isSessionDoc(docId);
     if (!session && !input.isReplicaDoc(docId)) continue;
+    if ((scope && !scope.docs.has(docId)) || progress.settled.has(`session:${docId}`)) continue;
     const doc = await storage.loadDoc(docId);
     if (!doc) continue;
     const known = await confirmed.doc(docId);
@@ -342,6 +376,11 @@ export async function replayLegacyBacklog(input: {
         (entry): entry is [string, number] => typeof entry[1] === 'number'
       )
     );
+    if (engine?.pulled && (engine.deleted || (known && !Object.keys(engine.version).length))) {
+      result.refused.push({ key: `session:${docId}`, reason: 'session_deleted' });
+      await progress.settle(`session:${docId}`, 'refused').catch(() => {});
+      continue;
+    }
     if (!engine?.pulled || (known && !covers(confirmedPeers, engine.version as ConfirmedVersion))) {
       result.deferred.push(`session:${docId}`);
       continue;
@@ -414,6 +453,7 @@ export async function replayLegacyBacklog(input: {
       });
     }
   }
+  if (!result.deferred.length) await progress.settle(LEGACY_BACKLOG_DONE, 'written');
   return result;
 }
 
@@ -423,7 +463,8 @@ export async function replayLegacyBacklog(input: {
  * offline replays as soon as it is online), and otherwise backs off, bounded.
  */
 export async function replayLegacyBacklogUntilDone(input: {
-  round(): Promise<LegacyBacklogReplay | undefined>;
+  /** The first round covers the whole replica; later ones what the previous round deferred. */
+  round(scope?: LegacyBacklogScope): Promise<LegacyBacklogReplay | undefined>;
   /** Resolves true once the content remote replicates, false after `timeoutMs`. */
   waitForRemote(timeoutMs: number): Promise<boolean>;
   signal: AbortSignal;
@@ -438,10 +479,12 @@ export async function replayLegacyBacklogUntilDone(input: {
       signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
     });
   const wait = (ms: number) => input.waitForRemote(ms).catch(() => false);
+  let scope: LegacyBacklogScope | undefined;
   for (let delay = input.firstDelayMs ?? 2_000; !signal.aborted;) {
-    const replay = await input.round();
+    const replay = await input.round(scope);
     if (replay) input.onRound?.(replay);
     if (!replay?.deferred.length || signal.aborted) return replay;
+    scope = deferredScope(replay.deferred);
     if (await wait(1)) await pause(delay);
     else await Promise.race([wait(delay), pause(delay)]);
     delay = Math.min(delay * 2, input.maxDelayMs ?? 5 * 60_000);
