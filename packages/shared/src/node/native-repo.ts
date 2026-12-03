@@ -218,6 +218,39 @@ export async function syncNativeColdRooms(
     for (const room of pending) synced.add(key(room));
 }
 
+/**
+ * Pulls `rooms` from the namespace's remote and reports whether the pull
+ * completed: false without a configured remote, on a failure or timeout, or
+ * with a room blocked. A stream the remote does not hold completes empty.
+ */
+export async function pullNativeRooms(
+  client: RepoClient,
+  namespace: string,
+  rooms: readonly RoomKey[],
+  timeoutMs = NATIVE_COLD_SYNC_MS
+): Promise<boolean> {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    client.syncRooms(namespace, rooms, remoteId).then(
+      (report) => report.blockedRooms === 0,
+      () => false
+    ),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Whether the namespace's remote is configured and replicating (not paused or refused). */
+export async function nativeRemoteReady(client: RepoClient, namespace: string) {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  const statuses = await client.getRemoteStatus(namespace, remoteId).catch(() => []);
+  return statuses.some((status) => ['current', 'idle', 'catching_up'].includes(status.health));
+}
+
 /** Explicit opt-in. Both daemon and desktop read the same variable. */
 export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
   env.LODY_NATIVE_WORKSPACE_META === '1';
