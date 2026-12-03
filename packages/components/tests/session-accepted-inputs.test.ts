@@ -1,6 +1,10 @@
 import { promptShortcutDatabaseName } from '../src/lib/prompt-shortcut-storage';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { createRoostHistoryCache, roostHistoryDatabase } from '../src/lib/roost-history-cache';
+import {
+  encryptedRoostReplicaDbName,
+  ROOST_HISTORY_REPLICA_DB_PREFIX,
+} from '../src/lib/roost-replica/db-names';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
@@ -234,7 +238,10 @@ async function workspaceHarness(options: {
       userId: 'source-user',
     });
   await repo.upsertDocMeta(getMachineRoomId(input.targetMachineId!), {
-    protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    protocolCapabilities: {
+      ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      e2eeRoostStreams: 1,
+    },
   });
   const handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   const conversation = createConversationSession(handle.doc, {
@@ -348,7 +355,7 @@ describe('locally accepted Roost input', () => {
       },
     });
     await fixture.repo.upsertDocMeta(getMachineRoomId(fixture.input.targetMachineId!), {
-      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostHistory: 1 },
+      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostStreams: 1 },
     });
     const signer = encryptedDispatchSigner();
     const { runtime, pending } = fixture.makeRuntime(signer);
@@ -1459,7 +1466,16 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       current.windowId,
       current
     );
-    for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
+    const originalRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(original));
+    const currentRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(current));
+    const plaintextRoostReplicaDb = `${ROOST_HISTORY_REPLICA_DB_PREFIX}${current.accountId}:${current.workspaceId}`;
+    for (const name of [
+      identity.repoDbName,
+      identity.remoteCursorDbName,
+      originalRoostReplicaDb,
+      currentRoostReplicaDb,
+      plaintextRoostReplicaDb,
+    ]) {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = factory.open(name, 1);
         request.onupgradeneeded = () => request.result.createObjectStore('content');
@@ -1490,6 +1506,9 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       await reopened.resumeEncryptedWorkspaceCleanup(original);
     else await reopened.removeEncryptedWorkspaceLocalData(original);
     const names = (await factory.databases()).map((row) => row.name);
+    expect(names).not.toContain(originalRoostReplicaDb);
+    expect(names).toContain(currentRoostReplicaDb);
+    expect(names).toContain(plaintextRoostReplicaDb);
     expect(names).toContain(identity.repoDbName);
     expect(names).toContain(identity.remoteCursorDbName);
     for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
@@ -1514,3 +1533,23 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
     expect((await inputs.list()).map((row) => row.id)).toEqual(['new-incarnation']);
   }
 );
+
+it('refuses encrypted Roost input admission before draft consumption when owner lacks e2eeRoostStreams', async () => {
+  const harness = await workspaceHarness({
+    accept: async (entry) => ({ status: 'accepted', turnId: entry.id, active: true }),
+  });
+  const signer = encryptedDispatchSigner();
+  const { runtime } = harness.makeRuntime(signer);
+  await harness.repo.upsertDocMeta(getMachineRoomId(harness.input.targetMachineId!), {
+    protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+  });
+  await expect(
+    acceptSessionUserTurn(
+      runtime,
+      harness.input.sessionId,
+      harness.input.entry,
+      harness.input.delivery
+    )
+  ).rejects.toThrow(/encrypted Roost|Update Lody/i);
+  expect(runtime.pendingSends?.getSnapshot()).toEqual([]);
+});

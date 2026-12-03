@@ -126,15 +126,13 @@ Owners: [platform port](../packages/platform/src/session-access.ts),
 [visibility](../packages/components/src/lib/session-visibility.ts),
 [decision note](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
 
-**History-backend scope (owner decision, 2026-11-10):** ordinary workspaces support
-read-only team and individual sharing of Roost history. E2EE workspaces currently do
-not support Roost at all, so they offer no Roost sharing in this phase. The existing
-`e2ee_history_backend_unavailable` storage gate remains. Roost is expected to become
-the default history backend. When E2EE adds Roost support, it must reuse this Spec's
-same authorization semantics and revocable session-read admission, with no separate
-sharing rules. Session-read authority is backend-independent. The Roost
-`session/history-read` feature method uses this same authority and revocable permit;
-storage support remains a separate check.
+**History-backend scope:** ordinary and encrypted workspaces both sync Roost
+history over workspace Loro Streams (`lody` for plaintext; `lody-ec` with
+`LSCE v2` `roost-update` for E2EE) and share this Spec's backend-independent
+session-read authorization semantics with no separate sharing rules. Encrypted
+`session/history-read` and `session/history-write` feature RPC methods are
+removed; remaining `session-read` feature methods (`session/live-status`,
+Code Collab diffs) continue to use this same authority and revocable permit.
 
 Rollout: merge backend #4253 (automatically deploys staging), run a two-account
 product check, merge #2487, then the owner deploys production. Local-only composition

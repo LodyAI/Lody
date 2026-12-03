@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   RoostCloudHistoryTransportError,
   SESSION_HISTORY_READ_MAX_PAGE,
   buildReplayPromptFromHistory,
+  getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   resolveLatestSessionGoalFromHistory,
+  type MachineMeta,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -36,7 +42,9 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import type { SessionDocument } from '@/lib/loro/doc';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
+import { RoostStreamsSyncLegacy } from './roost-streams-sync';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -235,20 +243,30 @@ export function createRoostRemoteReadSessionServices(
   doc: SessionDocument,
   syncSource: RoostRemoteReadSyncSource,
   writeFallbackFactory: SessionBackendFactory,
-  meta?: Pick<SessionMeta, 'historyBackend'> | null
+  meta?: Pick<SessionMeta, 'historyBackend'> | null,
+  options?: { readonly directStreamsWrites?: boolean }
 ): RoostSessionBackendServices {
   const getSync = typeof syncSource === 'function' ? syncSource : syncSource.getSync;
   const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
   const sessionId = doc.sessionId;
   const readTimeoutMs = doc.transientRemoteSyncTimeoutMs;
-  const allowWriteReadThrough = readTimeoutMs !== 0;
+  const directStreamsWrites = options?.directStreamsWrites === true;
+  const allowWriteReadThrough = !directStreamsWrites && readTimeoutMs !== 0;
   let disposed = false;
   let writeBackendPromise: Promise<SessionBackend> | undefined;
   let resolvedWriteBackend: SessionBackend | undefined;
   const activeUnsubscribes = new Set<() => void>();
 
   const noteWrite = (note: RemoteWriteNote): void => {
+    if (directStreamsWrites) return;
     getSync()?.noteRemoteWrite(sessionId, note);
+  };
+
+  const syncAfterDirectWrite = async (): Promise<void> => {
+    if (!directStreamsWrites || disposed) return;
+    await getSync()
+      ?.syncSession(sessionId)
+      .catch(() => {});
   };
 
   const readRecentWriteState = (): RecentRemoteWriteRecord | undefined =>
@@ -291,9 +309,9 @@ export function createRoostRemoteReadSessionServices(
     if (!writeBackendPromise) {
       writeBackendPromise = Promise.resolve()
         .then(() => writeFallbackFactory(doc, meta))
-        .then((backend) => {
+        .then(async (backend) => {
           if (disposed) {
-            void Promise.resolve(backend.dispose?.()).catch(() => {});
+            await Promise.resolve(backend.dispose?.()).catch(() => {});
             throw new Error('Remote Roost history writer is disposed');
           }
           resolvedWriteBackend = backend;
@@ -737,6 +755,7 @@ export function createRoostRemoteReadSessionServices(
           noteWrite(note);
           const result = await (await getWriteBackend()).applyHistoryAction(action);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         appendTurn: async (entry) => {
@@ -746,6 +765,7 @@ export function createRoostRemoteReadSessionServices(
             await getWriteBackend()
           ).appendHistoryTurn(entry as unknown as SessionHistoryInput);
           noteWrite(note);
+          await syncAfterDirectWrite();
         },
         replaceTurn: async () => {
           throw new Error('Remote Roost turn replacement requires the session history owner');
@@ -757,6 +777,7 @@ export function createRoostRemoteReadSessionServices(
             await getWriteBackend()
           ).respondPermission(requestId, outcome, options);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         applyHistoryImport: async (input) => {
@@ -764,6 +785,7 @@ export function createRoostRemoteReadSessionServices(
           noteWrite(note);
           const result = await (await getWriteBackend()).applyHistoryImport(input);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         replaceEditableTail: async () => ({ status: 'rejected', reason: { code: 'unsupported' } }),
@@ -800,15 +822,155 @@ export function createRoostRemoteReadSessionServices(
 }
 
 /**
- * Daemon composition factory for remote-owned plaintext Roost sessions:
+ * Daemon composition factory for remote-owned Roost sessions:
  * local read-only partial replica over Streams for reads + live `observe()`,
- * lazy owner Machine RPC fallback for Stage 1 writes.
+ * lazy write backend fallback (Machine RPC for plaintext, direct `lody-ec` sync for E2EE).
  */
 export function createDaemonRemoteRoostSessionHistoryFactory(
   syncSource: RoostRemoteReadSyncSource,
-  writeFallbackFactory: SessionBackendFactory
+  writeFallbackFactory: SessionBackendFactory,
+  options?: { readonly directStreamsWrites?: boolean }
 ): SessionBackendFactory {
   return createRoostSessionBackendFactory((doc, meta) =>
-    createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta)
+    createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta, options)
   );
+}
+
+/**
+ * Direct `lody-ec` write backend for remote-owned (or one-shot command) encrypted Roost sessions.
+ * Isolates writes in an ephemeral SQLite store inside `<encryptedRepositoryDirectory>/roost/`,
+ * syncs current `lody-ec` state before mutating, seals and confirms upload on `lody-ec`, and
+ * erases the ephemeral files on dispose.
+ */
+export function createEncryptedRoostDirectWriteFactory(
+  getManager: () => Pick<LoroDocumentManager, 'repo' | 'resolveEncryptedRoostDirectWriteConfig'>
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory(async (doc) => {
+    const manager = getManager();
+    const sessionMeta = await doc.getMetaState?.();
+    if (!sessionMeta?.machineId) {
+      throw new Error('Session history owner is unavailable');
+    }
+    const ownerDoc = await manager.repo.getDocMeta(getMachineRoomId(sessionMeta.machineId));
+    const ownerMachine = ownerDoc?.meta as MachineMeta | undefined;
+    if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
+      throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
+    }
+    const config = await manager.resolveEncryptedRoostDirectWriteConfig();
+    const dbPath = join(
+      config.repositoryDirectory,
+      'roost',
+      `remote-write-${randomUUID()}.sqlite3`
+    );
+    const cleanupDbFiles = async () => {
+      const files = [
+        dbPath,
+        `${dbPath}-wal`,
+        `${dbPath}-shm`,
+        `${dbPath}.identity.sqlite3`,
+        `${dbPath}.identity.sqlite3-wal`,
+        `${dbPath}.identity.sqlite3-shm`,
+      ];
+      await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    };
+    await mkdir(dirname(dbPath), { recursive: true });
+    let baseServices: RoostSessionBackendServices | undefined;
+    let sync: RoostStreamsSyncLegacy | undefined;
+    let untrackSync: (() => void) | undefined;
+    try {
+      sync = new RoostStreamsSyncLegacy({
+        workspaceId: config.workspaceId,
+        streamsBaseUrl: config.streamsBaseUrl,
+        bucketId: config.bucketId,
+        payloadProtection: config.payloadProtection,
+        ...(config.shardHostSuffix !== undefined
+          ? { shardHostSuffix: config.shardHostSuffix }
+          : {}),
+        webSocketEnabled: false,
+        auth: config.auth,
+        isOwned: async () => true,
+        isSessionActive: () => false,
+        acquireOwner: () => acquireRoostStreamsSyncOwner({ dbPath }),
+        ...(config.fetch ? { fetch: config.fetch } : {}),
+        logger: config.logger,
+      });
+      untrackSync = config.trackSync(sync);
+      baseServices = await createRoostNodeSessionServices(doc, {
+        dbPath,
+        overrideEncryptedDbPath: true,
+      });
+    } catch (error) {
+      await Promise.resolve(baseServices?.dispose?.()).catch(() => {});
+      await sync?.close().catch(() => {});
+      untrackSync?.();
+      await cleanupDbFiles();
+      throw error;
+    }
+
+    const activeSync = sync;
+    const activeServices = baseServices;
+    let disposed = false;
+    let writeSerial: Promise<void> = Promise.resolve();
+    const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
+      const next = writeSerial.then(async () => {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        const pulled = await activeSync.syncSession(doc.sessionId);
+        if (!pulled) {
+          throw new Error('Encrypted Roost history stream is unavailable; retry when online.');
+        }
+        const result = await work();
+        await activeServices.flushLocalWrites?.();
+        const pushed = await activeSync.syncSession(doc.sessionId);
+        if (!pushed) {
+          throw new Error('Encrypted Roost history write was not confirmed by Loro Streams.');
+        }
+        return result;
+      });
+      writeSerial = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    };
+
+    const baseCommands = activeServices.sessionData.commands;
+    return {
+      ...activeServices,
+      disableAutoRead: true,
+      sessionData: {
+        ...activeServices.sessionData,
+        commands: {
+          ...baseCommands,
+          appendTurn: (entry) => runWrite(() => baseCommands.appendTurn(entry)),
+          replaceTurn: (turnId, entry) => runWrite(() => baseCommands.replaceTurn(turnId, entry)),
+          applyHistoryAction: (action) => runWrite(() => baseCommands.applyHistoryAction(action)),
+          respondPermission: (requestId, outcome, options) =>
+            runWrite(() => baseCommands.respondPermission(requestId, outcome, options)),
+          applyHistoryImport: (input) => runWrite(() => baseCommands.applyHistoryImport(input)),
+        },
+      },
+      waitUntilSynced: async (options) => {
+        await writeSerial;
+        return await activeSync.syncSession(doc.sessionId, options);
+      },
+      dispose: async () => {
+        if (disposed) return;
+        disposed = true;
+        try {
+          await writeSerial;
+        } finally {
+          try {
+            await activeServices.dispose?.();
+          } finally {
+            try {
+              await activeSync.close();
+            } finally {
+              untrackSync?.();
+              await cleanupDbFiles();
+            }
+          }
+        }
+      },
+    };
+  });
 }

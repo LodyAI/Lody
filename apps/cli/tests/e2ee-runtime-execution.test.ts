@@ -3074,10 +3074,10 @@ it.each([false, true])(
           expiresAt: Date.now() + 60_000,
           input: {
             request: {
-              method: 'session/history-read',
+              method: 'session/live-status',
               workspaceId: 'workspace',
               machineId: 'machine',
-              params: { sessionId: 'root', query: { kind: 'count' } },
+              params: { sessionId: 'root' },
             },
           },
         };
@@ -3198,8 +3198,8 @@ it.each(
             request: {
               workspaceId: 'workspace',
               machineId: 'machine',
-              method: 'session/history-read',
-              params: { sessionId: 'roost-root', query: { kind: 'count' } },
+              method: 'session/live-status',
+              params: { sessionId: 'roost-root' },
             },
           });
           const opened = {
@@ -3245,7 +3245,7 @@ it.each(
             }),
             isOpen: () => true,
             handle: async (request, context) => {
-              if (request.method !== 'session/history-read' || !context.authority?.isCurrent())
+              if (request.method !== 'session/live-status' || !context.authority?.isCurrent())
                 throw new Error('missing exact-session authority');
               const result = { backend: 'roost', count: 7 };
               bodies.push(result);

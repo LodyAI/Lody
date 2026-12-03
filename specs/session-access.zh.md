@@ -100,9 +100,8 @@ Roost 历史。服务从机器经过认证的登记记录查找代次，并核�
 上线顺序：后端 #4253 合入（自动部署 staging）→ 双账号实测 → 合入 #2487 → owner 部署生产。
 本地组合不请求产品云。自动化测试不代表已部署、双账号或原生设备验收；Spec 保持 draft。
 
-历史后端范围（owner 于 2026-11-10 决定）：普通工作区已支持 Roost 历史的团队只读及按人分享。
-E2EE 工作区当前整体不支持 Roost，因此本阶段暂无 Roost 分享，保留
-`e2ee_history_backend_unavailable` 存储门槛。Roost 预计成为默认历史后端；E2EE 支持
-Roost 时，必须沿用本 Spec 的同一授权语义和可失效的 session-read 准入，不另立分享规则。
-session-read 授权与历史后端无关。Roost 的 `session/history-read` feature 方法使用同一
-授权及可失效许可；存储是否受支持由独立检查决定。
+历史后端范围：普通和加密工作区均通过工作区 Loro Streams 同步 Roost 历史（明文走
+`lody`，加密走 `lody-ec` + `LSCE v2` `roost-update`），沿用本 Spec 同一套与后端无关的
+会话读授权语义，不另立分享规则。加密 `session/history-read` 和 `session/history-write`
+feature RPC 已移除；其余 `session-read` feature 方法（如 `session/live-status`、Code
+Collab diff）继续使用同一授权及可失效许可。

@@ -593,16 +593,24 @@ resident ACP process when the next turn changes identity. See the
 
 ## Encrypted Roost history
 
-The owner keeps SQLite history, its sidecars, and its writer identity in the retained
-device's content directory under `roost/`. Member removal and device revocation drain
-the owner and erase this directory. A durable identity receipt retries cleanup before
-reopen. Other devices and workspaces keep their own files. Roost streams stay local.
+The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
+(`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
+directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
+using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
+with independent Roost author signing keys. Member removal and device revocation drain the
+owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
+devices and workspaces keep their own files.
 
-Remote clients require `e2eeRoostHistory: 1` and use encrypted feature RPC.
-A read uses exact-session read authority. Input acceptance requires session execution
-authority and a signed user entry. The owner verifies the intent and the sender before
-writing, and verifies the stored input again at execution. Fork and edit-and-resend run
-on the owner. Attachment manifests retain their original storage session.
+Encrypted Roost history RPC (`session/history-read`, `session/history-write`, and
+`e2eeRoostHistory: 1`) is removed. Encrypted daemons advertise `e2eeRoostStreams: 1` so
+clients gate encrypted `lody-ec` Roost sync against pre-Streams daemons. Remote browsers
+and desktops sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user
+turns carrying `entry.e2eeIntent`; remote CLI commands and cross-machine daemon writes
+use isolated ephemeral `remote-write-*.sqlite3` stores under `roost/` that sync directly
+over `lody-ec` (and offline local exports read local `history.sqlite3`). The owner verifies
+the stored input and `e2eeIntent` against the workspace ledger at execution. Fork, steer,
+and edit-and-resend remain on encrypted feature RPC. Attachment manifests retain their
+original storage session.
 
 ## Roost history paging
 

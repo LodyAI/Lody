@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: approved · [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft
 Translation: current
 
 [English](native-engine-cloud-e2ee.md)
@@ -209,12 +209,12 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 
 **两者各自承载的内容：**
 
-- Roost 历史仍由所属机器持有，通过所有者订阅和 RPC 读取；
+- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键与既有 `entry.e2eeIntent` 执行验签；
+- 加密 Roost 历史 RPC（`session/history-read` / `session/history-write`）已移除；
 - native 的 Streams 房间承载 Meta、目录和 Session 的控制面文档；
-- LSCE 不覆盖 Roost stream；
-- Lody 在这里不使用引擎自带的 RoostStream 房间。
+- Lody 在这里暂不使用引擎自带的 RoostStream 房间（加密 Roost 当前走 JS Streams 桥接，线格式与未来 native 引擎接管保持一致）。
 
-**授权语义一致：** 会话读权限与后端无关。将来 Roost 成为默认历史后端时，以及 E2EE 支持 Roost 时，都使用同一套[会话读准入](session-access.zh.md)，不增加按后端区分的授权。
+**授权语义一致：** 会话读权限与后端无关。明文和加密 Roost 均使用同一套[会话读准入](session-access.zh.md)，不增加按后端区分的授权。
 
 ### 8. Web 与手机 webview
 

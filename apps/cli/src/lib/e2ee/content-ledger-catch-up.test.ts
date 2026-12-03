@@ -219,4 +219,49 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports roost-update ledger catch-up and rejects snapshot frames on roost rooms fail-closed', async () => {
+    const sample = makeWireFrame(2);
+    expect(inspectContentFrame(sample.sealed, 'roost-update')._tag).toBe('Success');
+
+    let verifiedEpoch = 0;
+    let catchUps = 0;
+    const guard = makeContentLedgerCatchUp({
+      isClosed: () => false,
+      keyPending: classifyLag(
+        () => verifiedEpoch,
+        (e) => e <= verifiedEpoch
+      ),
+      catchUp: async () => {
+        catchUps++;
+        verifiedEpoch = 2;
+      },
+      cooldownMs: 0,
+    });
+
+    const opened = await guard.openWithCatchUp('roost', sample, () =>
+      Effect.runPromise(
+        verifiedEpoch >= 2
+          ? Effect.succeed('roost-epoch-2')
+          : Effect.fail(new ContentError({ code: 'unauthorized' }))
+      )
+    );
+    expect(opened).toBe('roost-epoch-2');
+    expect(catchUps).toBe(1);
+
+    const snapshotRequest = {
+      ...sample,
+      context: {
+        protocol: 'loro-streams-crdt-payload-protection' as const,
+        version: 2 as const,
+        kind: 'snapshot' as const,
+      },
+    };
+    await expect(
+      guard.openWithCatchUp('roost', snapshotRequest, () =>
+        Effect.runPromise(Effect.fail(new ContentError({ code: 'unauthorized' })))
+      )
+    ).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(catchUps).toBe(1);
+  });
 });

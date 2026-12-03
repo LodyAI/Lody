@@ -103,18 +103,24 @@ export const exportCommand = new Command('export')
       const warnings: string[] = [];
       for (const workspace of workspaces) {
         const workspaceOutputDir = path.join(outputDir, toWorkspaceDirName(workspace));
-        const result = await withWorkspaceManager(auth, workspace, 'export', async (manager) => {
-          if (options.offline !== true) {
-            await syncWorkspaceSessionsForExport(manager, workspace);
-          }
-          return await exportWorkspaceData({
-            manager,
-            workspace,
-            cliToken: auth.token,
-            outputDir: workspaceOutputDir,
-            downloadImages: options.images,
-          });
-        });
+        const result = await withWorkspaceManager(
+          auth,
+          workspace,
+          'export',
+          async (manager) => {
+            if (options.offline !== true) {
+              await syncWorkspaceSessionsForExport(manager, workspace);
+            }
+            return await exportWorkspaceData({
+              manager,
+              workspace,
+              cliToken: auth.token,
+              outputDir: workspaceOutputDir,
+              downloadImages: options.images,
+            });
+          },
+          { offline: options.offline }
+        );
         totalSessions += result.manifest.sessionCount;
         warnings.push(
           ...result.warnings.map((warning) => `[${toWorkspaceDirName(workspace)}] ${warning}`)

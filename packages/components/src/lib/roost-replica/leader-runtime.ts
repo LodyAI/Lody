@@ -425,6 +425,9 @@ export function createLeaderOperations(core: ReplicaCore) {
     const resumeWriteBlocked = uploadOptions?.resumeWriteBlocked === true;
     if (resumeWriteBlocked) {
       core.assertNotRefused();
+      if (core.options.canWrite && !core.options.canWrite()) {
+        throw new RoostCloudHistoryRequestError(403);
+      }
       if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
     } else {
       core.assertWritable();
@@ -502,8 +505,18 @@ export function createLeaderOperations(core: ReplicaCore) {
     const initialAccess = await core.options.resolveStreamsTransport({ signal: runSignal });
     assertAttemptActive();
 
+    const bucketId = core.options.e2ee
+      ? initialAccess.bucketId
+      : (initialAccess.bucketId ?? core.options.bucketId ?? LORO_STREAMS_BUCKET_ID);
+    if (
+      core.options.e2ee &&
+      (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID || bucketId !== local.bucketId)
+    ) {
+      throw new Error('e2ee_content_bucket_unavailable');
+    }
+
     const streamUrl = createLoroStreamUrl({
-      bucketId: LORO_STREAMS_BUCKET_ID,
+      bucketId: bucketId ?? LORO_STREAMS_BUCKET_ID,
       streamId: core.physicalStreamId,
       baseUrl: initialAccess.gatewayBaseUrl,
     });
@@ -582,6 +595,7 @@ export function createLeaderOperations(core: ReplicaCore) {
     const adapter: ExplicitDurableAdapter<BatchReceiptEntry[]> = {
       pullPendingBatch: (io, { maxPlaintextBytes }) =>
         io.fromPromise(async () => {
+          if (core.options.canWrite && !core.options.canWrite()) return null;
           const maxBytes = Math.min(maxPlaintextBytes, ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES);
           const batch = await local.explicitSync.pullPendingBatch(local.stream, local.scope, {
             maxBytes,
@@ -628,7 +642,9 @@ export function createLeaderOperations(core: ReplicaCore) {
               streamUrl,
               initialized: true,
               reachedStart,
-              ...(!reachedStart && context.startOffset ? { beforeOffset: context.startOffset } : {}),
+              ...(!reachedStart && context.startOffset
+                ? { beforeOffset: context.startOffset }
+                : {}),
             };
             await saveBackwardState(local, nextBackward);
             hasPendingDependencies = await hasSameTurnSequenceGaps(local);
@@ -709,6 +725,16 @@ export function createLeaderOperations(core: ReplicaCore) {
           ...(shardUrls ? { shardUrls } : {}),
           ...(wsOptions ? { webSocket: wsOptions } : {}),
           ...(core.options.fetch ? { fetch: core.options.fetch } : {}),
+          ...(core.options.e2ee
+            ? {
+                payloadProtectionRequired: true,
+                e2ee: {
+                  provider: core.options.e2ee.provider,
+                  readPolicy: core.options.e2ee.readPolicy ?? 'encrypted-only',
+                  writePolicy: core.options.e2ee.writePolicy ?? 'encrypt',
+                },
+              }
+            : {}),
           maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
           backwardPageBytes: BACKWARD_PAGE_BYTES,
           adapter,

@@ -41,6 +41,9 @@ export function createDirectWriteOperations(
     const assertUploadAllowed = () => {
       if (resumeWriteBlocked) {
         core.assertNotRefused();
+        if (core.options.canWrite && !core.options.canWrite()) {
+          throw new RoostCloudHistoryRequestError(403);
+        }
         if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
       } else {
         core.assertWritable();

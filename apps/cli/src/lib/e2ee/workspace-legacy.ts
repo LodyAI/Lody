@@ -54,9 +54,11 @@ import {
 import type { LoroDoc } from 'loro-crdt';
 import { isCloudE2eeMemberRemoved, isCloudE2eeDeviceRevoked } from '../cloud-e2ee-errors';
 import {
+  getSessionRoomId,
   isSessionDocRoomId,
   loroStreamsWebSocketOptions,
   type SessionId,
+  type WorkspaceId,
   type LoroStreamsTokenAuth,
 } from '@lody/shared';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
@@ -73,6 +75,7 @@ import type { CloudE2eePort, CloudStreamsTokenPort } from '@lody/platform';
 import { BackendError, KeyMailbox } from '@lody/e2ee-core/services';
 import { decodeEpochStagedGroup } from '@lody/e2ee-core/host';
 import {
+  encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
   encryptedWorkspaceResolver,
   encryptedWorkspaceRoom,
@@ -1068,6 +1071,74 @@ async function openWorkspaceOwned(
         }
       )
     );
+  const makeProtectedRoomProvider = (
+    descriptor: { readonly resource: string; readonly model: 'loro' | 'flock' | 'roost' },
+    evidenceRoomId?: string
+  ): PayloadProtectionProvider => {
+    const protectedProvider = epochTransition.provider((writeEpoch) => {
+      const getForEpoch = () => {
+        const key = `${descriptor.resource}:${writeEpoch}`;
+        let value = bindings.get(key);
+        if (!value) {
+          value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
+          bindings.set(key, value);
+          value.catch(() => {
+            if (bindings.get(key) === value) bindings.delete(key);
+          });
+        }
+        return value;
+      };
+      return {
+        maxSealOverheadBytes: 4096,
+        seal: async (input) => run((await getForEpoch()).seal(input)),
+        open: async (input) => {
+          const originalFrame = {
+            ...input,
+            context: { ...input.context },
+            sealed: Uint8Array.from(input.sealed),
+            header: Uint8Array.from(input.header),
+            additionalData: Uint8Array.from(input.additionalData),
+          };
+          const result = await contentCatchUp.openWithCatchUp(
+            descriptor.model,
+            originalFrame,
+            async () => run((await getForEpoch()).openAuthenticated(originalFrame))
+          );
+          if (originalFrame.context.kind === 'update_batch') {
+            if (
+              descriptor.model === 'loro' &&
+              descriptor.resource.startsWith('doc:') &&
+              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
+                getScheduleIdFromRoomId(descriptor.resource.slice(4)))
+            ) {
+              // A remote change to a session or schedule may carry a waiting input.
+              notifyExecutionEvidence(descriptor.resource.slice(4));
+            } else if (descriptor.model === 'roost' && evidenceRoomId) {
+              notifyExecutionEvidence(evidenceRoomId);
+            }
+          }
+          return result.plaintext;
+        },
+      } satisfies PayloadProtectionProvider;
+    });
+    return {
+      ...protectedProvider,
+      seal: async (input) => {
+        // A seal runs inside the SDK save queue. Request recovery without
+        // awaiting it here: the queue must exit before any refresh can finish.
+        if (ledgerBlocked) {
+          retryLedger();
+          throw new Error('e2ee_invalid_ledger');
+        }
+        return protectedProvider.seal(input);
+      },
+    };
+  };
+  const resolveRoostProvider = (sessionId: SessionId): PayloadProtectionProvider =>
+    makeProtectedRoomProvider(
+      encryptedRoostHistoryRoom(options.workspaceId as WorkspaceId, sessionId),
+      getSessionRoomId(sessionId)
+    );
   const content: WorkspaceStreamsContent = {
     mode: 'protected',
     namespace: encryptedWorkspaceNamespace(binding.genesisHash),
@@ -1079,64 +1150,9 @@ async function openWorkspaceOwned(
       minBytesSinceRemoteSnapshot: 1024 * 1024,
       maxBytesSinceRemoteSnapshot: 4 * 1024 * 1024,
     },
-    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) => {
-      const descriptor = encryptedWorkspaceRoom(options.workspaceId, room);
-      const protectedProvider = epochTransition.provider((writeEpoch) => {
-        const getForEpoch = () => {
-          const key = `${descriptor.resource}:${writeEpoch}`;
-          let value = bindings.get(key);
-          if (!value) {
-            value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
-            bindings.set(key, value);
-            value.catch(() => {
-              if (bindings.get(key) === value) bindings.delete(key);
-            });
-          }
-          return value;
-        };
-        return {
-          maxSealOverheadBytes: 4096,
-          seal: async (input) => run((await getForEpoch()).seal(input)),
-          open: async (input) => {
-            const originalFrame = {
-              ...input,
-              context: { ...input.context },
-              sealed: Uint8Array.from(input.sealed),
-              header: Uint8Array.from(input.header),
-              additionalData: Uint8Array.from(input.additionalData),
-            };
-            const result = await contentCatchUp.openWithCatchUp(
-              descriptor.model,
-              originalFrame,
-              async () => run((await getForEpoch()).openAuthenticated(originalFrame))
-            );
-            if (
-              descriptor.model === 'loro' &&
-              descriptor.resource.startsWith('doc:') &&
-              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
-                getScheduleIdFromRoomId(descriptor.resource.slice(4))) &&
-              originalFrame.context.kind === 'update_batch'
-            ) {
-              // A remote change to a session or schedule may carry a waiting input.
-              notifyExecutionEvidence(descriptor.resource.slice(4));
-            }
-            return result.plaintext;
-          },
-        } satisfies PayloadProtectionProvider;
-      });
-      return {
-        ...protectedProvider,
-        seal: async (input) => {
-          // A seal runs inside the SDK save queue. Request recovery without
-          // awaiting it here: the queue must exit before any refresh can finish.
-          if (ledgerBlocked) {
-            retryLedger();
-            throw new Error('e2ee_invalid_ledger');
-          }
-          return protectedProvider.seal(input);
-        },
-      };
-    }),
+    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) =>
+      makeProtectedRoomProvider(encryptedWorkspaceRoom(options.workspaceId, room))
+    ),
   };
   const createTokenProvider = (rpcOnly?: true) =>
     Effect.gen(function* () {
@@ -2151,6 +2167,7 @@ async function openWorkspaceOwned(
         signal ?? options.signal
       ) ?? Promise.resolve(),
     content,
+    resolveRoostProvider,
     tokens,
     bucketId: () => {
       if (resolvedBucket) return resolvedBucket;

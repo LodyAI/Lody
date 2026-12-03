@@ -17,6 +17,7 @@ import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from 
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
@@ -4427,10 +4428,22 @@ export async function prepareSessionInput(
     isArchived: false,
     cliType: agentConfig.cliType,
     agentType: agentConfig.agentType,
-    historyBackend: resolveNewSessionHistoryBackend(targetMachine, {
-      requested: options.historyBackend,
-      preferred: NEW_SESSION_HISTORY_BACKEND,
-    }),
+    historyBackend:
+      (options.historyBackend ?? NEW_SESSION_HISTORY_BACKEND) === 'roost' &&
+      (workspace.contentMode === 'e2ee' || manager.isEncryptedWorkspace()) &&
+      !machineSupportsE2eeRoostStreams(targetMachine)
+        ? (() => {
+            if (options.historyBackend === 'roost') {
+              throw new Error(
+                'Update Lody on the conversation machine to use encrypted Roost history.'
+              );
+            }
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(targetMachine, {
+            requested: options.historyBackend,
+            preferred: NEW_SESSION_HISTORY_BACKEND,
+          }),
     agentConfigId: agentConfig.id,
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),

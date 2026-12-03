@@ -113,7 +113,7 @@ import {
   RoostHistoryCatchup,
   type RoostCatchupQuery,
 } from './roost-history-catchup';
-import { registerSessionBackendFactory } from './session-backend';
+import { registerSessionBackendFactory, type SessionBackendFactory } from './session-backend';
 import { RoostHistoryGeneration } from './roost-history-generation';
 import { RoostHistoryHead } from './roost-history-head';
 import {
@@ -271,8 +271,8 @@ const acquireOwner = (options: RoostNativeOptions): Promise<OwnerLease> => {
 
 let installedNativeOptions: RoostNativeOptions = {};
 
-export async function acquireRoostStreamsSyncOwner() {
-  const lease = await acquireOwner(installedNativeOptions);
+export async function acquireRoostStreamsSyncOwner(options?: RoostNativeOptions) {
+  const lease = await acquireOwner(options ?? installedNativeOptions);
   return {
     client: lease.client,
     owner: lease.owner,
@@ -330,8 +330,10 @@ const historyCatchup = new RoostHistoryCatchup();
 
 const createNodeServicesForLease = async (
   sessionDoc: SessionDocument,
-  lease: OwnerLease
+  lease: OwnerLease,
+  options?: { readonly remotePeerWrite?: boolean }
 ): Promise<RoostSessionBackendServices> => {
+  const remotePeerWrite = options?.remotePeerWrite === true;
   const catchupOwner = Symbol();
   const ownerHex = bytesHex(lease.owner);
   const historyGeneration = new RoostHistoryGeneration(
@@ -1025,7 +1027,7 @@ const createNodeServicesForLease = async (
       stream,
       (cursor, indexChange) => {
         if (disposed || closing || watchedStream !== stream) return;
-        sessionDoc.onRoostHistoryCommit?.(stream);
+        if (!remotePeerWrite) sessionDoc.onRoostHistoryCommit?.(stream);
         if (!pendingCommitHint) pendingCommitHint = { stream, cursor, indexChange };
         else {
           pendingCommitHint.indexChange ||= indexChange;
@@ -1942,19 +1944,21 @@ const createNodeServicesForLease = async (
   }
 
   const { createRoostSessionData } = await import('@lody/shared/session-data');
-  syncModelSummary = async () => {
-    const position = latestModelTurnId ? positionById.get(latestModelTurnId) : undefined;
-    const cached = position === undefined ? undefined : entries[position];
-    const read = cached
-      ? { state: 'ready' as const, turn: cached }
-      : latestModelTurnId
-        ? operationCursor !== undefined
-          ? await readPrivateTurn(latestModelTurnId)
-          : await history.readTurn(latestModelTurnId)
-        : { state: 'missing' as const };
-    const turn = read.state === 'ready' ? [read.turn] : [];
-    await sessionDoc.setLastModel(clone(latestSessionModel(turn)));
-  };
+  syncModelSummary = remotePeerWrite
+    ? async () => {}
+    : async () => {
+        const position = latestModelTurnId ? positionById.get(latestModelTurnId) : undefined;
+        const cached = position === undefined ? undefined : entries[position];
+        const read = cached
+          ? { state: 'ready' as const, turn: cached }
+          : latestModelTurnId
+            ? operationCursor !== undefined
+              ? await readPrivateTurn(latestModelTurnId)
+              : await history.readTurn(latestModelTurnId)
+            : { state: 'missing' as const };
+        const turn = read.state === 'ready' ? [read.turn] : [];
+        await sessionDoc.setLastModel(clone(latestSessionModel(turn)));
+      };
   await syncModelSummary();
 
   const pendingSeen = new Map<string, Promise<void>>();
@@ -4792,21 +4796,24 @@ const createNodeServicesForLease = async (
 
 const createNodeServices = async (
   sessionDoc: SessionDocument,
-  ownerOptions: RoostNativeOptions = {}
+  ownerOptions: RoostNativeOptions & { readonly overrideEncryptedDbPath?: boolean } = {}
 ) => {
   let lease: OwnerLease | undefined;
   try {
     if (sessionDoc.handle?.doc.getByPath('roostHistoryCursor/cursor') !== undefined)
       throw new Error('Unsupported Roost control publication format; create a new test session');
     lease = await acquireOwner(
-      sessionDoc.encryptedRepositoryDirectory
-        ? {
-            dbPath: join(sessionDoc.encryptedRepositoryDirectory, 'roost', 'history.sqlite3'),
-            allowedOwners: 'owner-only',
-          }
-        : ownerOptions
+      ownerOptions.overrideEncryptedDbPath && ownerOptions.dbPath
+        ? ownerOptions
+        : sessionDoc.encryptedRepositoryDirectory
+          ? {
+              dbPath: join(sessionDoc.encryptedRepositoryDirectory, 'roost', 'history.sqlite3'),
+            }
+          : ownerOptions
     );
-    return await createNodeServicesForLease(sessionDoc, lease);
+    return await createNodeServicesForLease(sessionDoc, lease, {
+      remotePeerWrite: ownerOptions.overrideEncryptedDbPath === true,
+    });
   } catch (error) {
     reportRoostHistoryFailure(error, { stage: 'initialize', sessionId: sessionDoc.sessionId });
     await lease?.release().catch(() => undefined);
@@ -4814,16 +4821,23 @@ const createNodeServices = async (
   }
 };
 
+/** Create Roost Node services targeting an explicit or default SQLite store. */
+export const createRoostNodeSessionServices = createNodeServices;
+
+/** Create a Roost Node SessionBackend factory targeting an explicit or default SQLite store. */
+export function createRoostNodeSessionBackendFactory(
+  options: RoostNativeOptions = {}
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory((sessionDoc) => createNodeServices(sessionDoc, options));
+}
+
 let installed = false;
 
 /** Install the local Node owner adapter once for the daemon process. */
 export function installRoostNodeSessionBackend(options: RoostNativeOptions = {}): void {
   if (installed) return;
   installedNativeOptions = options;
-  registerSessionBackendFactory(
-    'roost',
-    createRoostSessionBackendFactory((sessionDoc) => createNodeServices(sessionDoc, options))
-  );
+  registerSessionBackendFactory('roost', createRoostNodeSessionBackendFactory(options));
   installed = true;
 }
 

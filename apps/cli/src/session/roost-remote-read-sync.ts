@@ -15,6 +15,7 @@ import {
   Semaphore,
   Stream as EffectStream,
 } from 'effect';
+import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import {
   DurableFailure,
   StreamsAuth,
@@ -119,6 +120,9 @@ export type RoostRemoteReadSyncOptions = {
   readonly auth: RoostStreamsSyncAuth;
   readonly logger: Logger;
   readonly fetch?: typeof fetch;
+  readonly payloadProtection?: {
+    readonly resolveProvider: (sessionId: SessionId) => PayloadProtectionProvider;
+  };
   readonly dbPath?: string;
   readonly acquireClient?: () => Promise<RoostRemoteReadClientLease>;
   readonly maxResidentRooms?: number;
@@ -652,6 +656,12 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   const runFork = Effect.runForkWith(serviceContext);
   const runPromise = Effect.runPromiseWith(serviceContext);
   const bucketId = options.bucketId ?? LORO_STREAMS_BUCKET_ID;
+  if (
+    options.payloadProtection &&
+    (!options.bucketId || options.bucketId === LORO_STREAMS_BUCKET_ID)
+  ) {
+    throw new Error('Encrypted Roost remote read sync requires a non-plaintext bucketId');
+  }
   const maxResidentRooms = options.maxResidentRooms ?? DEFAULT_MAX_RESIDENT_ROOMS;
   const idleUnsubscribeMs = options.idleUnsubscribeMs ?? DEFAULT_IDLE_UNSUBSCRIBE_MS;
   const releaseTimeoutMs = options.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
@@ -1626,6 +1636,16 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                 releaseTimeoutMs,
                 maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
                 backwardPageBytes: BACKWARD_PAGE_BYTES,
+                ...(options.payloadProtection
+                  ? {
+                      payloadProtectionRequired: true,
+                      e2ee: {
+                        provider: options.payloadProtection.resolveProvider(sessionId),
+                        readPolicy: 'encrypted-only' as const,
+                        writePolicy: 'encrypt' as const,
+                      },
+                    }
+                  : {}),
                 adapter,
                 persistence,
               }).pipe(
@@ -2344,26 +2364,36 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         const sweep = idleSweepFiber;
         idleSweepFiber = undefined;
         sessionListeners.clear();
+        const closeStartedAt = yield* Clock.currentTimeMillis;
+        const remainingPreLeaseMs = Effect.map(Clock.currentTimeMillis, (now) =>
+          Math.max(1, releaseTimeoutMs - Math.max(0, now - closeStartedAt))
+        );
         const trackedFibers = [...backgrounds, ...(sweep ? [sweep] : [])];
         if (trackedFibers.length > 0) {
-          yield* awaitBounded(
-            Effect.forEach(trackedFibers, (fiber) => Fiber.interrupt(fiber), {
-              concurrency: 'unbounded',
-            }),
-            releaseTimeoutMs
+          yield* Effect.flatMap(remainingPreLeaseMs, (budgetMs) =>
+            awaitBounded(
+              Effect.forEach(trackedFibers, (fiber) => Fiber.interrupt(fiber), {
+                concurrency: 'unbounded',
+              }),
+              budgetMs
+            )
           );
         }
         if (activeJoinCount > 0) {
           activeJoinIdle ??= Deferred.makeUnsafe<void>();
-          yield* awaitBounded(Deferred.await(activeJoinIdle), releaseTimeoutMs);
+          yield* Effect.flatMap(remainingPreLeaseMs, (budgetMs) =>
+            awaitBounded(Deferred.await(activeJoinIdle!), budgetMs)
+          );
         }
         const roomsToClose = [...new Set([...rooms.values(), ...closingRooms])];
         if (roomsToClose.length > 0) {
-          yield* awaitBounded(
-            Effect.forEach(roomsToClose, (room) => closeRoom(room), {
-              concurrency: 'unbounded',
-            }),
-            releaseTimeoutMs
+          yield* Effect.flatMap(remainingPreLeaseMs, (budgetMs) =>
+            awaitBounded(
+              Effect.forEach(roomsToClose, (room) => closeRoom(room), {
+                concurrency: 'unbounded',
+              }),
+              budgetMs
+            )
           );
         }
         rooms.clear();
@@ -2375,7 +2405,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         recentRemoteWrites.clear();
 
         if (clientAcquiring) {
-          yield* awaitBounded(Deferred.await(clientAcquiring).pipe(Effect.exit), releaseTimeoutMs);
+          yield* Effect.flatMap(remainingPreLeaseMs, (budgetMs) =>
+            awaitBounded(Deferred.await(clientAcquiring!).pipe(Effect.exit), budgetMs)
+          );
         }
         const lease = clientLease;
         clientLease = undefined;
@@ -2483,12 +2515,13 @@ export class RoostRemoteReadSyncLegacy {
       try {
         await this.runtime.runPromise(this.service.close);
       } finally {
+        const tailBudgetMs = Math.min(this.releaseTimeoutMs, 500);
         await this.runtime
-          .runPromise(awaitBounded(Scope.close(this.scope, Exit.void), this.releaseTimeoutMs))
+          .runPromise(awaitBounded(Scope.close(this.scope, Exit.void), tailBudgetMs))
           .catch(() => {});
-        await Effect.runPromise(
-          awaitBounded(this.runtime.disposeEffect, this.releaseTimeoutMs)
-        ).catch(() => {});
+        await Effect.runPromise(awaitBounded(this.runtime.disposeEffect, tailBudgetMs)).catch(
+          () => {}
+        );
       }
     })());
   }

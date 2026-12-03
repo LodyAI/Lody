@@ -192,7 +192,7 @@ import {
   E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-  E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+  E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
@@ -4769,7 +4769,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
           ...(this.sorbetCredentials
@@ -7347,7 +7347,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
           ...(this.sorbetCredentials
@@ -8345,12 +8345,9 @@ export class MessageHandler {
 
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal,
-    context?: import('./e2ee/feature-rpc').EncryptedFeatureContext
+    signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
     try {
-      if (request.method === 'session/history-write' && context)
-        return await this.handleEncryptedHistoryWrite(request, context);
       const result = await this.dispatchLocalMachineRpc(request, signal);
       return { ok: true, result };
     } catch (error) {
@@ -8537,17 +8534,6 @@ export class MessageHandler {
     };
 
     switch (request.method) {
-      case 'session/history-write':
-        throw new Error('e2ee_verified_request_required');
-      case 'session/history-read':
-        return SessionHistoryReadResponseSchema.parse(
-          await this.readSessionHistoryForRpc(
-            request.params.sessionId,
-            request.params.query,
-            signal
-          )
-        );
-
       case 'machine/acp-interaction':
         throw new Error('e2ee_feature_unavailable');
       case 'machine/status':
@@ -9262,33 +9248,6 @@ export class MessageHandler {
     return await this.withdrawQueuedInput(args);
   }
 
-  private async handleEncryptedHistoryWrite(
-    request: Extract<LocalMachineRpcRequestValidated, { method: 'session/history-write' }>,
-    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
-  ): Promise<LocalMachineRpcResponse> {
-    const { sessionId, operation, payload } = request.params;
-    const entry = parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as SessionHistoryInput;
-    if (!context.requester || entry.userId !== context.requester.accountId)
-      throw new Error('e2ee_feature_requester');
-    await this.workspaceDocument.verifyRoostInput(sessionId, entry, context.requesterDevice);
-    const assertCurrent = () => {
-      if (
-        !context.authority ||
-        context.authority.signal.aborted ||
-        context.signal.aborted ||
-        !context.authority.isCurrent()
-      )
-        throw new Error('e2ee_authority_changed');
-    };
-    assertCurrent();
-    return {
-      ok: true,
-      result: SessionHistoryWriteResponseSchema.parse(
-        await this.writeSessionHistoryForRpc(sessionId, operation, { entry }, assertCurrent)
-      ),
-    };
-  }
-
   /** Session and project work the encrypted receiver admitted for a verified signer. It
    * runs as the signer's execution identity, passed beside the signed request. */
   async handleEncryptedSessionWork(
@@ -9883,7 +9842,7 @@ export class MessageHandler {
     sessionId: SessionId,
     operation: SessionHistoryWriteOperation,
     rawPayload: Record<string, unknown>,
-    assertCurrent?: () => void
+    options?: { allowLocalEncrypted?: boolean }
   ): Promise<SessionHistoryWriteResponse> {
     try {
       await this.resolveSessionHistoryOwnerSessionId(sessionId);
@@ -9893,9 +9852,8 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
-      if (this.encryptedAttachments && !assertCurrent)
+      if (this.encryptedAttachments && !options?.allowLocalEncrypted)
         throw new Error('e2ee_verified_request_required');
-      assertCurrent?.();
       const payload = rawPayload;
       let result: unknown;
       switch (operation) {
@@ -9903,8 +9861,7 @@ export class MessageHandler {
           if (!backend.inputAcceptance?.acceptAndDispatch)
             throw new Error('Input dispatch is unavailable');
           const receipt = await backend.inputAcceptance.acceptAndDispatch(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           result = receipt;
           if (receipt.status === 'accepted' && receipt.active && !this.cleanedUp)
@@ -9914,8 +9871,7 @@ export class MessageHandler {
         case 'accept_input':
           if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
           result = await backend.inputAcceptance.accept(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           break;
         case 'append':
@@ -10045,7 +10001,8 @@ export class MessageHandler {
     try {
       if (message.workspaceId !== this.workspaceId || message.machineId !== this.machineId)
         throw new Error('History subscription target mismatch');
-      if (this.encryptedAttachments) throw new Error('e2ee_history_backend_unavailable');
+      if (this.encryptedAttachments && context.source !== 'local')
+        throw new Error('e2ee_history_backend_unavailable');
       await this.subscribeSessionHistory({
         sessionId,
         subscriber: 'local',
@@ -10064,13 +10021,19 @@ export class MessageHandler {
     message: SessionHistoryWriteRequest,
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
-    if (message.workspaceId !== this.workspaceId) {
+    if (
+      message.workspaceId !== this.workspaceId ||
+      (this.encryptedAttachments && dispatchContext.source !== 'local')
+    ) {
       dispatchContext.send({
         type: 'session/history-write_response',
         sessionId: message.sessionId,
         operation: message.operation,
         success: false,
-        error: `Workspace mismatch for session ${message.sessionId}`,
+        error:
+          message.workspaceId !== this.workspaceId
+            ? `Workspace mismatch for session ${message.sessionId}`
+            : 'Session history write access was refused.',
       });
       return;
     }
@@ -10092,7 +10055,8 @@ export class MessageHandler {
       await this.writeSessionHistoryForRpc(
         message.sessionId,
         message.operation,
-        message.payload as Record<string, unknown>
+        message.payload as Record<string, unknown>,
+        { allowLocalEncrypted: dispatchContext.source === 'local' }
       )
     );
   }

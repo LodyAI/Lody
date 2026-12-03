@@ -912,7 +912,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     clearDocuments = () => documents.clear();
     const document = Effect.fnUntraced(function* (
       resource: string,
-      model: 'loro' | 'flock',
+      model: 'loro' | 'flock' | 'roost',
       epoch: number | 'current' = 'current'
     ) {
       if (closed) return yield* fail('closed');
@@ -1796,7 +1796,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       status: () => run(status()),
       document: (
         resource: string,
-        model: 'loro' | 'flock',
+        model: 'loro' | 'flock' | 'roost',
         writeEpoch: number | 'current' = 'current'
       ) =>
         Effect.suspend(() => {

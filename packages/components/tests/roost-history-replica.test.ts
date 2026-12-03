@@ -1,5 +1,17 @@
+import { createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Effect, Exit, Result, Scope } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import {
+  Bytes,
+  commitEpochKey,
+  encodeCbor,
+  hashRecordBytes,
+  verifyLedger,
+  type DeviceSigner,
+} from '@lody/e2ee-core/protocol';
+import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
+import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { StoreError } from '@loro-dev/roost';
 import { fromApplicationJson, type LodyHistory } from '@loro-dev/roost/lody-history';
 import {
@@ -11,6 +23,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { encryptedRoostHistoryRoom } from '@lody/shared/workspace-streams-content';
 import type { SessionTurn } from '@lody/shared/session-data';
 import {
   createRoostHistoryReplica,
@@ -43,6 +56,8 @@ function createMockRoostStreamsServer() {
   let postGate: Promise<void> | null = null;
   const backwardRequests: number[] = [];
   const postedBatches: Uint8Array[][] = [];
+  const postedRawBodies: Uint8Array[] = [];
+  const requestedPaths: string[] = [];
   const sseHandles = new Set<{
     close: () => void;
     push: (body: Uint8Array, updatedOffset: string) => void;
@@ -63,7 +78,10 @@ function createMockRoostStreamsServer() {
     const url = new URL(
       typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     );
-    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    requestedPaths.push(url.pathname);
+    const method = (
+      init?.method ?? (input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
     if (refuseStatus !== null) {
       return new Response(JSON.stringify({ error: 'refused' }), { status: refuseStatus });
     }
@@ -114,7 +132,12 @@ function createMockRoostStreamsServer() {
       const startOffset = totalBytes;
       totalBytes += raw.byteLength;
       chunks.push({ index: chunks.length, startOffset, endOffset: totalBytes, body: raw });
-      postedBatches.push(decodeRoostStreamItems(raw));
+      postedRawBodies.push(raw);
+      try {
+        postedBatches.push(decodeRoostStreamItems(raw));
+      } catch {
+        // Encrypted LSCE v2 bodies are opaque ciphertext envelopes.
+      }
       return new Response(null, {
         status: 204,
         headers: {
@@ -190,6 +213,8 @@ function createMockRoostStreamsServer() {
     appendItems,
     backwardRequests,
     postedBatches,
+    postedRawBodies,
+    requestedPaths,
     get forwardReadCount() {
       return forwardReadCount;
     },
@@ -215,10 +240,7 @@ async function buildRoostFrameChunks(
   workspaceId: WorkspaceId,
   sessionId: SessionId,
   writerSeedByte: number,
-  build: (ctx: {
-    history: LodyHistory;
-    pullChunk: () => Promise<Uint8Array[]>;
-  }) => Promise<void>
+  build: (ctx: { history: LodyHistory; pullChunk: () => Promise<Uint8Array[]> }) => Promise<void>
 ): Promise<void> {
   const producer = await createRoostFrameProducer(workspaceId, sessionId, writerSeedByte);
   try {
@@ -321,139 +343,147 @@ afterEach(() => {
 });
 
 describe('createRoostHistoryReplica (M4)', () => {
-  it('stops tail-join once 40 visible primaries arrive, pages older chunks on demand, and backfills all on readPublishedSnapshot', { timeout: 15_000 }, async () => {
-    const workspaceId = 'ws-paging' as WorkspaceId;
-    const sessionId = 'sess-paging' as SessionId;
-    const server = createMockRoostStreamsServer();
-    await seedUserTurnChunks(server, workspaceId, sessionId, 11, [5, 20, 20], 'turn-', 'msg-');
+  it(
+    'stops tail-join once 40 visible primaries arrive, pages older chunks on demand, and backfills all on readPublishedSnapshot',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-paging' as WorkspaceId;
+      const sessionId = 'sess-paging' as SessionId;
+      const server = createMockRoostStreamsServer();
+      await seedUserTurnChunks(server, workspaceId, sessionId, 11, [5, 20, 20], 'turn-', 'msg-');
 
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const replica = makeReplica({
-      workspaceId,
-      sessionId,
-      dbSuffix: 'paging',
-      seedByte: 21,
-      disableWebLocks: true,
-      fetch: server.fetch,
-      token: 'tok-paging',
-    });
-
-    try {
-      const latest = await replica.history.readLatestDirectoryPage!(40);
-      expect(latest.rows).toHaveLength(40);
-      expect(latest.rows[0]!.turnId).toBe('turn-05');
-      expect(latest.rows[39]!.turnId).toBe('turn-44');
-      expect(latest.hasMoreOlder).toBe(true);
-      expect(latest.cursor).toMatch(/^[0-9a-f]{32}$/);
-      expect(server.backwardRequests).toEqual([2, 1]);
-
-      const older = await replica.history.readOlderDirectoryPage!(latest.cursor!, 20);
-      expect(older.rows).toHaveLength(5);
-      expect(older.rows[0]!.turnId).toBe('turn-00');
-      expect(older.rows[4]!.turnId).toBe('turn-04');
-      expect(older.hasMoreOlder).toBe(false);
-      expect(older.cursor).toBeNull();
-      expect(server.backwardRequests).toEqual([2, 1, 0]);
-    } finally {
-      replica.dispose();
-    }
-
-    server.backwardRequests.length = 0;
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const replica2 = makeReplica({
-      workspaceId,
-      sessionId,
-      dbSuffix: 'snapshot',
-      seedByte: 22,
-      disableWebLocks: true,
-      fetch: server.fetch,
-      token: 'tok-snap',
-    });
-    try {
-      await replica2.prepareLatestWindow();
-      expect(server.backwardRequests).toEqual([2, 1]);
-      const all = await replica2.readPublishedSnapshot();
-      expect(all).toHaveLength(45);
-      expect(all[0]!.id).toBe('turn-00');
-      expect(all[44]!.id).toBe('turn-44');
-      expect(server.backwardRequests).toEqual([2, 1, 0]);
-    } finally {
-      replica2.dispose();
-    }
-  });
-
-  it('automatically backfills missing same-turn sequence prefixes across backward page boundaries', { timeout: 15_000 }, async () => {
-    const workspaceId = 'ws-gap' as WorkspaceId;
-    const sessionId = 'sess-gap' as SessionId;
-    const server = createMockRoostStreamsServer();
-
-    await buildRoostFrameChunks(workspaceId, sessionId, 13, async ({ history, pullChunk }) => {
-      const created = await history.accept({
-        kind: 'message',
-        businessId: 'assistant-split',
-        segmentId: 'primary',
-        parents: [],
-        content: fromApplicationJson({
-          id: 'assistant-split',
-          role: 'assistant',
-          timestamp: '2026-11-01T00:00:00.000Z',
-          finished: false,
-          items: [{ type: 'text', text: 'prefix-' }],
-          fileDiff: [],
-        }),
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const replica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'paging',
+        seedByte: 21,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        token: 'tok-paging',
       });
-      server.appendItems(await pullChunk());
 
-      await history.append(created.turnId, 1n, [
-        {
-          kind: 'appendText',
-          path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
-          text: 'suffix',
-        },
-      ]);
-      await history.finish(created.turnId, 2n);
-      for (let i = 0; i < 40; i += 1) {
-        const parent = await history.latestSealedTurn();
-        const id = `tail-${String(i).padStart(2, '0')}`;
-        await history.accept(
-          {
-            kind: 'message',
-            businessId: id,
-            segmentId: 'primary',
-            parents: parent ? [parent] : [],
-            content: fromApplicationJson(makeUserTurn(id, `t-${i}`, i)),
-          },
-          { seal: true }
-        );
+      try {
+        const latest = await replica.history.readLatestDirectoryPage!(40);
+        expect(latest.rows).toHaveLength(40);
+        expect(latest.rows[0]!.turnId).toBe('turn-05');
+        expect(latest.rows[39]!.turnId).toBe('turn-44');
+        expect(latest.hasMoreOlder).toBe(true);
+        expect(latest.cursor).toMatch(/^[0-9a-f]{32}$/);
+        expect(server.backwardRequests).toEqual([2, 1]);
+
+        const older = await replica.history.readOlderDirectoryPage!(latest.cursor!, 20);
+        expect(older.rows).toHaveLength(5);
+        expect(older.rows[0]!.turnId).toBe('turn-00');
+        expect(older.rows[4]!.turnId).toBe('turn-04');
+        expect(older.hasMoreOlder).toBe(false);
+        expect(older.cursor).toBeNull();
+        expect(server.backwardRequests).toEqual([2, 1, 0]);
+      } finally {
+        replica.dispose();
       }
-      server.appendItems(await pullChunk());
-    });
 
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const replica = makeReplica({
-      workspaceId,
-      sessionId,
-      dbSuffix: 'gap',
-      seedByte: 23,
-      disableWebLocks: true,
-      fetch: server.fetch,
-      token: 'tok-gap',
-    });
-
-    try {
-      await replica.prepareLatestWindow();
-      expect(server.backwardRequests).toEqual([1, 0]);
-      expect(await replica.history.readTurn('assistant-split')).toMatchObject({
-        state: 'ready',
-        turn: {
-          id: 'assistant-split',
-          items: [{ type: 'text', text: 'prefix-suffix' }],
-        },
+      server.backwardRequests.length = 0;
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const replica2 = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'snapshot',
+        seedByte: 22,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        token: 'tok-snap',
       });
-    } finally {
-      replica.dispose();
+      try {
+        await replica2.prepareLatestWindow();
+        expect(server.backwardRequests).toEqual([2, 1]);
+        const all = await replica2.readPublishedSnapshot();
+        expect(all).toHaveLength(45);
+        expect(all[0]!.id).toBe('turn-00');
+        expect(all[44]!.id).toBe('turn-44');
+        expect(server.backwardRequests).toEqual([2, 1, 0]);
+      } finally {
+        replica2.dispose();
+      }
     }
-  });
+  );
+
+  it(
+    'automatically backfills missing same-turn sequence prefixes across backward page boundaries',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-gap' as WorkspaceId;
+      const sessionId = 'sess-gap' as SessionId;
+      const server = createMockRoostStreamsServer();
+
+      await buildRoostFrameChunks(workspaceId, sessionId, 13, async ({ history, pullChunk }) => {
+        const created = await history.accept({
+          kind: 'message',
+          businessId: 'assistant-split',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'assistant-split',
+            role: 'assistant',
+            timestamp: '2026-11-01T00:00:00.000Z',
+            finished: false,
+            items: [{ type: 'text', text: 'prefix-' }],
+            fileDiff: [],
+          }),
+        });
+        server.appendItems(await pullChunk());
+
+        await history.append(created.turnId, 1n, [
+          {
+            kind: 'appendText',
+            path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
+            text: 'suffix',
+          },
+        ]);
+        await history.finish(created.turnId, 2n);
+        for (let i = 0; i < 40; i += 1) {
+          const parent = await history.latestSealedTurn();
+          const id = `tail-${String(i).padStart(2, '0')}`;
+          await history.accept(
+            {
+              kind: 'message',
+              businessId: id,
+              segmentId: 'primary',
+              parents: parent ? [parent] : [],
+              content: fromApplicationJson(makeUserTurn(id, `t-${i}`, i)),
+            },
+            { seal: true }
+          );
+        }
+        server.appendItems(await pullChunk());
+      });
+
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const replica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'gap',
+        seedByte: 23,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        token: 'tok-gap',
+      });
+
+      try {
+        await replica.prepareLatestWindow();
+        expect(server.backwardRequests).toEqual([1, 0]);
+        expect(await replica.history.readTurn('assistant-split')).toMatchObject({
+          state: 'ready',
+          turn: {
+            id: 'assistant-split',
+            items: [{ type: 'text', text: 'prefix-suffix' }],
+          },
+        });
+      } finally {
+        replica.dispose();
+      }
+    }
+  );
 
   it('supports direct acceptUserTurn, upload ACK & timeout, idempotent retries, conflicts, respondPermission, and compareTurnOrder', async () => {
     const workspaceId = 'ws-writes' as WorkspaceId;
@@ -593,66 +623,78 @@ describe('createRoostHistoryReplica (M4)', () => {
     }
   });
 
-  it('elects one Web Locks leader across tabs, delegates older reads and uploads from follower, and fails over cleanly', { timeout: 15_000 }, async () => {
-    const workspaceId = 'ws-tabs' as WorkspaceId;
-    const sessionId = 'sess-tabs' as SessionId;
-    const server = createMockRoostStreamsServer();
-    await seedUserTurnChunks(server, workspaceId, sessionId, 15, [5, 20, 20], 'tab-turn-', 'tab-');
-
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
-
-    const makeTab = () =>
-      makeReplica({
+  it(
+    'elects one Web Locks leader across tabs, delegates older reads and uploads from follower, and fails over cleanly',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-tabs' as WorkspaceId;
+      const sessionId = 'sess-tabs' as SessionId;
+      const server = createMockRoostStreamsServer();
+      await seedUserTurnChunks(
+        server,
         workspaceId,
         sessionId,
-        dbSuffix: 'multi-tab',
-        seedByte: 25,
-        fetch: server.fetch,
-        token: 'tok-tabs',
-      });
-
-    const tabA = makeTab();
-    const tabB = makeTab();
-    try {
-      await tabA.prepareLatestWindow();
-      expect(server.backwardRequests).toEqual([2, 1]);
-      const forwardAfterA = server.forwardReadCount;
-
-      await tabB.prepareLatestWindow();
-      expect(server.forwardReadCount).toBe(forwardAfterA);
-      const latestFromB = await tabB.history.readLatestDirectoryPage!(40);
-      expect(latestFromB.rows).toHaveLength(40);
-      expect(latestFromB.hasMoreOlder).toBe(true);
-
-      const olderFromB = await tabB.history.readOlderDirectoryPage!(latestFromB.cursor!, 20);
-      expect(olderFromB.rows).toHaveLength(5);
-      expect(olderFromB.rows[0]!.turnId).toBe('tab-turn-00');
-      expect(olderFromB.hasMoreOlder).toBe(false);
-      expect(server.backwardRequests).toEqual([2, 1, 0]);
-
-      const acceptedB = await tabB.acceptUserTurn(
-        makeUserTurn('follower-u-1', 'written on tab B', 10)
+        15,
+        [5, 20, 20],
+        'tab-turn-',
+        'tab-'
       );
-      expect(await acceptedB.waitForUploadAck(5_000)).toBe(true);
-      expect(await tabA.history.readTurn('follower-u-1')).toMatchObject({
-        state: 'ready',
-        turn: { id: 'follower-u-1' },
-      });
-      const postsBeforeFailover = server.postedBatches.length;
-      expect(postsBeforeFailover).toBeGreaterThan(0);
 
-      tabA.dispose();
-      const acceptedPromoted = await tabB.acceptUserTurn(
-        makeUserTurn('promoted-u-2', 'after failover', 11)
-      );
-      expect(await acceptedPromoted.waitForUploadAck(5_000)).toBe(true);
-      expect(server.postedBatches.length).toBeGreaterThan(postsBeforeFailover);
-    } finally {
-      tabA.dispose();
-      tabB.dispose();
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+      const makeTab = () =>
+        makeReplica({
+          workspaceId,
+          sessionId,
+          dbSuffix: 'multi-tab',
+          seedByte: 25,
+          fetch: server.fetch,
+          token: 'tok-tabs',
+        });
+
+      const tabA = makeTab();
+      const tabB = makeTab();
+      try {
+        await tabA.prepareLatestWindow();
+        expect(server.backwardRequests).toEqual([2, 1]);
+        const forwardAfterA = server.forwardReadCount;
+
+        await tabB.prepareLatestWindow();
+        expect(server.forwardReadCount).toBe(forwardAfterA);
+        const latestFromB = await tabB.history.readLatestDirectoryPage!(40);
+        expect(latestFromB.rows).toHaveLength(40);
+        expect(latestFromB.hasMoreOlder).toBe(true);
+
+        const olderFromB = await tabB.history.readOlderDirectoryPage!(latestFromB.cursor!, 20);
+        expect(olderFromB.rows).toHaveLength(5);
+        expect(olderFromB.rows[0]!.turnId).toBe('tab-turn-00');
+        expect(olderFromB.hasMoreOlder).toBe(false);
+        expect(server.backwardRequests).toEqual([2, 1, 0]);
+
+        const acceptedB = await tabB.acceptUserTurn(
+          makeUserTurn('follower-u-1', 'written on tab B', 10)
+        );
+        expect(await acceptedB.waitForUploadAck(5_000)).toBe(true);
+        expect(await tabA.history.readTurn('follower-u-1')).toMatchObject({
+          state: 'ready',
+          turn: { id: 'follower-u-1' },
+        });
+        const postsBeforeFailover = server.postedBatches.length;
+        expect(postsBeforeFailover).toBeGreaterThan(0);
+
+        tabA.dispose();
+        const acceptedPromoted = await tabB.acceptUserTurn(
+          makeUserTurn('promoted-u-2', 'after failover', 11)
+        );
+        expect(await acceptedPromoted.waitForUploadAck(5_000)).toBe(true);
+        expect(server.postedBatches.length).toBeGreaterThan(postsBeforeFailover);
+      } finally {
+        tabA.dispose();
+        tabB.dispose();
+      }
     }
-  });
+  );
 
   it('purges local replica data and fails closed across leader and follower on terminal HTTP 403 refusal', async () => {
     const workspaceId = 'ws-refuse' as WorkspaceId;
@@ -738,7 +780,9 @@ describe('createRoostHistoryReplica (M4)', () => {
     });
     try {
       await roReplica.prepareLatestWindow();
-      const accepted = await roReplica.acceptUserTurn(makeUserTurn('u-ro-write', 'blocked write', 1));
+      const accepted = await roReplica.acceptUserTurn(
+        makeUserTurn('u-ro-write', 'blocked write', 1)
+      );
       await expect(accepted.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
       expect(roReplica.syncStatus()).toMatchObject({
         phase: 'ready',
@@ -918,304 +962,320 @@ describe('createRoostHistoryReplica (M4)', () => {
     }
   });
 
-  it('does not self-invalidate observe during readOlderDirectoryPage, chunks >256 readTurns, and syncs Streams in lookupUserTurn before concluding unobserved', { timeout: 15_000 }, async () => {
-    const workspaceId = 'ws-r3' as WorkspaceId;
-    const sessionId = 'sess-r3' as SessionId;
-    const server = createMockRoostStreamsServer();
-    await seedUserTurnChunks(server, workspaceId, sessionId, 37, [5, 20, 20], 'r3-turn-', 'body-');
-
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const replica = makeReplica({
-      workspaceId,
-      sessionId,
-      dbSuffix: 'r3-paging',
-      seedByte: 37,
-      disableWebLocks: true,
-      fetch: server.fetch,
-      token: 'tok-r3',
-    });
-
-    try {
-      let structureEventsDuringOlder = 0;
-      let watchingOlder = false;
-      const obs = replica.history.observe((change) => {
-        if (watchingOlder && change.kind === 'structure') structureEventsDuringOlder += 1;
-      });
-      const initialPage = await obs.initialPage!;
-      expect(initialPage.rows).toHaveLength(40);
-      expect(initialPage.hasMoreOlder).toBe(true);
-
-      watchingOlder = true;
-      const older = await replica.history.readOlderDirectoryPage!(initialPage.cursor!, 20);
-      watchingOlder = false;
-      expect(older.rows).toHaveLength(5);
-      expect(structureEventsDuringOlder).toBe(0);
-      obs.unsubscribe();
-
-      const manyIds = Array.from({ length: 270 }, (_, idx) =>
-        idx < 45 ? `r3-turn-${String(idx).padStart(2, '0')}` : `missing-${idx}`
+  it(
+    'does not self-invalidate observe during readOlderDirectoryPage, chunks >256 readTurns, and syncs Streams in lookupUserTurn before concluding unobserved',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-r3' as WorkspaceId;
+      const sessionId = 'sess-r3' as SessionId;
+      const server = createMockRoostStreamsServer();
+      await seedUserTurnChunks(
+        server,
+        workspaceId,
+        sessionId,
+        37,
+        [5, 20, 20],
+        'r3-turn-',
+        'body-'
       );
-      const reads = await replica.history.readTurns!(manyIds);
-      expect(reads).toHaveLength(270);
-      expect(reads[0]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-00' } });
-      expect(reads[44]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-44' } });
-      expect(reads[269]).toEqual({ state: 'missing' });
-    } finally {
-      replica.dispose();
-    }
-
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const coldReplica = makeReplica({
-      workspaceId,
-      sessionId,
-      dbSuffix: 'r3-cold-lookup',
-      seedByte: 38,
-      disableWebLocks: true,
-      fetch: server.fetch,
-      token: 'tok-r3-cold',
-    });
-    try {
-      expect(
-        await coldReplica.lookupUserTurn(makeUserTurn('r3-turn-00', 'body-0', 0))
-      ).toMatchObject({
-        status: 'accepted',
-        turnId: 'r3-turn-00',
-        active: true,
-      });
-    } finally {
-      coldReplica.dispose();
-    }
-  });
-
-  it('suspends sync on sign-out, enforces cold-read refusal and backfill, and emits changed for live streaming edits', { timeout: 15_000 }, async () => {
-    const workspaceId = 'ws-r4' as WorkspaceId;
-    const sessionId = 'sess-r4' as SessionId;
-    const server = createMockRoostStreamsServer();
-    const producer = await createRoostFrameProducer(workspaceId, sessionId, 41, {
-      dbName: 'producer-r4-stream',
-    });
-    try {
-      const streamTurnId = await producer.runWithIdb(async () => {
-        for (let i = 0; i < 45; i += 1) {
-          const id = `r4-turn-${String(i).padStart(2, '0')}`;
-          await producer.history.accept(
-            {
-              kind: 'message',
-              businessId: id,
-              segmentId: 'primary',
-              parents: [],
-              content: fromApplicationJson(makeUserTurn(id, `msg-${i}`, i)),
-            },
-            { seal: true }
-          );
-          if (i === 19 || i === 44) server.appendItems(await producer.pullChunk());
-        }
-        const createdAssistant = await producer.history.accept(
-          {
-            kind: 'message',
-            businessId: 'r4-stream-assistant',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson({
-              id: 'r4-stream-assistant',
-              role: 'assistant',
-              timestamp: '2026-11-01T00:10:00.000Z',
-              finished: false,
-              items: [{ type: 'text', text: 'hello' }],
-              fileDiff: [],
-            }),
-          },
-          { seal: false }
-        );
-        server.appendItems(await producer.pullChunk());
-        return createdAssistant.turnId;
-      });
 
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-      vi.stubGlobal('navigator', { locks: createFakeLockManager() });
-
-      let allowed = true;
-      let grantCalls = 0;
       const replica = makeReplica({
         workspaceId,
         sessionId,
-        dbSuffix: 'r4-main',
-        seedByte: 42,
-        isSyncAllowed: () => allowed,
+        dbSuffix: 'r3-paging',
+        seedByte: 37,
+        disableWebLocks: true,
         fetch: server.fetch,
-        resolveStreamsTransport: async () => {
-          grantCalls += 1;
-          return { gatewayBaseUrl: BASE_URL, token: 'tok-r4' };
-        },
+        token: 'tok-r3',
       });
-      const events: { kind: string; ids?: readonly string[] }[] = [];
-      let obs: ReturnType<typeof replica.history.observe> | undefined;
+
       try {
-        obs = replica.history.observe((change) => {
-          events.push({
-            kind: change.kind,
-            ...(change.kind === 'changed' ? { ids: change.ids } : {}),
-          });
+        let structureEventsDuringOlder = 0;
+        let watchingOlder = false;
+        const obs = replica.history.observe((change) => {
+          if (watchingOlder && change.kind === 'structure') structureEventsDuringOlder += 1;
         });
-        await obs.initialPage!;
-        events.length = 0;
+        const initialPage = await obs.initialPage!;
+        expect(initialPage.rows).toHaveLength(40);
+        expect(initialPage.hasMoreOlder).toBe(true);
 
-        const editFrames = await producer.runWithIdb(async () => {
-          await producer.history.append(streamTurnId, 1n, [
-            {
-              kind: 'appendText',
-              path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
-              text: ' world',
-            },
-          ]);
-          return producer.pullChunk();
-        });
-        server.appendItems(editFrames);
-        server.closeSseStreams();
-        replica.refresh();
-        await vi.waitFor(() => {
-          expect(
-            events.some((e) => e.kind === 'changed' && e.ids?.includes('r4-stream-assistant'))
-          ).toBe(true);
-        });
-        expect(events.some((e) => e.kind === 'structure')).toBe(false);
+        watchingOlder = true;
+        const older = await replica.history.readOlderDirectoryPage!(initialPage.cursor!, 20);
+        watchingOlder = false;
+        expect(older.rows).toHaveLength(5);
+        expect(structureEventsDuringOlder).toBe(0);
+        obs.unsubscribe();
 
-        allowed = false;
-        await replica.suspendSync();
-        expect(replica.syncStatus().phase).toBe('idle');
-        const callsAfterSuspend = grantCalls;
-        replica.refresh();
-        await expect(replica.prepareLatestWindow()).rejects.toBeInstanceOf(
-          RoostCloudHistoryTransportError
+        const manyIds = Array.from({ length: 270 }, (_, idx) =>
+          idx < 45 ? `r3-turn-${String(idx).padStart(2, '0')}` : `missing-${idx}`
         );
-        await expect(
-          replica.acceptUserTurn(makeUserTurn('signed-out-u1', 'blocked', 1))
-        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
-        expect(grantCalls).toBe(callsAfterSuspend);
-
-        allowed = true;
-        await replica.prepareLatestWindow();
-        expect(replica.syncStatus().phase).toBe('ready');
-
-        let transient503 = false;
-        const serverRo = createMockRoostStreamsServer();
-        serverRo.setReadOnlyPosts(true);
-        const roFetch: typeof fetch = async (input, init) => {
-          if (transient503 && (!init?.method || init.method === 'GET')) {
-            return new Response('unavailable', { status: 503 });
-          }
-          return serverRo.fetch(input, init);
-        };
-        let followerAllowed = true;
-        const leaderRo = makeReplica({
-          workspaceId: 'ws-r4-wb' as WorkspaceId,
-          sessionId: 'sess-r4-wb' as SessionId,
-          dbSuffix: 'r4-wb',
-          seedByte: 44,
-          fetch: roFetch,
-          token: 'tok-wb',
-        });
-        const followerRo = makeReplica({
-          workspaceId: 'ws-r4-wb' as WorkspaceId,
-          sessionId: 'sess-r4-wb' as SessionId,
-          dbSuffix: 'r4-wb',
-          seedByte: 45,
-          isSyncAllowed: () => followerAllowed,
-          fetch: roFetch,
-          token: 'tok-wb',
-        });
-        try {
-          await Promise.all([leaderRo.prepareLatestWindow(), followerRo.prepareLatestWindow()]);
-          const wbTurn = makeUserTurn('wb-u1', 'blocked', 1);
-          const wbWrite = await leaderRo.acceptUserTurn(wbTurn);
-          await expect(wbWrite.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
-          expect(leaderRo.syncStatus()).toMatchObject({ writeBlocked: true, httpStatus: 403 });
-          await expect(leaderRo.lookupUserTurn(wbTurn)).rejects.toMatchObject({ status: 403 });
-
-          transient503 = true;
-          serverRo.closeSseStreams();
-          leaderRo.refresh();
-          await vi.waitFor(() => {
-            expect(leaderRo.syncStatus().writeBlocked).toBe(true);
-          });
-          transient503 = false;
-
-          followerAllowed = false;
-          await followerRo.suspendSync();
-          expect(followerRo.syncStatus().phase).toBe('idle');
-          serverRo.closeSseStreams();
-          leaderRo.refresh();
-          await vi.waitFor(() => {
-            expect(leaderRo.syncStatus().phase).toBe('ready');
-          });
-          expect(followerRo.syncStatus().phase).toBe('idle');
-          expect(leaderRo.syncStatus().writeBlocked).toBe(true);
-
-          serverRo.setReadOnlyPosts(false);
-          expect(await leaderRo.lookupUserTurn(wbTurn)).toMatchObject({
-            status: 'accepted',
-            turnId: wbTurn.id,
-            active: true,
-          });
-          expect(leaderRo.syncStatus().writeBlocked).toBeUndefined();
-          const recoveredWrite = await leaderRo.acceptUserTurn(
-            makeUserTurn('wb-u2', 'recovered', 2)
-          );
-          expect(await recoveredWrite.waitForUploadAck(2_000)).toBe(true);
-        } finally {
-          leaderRo.dispose();
-          followerRo.dispose();
-        }
+        const reads = await replica.history.readTurns!(manyIds);
+        expect(reads).toHaveLength(270);
+        expect(reads[0]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-00' } });
+        expect(reads[44]).toMatchObject({ state: 'ready', turn: { id: 'r3-turn-44' } });
+        expect(reads[269]).toEqual({ state: 'missing' });
       } finally {
-        obs?.unsubscribe();
         replica.dispose();
       }
 
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-      const coldReader = makeReplica({
+      const coldReplica = makeReplica({
         workspaceId,
         sessionId,
-        dbSuffix: 'r4-cold-read',
-        seedByte: 43,
+        dbSuffix: 'r3-cold-lookup',
+        seedByte: 38,
         disableWebLocks: true,
         fetch: server.fetch,
-        token: 'tok-r4-cold',
+        token: 'tok-r3-cold',
       });
       try {
-        expect(await coldReader.history.readTurn('r4-turn-00')).toMatchObject({
-          state: 'ready',
-          turn: { id: 'r4-turn-00' },
+        expect(
+          await coldReplica.lookupUserTurn(makeUserTurn('r3-turn-00', 'body-0', 0))
+        ).toMatchObject({
+          status: 'accepted',
+          turnId: 'r3-turn-00',
+          active: true,
         });
-        expect(await coldReader.history.count()).toBe(46);
       } finally {
-        coldReader.dispose();
+        coldReplica.dispose();
       }
-
-      server.setRefuseStatus(403);
-      const revokedCold = makeReplica({
-        workspaceId,
-        sessionId,
-        dbSuffix: 'r4-cold-read',
-        seedByte: 43,
-        disableWebLocks: true,
-        fetch: server.fetch,
-        token: 'tok-revoked',
-      });
-      try {
-        await expect(revokedCold.history.readTurn('r4-turn-00')).rejects.toMatchObject({
-          status: 403,
-        });
-        await expect(revokedCold.history.count()).rejects.toMatchObject({ status: 403 });
-        await expect(
-          revokedCold.respondPermission('req-cold', { outcome: 'cancelled' })
-        ).rejects.toMatchObject({ status: 403 });
-      } finally {
-        revokedCold.dispose();
-      }
-    } finally {
-      await producer.close();
     }
-  });
+  );
+
+  it(
+    'suspends sync on sign-out, enforces cold-read refusal and backfill, and emits changed for live streaming edits',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-r4' as WorkspaceId;
+      const sessionId = 'sess-r4' as SessionId;
+      const server = createMockRoostStreamsServer();
+      const producer = await createRoostFrameProducer(workspaceId, sessionId, 41, {
+        dbName: 'producer-r4-stream',
+      });
+      try {
+        const streamTurnId = await producer.runWithIdb(async () => {
+          for (let i = 0; i < 45; i += 1) {
+            const id = `r4-turn-${String(i).padStart(2, '0')}`;
+            await producer.history.accept(
+              {
+                kind: 'message',
+                businessId: id,
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson(makeUserTurn(id, `msg-${i}`, i)),
+              },
+              { seal: true }
+            );
+            if (i === 19 || i === 44) server.appendItems(await producer.pullChunk());
+          }
+          const createdAssistant = await producer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'r4-stream-assistant',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson({
+                id: 'r4-stream-assistant',
+                role: 'assistant',
+                timestamp: '2026-11-01T00:10:00.000Z',
+                finished: false,
+                items: [{ type: 'text', text: 'hello' }],
+                fileDiff: [],
+              }),
+            },
+            { seal: false }
+          );
+          server.appendItems(await producer.pullChunk());
+          return createdAssistant.turnId;
+        });
+
+        Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+        vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+        let allowed = true;
+        let grantCalls = 0;
+        const replica = makeReplica({
+          workspaceId,
+          sessionId,
+          dbSuffix: 'r4-main',
+          seedByte: 42,
+          isSyncAllowed: () => allowed,
+          fetch: server.fetch,
+          resolveStreamsTransport: async () => {
+            grantCalls += 1;
+            return { gatewayBaseUrl: BASE_URL, token: 'tok-r4' };
+          },
+        });
+        const events: { kind: string; ids?: readonly string[] }[] = [];
+        let obs: ReturnType<typeof replica.history.observe> | undefined;
+        try {
+          obs = replica.history.observe((change) => {
+            events.push({
+              kind: change.kind,
+              ...(change.kind === 'changed' ? { ids: change.ids } : {}),
+            });
+          });
+          await obs.initialPage!;
+          events.length = 0;
+
+          const editFrames = await producer.runWithIdb(async () => {
+            await producer.history.append(streamTurnId, 1n, [
+              {
+                kind: 'appendText',
+                path: [{ key: 'items' }, { index: 0n }, { key: 'text' }],
+                text: ' world',
+              },
+            ]);
+            return producer.pullChunk();
+          });
+          server.appendItems(editFrames);
+          server.closeSseStreams();
+          replica.refresh();
+          await vi.waitFor(() => {
+            expect(
+              events.some((e) => e.kind === 'changed' && e.ids?.includes('r4-stream-assistant'))
+            ).toBe(true);
+          });
+          expect(events.some((e) => e.kind === 'structure')).toBe(false);
+
+          allowed = false;
+          await replica.suspendSync();
+          expect(replica.syncStatus().phase).toBe('idle');
+          const callsAfterSuspend = grantCalls;
+          replica.refresh();
+          await expect(replica.prepareLatestWindow()).rejects.toBeInstanceOf(
+            RoostCloudHistoryTransportError
+          );
+          await expect(
+            replica.acceptUserTurn(makeUserTurn('signed-out-u1', 'blocked', 1))
+          ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+          expect(grantCalls).toBe(callsAfterSuspend);
+
+          allowed = true;
+          await replica.prepareLatestWindow();
+          expect(replica.syncStatus().phase).toBe('ready');
+
+          let transient503 = false;
+          const serverRo = createMockRoostStreamsServer();
+          serverRo.setReadOnlyPosts(true);
+          const roFetch: typeof fetch = async (input, init) => {
+            if (transient503 && (!init?.method || init.method === 'GET')) {
+              return new Response('unavailable', { status: 503 });
+            }
+            return serverRo.fetch(input, init);
+          };
+          let followerAllowed = true;
+          const leaderRo = makeReplica({
+            workspaceId: 'ws-r4-wb' as WorkspaceId,
+            sessionId: 'sess-r4-wb' as SessionId,
+            dbSuffix: 'r4-wb',
+            seedByte: 44,
+            fetch: roFetch,
+            token: 'tok-wb',
+          });
+          const followerRo = makeReplica({
+            workspaceId: 'ws-r4-wb' as WorkspaceId,
+            sessionId: 'sess-r4-wb' as SessionId,
+            dbSuffix: 'r4-wb',
+            seedByte: 45,
+            isSyncAllowed: () => followerAllowed,
+            fetch: roFetch,
+            token: 'tok-wb',
+          });
+          try {
+            await Promise.all([leaderRo.prepareLatestWindow(), followerRo.prepareLatestWindow()]);
+            const wbTurn = makeUserTurn('wb-u1', 'blocked', 1);
+            const wbWrite = await leaderRo.acceptUserTurn(wbTurn);
+            await expect(wbWrite.waitForUploadAck(200)).rejects.toMatchObject({ status: 403 });
+            expect(leaderRo.syncStatus()).toMatchObject({ writeBlocked: true, httpStatus: 403 });
+            await expect(leaderRo.lookupUserTurn(wbTurn)).rejects.toMatchObject({ status: 403 });
+
+            transient503 = true;
+            serverRo.closeSseStreams();
+            leaderRo.refresh();
+            await vi.waitFor(() => {
+              expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+            });
+            transient503 = false;
+
+            followerAllowed = false;
+            await followerRo.suspendSync();
+            expect(followerRo.syncStatus().phase).toBe('idle');
+            serverRo.closeSseStreams();
+            leaderRo.refresh();
+            await vi.waitFor(() => {
+              expect(leaderRo.syncStatus().phase).toBe('ready');
+            });
+            expect(followerRo.syncStatus().phase).toBe('idle');
+            expect(leaderRo.syncStatus().writeBlocked).toBe(true);
+
+            serverRo.setReadOnlyPosts(false);
+            expect(await leaderRo.lookupUserTurn(wbTurn)).toMatchObject({
+              status: 'accepted',
+              turnId: wbTurn.id,
+              active: true,
+            });
+            expect(leaderRo.syncStatus().writeBlocked).toBeUndefined();
+            const recoveredWrite = await leaderRo.acceptUserTurn(
+              makeUserTurn('wb-u2', 'recovered', 2)
+            );
+            expect(await recoveredWrite.waitForUploadAck(2_000)).toBe(true);
+          } finally {
+            leaderRo.dispose();
+            followerRo.dispose();
+          }
+        } finally {
+          obs?.unsubscribe();
+          replica.dispose();
+        }
+
+        Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+        const coldReader = makeReplica({
+          workspaceId,
+          sessionId,
+          dbSuffix: 'r4-cold-read',
+          seedByte: 43,
+          disableWebLocks: true,
+          fetch: server.fetch,
+          token: 'tok-r4-cold',
+        });
+        try {
+          expect(await coldReader.history.readTurn('r4-turn-00')).toMatchObject({
+            state: 'ready',
+            turn: { id: 'r4-turn-00' },
+          });
+          expect(await coldReader.history.count()).toBe(46);
+        } finally {
+          coldReader.dispose();
+        }
+
+        server.setRefuseStatus(403);
+        const revokedCold = makeReplica({
+          workspaceId,
+          sessionId,
+          dbSuffix: 'r4-cold-read',
+          seedByte: 43,
+          disableWebLocks: true,
+          fetch: server.fetch,
+          token: 'tok-revoked',
+        });
+        try {
+          await expect(revokedCold.history.readTurn('r4-turn-00')).rejects.toMatchObject({
+            status: 403,
+          });
+          await expect(revokedCold.history.count()).rejects.toMatchObject({ status: 403 });
+          await expect(
+            revokedCold.respondPermission('req-cold', { outcome: 'cancelled' })
+          ).rejects.toMatchObject({ status: 403 });
+        } finally {
+          revokedCold.dispose();
+        }
+      } finally {
+        await producer.close();
+      }
+    }
+  );
 
   it('forwards previousToken on 401 refresh, recovers closed IDB inside leader startup, heals stale pending upload markers, and works without BroadcastChannel', async () => {
     const server = createMockRoostStreamsServer();
@@ -1424,7 +1484,10 @@ describe('createRoostHistoryReplica (M4)', () => {
         if (transportGate) {
           transportEntered?.resolve();
           await transportGate.promise;
-          throw new LoroStreamsTokenAuthError('Missing Loro Streams token provider auth token', 401);
+          throw new LoroStreamsTokenAuthError(
+            'Missing Loro Streams token provider auth token',
+            401
+          );
         }
         return { token: 'tok-ok', gatewayBaseUrl: BASE_URL };
       },
@@ -1547,6 +1610,227 @@ describe('createRoostHistoryReplica (M4)', () => {
       });
     } finally {
       readerReplica.dispose();
+    }
+  });
+
+  it('syncs encrypted Roost replica over lody-ec with LSCE v2, enforces canWrite read-only, rejects lody bucket, and releases IndexedDB on close()', async () => {
+    const idbFactory = new IDBFactory();
+    Object.assign(globalThis, { indexedDB: idbFactory, IDBKeyRange });
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
+    const sessionId = 'sess-e2ee-replica' as SessionId;
+    const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
+    const makeEd = (seedByte: number) => {
+      const privateKey = createPrivateKey({
+        key: Buffer.concat([
+          Buffer.from('302e020100300506032b657004220420', 'hex'),
+          Buffer.alloc(32, seedByte),
+        ]),
+        format: 'der',
+        type: 'pkcs8',
+      });
+      const raw = new Uint8Array(
+        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
+      );
+      const publicKey = ok(Bytes.signingPublicKey(raw));
+      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
+      const signer: DeviceSigner = {
+        publicKey,
+        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
+      };
+      return { raw, publicKey, signBytes, signer };
+    };
+    const tag = (name: string, body: Uint8Array) =>
+      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
+    const owner = makeEd(20);
+    const peer = makeEd(21);
+    const epochKeyBytes = new Uint8Array(32).fill(0x66);
+    const member = new Uint8Array(16).fill(20);
+    const commitment = ok(
+      commitEpochKey(
+        ok(Bytes.genesisHash(new Uint8Array(32))),
+        0,
+        ok(Bytes.epochKey(epochKeyBytes))
+      )
+    );
+    const signRecord = (body: unknown) =>
+      ok(
+        encodeCbor([body as never, owner.signBytes(tag('sig/v1', ok(encodeCbor(body as never))))])
+      );
+    const records = [
+      signRecord([
+        1,
+        owner.raw,
+        new Uint8Array(32).fill(20),
+        member,
+        new Uint8Array(32).fill(100),
+        commitment.toBytes(),
+      ]),
+    ];
+    const genesis = ok(Bytes.genesisHash(hashRecordBytes(records[0]!).toBytes()));
+    const encPub = new Uint8Array(32).fill(102);
+    const proof = peer.signBytes(
+      tag('possess/v2', ok(encodeCbor([genesis.toBytes(), member, peer.raw, encPub, 0])))
+    );
+    records.push(
+      signRecord([
+        hashRecordBytes(records[0]!).toBytes(),
+        owner.raw,
+        [4, 0, peer.raw, encPub, proof],
+      ])
+    );
+    const ledger = () =>
+      Effect.sync(() =>
+        ok(
+          verifyLedger({
+            anchor: genesis,
+            records,
+            checkpoint: {
+              head: hashRecordBytes(records[records.length - 1]!),
+              length: records.length,
+            },
+          })
+        )
+      );
+    const scope = Effect.runSync(Scope.make());
+    const makeProvider = (signer: DeviceSigner): PayloadProtectionProvider => {
+      const descriptor = encryptedRoostHistoryRoom(workspaceId, sessionId);
+      const binding = Effect.runSync(
+        makeStreamsUpdateBinding({
+          genesis,
+          resource: descriptor.resource,
+          model: descriptor.model,
+          writeEpoch: 0,
+          signer,
+          ledger,
+          readEpochKey: (epoch) =>
+            epoch === 0
+              ? Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice())))
+              : Effect.fail(new Error('missing-key')),
+        }).pipe(Scope.provide(scope))
+      );
+      return {
+        maxSealOverheadBytes: 4096,
+        seal: (request) => Effect.runPromise(binding.seal(request)),
+        open: (request) => Effect.runPromise(binding.open(request)),
+      };
+    };
+
+    const ownerProvider = makeProvider(owner.signer);
+    const peerProvider = makeProvider(peer.signer);
+
+    try {
+      // 1. Fail closed if bucketId is plaintext 'lody' or omitted when e2ee is configured.
+      const badBucketReplica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix: 'e2ee-bad-bucket',
+        seedByte: 101,
+        disableWebLocks: true,
+        fetch: server.fetch,
+        e2ee: { provider: ownerProvider, readPolicy: 'encrypted-only', writePolicy: 'encrypt' },
+        resolveStreamsTransport: async () => ({
+          gatewayBaseUrl: BASE_URL,
+          token: 'tok-bad',
+          bucketId: 'lody',
+        }),
+      });
+      try {
+        await expect(badBucketReplica.prepareLatestWindow()).rejects.toThrow();
+        expect(server.requestedPaths.some((path) => path.startsWith('/ds/lody/'))).toBe(false);
+      } finally {
+        await badBucketReplica.close();
+      }
+
+      // 2. Guest / read-only enforcement: refuses writes before writing to local IndexedDB.
+      let writable = false;
+      const writerDbName = 'lody-roost-replica-v2:e2ee-writer-incarnation';
+      const writerReplica = createRoostHistoryReplica({
+        dbName: writerDbName,
+        workspaceId,
+        sessionId,
+        deviceSeed: new Uint8Array(32).fill(102),
+        disableWebLocks: true,
+        webSocketEnabled: false,
+        fetch: server.fetch,
+        e2ee: { provider: ownerProvider, readPolicy: 'encrypted-only', writePolicy: 'encrypt' },
+        resolveBucketId: () => 'lody-ec',
+        canWrite: () => writable,
+        resolveStreamsTransport: async () => ({
+          gatewayBaseUrl: BASE_URL,
+          token: 'tok-e2ee',
+          bucketId: 'lody-ec',
+        }),
+      });
+
+      const canary1 = 'CANARY-BROWSER-E2EE-TURN-1';
+      const canary2 = 'CANARY-BROWSER-E2EE-TURN-2';
+      try {
+        await expect(
+          writerReplica.acceptUserTurn(makeUserTurn('guest-blocked', 'CANARY-GUEST-BLOCKED', 1))
+        ).rejects.toMatchObject({ status: 403 });
+        // Nothing was written locally or posted to the stream.
+        expect(server.postedRawBodies).toHaveLength(0);
+        expect(await writerReplica.history.readTurn('guest-blocked')).toEqual({ state: 'missing' });
+
+        // Promote to writable member -> writes seal & upload to /ds/lody-ec/.
+        writable = true;
+        const accepted1 = await writerReplica.acceptUserTurn(makeUserTurn('e2ee-u1', canary1, 2));
+        expect(await accepted1.waitForUploadAck(5_000)).toBe(true);
+        const accepted2 = await writerReplica.acceptUserTurn(makeUserTurn('e2ee-u2', canary2, 3));
+        expect(await accepted2.waitForUploadAck(5_000)).toBe(true);
+
+        expect(server.postedRawBodies.length).toBeGreaterThanOrEqual(2);
+        expect(server.requestedPaths.some((path) => path.startsWith('/ds/lody/'))).toBe(false);
+        expect(server.requestedPaths.some((path) => path.startsWith('/ds/lody-ec/'))).toBe(true);
+        const lsceV2Magic = Buffer.from('4c53434502', 'hex');
+        for (const body of server.postedRawBodies) {
+          expect(Buffer.from(body).includes(lsceV2Magic)).toBe(true);
+          expect(Buffer.from(body).includes(Buffer.from(canary1))).toBe(false);
+          expect(Buffer.from(body).includes(Buffer.from(canary2))).toBe(false);
+        }
+      } finally {
+        await writerReplica.close();
+      }
+
+      // 3. After close(), deleting the encrypted IndexedDB succeeds without blocking.
+      await new Promise<void>((resolve, reject) => {
+        const req = idbFactory.deleteDatabase(writerDbName);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+        req.onblocked = () =>
+          reject(new Error('encrypted replica db remained blocked after close'));
+      });
+
+      // 4. Fresh peer replica joins the same encrypted lody-ec stream and decrypts both turns (including backward fetch).
+      const readerReplica = createRoostHistoryReplica({
+        dbName: 'lody-roost-replica-v2:e2ee-reader-incarnation',
+        workspaceId,
+        sessionId,
+        deviceSeed: new Uint8Array(32).fill(103),
+        disableWebLocks: true,
+        webSocketEnabled: false,
+        fetch: server.fetch,
+        e2ee: { provider: peerProvider, readPolicy: 'encrypted-only', writePolicy: 'encrypt' },
+        resolveBucketId: () => 'lody-ec',
+        canWrite: () => false,
+        resolveStreamsTransport: async () => ({
+          gatewayBaseUrl: BASE_URL,
+          token: 'tok-e2ee-reader',
+          bucketId: 'lody-ec',
+        }),
+      });
+      try {
+        await readerReplica.prepareLatestWindow();
+        const all = await readerReplica.history.readAll();
+        expect(all.map((entry) => entry.id)).toEqual(['e2ee-u1', 'e2ee-u2']);
+        expect(all[0]).toMatchObject({ id: 'e2ee-u1', items: [{ type: 'text', text: canary1 }] });
+        expect(all[1]).toMatchObject({ id: 'e2ee-u2', items: [{ type: 'text', text: canary2 }] });
+      } finally {
+        await readerReplica.close();
+      }
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
 });

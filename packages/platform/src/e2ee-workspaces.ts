@@ -445,7 +445,8 @@ export interface E2eeWorkspaceRuntime
 export type E2eeContentRoom =
   | { kind: 'meta' }
   | { kind: 'doc'; docId: string }
-  | { kind: 'flock'; flockDocId: string };
+  | { kind: 'flock'; flockDocId: string }
+  | { kind: 'roost'; streamId: string };
 export type E2eeContentContext = {
   protocol: 'loro-streams-crdt-payload-protection';
   version: 2;
