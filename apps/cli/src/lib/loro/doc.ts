@@ -165,7 +165,7 @@ import {
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
-  readStreamServerVersion,
+  cliLegacyConfirmedVersions,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
   ProcessDocumentRemoteCursorStore,
@@ -1385,12 +1385,10 @@ export class LoroDocumentManager {
             encryptedWorkspace && {
               attachNativeEngine: (client, dataDir) =>
                 encryptedWorkspace.attachNativeEngine(client, dataDir),
-              serverVersion: (streamId) =>
-                readStreamServerVersion(
-                  cliSqliteRepoStore,
-                  streamId,
-                  encryptedWorkspace.bucketId()
-                ),
+              confirmed: cliLegacyConfirmedVersions(
+                cliSqliteRepoStore,
+                encryptedWorkspace.bucketId() ?? ''
+              ),
             }
           )
         : undefined;

@@ -32,6 +32,19 @@ import {
 } from '../src/node/native-encrypted-workspace';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
+import { LoroRepo, type JsonObject } from 'loro-repo';
+import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
+import { createHistoryWriter } from '../src/history-writer';
+import { legacyConfirmedVersions, replayLegacyBacklog } from '../src/native-legacy-backlog';
+import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
+import { commitFlockPayloads } from '../src/node/native-flock-docs';
+import {
+  authorizeSessionPatch,
+  isNativeFlockDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
+} from '../src/native-workspace-meta-ipc';
+import type { SessionHistory } from '../src';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 /** While set, a relaunch starts nothing: the host stays down. */
@@ -615,4 +628,112 @@ describe('native encrypted workspace', () => {
     },
     90_000
   );
+
+  it("a desktop's offline legacy writes reach another device once the engine is on and online, checked like live writes", async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+    const sessionDoc = 'session-offline';
+    const replicaDir = await mkdtemp(join(tmpdir(), 'lody-legacy-renderer-'));
+    cleanups.push(() => rm(replicaDir, { recursive: true, force: true }));
+    const storage = () => new FileSystemStorageAdaptor({ baseDir: replicaDir });
+    const legacyRepo = () =>
+      LoroRepo.create<JsonObject>({ storageAdapter: storage(), metaDebounceCommitMs: 0 });
+    const historyIds = (value: unknown) =>
+      (Array.isArray(value) ? (value as { id: string }[]) : []).map((turn) => turn.id);
+
+    // The released desktop, offline: a new message and a Meta edit, never uploaded.
+    const released = await legacyRepo();
+    await released.upsertDocMeta(sessionDoc, { title: 'written offline' });
+    const { doc } = await released.openPersistedDoc(sessionDoc);
+    createHistoryWriter(doc).append({
+      id: 'offline-turn',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: 'offline-turn' }],
+      fileDiff: [],
+    } as SessionHistory);
+    await released.persistDocNow(sessionDoc, doc);
+    await released.flush();
+    await released.destroy();
+
+    // The engine on, still offline: main replays the backlog as live writes.
+    a.network.online = false;
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+    const meta = createNativeWorkspaceMeta(a.client, ws, (reason) => new Error(reason));
+    cleanups.push(() => meta.close());
+    const legacy = storage();
+    const replay = await replayLegacyBacklog({
+      storage: legacy,
+      confirmed: legacyConfirmedVersions({
+        workspaceId: ws,
+        bucketId,
+        storage: legacy,
+        docCursors: { load: async () => null, save: async () => {} },
+        docStreamUrls: async () => [],
+      }),
+      ownsFlock: (id) => isNativeFlockDocId(ws, id),
+      isSessionDoc: isNativeSessionDocId,
+      isReplicaDoc: isNativeReplicaDocId,
+      ports: {
+        commitMeta: (command) => meta.commit(command),
+        commitFlock: (id, bundle) => commitFlockPayloads(a.client, ws, id, [bundle]),
+        commitReplicaDoc: (id, update) => commitDocUpdates(a.client, ws, id, [update]),
+        // As main's applyDocPatch: a renderer patch reaches the engine only once checked.
+        sessionPort: (docId) => {
+          const port = createNativeRemoteHistoryPort(a.client, ws, docId);
+          return {
+            ...port,
+            applyPatch: async (ops, precondition) => {
+              authorizeSessionPatch(ops as never, 'member-a');
+              return port.applyPatch(ops, precondition);
+            },
+          };
+        },
+      },
+    });
+    expect(replay).toMatchObject({ turns: 1 });
+    expect((await meta.readDoc(sessionDoc))?.meta).toMatchObject({ title: 'written offline' });
+    expect(
+      historyIds(
+        await createNativeRemoteHistoryPort(a.client, ws, sessionDoc).readPath(['history'])
+      )
+    ).toEqual(['offline-turn']);
+
+    // Online: another device reads both changes.
+    a.network.online = true;
+    await wa.refresh();
+    await vi.waitFor(
+      async () => expect(await nativeEncryptedPendingUpload(a.dataDir, ws, async () => a)).toBe(0),
+      { timeout: 30_000, interval: 200 }
+    );
+    const wb = await b.attach();
+    cleanups.push(async () => wb.close());
+    await createDocRoom(b.client, ws, sessionDoc);
+    await b.client.syncRooms(
+      ws,
+      [META_ROOM, { kind: 'loro_doc', id: sessionDoc }],
+      NATIVE_CONTENT_REMOTE_ID
+    );
+    const otherMeta = createNativeWorkspaceMeta(b.client, ws, (reason) => new Error(reason));
+    cleanups.push(() => otherMeta.close());
+    expect((await otherMeta.readDoc(sessionDoc))?.meta).toMatchObject({ title: 'written offline' });
+    expect(
+      historyIds(
+        await createNativeRemoteHistoryPort(b.client, ws, sessionDoc).readPath(['history'])
+      )
+    ).toEqual(['offline-turn']);
+
+    // Switched off: the legacy replica still holds both writes.
+    const back = await legacyRepo();
+    try {
+      expect((await back.getDocMeta(sessionDoc))?.meta.title).toBe('written offline');
+      expect(
+        historyIds((await back.openDetachedDoc(sessionDoc)).getList('history').toJSON())
+      ).toEqual(['offline-turn']);
+    } finally {
+      await back.destroy();
+    }
+  }, 90_000);
 });
