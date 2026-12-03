@@ -1,8 +1,5 @@
 {
-  "harness.bootstrap.description": "Set up Lody Agent on this machine to connect a model provider.",
-  "harness.bootstrap.unsupported": "Update Lody on this machine to set up Lody Agent.",
   "harness.bootstrap.failed": "Could not complete setup action. Try again.",
-  "harness.bootstrap.start": "Set up Lody Agent",
   "lodyAgentConnections.addKey": "Add API key",
   "lodyAgentConnections.addProviderKey": "Add {{provider}} API key",
   "agents.authentication.signInToProvider": "Sign in to {{provider}}",

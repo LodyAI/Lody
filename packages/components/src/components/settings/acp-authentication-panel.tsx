@@ -268,6 +268,7 @@ export function AcpAuthenticationPanel({
   compact = false,
   layout = 'default',
   onlyMethodId,
+  autoStart = false,
   excludedMethodIds,
   reauthentication = false,
   providerName,
@@ -290,6 +291,12 @@ export function AcpAuthenticationPanel({
    */
   layout?: 'default' | 'rows' | 'action';
   onlyMethodId?: string;
+  /**
+   * Resume the original method click after provider preparation opens this panel.
+   * External authorization still uses the existing Open authorization action so
+   * the browser receives a user gesture instead of a background popup request.
+   */
+  autoStart?: boolean;
   excludedMethodIds?: readonly string[];
   reauthentication?: boolean;
   /**
@@ -615,7 +622,7 @@ export function AcpAuthenticationPanel({
             ? (progress.interactionId ?? null)
             : null;
           setFormValues({});
-          if (!progress.requiresAuthorizationConsent) {
+          if (!progress.requiresAuthorizationConsent && !autoStart) {
             void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
               if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
                 setError(
@@ -1124,6 +1131,22 @@ export function AcpAuthenticationPanel({
       {error ? <p {...stylex.props(styles.error)}>{error}</p> : null}
     </div>
   );
+
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (
+      !autoStart ||
+      autoStarted.current ||
+      !authArgs ||
+      !interactiveProtocolSupported ||
+      !canSelectAuthMethod ||
+      !actionMethodId
+    )
+      return;
+    autoStarted.current = true;
+    setActionOpen(true);
+    void startAuthenticationFromPersistedConfig(actionMethodId);
+  }, [autoStart, authArgs, interactiveProtocolSupported, canSelectAuthMethod, actionMethodId]);
 
   if (layout === 'action' && !actionMethodId) return null;
 

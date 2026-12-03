@@ -1,8 +1,5 @@
 {
-  "harness.bootstrap.description": "Configurez Lody Agent sur cette machine pour connecter un fournisseur de modèles.",
-  "harness.bootstrap.unsupported": "Mettez à jour Lody sur cette machine pour configurer Lody Agent.",
   "harness.bootstrap.failed": "Impossible de terminer cette opération. Réessayez.",
-  "harness.bootstrap.start": "Configurer Lody Agent",
   "lodyAgentConnections.addKey": "Ajouter une clé API",
   "lodyAgentConnections.addProviderKey": "Ajouter une clé API {{provider}}",
   "agents.authentication.signInToProvider": "Se connecter à {{provider}}",

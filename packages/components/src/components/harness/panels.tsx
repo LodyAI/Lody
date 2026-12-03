@@ -1,3 +1,4 @@
+import { Button as AuthButton } from '@lody/ui/button';
 /*
  * The four configuration panels. Setup walks through them one at a time;
  * settings shows them as pages. Same components, so what you chose during
@@ -6,6 +7,7 @@
  * Every panel takes a `scope`: the shared profile, or one device. In device
  * scope a value that differs from the profile is marked and can be reset.
  */
+import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -149,6 +151,14 @@ function lockedReason(state: HarnessState): string {
 }
 
 export function ProvidersPanel() {
+  return (
+    <ProviderBootstrap>
+      <ProvidersContent />
+    </ProviderBootstrap>
+  );
+}
+
+function ProvidersContent() {
   const state = useHarness();
   const [adding, setAdding] = useState(false);
   const unreadable = storeUnreadable(state);
@@ -229,21 +239,49 @@ export function ProvidersPanel() {
  * this row — and the agent's store answers the next read, which settles the row.
  */
 function SignInAction({ provider, method }: { provider: Provider; method: 'api_key' | 'oauth' }) {
+  const { t } = useTranslation();
   const target = useSorbetTarget();
-  if (!target) return null;
+  const bootstrap = useProviderBootstrap();
+  const setup = bootstrap?.setup;
+  const authTarget =
+    target ??
+    (setup?.status === 'awaiting-auth'
+      ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
+      : null);
+  if (!authTarget)
+    return (
+      <AuthButton
+        type="button"
+        size="small"
+        variant="secondary"
+        disabled={!bootstrap?.supported || bootstrap.busy || (!!setup && setup.status !== 'failed')}
+        onClick={() => void bootstrap?.prepare(provider.id, method)}
+        title={
+          bootstrap?.failed || setup?.status === 'failed'
+            ? t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')
+            : undefined
+        }
+      >
+        {bootstrap?.busy || (setup && setup.status !== 'failed') ? <Spinner size={13} /> : null}
+        {method === 'api_key'
+          ? t('lodyAgentConnections.addKey', 'Add API key')
+          : t('agents.authentication.signInShort', 'Sign in')}
+      </AuthButton>
+    );
   return (
     <AcpAuthenticationPanel
-      key={`${target.machineId}:${target.configId}`}
-      machineId={target.machineId}
-      configId={target.configId}
-      cliType={target.config.cliType}
-      agentType={target.config.agentType}
+      key={`${authTarget.machineId}:${authTarget.configId}`}
+      machineId={authTarget.machineId}
+      configId={authTarget.configId}
+      cliType={authTarget.config.cliType}
+      agentType={authTarget.config.agentType}
       providerName={provider.name}
-      runtimeOverrides={target.config.runtimeOverrides}
-      env={target.config.env}
+      runtimeOverrides={authTarget.config.runtimeOverrides}
+      env={authTarget.config.env}
       compact
       layout="action"
       onlyMethodId={`sorbet:${provider.id}:${method}`}
+      autoStart={bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method}
       onAuthenticated={sorbet.refresh}
       onAuthenticatedWithoutCapabilities={sorbet.refresh}
     />
@@ -252,9 +290,12 @@ function SignInAction({ provider, method }: { provider: Provider; method: 'api_k
 
 function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
   const state = useHarness();
+  const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
-  const locked = storeLocked(state);
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetTarget();
+  const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
 
   const providerModels = MODELS.filter((model) => model.provider === provider.id).length;
 
@@ -286,6 +327,20 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
         <div {...stylex.props(parts.provSub)}>
           {credential ? `${credential.account} · ${providerModels} models` : provider.blurb}
         </div>
+        {(bootstrap?.selectedProvider ?? PROVIDERS[0]?.id) === provider.id &&
+        (bootstrap?.failed || bootstrap?.setup?.status === 'failed') ? (
+          <p role="alert" {...stylex.props(parts.error)}>
+            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+          </p>
+        ) : bootstrap?.selectedProvider === provider.id &&
+          (bootstrap.busy ||
+            bootstrap.setup?.status === 'queued' ||
+            bootstrap.setup?.status === 'preparing-runtime' ||
+            bootstrap.setup?.status === 'verifying') ? (
+          <p role="status" {...stylex.props(parts.rowHint)}>
+            {t('settings.agent.setup.verifying', 'Verifying provider…')}
+          </p>
+        ) : null}
         {provider.runtime || provider.endpoints?.length ? (
           <div {...stylex.props(parts.provMeta)}>
             {[

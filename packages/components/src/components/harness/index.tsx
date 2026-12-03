@@ -26,8 +26,9 @@ import { DeviceGlyph, Kbd, StatusDot, soft, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
 import { Setup } from './setup';
-import { HarnessBootstrap } from './bootstrap';
-import { SorbetBridge } from './sorbet';
+import { SorbetBridge, useHarnessMachine } from './sorbet';
+import { useAtomValue } from 'jotai';
+import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useSessionDefaults } from './session-defaults';
 import { useHarness } from './store';
 import { shell } from './shell.styles';
@@ -42,7 +43,19 @@ export function Harness() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const stage: HarnessStage = !devices.length ? 'empty' : !state.setupDone ? 'setup' : 'settings';
+  const { machineId } = useHarnessMachine();
+  const configs = useAtomValue(getAllAgentConfigAtom);
+  const configured = configs.some(
+    (config) =>
+      config.machineId === machineId &&
+      config.cliType === 'builtin' &&
+      config.agentType === 'sorbet'
+  );
+  const stage: HarnessStage = !devices.length
+    ? 'empty'
+    : !state.setupDone || !configured
+      ? 'setup'
+      : 'settings';
 
   // Pairing a device opens the wizard once; dismissing it leaves the reminder
   // on the overview instead of reopening on every render.
@@ -97,23 +110,21 @@ export function Harness() {
         </SettingsPageActions>
 
         <div {...stylex.props(shell.body)}>
-          <HarnessBootstrap>
-            {stage === 'setup' && setupOpen ? (
-              <SetupPage
-                onSkip={() => {
-                  setSetupOpen(false);
-                }}
-              />
-            ) : (
-              <Settings
-                stage={stage}
-                page={page}
-                onPage={setPage}
-                onPair={() => setPairing(true)}
-                renderEmpty={() => <Empty />}
-              />
-            )}
-          </HarnessBootstrap>
+          {stage === 'setup' && setupOpen ? (
+            <SetupPage
+              onSkip={() => {
+                setSetupOpen(false);
+              }}
+            />
+          ) : (
+            <Settings
+              stage={stage}
+              page={page}
+              onPage={setPage}
+              onPair={() => setPairing(true)}
+              renderEmpty={() => <Empty />}
+            />
+          )}
         </div>
 
         <PairSheet

@@ -6,7 +6,10 @@
  * is neither an old daemon nor an empty machine.
  */
 import { Provider, createStore } from 'jotai';
-import { HarnessBootstrap } from '../src/components/harness/bootstrap';
+import { Harness } from '../src/components/harness';
+import { getAllProviderSetupsAtom } from '../src/atoms/agents';
+import type { PrimitiveAtom } from 'jotai';
+import type { ProviderSetupTask } from '@lody/shared';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +26,9 @@ import {
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
 } from '../src/components/harness/sorbet';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { getMachineRoomId } from '@lody/shared';
+import { initI18n } from '../src/i18n';
 import { getHarness, harness } from '../src/components/harness/store';
 
 const machineId = 'e20474f8-cbe8-4541-836c-0dd97332bd46' as MachineId;
@@ -69,9 +75,15 @@ const lodyAgent = {
  */
 const mounted = vi.hoisted(() => ({
   machine: null as unknown,
+  emptyRows: {},
   calls: [] as string[],
   configs: [] as unknown[],
   setups: [] as unknown[],
+  showDevices: false,
+  selected: '',
+  create: async (_config: unknown) => {},
+  retry: async (_id: string) => {},
+  authTargets: [] as Array<{ machineId: string; configId: string }>,
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
 }));
@@ -127,9 +139,11 @@ vi.mock('@/atoms/local-probe', async (importOriginal) => {
 vi.mock('@/components/harness/machines', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/harness/machines')>()),
   useHarnessDevices: () => ({
-    devices: [],
-    machines: new Map([[machineId, mounted.machine]]),
-    activeDevice: machineId,
+    devices: mounted.showDevices
+      ? [{ id: mounted.selected || machineId, name: 'MyMac', kind: 'laptop', status: 'online' }]
+      : [],
+    machines: new Map([[mounted.selected || machineId, mounted.machine]]),
+    activeDevice: mounted.selected || machineId,
     select: () => {},
     isLoading: false,
   }),
@@ -150,7 +164,7 @@ vi.mock('@/hooks/use-machine-flock-agent-configs', () => ({
 vi.mock('@/hooks/use-machine-flock-rows', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>()),
   useMachineFlockRows: (machineId: string | null | undefined) =>
-    (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? {},
+    (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? mounted.emptyRows,
 }));
 
 /** One stable atom per read: a fresh atom would resubscribe on every render. */
@@ -161,9 +175,9 @@ vi.mock('@/atoms/agents', async () => {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
     cmdUpdateAgentConfigAtom: atom(null),
-    getAllProviderSetupsAtom: atom(() => mounted.setups),
-    cmdCreateProviderSetupAtom: atom(null),
-    cmdRetryProviderSetupAtom: atom(null),
+    getAllProviderSetupsAtom: atom([]),
+    cmdCreateProviderSetupAtom: atom(null, (_get, _set, config) => mounted.create(config)),
+    cmdRetryProviderSetupAtom: atom(null, (_get, _set, id) => mounted.retry(id)),
     deleteProviderSetupAtom: atom(null),
   };
 });
@@ -187,8 +201,16 @@ vi.mock('@/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalogActions: () => ({ upsert: async () => {}, remove: async () => {} }),
 }));
 
-vi.mock('@/components/settings/acp-authentication-panel', () => ({
-  AcpAuthenticationPanel: () => <div data-auth-panel="true" />,
+vi.mock('@/hooks/use-machine-acp-authentication', () => ({
+  useMachineAcpAuthentication: () => ({
+    startAuthentication: (args: { machineId: string; configId: string }) => {
+      mounted.authTargets.push(args);
+      return { requestId: 'pending-auth', promise: new Promise(() => {}) };
+    },
+    cancelAuthentication: async () => {},
+    submitAuthorizationCode: async () => {},
+    submitAuthenticationInput: async () => {},
+  }),
 }));
 
 class ResizeObserverStub {
@@ -326,49 +348,6 @@ describe('an unreadable machine store', () => {
     expect(text).not.toContain('Connect a provider first');
   });
 
-  it('does not let completed wizard state bypass missing machine config', async () => {
-    mounted.configs = [];
-    harness.finish();
-    await render(
-      <Provider store={createStore()}>
-        <HarnessBootstrap>
-          <div>Configured settings</div>
-        </HarnessBootstrap>
-      </Provider>
-    );
-    expect(container.textContent).not.toContain('Configured settings');
-    expect(container.textContent).toContain('Set up Lody Agent');
-  });
-
-  it('resumes persisted authentication before opening settings', async () => {
-    mounted.configs = [];
-    mounted.setups = [
-      {
-        v: 1,
-        id: lodyAgent.id,
-        machineId,
-        config: lodyAgent,
-        status: 'awaiting-auth',
-        attempt: 1,
-        createdAt: 1,
-        updatedAt: 1,
-      },
-    ];
-    try {
-      await render(
-        <Provider store={createStore()}>
-          <HarnessBootstrap>
-            <div>Configured settings</div>
-          </HarnessBootstrap>
-        </Provider>
-      );
-      expect(container.textContent).not.toContain('Configured settings');
-      expect(container.querySelector('[data-auth-panel]')).not.toBeNull();
-    } finally {
-      mounted.setups = [];
-    }
-  });
-
   it('blocks setup when provider readiness cannot be read', async () => {
     await render(
       <SorbetBridge>
@@ -383,18 +362,26 @@ describe('an unreadable machine store', () => {
     expect(next?.hasAttribute('disabled')).toBe(true);
   });
 
-  it('keeps review blocked when required readiness is unreadable', async () => {
-    harness.step(4);
-    await render(
-      <SorbetBridge>
-        <Setup />
-      </SorbetBridge>
-    );
-    const finish = [...container.querySelectorAll('button')].find((button) =>
-      button.textContent?.includes('Start building')
-    );
-    expect(finish?.disabled).toBe(true);
-    expect(container.textContent).not.toContain('Workspace MCP servers read');
+  it('keeps review blocked after the presentation timer when required readiness is unreadable', async () => {
+    vi.useFakeTimers();
+    try {
+      harness.step(4);
+      await render(
+        <SorbetBridge>
+          <Setup />
+        </SorbetBridge>
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      const finish = [...container.querySelectorAll('button')].find((button) =>
+        button.textContent?.includes('Start building')
+      );
+      expect(finish?.disabled).toBe(true);
+      expect(container.textContent).toContain('Workspace MCP servers read');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('recovers an invalid persisted wizard step', async () => {
@@ -614,4 +601,249 @@ it('admits remote endpoint edits and host settings only at their operation versi
   const outdated = machine({ protocolCapabilities: { sorbetRemoteRpc: 1, sorbetProviders: 1 } });
   expect(supportsSorbetEndpointEdit(outdated, null)).toBe(false);
   expect(supportsSorbetHostSettings(outdated, null)).toBe(false);
+});
+
+describe('original provider onboarding', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let store: ReturnType<typeof createStore>;
+  const setupsAtom = getAllProviderSetupsAtom as PrimitiveAtom<ProviderSetupTask[]>;
+  beforeEach(async () => {
+    await initI18n('en');
+    mounted.showDevices = true;
+    mounted.selected = machineId;
+    mounted.machine = machine({
+      protocolCapabilities: {
+        ...PLAINTEXT_DAEMON,
+        providerSetup: 1,
+        acpAuthenticationInteractions: 2,
+        acpAuthenticationMethodSelection: 1,
+      },
+    });
+    mounted.configs = [];
+    mounted.authTargets = [];
+    harness.reset();
+    harness.select(machineId);
+    harness.finish();
+    store = createStore();
+    store.set(activeWorkspaceRuntimeAtom, runtime as never);
+    store.set(localMachineIdAtom, machineId);
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: mounted.machine } as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    mounted.showDevices = false;
+    mounted.selected = '';
+    vi.restoreAllMocks();
+  });
+  it('keeps the wizard and continues its original sign-in click on the pending config', async () => {
+    let created: AgentConfigMeta | undefined;
+    let resolveCreate!: () => void;
+    mounted.create = async (config) => {
+      created = config as AgentConfigMeta;
+      await new Promise<void>((resolve) => {
+        resolveCreate = resolve;
+      });
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('API key');
+    const signIn = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Sign in'
+    );
+    expect(
+      signIn?.disabled,
+      Array.from(container.querySelectorAll('button'))
+        .map((b) => b.textContent)
+        .join('|')
+    ).toBe(false);
+    await act(async () => signIn?.click());
+    expect(created?.machineId).toBe(machineId);
+    expect(mounted.authTargets).toEqual([]);
+    await act(async () => {
+      store.set(setupsAtom, [
+        {
+          v: 1,
+          id: created!.id,
+          machineId,
+          config: created!,
+          status: 'awaiting-auth',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      resolveCreate();
+    });
+    expect(mounted.authTargets.map(({ machineId, configId }) => ({ machineId, configId }))).toEqual(
+      [{ machineId, configId: created!.id }]
+    );
+  });
+  it('keeps a failed retry on the original row and retries the same pending config', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.set(setupsAtom, [pending]);
+    mounted.create = async () => {
+      throw new Error('Unexpected new config');
+    };
+    const retried: string[] = [];
+    mounted.retry = async (id) => {
+      retried.push(id);
+      throw new Error('Synthetic retry failure');
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    const signIn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      );
+    await act(async () => signIn()?.click());
+    expect(container.textContent).toContain('Try again');
+    expect(signIn()?.disabled).toBe(false);
+    mounted.retry = async (id) => {
+      retried.push(id);
+      store.set(setupsAtom, [{ ...pending, status: 'awaiting-auth', attempt: 2 }]);
+    };
+    await act(async () => signIn()?.click());
+    expect(retried).toEqual([pending.id, pending.id]);
+    expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
+  });
+
+  it('does not continue the old sign-in when preparation settles after a machine switch', async () => {
+    let created: AgentConfigMeta | undefined;
+    let finish!: () => void;
+    mounted.create = async (config) => {
+      created = config as AgentConfigMeta;
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    await act(async () =>
+      Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent?.trim() === 'Sign in')
+        ?.click()
+    );
+    expect(created?.machineId).toBe(machineId);
+    mounted.selected = otherMachineId;
+    mounted.machine = machine({
+      id: otherMachineId,
+      protocolCapabilities: { ...ENCRYPTED_DAEMON, providerSetup: 1 },
+    });
+    await act(async () => {
+      harness.select(otherMachineId);
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+    await act(async () => {
+      store.set(setupsAtom, [
+        {
+          v: 1,
+          id: created!.id,
+          machineId,
+          config: created!,
+          status: 'awaiting-auth',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      finish();
+    });
+    expect(mounted.authTargets).toEqual([]);
+    expect(
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      )?.disabled
+    ).toBe(false);
+  });
+  it.each([false, true])(
+    'joins preparation across remount and recovers rejection=%s on the current row',
+    async (rejectFirst) => {
+      store.set(activeWorkspaceRuntimeAtom, { ...runtime } as never);
+      const created: AgentConfigMeta[] = [];
+      let finish!: () => void;
+      let reject!: () => void;
+      mounted.create = async (config) => {
+        created.push(config as AgentConfigMeta);
+        await new Promise<void>((resolve, rejectPromise) => {
+          finish = resolve;
+          reject = () => rejectPromise(new Error('Synthetic preparation failure'));
+        });
+      };
+      const mount = () =>
+        root.render(
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        );
+      const signIn = () =>
+        Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Sign in'
+        );
+      await act(async () => mount());
+      await act(async () => signIn()?.click());
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => mount());
+      await act(async () => signIn()?.click());
+      expect(created).toHaveLength(1);
+      if (rejectFirst) {
+        await act(async () => reject());
+        expect(container.textContent).toContain('Try again');
+        expect(signIn()?.disabled).toBe(false);
+        expect(mounted.authTargets).toEqual([]);
+        await act(async () => signIn()?.click());
+        expect(created).toHaveLength(2);
+      }
+      await act(async () => finish());
+      const accepted = created.at(-1)!;
+      await act(async () =>
+        store.set(setupsAtom, [
+          {
+            v: 1,
+            id: accepted.id,
+            machineId,
+            config: accepted,
+            status: 'awaiting-auth',
+            attempt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ])
+      );
+      expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([accepted.id]);
+    }
+  );
 });

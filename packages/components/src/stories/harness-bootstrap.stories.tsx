@@ -4,6 +4,8 @@ import { Provider, createStore } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  SORBET_CREDENTIALS_PROTOCOL_VERSION,
+  SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   getMachineRoomId,
   serializeMachineFlockKey,
   type MachineId,
@@ -14,6 +16,9 @@ import {
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import { harness } from '@/components/harness/store';
+import { SettingsPaneHeaderProvider } from '@/components/settings/settings-page-header';
+import { settingsSurface } from '@/components/settings/surface';
 import { Harness } from '@/components/harness';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
 import { localProbeResultAtom } from '@/atoms/local-probe';
@@ -24,10 +29,35 @@ import { SettingsStoryProviders, RoutedStory } from './settings-story-shell';
 const machineId = 'bootstrap-preview-machine' as MachineId;
 const workspaceId = 'bootstrap-preview-workspace' as WorkspaceId;
 const styles = stylex.create({ frame: { maxWidth: 880, margin: '32px auto', padding: 24 } });
-type Phase = 'no-config' | 'awaiting-auth' | 'preparing-runtime' | 'failed';
+type Phase = 'no-config' | 'awaiting-auth' | 'preparing-runtime' | 'failed' | 'review';
+
+function HeaderHarness() {
+  const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  return (
+    <>
+      {' '}
+      <header
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          marginBottom: 24,
+        }}
+      >
+        <h1 {...stylex.props(settingsSurface.pageTitle)}>Lody Agent</h1>
+        <div ref={setActions} />
+      </header>
+      <SettingsPaneHeaderProvider value={{ actions, lead: null, pane: null }}>
+        <Harness />
+      </SettingsPaneHeaderProvider>
+    </>
+  );
+}
 
 function Preview({ phase }: { phase: Phase }) {
   const [store] = useState(() => {
+    harness.reset();
+    if (phase === 'review') harness.step(4);
     const store = createStore();
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, 'bootstrap-preview');
@@ -50,7 +80,11 @@ function Preview({ phase }: { phase: Phase }) {
       cliVersion: '0.76.0',
       sessions: [],
       raceLimits: {},
-      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
+        sorbetProviders: SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
+      },
       acpCapabilities: {
         'bootstrap-preview-agent': {
           cacheVersion: 12,
@@ -91,7 +125,7 @@ function Preview({ phase }: { phase: Phase }) {
         agentType: 'sorbet',
         env: {},
       },
-      status: phase === 'no-config' ? 'queued' : phase,
+      status: phase === 'no-config' || phase === 'review' ? 'queued' : phase,
       attempt: 1,
       createdAt: 1,
       updatedAt: 1,
@@ -112,7 +146,7 @@ function Preview({ phase }: { phase: Phase }) {
         },
       },
     } as unknown as WorkspaceRuntime);
-    if (phase !== 'no-config')
+    if (phase !== 'no-config' && phase !== 'review')
       store.set(machineFlockRowsByWorkspaceAtom, {
         [workspaceId]: {
           [machineId]: {
@@ -130,7 +164,7 @@ function Preview({ phase }: { phase: Phase }) {
       <SettingsStoryProviders>
         <RoutedStory>
           <div {...stylex.props(styles.frame)}>
-            <Harness />
+            <HeaderHarness />
           </div>
         </RoutedStory>
       </SettingsStoryProviders>
@@ -138,7 +172,7 @@ function Preview({ phase }: { phase: Phase }) {
   );
 }
 const meta = {
-  title: 'Settings/Harness Bootstrap',
+  title: 'Settings/Harness Onboarding',
   component: Preview,
   parameters: { layout: 'fullscreen' },
   args: { phase: 'no-config' },
@@ -149,3 +183,5 @@ export const NoConfig: Story = {};
 export const AwaitingAuthentication: Story = { args: { phase: 'awaiting-auth' } };
 export const PreparingRuntime: Story = { args: { phase: 'preparing-runtime' } };
 export const Failed: Story = { args: { phase: 'failed' } };
+
+export const Review: Story = { args: { phase: 'review' } };

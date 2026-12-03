@@ -6,6 +6,8 @@ import { getDefaultStore } from 'jotai';
 import type {
   AcpCapabilityCacheEntry,
   AgentConfigMeta,
+  AgentConfigId,
+  ProviderSetupTask,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
 
@@ -75,8 +77,35 @@ vi.mock('../src/components/harness/sorbet', () => ({
 vi.mock('../src/atoms/agents', async () => {
   const { atom } = await import('jotai');
   const __agentConfigs = atom<AgentConfigMeta[]>([]);
+  const setups = atom<ProviderSetupTask[]>([]);
   return {
     __agentConfigs,
+    getAllProviderSetupsAtom: setups,
+    cmdCreateProviderSetupAtom: atom(null, (get, set, config: AgentConfigMeta) => {
+      set(setups, [
+        ...get(setups),
+        {
+          v: 1,
+          id: config.id,
+          machineId: config.machineId,
+          config,
+          status: 'queued',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      return Promise.resolve(config.id);
+    }),
+    cmdRetryProviderSetupAtom: atom(null, (get, set, id: AgentConfigId) => {
+      set(
+        setups,
+        get(setups).map((setup) =>
+          setup.id === id ? { ...setup, status: 'queued', attempt: setup.attempt + 1 } : setup
+        )
+      );
+      return Promise.resolve();
+    }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
     cmdUpdateAgentConfigAtom: atom(null, (get, set, config: AgentConfigMeta) => {
       set(

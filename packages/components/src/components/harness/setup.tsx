@@ -65,7 +65,8 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
     : 0;
   const [dir, setDir] = useState(1);
   const checks = useSetupChecks();
-  const checked = checks.every((check) => check.ok);
+  const [reviewRevealed, setReviewRevealed] = useState(false);
+  const checked = reviewRevealed && checks.every((check) => check.required === false || check.ok);
   const { device } = useActiveDevice();
   const current = STEPS[step];
   const [measure, bodyHeight] = useHeight();
@@ -97,6 +98,10 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
+
+  useEffect(() => {
+    if (current.id !== 'review') setReviewRevealed(false);
+  }, [current.id]);
 
   return (
     <div {...stylex.props(s.setup)}>
@@ -173,7 +178,11 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   {current.id === 'plugins' ? <PluginsPanel /> : null}
                   {current.id === 'permissions' ? <PermissionsPanel scope="profile" /> : null}
                   {current.id === 'review' ? (
-                    <Review onEdit={go} deviceName={device?.name} />
+                    <Review
+                      onEdit={go}
+                      onChecked={() => setReviewRevealed(true)}
+                      deviceName={device?.name}
+                    />
                   ) : null}
                 </motion.div>
               </AnimatePresence>
@@ -204,7 +213,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   ? `${Object.keys(state.credentials).length} connected`
                   : storeMirrored(state)
                     ? 'Read-only view · connect on that machine'
-                    : answered
+                    : answered || state.status === 'no-agent'
                       ? 'Connect one to continue'
                       : 'This app cannot read this machine’s connections'}
               </span>
@@ -312,13 +321,14 @@ function footClipPath({ w, h, r }: { w: number; h: number; r: number }) {
  * could not read is `unknown`, never a failure: the machine may be set up
  * behind a store this app cannot reach.
  */
-type SetupCheck = { label: string; ok: boolean; unknown?: boolean };
+type SetupCheck = { label: string; ok: boolean; unknown?: boolean; required?: boolean };
 
 function useSetupChecks(): SetupCheck[] {
   const state = useHarness();
   const { device } = useActiveDevice();
   const target = useSorbetTarget();
   const capabilities = useDeviceCapabilities();
+  const { synced } = useWorkspaceMcpCatalog();
   const defaults = useSessionDefaults('profile');
   const modelReady =
     capabilities.models.length > 0 &&
@@ -338,16 +348,36 @@ function useSetupChecks(): SetupCheck[] {
     answered
       ? { label: 'Models available', ok: modelReady }
       : { label: 'Models readable from this app', ok: false, unknown: true },
+    { label: 'Workspace MCP servers read', ok: synced, required: false },
   ];
 }
 
-function Review({ onEdit, deviceName }: { onEdit: (step: number) => void; deviceName?: string }) {
+function Review({
+  onEdit,
+  onChecked,
+  deviceName,
+}: {
+  onEdit: (step: number) => void;
+  onChecked: () => void;
+  deviceName?: string;
+}) {
   const state = useHarness();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults('profile');
   const { servers } = useWorkspaceMcpCatalog();
   const checks = useSetupChecks();
-  const at = checks.length;
+  const [at, setAt] = useState(0);
+
+  useEffect(() => {
+    if (at > checks.length) return;
+    if (at === checks.length) {
+      onChecked();
+      return;
+    }
+    const timer = window.setTimeout(() => setAt((index) => index + 1), at === 0 ? 300 : 160);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [at]);
 
   const providers = [
     ...PROVIDERS.filter((p) => state.credentials[p.id]).map((p) => p.name),

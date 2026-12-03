@@ -1,8 +1,5 @@
 {
-  "harness.bootstrap.description": "このマシンで Lody Agent を設定してモデルプロバイダーに接続します。",
-  "harness.bootstrap.unsupported": "このマシンの Lody を更新して Lody Agent を設定してください。",
   "harness.bootstrap.failed": "設定操作を完了できませんでした。もう一度お試しください。",
-  "harness.bootstrap.start": "Lody Agent を設定",
   "lodyAgentConnections.addKey": "APIキーを追加",
   "lodyAgentConnections.addProviderKey": "{{provider}} のAPIキーを追加",
   "agents.authentication.signInToProvider": "{{provider}} にサインイン",

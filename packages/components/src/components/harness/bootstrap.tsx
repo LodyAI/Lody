@@ -1,131 +1,123 @@
-import * as stylex from '@stylexjs/stylex';
-import { parts } from './parts';
-import { useState, type ReactNode } from 'react';
+import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { useTranslation } from 'react-i18next';
-import { Button } from '@lody/ui';
-import { machineSupportsProviderSetupProtocol, type AgentConfigId } from '@lody/shared';
 import {
-  getAllAgentConfigAtom,
+  machineSupportsProviderSetupProtocol,
+  type AgentConfigId,
+  type ProviderSetupTask,
+} from '@lody/shared';
+import {
   getAllProviderSetupsAtom,
   cmdCreateProviderSetupAtom,
   cmdRetryProviderSetupAtom,
-  deleteProviderSetupAtom,
 } from '@/atoms/agents';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { ProviderSetupRow } from '../settings/provider-setup-row';
 import { useHarnessMachine } from './sorbet';
 
-export function HarnessBootstrap({ children }: { children: ReactNode }) {
+type Bootstrap = {
+  setup?: ProviderSetupTask;
+  busy: boolean;
+  failed: boolean;
+  supported: boolean;
+  selectedProvider: string | null;
+  selectedMethod: string | null;
+  prepare: (providerId: string, method: string) => Promise<void>;
+};
+const preparations = new WeakMap<object, Map<string, Promise<boolean>>>();
+const BootstrapContext = createContext<Bootstrap | null>(null);
+export const useProviderBootstrap = () => useContext(BootstrapContext);
+export function ProviderBootstrap({ children }: { children: ReactNode }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { machineId } = useHarnessMachine();
-  return <BootstrapTarget key={`${runtime?.workspaceId}:${machineId}`}>{children}</BootstrapTarget>;
+  return (
+    <ProviderBootstrapTarget key={`${runtime?.workspaceId}:${machineId}`}>
+      {children}
+    </ProviderBootstrapTarget>
+  );
 }
-
-function BootstrapTarget({ children }: { children: ReactNode }) {
-  const { t } = useTranslation();
+function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const { machine, machineId, isLoading } = useHarnessMachine();
-  const configs = useAtomValue(getAllAgentConfigAtom);
+  const { machine, machineId } = useHarnessMachine();
   const setups = useAtomValue(getAllProviderSetupsAtom);
   const create = useSetAtom(cmdCreateProviderSetupAtom);
   const retry = useSetAtom(cmdRetryProviderSetupAtom);
-  const remove = useSetAtom(deleteProviderSetupAtom);
+  const operation = useRef<Promise<boolean> | null>(null);
+  const created = useRef(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  if (isLoading) return null;
-  if (!machineId) return children;
-  if (
-    configs.some(
-      (config) =>
-        config.machineId === machineId &&
-        config.cliType === 'builtin' &&
-        config.agentType === 'sorbet'
-    )
-  )
-    return children;
+  const [selectedMethod, setSelectedMethod] = useState<string | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
   const setup = setups.find(
     (task) =>
       task.machineId === machineId &&
       task.config.cliType === 'builtin' &&
       task.config.agentType === 'sorbet'
   );
-  if (setup)
-    return (
-      <div {...stylex.props(parts.panel)}>
-        {failed && (
-          <p role="alert" {...stylex.props(parts.error)}>
-            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-          </p>
-        )}
-        <div {...stylex.props(parts.list)}>
-          <ProviderSetupRow
-            compact
-            setup={setup}
-            machine={machine}
-            onRetry={async (task) => {
-              try {
-                await retry(task.id);
-                setFailed(false);
-              } catch {
-                setFailed(true);
-              }
-            }}
-            onDelete={async (task) => {
-              try {
-                await remove(task.id);
-                setFailed(false);
-              } catch {
-                setFailed(true);
-              }
-            }}
-          />
-        </div>
-      </div>
-    );
-  const supported = machineSupportsProviderSetupProtocol(machine);
+  const supported = !!runtime && !!machineId && machineSupportsProviderSetupProtocol(machine);
+  const shared = runtime
+    ? (preparations.get(runtime) ?? new Map<string, Promise<boolean>>())
+    : null;
+  if (runtime && shared) preparations.set(runtime, shared);
+  if (setup && machineId) shared?.delete(machineId);
+  const prepare = async (providerId: string, method: string) => {
+    if (operation.current) {
+      await operation.current;
+      return;
+    }
+    const existing = machineId ? shared?.get(machineId) : undefined;
+    if (existing) {
+      setSelectedProvider(providerId);
+      setSelectedMethod(method);
+      setBusy(true);
+      setFailed(false);
+      operation.current = existing;
+      try {
+        setFailed(!(await existing));
+      } finally {
+        setBusy(false);
+        operation.current = null;
+      }
+      return;
+    }
+    if (!setup && created.current) return;
+    if (!supported || !machineId || (setup && setup.status !== 'failed')) return;
+    setSelectedProvider(providerId);
+    setSelectedMethod(method);
+    setBusy(true);
+    setFailed(false);
+    const work = async () => {
+      try {
+        if (setup) await retry(setup.id);
+        else {
+          await create({
+            id: crypto.randomUUID() as AgentConfigId,
+            machineId,
+            name: 'Lody Agent',
+            description: undefined,
+            cliType: 'builtin',
+            agentType: 'sorbet',
+            env: {},
+          });
+          created.current = true;
+        }
+        return true;
+      } catch {
+        shared?.delete(machineId);
+        setFailed(true);
+        return false;
+      } finally {
+        setBusy(false);
+        operation.current = null;
+      }
+    };
+    operation.current = work();
+    shared?.set(machineId, operation.current);
+    await operation.current;
+  };
   return (
-    <div {...stylex.props(parts.panel)}>
-      <p {...stylex.props(parts.rowHint)}>
-        {t(
-          'harness.bootstrap.description',
-          'Set up Lody Agent on this machine to connect a model provider.'
-        )}
-      </p>
-      {!supported && (
-        <p {...stylex.props(parts.rowHint)}>
-          {t('harness.bootstrap.unsupported', 'Update Lody on this machine to set up Lody Agent.')}
-        </p>
-      )}
-      {failed && (
-        <p role="alert" {...stylex.props(parts.error)}>
-          {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-        </p>
-      )}
-      <Button
-        disabled={busy || !supported || !runtime}
-        onClick={async () => {
-          setBusy(true);
-          setFailed(false);
-          try {
-            await create({
-              id: crypto.randomUUID() as AgentConfigId,
-              machineId,
-              name: 'Lody Agent',
-              description: undefined,
-              cliType: 'builtin',
-              agentType: 'sorbet',
-              env: {},
-            });
-          } catch {
-            setFailed(true);
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        {t('harness.bootstrap.start', 'Set up Lody Agent')}
-      </Button>
-    </div>
+    <BootstrapContext.Provider
+      value={{ setup, busy, failed, supported, selectedProvider, selectedMethod, prepare }}
+    >
+      {children}
+    </BootstrapContext.Provider>
   );
 }
