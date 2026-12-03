@@ -251,9 +251,14 @@ export function SessionSubConversationConfirmationView({
   if (pending && !wasOpen.current) {
     const row = document.activeElement?.closest<HTMLElement>('[data-scope-item]');
     const scope = row?.closest<HTMLElement>('[data-focus-scope]');
-    returnTarget.current = row && scope ? {
-      row, scope, index: Array.from(scope.querySelectorAll('[data-scope-item]')).indexOf(row),
-    } : null;
+    returnTarget.current =
+      row && scope
+        ? {
+            row,
+            scope,
+            index: Array.from(scope.querySelectorAll('[data-scope-item]')).indexOf(row),
+          }
+        : null;
   }
   wasOpen.current = pending !== null;
   // Keep the last counts while the dialog animates out.
@@ -299,8 +304,12 @@ export function SessionSubConversationConfirmationView({
         finalFocus={() => {
           const target = returnTarget.current;
           if (!target || target.row.isConnected || !target.scope.isConnected) return true;
-          const rows = Array.from(target.scope.querySelectorAll<HTMLElement>('[data-scope-item]'))
-            .filter((row) => row.closest('[data-focus-scope]') === target.scope && !row.hasAttribute('disabled'));
+          const rows = Array.from(
+            target.scope.querySelectorAll<HTMLElement>('[data-scope-item]')
+          ).filter(
+            (row) =>
+              row.closest('[data-focus-scope]') === target.scope && !row.hasAttribute('disabled')
+          );
           return rows[Math.min(target.index, rows.length - 1)] ?? target.scope;
         }}
       >
