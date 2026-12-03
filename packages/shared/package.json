@@ -221,6 +221,10 @@
       "types": "./src/native-flock-bundle.ts",
       "import": "./src/native-flock-bundle.ts"
     },
+    "./native-legacy-backlog": {
+      "types": "./src/native-legacy-backlog.ts",
+      "import": "./src/native-legacy-backlog.ts"
+    },
     "./session-visibility": {
       "types": "./src/session-visibility.ts",
       "import": "./src/session-visibility.ts"

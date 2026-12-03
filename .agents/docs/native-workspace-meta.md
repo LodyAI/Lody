@@ -418,9 +418,10 @@ written only when the engine holds operations the replica lacks. The legacy
 client then uploads them. The rows also stay in the namespace, so a later start
 repeats the check without growing the replica. The start-up log names the
 backlog per remote (counts, health, last error with URL queries removed, and
-blocked rooms as a hash of their id). Limit: the backlog may hold rows the
-desktop's writer wrote, which the daemon's legacy client then uploads under the
-machine's signature. Native mode has no released data, so this is a development
+blocked rooms as a hash of their id). Limit, approved by the owner on
+2026-12-03 ([Spec](../../specs/native-engine-cloud-e2ee.md)): the backlog may
+hold rows the desktop's writer wrote, which the daemon's legacy client then
+uploads under the machine's signature. Native mode has no released data, so this is a development
 switch-back with no compatibility handling; a failed write-back is logged and
 retried on the next start, and nothing is started where the engine was never used.
 
@@ -593,12 +594,20 @@ next, so a write made offline or refused reaches other devices once the remote
 accepts it, and nothing already confirmed is re-signed. A stream with no cursor
 was never synced and is queued whole.
 
-Limits: main refuses a renderer's replica for encrypted namespaces, and an
-encrypted desktop has no local plane to the daemon. A renderer's write that the
-legacy client never uploaded therefore stays in its IndexedDB replica while the
-engine is on, and uploads when the engine is switched off. Content tokens are per
-remote, not per writer; the gateway checks only the token's scope today, and
-per-writer tokens become an SDK gap if the host ever enforces submitter = signer.
+A desktop window replays its own legacy replica's backlog once per replica
+(`replayRendererLegacyBacklog`, then a local marker): main still refuses the
+replica as an import, and an encrypted desktop has no local plane to the daemon.
+`replayLegacyBacklog` cuts each room the same way and sends what is unconfirmed
+as the window's ordinary writes: Meta rows as metadata commands, named Flocks
+and Schedule or Preview comment documents as their usual commits, and a
+Session's new or changed turns, receipts and queued inputs as checked patches.
+Main applies its Session write rules and `authorizeSessionPatch` to each, and
+queues them under the desktop writer. Turns and queued inputs are matched by id,
+so a replay that is interrupted and runs again adds nothing.
+
+Limit: content tokens are per remote, not per writer; the gateway checks only
+the token's scope today, and per-writer tokens become an SDK gap if the host ever
+enforces submitter = signer.
 
 ## Slices and budgets
 

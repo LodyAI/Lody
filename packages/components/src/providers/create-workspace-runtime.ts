@@ -65,6 +65,7 @@ import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  replayRendererLegacyBacklog,
   openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import {
@@ -734,6 +735,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
     },
   });
+
+  // Writes the encrypted legacy replica never uploaded reach the engine as this
+  // window's ordinary writes; startup never waits for it.
+  const legacyBucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
+  if (nativeMeta && legacyBucketId)
+    void replayRendererLegacyBacklog({
+      workspaceId: deps.workspaceId,
+      replicaName: cacheIdentity.repoDbName,
+      bucketId: legacyBucketId,
+      storage: repoStorage,
+      docCursors: remoteCursorStore,
+      meta: nativeMeta,
+    }).catch((error: unknown) => {
+      console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
+        workspaceId: deps.workspaceId,
+        error: String((error as Error | undefined)?.message ?? error),
+      });
+    });
 
   const transportReady = createDeferred<void>();
   // Runtime dispose intentionally rejects this deferred; swallow that expected rejection.
