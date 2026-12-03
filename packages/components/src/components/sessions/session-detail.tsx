@@ -67,7 +67,6 @@ import {
   isLoroRepoDocDeleted,
   resolveProjectGitHubRepo,
   resolveSessionPullRequestViews,
-  SessionForkOperationSchema,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
   type CommentReferencePayload,
@@ -116,16 +115,16 @@ import { usePublishSessionViewing } from '@/hooks/use-publish-session-viewing';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useStableCallback } from '@/hooks/use-stable-callback';
-import { atom, useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
+import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import {
-  buildOptimisticForkMeta,
-  createForkReadyWaiter,
-  getForkReadyWaiter,
-  optimisticWorktreeForksAtom,
-  settleForkReadyWaiter,
-  type OptimisticForkHandle,
-  type OptimisticForkPhase,
+  dismissOptimisticFork,
+  optimisticForkRegistryAtom,
 } from '@/lib/optimistic-session-fork';
+import {
+  useOptimisticForkRecord,
+  useOptimisticRootForkSessions,
+  useSessionForkController,
+} from '@/hooks/use-optimistic-session-fork';
 import { selectAtom } from 'jotai/utils';
 import {
   terminalControllerAtom,
@@ -354,8 +353,7 @@ import {
   refreshPinnedProviderFileViewerTab,
 } from '@/lib/session-file-provider-open-result';
 import { canOpenHistoricalSessionDiffs } from '@/lib/session-file-provider';
-import { useSessionDoc, useSessionDocSyncState } from '@/hooks/use-session-doc';
-import { useConversationTail } from '@/hooks/use-conversation-view';
+import { useSessionDocSyncState } from '@/hooks/use-session-doc';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import {
@@ -486,74 +484,6 @@ type ExternalHistoryRefreshViewState = {
   key: string;
   provider: LocalProjectHistoryProvider;
 };
-
-type PendingForkState = Record<
-  string,
-  {
-    turnId: string;
-    targetSessionId: SessionId;
-    sourceTitle: string;
-    source?: SessionMeta;
-    optimisticMeta?: SessionMeta;
-    phase: OptimisticForkPhase;
-    placement: 'tab' | 'side-panel' | 'worktree';
-    errorMessage?: string;
-    docPrepared?: boolean;
-  }
->;
-
-const getPendingWorktreeForkStorageKey = (sessionId: SessionId) =>
-  `lody:session:${sessionId}:pending-worktree-forks`;
-
-function readPendingWorktreeForks(sessionId: SessionId): PendingForkState {
-  if (typeof window === 'undefined') return {};
-  try {
-    const value = JSON.parse(
-      localStorage.getItem(getPendingWorktreeForkStorageKey(sessionId)) ?? '{}'
-    );
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter((entry): entry is [string, Partial<PendingForkState[string]>] => {
-          const pending = entry[1] as Partial<PendingForkState[string]> | null;
-          return (
-            !!pending &&
-            pending.placement === 'worktree' &&
-            pending.phase === 'awaiting-history' &&
-            typeof pending.turnId === 'string' &&
-            typeof pending.targetSessionId === 'string'
-          );
-        })
-        .map(([sourceId, pending]) => [
-          sourceId,
-          {
-            turnId: pending.turnId!,
-            targetSessionId: pending.targetSessionId!,
-            sourceTitle: pending.sourceTitle ?? 'Untitled session',
-            phase: 'awaiting-history' as const,
-            placement: 'worktree' as const,
-          },
-        ])
-    );
-  } catch {
-    return {};
-  }
-}
-
-function writePendingWorktreeForks(sessionId: SessionId, pendingForks: PendingForkState): void {
-  if (typeof window === 'undefined') return;
-  const durablePending = Object.fromEntries(
-    Object.entries(pendingForks).filter(
-      ([, pending]) => pending.placement === 'worktree' && pending.phase === 'awaiting-history'
-    )
-  );
-  const key = getPendingWorktreeForkStorageKey(sessionId);
-  if (Object.keys(durablePending).length === 0) {
-    localStorage.removeItem(key);
-    return;
-  }
-  localStorage.setItem(key, JSON.stringify(durablePending));
-}
 
 type ViewerTabSaveState = SessionFileSaveViewState & {
   readonly saveRequestSeq: number;
@@ -900,43 +830,6 @@ const sessionDetailMetaEqual = (
   (left !== undefined &&
     right !== undefined &&
     sessionDetailMetaFingerprint(left) === sessionDetailMetaFingerprint(right));
-
-function PendingWorktreeForkObserver({
-  targetSessionId,
-  hasRealMeta = true,
-  onCompleted,
-  onFailed,
-}: {
-  targetSessionId: SessionId;
-  hasRealMeta?: boolean;
-  onCompleted: () => void;
-  onFailed: (message: string) => void;
-}) {
-  const { doc, history, ready } = useSessionDoc(targetSessionId, { syncEnabled: true });
-  // The fork service appends the origin notice as the LAST entry of the cloned
-  // history, so the always-hydrated tail is where it shows up.
-  const { turns: tail } = useConversationTail(history);
-  const terminalRef = useRef(false);
-  useEffect(() => {
-    if (!ready || terminalRef.current) return;
-    const operation = SessionForkOperationSchema.safeParse(doc.forkOperation);
-    if (operation.success && operation.data.state === 'failed') {
-      terminalRef.current = true;
-      onFailed(operation.data.error?.message ?? 'Unable to create the fork worktree');
-      return;
-    }
-    const completed = tail.some((entry) =>
-      (entry.items ?? []).some(
-        (item) => item.type === 'system_notice' && item.name === 'session_fork_origin'
-      )
-    );
-    if (!operation.success && completed && hasRealMeta) {
-      terminalRef.current = true;
-      onCompleted();
-    }
-  }, [doc.forkOperation, hasRealMeta, tail, onCompleted, onFailed, ready]);
-  return null;
-}
 
 const areViewerTabsEquivalent = (prev: ViewerTab, next: ViewerTab): boolean => {
   if (prev.id !== next.id || prev.type !== next.type || prev.label !== next.label) {
@@ -1453,14 +1346,16 @@ const SessionDetail = ({
       ),
     [sessionRoomId]
   );
+  const jotaiStore = useStore();
   const session = useAtomValue(sessionMetaAtom);
-  const [optimisticWorktreeForks, setOptimisticWorktreeForks] = useAtom(
-    optimisticWorktreeForksAtom
-  );
-  const activeOptimisticWorktreeFork = optimisticWorktreeForks[sessionId] ?? null;
+  const activeOptimisticWorktreeFork = useOptimisticForkRecord(sessionId);
   const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
-  const activeSession = session ?? activeOptimisticWorktreeFork?.optimisticMeta ?? null;
+  const activeSession =
+    session ??
+    (activeOptimisticWorktreeFork?.placement === 'worktree'
+      ? activeOptimisticWorktreeFork.optimisticMeta
+      : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const workspaceRepositories = useGithubWorkspaceQuery(
@@ -1617,18 +1512,10 @@ const SessionDetail = ({
   const [pendingDraftChildSessionIds, setPendingDraftChildSessionIds] = useState<
     Partial<Record<DraftSessionTab['id'], SessionId>>
   >({});
-  const [pendingForks, setPendingForks] = useState<PendingForkState>(() =>
-    readPendingWorktreeForks(sessionId)
-  );
   const [worktreeAvailabilityBySessionId, setWorktreeAvailabilityBySessionId] = useState<
     Partial<Record<string, 'available' | 'unavailable' | 'checking'>>
   >({});
   const worktreeAvailabilityRequestRef = useRef<Set<string>>(new Set());
-  const [dirtyForkConfirmation, setDirtyForkConfirmation] = useState<{
-    source: SessionMeta;
-    turnId: string;
-    targetSessionId: SessionId;
-  } | null>(null);
   const [closingSideSessionIds, setClosingSideSessionIds] = useState<Set<SessionId>>(
     () => new Set()
   );
@@ -1672,10 +1559,8 @@ const SessionDetail = ({
     setSidePanelSplitRatio(SIDE_PANEL_SPLIT_RATIO_DEFAULT);
     setDraftTabsState(readPersistedDraftTabs(sessionId));
     setPendingDraftChildSessionIds({});
-    setPendingForks(readPendingWorktreeForks(sessionId));
     setWorktreeAvailabilityBySessionId({});
     worktreeAvailabilityRequestRef.current = new Set();
-    setDirtyForkConfirmation(null);
     setClosingSideSessionIds(new Set());
     setMountedSideSessionIds(new Set());
     setMountedChatSessionIds(new Set());
@@ -1706,60 +1591,25 @@ const SessionDetail = ({
     () => new Set([...tabChildSessions.map((s) => s.id), ...sideSessions.map((s) => s.id)]),
     [sideSessions, tabChildSessions]
   );
+  const { optimisticTabSessions, optimisticSideSessions } = useOptimisticRootForkSessions(
+    sessionId,
+    realChildAndSideSessionIds
+  );
   const visibleChildSessions = useMemo(() => {
     const base = filterPendingPromotedChildSessions(
       tabChildSessions,
       draftTabs,
       pendingDraftChildSessionIds
     );
-    const existingIds = new Set(base.map((child) => child.id));
-    const optimisticTabs = Object.values(pendingForks)
-      .filter(
-        (pending): pending is typeof pending & { optimisticMeta: SessionMeta } =>
-          pending.placement === 'tab' &&
-          pending.optimisticMeta !== undefined &&
-          !existingIds.has(pending.targetSessionId)
-      )
-      .map((pending) => pending.optimisticMeta);
-    return optimisticTabs.length > 0 ? [...base, ...optimisticTabs] : base;
-  }, [tabChildSessions, draftTabs, pendingDraftChildSessionIds, pendingForks]);
-  const visibleSideSessions = useMemo(() => {
-    const existingIds = new Set(sideSessions.map((sideSession) => sideSession.id));
-    const optimisticSides = Object.values(pendingForks)
-      .filter(
-        (pending): pending is typeof pending & { optimisticMeta: SessionMeta } =>
-          pending.placement === 'side-panel' &&
-          pending.optimisticMeta !== undefined &&
-          !existingIds.has(pending.targetSessionId)
-      )
-      .map((pending) => pending.optimisticMeta);
-    return optimisticSides.length > 0 ? [...sideSessions, ...optimisticSides] : sideSessions;
-  }, [pendingForks, sideSessions]);
-
-  useEffect(() => {
-    const readyEntries = Object.entries(pendingForks).filter(
-      ([, pending]) =>
-        pending.placement !== 'worktree' &&
-        pending.phase === 'awaiting-history' &&
-        pending.docPrepared === true &&
-        realChildAndSideSessionIds.has(pending.targetSessionId)
-    );
-    if (readyEntries.length === 0) return;
-    setPendingForks((current) => {
-      let changed = false;
-      const next = { ...current };
-      for (const [sourceId, pending] of readyEntries) {
-        if (next[sourceId]?.targetSessionId === pending.targetSessionId) {
-          delete next[sourceId];
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-    for (const [, pending] of readyEntries) {
-      settleForkReadyWaiter(pending.targetSessionId, true);
-    }
-  }, [pendingForks, realChildAndSideSessionIds]);
+    return optimisticTabSessions.length > 0 ? [...base, ...optimisticTabSessions] : base;
+  }, [tabChildSessions, draftTabs, pendingDraftChildSessionIds, optimisticTabSessions]);
+  const visibleSideSessions = useMemo(
+    () =>
+      optimisticSideSessions.length > 0
+        ? [...sideSessions, ...optimisticSideSessions]
+        : sideSessions,
+    [optimisticSideSessions, sideSessions]
+  );
 
   const sessionGroupIds = useMemo(
     () => [
@@ -1837,10 +1687,6 @@ const SessionDetail = ({
   useEffect(() => {
     writeStoredTabOrder(sessionId, tabOrder);
   }, [sessionId, tabOrder]);
-
-  useEffect(() => {
-    writePendingWorktreeForks(sessionId, pendingForks);
-  }, [pendingForks, sessionId]);
 
   useEffect(() => {
     writePersistedDraftTabs(sessionId, draftTabs);
@@ -1950,195 +1796,6 @@ const SessionDetail = ({
     activeSessionMachineId,
     sessionMachine?.acpCapabilities
   );
-  const optimisticForkNavRef = useRef<{
-    activateTab: (targetId: SessionId) => void;
-    activateSidePanel: (targetId: SessionId) => void;
-  } | null>(null);
-  const handleForkAssistant = useCallback(
-    async (
-      source: SessionMeta,
-      turnId: string,
-      placement: 'tab' | 'side-panel' | 'worktree' = 'tab',
-      options: { targetSessionId?: SessionId; acknowledgeDirtySource?: true; retry?: boolean } = {}
-    ) => {
-      if (
-        !runtime ||
-        !user?.id ||
-        !canForkSession(source) ||
-        (pendingForks[source.id] && !options.targetSessionId && !options.retry)
-      )
-        return;
-      const targetSessionId = options.targetSessionId ?? (crypto.randomUUID() as SessionId);
-      const sourceTitle = source.title?.trim() || 'Untitled session';
-      const optimisticMeta = buildOptimisticForkMeta(source, {
-        targetSessionId,
-        placement,
-        requestedByUserId: user.id,
-      });
-
-      if (placement !== 'worktree') {
-        createForkReadyWaiter(targetSessionId);
-        setPendingForks((current) => ({
-          ...current,
-          [source.id]: {
-            turnId,
-            targetSessionId,
-            sourceTitle,
-            source,
-            optimisticMeta,
-            phase: 'requesting',
-            placement,
-            docPrepared: false,
-          },
-        }));
-        if (placement === 'tab') {
-          setTabOrderState((current) => appendTabOrderId(current, sessionGroupIds, targetSessionId));
-          optimisticForkNavRef.current?.activateTab(targetSessionId);
-        } else {
-          optimisticForkNavRef.current?.activateSidePanel(targetSessionId);
-        }
-      } else {
-        setPendingForks((current) => ({
-          ...current,
-          [source.id]: {
-            turnId,
-            targetSessionId,
-            sourceTitle,
-            source,
-            optimisticMeta,
-            phase: 'requesting',
-            placement,
-          },
-        }));
-      }
-
-      const request = {
-        sourceSessionId: source.id,
-        sourceTurnId: turnId,
-        targetSessionId,
-        requestedByUserId: user.id,
-        ...(placement === 'worktree'
-          ? {
-              targetContext: {
-                kind: 'new-worktree' as const,
-                ...(options.acknowledgeDirtySource
-                  ? { acknowledgeDirtySource: true as const }
-                  : {}),
-              },
-            }
-          : {}),
-        ...(placement === 'side-panel' ? { targetPlacement: 'side-panel' as const } : {}),
-      };
-      const requestOptions = { timeoutMs: placement === 'worktree' ? 15_000 : 120_000 };
-      let response = await runtime.requestSessionFork(source.machineId, request, requestOptions);
-      if (
-        placement === 'worktree' &&
-        !response?.success &&
-        response?.error?.code === 'INTERNAL_ERROR'
-      ) {
-        response = await runtime.requestSessionFork(source.machineId, request, requestOptions);
-      }
-      if (response?.disposition === 'confirmation-required') {
-        setDirtyForkConfirmation({ source, turnId, targetSessionId });
-        return;
-      }
-      if (!response?.success) {
-        const errorMessage =
-          response?.error?.message ?? t('sessions.forkFailed', 'Unable to fork session');
-        if (placement === 'worktree') {
-          setPendingForks((current) => {
-            const next = { ...current };
-            delete next[source.id];
-            return next;
-          });
-        } else {
-          setPendingForks((current) => {
-            const pending = current[source.id];
-            if (!pending || pending.targetSessionId !== targetSessionId) return current;
-            return {
-              ...current,
-              [source.id]: { ...pending, phase: 'failed', errorMessage },
-            };
-          });
-          settleForkReadyWaiter(targetSessionId, false);
-        }
-        toast.error(errorMessage);
-        return;
-      }
-      capturePostHogEvent(postHog, 'session/fork_succeeded', {
-        workspace_id: currentWorkspaceId ?? null,
-        source_session_id: source.id,
-        source_is_child: Boolean(source.parentSessionId),
-        destination: placement,
-        partial: response.partial,
-      });
-      if (response.partial && response.warnings.length > 0) {
-        toast.warning(
-          t('sessions.forkPartial', 'Session forked with some historical content unavailable')
-        );
-      }
-      if (placement === 'worktree') {
-        setPendingForks((current) => {
-          const next = { ...current };
-          delete next[source.id];
-          return next;
-        });
-        if (workspaceSlug) {
-          createForkReadyWaiter(targetSessionId);
-          setOptimisticWorktreeForks((current) => ({
-            ...current,
-            [targetSessionId]: {
-              targetSessionId,
-              sourceSessionId: source.id,
-              sourceRootSessionId: sessionId,
-              sourceTurnId: turnId,
-              sourceTitle,
-              source,
-              phase: 'awaiting-history',
-              optimisticMeta,
-            },
-          }));
-          void router.navigate({
-            to: '/$workspaceName/sessions/$sessionId',
-            params: { workspaceName: workspaceSlug, sessionId: targetSessionId },
-            search: { tab: undefined },
-          });
-        }
-        return;
-      }
-      setPendingForks((current) => {
-        const pending = current[source.id];
-        if (!pending || pending.targetSessionId !== targetSessionId) return current;
-        return {
-          ...current,
-          [source.id]: { ...pending, phase: 'awaiting-history' },
-        };
-      });
-    },
-    [
-      canForkSession,
-      currentWorkspaceId,
-      pendingForks,
-      postHog,
-      router,
-      runtime,
-      sessionGroupIds,
-      sessionId,
-      setOptimisticWorktreeForks,
-      t,
-      user?.id,
-      workspaceSlug,
-    ]
-  );
-  const pendingForkSourceByTargetSessionId = useMemo(() => {
-    const sourceByTarget = new Map<SessionId, string>();
-    for (const [sourceSessionId, pending] of Object.entries(pendingForks)) {
-      if (pending.phase === 'awaiting-history') {
-        sourceByTarget.set(pending.targetSessionId, sourceSessionId);
-      }
-    }
-    return sourceByTarget;
-  }, [pendingForks]);
   // `useResolvedMachineMeta` already merged the Machine Flock local-project rows
   // (honouring deletions) into `sessionMachine`; do not re-scan the raw rows.
   const sessionMachineLocalProjects = sessionMachine?.localProjects ?? EMPTY_LOCAL_PROJECTS;
@@ -2207,37 +1864,9 @@ const SessionDetail = ({
     },
     [canForkSessionToWorktree, getSourceLocalProjectMeta, runtime, user?.id]
   );
-  const handleForkDestination = useCallback(
-    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
-      void handleForkAssistant(source, turnId, destination === 'new-worktree' ? 'worktree' : 'tab');
-    },
-    [handleForkAssistant]
-  );
   useEffect(() => {
     if (activeTabSession) void resolveForkWorktreeAvailability(activeTabSession);
   }, [activeTabSession, resolveForkWorktreeAvailability]);
-  // Claims the pending fork so exactly one of the two completion paths below
-  // acts on it. Stable identity keeps the completion props from churning on
-  // every fork state transition.
-  const takePendingFork = useStableCallback(
-    (sourceSessionId: string, targetSessionId: SessionId) => {
-      const pending = pendingForks[sourceSessionId];
-      if (
-        !pending ||
-        pending.phase !== 'awaiting-history' ||
-        pending.targetSessionId !== targetSessionId
-      ) {
-        return null;
-      }
-      setPendingForks((current) => {
-        if (current[sourceSessionId] !== pending) return current;
-        const next = { ...current };
-        delete next[sourceSessionId];
-        return next;
-      });
-      return pending;
-    }
-  );
 
   const isActiveSessionLocalMachine = !!localMachineId && activeSessionMachineId === localMachineId;
   const machineDotlodyPath = useMemo(
@@ -3343,6 +2972,17 @@ const SessionDetail = ({
         closeDraftTab(tabId);
         return;
       }
+      const optimisticRecord = jotaiStore.get(optimisticForkRegistryAtom).active[tabId];
+      if (optimisticRecord) {
+        jotaiStore.set(optimisticForkRegistryAtom, (prev) =>
+          dismissOptimisticFork(prev, tabId as SessionId)
+        );
+        setTabOrderState((current) => current.filter((id) => id !== tabId));
+        if (tabId === activeTabSessionId) {
+          navigateToSessionTab((optimisticRecord.sourceSessionId as SessionId) || sessionId);
+        }
+        return;
+      }
       const tabSessionId = tabId as SessionId;
       captureSessionDetailEvent('session/tab_close_requested', {
         tab_session_id: tabSessionId,
@@ -3404,6 +3044,7 @@ const SessionDetail = ({
     [
       activeTabSessionId,
       deleteSessions,
+      jotaiStore,
       setSessionTabClosed,
       docMetaCacheReady,
       captureSessionDetailEvent,
@@ -3850,50 +3491,6 @@ const SessionDetail = ({
       activeChatRef.openSearch();
     }
   }, [activeDraftTab, activeTabSessionId]);
-
-  // Single fork entry point for every launcher: the header/footer action forks
-  // into a top tab, the side-panel launcher forks into a right-hand panel.
-  const forkActiveConversation = useCallback(
-    (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      const sourceSession = activeDraftTab ? null : activeTabSession;
-      if (!sourceSession || !canForkSession(sourceSession) || pendingForks[sourceSession.id]) {
-        return;
-      }
-      const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
-      const turnId =
-        activeChatRef && 'getLastAssistantTurnId' in activeChatRef
-          ? activeChatRef.getLastAssistantTurnId()
-          : null;
-      if (!turnId) {
-        toast.error(t('sessions.forkNoAssistant', 'No assistant response is available to fork'));
-        return;
-      }
-      void handleForkAssistant(sourceSession, turnId, placement);
-    },
-    [
-      activeDraftTab,
-      activeTabSession,
-      activeTabSessionId,
-      canForkSession,
-      handleForkAssistant,
-      pendingForks,
-      t,
-    ]
-  );
-  const handleForkCurrentSession = useCallback(
-    (destination?: SessionForkDestination) => {
-      forkActiveConversation(destination === 'new-worktree' ? 'worktree' : 'tab');
-    },
-    [forkActiveConversation]
-  );
-  const isCreatingSideSession = useMemo(
-    () => Object.values(pendingForks).some((pending) => pending.placement === 'side-panel'),
-    [pendingForks]
-  );
-  const handleCreateSideSession = useCallback(
-    () => forkActiveConversation('side-panel'),
-    [forkActiveConversation]
-  );
 
   useEffect(() => {
     if (activeSidebarTab === 'pr' && !activePrTab) {
@@ -4851,194 +4448,117 @@ const SessionDetail = ({
     ]
   );
 
-  optimisticForkNavRef.current = {
-    activateTab: (targetId) => handleSessionTabSelect(targetId),
-    activateSidePanel: (targetId) => {
+  const sidePanelTabIdsRef = useRef<string[]>([]);
+  const forkController = useSessionForkController({
+    rootSessionId: sessionId,
+    hasRealRootMeta: session !== undefined && session !== null,
+    realChildAndSideSessionIds,
+    runtime,
+    userId: user?.id,
+    workspaceSlug,
+    canForkSession,
+    onActivateTab: (targetId) => {
+      setTabOrderState((current) => appendTabOrderId(current, sessionGroupIds, targetId));
+      handleSessionTabSelect(targetId);
+    },
+    onActivateSidePanel: (targetId) => {
       selectSidePanelTab(getSideSessionPanelTabId(targetId));
       revealRightSidebar();
     },
-  };
-
-  const dismissOptimisticFork = useCallback(
-    (sourceSessionId: string, targetSessionId: SessionId) => {
-      settleForkReadyWaiter(targetSessionId, false);
-      setPendingForks((current) => {
-        const pending = current[sourceSessionId];
-        if (!pending || pending.targetSessionId !== targetSessionId) return current;
-        const next = { ...current };
-        delete next[sourceSessionId];
-        return next;
-      });
-      setTabOrderState((current) => current.filter((id) => id !== targetSessionId));
-      if (activeTabSessionId === targetSessionId) {
-        handleSessionTabSelect((sourceSessionId as SessionId) || sessionId);
+    onDismissTab: (sourceSessionId, targetId) => {
+      setTabOrderState((current) => current.filter((id) => id !== targetId));
+      if (activeTabSessionId === targetId) {
+        handleSessionTabSelect(sourceSessionId || sessionId);
       }
     },
-    [activeTabSessionId, handleSessionTabSelect, sessionId]
-  );
-
-  const retryOptimisticWorktreeFork = useCallback(async () => {
-    if (!activeOptimisticWorktreeFork || !runtime || !user?.id) return;
-    const record = activeOptimisticWorktreeFork;
-    createForkReadyWaiter(record.targetSessionId);
-    setOptimisticWorktreeForks((current) => ({
-      ...current,
-      [record.targetSessionId]: { ...record, phase: 'requesting', errorMessage: undefined },
-    }));
-    const response = await runtime.requestSessionFork(
-      record.source.machineId,
-      {
-        sourceSessionId: record.sourceSessionId,
-        sourceTurnId: record.sourceTurnId,
-        targetSessionId: record.targetSessionId,
-        requestedByUserId: user.id,
-        targetContext: { kind: 'new-worktree', acknowledgeDirtySource: true },
-      },
-      { timeoutMs: 15_000 }
-    );
-    if (!response?.success) {
-      const errorMessage =
-        response?.error?.message ?? t('sessions.forkFailed', 'Unable to fork session');
-      setOptimisticWorktreeForks((current) => ({
-        ...current,
-        [record.targetSessionId]: { ...record, phase: 'failed', errorMessage },
-      }));
-      settleForkReadyWaiter(record.targetSessionId, false);
-      toast.error(errorMessage);
-      return;
-    }
-    setOptimisticWorktreeForks((current) => ({
-      ...current,
-      [record.targetSessionId]: { ...record, phase: 'awaiting-history', errorMessage: undefined },
-    }));
-  }, [activeOptimisticWorktreeFork, runtime, setOptimisticWorktreeForks, t, user?.id]);
-
-  const dismissOptimisticWorktreeFork = useCallback(() => {
-    if (!activeOptimisticWorktreeFork) return;
-    const { targetSessionId, sourceRootSessionId } = activeOptimisticWorktreeFork;
-    settleForkReadyWaiter(targetSessionId, false);
-    setOptimisticWorktreeForks((current) => {
-      const next = { ...current };
-      delete next[targetSessionId];
-      return next;
-    });
-    if (workspaceSlug) {
+    onDismissSidePanel: (targetId) => {
+      const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
+        sidePanelTabIdsRef.current,
+        getSideSessionPanelTabId(targetId)
+      );
+      if (!sidebarOpen) {
+        setIsSidebarOpen(false);
+      }
+      if (activeSideSessionId === targetId) {
+        selectSidePanelTab(fallbackTabId);
+      }
+    },
+    onNavigateToSession: (targetId) => {
+      if (!workspaceSlug) return;
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
-        params: { workspaceName: workspaceSlug, sessionId: sourceRootSessionId },
+        params: { workspaceName: workspaceSlug, sessionId: targetId },
         search: { tab: undefined },
       });
-    }
-  }, [activeOptimisticWorktreeFork, router, setOptimisticWorktreeForks, workspaceSlug]);
+    },
+    onForkSucceeded: ({ source, placement, partial }) => {
+      capturePostHogEvent(postHog, 'session/fork_succeeded', {
+        workspace_id: currentWorkspaceId ?? null,
+        source_session_id: source.id,
+        source_is_child: Boolean(source.parentSessionId),
+        destination: placement,
+        partial,
+      });
+    },
+    t,
+  });
 
-  const getOptimisticForkHandle = useCallback(
-    (targetSessionId: SessionId): OptimisticForkHandle | undefined => {
-      if (activeOptimisticWorktreeFork && activeOptimisticWorktreeFork.targetSessionId === targetSessionId) {
-        const record = activeOptimisticWorktreeFork;
-        return {
-          targetSessionId: record.targetSessionId,
-          sourceSessionId: record.sourceSessionId,
-          sourceTurnId: record.sourceTurnId,
-          sourceTitle: record.sourceTitle,
-          placement: 'worktree',
-          phase: record.phase,
-          optimisticMeta: record.optimisticMeta,
-          errorMessage: record.errorMessage,
-          waitUntilReady: () => getForkReadyWaiter(record.targetSessionId),
-          onRetry: () => void retryOptimisticWorktreeFork(),
-          onDismiss: dismissOptimisticWorktreeFork,
-        };
+  const handleForkDestination = useCallback(
+    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
+      void forkController.startFork(
+        source,
+        turnId,
+        destination === 'new-worktree' ? 'worktree' : 'tab'
+      );
+    },
+    [forkController.startFork]
+  );
+
+  // Single fork entry point for every launcher: the header/footer action forks
+  // into a top tab, the side-panel launcher forks into a right-hand panel.
+  const forkActiveConversation = useCallback(
+    (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
+      const sourceSession = activeDraftTab ? null : activeTabSession;
+      if (
+        !sourceSession ||
+        !canForkSession(sourceSession) ||
+        forkController.getForkingTurnId(sourceSession.id)
+      ) {
+        return;
       }
-      for (const [sourceSessionId, pending] of Object.entries(pendingForks)) {
-        if (
-          pending.placement !== 'worktree' &&
-          pending.targetSessionId === targetSessionId &&
-          pending.optimisticMeta
-        ) {
-          return {
-            targetSessionId: pending.targetSessionId,
-            sourceSessionId: sourceSessionId as SessionId,
-            sourceTurnId: pending.turnId,
-            sourceTitle: pending.sourceTitle,
-            placement: pending.placement,
-            phase: pending.phase,
-            optimisticMeta: pending.optimisticMeta,
-            errorMessage: pending.errorMessage,
-            waitUntilReady: () => getForkReadyWaiter(pending.targetSessionId),
-            onRetry: () => {
-              if (!pending.source) return;
-              void handleForkAssistant(pending.source, pending.turnId, pending.placement, {
-                targetSessionId: pending.targetSessionId,
-                retry: true,
-              });
-            },
-            onDismiss: () => dismissOptimisticFork(sourceSessionId, pending.targetSessionId),
-          };
-        }
+      const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
+      const turnId =
+        activeChatRef && 'getLastAssistantTurnId' in activeChatRef
+          ? activeChatRef.getLastAssistantTurnId()
+          : null;
+      if (!turnId) {
+        toast.error(t('sessions.forkNoAssistant', 'No assistant response is available to fork'));
+        return;
       }
-      return undefined;
+      void forkController.startFork(sourceSession, turnId, placement);
     },
     [
-      activeOptimisticWorktreeFork,
-      dismissOptimisticFork,
-      dismissOptimisticWorktreeFork,
-      handleForkAssistant,
-      pendingForks,
-      retryOptimisticWorktreeFork,
+      activeDraftTab,
+      activeTabSession,
+      activeTabSessionId,
+      canForkSession,
+      forkController.getForkingTurnId,
+      forkController.startFork,
+      t,
     ]
   );
+  const handleForkCurrentSession = useCallback(
+    (destination?: SessionForkDestination) => {
+      forkActiveConversation(destination === 'new-worktree' ? 'worktree' : 'tab');
+    },
+    [forkActiveConversation]
+  );
+  const isCreatingSideSession = forkController.hasOptimisticSidePanelFork;
+  const handleCreateSideSession = useCallback(
+    () => forkActiveConversation('side-panel'),
+    [forkActiveConversation]
+  );
 
-  const handleForkedConversationPrepared = useCallback(
-    (sourceSessionId: string, targetSessionId: SessionId) => {
-      const pending = pendingForks[sourceSessionId];
-      if (!pending || pending.targetSessionId !== targetSessionId) return;
-      if (pending.placement === 'worktree') {
-        const taken = takePendingFork(sourceSessionId, targetSessionId);
-        if (!taken || !workspaceSlug) return;
-        void router.navigate({
-          to: '/$workspaceName/sessions/$sessionId',
-          params: { workspaceName: workspaceSlug, sessionId: targetSessionId },
-          search: { tab: undefined },
-        });
-        return;
-      }
-      if (realChildAndSideSessionIds.has(targetSessionId)) {
-        const taken = takePendingFork(sourceSessionId, targetSessionId);
-        if (taken) {
-          settleForkReadyWaiter(targetSessionId, true);
-        }
-        return;
-      }
-      setPendingForks((current) => {
-        const entry = current[sourceSessionId];
-        if (!entry || entry.targetSessionId !== targetSessionId) return current;
-        return {
-          ...current,
-          [sourceSessionId]: { ...entry, docPrepared: true },
-        };
-      });
-    },
-    [pendingForks, realChildAndSideSessionIds, router, takePendingFork, workspaceSlug]
-  );
-  const handleForkedConversationPrepareError = useCallback(
-    (sourceSessionId: string, targetSessionId: SessionId) => {
-      const errorMessage = t(
-        'sessions.forkOpenFailed',
-        'Session forked, but its conversation could not be loaded'
-      );
-      setPendingForks((current) => {
-        const entry = current[sourceSessionId];
-        if (!entry || entry.targetSessionId !== targetSessionId) return current;
-        return {
-          ...current,
-          [sourceSessionId]: { ...entry, phase: 'failed', errorMessage },
-        };
-      });
-      settleForkReadyWaiter(targetSessionId, false);
-      toast.error(errorMessage);
-    },
-    [t]
-  );
   const handleNavigateSession = useCallback(
     (target: SessionNavigationTarget) => {
       const currentTabNavigation = resolveCurrentWorkspaceTabNavigation(
@@ -5325,6 +4845,7 @@ const SessionDetail = ({
     visibleSideSessions,
   ]);
   const sidePanelTabIds = useMemo(() => sidePanelTabs.map((tab) => tab.id), [sidePanelTabs]);
+  sidePanelTabIdsRef.current = sidePanelTabIds;
   const effectiveSidePanelSplit = useMemo(
     () =>
       getEffectiveSidePanelTabSplit(sidePanelSplit, visibleOpenedSidebarTabs) as
@@ -5699,7 +5220,6 @@ const SessionDetail = ({
     run: handleToggleSidebar,
   });
 
-  const jotaiStore = useStore();
   useLayoutEffect(() => {
     if (isMobile) return undefined;
     const panel = { open: isSidebarOpen, reveal: revealRightSidebar };
@@ -5849,14 +5369,18 @@ const SessionDetail = ({
       !docMetaCacheReady ||
       !activeSideSessionId ||
       effectiveActiveSideSessionId ||
-      Object.values(pendingForks).some((pending) => pending.targetSessionId === activeSideSessionId)
+      forkController.isOptimisticFork(activeSideSessionId)
     ) {
       return;
     }
     setActiveSideSessionId(null);
-  }, [activeSideSessionId, docMetaCacheReady, effectiveActiveSideSessionId, pendingForks]);
+  }, [activeSideSessionId, docMetaCacheReady, effectiveActiveSideSessionId, forkController.isOptimisticFork]);
   const handleCloseSideSession = useCallback(
     async (sideSessionId: SessionId) => {
+      if (forkController.isOptimisticFork(sideSessionId)) {
+        forkController.dismissFork(sideSessionId);
+        return;
+      }
       if (!runtime || closingSideSessionIds.has(sideSessionId)) {
         return;
       }
@@ -5900,6 +5424,8 @@ const SessionDetail = ({
       activeSideSessionId,
       closingSideSessionIds,
       deleteSessions,
+      forkController.dismissFork,
+      forkController.isOptimisticFork,
       runtime,
       selectSidePanelTab,
       sidePanelTabIds,
@@ -6418,7 +5944,7 @@ const SessionDetail = ({
             }
           : undefined,
         forkingAssistantMessageId: activeTabSession
-          ? pendingForks[activeTabSession.id]?.turnId
+          ? forkController.getForkingTurnId(activeTabSession.id)
           : null,
         sharing: activeSessionSharing ?? undefined,
         onShareWithTeam: showSessionSharing
@@ -6454,7 +5980,7 @@ const SessionDetail = ({
     handleForkCurrentSession,
     getForkWorktreeAvailability,
     resolveForkWorktreeAvailability,
-    pendingForks,
+    forkController.getForkingTurnId,
     activeSessionSharing,
     showSessionSharing,
     handleRequestShareSession,
@@ -6586,73 +6112,11 @@ const SessionDetail = ({
     </Dialog.Root>
   );
 
-  const worktreeForkObservers = [
-    ...Object.entries(pendingForks)
-      .filter(
-        ([, pending]) => pending.placement === 'worktree' && pending.phase === 'awaiting-history'
-      )
-      .map(([sourceSessionId, pending]) => (
-        <PendingWorktreeForkObserver
-          key={pending.targetSessionId}
-          targetSessionId={pending.targetSessionId}
-          onCompleted={() =>
-            handleForkedConversationPrepared(sourceSessionId, pending.targetSessionId)
-          }
-          onFailed={(message) => {
-            if (!takePendingFork(sourceSessionId, pending.targetSessionId)) return;
-            toast.error(message);
-          }}
-        />
-      )),
-    ...(activeOptimisticWorktreeFork && activeOptimisticWorktreeFork.phase === 'awaiting-history'
-      ? [
-          <PendingWorktreeForkObserver
-            key={`optimistic-worktree:${activeOptimisticWorktreeFork.targetSessionId}`}
-            targetSessionId={activeOptimisticWorktreeFork.targetSessionId}
-            hasRealMeta={session !== undefined && session !== null}
-            onCompleted={() => {
-              const targetId = activeOptimisticWorktreeFork.targetSessionId;
-              setOptimisticWorktreeForks((current) => {
-                const next = { ...current };
-                delete next[targetId];
-                return next;
-              });
-              settleForkReadyWaiter(targetId, true);
-            }}
-            onFailed={(message) => {
-              const targetId = activeOptimisticWorktreeFork.targetSessionId;
-              setOptimisticWorktreeForks((current) => {
-                const entry = current[targetId];
-                if (!entry) return current;
-                return {
-                  ...current,
-                  [targetId]: { ...entry, phase: 'failed', errorMessage: message },
-                };
-              });
-              settleForkReadyWaiter(targetId, false);
-              toast.error(message);
-            }}
-          />,
-        ]
-      : []),
-  ];
-
-  const cancelDirtyFork = () => {
-    const confirmation = dirtyForkConfirmation;
-    setDirtyForkConfirmation(null);
-    if (!confirmation) return;
-    setPendingForks((current) => {
-      const next = { ...current };
-      delete next[confirmation.source.id];
-      return next;
-    });
-  };
-
   const dirtyForkDialog = (
     <Dialog.Root
-      open={dirtyForkConfirmation !== null}
+      open={forkController.dirtyForkConfirmation !== null}
       onOpenChange={(open) => {
-        if (!open) cancelDirtyFork();
+        if (!open) forkController.cancelDirtyFork();
       }}
     >
       <Dialog.Content xstyle={!isMobile && detailStyles.confirmMedium}>
@@ -6666,20 +6130,10 @@ const SessionDetail = ({
           </Dialog.Description>
         </Dialog.Header>
         <Dialog.Footer>
-          <Button variant="secondary" onClick={cancelDirtyFork}>
+          <Button variant="secondary" onClick={forkController.cancelDirtyFork}>
             {t('common.cancel', 'Cancel')}
           </Button>
-          <Button
-            onClick={() => {
-              const confirmation = dirtyForkConfirmation;
-              setDirtyForkConfirmation(null);
-              if (!confirmation) return;
-              void handleForkAssistant(confirmation.source, confirmation.turnId, 'worktree', {
-                targetSessionId: confirmation.targetSessionId,
-                acknowledgeDirtySource: true,
-              });
-            }}
-          >
+          <Button onClick={forkController.confirmDirtyFork}>
             {t('sessions.forkDirty.confirm', 'Continue from committed HEAD')}
           </Button>
         </Dialog.Footer>
@@ -6907,19 +6361,19 @@ const SessionDetail = ({
     }
     if (!activeSession?.isArchived) {
       if (!activeDraftTab && activeTabSession && canForkSession(activeTabSession)) {
-        const pendingFork = pendingForks[activeTabSession.id];
+        const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
         if (worktreeAvailability === 'hidden') {
           mobileMenuActions.push({
             id: 'fork',
-            icon: pendingFork ? (
+            icon: pendingForkTurnId ? (
               <Spinner diameter="calc(var(--spacing) * 3.5)" />
             ) : (
               <GitFork {...stylex.props(detailStyles.icon14)} />
             ),
             label: t('sessions.forkSession', 'Fork session'),
             onClick: handleForkCurrentSession,
-            disabled: pendingFork !== undefined,
+            disabled: pendingForkTurnId !== undefined,
           });
         } else {
           for (const option of getSessionForkDestinationOptions(t, worktreeAvailability)) {
@@ -6933,7 +6387,7 @@ const SessionDetail = ({
                 ),
               label: option.label,
               onClick: () => handleForkCurrentSession(option.id),
-              disabled: pendingFork !== undefined || option.disabled,
+              disabled: pendingForkTurnId !== undefined || option.disabled,
             });
           }
         }
@@ -7181,7 +6635,7 @@ const SessionDetail = ({
             {/* Keep inactive tabs mounted for fast switching; only the active tab holds room sync. */}
             {[activeSession, ...visibleChildSessions].map((tabSession) => {
               const isActive = !hasActiveViewerTab && tabSession.id === activeTabSessionId;
-              const pendingForkSourceId = pendingForkSourceByTargetSessionId.get(tabSession.id);
+              const isOptimisticTarget = forkController.isOptimisticFork(tabSession.id);
               const externalHistoryRefresh = externalHistoryRefreshBySessionId[tabSession.id];
               const externalHistoryProviderLabel = externalHistoryRefresh
                 ? getExternalHistoryProviderLabel(externalHistoryRefresh.provider)
@@ -7204,7 +6658,7 @@ const SessionDetail = ({
                     workspaceSession={activeSession}
                     className={stylex.props(detailStyles.rootFill).className}
                     hideHeader
-                    syncEnabled={isActive || pendingForkSourceId !== undefined}
+                    syncEnabled={isActive || isOptimisticTarget}
                     isVisible={isActive}
                     isChildTab={tabSession.id !== sessionId}
                     isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
@@ -7235,26 +6689,16 @@ const SessionDetail = ({
                     onOpenExistingBrowser={() => handleOpenBrowser(tabSession.id, false)}
                     changesDiffStat={changesDiffStat}
                     onForkLastAssistant={
-                      canForkSession(tabSession) && !getOptimisticForkHandle(tabSession.id)
+                      canForkSession(tabSession) && !isOptimisticTarget
                         ? (turnId, destination) =>
                             handleForkDestination(tabSession, turnId, destination)
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
-                    forkingAssistantMessageId={pendingForks[tabSession.id]?.turnId}
+                    forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
                     onNavigateSession={handleNavigateSession}
-                    onConversationPrepared={
-                      pendingForkSourceId
-                        ? () => handleForkedConversationPrepared(pendingForkSourceId, tabSession.id)
-                        : undefined
-                    }
-                    onConversationPrepareError={
-                      pendingForkSourceId
-                        ? () =>
-                            handleForkedConversationPrepareError(pendingForkSourceId, tabSession.id)
-                        : undefined
-                    }
-                    optimisticFork={getOptimisticForkHandle(tabSession.id)}
+                    onRetryOptimisticFork={forkController.retryFork}
+                    onDismissOptimisticFork={forkController.dismissFork}
                   />
                 </div>
               );
@@ -7712,7 +7156,6 @@ const SessionDetail = ({
           {fileQuickOpenDialog}
           {deleteConfirmDialog}
           {dirtyForkDialog}
-          {worktreeForkObservers}
           <SessionShareDialog
             open={showSessionSharing && pendingSessionShare != null}
             sessionTitle={
@@ -7937,7 +7380,7 @@ const SessionDetail = ({
     // whole right panel is collapsed. Only a visible surface may clear unread.
     isVisible: boolean = isActive
   ) => {
-    const pendingForkSourceId = pendingForkSourceByTargetSessionId.get(chatSession.id);
+    const isOptimisticTarget = forkController.isOptimisticFork(chatSession.id);
     return {
       registerChatRef: setChatTabRef,
       claimNavigationFocus:
@@ -7948,7 +7391,7 @@ const SessionDetail = ({
       className: stylex.props(detailStyles.rootFill).className,
       hideHeader: true,
       toolbar: chatSession.id === sessionId ? desktopToolbar : undefined,
-      syncEnabled: isActive || pendingForkSourceId !== undefined,
+      syncEnabled: isActive || isOptimisticTarget,
       isVisible,
       onFileDiffClick: handleOpenFileDiffForChat,
       onFilePathClick: handleOpenFile,
@@ -7969,13 +7412,8 @@ const SessionDetail = ({
       onOpenPrTab: handleOpenPrTab,
       onOpenAllChanges: handleOpenAllChanges,
       onNavigateSession: handleNavigateSession,
-      onConversationPrepared: pendingForkSourceId
-        ? () => handleForkedConversationPrepared(pendingForkSourceId, chatSession.id)
-        : undefined,
-      onConversationPrepareError: pendingForkSourceId
-        ? () => handleForkedConversationPrepareError(pendingForkSourceId, chatSession.id)
-        : undefined,
-      optimisticFork: getOptimisticForkHandle(chatSession.id),
+      onRetryOptimisticFork: forkController.retryFork,
+      onDismissOptimisticFork: forkController.dismissFork,
     };
   };
 
@@ -7991,7 +7429,7 @@ const SessionDetail = ({
             tabSession.id === sessionId ||
             tabSession.id === activeTabSessionId ||
             mountedChatSessionIds.has(tabSession.id) ||
-            pendingForkSourceByTargetSessionId.has(tabSession.id)
+            forkController.isOptimisticFork(tabSession.id)
         )
         .map((tabSession) => {
           const isActive = tabSession.id === activeTabSessionId;
@@ -8025,13 +7463,13 @@ const SessionDetail = ({
                 }
                 changesDiffStat={changesDiffStat}
                 onForkLastAssistant={
-                  canForkSession(tabSession) && !getOptimisticForkHandle(tabSession.id)
+                  canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
                     ? (turnId, destination) =>
                         handleForkDestination(tabSession, turnId, destination)
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
-                forkingAssistantMessageId={pendingForks[tabSession.id]?.turnId}
+                forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
               />
             </div>
           );
@@ -8092,9 +7530,7 @@ const SessionDetail = ({
     .filter(
       (sideSession) =>
         mountedSideSessionIds.has(sideSession.id) ||
-        // A freshly forked target must mount to report durable history ready;
-        // that report is what activates it.
-        pendingForkSourceByTargetSessionId.has(sideSession.id)
+        forkController.isOptimisticFork(sideSession.id)
     )
     .map((sideSession) => {
       const isActive = sideSession.id === effectiveActiveSideSessionId;
@@ -8276,7 +7712,6 @@ const SessionDetail = ({
           target on desktop. They portal out, so tree position
           doesn't matter. */}
         {dirtyForkDialog}
-        {worktreeForkObservers}
         <SessionShareDialog
           open={showSessionSharing && pendingSessionShare != null}
           sessionTitle={

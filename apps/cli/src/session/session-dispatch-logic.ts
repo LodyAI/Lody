@@ -12,6 +12,7 @@ import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
 import {
   resolvePendingAcpFork,
   resolveResumableAcpSessionId,
+  resolveSessionAcpIdentity,
   resolveSessionAcpTargetId as resolveDispatchAcpSessionId,
   extractPromptPreviewFromInputBlocks,
   historyItemsToInputBlocks,
@@ -230,7 +231,8 @@ export function resolveSessionDispatchAction(
     return { type: 'no-dispatchable-turn' };
   }
 
-  const mode = hasReusableSession || resolveDispatchAcpSessionId(meta) ? 'continue' : 'create';
+  const mode =
+    hasReusableSession || resolveSessionAcpIdentity(meta).kind !== 'none' ? 'continue' : 'create';
   return { type: 'dispatch', mode, turn };
 }
 

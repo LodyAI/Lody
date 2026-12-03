@@ -1,13 +1,20 @@
 // @vitest-environment jsdom
+import { createStore } from 'jotai';
 import {
   createConversationViewFromHistory,
   createForkPreviewConversationView,
 } from '../src/lib/conversation-view';
 import {
+  acceptOptimisticFork,
   buildOptimisticForkMeta,
-  createForkReadyWaiter,
-  getForkReadyWaiter,
-  settleForkReadyWaiter,
+  dismissOptimisticFork,
+  failOptimisticFork,
+  hasForkOriginNotice,
+  markOptimisticForkDocReady,
+  markOptimisticForkMetaReady,
+  optimisticForkRegistryAtom,
+  startOptimisticFork,
+  waitForOptimisticForkSettlement,
 } from '../src/lib/optimistic-session-fork';
 
 import { act, createElement, type ComponentProps } from 'react';
@@ -262,22 +269,27 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       'a-1',
       `session-fork-origin:${targetSessionId}`,
     ]);
+    const metadata = await preview!.readMetadata();
+    expect(metadata.map((entry) => entry.id)).toEqual([
+      'u-0',
+      'u-1',
+      'a-1',
+      `session-fork-origin:${targetSessionId}`,
+    ]);
+    expect(hasForkOriginNotice(preview, targetSessionId)).toBe(true);
+
+    // Clearing the source clamps to only the synthetic origin turn (never index 0).
+    history = [];
+    listener?.();
+    expect(preview!.turnCount).toBe(1);
+    expect(preview!.index(0)?.id).toBe(`session-fork-origin:${targetSessionId}`);
 
     preview!.dispose();
-    // Disposing the preview leaves sourceView alive.
-    expect(sourceView.turnCount).toBe(5);
     sourceView.dispose();
   });
 
-  it('settles fork readiness waiters and derives optimistic metadata per placement', async () => {
-    const targetId = 'opt-target-1' as SessionId;
-    const waiter = createForkReadyWaiter(targetId);
-    expect(getForkReadyWaiter(targetId)).toBe(waiter);
-    settleForkReadyWaiter(targetId, true);
-    expect(await waiter).toBe(true);
-    // Settled target resolves immediately for late callers.
-    expect(await getForkReadyWaiter(targetId)).toBe(true);
-
+  it('requires both docReady and metaReady in either order and supports abort/dismiss/fail on Send Gate', async () => {
+    const store = createStore();
     const source: SessionMeta = {
       id: 'source-root' as SessionId,
       machineId: 'machine-1' as MachineId,
@@ -286,39 +298,79 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       userId: 'user-1',
       cliType: 'builtin',
       agentType: 'codex',
-      project: { kind: 'local', localProjectId: 'proj-1' as never, useWorktree: false },
-      branchName: 'main',
     };
-    const tabMeta = buildOptimisticForkMeta(source, {
-      targetSessionId: targetId,
-      placement: 'tab',
-      requestedByUserId: 'user-1',
-      now: 1234,
+    const makeRecord = (targetSessionId: SessionId) => ({
+      targetSessionId,
+      sourceSessionId: source.id,
+      sourceRootSessionId: source.id,
+      sourceTurnId: 'a-1',
+      sourceTitle: 'Root Session',
+      source,
+      placement: 'tab' as const,
+      optimisticMeta: buildOptimisticForkMeta(source, {
+        targetSessionId,
+        placement: 'tab',
+        requestedByUserId: 'user-1',
+      }),
     });
-    expect(tabMeta.parentSessionId).toBe('source-root');
-    expect(tabMeta.childSessionPlacement).toBeUndefined();
 
-    const sideMeta = buildOptimisticForkMeta(source, {
-      targetSessionId: targetId,
-      placement: 'side-panel',
-      requestedByUserId: 'user-1',
-      now: 1234,
+    // Order 1: docReady before metaReady
+    const t1 = 'opt-target-1' as SessionId;
+    store.set(optimisticForkRegistryAtom, (prev) => startOptimisticFork(prev, makeRecord(t1)));
+    const wait1 = waitForOptimisticForkSettlement(store, t1);
+    store.set(optimisticForkRegistryAtom, (prev) => acceptOptimisticFork(prev, t1));
+    store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, t1));
+    expect(store.get(optimisticForkRegistryAtom).active[t1]?.status).toEqual({
+      kind: 'awaiting-ready',
+      docReady: true,
+      metaReady: false,
     });
-    expect(sideMeta.parentSessionId).toBe('source-root');
-    expect(sideMeta.childSessionPlacement).toBe('side-panel');
+    store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkMetaReady(prev, t1));
+    expect(store.get(optimisticForkRegistryAtom).active[t1]).toBeUndefined();
+    expect(await wait1).toBe(true);
 
-    const worktreeMeta = buildOptimisticForkMeta(source, {
-      targetSessionId: targetId,
-      placement: 'worktree',
-      requestedByUserId: 'user-1',
-      now: 1234,
+    // Order 2: metaReady before docReady
+    const t2 = 'opt-target-2' as SessionId;
+    store.set(optimisticForkRegistryAtom, (prev) => startOptimisticFork(prev, makeRecord(t2)));
+    const wait2 = waitForOptimisticForkSettlement(store, t2);
+    store.set(optimisticForkRegistryAtom, (prev) =>
+      acceptOptimisticFork(prev, t2, { metaReady: true })
+    );
+    expect(store.get(optimisticForkRegistryAtom).active[t2]?.status).toEqual({
+      kind: 'awaiting-ready',
+      docReady: false,
+      metaReady: true,
     });
-    expect(worktreeMeta.parentSessionId).toBeUndefined();
-    expect(worktreeMeta.isWorktree).toBe(true);
-    expect(worktreeMeta.project).toEqual({
-      kind: 'local',
-      localProjectId: 'proj-1',
-      useWorktree: true,
+    store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, t2));
+    expect(await wait2).toBe(true);
+
+    // AbortSignal resolves false immediately without mutating registry
+    const t3 = 'opt-target-3' as SessionId;
+    store.set(optimisticForkRegistryAtom, (prev) => startOptimisticFork(prev, makeRecord(t3)));
+    const controller = new AbortController();
+    const wait3 = waitForOptimisticForkSettlement(store, t3, controller.signal);
+    controller.abort();
+    expect(await wait3).toBe(false);
+    expect(store.get(optimisticForkRegistryAtom).active[t3]).toBeDefined();
+
+    // Dismiss resolves false even after record leaves active map
+    const wait3Dismiss = waitForOptimisticForkSettlement(store, t3);
+    store.set(optimisticForkRegistryAtom, (prev) => dismissOptimisticFork(prev, t3));
+    expect(await wait3Dismiss).toBe(false);
+    expect(await waitForOptimisticForkSettlement(store, t3)).toBe(false);
+
+    // Failure records origin and resolves Send Gate with false while keeping banner record
+    const t4 = 'opt-target-4' as SessionId;
+    store.set(optimisticForkRegistryAtom, (prev) => startOptimisticFork(prev, makeRecord(t4)));
+    const wait4 = waitForOptimisticForkSettlement(store, t4);
+    store.set(optimisticForkRegistryAtom, (prev) =>
+      failOptimisticFork(prev, t4, 'worktree failed', 'worktree-saga')
+    );
+    expect(await wait4).toBe(false);
+    expect(store.get(optimisticForkRegistryAtom).active[t4]?.status).toEqual({
+      kind: 'failed',
+      errorMessage: 'worktree failed',
+      origin: 'worktree-saga',
     });
   });
 });

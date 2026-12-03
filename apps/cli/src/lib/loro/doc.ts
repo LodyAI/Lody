@@ -4016,6 +4016,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await withSlowOperationWarning(
       this.repo.upsertDocMeta(this.roomId, {
         acpSessionId,
+        pendingAcpFork: undefined,
       }),
       this.logger,
       'repo.upsertDocMeta(acpSessionId)',

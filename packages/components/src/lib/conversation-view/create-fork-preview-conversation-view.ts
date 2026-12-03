@@ -66,7 +66,8 @@ export function createForkPreviewConversationView(
     if (change.kind === 'structure') {
       const nextEnd = sourceView.indexOf(sourceTurnId);
       if (nextEnd < 0) {
-        const clamped = Math.min(endIndex, Math.max(0, sourceView.turnCount - 1));
+        const clamped =
+          sourceView.turnCount === 0 ? -1 : Math.min(endIndex, sourceView.turnCount - 1);
         if (clamped !== endIndex) {
           endIndex = clamped;
           emit({ kind: 'structure', from: 0, to: totalCount() });
@@ -90,10 +91,12 @@ export function createForkPreviewConversationView(
       const idx = sourceView.indexOf(id);
       return idx >= 0 && idx <= endIndex;
     };
+    const hadIds = change.ids.length > 0;
+    const hadIndexIds = (change.indexIds?.length ?? 0) > 0;
     const filteredIds = change.ids.filter(withinSlice);
     const filteredIndexIds = change.indexIds?.filter(withinSlice);
     if (
-      change.ids.length > 0 &&
+      (hadIds || hadIndexIds) &&
       filteredIds.length === 0 &&
       (!filteredIndexIds || filteredIndexIds.length === 0)
     ) {
@@ -149,7 +152,8 @@ export function createForkPreviewConversationView(
     async readMetadata() {
       const all = await sourceView.readMetadata();
       const idx = all.findIndex((entry) => entry.id === sourceTurnId);
-      return idx >= 0 ? all.slice(0, idx + 1) : all.slice(0, sliceLength());
+      const prefix = idx >= 0 ? all.slice(0, idx + 1) : all.slice(0, sliceLength());
+      return [...prefix, originTurn];
     },
     turn(i) {
       if (i < 0 || i >= totalCount()) return undefined;

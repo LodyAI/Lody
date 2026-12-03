@@ -122,7 +122,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   ([decision](../../../../.agents/notes/implemented/simplification/2026-10-16-remove-draft-session-preparation.md)).
 - Credentials are runtime leases: a failed creation releases that generation; local has none.
 - Nested child Sessions are rejected: ownership resolves one parent hop only.
-- Fork and continuation share `resolveSessionAcpTargetId`; source runtime config copies only at its matching user-turn fence.
+- Resume and native archive use `resolveSessionAcpTargetId` (never `pendingAcpFork`); native fork uses `resolveForkableAcpOrigin`, and first-turn materialization clears `pendingAcpFork` via `setACPSessionId`. Source runtime config copies only at its matching user-turn fence.
 - Fork commits at `persistPendingChanges()`, never cloud sync. Persist its placeholder
   before ACP; failed commits terminate and durably delete the target. Post-commit
   display projections stay outside compensation.

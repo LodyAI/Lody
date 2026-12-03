@@ -230,10 +230,6 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
-import {
-  resolveSessionConversationPreparationState,
-  type SessionConversationPreparationState,
-} from '@/lib/session-conversation-preparation';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import {
   clearSessionPrMergeStatus,
@@ -478,10 +474,12 @@ import {
 import {
   collectConversationConfigSources,
   countUserTurns,
-  createForkPreviewConversationView,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
-import type { OptimisticForkHandle } from '@/lib/optimistic-session-fork';
+import {
+  useOptimisticForkChatSurface,
+  useOptimisticForkRecord,
+} from '@/hooks/use-optimistic-session-fork';
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
@@ -2538,12 +2536,10 @@ export interface SessionChatInterfaceProps {
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
   onNavigateSession?: (target: SessionNavigationTarget) => void;
-  /** Signals when this mounted conversation surface has loaded durable history. */
-  onConversationPrepared?: () => void;
-  /** Signals a terminal failure while preparing this conversation surface. */
-  onConversationPrepareError?: () => void;
-  /** Optimistic fork state while the forked target doc is being created/synced. */
-  optimisticFork?: OptimisticForkHandle;
+  /** Retry a failed optimistic fork targeting this session. */
+  onRetryOptimisticFork?: (targetSessionId: SessionId) => void;
+  /** Dismiss a failed optimistic fork targeting this session. */
+  onDismissOptimisticFork?: (targetSessionId: SessionId) => void;
 }
 
 function SpinningLoaderIcon({ className }: { className?: string }) {
@@ -2689,9 +2685,8 @@ export const SessionChatInterface = memo(
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
-      onConversationPrepared,
-      onConversationPrepareError,
-      optimisticFork,
+      onRetryOptimisticFork,
+      onDismissOptimisticFork,
     },
     ref
   ) {
@@ -2861,7 +2856,8 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
-    const isOptimisticForkRequesting = optimisticFork?.phase === 'requesting';
+    const optimisticFork = useOptimisticForkRecord(session.id);
+    const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
       doc: sessionDoc,
       history: rawConversationView,
@@ -2881,70 +2877,18 @@ export const SessionChatInterface = memo(
       enabled: !hideMessageArea && !isOptimisticForkRequesting,
       syncEnabled: !hideMessageArea && !isOptimisticForkRequesting && syncEnabled,
     });
-    const rawConversationVersion = useConversationVersion(rawConversationView);
-    const rawSessionHistoryLength = useMemo(
-      () => rawConversationView?.turnCount ?? 0,
-      // `rawConversationVersion` is the reactive change signal for `rawConversationView`.
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      [rawConversationView, rawConversationVersion]
-    );
-    const hasRealForkHistory = sessionDocReady && rawSessionHistoryLength > 0;
-    const optimisticForkSourceHistory =
-      optimisticFork && !hasRealForkHistory
-        ? (runtime?.peekSessionStore?.(optimisticFork.sourceSessionId)?.history ?? null)
-        : null;
-    const forkPreviewConversationView = useMemo(() => {
-      if (!optimisticFork || hasRealForkHistory || !optimisticForkSourceHistory) return null;
-      return createForkPreviewConversationView({
-        sourceView: optimisticForkSourceHistory,
-        targetSessionId: session.id,
-        sourceSessionId: optimisticFork.sourceSessionId,
-        sourceTurnId: optimisticFork.sourceTurnId,
-        sourceTitle: optimisticFork.sourceTitle,
-      });
-    }, [
-      hasRealForkHistory,
-      optimisticFork?.sourceSessionId,
-      optimisticFork?.sourceTitle,
-      optimisticFork?.sourceTurnId,
-      optimisticForkSourceHistory,
-      session.id,
-    ]);
-    useEffect(() => {
-      if (!forkPreviewConversationView) return;
-      return () => {
-        forkPreviewConversationView.dispose();
-      };
-    }, [forkPreviewConversationView]);
-    const conversationView = hasRealForkHistory
-      ? rawConversationView
-      : (forkPreviewConversationView ?? rawConversationView);
-    const effectiveDocReady = sessionDocReady || forkPreviewConversationView !== null;
-    const sessionDocReadyRef = useRef(sessionDocReady);
-    sessionDocReadyRef.current = sessionDocReady;
-    const sessionDocReadyWaitersRef = useRef<Set<() => void>>(new Set());
-    useEffect(() => {
-      if (!sessionDocReady || sessionDocReadyWaitersRef.current.size === 0) return;
-      const waiters = [...sessionDocReadyWaitersRef.current];
-      sessionDocReadyWaitersRef.current.clear();
-      for (const resolve of waiters) resolve();
-    }, [sessionDocReady]);
-    useEffect(
-      () => () => {
-        const waiters = [...sessionDocReadyWaitersRef.current];
-        sessionDocReadyWaitersRef.current.clear();
-        for (const resolve of waiters) resolve();
-      },
-      [session.id]
-    );
-    const waitForSessionDocReady = useCallback(() => {
-      if (sessionDocReadyRef.current) return Promise.resolve(true);
-      return new Promise<boolean>((resolve) => {
-        sessionDocReadyWaitersRef.current.add(() => resolve(sessionDocReadyRef.current));
-      });
-    }, []);
-    const waitingForForkSendRef = useRef(false);
-    const [isWaitingForForkSend, setIsWaitingForForkSend] = useState(false);
+    const forkSurface = useOptimisticForkChatSurface({
+      sessionId: session.id,
+      runtime,
+      optimisticFork,
+      rawConversationView,
+      sessionDoc,
+      sessionDocReady,
+      sessionDocSyncState,
+      t,
+    });
+    const conversationView = forkSurface.conversationView;
+    const effectiveDocReady = forkSurface.effectiveDocReady;
     // History is read through the conversation view: the hydrated tail (which
     // always reaches the latest user turn) for every "latest turn" reader, the
     // index for counts and timing, and the per-turn fact table for the few
@@ -3634,42 +3578,6 @@ export const SessionChatInterface = memo(
     );
 
     const sessionHistoryLength = conversationView?.turnCount ?? 0;
-    const conversationPreparationSignalRef = useRef<SessionConversationPreparationState | null>(
-      null
-    );
-    useEffect(() => {
-      if (!onConversationPrepared && !onConversationPrepareError) {
-        conversationPreparationSignalRef.current = null;
-        return;
-      }
-      if (isOptimisticForkRequesting) {
-        return;
-      }
-      const preparationState = resolveSessionConversationPreparationState({
-        docReady: sessionDocReady,
-        historyLength: rawSessionHistoryLength,
-        syncState: sessionDocSyncState,
-      });
-      if (
-        preparationState === 'waiting' ||
-        conversationPreparationSignalRef.current === preparationState
-      ) {
-        return;
-      }
-      conversationPreparationSignalRef.current = preparationState;
-      if (preparationState === 'ready') {
-        onConversationPrepared?.();
-        return;
-      }
-      onConversationPrepareError?.();
-    }, [
-      isOptimisticForkRequesting,
-      onConversationPrepareError,
-      onConversationPrepared,
-      rawSessionHistoryLength,
-      sessionDocReady,
-      sessionDocSyncState,
-    ]);
     const isEmptyConversation = useMemo(() => {
       if (!effectiveDocReady) return false;
       return sessionHistoryLength === 0;
@@ -3698,8 +3606,8 @@ export const SessionChatInterface = memo(
       resolveSessionContentSyncState({
         docReady: effectiveDocReady,
         historyLength: sessionHistoryLength,
-        syncState: forkPreviewConversationView ? 'synced' : sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkPreviewConversationView !== null,
+        syncState: forkSurface.isShowingPreview ? 'synced' : sessionDocSyncState,
+        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkSurface.isShowingPreview,
         knownToHaveMessages: session.lastMessageAt != null,
       })
     );
@@ -5120,7 +5028,7 @@ export const SessionChatInterface = memo(
       permissionSessionHistory
     );
     const agentActivityLabel =
-      isWaitingForForkSend
+      forkSurface.isWaitingForSend
         ? t('sessions.forkFinishing', 'Finishing fork…')
         : initStatusLabel && !isEmptyConversation
         ? initStatusLabel
@@ -5721,32 +5629,13 @@ export const SessionChatInterface = memo(
         options?: DispatchInputBlocksOptions
       ): Promise<boolean> => {
         if (optimisticFork) {
-          if (optimisticFork.phase === 'failed') {
-            return false;
-          }
-          if (waitingForForkSendRef.current) {
-            return false;
-          }
-          waitingForForkSendRef.current = true;
-          setIsWaitingForForkSend(true);
-          try {
-            const forkReady = await optimisticFork.waitUntilReady();
-            if (!forkReady) {
-              return false;
-            }
-            const docReady = await waitForSessionDocReady();
-            if (!docReady) {
-              return false;
-            }
-          } finally {
-            waitingForForkSendRef.current = false;
-            setIsWaitingForForkSend(false);
-          }
+          const ready = await forkSurface.gateSend();
+          if (!ready) return false;
           return await dispatchInputBlocksCoreRef.current(inputBlocks, options);
         }
         return await dispatchInputBlocksCore(inputBlocks, options);
       },
-      [dispatchInputBlocksCore, optimisticFork, waitForSessionDocReady]
+      [dispatchInputBlocksCore, forkSurface.gateSend, optimisticFork]
     );
 
     useEffect(() => () => toast.dismiss(`mcp-defaults:${session.id}`), [session.id]);
@@ -8611,19 +8500,31 @@ export const SessionChatInterface = memo(
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
-                      {optimisticFork?.phase === 'failed' ? (
+                      {forkSurface.failedErrorMessage !== null ? (
                         <div role="alert" {...stylex.props(styles.optimisticForkErrorBanner)}>
                           <span {...stylex.props(styles.optimisticForkErrorText)}>
-                            {optimisticFork.errorMessage ??
+                            {forkSurface.failedErrorMessage ||
                               t('sessions.forkFailed', 'Unable to fork session')}
                           </span>
                           <div {...stylex.props(styles.optimisticForkErrorActions)}>
-                            <Button variant="secondary" size="small" onClick={optimisticFork.onRetry}>
-                              {t('common.retry', 'Retry')}
-                            </Button>
-                            <Button variant="ghost" size="small" onClick={optimisticFork.onDismiss}>
-                              {t('common.close', 'Close')}
-                            </Button>
+                            {onRetryOptimisticFork ? (
+                              <Button
+                                variant="secondary"
+                                size="small"
+                                onClick={() => onRetryOptimisticFork(session.id)}
+                              >
+                                {t('common.retry', 'Retry')}
+                              </Button>
+                            ) : null}
+                            {onDismissOptimisticFork ? (
+                              <Button
+                                variant="ghost"
+                                size="small"
+                                onClick={() => onDismissOptimisticFork(session.id)}
+                              >
+                                {t('common.close', 'Close')}
+                              </Button>
+                            ) : null}
                           </div>
                         </div>
                       ) : null}
