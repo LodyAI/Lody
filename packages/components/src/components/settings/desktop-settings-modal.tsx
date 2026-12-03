@@ -28,6 +28,7 @@ import {
   useLayoutEffect,
   useMemo,
   useState,
+  type ComponentProps,
   type CSSProperties,
 } from 'react';
 import { Bug, X } from 'lucide-react';
@@ -54,8 +55,10 @@ import { useAppCapability } from '@/lib/app-platform';
 import { useStableSession } from '@/hooks/useStableSession';
 import { SettingsDataCacheProvider } from './settings-data-cache';
 import {
+  getSettingsNavTabId,
+  SETTINGS_NAV_SECTIONS,
   useVisibleSettingsTabs,
-  type SettingsSectionId,
+  type SettingsTabConfig,
   type SettingsTabId,
 } from './settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
@@ -326,7 +329,6 @@ function SettingsModalBody() {
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
-  const accountTab = visibleTabs.find((tab) => tab.section === 'account') ?? null;
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       setSelectedMachineId(null);
@@ -346,49 +348,6 @@ function SettingsModalBody() {
     onItemFocus: handleNavigationItemFocus,
     scopeId: navigationScopeId,
   });
-  const [navScroller, setNavScroller] = useState<HTMLElement | null>(null);
-  /** Below the rail threshold the nav answers with icons; labels hide in CSS. */
-  const [navIsRail, setNavIsRail] = useState(false);
-  useLayoutEffect(() => {
-    if (!navScroller) return undefined;
-    const updateRail = () => {
-      const rail = navScroller.parentElement;
-      const next = rail ? rail.getBoundingClientRect().width <= 56 : false;
-      setNavIsRail((previous) => (previous === next ? previous : next));
-    };
-    const revealSelected = () => {
-      const selected = navScroller.querySelector<HTMLElement>('[aria-current="page"]');
-      if (!selected || navScroller.clientHeight === 0) return;
-      const railBox = navScroller.getBoundingClientRect();
-      const selectedBox = selected.getBoundingClientRect();
-      if (selectedBox.top >= railBox.top && selectedBox.bottom <= railBox.bottom) return;
-      // Scroll only this column: scrollIntoView can also move the dialog's page.
-      navScroller.scrollTo({
-        top:
-          navScroller.scrollTop +
-          selectedBox.top -
-          railBox.top -
-          (railBox.height - selectedBox.height) / 2,
-      });
-    };
-    const observe = () => {
-      updateRail();
-      revealSelected();
-    };
-    const observer = new ResizeObserver(observe);
-    observer.observe(navScroller);
-    if (navScroller.parentElement) observer.observe(navScroller.parentElement);
-    observe();
-    return () => observer.disconnect();
-  }, [navScroller, resolvedActiveTab]);
-  const groupedSections: Array<{
-    id: Exclude<SettingsSectionId, 'account'>;
-    label: string;
-  }> = [
-    { id: 'personal', label: t('settings.sections.personal', 'Personal') },
-    { id: 'workspace', label: t('settings.sections.workspace', 'Workspace') },
-    { id: 'other', label: t('settings.sections.misc', 'Other') },
-  ];
   const usesInternalScrolling = resolvedActiveTab === 'projects';
   // Every page's actions and lead are drawn in this one header.
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
@@ -428,124 +387,13 @@ function SettingsModalBody() {
             aria-label={t('settings.title')}
             {...stylex.props(styles.nav, surface.nav)}
           >
-            <Tooltip.Provider delay={250}>
-              <nav
-                ref={setNavScroller}
-                data-settings-nav-viewport=""
-                {...stylex.props(styles.navScroll)}
-              >
-                {groupedSections.map((section) => {
-                  const tabs = visibleTabs.filter((tab) => tab.section === section.id);
-                  const showsAccountEntry = section.id === 'personal' && accountTab;
-                  if (tabs.length === 0 && !showsAccountEntry) return null;
-                  return (
-                    <section key={section.id} aria-label={section.label}>
-                      <h2 {...stylex.props(styles.navGroupHeading)}>{section.label}</h2>
-                      <div {...stylex.props(styles.navGroupRows)}>
-                        {showsAccountEntry ? (
-                          <div
-                            data-id="settings:account"
-                            data-scope-item="row"
-                            data-settings-tab-id="account"
-                            onPointerEnter={() =>
-                              void preloadSettingsPanel('account').catch(() => {})
-                            }
-                            onFocus={() => void preloadSettingsPanel('account').catch(() => {})}
-                          >
-                            <SettingsAccountEntry
-                              user={session?.user}
-                              active={resolvedActiveTab === 'account'}
-                              onSelect={() => selectTab('account')}
-                            />
-                          </div>
-                        ) : null}
-                        {tabs.map((tab) => {
-                          const Icon = tab.icon;
-                          const active = resolvedActiveTab === tab.id;
-                          const label = t(tab.labelKey);
-                          return (
-                            <Tooltip.Root key={tab.id}>
-                              <Tooltip.Trigger
-                                render={
-                                  <button
-                                    type="button"
-                                    aria-label={label}
-                                    aria-current={active ? 'page' : undefined}
-                                    data-id={`settings:${tab.id}`}
-                                    data-scope-item="row"
-                                    data-settings-tab-id={tab.id}
-                                    onPointerEnter={() =>
-                                      void preloadSettingsPanel(tab.id).catch(() => {})
-                                    }
-                                    onFocus={() =>
-                                      void preloadSettingsPanel(tab.id).catch(() => {})
-                                    }
-                                    {...stylex.props(
-                                      surface.listRow,
-                                      styles.navRowRail,
-                                      active && surface.listRowSelected
-                                    )}
-                                    onClick={() => selectTab(tab.id)}
-                                  >
-                                    <Icon
-                                      {...stylex.props(
-                                        surface.listRowIcon,
-                                        active && surface.listRowIconSelected
-                                      )}
-                                      strokeWidth={1.75}
-                                      aria-hidden="true"
-                                    />
-                                    <span
-                                      {...stylex.props(
-                                        surface.listRowLabel,
-                                        styles.navRowLabelRail
-                                      )}
-                                    >
-                                      {label}
-                                    </span>
-                                  </button>
-                                }
-                              />
-                              {navIsRail ? (
-                                <Tooltip.Content side="right">{label}</Tooltip.Content>
-                              ) : null}
-                            </Tooltip.Root>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  );
-                })}
-              </nav>
-              {canReportBug && (
-                <div {...stylex.props(styles.navFooter)}>
-                  <Tooltip.Root>
-                    <Tooltip.Trigger
-                      render={
-                        <button
-                          type="button"
-                          aria-label={t('bugReport.title', 'Report a bug')}
-                          data-id="settings:report-bug"
-                          data-scope-item="row"
-                          {...stylex.props(surface.listRow, styles.navRowRail)}
-                          onClick={handleReportBug}
-                        >
-                          <Bug {...stylex.props(surface.listRowIcon)} strokeWidth={1.75} />
-                          <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
-                            {t('bugReport.title', 'Report a bug')}
-                          </span>
-                        </button>
-                      }
-                    />
-                    {navIsRail ? (
-                      <Tooltip.Content side="right">
-                        {t('bugReport.title', 'Report a bug')}
-                      </Tooltip.Content>
-                    ) : null}
-                  </Tooltip.Root>
-                </div>
-              )}
-            </Tooltip.Provider>
+            <SettingsModalNav
+              tabs={visibleTabs}
+              activeTab={resolvedActiveTab}
+              onSelect={selectTab}
+              user={session?.user}
+              onReportBug={canReportBug ? handleReportBug : undefined}
+            />
           </FocusScope>
 
           {/* Tabs.Panel owns its DOM id; FocusScope consumes id as a keyboard-scope key. */}
@@ -627,6 +475,176 @@ function SettingsModalBody() {
         </div>
       </Tabs.Root>
     </SettingsDataCacheProvider>
+  );
+}
+
+/**
+ * The settings nav: the account entry, then the nav groups of
+ * `SETTINGS_NAV_SECTIONS`. Sub-pages (`parent`) are not entries; while one is
+ * open its parent is the current entry.
+ */
+export function SettingsModalNav({
+  tabs,
+  activeTab,
+  onSelect,
+  user,
+  onReportBug,
+}: {
+  tabs: SettingsTabConfig[];
+  activeTab: SettingsTabId;
+  onSelect: (tabId: SettingsTabId) => void;
+  user: ComponentProps<typeof SettingsAccountEntry>['user'];
+  onReportBug?: () => void;
+}) {
+  const { t } = useTranslation();
+  const activeConfig = tabs.find((tab) => tab.id === activeTab);
+  const currentNavTab = activeConfig ? getSettingsNavTabId(activeConfig) : activeTab;
+  const accountTab = tabs.find((tab) => tab.section === 'account') ?? null;
+  const navTabs = tabs.filter((tab) => tab.parent === undefined);
+  const [navScroller, setNavScroller] = useState<HTMLElement | null>(null);
+  /** Below the rail threshold the nav answers with icons; labels hide in CSS. */
+  const [navIsRail, setNavIsRail] = useState(false);
+  useLayoutEffect(() => {
+    if (!navScroller) return undefined;
+    const updateRail = () => {
+      const rail = navScroller.parentElement;
+      const next = rail ? rail.getBoundingClientRect().width <= 56 : false;
+      setNavIsRail((previous) => (previous === next ? previous : next));
+    };
+    const revealSelected = () => {
+      const selected = navScroller.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!selected || navScroller.clientHeight === 0) return;
+      const railBox = navScroller.getBoundingClientRect();
+      const selectedBox = selected.getBoundingClientRect();
+      if (selectedBox.top >= railBox.top && selectedBox.bottom <= railBox.bottom) return;
+      // Scroll only this column: scrollIntoView can also move the dialog's page.
+      navScroller.scrollTo({
+        top:
+          navScroller.scrollTop +
+          selectedBox.top -
+          railBox.top -
+          (railBox.height - selectedBox.height) / 2,
+      });
+    };
+    const observe = () => {
+      updateRail();
+      revealSelected();
+    };
+    if (typeof ResizeObserver === 'undefined') {
+      observe();
+      return undefined;
+    }
+    const observer = new ResizeObserver(observe);
+    observer.observe(navScroller);
+    if (navScroller.parentElement) observer.observe(navScroller.parentElement);
+    observe();
+    return () => observer.disconnect();
+  }, [navScroller, currentNavTab]);
+
+  return (
+    <Tooltip.Provider delay={250}>
+      <nav ref={setNavScroller} data-settings-nav-viewport="" {...stylex.props(styles.navScroll)}>
+        {SETTINGS_NAV_SECTIONS.map((section) => {
+          const sectionTabs = navTabs.filter((tab) => tab.section === section.id);
+          const showsAccountEntry = section.id === 'personal' && accountTab;
+          if (sectionTabs.length === 0 && !showsAccountEntry) return null;
+          const heading =
+            section.headingKey && section.defaultHeading
+              ? t(section.headingKey, section.defaultHeading)
+              : null;
+          return (
+            <section key={section.id} aria-label={heading ?? undefined}>
+              {heading ? <h2 {...stylex.props(styles.navGroupHeading)}>{heading}</h2> : null}
+              <div {...stylex.props(styles.navGroupRows)}>
+                {showsAccountEntry ? (
+                  <div
+                    data-id="settings:account"
+                    data-scope-item="row"
+                    data-settings-tab-id="account"
+                    onPointerEnter={() => void preloadSettingsPanel('account').catch(() => {})}
+                    onFocus={() => void preloadSettingsPanel('account').catch(() => {})}
+                  >
+                    <SettingsAccountEntry
+                      user={user}
+                      active={currentNavTab === 'account'}
+                      onSelect={() => onSelect('account')}
+                    />
+                  </div>
+                ) : null}
+                {sectionTabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = currentNavTab === tab.id;
+                  const label = t(tab.labelKey);
+                  return (
+                    <Tooltip.Root key={tab.id}>
+                      <Tooltip.Trigger
+                        render={
+                          <button
+                            type="button"
+                            aria-label={label}
+                            aria-current={active ? 'page' : undefined}
+                            data-id={`settings:${tab.id}`}
+                            data-scope-item="row"
+                            data-settings-tab-id={tab.id}
+                            onPointerEnter={() => void preloadSettingsPanel(tab.id).catch(() => {})}
+                            onFocus={() => void preloadSettingsPanel(tab.id).catch(() => {})}
+                            {...stylex.props(
+                              surface.listRow,
+                              styles.navRowRail,
+                              active && surface.listRowSelected
+                            )}
+                            onClick={() => onSelect(tab.id)}
+                          >
+                            <Icon
+                              {...stylex.props(
+                                surface.listRowIcon,
+                                active && surface.listRowIconSelected
+                              )}
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
+                              {label}
+                            </span>
+                          </button>
+                        }
+                      />
+                      {navIsRail ? <Tooltip.Content side="right">{label}</Tooltip.Content> : null}
+                    </Tooltip.Root>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })}
+      </nav>
+      {onReportBug ? (
+        <div {...stylex.props(styles.navFooter)}>
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <button
+                  type="button"
+                  aria-label={t('bugReport.title', 'Report a bug')}
+                  data-id="settings:report-bug"
+                  data-scope-item="row"
+                  {...stylex.props(surface.listRow, styles.navRowRail)}
+                  onClick={onReportBug}
+                >
+                  <Bug {...stylex.props(surface.listRowIcon)} strokeWidth={1.75} />
+                  <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
+                    {t('bugReport.title', 'Report a bug')}
+                  </span>
+                </button>
+              }
+            />
+            {navIsRail ? (
+              <Tooltip.Content side="right">{t('bugReport.title', 'Report a bug')}</Tooltip.Content>
+            ) : null}
+          </Tooltip.Root>
+        </div>
+      ) : null}
+    </Tooltip.Provider>
   );
 }
 
