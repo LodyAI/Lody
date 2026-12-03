@@ -6,6 +6,7 @@ import { Provider as JotaiProvider } from 'jotai';
 import { useHydrateAtoms } from 'jotai/utils';
 import {
   createCapabilitySet,
+  PLATFORM_CAPABILITIES,
   createLocalPlatformProvider,
   createStaticStore,
   type CloudApi,
@@ -15,10 +16,13 @@ import { PlatformContext } from '@lody/platform/react';
 import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { MobileAboutSettings } from '@/components/mobile/mobile-about-settings';
 import { MobileAccountSettings } from '@/components/mobile/mobile-account-settings';
-import { MobileAppearanceSettings } from '@/components/mobile/mobile-appearance-settings';
 import { MobileGeneralSettings } from '@/components/mobile/mobile-general-settings';
 import { MobileSettingsLayout } from '@/components/mobile/mobile-settings-layout';
 import { SettingsCategoryList } from '@/components/settings/settings-category-list';
+import { ProjectSettingsView } from '@/components/settings/project-settings';
+import { SETTINGS_TAB_CONFIGS, type SettingsTabId } from '@/components/settings/settings-tabs';
+import { useTranslation } from 'react-i18next';
+import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import { WorkspaceJoinRequestsSettings } from '@/components/settings/workspace-join-requests-settings';
 import { StableSessionContext, type StableSessionValue } from '@/hooks/useStableSession';
 import type { LodyAuthClient } from '@/lib/auth';
@@ -108,15 +112,8 @@ const storyCloudApi = {
 const storyPlatform = {
   ...localStoryPlatform,
   cloudApi: storyCloudApi,
-  capabilities: createCapabilitySet([
-    ...localStoryPlatform.capabilities.list(),
-    'cloudAccount',
-    'githubIntegration',
-    'usageAnalytics',
-    'billing',
-    'bugReport',
-    'teamSharing',
-  ]),
+  // Every cloud capability, as the hosted product has.
+  capabilities: createCapabilitySet(PLATFORM_CAPABILITIES),
 };
 const storyAuthClient = {
   useSession: () => ({
@@ -178,10 +175,25 @@ function StoryProviders({ children }: { children: ReactNode }) {
   );
 }
 
-function PhoneFrame({ title, children }: { title: string; children: ReactNode }) {
+/** The mobile settings route titles a page by its tab label, the list by "Settings". */
+function PhoneFrame({ tab, children }: { tab: SettingsTabId | 'list'; children: ReactNode }) {
   return (
     <StoryProviders>
-      <RoutedStory initialPath={title === 'Settings' ? '/lody/settings' : '/'}>
+      {/* The mobile settings route always renders the mobile layout. */}
+      <ForceMobileLayoutProvider force>
+        <PhoneFrameBody tab={tab}>{children}</PhoneFrameBody>
+      </ForceMobileLayoutProvider>
+    </StoryProviders>
+  );
+}
+
+function PhoneFrameBody({ tab, children }: { tab: SettingsTabId | 'list'; children: ReactNode }) {
+  const { t } = useTranslation();
+  const config = SETTINGS_TAB_CONFIGS.find((candidate) => candidate.id === tab);
+  const title = tab === 'list' || !config ? t('settings.title') : t(config.labelKey);
+  return (
+    <>
+      <RoutedStory initialPath={tab === 'list' ? '/lody/settings' : '/'}>
         <div {...stylex.props(storyViewport.canvas)}>
           <div {...stylex.props(phoneFrame.frame)}>
             <MobileSettingsLayout
@@ -196,7 +208,7 @@ function PhoneFrame({ title, children }: { title: string; children: ReactNode })
           </div>
         </div>
       </RoutedStory>
-    </StoryProviders>
+    </>
   );
 }
 
@@ -211,22 +223,17 @@ type Story = StoryObj<typeof meta>;
 
 /** Settings home — the iOS-style grouped category list. */
 export const Home: Story = {
-  args: { title: 'Settings', children: <SettingsCategoryList workspaceName="lody" /> },
+  args: { tab: 'list', children: <SettingsCategoryList workspaceName="lody" /> },
 };
 
-/** General (preferences) sub-page: notifications, input, sessions. */
-export const General: Story = {
-  args: { title: 'General', children: <MobileGeneralSettings /> },
-};
-
-/** Appearance sub-page: theme, language, font size. */
-export const Appearance: Story = {
-  args: { title: 'Appearance', children: <MobileAppearanceSettings /> },
+/** Preferences: appearance first, then notifications, input and sessions. */
+export const Preferences: Story = {
+  args: { tab: 'preferences', children: <MobileGeneralSettings /> },
 };
 
 /** About sub-page: version rows, links, beta gates. */
 export const About: Story = {
-  args: { title: 'About', children: <MobileAboutSettings /> },
+  args: { tab: 'about', children: <MobileAboutSettings /> },
 };
 
 const storyCliApiKeys = [
@@ -261,7 +268,7 @@ const asyncNoop = async () => {};
 /** Account sub-page: profile rows, bindings, password, CLI keys, sign out. */
 export const Account: Story = {
   args: {
-    title: 'Account',
+    tab: 'account',
     children: (
       <MobileAccountSettings
         surface="account"
@@ -391,18 +398,33 @@ function WorkspaceSettingsStory({
 
 /** Workspace General: name/logo, sharing and export, danger zone. */
 export const Workspace: Story = {
-  args: { title: 'Workspace', children: <WorkspaceSettingsStory /> },
+  args: { tab: 'workspace', children: <WorkspaceSettingsStory /> },
 };
 
 /** Members: the member list, invitations and the invite action. */
 export const Members: Story = {
-  args: { title: 'Members', children: <WorkspaceSettingsStory surface="members" /> },
+  args: { tab: 'people', children: <WorkspaceSettingsStory surface="members" /> },
 };
 
 /** Owner's Members page with the join-request card. */
 export const WorkspaceJoinRequests: Story = {
   args: {
-    title: 'Members',
+    tab: 'people',
     children: <WorkspaceSettingsStory surface="members" showJoinRequests />,
+  },
+};
+
+/** Projects, ending in the GitHub connection row (a workspace without GitHub repositories). */
+export const Projects: Story = {
+  args: {
+    tab: 'projects',
+    children: (
+      <ProjectSettingsView
+        sections={[]}
+        githubSections={[]}
+        isLoading={false}
+        githubProjectsLoading={false}
+      />
+    ),
   },
 };
