@@ -28,8 +28,7 @@ export type ConfirmedVersion = Record<string, unknown>;
  * Document cursors are device-wide and found by `docStreamUrls`. Meta and named
  * Flock cursors are bound to the replica's bytes (`loadMetaReplica` /
  * `loadFlockDocReplica`) and looked up by full stream URL, under every gateway
- * origin the replica's document cursors name (a replica that never synced a
- * document has none, and its Meta and Flocks count as never confirmed).
+ * origin configured (`gatewayOrigins`) or named by the replica's document cursors.
  */
 export function legacyConfirmedVersions(input: {
   workspaceId: string;
@@ -38,19 +37,27 @@ export function legacyConfirmedVersions(input: {
   docCursors: RemoteCursorStore;
   /** Stream URLs this replica recorded for a document (any gateway or alias). */
   docStreamUrls(docId: string): Promise<readonly string[]>;
+  /** Gateway base URLs the replica may have synced with, from configuration. */
+  gatewayOrigins?: readonly string[];
 }) {
   const ws = input.workspaceId as WorkspaceId;
   let origins: Promise<string[]> | undefined;
   const knownOrigins = () =>
     (origins ??= (async () => {
-      // One gateway origin is enough: cursor lookups resolve its shard aliases.
-      for (const docId of (await input.storage.inventory?.())?.docIds ?? [])
+      const found = new Set<string>();
+      for (const base of input.gatewayOrigins ?? [])
+        try {
+          found.add(new URL(base).origin);
+        } catch {}
+      // One recorded document origin is enough: lookups resolve its shard aliases.
+      search: for (const docId of (await input.storage.inventory?.())?.docIds ?? [])
         for (const url of await input.docStreamUrls(docId)) {
           try {
-            return [new URL(url).origin];
+            found.add(new URL(url).origin);
+            break search;
           } catch {}
         }
-      return [];
+      return [...found];
     })());
   const latest = async (store: RemoteCursorStore, urls: readonly string[]) => {
     let best: { updatedAtMs: number; version: ConfirmedVersion } | undefined;
@@ -120,10 +127,13 @@ export const confirmedDoc = (doc: LoroDoc, confirmed: ConfirmedVersion | undefin
   return doc.forkAt(doc.vvToFrontiers(vv));
 };
 
-/** Whether `confirmed` already covers every operation `version` holds. */
-const covers = (version: Map<string, number>, confirmed: ConfirmedVersion | undefined) =>
+/** Whether `confirmed` covers every operation `version` holds (both peer → counter). */
+const covers = (
+  version: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  confirmed: ConfirmedVersion | undefined
+) =>
   !!confirmed &&
-  [...version].every(([peer, counter]) => {
+  [...(version instanceof Map ? version : Object.entries(version))].every(([peer, counter]) => {
     const known = confirmed[peer];
     return typeof known === 'number' && known >= counter;
   });
@@ -136,24 +146,42 @@ export interface LegacyBacklogPorts {
   commitReplicaDoc(docId: string, update: Uint8Array): Promise<void>;
   /** A Session document: checked patches only. */
   sessionPort(docId: string): RemoteSessionDocPort;
+  /** The engine's version of a Session, after a bounded pull from its remote. */
+  sessionVersion(docId: string): Promise<Readonly<Record<string, number>>>;
+}
+
+/** Items already replayed or refused for good, keyed per item; kept by the engine. */
+export interface LegacyBacklogProgress {
+  readonly settled: ReadonlySet<string>;
+  settle(key: string, outcome: 'written' | 'refused' | 'skipped'): Promise<void>;
 }
 
 export interface LegacyBacklogReplay {
-  metaCommands: number;
-  flocks: number;
-  replicaDocs: number;
-  turns: number;
-  receipts: number;
-  queued: number;
+  written: number;
+  /** Refused for good (main's checks, a deleted Session): recorded, never retried. */
+  refused: { key: string; reason: string }[];
+  /** Not yet possible (offline, the engine behind the confirmed version): retried later. */
+  deferred: string[];
+  /** Changes to existing turns other than a permission answer: left as they are. */
+  unrecognized: string[];
 }
 
-type HistoryItem = { id?: unknown };
-const ids = (list: unknown) =>
-  new Set(
-    (Array.isArray(list) ? (list as HistoryItem[]) : [])
-      .map((item) => item?.id)
-      .filter((id): id is string => typeof id === 'string')
+/**
+ * A failure that a later attempt can overcome. Everything else (a refusal by
+ * main, an invalid write, a missing Session) is final for that item.
+ */
+export const isTransientReplayFailure = (error: unknown) => {
+  const name = (error as { name?: unknown } | null)?.name;
+  if (name === 'RemoteWriteConflictError' || name === 'RemoteWriteIndeterminateError') return true;
+  const message = String((error as { message?: unknown } | null)?.message ?? error);
+  return /native_repo_disconnected|disconnected|destroyed|timed? ?out|ipc|ECONN|network|offline|unavailable/i.test(
+    message
   );
+};
+
+type Item = { id?: unknown; userTurnId?: unknown; items?: unknown };
+const list = (value: unknown) => (Array.isArray(value) ? (value as Item[]) : []);
+const idOf = (item: Item | undefined) => (typeof item?.id === 'string' ? item.id : undefined);
 
 /** Every turn id the engine holds, read by pages of ids only. */
 async function engineTurnIds(port: RemoteSessionDocPort) {
@@ -170,35 +198,66 @@ async function engineTurnIds(port: RemoteSessionDocPort) {
   }
 }
 
+/** Permission answers set in `local` and still open in `base`, by request id. */
+function newPermissionAnswers(base: Item, local: Item) {
+  const outcomes = (turn: Item) => {
+    const found = new Map<string, unknown>();
+    for (const item of list(turn.items) as Record<string, unknown>[]) {
+      const request = item?.permissionRequest as Record<string, unknown> | undefined;
+      if (item?.type === 'tool_call' && typeof request?.requestId === 'string')
+        found.set(request.requestId, request.outcome);
+    }
+    return found;
+  };
+  const before = outcomes(base);
+  return [...outcomes(local)].filter(
+    ([requestId, outcome]) => outcome !== undefined && before.get(requestId) === undefined
+  );
+}
+
 /**
  * Replays what a legacy replica holds beyond what its remote confirmed as
- * ordinary writes, so another device receives it once the engine uploads: Meta
- * rows as metadata commands, named Flocks and replica documents as their usual
- * commits, and a Session's new or changed turns, receipts and queued inputs as
- * checked patches. Each write is checked and signed exactly as a live write of
- * the same process. Turns and queued inputs are matched by id, so a replay
- * that runs again adds nothing.
+ * ordinary writes, so another device receives it once the engine uploads:
+ *
+ * - Meta rows as metadata commands, named Flocks and replica documents as their
+ *   usual commits.
+ * - A Session only once the engine holds at least what the legacy remote
+ *   confirmed, so a turn lands after the history it followed: new turns, new
+ *   permission answers on existing turns, receipts, and queued inputs that have
+ *   not become turns. Other changes to existing turns are left alone and counted.
+ *
+ * Each item is replayed, refused for good, or deferred on its own; `progress`
+ * records the first two, so a later run sends nothing twice.
  */
 export async function replayLegacyBacklog(input: {
   storage: StorageAdapter;
   confirmed: ReturnType<typeof legacyConfirmedVersions>;
   ports: LegacyBacklogPorts;
+  progress: LegacyBacklogProgress;
   ownsFlock(flockDocId: string): boolean;
   isSessionDoc(docId: string): boolean;
   isReplicaDoc(docId: string): boolean;
 }): Promise<LegacyBacklogReplay> {
-  const { storage, confirmed, ports } = input;
-  const result: LegacyBacklogReplay = {
-    metaCommands: 0,
-    flocks: 0,
-    replicaDocs: 0,
-    turns: 0,
-    receipts: 0,
-    queued: 0,
-  };
-  const commit = async (command: ExternalMetadataCommand<JsonObject>) => {
-    await ports.commitMeta(command);
-    result.metaCommands += 1;
+  const { storage, confirmed, ports, progress } = input;
+  const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
+  /** Runs one item unless settled; a transient failure defers it, any other refuses it. */
+  const item = async (key: string, write: () => Promise<'written' | 'skipped'>) => {
+    if (progress.settled.has(key)) return;
+    try {
+      const outcome = await write();
+      if (outcome === 'written') result.written += 1;
+      await progress.settle(key, outcome);
+    } catch (error) {
+      if (isTransientReplayFailure(error)) {
+        result.deferred.push(key);
+        return;
+      }
+      result.refused.push({
+        key,
+        reason: String((error as Error)?.message ?? error).slice(0, 200),
+      });
+      await progress.settle(key, 'refused').catch(() => {});
+    }
   };
 
   const meta = await confirmed.meta();
@@ -222,28 +281,34 @@ export async function replayLegacyBacklog(input: {
       else if (family === 'ef' && row.key.length === 2 && typeof row.value === 'boolean')
         flocks.set(id, row.value);
     }
-    for (const [docId, doc] of docs) {
-      if (doc.exists === false) {
-        await commit({ kind: 'delete-doc', docId });
-        continue;
-      }
-      if (doc.exists) await commit({ kind: 'ensure-doc', docId });
-      if (Object.keys(doc.patch).length)
-        await commit({ kind: 'upsert-doc', docId, patch: doc.patch });
-    }
+    for (const [docId, doc] of docs)
+      await item(`meta:${docId}`, async () => {
+        if (doc.exists === false) await ports.commitMeta({ kind: 'delete-doc', docId });
+        else {
+          if (doc.exists) await ports.commitMeta({ kind: 'ensure-doc', docId });
+          if (Object.keys(doc.patch).length)
+            await ports.commitMeta({ kind: 'upsert-doc', docId, patch: doc.patch });
+        }
+        return 'written';
+      });
     for (const [flockDocId, exists] of flocks)
-      await commit({ kind: exists ? 'ensure-flock' : 'delete-flock', flockDocId });
+      await item(`meta-flock:${flockDocId}`, async () => {
+        await ports.commitMeta({ kind: exists ? 'ensure-flock' : 'delete-flock', flockDocId });
+        return 'written';
+      });
   }
 
   const inventory = await storage.inventory?.();
   for (const flockDocId of inventory?.flockDocIds ?? []) {
     if (!input.ownsFlock(flockDocId)) continue;
-    const replica = await confirmed.flock(flockDocId);
-    if (!replica) continue;
-    const bundle = unconfirmedFlock(replica.flock, replica.confirmed);
-    if (Object.keys(bundle.entries).length === 0) continue;
-    await ports.commitFlock(flockDocId, new TextEncoder().encode(JSON.stringify(bundle)));
-    result.flocks += 1;
+    await item(`flock:${flockDocId}`, async () => {
+      const replica = await confirmed.flock(flockDocId);
+      if (!replica) return 'skipped';
+      const bundle = unconfirmedFlock(replica.flock, replica.confirmed);
+      if (Object.keys(bundle.entries).length === 0) return 'skipped';
+      await ports.commitFlock(flockDocId, new TextEncoder().encode(JSON.stringify(bundle)));
+      return 'written';
+    });
   }
 
   for (const docId of inventory?.docIds ?? []) {
@@ -254,55 +319,97 @@ export async function replayLegacyBacklog(input: {
     const known = await confirmed.doc(docId);
     if (covers(new Map(doc.oplogVersion().toJSON()), known)) continue;
     if (!session) {
-      await ports.commitReplicaDoc(docId, unconfirmedDoc(doc, known));
-      result.replicaDocs += 1;
+      await item(`doc:${docId}`, async () => {
+        await ports.commitReplicaDoc(docId, unconfirmedDoc(doc, known));
+        return 'written';
+      });
       continue;
+    }
+    // Appended before the engine holds its history, a turn would merge ahead of it.
+    if (known) {
+      let engineVersion: Readonly<Record<string, number>>;
+      try {
+        engineVersion = await ports.sessionVersion(docId);
+      } catch {
+        result.deferred.push(`session:${docId}`);
+        continue;
+      }
+      const confirmedPeers = new Map(
+        Object.entries(known).filter(
+          (entry): entry is [string, number] => typeof entry[1] === 'number'
+        )
+      );
+      if (!covers(confirmedPeers, engineVersion as ConfirmedVersion)) {
+        result.deferred.push(`session:${docId}`);
+        continue;
+      }
     }
     const base = confirmedDoc(doc, known).toJSON() as Record<string, unknown>;
     const local = doc.toJSON() as Record<string, unknown>;
-    const port = input.ports.sessionPort(docId);
+    const port = ports.sessionPort(docId);
     const commands = createRemoteHistoryCommands(port);
-    const baseTurns = new Map(
-      (Array.isArray(base.history) ? (base.history as HistoryItem[]) : []).map((turn) => [
-        turn.id,
-        turn,
-      ])
-    );
-    const present = await engineTurnIds(port);
-    for (const turn of Array.isArray(local.history) ? (local.history as HistoryItem[]) : []) {
-      if (typeof turn.id !== 'string') continue;
-      const before = baseTurns.get(turn.id);
-      if (!before && !present.has(turn.id)) {
-        await commands.appendTurn(turn as never);
-        result.turns += 1;
-      } else if (before && JSON.stringify(before) !== JSON.stringify(turn)) {
-        await commands.replaceTurn(turn.id, turn as never);
-        result.turns += 1;
+    const baseTurns = new Map(list(base.history).map((turn) => [idOf(turn), turn]));
+    let present: Set<string> | undefined;
+    const engineHas = async (turnId: string) => (present ??= await engineTurnIds(port)).has(turnId);
+    for (const turn of list(local.history)) {
+      const turnId = idOf(turn);
+      if (!turnId) continue;
+      const before = baseTurns.get(turnId);
+      if (!before) {
+        await item(`turn:${docId}:${turnId}`, async () => {
+          if (await engineHas(turnId)) return 'skipped';
+          await commands.appendTurn(turn as never);
+          return 'written';
+        });
+        continue;
       }
+      const answers = newPermissionAnswers(before, turn);
+      for (const [requestId, outcome] of answers)
+        await item(`permission:${docId}:${requestId}`, async () =>
+          (await commands.respondPermission(requestId, outcome as never, { turnId }))
+            ? 'written'
+            : 'skipped'
+        );
+      if (!answers.length && JSON.stringify(before) !== JSON.stringify(turn))
+        result.unrecognized.push(`turn:${docId}:${turnId}`);
     }
     const baseReceipts = (base.humanInputReceipts ?? {}) as Record<string, unknown>;
     for (const [key, value] of Object.entries(
       (local.humanInputReceipts ?? {}) as Record<string, unknown>
     )) {
       if (JSON.stringify(baseReceipts[key]) === JSON.stringify(value)) continue;
-      const { roomTxId } = await port.readPathAt(['humanInputReceipts']);
-      await port.applyPatch([{ op: 'set', path: ['humanInputReceipts', key], value }], {
-        mode: 'rebase',
-        base_room_tx_id: roomTxId,
+      await item(`receipt:${docId}:${key}`, async () => {
+        const { roomTxId } = await port.readPathAt(['humanInputReceipts']);
+        await port.applyPatch([{ op: 'set', path: ['humanInputReceipts', key], value }], {
+          mode: 'rebase',
+          base_room_tx_id: roomTxId,
+        });
+        return 'written';
       });
-      result.receipts += 1;
     }
-    const baseQueue = ids(base.mq);
-    for (const item of Array.isArray(local.mq) ? (local.mq as HistoryItem[]) : []) {
-      if (typeof item?.id !== 'string' || baseQueue.has(item.id)) continue;
-      const current = await port.readPathAt(['mq']);
-      if (ids(current.value).has(item.id)) continue;
-      const length = Array.isArray(current.value) ? current.value.length : 0;
-      await port.applyPatch(
-        [{ op: 'arr_splice', path: ['mq'], at: length, del: 0, items: [item] }],
-        { mode: 'rebase', base_room_tx_id: current.roomTxId }
-      );
-      result.queued += 1;
+    const baseQueue = new Set(list(base.mq).map(idOf));
+    for (const queued of list(local.mq)) {
+      const queuedId = idOf(queued);
+      if (!queuedId || baseQueue.has(queuedId)) continue;
+      await item(`queued:${docId}:${queuedId}`, async () => {
+        const turnId = typeof queued.userTurnId === 'string' ? queued.userTurnId : queuedId;
+        if ((await engineHas(turnId)) || (await engineHas(queuedId))) return 'skipped';
+        const current = await port.readPathAt(['mq']);
+        if (list(current.value).some((entry) => idOf(entry) === queuedId)) return 'skipped';
+        await port.applyPatch(
+          [
+            {
+              op: 'arr_splice',
+              path: ['mq'],
+              at: list(current.value).length,
+              del: 0,
+              items: [queued],
+            },
+          ],
+          { mode: 'rebase', base_room_tx_id: current.roomTxId }
+        );
+        return 'written';
+      });
     }
   }
   return result;

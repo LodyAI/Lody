@@ -6,7 +6,10 @@ import {
   isLegacyRoomPublished,
   isNativeEncryptedWorkspaceEnabled,
   isNativeWorkspaceMetaEnabled,
-  nativeRepoDataDir
+  nativeRepoDataDir,
+  readLegacyBacklogProgress,
+  settleLegacyBacklogItem,
+  syncNativeColdRooms
 } from '@lody/shared/node/native-repo'
 import {
   finishPendingNativeWipes,
@@ -20,7 +23,8 @@ import {
   createNativeRemoteHistoryPort,
   importLegacyDoc,
   isLegacyDocPublished,
-  observeNativeDoc
+  observeNativeDoc,
+  createDocRoom
 } from '@lody/shared/node/native-docs'
 import {
   createNativeWorkspaceMeta,
@@ -32,6 +36,9 @@ import {
   NativeDocListFieldsSchema,
   NativeDocObservePathsSchema,
   NativeDocPatchSchema,
+  NativeLegacyBacklogSchema,
+  NativeLegacyBacklogSettleSchema,
+  NativeSessionVersionSchema,
   NativeDocReadSchema,
   NATIVE_DOC_CHANNEL,
   NATIVE_FLOCK_CHANNEL,
@@ -201,6 +208,15 @@ function viewOwner() {
 }
 
 /** Finite domain IPC: approved views and Meta commands only. */
+/** One live window at a time replays a replica's legacy backlog (no turn appended twice). */
+const backlogClaims = new Map<string, WebContents>()
+const claimKey = (workspaceId: string, source: string) => `${workspaceId}\0${source}`
+function ownBacklogClaim(workspaceId: string, source: string) {
+  const holder = backlogClaims.get(claimKey(workspaceId, source))
+  if (!holder || holder.isDestroyed() || holder !== getIpcContext().event.sender)
+    throw new Error('native_backlog_not_claimed')
+}
+
 export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   static override readonly groupName = 'nativeWorkspaceMeta'
 
@@ -464,6 +480,53 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         return { release: () => observation.close(), ready: observation.ready, value: undefined }
       }
     })
+  }
+
+  /** Claims the replica's backlog replay: its settled items, or null if another window holds it. */
+  @IpcMethod()
+  async beginLegacyBacklog(input: unknown) {
+    const { workspaceId, source } = NativeLegacyBacklogSchema.parse(input)
+    await admit(workspaceId)
+    const sender = getIpcContext().event.sender
+    const key = claimKey(workspaceId, source)
+    const holder = backlogClaims.get(key)
+    if (holder && holder !== sender && !holder.isDestroyed()) return null
+    backlogClaims.set(key, sender)
+    const { client } = await connect()
+    return [...(await readLegacyBacklogProgress(client, workspaceId, source))]
+  }
+
+  @IpcMethod()
+  async settleLegacyBacklog(input: unknown) {
+    const { workspaceId, source, key, outcome } = NativeLegacyBacklogSettleSchema.parse(input)
+    await admit(workspaceId)
+    ownBacklogClaim(workspaceId, source)
+    const { client } = await connect()
+    await settleLegacyBacklogItem(client, workspaceId, source, key, outcome)
+  }
+
+  @IpcMethod()
+  async endLegacyBacklog(input: unknown) {
+    const { workspaceId, source } = NativeLegacyBacklogSchema.parse(input)
+    const key = claimKey(workspaceId, source)
+    if (backlogClaims.get(key) === getIpcContext().event.sender) backlogClaims.delete(key)
+  }
+
+  /** A Session's engine version after a bounded pull from its remote. */
+  @IpcMethod()
+  async sessionVersion(input: unknown) {
+    const { workspaceId, docId } = NativeSessionVersionSchema.parse(input)
+    await admitDoc(workspaceId, docId)
+    const { client } = await connect()
+    const room = { kind: 'loro_doc' as const, id: docId }
+    await createDocRoom(client, workspaceId, docId)
+    await syncNativeColdRooms(client, workspaceId, [room])
+    try {
+      return (await client.inspectDocCausal(workspaceId, room)).version
+    } catch (error) {
+      if (/room_not_found/.test(String((error as Error)?.message ?? error))) return {}
+      throw error
+    }
   }
 
   /**

@@ -742,15 +742,33 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       workspaceId: deps.workspaceId,
       replicaName: cacheIdentity.repoDbName,
       bucketId: legacyBucketId,
+      gatewayOrigins: [import.meta.env.VITE_LORO_STREAMS_BASE_URL].filter(
+        (url): url is string => typeof url === 'string' && url.length > 0
+      ),
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
-    }).catch((error: unknown) => {
-      console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
-        workspaceId: deps.workspaceId,
-        error: String((error as Error | undefined)?.message ?? error),
-      });
-    });
+    }).then(
+      (replay) => {
+        if (
+          replay &&
+          (replay.refused.length || replay.deferred.length || replay.unrecognized.length)
+        )
+          console.warn('[native-meta] legacy backlog replay incomplete', {
+            workspaceId: deps.workspaceId,
+            written: replay.written,
+            refused: replay.refused.length,
+            deferred: replay.deferred.length,
+            unrecognized: replay.unrecognized.length,
+          });
+      },
+      (error: unknown) => {
+        console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
+          workspaceId: deps.workspaceId,
+          error: String((error as Error | undefined)?.message ?? error),
+        });
+      }
+    );
 
   const transportReady = createDeferred<void>();
   // Runtime dispose intentionally rejects this deferred; swallow that expected rejection.
