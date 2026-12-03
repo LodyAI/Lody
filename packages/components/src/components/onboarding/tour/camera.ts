@@ -269,8 +269,8 @@ export function stepCamera(
   dtSeconds: number,
   reducedMotion = false
 ): CameraMotion {
-  // First frame: adopt the target outright. Springing in from an arbitrary
-  // origin would open the tour with a swoop nobody asked for.
+  // First entry and reduced motion park immediately. Clear any velocity from
+  // an interrupted pan so enabling reduced motion cannot leave residual tilt.
   if (motion.scale <= 0 || reducedMotion) {
     return {
       scale: target.scale,
