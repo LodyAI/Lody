@@ -8,6 +8,7 @@ import { GeneralSettingsComponent } from '../src/components/settings/general-set
 import { EarlyAccessSection } from '../src/components/settings/about-setting';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
+import { settingContainerClass } from '../src/components/settings';
 import { PlatformContext } from '@lody/platform/react';
 import type { CloudApi, PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -75,6 +76,11 @@ describe('Preferences page', () => {
     expect(container!.querySelector('section header p')?.textContent).toBe('Appearance');
     expect(text()).toContain('Theme');
     expect(text()).toContain('Language');
+    // Appearance shares the page column; a nested column would narrow and centre it.
+    const columns = [...container!.querySelectorAll<HTMLElement>('div')].filter(
+      (node) => node.className === settingContainerClass
+    );
+    expect(columns).toHaveLength(1);
   });
 
   it('keeps rarely changed settings folded under Advanced', async () => {

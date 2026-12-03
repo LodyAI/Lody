@@ -437,18 +437,29 @@ export function MobileProjectSettings({
     );
   }
 
+  // Reachable with no projects too: connecting GitHub is how the first ones arrive.
+  const githubConnection =
+    githubSubpage.length > 0 ? (
+      <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
+        <SettingsSubpageRow tabId="github" />
+      </MobileSettingsSection>
+    ) : null;
+
   if (totalProjects + totalGithubProjects === 0 && machineGroups.length === 0) {
     return (
-      <MobileSettingsSection title={fallbackTitle}>
-        <div {...stylex.props(styles.empty)}>
-          <div {...stylex.props(styles.emptyGlyph)}>
-            <FolderOpen {...stylex.props(styles.emptyIcon)} />
+      <>
+        <MobileSettingsSection title={fallbackTitle}>
+          <div {...stylex.props(styles.empty)}>
+            <div {...stylex.props(styles.emptyGlyph)}>
+              <FolderOpen {...stylex.props(styles.emptyIcon)} />
+            </div>
+            <p {...stylex.props(styles.emptyText)}>
+              {t('workspace.projects.empty', 'No projects yet')}
+            </p>
           </div>
-          <p {...stylex.props(styles.emptyText)}>
-            {t('workspace.projects.empty', 'No projects yet')}
-          </p>
-        </div>
-      </MobileSettingsSection>
+        </MobileSettingsSection>
+        {githubConnection}
+      </>
     );
   }
 
@@ -576,11 +587,7 @@ export function MobileProjectSettings({
           ))}
         </MobileSettingsSection>
       ))}
-      {githubSubpage.length > 0 ? (
-        <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
-          <SettingsSubpageRow tabId="github" />
-        </MobileSettingsSection>
-      ) : null}
+      {githubConnection}
     </Tooltip.Provider>
   );
 }

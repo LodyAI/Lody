@@ -4,6 +4,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initI18n } from '../src/i18n';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import {
   MobileAppIconSettings,
   type AppIconBridge,
@@ -247,6 +248,26 @@ describe('mobile-project-settings', () => {
       expect(container!.querySelector('[data-settings-fold-lower]')).toBe(lower);
       expect(upper.querySelector('input')).toBe(draft);
       expect(draft.value).toBe('unsaved');
+    });
+
+    it('keeps the GitHub connection row when the workspace has no projects yet', () => {
+      flushSync(() => {
+        root?.render(
+          <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+            <ForceMobileLayoutProvider force>
+              <MobileProjectSettings
+                sections={[]}
+                githubSections={[]}
+                isLoading={false}
+                githubProjectsLoading={false}
+              />
+            </ForceMobileLayoutProvider>
+          </PlatformContext.Provider>
+        );
+      });
+
+      expect(container!.textContent).toContain('No local projects yet');
+      expect(container!.textContent).toContain('GitHub connection');
     });
 
     it('lists multi-repository projects like the sidebar and offers creating one', () => {

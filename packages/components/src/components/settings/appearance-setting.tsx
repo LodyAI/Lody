@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtom } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
@@ -330,8 +330,10 @@ export function AppearanceSettingsView({
       </span>
     ) : null;
 
+  // Embedded in Preferences (`part`), the rows join that page's column.
+  const Column = part ? Fragment : 'div';
   return (
-    <div className={settingContainerClass}>
+    <Column {...(part ? {} : { className: settingContainerClass })}>
       {showBasic ? (
         <CompactSection title={t('settings.tabs.appearance', 'Appearance')}>
           <CompactRow label={t('settings.theme.label')}>
@@ -503,7 +505,7 @@ export function AppearanceSettingsView({
         </CompactSection>
       ) : null}
       {showBasic ? <MobileAppIconSettings layout={isElectron ? 'desktop' : 'mobile'} /> : null}
-    </div>
+    </Column>
   );
 }
 

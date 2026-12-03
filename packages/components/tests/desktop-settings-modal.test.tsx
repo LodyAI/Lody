@@ -13,6 +13,8 @@ import {
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
+import { ProjectSettingsView } from '../src/components/settings/project-settings';
+import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { settingsDialogOpenAtom } from '../src/atoms';
 import {
   useVisibleSettingsTabs,
@@ -176,5 +178,44 @@ describe('desktop settings navigation', () => {
     await renderInPlatform(<SettingsSubpageRow tabId="data" />);
 
     expect(container!.textContent).toBe('');
+  });
+
+  it('offers the GitHub connection row on Projects only until GitHub repositories are listed', async () => {
+    const projects = (
+      githubSections: Parameters<typeof ProjectSettingsView>[0]['githubSections']
+    ) => (
+      <ForceDesktopLayoutProvider>
+        <ProjectSettingsView
+          sections={[]}
+          githubSections={githubSections}
+          isLoading={false}
+          githubProjectsLoading={false}
+          onOpenGitHubSettings={() => {}}
+        />
+      </ForceDesktopLayoutProvider>
+    );
+    await renderInPlatform(projects([]));
+    expect(container!.querySelector('[data-settings-subpage="github"]')).not.toBeNull();
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    await renderInPlatform(
+      projects([
+        {
+          owner: 'lody-dev',
+          rows: [
+            {
+              key: 'github:lody-dev/lody',
+              name: 'lody',
+              repoFullName: 'lody-dev/lody',
+              private: true,
+            },
+          ],
+        } as Parameters<typeof ProjectSettingsView>[0]['githubSections'][number],
+      ])
+    );
+    // The GitHub section's own "Manage GitHub connection" button leads there instead.
+    expect(container!.querySelector('[data-settings-subpage="github"]')).toBeNull();
+    expect(container!.textContent).toContain('Manage GitHub connection');
   });
 });
