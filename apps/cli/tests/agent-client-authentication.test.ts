@@ -15,7 +15,8 @@ const connectionMocks = vi.hoisted(() => ({
   abort: new AbortController(),
 }));
 
-vi.mock('../src/agent/drivers/v1/v1-driver', () => ({
+vi.mock('../src/agent/drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/agent/drivers/v1/v1-driver')>()),
   connectV1WireDriver: () => ({
     protocolVersion: 1 as const,
     signal: connectionMocks.abort.signal,
@@ -24,10 +25,10 @@ vi.mock('../src/agent/drivers/v1/v1-driver', () => ({
     rawRequest: connectionMocks.request,
     request: connectionMocks.request,
     rawNotify: vi.fn(),
-    initialize: connectionMocks.initialize,
-    newSession: connectionMocks.newSession,
-    loadSession: connectionMocks.loadSession,
-    resumeSession: connectionMocks.resumeSession,
+    initialize: (params: unknown) => connectionMocks.initialize(params),
+    newSession: (params: unknown) => connectionMocks.newSession(params),
+    loadSession: (params: unknown) => connectionMocks.loadSession(params),
+    resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
     forkSession: vi.fn(),
     listSessions: vi.fn(),
     closeSession: vi.fn(),
@@ -336,8 +337,7 @@ describe('AgentClient Kimi authentication and resume', () => {
           terminal: true,
           auth: { terminal: true },
         }),
-      }),
-      expect.objectContaining({ stopWaitingOnCancel: true })
+      })
     );
   });
 
@@ -378,8 +378,7 @@ describe('AgentClient Kimi authentication and resume', () => {
             }),
           }),
         }),
-      }),
-      expect.objectContaining({ stopWaitingOnCancel: true })
+      })
     );
 
     connectionMocks.initialize.mockClear();
@@ -404,8 +403,7 @@ describe('AgentClient Kimi authentication and resume', () => {
           terminal: false,
           auth: { terminal: true },
         }),
-      }),
-      expect.objectContaining({ stopWaitingOnCancel: true })
+      })
     );
   });
 

@@ -1,8 +1,8 @@
 /**
  * Protocol-neutral core value types for Lody's V2-native Agent Domain.
  *
- * This module has zero runtime or type dependencies on `@agentclientprotocol/sdk`
- * or `acp-extension-core`. Wire drivers (`drivers/v2` and `drivers/v1`) translate
+ * Zero runtime or type dependencies on `@agentclientprotocol/sdk` or
+ * `acp-extension-core`. Wire drivers (`drivers/v2` and `drivers/v1`) translate
  * protocol frames into these canonical structures at the boundary.
  */
 
@@ -52,31 +52,6 @@ export const childSessionScope = (
   sessionId: childSessionId,
   parentSessionId: parent.sessionId,
 });
-
-/**
- * Explicit patch for arbitrary-JSON fields (`rawInput` / `rawOutput`) where an
- * explicit JSON `null` value must remain distinct from omitting the property.
- * Omitting the field (`undefined`) keeps the stored value unchanged.
- */
-export type Patch<T> = { readonly kind: 'clear' } | { readonly kind: 'set'; readonly value: T };
-
-const CLEAR_PATCH: Patch<never> = Object.freeze({ kind: 'clear' });
-
-/** Singleton `clear` patch (`null` on wire). */
-export const clearPatch = <T = never>(): Patch<T> => CLEAR_PATCH;
-
-/** Construct a `set` patch with `value`. */
-export const setPatch = <T>(value: T): Patch<T> => ({ kind: 'set', value });
-
-/**
- * Lift an optional/nullable wire value into `Patch<T> | undefined`:
- * `undefined` -> `undefined` (keep), `null` -> `clear`, otherwise `set(value)`.
- */
-export const patchFromWire = <T>(value: T | null | undefined): Patch<T> | undefined => {
-  if (value === undefined) return undefined;
-  if (value === null) return CLEAR_PATCH;
-  return { kind: 'set', value };
-};
 
 /**
  * Apply ACP v2 top-level key-level `_meta` patch semantics:
@@ -138,6 +113,17 @@ export const readLodyExtensionMeta = (
   return undefined;
 };
 
+/** Typed worktree origin descriptor passed at session setup when the adapter supports it. */
+export interface DomainWorktreeProject {
+  readonly version: 1;
+  readonly originProjectPath: string;
+}
+
+/** Typed goal control directive carried on a prompt submission. */
+export type DomainGoalControl =
+  | { readonly action: 'set'; readonly objective: string }
+  | { readonly action: 'resume' | 'pause' | 'clear' };
+
 /** Embedded resource payload inside a `resource` content block. */
 export type DomainEmbeddedResource =
   | {
@@ -196,7 +182,6 @@ export type DomainContentBlock =
   | {
       readonly type: 'skill';
       readonly name: string;
-      readonly argumentsText?: string;
       readonly meta?: Record<string, unknown> | null;
     };
 
@@ -246,6 +231,7 @@ export type CanonicalDiff =
       readonly kind: 'git_patch';
       readonly patch: string;
       readonly rootPath?: string;
+      readonly changes?: readonly CanonicalFileChange[];
       readonly meta?: Record<string, unknown> | null;
     };
 
@@ -279,10 +265,6 @@ export type DomainToolCallStatus =
 export interface DomainToolCallLocation {
   readonly path: string;
   readonly line?: number | null;
-  readonly startLine?: number;
-  readonly endLine?: number;
-  readonly startColumn?: number;
-  readonly endColumn?: number;
   readonly meta?: Record<string, unknown> | null;
 }
 
@@ -312,14 +294,13 @@ export interface DomainTerminalExitStatus {
 
 /** Single checklist entry inside an `items` plan. */
 export interface DomainPlanEntry {
-  readonly id?: string;
   readonly content: string;
   readonly priority: 'high' | 'medium' | 'low';
   readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   readonly meta?: Record<string, unknown> | null;
 }
 
-/** Normalized plan document supporting item lists, markdown plans, and file URI plans. */
+/** Normalized plan document supporting item lists and markdown plans. */
 export type DomainPlanDocument =
   | {
       readonly type: 'items';
@@ -331,11 +312,6 @@ export type DomainPlanDocument =
       readonly planId: string;
       readonly content: string;
       readonly status?: 'delta' | 'completed';
-    }
-  | {
-      readonly type: 'file';
-      readonly planId: string;
-      readonly uri: string;
     };
 
 /**
@@ -402,19 +378,7 @@ export interface DomainAuthMethod {
   readonly name: string;
   readonly description?: string;
   readonly args?: readonly string[];
-  readonly envVars?: readonly string[];
   readonly meta?: Record<string, unknown> | null;
-}
-
-/** Per-model token/cost breakdown item. */
-export interface DomainModelUsageBreakdown {
-  readonly modelId: string;
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cachedReadTokens?: number;
-  readonly cachedWriteTokens?: number;
-  readonly thoughtTokens?: number;
-  readonly cost?: { readonly amount: number; readonly currency: string };
 }
 
 /** Session/turn token usage and context window telemetry. */
@@ -428,5 +392,4 @@ export interface DomainUsageBreakdown {
   readonly thoughtTokens?: number;
   readonly totalTokens?: number;
   readonly cost?: { readonly amount: number; readonly currency: string } | null;
-  readonly byModel?: readonly DomainModelUsageBreakdown[];
 }

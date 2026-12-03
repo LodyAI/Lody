@@ -7,9 +7,10 @@ import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
   type StandaloneSessionArchiveResult,
-} from './drivers/extensions/lody-extension-ports';
+} from './drivers/extensions/lody-extensions';
 import {
   createProtocolVersionCacheStore,
+  type ProtocolVersionCacheKey,
   type ProtocolVersionCacheStore,
 } from './drivers/negotiate-connection';
 import { platformLayer, toShared } from '@/platform/process-options';
@@ -440,9 +441,16 @@ export class AcpQuotaCleanupError extends Error {
 export async function initializeAndReadAcpRateLimits(
   stream: Stream,
   agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  cache?: {
+    versionCache: ProtocolVersionCacheStore;
+    cacheKey: ProtocolVersionCacheKey;
+  }
 ) {
-  return await initializeAndQueryAcpRateLimits(stream, signal, agent);
+  return await initializeAndQueryAcpRateLimits(stream, signal, {
+    ...cache,
+    ...(agent ? { agent } : {}),
+  });
 }
 
 /** Core queries need no session; official Antigravity /usage needs an isolated scratch session. */
@@ -485,6 +493,7 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     });
     return parseAntigravityCliQuota(JSON.parse(output.stdout.toString('utf8')));
   }
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const workdir = isAntigravityRegistryAgent(options)
     ? fs.mkdtempSync(path.join(os.tmpdir(), 'lody-antigravity-quota-'))
     : undefined;
@@ -492,18 +501,28 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   try {
     const started = await startLocalAcpProtocol(
       workdir ? { ...options, workdir } : options,
-      async ({ stream, startupAbort }) => {
+      async ({ stream, startupAbort, capabilitySourceVersion }) => {
         const timeoutController = new AbortController();
         const timer = setTimeout(
           () => timeoutController.abort(new Error('Rate-limit query timed out')),
           20_000
         );
         try {
+          const cache = capabilitySourceVersion
+            ? {
+                versionCache: effectiveVersionCache,
+                cacheKey: {
+                  agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                  versionKey: capabilitySourceVersion,
+                },
+              }
+            : undefined;
           const snapshot = await Promise.race([
             initializeAndReadAcpRateLimits(
               stream,
               { ...options, workdir: workdir ?? options.workdir },
-              timeoutController.signal
+              timeoutController.signal,
+              cache
             ),
             ...(startupAbort ? [startupAbort] : []),
           ]);
@@ -548,6 +567,8 @@ export async function initializeAndSetAcpSessionArchived(
     archived: boolean;
     shouldApply: () => Promise<boolean>;
     signal?: AbortSignal;
+    versionCache?: ProtocolVersionCacheStore;
+    cacheKey?: ProtocolVersionCacheKey;
   }
 ): Promise<SessionArchiveResult> {
   return await initializeAndSetStandaloneSessionArchived(stream, options);
@@ -564,13 +585,26 @@ export async function setLocalAcpSessionArchived(
     ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
     : AbortSignal.timeout(30_000);
   signal.throwIfAborted();
+  const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-session-archive-'));
   try {
     const started = await startLocalAcpProtocol(
       { ...options, workdir, signal },
-      async ({ stream, startupAbort }) => ({
+      async ({ stream, startupAbort, capabilitySourceVersion }) => ({
         result: await Promise.race([
-          initializeAndSetAcpSessionArchived(stream, { ...options, signal }),
+          initializeAndSetAcpSessionArchived(stream, {
+            ...options,
+            signal,
+            ...(capabilitySourceVersion
+              ? {
+                  versionCache: effectiveVersionCache,
+                  cacheKey: {
+                    agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                    versionKey: capabilitySourceVersion,
+                  },
+                }
+              : {}),
+          }),
           ...(startupAbort ? [startupAbort] : []),
         ]),
       }),

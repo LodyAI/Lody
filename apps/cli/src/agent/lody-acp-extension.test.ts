@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import type { RequestPermissionRequest, SessionConfigOption } from '@agentclientprotocol/sdk';
-import { parseLodyExtensionMessage } from './lody-acp-extension';
+import { parseLodyExtensionMessage } from './drivers/extensions/lody-extensions';
 import { getBuiltinToolPermissionOutcome } from './drivers/v1/quirks/v1-provider-quirks';
 
 describe('Core usage accounting boundary', () => {

@@ -36,7 +36,7 @@ import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { normalizeConfigOptions } from './acp-capabilities';
 import { readLegacySessionModelState } from './acp-capability-normalization';
-import { parseLodyMessagePhase } from './lody-acp-extension';
+import { parseLodyMessagePhase } from '@lody/shared';
 
 const TITLE_GIT_TIMEOUT_MS = 5_000;
 const CODEX_TITLE_TIMEOUT_MS = 5 * 60_000;

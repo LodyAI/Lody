@@ -10,8 +10,142 @@
 
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AcpSessionNotification } from '@lody/shared';
-import { isPlainRecord } from '../shared/wire-codecs';
+import type { DomainAuthMethod, DomainConfigOption } from '@lody/shared/agent-domain';
+import { isPlainRecord, mapWireAuthMethod } from '../shared/wire-codecs';
 import { asKnownV2 } from './v2-event-mapper';
+
+/** Convert V2 `AuthMethod[]` into legacy V1 `AuthMethod[]` records (shared by `AgentClient` & auth manager). */
+export const toLegacyAuthMethods = (
+  methods: readonly v2.AuthMethod[] | undefined
+): Array<{
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly type: DomainAuthMethod['type'];
+  readonly args?: readonly string[];
+  readonly _meta?: Record<string, unknown>;
+}> =>
+  (methods ?? []).map((rawMethod) => {
+    const m = mapWireAuthMethod(rawMethod);
+    return {
+      id: m.id,
+      name: m.name,
+      ...(m.description ? { description: m.description } : {}),
+      type: m.type,
+      ...(m.args ? { args: m.args } : {}),
+      ...(m.meta ? { _meta: m.meta } : {}),
+    };
+  });
+
+/** Project a V2 `RequestPermissionRequest` into legacy V1 `RequestPermissionRequest` shape. */
+export const toLegacyRequestPermission = (
+  requestId: string,
+  params: v2.RequestPermissionRequest
+): Record<string, unknown> => {
+  const rawSubject = params.subject ? asKnownV2(params.subject) : undefined;
+  let toolCall: Record<string, unknown> = {
+    toolCallId: requestId,
+    title: params.title,
+    status: 'pending',
+  };
+
+  if (rawSubject?.type === 'tool_call') {
+    const tc = rawSubject.toolCall;
+    toolCall = {
+      toolCallId: tc.toolCallId,
+      title: tc.title ?? params.title,
+      ...(tc.kind ? { kind: tc.kind } : {}),
+      ...(tc.status ? { status: tc.status } : { status: 'pending' }),
+      ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
+      ...(tc.rawOutput !== undefined ? { rawOutput: tc.rawOutput } : {}),
+      ...(isPlainRecord(tc._meta) ? { _meta: tc._meta } : {}),
+    };
+  } else if (rawSubject?.type === 'command') {
+    toolCall = {
+      toolCallId: rawSubject.toolCallId ?? requestId,
+      title: params.title || rawSubject.command,
+      kind: 'execute',
+      status: 'pending',
+      rawInput: { command: rawSubject.command, cwd: rawSubject.cwd },
+    };
+  }
+
+  return {
+    sessionId: params.sessionId,
+    toolCall,
+    options: params.options.map((opt) => ({
+      optionId: opt.optionId,
+      name: opt.name,
+      kind: opt.kind,
+      ...(isPlainRecord(opt._meta) ? { _meta: opt._meta } : {}),
+    })),
+    ...(isPlainRecord(params._meta) ? { _meta: params._meta } : {}),
+  };
+};
+
+/** Convert canonical `DomainConfigOption[]` into legacy V1 `SessionConfigOption[]` shape. */
+export const domainConfigOptionsToLegacy = (
+  options: readonly DomainConfigOption[] | undefined
+): Array<Record<string, unknown>> => {
+  if (!options) return [];
+  return options.map((opt) => {
+    if (opt.type === 'boolean') {
+      return {
+        id: opt.configId,
+        name: opt.name,
+        ...(opt.description != null ? { description: opt.description } : {}),
+        ...(opt.category != null ? { category: opt.category } : {}),
+        type: 'boolean',
+        currentValue: opt.currentValue,
+        ...(opt.meta ? { _meta: opt.meta } : {}),
+      };
+    }
+
+    const grouped = new Map<
+      string,
+      {
+        readonly group: string;
+        readonly name: string;
+        readonly options: Array<Record<string, unknown>>;
+      }
+    >();
+    const legacyEntries: Array<Record<string, unknown>> = [];
+    for (const choice of opt.options) {
+      const choiceObj: Record<string, unknown> = {
+        value: choice.value,
+        name: choice.name,
+        ...(choice.description != null ? { description: choice.description } : {}),
+        ...(choice.meta ? { _meta: choice.meta } : {}),
+      };
+      if (choice.groupId !== undefined) {
+        let groupEntry = grouped.get(choice.groupId);
+        if (!groupEntry) {
+          groupEntry = {
+            group: choice.groupId,
+            name: choice.groupName ?? choice.groupId,
+            options: [],
+          };
+          grouped.set(choice.groupId, groupEntry);
+          legacyEntries.push(groupEntry);
+        }
+        groupEntry.options.push(choiceObj);
+      } else {
+        legacyEntries.push(choiceObj);
+      }
+    }
+
+    return {
+      id: opt.configId,
+      name: opt.name,
+      ...(opt.description != null ? { description: opt.description } : {}),
+      ...(opt.category != null ? { category: opt.category } : {}),
+      type: 'select',
+      currentValue: opt.currentValue,
+      options: legacyEntries,
+      ...(opt.meta ? { _meta: opt.meta } : {}),
+    };
+  });
+};
 
 /** Convert V2 `SessionConfigOption[]` (`configId` / `groupId`) into V1 `id` / `group` shape. */
 export const toLegacyConfigOptions = (
@@ -114,32 +248,38 @@ export const projectV2NotificationToLegacyNotifications = (
       const isFirst = !seenToolCallIds.has(u.toolCallId);
       if (isFirst) seenToolCallIds.add(u.toolCallId);
 
-      const legacyContent = u.content
-        ?.map((rawItem) => {
-          const item = asKnownV2(rawItem);
-          if (item.type === 'content') {
-            const inner = asKnownV2(item.content);
-            if (inner.type !== 'skill') {
-              return { type: 'content' as const, content: inner as never };
-            }
-            return null;
+      const legacyContent = u.content?.flatMap<Record<string, unknown>>((rawItem) => {
+        const item = asKnownV2(rawItem);
+        if (item.type === 'content') {
+          const inner = asKnownV2(item.content);
+          if (inner.type !== 'skill') {
+            return [{ type: 'content', content: inner }];
           }
-          if (item.type === 'diff') {
-            const firstChange = item.changes[0] ? asKnownV2(item.changes[0]) : undefined;
-            const firstPath = firstChange && 'path' in firstChange ? firstChange.path : 'patch';
+          return [];
+        }
+        if (item.type === 'diff') {
+          const patchText = item.patch?.text ?? '';
+          if (item.changes.length === 0) {
+            return patchText
+              ? [{ type: 'diff', path: 'patch', oldText: '', newText: patchText }]
+              : [];
+          }
+          return item.changes.map((rawChange, idx) => {
+            const change = asKnownV2(rawChange);
+            const changePath = 'path' in change ? change.path : 'patch';
             return {
-              type: 'diff' as const,
-              path: firstPath,
-              oldText: firstChange?.operation === 'add' ? null : '',
-              newText: item.patch?.text ?? '',
+              type: 'diff',
+              path: changePath,
+              oldText: change.operation === 'add' ? null : '',
+              newText: idx === 0 ? patchText : '',
             };
-          }
-          if (item.type === 'terminal') {
-            return { type: 'terminal' as const, terminalId: item.terminalId };
-          }
-          return null;
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null);
+          });
+        }
+        if (item.type === 'terminal') {
+          return [{ type: 'terminal', terminalId: item.terminalId }];
+        }
+        return [];
+      }) as never;
 
       const metaObj = isPlainRecord(u._meta)
         ? {

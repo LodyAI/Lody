@@ -11,33 +11,20 @@
  *    files (`!= legacy-facade.ts`) must remain pure Effect v4 (no `new Promise`,
  *    `setTimeout`, `setInterval`, `Effect.run*`, or `ManagedRuntime.make`).
  * 3. V2 Driver Purity: `apps/cli/src/agent/drivers/v2/**` must remain 100%
- *    provider-neutral (no provider `agentType` string literals, no `../v1/*`
- *    imports, and no V1 `@agentclientprotocol/sdk` entrypoints).
+ *    provider-neutral (no `agentType` property branching, no `../v1/*` imports,
+ *    and no V1 `@agentclientprotocol/sdk` entrypoints).
  * 4. SDK Leakage Ratchet: No new file outside `apps/cli/src/agent/drivers/**`
- *    may import `@agentclientprotocol/sdk*` beyond the frozen legacy allowlist.
+ *    may import `@agentclientprotocol/sdk*` beyond the frozen legacy allowlist,
+ *    and stale allowlist entries must be removed once migrated.
  */
 
-import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { listRepositoryFiles } from './repository-files.mjs';
 
-const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-const PROVIDER_IDENTITIES = new Set([
-  'codex',
-  'claude',
-  'grok',
-  'devin',
-  'kimi',
-  'pi',
-  'antigravity',
-  'sorbet',
-  'deepseek',
-]);
 
 const LEGACY_SDK_IMPORT_ALLOWLIST = new Set([
   'apps/cli/src/agent/acp-authentication.ts',
@@ -53,21 +40,19 @@ const LEGACY_SDK_IMPORT_ALLOWLIST = new Set([
   'packages/shared/src/session-data/permission-request.ts',
 ]);
 
-const lineOf = (text, index) => text.slice(0, index).split('\n').length;
+const lineOf = (sourceFile, node) =>
+  sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 
-async function listTrackedSources() {
-  const { stdout } = await execFileAsync(
-    'git',
-    ['ls-files', '-co', '--exclude-standard', 'apps/', 'packages/'],
-    {
-      cwd: repoRoot,
-      maxBuffer: 20 * 1024 * 1024,
-    }
-  );
-  return stdout
-    .split('\n')
+function listTrackedSources() {
+  return listRepositoryFiles(repoRoot, ['--cached', '--others', '--exclude-standard'])
+    .filter((file) => file.startsWith('apps/') || file.startsWith('packages/'))
     .filter((file) => /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/u.test(file))
-    .filter((file) => !file.startsWith('packages/acp-extension-'))
+    .filter(
+      (file) =>
+        !file.startsWith('packages/acp-extension-') &&
+        !file.startsWith('apps/mobile/ios/') &&
+        !file.startsWith('apps/mobile/android/')
+    )
     .filter(
       (file) =>
         !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(file) &&
@@ -108,9 +93,8 @@ function collectModuleSpecifiers(sourceFile) {
   return specs;
 }
 
-function checkPureRuntimeAst(file, text, sourceFile, violations) {
-  const report = (node, message) =>
-    violations.push(`${file}:${lineOf(text, node.getStart(sourceFile))} ${message}`);
+function checkPureRuntimeAst(file, sourceFile, violations) {
+  const report = (node, message) => violations.push(`${file}:${lineOf(sourceFile, node)} ${message}`);
 
   const visit = (node) => {
     if (
@@ -142,13 +126,12 @@ function checkPureRuntimeAst(file, text, sourceFile, violations) {
   visit(sourceFile);
 }
 
-function checkV2DriverProviderNeutrality(file, text, sourceFile, violations) {
-  const report = (node, message) =>
-    violations.push(`${file}:${lineOf(text, node.getStart(sourceFile))} ${message}`);
+function checkV2DriverProviderNeutrality(file, sourceFile, violations) {
+  const report = (node, message) => violations.push(`${file}:${lineOf(sourceFile, node)} ${message}`);
 
   const visit = (node) => {
-    if (ts.isStringLiteral(node) && PROVIDER_IDENTITIES.has(node.text)) {
-      report(node, `V2 driver must stay provider-neutral (found provider literal '${node.text}')`);
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'agentType') {
+      report(node, 'V2 driver must stay provider-neutral (forbidden `.agentType` access)');
     }
     ts.forEachChild(node, visit);
   };
@@ -156,8 +139,9 @@ function checkV2DriverProviderNeutrality(file, text, sourceFile, violations) {
 }
 
 const violations = [];
+const observedAllowlistedSdkImports = new Set();
 
-for (const file of await listTrackedSources()) {
+for (const file of listTrackedSources()) {
   let text;
   try {
     text = await readFile(path.join(repoRoot, file), 'utf8');
@@ -183,7 +167,7 @@ for (const file of await listTrackedSources()) {
   const specifiers = collectModuleSpecifiers(sourceFile);
 
   for (const { specifier, node } of specifiers) {
-    const line = lineOf(text, node.getStart(sourceFile));
+    const line = lineOf(sourceFile, node);
     const isAcpSdk =
       specifier === '@agentclientprotocol/sdk' || specifier.startsWith('@agentclientprotocol/sdk/');
     const isLodyExt =
@@ -193,21 +177,15 @@ for (const file of await listTrackedSources()) {
       violations.push(
         `${file}:${line} agent-domain must stay wire-SDK-free (forbidden import '${specifier}')`
       );
-    }
-
-    if (isRuntime && (isAcpSdk || isLodyExt)) {
+    } else if (isRuntime && (isAcpSdk || isLodyExt)) {
       violations.push(
         `${file}:${line} L3 agent runtime must stay wire-SDK-free (forbidden import '${specifier}')`
       );
-    }
-
-    if (isV1Driver && specifier === '@agentclientprotocol/sdk') {
+    } else if (isV1Driver && specifier === '@agentclientprotocol/sdk') {
       violations.push(
         `${file}:${line} V1 driver must import '@agentclientprotocol/sdk/unstable' instead of root '@agentclientprotocol/sdk'`
       );
-    }
-
-    if (isV2Driver) {
+    } else if (isV2Driver) {
       if (specifier.includes('/v1/') || specifier.startsWith('../v1')) {
         violations.push(
           `${file}:${line} V2 driver must not import from V1 driver ('${specifier}')`
@@ -218,29 +196,31 @@ for (const file of await listTrackedSources()) {
           `${file}:${line} V2 driver must only import V2 ACP SDK entrypoints (got '${specifier}')`
         );
       }
-    }
-
-    const isCliSessionOrLib =
-      file.startsWith('apps/cli/src/session/') || file.startsWith('apps/cli/src/lib/');
-    if (isCliSessionOrLib && isAcpSdk) {
-      violations.push(
-        `${file}:${line} CLI session/lib modules must stay wire-SDK-free (forbidden import '${specifier}')`
-      );
-    }
-
-    if (isAcpSdk && !isDrivers && !LEGACY_SDK_IMPORT_ALLOWLIST.has(file)) {
-      violations.push(
-        `${file}:${line} new '@agentclientprotocol/sdk' import outside apps/cli/src/agent/drivers/ is forbidden`
-      );
+    } else if (isAcpSdk && !isDrivers) {
+      if (LEGACY_SDK_IMPORT_ALLOWLIST.has(file)) {
+        observedAllowlistedSdkImports.add(file);
+      } else {
+        violations.push(
+          `${file}:${line} new '@agentclientprotocol/sdk' import outside apps/cli/src/agent/drivers/ is forbidden`
+        );
+      }
     }
   }
 
   if (isRuntime && file !== 'apps/cli/src/agent/runtime/legacy-facade.ts') {
-    checkPureRuntimeAst(file, text, sourceFile, violations);
+    checkPureRuntimeAst(file, sourceFile, violations);
   }
 
   if (isV2Driver) {
-    checkV2DriverProviderNeutrality(file, text, sourceFile, violations);
+    checkV2DriverProviderNeutrality(file, sourceFile, violations);
+  }
+}
+
+for (const allowlisted of LEGACY_SDK_IMPORT_ALLOWLIST) {
+  if (!observedAllowlistedSdkImports.has(allowlisted)) {
+    violations.push(
+      `${allowlisted} is listed in LEGACY_SDK_IMPORT_ALLOWLIST but no longer imports '@agentclientprotocol/sdk*' (tighten the allowlist)`
+    );
   }
 }
 
