@@ -152,10 +152,14 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        await control.providers.refresh({
+        const result = await control.providers.refresh({
           ...(providerId ? { providers: [providerId] } : {}),
           signal,
         });
+        signal?.throwIfAborted();
+        if (providerId && result.errors.has(providerId)) {
+          throw new Error('Custom provider model discovery failed');
+        }
       } finally {
         await control.close();
       }

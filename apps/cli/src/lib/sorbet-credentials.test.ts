@@ -209,6 +209,24 @@ describe('daemon Sorbet credentials', () => {
     expect(instance.close).toHaveBeenCalledOnce();
   });
 
+  it('reports selected endpoint discovery failure instead of allowing readiness retry as success', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    openSorbetControl.mockResolvedValue(
+      control({
+        providers: {
+          refresh: async () => ({
+            refreshed: [],
+            errors: new Map([['custom-endpoint', new Error('private upstream details')]]),
+          }),
+        },
+      })
+    );
+    await expect(
+      createSorbetCredentialsHandler(document, machine).refreshProviders(id, 'custom-endpoint')
+    ).rejects.toThrow('Custom provider model discovery failed');
+  });
+
   it('refreshes Providers and reads the control model catalog', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };

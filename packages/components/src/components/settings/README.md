@@ -70,8 +70,14 @@ provider-list fallback when catalog discovery fails.
 
 Its Provider login and API-key actions prepare or resume the selected
 machine's durable ProviderSetupTask, then authenticate that pending config in the
-existing authentication panel. Preparation, failure and retry stay in the Provider
-action; they never replace the wizard with another setup page. Switching workspace
+existing authentication panel. Add endpoint opens the existing form and starts the
+same preparation in the background; saving waits for a management target. A first
+connection can therefore be a custom gateway without logging into a built-in
+provider. Awaiting-auth and failed pending configs keep their saved endpoint rows
+editable, with retry available after correcting a failed setup. Only publication
+enables progression to session-default configuration.
+Preparation, failure and retry stay in the current Provider section; they never
+replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
 Skipping the wizard does not mark it complete. Review retains its progressive
 check display, but completion also requires an online device, a published config,

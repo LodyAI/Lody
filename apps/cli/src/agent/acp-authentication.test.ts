@@ -1428,3 +1428,49 @@ it('rejects an explicit stale Sorbet method instead of choosing another provider
   expect(progress).not.toContain('auth-methods');
   expect(login).not.toHaveBeenCalled();
 });
+
+it('waits for fresh custom endpoint discovery before completing authentication', async () => {
+  const entered = Promise.withResolvers<void>();
+  const discovered = Promise.withResolvers<void>();
+  const progress: string[] = [];
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        {
+          providerId: 'custom-endpoint',
+          providerName: 'Gateway',
+          type: 'api_key',
+          name: 'API key',
+        },
+      ],
+      login: async () => {},
+    },
+    providers: {
+      listCustom: async () => [{ id: 'custom-endpoint', models: [] }],
+      refresh: async (options: { providers: string[] }) => {
+        expect(options.providers).toEqual(['custom-endpoint']);
+        entered.resolve();
+        await discovered.promise;
+      },
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const pending = manager.authenticate({
+    requestId: 'custom-discovery',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:custom-endpoint:api_key',
+    onProgress: (event) => {
+      progress.push(event.status);
+    },
+  });
+  await entered.promise;
+  expect(progress).not.toContain('authenticated');
+  discovered.resolve();
+  expect(await pending).toMatchObject({ success: true, disposition: 'authenticated' });
+  expect(progress).toContain('authenticated');
+});
