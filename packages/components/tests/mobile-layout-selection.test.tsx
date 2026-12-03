@@ -62,6 +62,7 @@ describe('mobile layout selection', () => {
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(document.documentElement, 'clientWidth');
     Reflect.deleteProperty(document.documentElement, 'clientHeight');
+    setViewportSize(1024, 768);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
