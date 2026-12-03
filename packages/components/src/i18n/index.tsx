@@ -1,7 +1,8 @@
 import { toIntlLocaleOrEn } from '../lib/intl-locale';
 import { notificationMessages } from '@lody/shared/notifications';
 import i18next from 'i18next';
-import { initReactI18next } from 'react-i18next';
+import { SpinnerLabelContext } from '@lody/ui/spinner';
+import { initReactI18next, useTranslation } from 'react-i18next';
 import React, { useEffect } from 'react';
 import { Select } from '@lody/ui/select';
 import { useAtom } from 'jotai';
@@ -325,6 +326,7 @@ export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: stri
 
 // sub window language change
 export const LanguageProvider = ({ children }: { children: React.ReactNode }) => {
+  const { t } = useTranslation();
   useEffect(() => {
     const handler = (e: StorageEvent) => {
       if (e.key === LANGUAGE_STORAGE_KEY) {
@@ -340,7 +342,7 @@ export const LanguageProvider = ({ children }: { children: React.ReactNode }) =>
       window.removeEventListener('storage', handler);
     };
   }, []);
-  return children;
+  return <SpinnerLabelContext value={t('common.loading')}>{children}</SpinnerLabelContext>;
 };
 
 // @ts-ignore
