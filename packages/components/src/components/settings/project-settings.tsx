@@ -96,6 +96,7 @@ import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -1260,6 +1261,7 @@ function ProjectSettingsDesktop({
   }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
     onAddLocalProject || onAddGitHubProject ? (
       <ProjectAddMenu
@@ -1461,6 +1463,11 @@ function ProjectSettingsDesktop({
             ))}
           </div>
         )}
+        {githubSubpage.length > 0 ? (
+          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+            <SettingsSubpageRow tabId="github" />
+          </CompactSection>
+        ) : null}
       </div>
       <Dialog.Root
         open={editingProject != null}

@@ -31,7 +31,7 @@ import {
   type ComponentProps,
   type CSSProperties,
 } from 'react';
-import { Bug, X } from 'lucide-react';
+import { Bug, ChevronRight, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
@@ -438,7 +438,11 @@ function SettingsModalBody() {
                           style={breadcrumbActive ? undefined : { display: 'none' }}
                         />
                         {!breadcrumbActive ? (
-                          <span {...stylex.props(surface.pageTitle)}>{activeTabLabel}</span>
+                          <SettingsPaneTitle
+                            tab={activeTabConfig}
+                            tabs={visibleTabs}
+                            onSelect={selectTab}
+                          />
                         ) : null}
                       </Dialog.Title>
                       <div ref={setActionsSlot} {...stylex.props(styles.headerActions)} />
@@ -475,6 +479,37 @@ function SettingsModalBody() {
         </div>
       </Tabs.Root>
     </SettingsDataCacheProvider>
+  );
+}
+
+/**
+ * The pane title: a nav page's name, or for a sub-page its parent (which goes
+ * back to the parent page) and then its own name.
+ */
+export function SettingsPaneTitle({
+  tab,
+  tabs,
+  onSelect,
+}: {
+  tab: SettingsTabConfig;
+  tabs: SettingsTabConfig[];
+  onSelect: (tabId: SettingsTabId) => void;
+}) {
+  const { t } = useTranslation();
+  const parent = tab.parent ? tabs.find((candidate) => candidate.id === tab.parent) : undefined;
+  if (!parent) return <span {...stylex.props(surface.pageTitle)}>{t(tab.labelKey)}</span>;
+  return (
+    <span {...stylex.props(styles.breadcrumbRow)}>
+      <button
+        type="button"
+        onClick={() => onSelect(parent.id)}
+        {...stylex.props(surface.pageTitle, styles.breadcrumbParent)}
+      >
+        {t(parent.labelKey)}
+      </button>
+      <ChevronRight aria-hidden="true" {...stylex.props(styles.breadcrumbSep)} />
+      <span {...stylex.props(surface.pageTitle, styles.breadcrumbCurrent)}>{t(tab.labelKey)}</span>
+    </span>
   );
 }
 

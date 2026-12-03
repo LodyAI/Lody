@@ -139,7 +139,8 @@ before touching gestures.
   frame: wrap it in `MobileSettingsSection noCard` plus the standard `mx-3`
   inset.
 - Opening mobile Settings from workspace home carries the complete in-app path
-  in `from`. Nested Back returns to the settings list; top-level Back restores
+  in `from`. Nested Back returns to the settings list, or a sub-page (a tab
+  with `parent`) to its parent page; top-level Back restores
   that validated source path (including the Projects Local/GitHub query),
   falling back to context-free Chat only on direct entry.
 - Keyboard shortcuts is desktop-only: the mobile catalog hides `desktopOnly`

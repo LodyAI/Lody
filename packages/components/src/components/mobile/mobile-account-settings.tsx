@@ -361,6 +361,7 @@ const styles = stylex.create({
 import { useMobileSettingsFold } from './mobile-settings-fold-context';
 import { describeCliApiKey, partitionCliApiKeys } from '../settings/cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
@@ -419,6 +420,7 @@ export function MobileAccountSettings({
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
 
@@ -1139,6 +1141,16 @@ export function MobileAccountSettings({
                   ) : null}
                 </>
               )}
+            </MobileSettingsSection>
+          ) : null}
+
+          {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+            <MobileSettingsSection
+              title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}
+            >
+              {workspaceSubpages.map((tabId, index) => (
+                <SettingsSubpageRow key={tabId} tabId={tabId} hasDivider={index > 0} />
+              ))}
             </MobileSettingsSection>
           ) : null}
 

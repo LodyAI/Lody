@@ -31,6 +31,7 @@ import {
   WorktreeSetupEditor,
 } from '@/components/settings/project-settings';
 import { mobileSurface } from './surface';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
 const TRANSITION_COLORS = {
@@ -353,6 +354,7 @@ export function MobileProjectSettings({
       }))
     : visibleSections;
   const visibleGithubSections = initialMachineId ? [] : githubSections;
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const totalProjects = orderedSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = visibleGithubSections.reduce(
     (sum, section) => sum + section.rows.length,
@@ -574,6 +576,11 @@ export function MobileProjectSettings({
           ))}
         </MobileSettingsSection>
       ))}
+      {githubSubpage.length > 0 ? (
+        <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
+          <SettingsSubpageRow tabId="github" />
+        </MobileSettingsSection>
+      ) : null}
     </Tooltip.Provider>
   );
 }

@@ -155,7 +155,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'keyboard-shortcuts',
     section: 'personal',
-    labelKey: 'settings.tabs.keyboardShortcuts',
+    labelKey: 'settings.subpages.keyboardShortcuts',
     descriptionKey: 'settings.categories.keyboardShortcuts.description',
     icon: Keyboard,
     desktopOnly: true,
@@ -183,7 +183,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'shares',
     section: 'workspace',
-    labelKey: 'settings.tabs.shares',
+    labelKey: 'settings.subpages.shares',
     descriptionKey: 'settings.shares.description',
     icon: Share2,
     capability: 'teamSharing',
@@ -193,7 +193,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'data',
     section: 'workspace',
-    labelKey: 'settings.tabs.workspaceData',
+    labelKey: 'settings.subpages.data',
     descriptionKey: 'settings.categories.workspaceData.description',
     icon: DatabaseBackup,
     desktopOnly: true,
@@ -220,7 +220,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'github',
     section: 'workspace',
-    labelKey: 'settings.tabs.github',
+    labelKey: 'settings.subpages.github',
     descriptionKey: 'settings.categories.github.description',
     icon: Github,
     capability: 'githubIntegration',

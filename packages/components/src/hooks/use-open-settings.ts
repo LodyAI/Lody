@@ -11,7 +11,6 @@ import {
   settingsSelectedProjectKeyAtom,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
-import { useAppCapability } from '@/lib/app-platform';
 import { useIsMobile } from './use-mobile';
 
 type OpenSettingsOptions = {
@@ -37,13 +36,12 @@ export function useOpenSettings() {
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
   const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
-  const cloudAccountAvailable = useAppCapability('cloudAccount');
 
   const openSettings = useCallback(
     (tab?: SettingsTabId, options?: OpenSettingsOptions) => {
       if (!workspaceSlug) return;
 
-      const resolvedTab = tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences');
+      const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
       if (options) {
         setSelectedMachineId(options.machineId ?? null);
         setSelectedProjectKey(options.projectKey ?? null);
@@ -139,7 +137,6 @@ export function useOpenSettings() {
       }
     },
     [
-      cloudAccountAvailable,
       isMobile,
       router,
       setActiveTab,
@@ -157,12 +154,9 @@ export function useOpenSettings() {
   const preloadSettings = useCallback(
     (tab?: SettingsTabId) => {
       if (!workspaceSlug) return;
-      void preloadSettingsCode(
-        tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences'),
-        isMobile
-      ).catch(() => {});
+      void preloadSettingsCode(tab ?? SETTINGS_DEFAULT_TAB, isMobile).catch(() => {});
     },
-    [workspaceSlug, cloudAccountAvailable, isMobile]
+    [workspaceSlug, isMobile]
   );
   return { openSettings, closeSettings, preloadSettings };
 }

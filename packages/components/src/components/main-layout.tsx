@@ -33,14 +33,13 @@ const DesktopSettingsModal = lazy(loadSettingsModal);
 
 function DeferredDesktopSettingsModal() {
   const open = useAtomValue(settingsDialogOpenAtom);
-  const cloud = useAppCapability('cloudAccount');
   const mobile = useIsMobile();
   useEffect(
     () =>
       scheduleIdleTask(() => {
-        void preloadSettings(cloud ? SETTINGS_DEFAULT_TAB : 'preferences', mobile).catch(() => {});
+        void preloadSettings(SETTINGS_DEFAULT_TAB, mobile).catch(() => {});
       }),
-    [cloud, mobile]
+    [mobile]
   );
   const [opened, setOpened] = useState(false);
   useEffect(() => {

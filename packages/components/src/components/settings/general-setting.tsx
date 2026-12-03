@@ -42,6 +42,7 @@ import { PathLaunchersSettings } from './path-launchers-setting';
 import { QueuedMessageBehaviorControl } from './queued-message-behavior-control';
 import { CliDaemonSetting } from './cli-daemon-setting';
 import { GitCommitIdentitySection } from './git-commit-identity-setting';
+import { SettingsSubpageRow } from './settings-subpage-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 
@@ -769,6 +770,7 @@ export function GeneralSettingsComponent() {
               />
             )}
           </CompactRow>
+          <SettingsSubpageRow tabId="keyboard-shortcuts" />
         </CompactSection>
         {isElectron && (
           <CompactSection title={t('settings.general.sections.thisComputer', 'This computer')}>

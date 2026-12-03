@@ -1,17 +1,29 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore, type Store } from 'jotai';
 
-import { settingsActiveTabAtom } from '../src/atoms';
-import { SettingsModalNav } from '../src/components/settings/desktop-settings-modal';
+import {
+  currentWorkspaceSlugAtom as workspaceSlugForTest,
+  settingsActiveTabAtom,
+} from '../src/atoms';
+import {
+  SettingsModalNav,
+  SettingsPaneTitle,
+} from '../src/components/settings/desktop-settings-modal';
+import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
+import { settingsDialogOpenAtom } from '../src/atoms';
 import {
   useVisibleSettingsTabs,
   type SettingsTabId,
 } from '../src/components/settings/settings-tabs';
 import { initI18n } from '../src/i18n';
 import { TestCloudPlatformProvider } from './test-platform';
+
+vi.mock('@tanstack/react-router', () => ({
+  useRouter: () => ({ navigate: vi.fn() }),
+}));
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -102,5 +114,67 @@ describe('desktop settings navigation', () => {
     expect(
       container!.querySelector('[aria-current="page"]')?.getAttribute('data-settings-tab-id')
     ).toBe('preferences');
+  });
+
+  async function renderInPlatform(node: React.ReactNode) {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>{node}</Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+  }
+
+  function TitleFor({
+    tabId,
+    onSelect,
+  }: {
+    tabId: SettingsTabId;
+    onSelect: (id: SettingsTabId) => void;
+  }) {
+    const tabs = useVisibleSettingsTabs();
+    const tab = tabs.find((candidate) => candidate.id === tabId)!;
+    return <SettingsPaneTitle tab={tab} tabs={tabs} onSelect={onSelect} />;
+  }
+
+  it('titles a sub-page under its parent, and the parent goes back', async () => {
+    const selected: SettingsTabId[] = [];
+    await renderInPlatform(
+      <TitleFor tabId="keyboard-shortcuts" onSelect={(id) => selected.push(id)} />
+    );
+
+    const back = container!.querySelector('button');
+    expect(back?.textContent).toBe('Preferences');
+    expect(container!.textContent).toBe('PreferencesKeyboard shortcuts');
+    await act(async () => back?.click());
+    expect(selected).toEqual(['preferences']);
+  });
+
+  it('titles a nav page by its own name', async () => {
+    await renderInPlatform(<TitleFor tabId="preferences" onSelect={() => {}} />);
+
+    expect(container!.querySelector('button')).toBeNull();
+    expect(container!.textContent).toBe('Preferences');
+  });
+
+  it('opens a sub-page from its row on the parent page', async () => {
+    store.set(workspaceSlugForTest, 'acme');
+    await renderInPlatform(<SettingsSubpageRow tabId="keyboard-shortcuts" />);
+
+    const row = container!.querySelector('button');
+    expect(row?.textContent).toBe('Keyboard shortcuts');
+    await act(async () => row?.click());
+    expect(store.get(settingsActiveTabAtom)).toBe('keyboard-shortcuts');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+  });
+
+  it('leaves out the row of a sub-page this host cannot open', async () => {
+    await renderInPlatform(<SettingsSubpageRow tabId="data" />);
+
+    expect(container!.textContent).toBe('');
   });
 });

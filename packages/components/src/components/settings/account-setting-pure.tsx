@@ -31,6 +31,7 @@ import { settingsSurface } from './surface';
 import { describeCliApiKey, partitionCliApiKeys } from './cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Badge } from '@lody/ui/badge';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 
 const styles = stylex.create({
   loading: {
@@ -288,6 +289,7 @@ export function AccountSettingsPure({
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const isWorkspaceSurface = surface === 'workspace';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [deleteUserDialogOpen, setDeleteUserDialogOpen] = useState(false);
   const [userToDelete, setUserToDelete] = useState<string | null>(null);
@@ -1172,6 +1174,14 @@ export function AccountSettingsPure({
               {t('settings.account.signOutShort')}
             </Button>
           </CompactRow>
+        </CompactSection>
+      ) : null}
+
+      {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+        <CompactSection title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}>
+          {workspaceSubpages.map((tabId) => (
+            <SettingsSubpageRow key={tabId} tabId={tabId} />
+          ))}
         </CompactSection>
       ) : null}
 
