@@ -7,4 +7,16 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
 lody-ports.workspace = true
+loro-json-patch.workspace = true
+loro-repo-crypto.workspace = true
+loro-repo-engine.workspace = true
+loro-repo-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
   "bins/lody",
   "crates/env",
@@ -51,10 +51,15 @@ ignore = "=0.4.35"
 portable-pty = "=0.9.0"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json"] }
 rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "futures", "parallel"] }
-rusqlite = { version = "=0.41.1", features = ["bundled"] }
+rusqlite = { version = "=0.39.0", features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.11.1"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal", "process"] }
 zstd = "=0.14.5"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
+loro-repo-crypto = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }

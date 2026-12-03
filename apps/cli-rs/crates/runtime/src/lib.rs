@@ -363,12 +363,42 @@ impl DaemonRuntime {
                 if *shutdown_rx.borrow_and_update() {
                     break;
                 }
-                let combined = match (sched_next, auto_next) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
+                let pr_targets: Vec<PrPollTargetSpec> = rt_clone
+                    .deps
+                    .engine
+                    .list_session_metas(&ws_clone)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| !m.deleted && m.status != lody_ports::SessionRunStatus::Archived)
+                    .flat_map(|m| {
+                        let ws_id = ws_clone.clone();
+                        let sid = m.session_id.clone();
+                        let scope_key = format!("{}:{}", ws_clone.0, m.owner_user_id.0);
+                        m.linked_pull_requests
+                            .into_iter()
+                            .filter(|pr| !pr.url.trim().is_empty())
+                            .map(move |pr| PrPollTargetSpec {
+                                workspace_id: ws_id.clone(),
+                                session_id: sid.clone(),
+                                pr_url: pr.url,
+                                scope_key: scope_key.clone(),
+                                interval_ms: 60_000,
+                                token: None,
+                            })
+                    })
+                    .collect();
+                let pr_next = if pr_targets.is_empty() {
+                    None
+                } else {
+                    poll_github_targets(&rt_clone, &pr_targets, now_ms)
+                        .await
+                        .ok()
+                        .and_then(|s| s.next_due_at_ms)
                 };
+                if *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+                let combined = [sched_next, auto_next, pr_next].into_iter().flatten().min();
                 let after_ms = current_epoch_ms_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
@@ -754,7 +784,7 @@ impl DaemonRuntime {
                     &session_id,
                     &HistoryTurnRecord {
                         turn_id: turn_id.clone(),
-                        author_user_id: Some(requester),
+                        author_user_id: Some(requester.clone()),
                         user_prompt: prompt,
                         assistant_blocks: Vec::new(),
                         outcome: None,
@@ -764,6 +794,55 @@ impl DaemonRuntime {
             Ok(true) => {}
             Err(err) if err.kind == PortErrorKind::Unavailable => {}
             Err(err) => return Err(err),
+        }
+
+        if self.deps.engine.is_connected() {
+            match self
+                .deps
+                .engine
+                .read_session_meta(&workspace_id, &session_id)
+            {
+                Ok(Some(mut meta)) => {
+                    meta.queue_paused = false;
+                    meta.latest_user_msg_id = Some(turn_id.clone());
+                    if meta.local_project_id.is_none() {
+                        meta.local_project_id = local_project_id.clone();
+                    }
+                    if meta.base_branch.is_none() {
+                        meta.base_branch = explicit_base_branch.clone();
+                    }
+                    let _ = self.deps.engine.upsert_session_meta(&meta);
+                }
+                Ok(None) => {
+                    let root_sid = parent_delegation
+                        .as_ref()
+                        .map(|p| p.parent_session_id.clone())
+                        .unwrap_or_else(|| session_id.clone());
+                    let _ =
+                        self.deps
+                            .engine
+                            .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
+                                workspace_id: workspace_id.clone(),
+                                session_id: session_id.clone(),
+                                root_session_id: root_sid,
+                                owner_user_id: requester.clone(),
+                                owner_machine_id: self.deps.machine_id.clone(),
+                                deleted: false,
+                                local_project_id: local_project_id.clone(),
+                                base_branch: explicit_base_branch.clone(),
+                                title: None,
+                                status: lody_ports::SessionRunStatus::Running,
+                                queue_paused: false,
+                                queued_count: 0,
+                                agent_config_id: None,
+                                agent_config_fingerprint: None,
+                                latest_user_msg_id: Some(turn_id.clone()),
+                                last_handled_user_msg_id: None,
+                                linked_pull_requests: Vec::new(),
+                            });
+                }
+                Err(_) => {}
+            }
         }
 
         let handle = self.ensure_session_actor(
@@ -1145,6 +1224,12 @@ impl DaemonRuntime {
                         .inbox
                         .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
                 }
+                if pause_inbox && self.deps.engine.is_connected() {
+                    let _ =
+                        self.deps
+                            .engine
+                            .set_message_queue_paused(&workspace_id, &session_id, true);
+                }
                 Ok(AppResponse::SessionCancelled { session_id })
             }
             AppCommand::ReplyPermission {
@@ -1244,6 +1329,15 @@ impl DaemonRuntime {
                     .remove_session(&workspace_id, &session_id);
                 if let Some(handle) = removed {
                     handle.archive().await?;
+                }
+                if self.deps.engine.is_connected()
+                    && let Ok(Some(mut meta)) = self
+                        .deps
+                        .engine
+                        .read_session_meta(&workspace_id, &session_id)
+                {
+                    meta.status = lody_ports::SessionRunStatus::Archived;
+                    let _ = self.deps.engine.upsert_session_meta(&meta);
                 }
                 Ok(AppResponse::SessionArchived { session_id })
             }
@@ -2166,9 +2260,14 @@ impl DaemonRuntime {
                 };
                 Ok(AppResponse::ProjectFileRead { file })
             }
-            AppQuery::ListSessions { .. } => Ok(AppResponse::SessionsListed {
-                sessions: Vec::new(),
-            }),
+            AppQuery::ListSessions { workspace_id } => {
+                let sessions = match self.deps.engine.list_session_metas(&workspace_id) {
+                    Ok(list) => list,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => Vec::new(),
+                    Err(err) => return Err(err),
+                };
+                Ok(AppResponse::SessionsListed { sessions })
+            }
             AppQuery::GetSessionStatuses { session_ids, .. } => {
                 let statuses = session_ids
                     .into_iter()

@@ -156,7 +156,7 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
     let git_status_json: Value = serde_json::from_str(&git_status_body).unwrap();
     assert_eq!(git_status_json["ok"], false);
     assert_eq!(git_status_json["type"], "local-project/git-state");
-    assert_eq!(git_status_json["error"], "daemon_unavailable");
+    assert_eq!(git_status_json["error"], "local_project_not_found");
 
     let (mismatch_code, mismatch_body) = send_unix_http(
         Path::new(&meta.control_socket_path),
@@ -217,7 +217,7 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
     let wait_until = Instant::now() + Duration::from_secs(10);
     let mut saw_accepted_child = false;
     let mut saw_rejected_grandchild = false;
-    let mut saw_schedule_unavailable = false;
+    let mut saw_schedule_proposed = false;
     let mut saw_parent_receipt_wakeup = false;
 
     while Instant::now() < wait_until {
@@ -238,11 +238,11 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
                         .and_then(Value::as_str)
                         .is_some_and(|o| o.starts_with("rejected:"))
             });
-            saw_schedule_unavailable = events.iter().any(|e| {
+            saw_schedule_proposed = events.iter().any(|e| {
                 e.get("event").and_then(Value::as_str) == Some("mcp-schedule")
-                    && e.get("outcome")
-                        .and_then(Value::as_str)
-                        .is_some_and(|o| o.starts_with("rejected:") && o.contains("UNAVAILABLE"))
+                    && e.get("outcome").and_then(Value::as_str).is_some_and(|o| {
+                        o.starts_with("accepted:") && o.contains("pending_confirmation")
+                    })
             });
             let parent_prompt_count = events
                 .iter()
@@ -254,7 +254,7 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
             saw_parent_receipt_wakeup = parent_prompt_count >= 1;
             if saw_accepted_child
                 && saw_rejected_grandchild
-                && saw_schedule_unavailable
+                && saw_schedule_proposed
                 && saw_parent_receipt_wakeup
             {
                 break;
@@ -269,8 +269,8 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
         "child depth=1 MCP delegation to grandchild must be rejected"
     );
     assert!(
-        saw_schedule_unavailable,
-        "lody_schedule must report UNAVAILABLE instead of fake local success while engine is unwired"
+        saw_schedule_proposed,
+        "lody_schedule must persist a pending_confirmation proposal card through wired loro-repo-rs"
     );
     assert!(
         saw_parent_receipt_wakeup,

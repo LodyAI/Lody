@@ -4,7 +4,9 @@ use lody_acp::{
     HttpGithubPollerClient, ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher,
 };
 use lody_app::ApplicationService;
-use lody_engine::{EngineScheduleRepo, FlockProjectStore, RepoEngineClient, RoostHistoryStore};
+use lody_engine::{
+    EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
+};
 use lody_entry::{
     DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
     format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
@@ -136,6 +138,7 @@ fn compose_runtime(
     let pr_poller_store =
         Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db())?) as Arc<dyn PrPollerStorePort>;
     let sqlite = Arc::new(SqliteStore::open(layout)?);
+    let engine_hub = LoroEngineHub::open_dir(&effective_data_dir, machine_id.clone())?;
 
     let mut runtime = DaemonRuntime::new(DaemonDependencies {
         machine_id,
@@ -148,11 +151,11 @@ fn compose_runtime(
         terminal_env_builder: Arc::new(move |sid| env_for_terminals.sanitized_terminal_env(sid)),
         storage_lease_mode: lease_mode,
         storage_lease: Some(storage_lease),
-        engine: Arc::new(RepoEngineClient::new(None)),
-        history: Arc::new(RoostHistoryStore),
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&engine_hub))),
+        history: Arc::new(RoostHistoryStore::new(Arc::clone(&engine_hub))),
         inbox: sqlite as Arc<dyn lody_ports::InboxStorePort>,
-        projects: Arc::new(FlockProjectStore),
-        schedule_repo: Arc::new(EngineScheduleRepo) as Arc<dyn ScheduleRepoPort>,
+        projects: Arc::new(FlockProjectStore::local(Arc::clone(&engine_hub))),
+        schedule_repo: Arc::new(EngineScheduleRepo::new(engine_hub)) as Arc<dyn ScheduleRepoPort>,
         schedule_ledger,
         automation_store,
         automation_sandbox,

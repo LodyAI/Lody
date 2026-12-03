@@ -187,6 +187,12 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    fn list_session_metas(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<SessionMetaSnapshot>> {
+        Ok(Vec::new())
+    }
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()>;
     fn promote_next_queued_draft(
         &self,
