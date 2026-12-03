@@ -715,6 +715,24 @@ export class AgentClient {
     this.disposeActiveTransport();
   }
 
+  /**
+   * Called by L4 `Session` when the ACP agent child process exits unexpectedly
+   * (even if a grandchild keeps stdout open and prevents SDK EOF): marks active
+   * subagents disconnected, disposes the wire transport so `isCreated()` becomes
+   * false and pending RPCs unblock, and aborts any active foreground turn waiter.
+   */
+  handleUnexpectedProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.transport.kind === 'disconnected') return;
+    this.activitySnapshot = null;
+    this.markSubagentsDisconnected();
+    this.disposeActiveTransport();
+    const reason =
+      signal !== null
+        ? `ACP connection closed: agent process terminated by signal ${signal}`
+        : `ACP connection closed: agent process exited unexpectedly with code ${code ?? 'unknown'}`;
+    void this.sessionRuntime.abortActiveTurns(new Error(reason)).catch(() => {});
+  }
+
   private describePromptDiagnosticContext(): string {
     const agentConfig = this.options.agentConfig;
     return `cliType=${agentConfig?.cliType ?? 'unknown'} agentType=${
