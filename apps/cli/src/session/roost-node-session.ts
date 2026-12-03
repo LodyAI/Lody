@@ -497,17 +497,19 @@ const createNodeServicesForLease = async (
     const result: SessionEntry[] = [];
     const projectOne = async (item: VisibleMessageEntry): Promise<SessionEntry> => {
       let turn = projectVisibleEntryWithoutPermissions(item);
-      const pendingRequestIds = collectPendingPermissionRequestIds(turn);
-      if (pendingRequestIds.length) {
-        const responses = (
-          await Promise.all(
-            pendingRequestIds.map((requestId) =>
-              readPermissionResponses(source, requestId, cache, cacheCursor)
+      if (!sessionDoc.encryptedRepositoryDirectory) {
+        const pendingRequestIds = collectPendingPermissionRequestIds(turn);
+        if (pendingRequestIds.length) {
+          const responses = (
+            await Promise.all(
+              pendingRequestIds.map((requestId) =>
+                readPermissionResponses(source, requestId, cache, cacheCursor)
+              )
             )
-          )
-        ).flat();
-        if (responses.length) {
-          turn = applyRoostPermissionResponses(turn, responses);
+          ).flat();
+          if (responses.length) {
+            turn = applyRoostPermissionResponses(turn, responses);
+          }
         }
       }
       return detach ? clone(turn) : turn;
@@ -4763,6 +4765,14 @@ const createNodeServicesForLease = async (
     readDispatchSelection: readDispatch,
     agentWrites,
     adoptPermissionOutcome,
+    readPermissionResponses: async (requestId, options) => {
+      const records = await readObservedHistory(() =>
+        readPermissionResponses(roostHistory, requestId, false)
+      );
+      return records
+        .filter((record) => !options?.turnId || record.assistantBusinessId === options.turnId)
+        .map((record) => clone(record.outcome));
+    },
     setPlan: async (planEntries: readonly SessionPlanEntry[]) => {
       if (!latestAssistantId) return;
       await agentWrites.setTurnField(latestAssistantId, 'plan', {

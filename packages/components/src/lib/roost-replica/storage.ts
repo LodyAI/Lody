@@ -110,6 +110,8 @@ export type OpenedLocalReplica = {
   readonly explicitSync: ExplicitSync;
   readonly scope: WorkScope;
   readonly bucketId: string;
+  readonly encrypted: boolean;
+  readonly localOwnerHex: string;
   readonly remoteId: Uint8Array;
   readonly physicalStreamId: string;
 };

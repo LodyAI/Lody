@@ -1071,6 +1071,66 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     }
   });
 
+  it('surfaces fast-settling and previously latched encrypted Roost drain failures from cleanUp', async () => {
+    const makeEncryptedManager = () =>
+      new LoroDocumentManager({
+        repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'cleanup-encrypted-roost' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: createMetaSubscription(),
+        logger: createSilentLogger(),
+        initialTransportStatus: 'connected',
+        initialMetaSyncPromise: Promise.resolve(true),
+        initialMetaSyncCompleted: true,
+        encryptedWorkspace: {
+          bucketId: () => 'lody-ec',
+          close: async () => {},
+        } as never,
+      });
+
+    // Path A: sync.close() rejects immediately before catalogSync.close() resolves.
+    const fastFailManager = makeEncryptedManager();
+    const releaseCatalog = Promise.withResolvers<void>();
+    Object.assign(fastFailManager, {
+      catalogSync: {
+        close: async () => {
+          await releaseCatalog.promise;
+        },
+      },
+      roostCloudHistory: {
+        sync: {
+          close: async () => {
+            throw new Error('fast-roost-drain-failure');
+          },
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    const fastCleanup = fastFailManager.cleanUp();
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseCatalog.resolve();
+    await expect(fastCleanup).rejects.toThrow(/Roost cloud history drain/);
+
+    // Path B: prior pauseRoostCloudHistory() fails drain, then cleanUp() runs later.
+    const priorFailManager = makeEncryptedManager();
+    Object.assign(priorFailManager, {
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => [],
+          close: async () => {
+            throw new Error('prior-pause-drain-failure');
+          },
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await (priorFailManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }).pauseRoostCloudHistory();
+    await expect(priorFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+  });
+
   it('reports the presence release timeout retained inside the Effect cause', async () => {
     const manager = new LoroDocumentManager({
       repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],

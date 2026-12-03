@@ -63,6 +63,7 @@ import {
   computeRemoteId,
   createPendingUploadTracker,
   getOrCreateRoostDeviceIdentity,
+  hex,
   readBackwardState,
   readCurrentBackwardState,
   resetRoostDeviceIdentityCacheForTests,
@@ -154,6 +155,7 @@ export function createRoostHistoryReplica(
   let activePurge: Promise<void> = Promise.resolve();
   let leaderReadyReject: ((error: unknown) => void) | undefined;
   let releaseLockResolve: (() => void) | undefined;
+  let yieldActiveLeader: (() => void) | undefined;
   let leaderStarted = false;
   let activeRecovery: Promise<void> | undefined;
 
@@ -353,10 +355,13 @@ export function createRoostHistoryReplica(
     openedPromise = (async () => {
       let resolvedBucketId: string | undefined;
       if (options.e2ee) {
+        const transportSignal = ensureOptions?.signal
+          ? AbortSignal.any([abort.signal, ensureOptions.signal])
+          : abort.signal;
         resolvedBucketId =
           options.bucketId ??
           options.resolveBucketId?.() ??
-          (await options.resolveStreamsTransport({ signal: ensureOptions?.signal })).bucketId;
+          (await options.resolveStreamsTransport({ signal: transportSignal })).bucketId;
         if (!resolvedBucketId || resolvedBucketId === LORO_STREAMS_BUCKET_ID) {
           throw new Error('e2ee_content_bucket_unavailable');
         }
@@ -372,7 +377,8 @@ export function createRoostHistoryReplica(
         throw new Error('Roost history replica is disposed');
       }
       const stream = lease.store.stream(physicalStreamId);
-      const history = new LodyHistory(stream, getOrCreateRoostDeviceIdentity(options.deviceSeed));
+      const identity = getOrCreateRoostDeviceIdentity(options.deviceSeed);
+      const history = new LodyHistory(stream, identity);
       openedLocal = {
         lease,
         stream,
@@ -380,6 +386,8 @@ export function createRoostHistoryReplica(
         explicitSync: lease.explicitSync,
         scope: logicalWorkScope(remoteId, physicalStreamId),
         bucketId: resolvedBucketId,
+        encrypted: Boolean(options.e2ee),
+        localOwnerHex: hex(identity.owner()),
         remoteId,
         physicalStreamId,
       };
@@ -417,6 +425,12 @@ export function createRoostHistoryReplica(
     lastAttemptWasLeader = false;
     const attemptSeq = ++core.leaderAttemptSeq;
     const runSignal = AbortSignal.any([abort.signal, core.syncAbort.signal]);
+    let yieldedForWriter = false;
+    const yieldThisAttempt = () => {
+      if (attemptSeq !== core.leaderAttemptSeq || !usesWebLocks || yieldedForWriter) return;
+      yieldedForWriter = true;
+      releaseLockResolve?.();
+    };
     let resolveThisAttempt!: () => void;
     let rejectThisAttempt!: (error: unknown) => void;
     core.leaderReadyPromise = new Promise<void>((resolve, reject) => {
@@ -445,12 +459,14 @@ export function createRoostHistoryReplica(
         return;
       }
       core.isLeader = true;
+      yieldActiveLeader = yieldThisAttempt;
       core.pendingUploads.reset();
       lastAttemptWasLeader = true;
       channel.notifyLeaderPromoted();
       let runSucceeded = false;
       let runError: unknown;
       let myLeader: LeaderRuntime | undefined;
+      let attemptReleaseResolve: (() => void) | undefined;
       try {
         myLeader = await leaderOps.startLeaderRuntime(runSignal, attemptSeq);
         if (attemptSeq !== core.leaderAttemptSeq || runSignal.aborted) {
@@ -459,8 +475,14 @@ export function createRoostHistoryReplica(
         runSucceeded = true;
         resolveThisAttempt();
         await new Promise<void>((resolve) => {
+          attemptReleaseResolve = resolve;
           if (attemptSeq === core.leaderAttemptSeq) releaseLockResolve = resolve;
-          if (attemptSeq !== core.leaderAttemptSeq || runSignal.aborted || core.refusedError) {
+          if (
+            attemptSeq !== core.leaderAttemptSeq ||
+            runSignal.aborted ||
+            core.refusedError ||
+            yieldedForWriter
+          ) {
             return resolve();
           }
           runSignal.addEventListener('abort', () => resolve(), { once: true });
@@ -483,6 +505,10 @@ export function createRoostHistoryReplica(
           }
         }
       } finally {
+        if (yieldActiveLeader === yieldThisAttempt) yieldActiveLeader = undefined;
+        if (attemptReleaseResolve && releaseLockResolve === attemptReleaseResolve) {
+          releaseLockResolve = undefined;
+        }
         if (myLeader) {
           if (core.leaderRuntime === myLeader) core.leaderRuntime = undefined;
           if (core.bootingLeader === myLeader) core.bootingLeader = undefined;
@@ -508,6 +534,18 @@ export function createRoostHistoryReplica(
     if (locks && typeof locks.request === 'function') {
       const run = locks
         .request(lockName, { signal: runSignal }, () => runAsLeader())
+        .then(() => {
+          if (
+            yieldedForWriter &&
+            attemptSeq === core.leaderAttemptSeq &&
+            !abort.signal.aborted &&
+            !runSignal.aborted &&
+            !core.refusedError &&
+            core.isSyncAllowed()
+          ) {
+            ensureLeadershipStarted();
+          }
+        })
         .catch((error) => {
           if (attemptSeq === core.leaderAttemptSeq && !abort.signal.aborted && !core.refusedError) {
             leaderStarted = false;
@@ -619,7 +657,13 @@ export function createRoostHistoryReplica(
     if (msg.kind === 'local-write') {
       core.pendingUploads.markPending();
       if (!core.isSyncAllowed()) return;
-      if (core.isLeader) nudgeLeaderWrites(core.leaderRuntime, core.localWriteWakes);
+      if (core.isLeader) {
+        if (options.canWrite && !options.canWrite() && usesWebLocks) {
+          yieldActiveLeader?.();
+        } else {
+          nudgeLeaderWrites(core.leaderRuntime, core.localWriteWakes);
+        }
+      }
       core.notifyLocalChange({ kind: 'structure' });
       return;
     }
@@ -684,10 +728,20 @@ export function createRoostHistoryReplica(
       return;
     }
     if (msg.kind === 'request-upload-ack') {
+      if (options.canWrite && !options.canWrite() && usesWebLocks) {
+        // Yield leadership so a writable tab can take over and upload instead of
+        // replying 403 writeBlocked from a stale read-only tab.
+        yieldActiveLeader?.();
+        return;
+      }
       void (async () => {
         try {
           const activeLeader = await awaitReadyLeaderOnChannel();
           if (core.refusedError) throw core.refusedError;
+          if (options.canWrite && !options.canWrite() && usesWebLocks) {
+            yieldActiveLeader?.();
+            return;
+          }
           if (!msg.resumeWriteBlocked && core.writeBlockedError) throw core.writeBlockedError;
           const acked = activeLeader
             ? await leaderOps.awaitUploadedOnLeader(activeLeader, undefined, {

@@ -4,8 +4,10 @@ import type { ScheduleDocument } from './schedule-types';
 import { queuedInputEvidence } from './session-input';
 import {
   normalizeLegacyAcpSessionConfig,
+  PermissionOutcomeSchema,
   SessionHistoryInputConfigSchema,
 } from './message-schemas';
+import type { PermissionOutcome } from './message';
 
 /**
  * Encrypted execution intent (owner decision 2026-11-10). Every executable input
@@ -21,6 +23,8 @@ export const E2EE_INTENT_KIND = {
   machineInput: 2,
   /** A schedule's definition or manual run, signed by whoever set it. */
   scheduleDeclaration: 3,
+  /** A member's response to a pending tool permission or question request. */
+  permissionResponse: 4,
 } as const;
 export type E2eeIntentKind = (typeof E2EE_INTENT_KIND)[keyof typeof E2EE_INTENT_KIND];
 
@@ -184,5 +188,57 @@ export function scheduleDeclarationSubject(
     scope: document.definition.scheduleId,
     messageId: scheduleDeclarationMessageId(manualRunKey),
     contentDigest: scheduleDefinitionFingerprint(document),
+  } as const;
+}
+
+/** Return a copy of a permission outcome without any attached `e2eeIntent` signature field. */
+export function stripPermissionOutcomeE2eeIntent<T extends PermissionOutcome>(outcome: T): T {
+  if (!outcome || typeof outcome !== 'object' || !('e2eeIntent' in outcome)) return outcome;
+  const { e2eeIntent: _e2eeIntent, ...rest } = outcome as T & { e2eeIntent?: unknown };
+  return rest as T;
+}
+
+/** Canonical content signed for a permission response: outcome fields minus `e2eeIntent`. */
+export function permissionResponseContent(outcome: unknown): string | undefined {
+  const parsed = PermissionOutcomeSchema.safeParse(outcome);
+  if (!parsed.success) return undefined;
+  const clean = stripPermissionOutcomeE2eeIntent(parsed.data as PermissionOutcome);
+  return canonicalIntentJson({ v: 1, outcome: clean });
+}
+
+export function permissionResponseDigest(outcome: unknown): string | undefined {
+  const content = permissionResponseContent(outcome);
+  return content === undefined ? undefined : sha256Hex(new TextEncoder().encode(content));
+}
+
+/**
+ * What a member signs when approving or cancelling a pending permission prompt.
+ * Binds the workspace (supplied by host), execution machine, session, request ID,
+ * and canonical outcome without depending on transport or CRDT layout.
+ */
+export function permissionResponseSubject(input: {
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly outcome: unknown;
+}) {
+  if (
+    typeof input.targetMachineId !== 'string' ||
+    !input.targetMachineId.trim() ||
+    typeof input.sessionId !== 'string' ||
+    !input.sessionId.trim() ||
+    typeof input.requestId !== 'string' ||
+    !input.requestId.trim()
+  ) {
+    throw new Error('e2ee_permission_response_invalid');
+  }
+  const contentDigest = permissionResponseDigest(input.outcome);
+  if (!contentDigest) throw new Error('e2ee_permission_response_invalid');
+  return {
+    kind: E2EE_INTENT_KIND.permissionResponse,
+    targetMachineId: input.targetMachineId,
+    scope: input.sessionId,
+    messageId: input.requestId,
+    contentDigest,
   } as const;
 }

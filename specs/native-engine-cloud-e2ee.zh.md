@@ -209,7 +209,7 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 
 **两者各自承载的内容：**
 
-- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键与既有 `entry.e2eeIntent` 执行验签；
+- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键，并由执行机器对用户 turn（`entry.e2eeIntent`）与工具权限回复（`outcome.e2eeIntent`，kind `4`）均执行签名 `e2eeIntent` 验签授权；
 - 加密 Roost 历史 RPC（`session/history-read` / `session/history-write`）已移除；
 - native 的 Streams 房间承载 Meta、目录和 Session 的控制面文档；
 - Lody 在这里暂不使用引擎自带的 RoostStream 房间（加密 Roost 当前走 JS Streams 桥接，线格式与未来 native 引擎接管保持一致）。

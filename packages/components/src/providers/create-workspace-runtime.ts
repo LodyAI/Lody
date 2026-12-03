@@ -289,6 +289,9 @@ export type WorkspaceE2eeTransport = {
     get(): 'owner' | 'admin' | 'member' | 'guest' | null;
     subscribe(listener: () => void): () => void;
   };
+  epochReady?: {
+    subscribe(listener: () => void): () => void;
+  };
   attachmentToken?: () => Promise<string>;
   createTokenProvider(signal: AbortSignal): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   createRpcTokenProvider(
@@ -311,6 +314,12 @@ export type WorkspaceE2eeTransport = {
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ) => Promise<string>;
+  signPermissionResponse?: (input: {
+    readonly targetMachineId: string;
+    readonly sessionId: string;
+    readonly requestId: string;
+    readonly outcome: unknown;
+  }) => Promise<string>;
   acceptDispatchResponse?: (
     machineId: string,
     args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,
@@ -742,6 +751,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const closingRoostReplicas = new Set<Promise<void>>();
   const unsubscribeRoostRole = protectedContent
     ? deps.e2ee?.codeCollabRole?.subscribe(() => {
+        if (disposePromise) return;
+        for (const replica of activeRoostReplicas) replica.refresh();
+      })
+    : undefined;
+  const unsubscribeRoostEpochReady = protectedContent
+    ? deps.e2ee?.epochReady?.subscribe(() => {
+        if (disposePromise) return;
         for (const replica of activeRoostReplicas) replica.refresh();
       })
     : undefined;
@@ -6345,6 +6361,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // the CLI over the local plane (specs/local-first-two-plane.md 作者规则).
   const workspaceWriter = createDirectWorkspaceWriter({
     repo,
+    protectedContent,
+    ...(protectedContent && deps.e2ee?.signPermissionResponse
+      ? { signPermissionResponse: deps.e2ee.signPermissionResponse }
+      : {}),
     acquireSessionStore: sessionStoreCache.acquire,
     releaseSessionStoreRef: sessionStoreCache.releaseRef,
     acquirePreviewVisualCommentStore: previewVisualCommentStoreCache.acquire,
@@ -6722,6 +6742,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         unsubscribeStartupAcpCapabilitiesPresence();
         unsubscribePresenceSyncState?.();
         unsubscribeRoostRole?.();
+        unsubscribeRoostEpochReady?.();
         untrackMachineMonitorSync();
         untrackPromptSuggestionSync();
         document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -7072,6 +7093,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
     ...(protectedContent && deps.e2ee?.signScheduleDeclaration
       ? { signScheduleDeclaration: deps.e2ee.signScheduleDeclaration }
+      : {}),
+    ...(protectedContent && deps.e2ee?.signPermissionResponse
+      ? { signPermissionResponse: deps.e2ee.signPermissionResponse }
       : {}),
     repo,
     accountId: deps.accountId ?? null,

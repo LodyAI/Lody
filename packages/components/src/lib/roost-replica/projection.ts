@@ -28,6 +28,19 @@ import {
   type OpenedLocalReplica,
 } from './storage';
 
+export function projectVisibleEntryWithoutPermissions(item: VisibleMessageEntry): SessionEntry {
+  const primaryContent = toApplicationJson(item.primary.content);
+  const stateContents = item.states.map((state) => toApplicationJson(state.content));
+  const projected = projectRoostEntry(
+    primaryContent,
+    hex(item.primary.turnId),
+    stateContents,
+    undefined,
+    { businessId: item.primary.businessId, strictState: false }
+  );
+  return normalizeRoostSessionEntry(item.primary.businessId, projected);
+}
+
 export async function projectVisibleEntries(
   local: OpenedLocalReplica,
   visible: readonly VisibleMessageEntry[]
@@ -39,6 +52,7 @@ export async function projectVisibleEntries(
       pending = local.history.listPermissionResponses(requestId).then((messages) => {
         const parsed: RoostPermissionResponseRecord[] = [];
         for (const msg of messages) {
+          if (local.encrypted && hex(msg.owner) !== local.localOwnerHex) continue;
           const recordItem = parseRoostPermissionResponse(
             requestId,
             toApplicationJson(msg.content),
@@ -70,7 +84,11 @@ export async function projectVisibleEntries(
         await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
       ).flat();
       if (responses.length) {
-        projected = applyRoostPermissionResponses(projected, responses);
+        projected = applyRoostPermissionResponses(
+          projected,
+          responses,
+          local.encrypted ? { requireE2eeIntent: true } : undefined
+        );
       }
     }
     entries.push(normalizeRoostSessionEntry(item.primary.businessId, projected));

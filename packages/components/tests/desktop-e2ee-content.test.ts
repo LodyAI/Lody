@@ -827,4 +827,57 @@ describe('shared portable content lifetime', () => {
       await badAccess.close();
     }
   });
+
+  it('notifies epochReady listeners when keys arrive on initial join or epoch advance', async () => {
+    const runtime = {
+      refresh: async () => ({
+        workspaceId: 'ws-epoch-ready',
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: false,
+        memberRole: 'member',
+      }),
+      openContent: async () => {
+        throw new Error('e2ee_key-pending');
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    const access = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'ws-epoch-ready',
+      genesisHash: '22'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    let readyCount = 0;
+    const unsub = access.e2ee.epochReady.subscribe(() => {
+      readyCount += 1;
+    });
+    try {
+      const roostProvider = access.e2ee.resolveRoost('sess-1' as never);
+      await expect(
+        roostProvider.open({
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+          header: Uint8Array.of(3),
+          sealed: Uint8Array.of(1),
+          additionalData: new Uint8Array(),
+        })
+      ).rejects.toThrow('e2ee_key-pending');
+
+      access.updateStatus({ epoch: 0, rotationRequired: false, hasCurrentKey: true });
+      expect(readyCount).toBe(1);
+
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      await access.transition({
+        install: async () => ({ epoch: 1, rotationRequired: false, hasCurrentKey: true }),
+      });
+      expect(readyCount).toBe(2);
+    } finally {
+      unsub();
+      await access.close();
+    }
+  });
 });

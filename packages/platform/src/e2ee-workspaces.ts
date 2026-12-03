@@ -384,6 +384,17 @@ export interface E2eeWorkspaceRuntime
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ): Promise<string>;
+  /** Sign one permission prompt response with this device. The host computes the
+   * canonical outcome digest; callers never supply a digest or signer. */
+  signPermissionResponse?(
+    workspaceId: string,
+    input: {
+      readonly targetMachineId: string;
+      readonly sessionId: string;
+      readonly requestId: string;
+      readonly outcome: unknown;
+    }
+  ): Promise<string>;
   /**
    * Optional iroh route (desktop main with relays and the native module). `irohReady`
    * reports a live connection to the machine's ledger device and starts one when

@@ -187,6 +187,17 @@ export function createE2eeContent(input: {
       reception = undefined;
     }));
   const tokens = new Set<ReturnType<typeof createLoroStreamsTokenProviderLegacy>>();
+  const epochReadyListeners = new Set<() => void>();
+  const notifyEpochReady = () => {
+    for (const listener of [...epochReadyListeners]) {
+      try {
+        listener();
+      } catch {
+        /* Observational only. */
+      }
+    }
+  };
+  let sawPendingOpen = false;
   let lastPhase: WorkspaceEpochPhase | 'initial-non-ready' = input.rotationRequired
     ? 'initial-non-ready'
     : 'ready';
@@ -200,7 +211,9 @@ export function createE2eeContent(input: {
       const currentEpoch = transition.epoch();
       if (phase === 'ready' && (previousPhase !== 'ready' || currentEpoch !== lastReadyEpoch)) {
         lastReadyEpoch = currentEpoch;
+        sawPendingOpen = false;
         for (const token of tokens) token.invalidate();
+        notifyEpochReady();
       }
       input.onPhase?.(phase);
       if (phase !== 'ready' && phase !== 'closed') input.onKeyUpdateRequired?.();
@@ -232,13 +245,28 @@ export function createE2eeContent(input: {
     memberRole?: E2eeRuntimeStatus['memberRole'];
   }) => {
     if (closed) return;
+    const wasKeyMissing = currentKeyMissing;
+    const previousStatusEpoch = statusEpoch;
     if (status.epoch >= statusEpoch) {
       statusEpoch = status.epoch;
       currentKeyMissing = status.hasCurrentKey === false;
     }
     setMemberRole(status.memberRole ?? null);
+    const epochBeforeObserve = lastReadyEpoch;
+    const phaseBeforeObserve = lastPhase;
     transition.observe({ ...status, hasCurrentKey: status.hasCurrentKey ?? false });
     if (transition.needsUpdate()) input.onKeyUpdateRequired?.();
+    if (
+      (wasKeyMissing || sawPendingOpen) &&
+      status.hasCurrentKey === true &&
+      status.epoch >= previousStatusEpoch &&
+      transition.phase() === 'ready' &&
+      phaseBeforeObserve === 'ready' &&
+      lastReadyEpoch === epochBeforeObserve
+    ) {
+      sawPendingOpen = false;
+      notifyEpochReady();
+    }
   };
   const createRoomProvider = (room: E2eeContentRoom): PayloadProtectionProvider =>
     transition.provider(
@@ -309,7 +337,14 @@ export function createE2eeContent(input: {
               if (closed || lost || !keyPending(error)) throw error;
               await receiveKey();
               assertOpen();
-              return read();
+              try {
+                return await read();
+              } catch (retryError) {
+                if (!closed && !lost && keyPending(retryError)) {
+                  sawPendingOpen = true;
+                }
+                throw retryError;
+              }
             }
           },
         }) satisfies PayloadProtectionProvider
@@ -488,6 +523,15 @@ export function createE2eeContent(input: {
           input.runtime.signScheduleDeclaration!(input.workspaceId, document, manualRunKey)
         );
       },
+      signPermissionResponse: (
+        args: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+      ) => {
+        if (!input.runtime.signPermissionResponse)
+          return Promise.reject(new Error('e2ee_signature_unavailable'));
+        return withinContent(() =>
+          input.runtime.signPermissionResponse!(input.workspaceId, args)
+        );
+      },
       acceptDispatchResponse: (
         machineId: string,
         args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,
@@ -534,6 +578,14 @@ export function createE2eeContent(input: {
           roleListeners.add(listener);
           return () => {
             roleListeners.delete(listener);
+          };
+        },
+      },
+      epochReady: {
+        subscribe: (listener: () => void) => {
+          epochReadyListeners.add(listener);
+          return () => {
+            epochReadyListeners.delete(listener);
           };
         },
       },

@@ -44,7 +44,10 @@ import type {
   LocalMachineRpcRequest,
   LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
-import { makeVerifiedExecutionIntent } from './execution-intent-verification';
+import {
+  makeVerifiedExecutionIntent,
+  makeVerifiedPermissionResponse,
+} from './execution-intent-verification';
 import { Bytes as IntentBytes } from '@lody/e2ee-core/protocol';
 import {
   E2EE_INTENT_KIND,
@@ -1706,6 +1709,15 @@ async function openWorkspaceOwned(
     ledger: () => opened.runtime.executionLedger(),
     refreshLedger: opened.executionAuthorization.refreshLedger,
   });
+  const verifyPermissionResponse = makeVerifiedPermissionResponse({
+    workspaceId: options.workspaceId,
+    genesis: intentGenesis,
+    selfDevice: opened.signingPublicKey,
+    isClosed: () => closed,
+    ledger: () => opened.runtime.executionLedger(),
+    refreshLedger: opened.executionAuthorization.refreshLedger,
+    authorizeExecution: opened.executionAuthorization.authorizeExecution,
+  });
   /** This machine's own signed intent for an input it writes, in the same commit
    * (owner decision 2026-11-10): derived work, scheduled runs and automations. */
   const signMachineInput = (input: {
@@ -1806,6 +1818,7 @@ async function openWorkspaceOwned(
     authorizeScheduleExecutionLegacy: (request: ScheduleAuthorizationRequest, doc: LoroDoc) =>
       run(authorizeScheduleExecution(request, doc)),
     resolveVerifiedExecutionOriginal,
+    verifyPermissionResponse,
     ledgerIdentity: {
       ownsDevice: (device: string) =>
         opened.runtime.executionLedger().pipe(

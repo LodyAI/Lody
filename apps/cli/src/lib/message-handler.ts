@@ -120,6 +120,7 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  stripPermissionOutcomeE2eeIntent,
   MachineId,
   WorkspaceId,
   SessionId,
@@ -9486,6 +9487,7 @@ export class MessageHandler {
     signal?: AbortSignal
   ): Promise<SessionHistoryReadResponse> {
     try {
+      if (this.encryptedAttachments) throw new Error('e2ee_history_backend_unavailable');
       await this.resolveSessionHistoryOwnerSessionId(sessionId, { signal });
       this.touchSession(sessionId);
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -9841,8 +9843,7 @@ export class MessageHandler {
   private async writeSessionHistoryForRpc(
     sessionId: SessionId,
     operation: SessionHistoryWriteOperation,
-    rawPayload: Record<string, unknown>,
-    options?: { allowLocalEncrypted?: boolean }
+    rawPayload: Record<string, unknown>
   ): Promise<SessionHistoryWriteResponse> {
     try {
       await this.resolveSessionHistoryOwnerSessionId(sessionId);
@@ -9852,8 +9853,7 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
-      if (this.encryptedAttachments && !options?.allowLocalEncrypted)
-        throw new Error('e2ee_verified_request_required');
+      if (this.encryptedAttachments) throw new Error('e2ee_verified_request_required');
       const payload = rawPayload;
       let result: unknown;
       switch (operation) {
@@ -9973,10 +9973,7 @@ export class MessageHandler {
     message: SessionHistoryReadRequest,
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
-    if (
-      message.workspaceId !== this.workspaceId ||
-      (this.encryptedAttachments && dispatchContext.source !== 'local')
-    ) {
+    if (message.workspaceId !== this.workspaceId || this.encryptedAttachments) {
       dispatchContext.send({
         type: 'session/history-read_response',
         sessionId: message.sessionId,
@@ -10001,8 +9998,7 @@ export class MessageHandler {
     try {
       if (message.workspaceId !== this.workspaceId || message.machineId !== this.machineId)
         throw new Error('History subscription target mismatch');
-      if (this.encryptedAttachments && context.source !== 'local')
-        throw new Error('e2ee_history_backend_unavailable');
+      if (this.encryptedAttachments) throw new Error('e2ee_history_backend_unavailable');
       await this.subscribeSessionHistory({
         sessionId,
         subscriber: 'local',
@@ -10021,10 +10017,7 @@ export class MessageHandler {
     message: SessionHistoryWriteRequest,
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
-    if (
-      message.workspaceId !== this.workspaceId ||
-      (this.encryptedAttachments && dispatchContext.source !== 'local')
-    ) {
+    if (message.workspaceId !== this.workspaceId || this.encryptedAttachments) {
       dispatchContext.send({
         type: 'session/history-write_response',
         sessionId: message.sessionId,
@@ -10055,8 +10048,7 @@ export class MessageHandler {
       await this.writeSessionHistoryForRpc(
         message.sessionId,
         message.operation,
-        message.payload as Record<string, unknown>,
-        { allowLocalEncrypted: dispatchContext.source === 'local' }
+        message.payload as Record<string, unknown>
       )
     );
   }
@@ -11810,13 +11802,23 @@ export class MessageHandler {
       : agentClient?.getAutomaticToolPermissionOutcome(request, false);
     if (automaticOutcome) {
       try {
-        await updatePermissionOutcomeInHistory(
-          doc,
-          requestId,
-          automaticOutcome,
-          this.logger,
-          backend
-        );
+        if (
+          backend.kind === 'roost' &&
+          backend.adoptPermissionOutcome &&
+          this.workspaceDocument.isEncryptedWorkspace?.()
+        ) {
+          await backend.adoptPermissionOutcome(requestId, automaticOutcome, {
+            ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+          });
+        } else {
+          await updatePermissionOutcomeInHistory(
+            doc,
+            requestId,
+            automaticOutcome,
+            this.logger,
+            backend
+          );
+        }
       } catch (error) {
         this.logger.error(
           `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
@@ -11929,24 +11931,46 @@ export class MessageHandler {
       ) => {
         if (resolved || resolving) return;
         resolving = true;
-        let effectiveOutcome = outcome;
+        let effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+          outcome as PermissionOutcome
+        ) as RequestPermissionResponse['outcome'];
 
         if (persistOutcome) {
           try {
-            const applied = await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              outcome,
-              this.logger,
-              backend
-            );
-            if (!applied) {
-              // A user decision may have committed while the automatic path was
-              // awaiting its history read. The history writer is conditional;
-              // adopt the already-persisted outcome instead of returning the
-              // automatic result that lost the race.
+            if (
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            ) {
+              // Encrypted Roost writes machine-decided outcomes onto the
+              // authoritative assistant turn via `adoptPermissionOutcome` below
+              // instead of emitting an unsigned `permission_response` record.
               const storedOutcome = await readStoredOutcome();
-              effectiveOutcome = storedOutcome ?? { outcome: 'cancelled' };
+              if (storedOutcome) {
+                effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+                  storedOutcome as PermissionOutcome
+                ) as RequestPermissionResponse['outcome'];
+              }
+            } else {
+              const applied = await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                effectiveOutcome,
+                this.logger,
+                backend
+              );
+              if (!applied) {
+                // A user decision may have committed while the automatic path was
+                // awaiting its history read. The history writer is conditional;
+                // adopt the already-persisted outcome instead of returning the
+                // automatic result that lost the race.
+                const storedOutcome = await readStoredOutcome();
+                effectiveOutcome = storedOutcome
+                  ? (stripPermissionOutcomeE2eeIntent(
+                      storedOutcome as PermissionOutcome
+                    ) as RequestPermissionResponse['outcome'])
+                  : { outcome: 'cancelled' };
+              }
             }
           } catch (error) {
             this.logger.error(
@@ -12064,26 +12088,69 @@ export class MessageHandler {
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
-      // exact assistant turn when its identity is available.
+      // exact assistant turn when its identity is available. On encrypted workspaces,
+      // every history-sourced outcome must carry a valid `e2eeIntent` signed by a
+      // device authorized to execute on this machine and session's local projects.
       const readStoredOutcome = async (): Promise<
         RequestPermissionResponse['outcome'] | undefined
       > => {
-        const history = permissionTurnId
-          ? await backend
-              .readTurn(permissionTurnId)
-              .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
-          : await backend.readHistorySelection((rows) => {
-              const first = rows.findIndex((row) =>
-                row.items?.some(
-                  (item) =>
-                    item.type === 'tool_call' &&
-                    (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
-                      requestId
-                )
-              );
-              return first < 0 ? [] : [first];
-            });
-        return findPermissionOutcomeInHistory(history, requestId);
+        const readTurnOutcome = async () => {
+          const history = permissionTurnId
+            ? await backend
+                .readTurn(permissionTurnId)
+                .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
+            : await backend.readHistorySelection((rows) => {
+                const first = rows.findIndex((row) =>
+                  row.items?.some(
+                    (item) =>
+                      item.type === 'tool_call' &&
+                      (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
+                        requestId
+                  )
+                );
+                return first < 0 ? [] : [first];
+              });
+          return findPermissionOutcomeInHistory(history, requestId);
+        };
+        if (!this.workspaceDocument.isEncryptedWorkspace?.()) {
+          return await readTurnOutcome();
+        }
+        const candidates: PermissionOutcome[] = [];
+        if (backend.readPermissionResponses) {
+          candidates.push(
+            ...(await backend.readPermissionResponses(
+              requestId,
+              permissionTurnId ? { turnId: permissionTurnId } : undefined
+            ))
+          );
+        }
+        const turnOutcome = await readTurnOutcome();
+        if (turnOutcome) candidates.push(turnOutcome as PermissionOutcome);
+        if (!candidates.length) return undefined;
+        let localProjectIds: readonly string[];
+        try {
+          localProjectIds = await this.resolveSessionExecutionScope(sessionId);
+        } catch (error) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: execution scope unavailable (${formatErrorMessage(error)})`
+          );
+          return undefined;
+        }
+        for (const candidate of candidates) {
+          const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+            sessionId,
+            requestId,
+            outcome: candidate,
+            localProjectIds,
+          });
+          if (verified.allowed) {
+            return verified.outcome as RequestPermissionResponse['outcome'];
+          }
+          this.logger.debug(
+            `[${sessionId}] Ignoring unverified encrypted permission outcome ${requestId}: ${verified.reason}`
+          );
+        }
+        return undefined;
       };
       let checkingHistory = false;
       let historyCheckRequested = false;
@@ -12162,21 +12229,32 @@ export class MessageHandler {
             resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
           });
 
-          // Update history to mark as cancelled due to timeout
-          try {
-            await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              { outcome: 'cancelled' },
-              this.logger,
-              backend
-            );
-          } catch (error) {
-            this.logger.error(
-              `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                error
-              )}`
-            );
+          // Update history to mark as cancelled due to timeout. On encrypted Roost,
+          // `resolveWithOutcome` below writes the authoritative cancellation onto the
+          // assistant turn via `adoptPermissionOutcome` without emitting an unsigned
+          // `permission_response` record.
+          if (
+            !(
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            )
+          ) {
+            try {
+              await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                { outcome: 'cancelled' },
+                this.logger,
+                backend
+              );
+            } catch (error) {
+              this.logger.error(
+                `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
+                  error
+                )}`
+              );
+            }
           }
 
           void resolveWithOutcome({ outcome: 'cancelled' });

@@ -2,8 +2,11 @@ import {
   applyPreviewVisualCommentMutation,
   getServerNow,
   getSessionRoomId,
+  stripPermissionOutcomeE2eeIntent,
   type MessageQueueItem,
+  type PermissionOutcome,
   type PreviewVisualCommentDocInput,
+  type SessionMeta,
 } from '@lody/shared';
 import type { SessionId } from '@lody/shared/ids';
 import type { LoroRepo } from 'loro-repo';
@@ -28,6 +31,13 @@ const QUEUE_SIGNAL_FAILURE = 'Queued input was written but its signal failed';
 /** Deps the writer needs from the runtime (repo + session stores). */
 export type DirectWorkspaceWriterDeps = {
   repo: LoroRepo;
+  protectedContent?: boolean;
+  signPermissionResponse?: (input: {
+    readonly targetMachineId: string;
+    readonly sessionId: string;
+    readonly requestId: string;
+    readonly outcome: unknown;
+  }) => Promise<string>;
   acquireSessionStore: (sessionId: SessionId) => Promise<SessionDocStore>;
   releaseSessionStoreRef: (sessionId: SessionId) => void;
   acquirePreviewVisualCommentStore: (sessionId: SessionId) => Promise<PreviewVisualCommentDocStore>;
@@ -183,8 +193,26 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
     },
 
     async respondSessionPermission(sessionId, requestId, outcome, options) {
+      let nextOutcome = stripPermissionOutcomeE2eeIntent(outcome);
+      if (deps.protectedContent) {
+        if (!deps.signPermissionResponse) {
+          throw new Error('Encrypted permission response signing is unavailable');
+        }
+        const metaDoc = await deps.repo.getDocMeta(getSessionRoomId(sessionId as SessionId));
+        const targetMachineId = (metaDoc?.meta as SessionMeta | undefined)?.machineId;
+        if (typeof targetMachineId !== 'string' || !targetMachineId.trim()) {
+          throw new Error('Session execution machine is unavailable for permission response');
+        }
+        const e2eeIntent = await deps.signPermissionResponse({
+          targetMachineId,
+          sessionId,
+          requestId,
+          outcome: nextOutcome,
+        });
+        nextOutcome = Object.assign({}, nextOutcome, { e2eeIntent }) as PermissionOutcome;
+      }
       await withSessionStore(sessionId, async (store) => {
-        if (!(await store.sessionData.commands.respondPermission(requestId, outcome, options)))
+        if (!(await store.sessionData.commands.respondPermission(requestId, nextOutcome, options)))
           throw new Error('Permission request not found');
       });
     },

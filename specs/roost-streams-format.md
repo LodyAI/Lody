@@ -5,7 +5,7 @@ Translation: current
 
 [中文](roost-streams-format.zh.md)
 
-Roost session history moves from per-machine publication streams in a dedicated bucket to a shared workspace stream synchronized through `@loro-dev/streams-crdt/effect` (`makeDurableStream`) across web browsers, mobile WebViews, the CLI daemon, and the future Rust native engine (`loro-repo-engine` / `loro-repo-crypto`). This specification fixes the stream naming, plaintext batch framing, size ceilings, and `LSCE v2` + `content-v0` encryption contract shared by all implementations. It does not enable Stage 2 encrypted Roost sync or replace `specs/native-engine-cloud-e2ee.md` §7 yet.
+Roost session history moves from per-machine publication streams in a dedicated bucket to a shared workspace stream synchronized through `@loro-dev/streams-crdt/effect` (`makeDurableStream`) across web browsers, mobile WebViews, the CLI daemon, and the future Rust native engine (`loro-repo-engine` / `loro-repo-crypto`). This specification fixes the stream naming, plaintext batch framing, size ceilings, and `LSCE v2` + `content-v0` encryption contract shared by all implementations. Stage 2A encrypted Roost sync over `lody-ec` runs through the JS Streams bridge under this wire contract (`specs/native-engine-cloud-e2ee.md` §7); Rust native `RoomKind::RoostStream` adoption remains a separate milestone.
 
 ## Stream identity and buckets
 
@@ -29,14 +29,14 @@ Encrypted workspaces protect Roost history streams with `makeStreamsUpdateBindin
 
 - **Content purpose**: `roost-update`, purpose code `10` (`0x0a`) in `ContentPurpose` (`PURPOSES` index 9; existing codes `1..9` are unchanged).
 - **Document key leaf**: `isDocumentPurpose('roost-update')` is `true`, so key derivation uses HKDF-SHA-256 with salt `lody-content-hkdf/v0\0` and info `lody-document-key/v0\0 || D` (`docEpoch = 0`). Authentication context `C = D || 0x0a` separates AEAD AAD and Ed25519 signatures from `doc-update` (`1`), `doc-snapshot` (`2`), `flock-update` (`3`), and `flock-snapshot` (`4`).
-- **Logical resource identity**: `encryptedRoostRoom(workspaceId, { kind: 'roost', streamId })` and `encryptedRoostHistoryRoom(workspaceId, sessionId)` bind `resource = "roost:{workspaceId}:sh:{sessionId}"` and `model = 'roost'`, failing closed on cross-workspace or malformed stream IDs. `encryptedWorkspaceRoom` stays closed to `meta`, `doc`, and `flock` until Stage 2 enables encrypted Roost IPC.
+- **Logical resource identity**: `encryptedRoostRoom(workspaceId, { kind: 'roost', streamId })` and `encryptedRoostHistoryRoom(workspaceId, sessionId)` bind `resource = "roost:{workspaceId}:sh:{sessionId}"` and `model = 'roost'`, failing closed on cross-workspace or malformed stream IDs. `encryptedWorkspaceRoom` stays scoped to `meta`, `doc`, and `flock`, while E2EE hosts accept `{ kind: 'roost', streamId }` explicitly.
 - **Update-only / no snapshots**: `makeDurableStream` seals `clearBatch = encodeItems(items)` into one `LSCE v2` `update_batch` envelope with provider header `[3]` (`"LSCE" | 2 | 1 | u16be(1) | 0x0000 | 3 | content-v0`), wrapped in outer `encodeItems([envelope])` (`+158 B` total). Snapshot contexts (`kind: 'snapshot'`) and header `[4]` are rejected by `makeStreamsUpdateBinding({ model: 'roost' })` on both seal and open, and `model: 'roost'` is rejected by `admitStreamsSnapshot`, `admitStreamsSnapshotEffect`, and `authenticateStreamsSnapshotEffect`.
 - **Envelope AAD**: Roost passes `makeStreamsUpdateBinding` directly to `makeDurableStream` (outside `loro-repo`), so `additionalData` is the 51-byte `streams-crdt` LSCE v2 envelope AAD (`"loro-streams-crdt-payload-protection/v2\0" || LSCE_PREFIX_11B`), without a `loro-repo/streams-room-aad` wrapper. Genesis, epoch, workspace/session resource, and purpose `10` are already bound in `content-v0` `C`, and this matches `admitStreamsUpdateBatch` byte-for-byte.
 - **Native engine alignment (Milestone 8)**: When `loro-repo-crypto` enables `RoomKind::RoostStream`, it maps `(RoomKind::RoostStream, PayloadKind::UpdateBatch)` to `ContentPurpose::RoostUpdate = 10` (rejecting snapshots), uses resource `"roost:{workspaceId}:sh:{sessionId}"` and the 51-byte `lsce::envelope_aad` directly, matching the fixed vector below byte-for-byte.
 
 ## Scope and verification limits
 
-- This specification locks the wire and cryptographic contract only; enabling Stage 2 E2EE Roost sync, upgrading `@loro-dev/roost` to `0.4.0`, migrating CLI/browser/mobile sync, removing `lody-rh`, and amending `specs/native-engine-cloud-e2ee.md` §7 are separate milestones.
+- This specification locks the wire and cryptographic contract shared by plaintext and Stage 2A encrypted Roost sync (`lody` / `lody-ec`, `@loro-dev/roost` `0.4.0`, and `specs/native-engine-cloud-e2ee.md` §7); adopting `RoomKind::RoostStream` in the Rust native engine remains a separate milestone.
 - Verification in this change exercises real `e2ee-core` cryptography, independent pure-Python synthetic vectors, and in-memory HTTP tests of `@loro-dev/streams-crdt/effect` `makeDurableStream`; it does not cover deployed Streams servers or Rust `loro-repo-crypto` execution.
 
 ## Evidence

@@ -64,27 +64,28 @@ the service to reject revoked signers at commit time and not withhold newer head
 Guest, recovery and machine devices cannot sign sharing policies.
 
 Encrypted version subscriptions are invalidation hints, never authority; deep links
-also force a policy reread. Receiving-machine execution authorization is unchanged.
-Roost history reads use a separate exact-session admission: ordinary requests relay
-a short-lived, purpose-bound proof; the serving machine checks current membership
-and actual target metadata online. CLI proofs bind the credential account, declared
-requester and source machine. Both accounts must have the target read/edit permission,
-and the requester must still be able to use the account-owned source machine; encrypted requests use the verified device
-and v3 policy. Contained children resolve the same root. Long polls recheck before waiting, after waking and before sending, including
-after body reads and response encryption. Encrypted reads retain a ledger-generation
-and verified-policy fence through the entire response; observed withdrawal drops the reply. Read admission grants no writes, execution, file or
-terminal methods, or other sessions. Ordinary history writes require a separate
-editing proof. Owner-served history requires the machine to be available. Loro retains its
-document reader.
+also force a policy reread. Receiving-machine execution authorization is unchanged:
+both user turns and tool permission responses carry signed `e2eeIntent` records
+verified against the ledger and current machine/project sharing policy.
 
-The machine owner and current workspace members with an explicit grant on that
-conversation can read published Roost history while the machine is offline.
-The service resolves the generation from an authenticated machine registration
-and checks the current protected sharing policy. Access inferred from assignment,
-containment, or machine/project sharing requires the serving machine. The
-detached read grant covers one stream and expires within 60 seconds. Each
-issuance reevaluates access and observes conversation removal. Editing still
-requires the owner.
+Roost history syncs directly over workspace Loro Streams (`lody` for ordinary
+workspaces, `lody-ec` with `LSCE v2` `roost-update` for encrypted workspaces)
+under the same backend-independent visibility and read-only interface rules as
+Loro. Because published Roost history lives in workspace Streams, readers with
+workspace access can also read published Roost history while the owning machine
+is offline without a separate per-stream detached grant. Encrypted
+`session/history-read` and `session/history-write` feature RPC methods are
+removed; ordinary RPC history reads/writes remain for local/legacy callers only.
+
+Remaining `session-read` feature RPC methods (`session/live-status`, Code Collab
+diffs) keep exact-session admission: ordinary requests relay a short-lived,
+purpose-bound proof while the serving machine checks current membership and
+target metadata online (CLI proofs bind the credential account, declared
+requester and source machine); encrypted requests use the verified device and v3
+policy with a revocable ledger-generation/policy permit through the response.
+Contained children resolve the same root. Read admission grants no writes,
+execution, file or terminal methods, or other sessions. Loro retains its
+document reader.
 
 ## Interface
 
@@ -110,8 +111,8 @@ editing authority before writing; assignment/read grants do not pass that guard.
 for honest members.** `machineId`,
 containment and `userId` are mutable CRDT metadata. A malicious member can forge
 those fields and defeat these visibility/read-routing rules, including the assigned-owner
-fallback. Owner accepted that boundary on 2026-11-10. Detached Roost grants use
-the protected publication and explicit sharing records.
+fallback. Owner accepted that boundary on 2026-11-10. Workspace Loro Streams
+(both Loro and Roost history) share this interface-hiding read boundary.
 
 **E2EE privacy is interface hiding, not cryptographic privacy.** Members retain
 workspace content keys and may recover content outside this interface. Stronger

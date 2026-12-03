@@ -89,6 +89,7 @@ import type { IrohNative } from '@lody/iroh-native'
 import type { E2eeDispatchInput } from '@lody/shared/e2ee-rpc'
 import {
   encodeE2eeIntentRecord,
+  permissionResponseSubject,
   scheduleDeclarationSubject
 } from '@lody/shared/e2ee-execution-intent'
 import type { ScheduleDocument } from '@lody/shared'
@@ -2441,6 +2442,41 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return encodeE2eeIntentRecord({
               kind: subject.kind,
               signer: Uint8Array.from(Buffer.from(status.signingPublicKey ?? '', 'hex')),
+              signature
+            })
+          })
+        ).pipe(boundary),
+      /** Sign one permission prompt response. The host computes the canonical outcome
+       * digest and rejects guest/recovery devices; the renderer never supplies a digest. */
+      signPermissionResponse: (
+        workspaceId: string,
+        input: Parameters<typeof permissionResponseSubject>[0]
+      ) =>
+        Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
+          Effect.gen(function* () {
+            const status = yield* entry.status()
+            if (
+              status.continuityPending ||
+              !status.signingPublicKey ||
+              !status.deviceKind ||
+              status.deviceKind === 'recovery' ||
+              !status.memberRole ||
+              status.memberRole === 'guest'
+            ) {
+              return yield* fail('management_unauthorized')
+            }
+            const subject = yield* Effect.try({
+              try: () => permissionResponseSubject(input),
+              catch: () => fail('invalid-input')
+            })
+            const signature = yield* entry.signIntent({
+              ...subject,
+              workspaceId,
+              contentDigest: Uint8Array.from(Buffer.from(subject.contentDigest, 'hex'))
+            })
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              signer: Uint8Array.from(Buffer.from(status.signingPublicKey, 'hex')),
               signature
             })
           })

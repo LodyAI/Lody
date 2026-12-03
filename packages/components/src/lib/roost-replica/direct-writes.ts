@@ -14,7 +14,11 @@ import type { RoostAcceptedUserTurn } from '../roost-history-replica';
 import { LEADER_RPC_TIMEOUT_MS, type SyncChannelMessage } from './channel-rpc';
 import { deserializeChannelError, isFatalUploadAckError } from './errors';
 import { nudgeLeaderWrites, type LeaderRuntime, type ReplicaCore } from './leader-runtime';
-import { findMatchingPrimarySegment, projectVisibleEntries } from './projection';
+import {
+  findMatchingPrimarySegment,
+  projectVisibleEntries,
+  projectVisibleEntryWithoutPermissions,
+} from './projection';
 import {
   LOCAL_UPLOAD_PENDING_TABLE,
   PAGE_SIZE,
@@ -376,7 +380,14 @@ export function createDirectWriteOperations(
     core.assertWritable();
     const local = await core.ensureLocal();
     if (!targetEntry || !targetTurnId) return false;
-    const toolCall = targetEntry.items?.find(
+    let authoritativeEntry = targetEntry;
+    if (local.encrypted) {
+      const visible = await local.history.readVisibleByBusinessId(targetTurnId);
+      const latest = visible.at(-1);
+      if (!latest) return false;
+      authoritativeEntry = projectVisibleEntryWithoutPermissions(latest);
+    }
+    const toolCall = authoritativeEntry.items?.find(
       (item) => item.type === 'tool_call' && item.permissionRequest?.requestId === requestId
     );
     if (

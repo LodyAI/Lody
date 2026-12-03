@@ -15,10 +15,12 @@ import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { StoreError } from '@loro-dev/roost';
 import { fromApplicationJson, type LodyHistory } from '@loro-dev/roost/lody-history';
 import {
+  E2EE_INTENT_KIND,
   LoroStreamsTokenAuthError,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   decodeRoostStreamItems,
+  encodeE2eeIntentRecord,
   encodeRoostStreamItems,
   type SessionId,
   type WorkspaceId,
@@ -1693,8 +1695,11 @@ describe('createRoostHistoryReplica (M4)', () => {
         )
       );
     const scope = Effect.runSync(Scope.make());
-    const makeProvider = (signer: DeviceSigner): PayloadProtectionProvider => {
-      const descriptor = encryptedRoostHistoryRoom(workspaceId, sessionId);
+    const makeProvider = (
+      signer: DeviceSigner,
+      targetSessionId: SessionId = sessionId
+    ): PayloadProtectionProvider => {
+      const descriptor = encryptedRoostHistoryRoom(workspaceId, targetSessionId);
       const binding = Effect.runSync(
         makeStreamsUpdateBinding({
           genesis,
@@ -1720,7 +1725,6 @@ describe('createRoostHistoryReplica (M4)', () => {
     const peerProvider = makeProvider(peer.signer);
 
     try {
-      // 1. Fail closed if bucketId is plaintext 'lody' or omitted when e2ee is configured.
       const badBucketReplica = makeReplica({
         workspaceId,
         sessionId,
@@ -1742,7 +1746,6 @@ describe('createRoostHistoryReplica (M4)', () => {
         await badBucketReplica.close();
       }
 
-      // 2. Guest / read-only enforcement: refuses writes before writing to local IndexedDB.
       let writable = false;
       const writerDbName = 'lody-roost-replica-v2:e2ee-writer-incarnation';
       const writerReplica = createRoostHistoryReplica({
@@ -1769,11 +1772,9 @@ describe('createRoostHistoryReplica (M4)', () => {
         await expect(
           writerReplica.acceptUserTurn(makeUserTurn('guest-blocked', 'CANARY-GUEST-BLOCKED', 1))
         ).rejects.toMatchObject({ status: 403 });
-        // Nothing was written locally or posted to the stream.
         expect(server.postedRawBodies).toHaveLength(0);
         expect(await writerReplica.history.readTurn('guest-blocked')).toEqual({ state: 'missing' });
 
-        // Promote to writable member -> writes seal & upload to /ds/lody-ec/.
         writable = true;
         const accepted1 = await writerReplica.acceptUserTurn(makeUserTurn('e2ee-u1', canary1, 2));
         expect(await accepted1.waitForUploadAck(5_000)).toBe(true);
@@ -1793,7 +1794,6 @@ describe('createRoostHistoryReplica (M4)', () => {
         await writerReplica.close();
       }
 
-      // 3. After close(), deleting the encrypted IndexedDB succeeds without blocking.
       await new Promise<void>((resolve, reject) => {
         const req = idbFactory.deleteDatabase(writerDbName);
         req.onsuccess = () => resolve();
@@ -1802,7 +1802,6 @@ describe('createRoostHistoryReplica (M4)', () => {
           reject(new Error('encrypted replica db remained blocked after close'));
       });
 
-      // 4. Fresh peer replica joins the same encrypted lody-ec stream and decrypts both turns (including backward fetch).
       const readerReplica = createRoostHistoryReplica({
         dbName: 'lody-roost-replica-v2:e2ee-reader-incarnation',
         workspaceId,
@@ -1829,8 +1828,199 @@ describe('createRoostHistoryReplica (M4)', () => {
       } finally {
         await readerReplica.close();
       }
+
+      const permServer = createMockRoostStreamsServer();
+      const permSessionId = 'sess-e2ee-perm-shadow' as SessionId;
+      const peerProducer = await createRoostFrameProducer(workspaceId, permSessionId, 123);
+      const pendingAssistant = {
+        id: 'a-perm-1',
+        role: 'assistant',
+        timestamp: '2026-12-03T00:00:05.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tool-1',
+            title: 'Bash',
+            permissionRequest: {
+              requestId: 'req-shadow-1',
+              toolCall: { toolCallId: 'tool-1' },
+              options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+            },
+          },
+        ],
+      };
+      const spoofedRecord = encodeE2eeIntentRecord({
+        kind: E2EE_INTENT_KIND.permissionResponse,
+        signer: owner.signer.publicKey.toBytes(),
+        signature: new Uint8Array(64).fill(9),
+      });
+      let rawItems: Uint8Array[];
+      try {
+        await peerProducer.runWithIdb(async () => {
+          await peerProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-perm-1',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(pendingAssistant),
+            },
+            { seal: true }
+          );
+          await peerProducer.history.respondPermission({
+            requestId: 'req-shadow-1',
+            assistantBusinessId: 'a-perm-1',
+            outcome: fromApplicationJson({ outcome: 'cancelled', e2eeIntent: spoofedRecord }),
+            parents: [],
+          });
+        });
+        rawItems = await peerProducer.pullChunk();
+      } finally {
+        await peerProducer.close();
+      }
+      const peerPermProvider = makeProvider(peer.signer, permSessionId);
+      const sealedChunk = await peerPermProvider.seal({
+        context: {
+          protocol: 'loro-streams-crdt-payload-protection',
+          version: 2,
+          kind: 'update_batch',
+        },
+        plaintext: encodeRoostStreamItems(rawItems),
+        additionalData: (header: Uint8Array) => {
+          const prefix = new Uint8Array([
+            0x4c,
+            0x53,
+            0x43,
+            0x45,
+            2,
+            1,
+            0,
+            header.length,
+            0,
+            0,
+            ...header,
+          ]);
+          const aadPrefix = new TextEncoder().encode(
+            'loro-streams-crdt-payload-protection/v2\0'
+          );
+          const out = new Uint8Array(aadPrefix.length + prefix.length);
+          out.set(aadPrefix, 0);
+          out.set(prefix, aadPrefix.length);
+          return out;
+        },
+      });
+      const lsceFrame = new Uint8Array(10 + sealedChunk.header.length + sealedChunk.sealed.length);
+      lsceFrame.set([0x4c, 0x53, 0x43, 0x45, 2, 1, 0, sealedChunk.header.length, 0, 0], 0);
+      lsceFrame.set(sealedChunk.header, 10);
+      lsceFrame.set(sealedChunk.sealed, 10 + sealedChunk.header.length);
+      permServer.appendItems([lsceFrame]);
+
+      const ownerPermReplica = createRoostHistoryReplica({
+        dbName: 'lody-roost-replica-v2:e2ee-perm-owner-shadow',
+        workspaceId,
+        sessionId: permSessionId,
+        deviceSeed: new Uint8Array(32).fill(124),
+        disableWebLocks: true,
+        webSocketEnabled: false,
+        fetch: permServer.fetch,
+        e2ee: {
+          provider: makeProvider(owner.signer, permSessionId),
+          readPolicy: 'encrypted-only',
+          writePolicy: 'encrypt',
+        },
+        resolveBucketId: () => 'lody-ec',
+        canWrite: () => true,
+        resolveStreamsTransport: async () => ({
+          gatewayBaseUrl: BASE_URL,
+          token: 'tok-e2ee-perm',
+          bucketId: 'lody-ec',
+        }),
+      });
+      try {
+        await ownerPermReplica.prepareLatestWindow();
+        const beforeRespond = await ownerPermReplica.history.readTurn('a-perm-1');
+        expect(beforeRespond.state).toBe('ready');
+        const beforeTool = (
+          beforeRespond.state === 'ready' ? beforeRespond.turn.items?.[0] : undefined
+        ) as { permissionRequest?: { outcome?: unknown } } | undefined;
+        expect(beforeTool?.permissionRequest?.outcome).toBeUndefined();
+
+        const ownerRecord = encodeE2eeIntentRecord({
+          kind: E2EE_INTENT_KIND.permissionResponse,
+          signer: owner.signer.publicKey.toBytes(),
+          signature: new Uint8Array(64).fill(1),
+        });
+        const applied = await ownerPermReplica.respondPermission(
+          'req-shadow-1',
+          Object.assign(
+            { outcome: 'selected' as const, optionId: 'allow_once' },
+            { e2eeIntent: ownerRecord }
+          ),
+          { turnId: 'a-perm-1' }
+        );
+        expect(applied).toBe(true);
+        const afterRespond = await ownerPermReplica.history.readTurn('a-perm-1');
+        const afterTool = (
+          afterRespond.state === 'ready' ? afterRespond.turn.items?.[0] : undefined
+        ) as { permissionRequest?: { outcome?: unknown } } | undefined;
+        expect(afterTool?.permissionRequest?.outcome).toMatchObject({
+          outcome: 'selected',
+          optionId: 'allow_once',
+          e2eeIntent: ownerRecord,
+        });
+      } finally {
+        await ownerPermReplica.close();
+      }
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it('yields stale read-only Web Lock leadership to a writable follower tab without latching 403 writeBlocked', async () => {
+    const workspaceId = 'ws-e2ee-handoff' as WorkspaceId;
+    const sessionId = 'sess-e2ee-handoff' as SessionId;
+    const server = createMockRoostStreamsServer();
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    vi.stubGlobal('navigator', { locks: createFakeLockManager() });
+
+    const sharedDbName = 'lody-roost-replica-v2:e2ee-handoff-shared';
+    const staleLeader = createRoostHistoryReplica({
+      dbName: sharedDbName,
+      workspaceId,
+      sessionId,
+      deviceSeed: new Uint8Array(32).fill(111),
+      webSocketEnabled: false,
+      fetch: server.fetch,
+      canWrite: () => false,
+      resolveStreamsTransport: async () => ({
+        gatewayBaseUrl: BASE_URL,
+        token: 'tok-handoff-ro',
+      }),
+    });
+    const writableFollower = createRoostHistoryReplica({
+      dbName: sharedDbName,
+      workspaceId,
+      sessionId,
+      deviceSeed: new Uint8Array(32).fill(112),
+      webSocketEnabled: false,
+      fetch: server.fetch,
+      canWrite: () => true,
+      resolveStreamsTransport: async () => ({
+        gatewayBaseUrl: BASE_URL,
+        token: 'tok-handoff-rw',
+      }),
+    });
+
+    try {
+      await staleLeader.prepareLatestWindow();
+      const accepted = await writableFollower.acceptUserTurn(
+        makeUserTurn('handoff-u1', 'from writable follower after stale read-only leader', 1)
+      );
+      await expect(accepted.waitForUploadAck(5_000)).resolves.toBe(true);
+      expect(writableFollower.syncStatus().writeBlocked).toBeFalsy();
+      expect(server.postedRawBodies.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await Promise.all([staleLeader.close(), writableFollower.close()]);
     }
   });
 });

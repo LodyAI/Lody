@@ -1308,6 +1308,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     // schedule saved from any host carries its setter's signature.
     signScheduleDeclaration: (id, document, manualRunKey) =>
       run(withSession(id, (session) => session.signScheduleDeclaration(document, manualRunKey))),
+    signPermissionResponse: (id, input) =>
+      run(withSession(id, (session) => session.signPermissionResponse(input))),
     /** Owner only, as on desktop: hands ownership to an existing non-guest member and
      * this owner becomes an admin. Core authorizes the signed record again. */
     transferOwnership: (id, membership) =>

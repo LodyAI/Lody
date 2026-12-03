@@ -284,9 +284,10 @@ Plaintext and encrypted Roost history streams both sync directly over workspace
 Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode. Plaintext uses
 bucket `lody`; encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
 (`roost-update`, purpose code `10`, update batches only — never snapshots),
-with independent inner Roost author keys and existing `entry.e2eeIntent`
-execution verification. Encrypted Roost history RPC (`session/history-read` and
-`session/history-write`) is removed. Native Streams rooms carry Meta, catalogs,
+with independent inner Roost author keys and signed `e2eeIntent` execution
+verification for both user turns (`entry.e2eeIntent`) and tool permission
+responses (`outcome.e2eeIntent`, kind `4`). Encrypted Roost history RPC
+(`session/history-read` and `session/history-write`) is removed. Native Streams rooms carry Meta, catalogs,
 and the Session control document; the engine's own `RoostStream` rooms are not
 used by Lody here (encrypted Roost currently runs through the JS Streams bridge
 and keeps the same wire format for future native adoption).

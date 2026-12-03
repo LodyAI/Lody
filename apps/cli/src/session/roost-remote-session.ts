@@ -101,7 +101,8 @@ async function filterLatestVisibleEntries(
 
 async function projectVisibleEntries(
   history: NodeLodyHistory,
-  visible: readonly VisibleMessageEntry[]
+  visible: readonly VisibleMessageEntry[],
+  encrypted = false
 ): Promise<SessionEntry[]> {
   const permissionCache = new Map<string, Promise<RoostPermissionResponseRecord[]>>();
   const loadResponses = (requestId: string): Promise<RoostPermissionResponseRecord[]> => {
@@ -135,13 +136,15 @@ async function projectVisibleEntries(
       undefined,
       { businessId: item.primary.businessId, strictState: false }
     );
-    const pendingRequestIds = collectPendingPermissionRequestIds(projected);
-    if (pendingRequestIds.length > 0) {
-      const responses = (
-        await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
-      ).flat();
-      if (responses.length > 0) {
-        projected = applyRoostPermissionResponses(projected, responses);
+    if (!encrypted) {
+      const pendingRequestIds = collectPendingPermissionRequestIds(projected);
+      if (pendingRequestIds.length > 0) {
+        const responses = (
+          await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
+        ).flat();
+        if (responses.length > 0) {
+          projected = applyRoostPermissionResponses(projected, responses);
+        }
       }
     }
     entries.push(normalizeRoostSessionEntry(item.primary.businessId, projected));
@@ -192,10 +195,11 @@ function noteForHistoryAction(action: HistoryAction): RemoteWriteNote {
 async function toDirectoryPage(
   handle: RoostRemoteReadRoomHandle,
   page: VisiblePrimaryPage,
-  forward?: { readonly hasPreviousCursor: boolean }
+  forward?: { readonly hasPreviousCursor: boolean },
+  encrypted = false
 ): Promise<SessionHistoryDirectoryPage> {
   const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries);
-  const projected = await projectVisibleEntries(handle.history, latestEntries);
+  const projected = await projectVisibleEntries(handle.history, latestEntries, encrypted);
   const rows: SessionDirectoryRow[] = projected.map((entry, idx) =>
     createRoostDirectoryRow(
       undefined,
@@ -249,6 +253,7 @@ export function createRoostRemoteReadSessionServices(
   const getSync = typeof syncSource === 'function' ? syncSource : syncSource.getSync;
   const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
   const sessionId = doc.sessionId;
+  const encrypted = Boolean(doc.encryptedRepositoryDirectory);
   const readTimeoutMs = doc.transientRemoteSyncTimeoutMs;
   const directStreamsWrites = options?.directStreamsWrites === true;
   const allowWriteReadThrough = !directStreamsWrites && readTimeoutMs !== 0;
@@ -333,7 +338,7 @@ export function createRoostRemoteReadSessionServices(
         handle.history,
         await handle.history.readVisiblePrimaries()
       );
-      return await projectVisibleEntries(handle.history, visible);
+      return await projectVisibleEntries(handle.history, visible, encrypted);
     });
 
   const sliceSnapshot = async (from: number, to: number) => {
@@ -353,7 +358,7 @@ export function createRoostRemoteReadSessionServices(
       }
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ latest: true, limit: bounded });
-      return await toDirectoryPage(handle, page);
+      return await toDirectoryPage(handle, page, undefined, encrypted);
     });
   };
 
@@ -373,7 +378,7 @@ export function createRoostRemoteReadSessionServices(
       }
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ before, limit: bounded });
-      return await toDirectoryPage(handle, page);
+      return await toDirectoryPage(handle, page, undefined, encrypted);
     });
   };
 
@@ -383,7 +388,7 @@ export function createRoostRemoteReadSessionServices(
       await handle.ensureBackfilledToStart();
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ oldest: true, limit: bounded });
-      return await toDirectoryPage(handle, page, { hasPreviousCursor: false });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: false }, encrypted);
     });
   };
 
@@ -399,7 +404,7 @@ export function createRoostRemoteReadSessionServices(
       const after = await decodeCursor(handle, cursor);
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ after, limit: bounded });
-      return await toDirectoryPage(handle, page, { hasPreviousCursor: true });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: true }, encrypted);
     });
   };
 
@@ -421,7 +426,7 @@ export function createRoostRemoteReadSessionServices(
       }
       const entry = visible.at(-1);
       if (!entry) return { state: 'missing' as const };
-      const [projected] = await projectVisibleEntries(handle.history, [entry]);
+      const [projected] = await projectVisibleEntries(handle.history, [entry], encrypted);
       return projected
         ? { state: 'ready' as const, turn: clone(projected) as SessionTurn }
         : { state: 'missing' as const };
@@ -488,7 +493,7 @@ export function createRoostRemoteReadSessionServices(
         }))
       );
       const byId = new Map(
-        (await projectVisibleEntries(handle.history, visibleEntries)).map((entry) => [
+        (await projectVisibleEntries(handle.history, visibleEntries, encrypted)).map((entry) => [
           entry.id,
           entry,
         ])
@@ -565,7 +570,7 @@ export function createRoostRemoteReadSessionServices(
         handle.history,
         await handle.history.readVisiblePrimaries()
       );
-      const entries = await projectVisibleEntries(handle.history, visible);
+      const entries = await projectVisibleEntries(handle.history, visible, encrypted);
       const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
       return selectTurnOutput(
         entries.length,
@@ -856,9 +861,9 @@ export function createEncryptedRoostDirectWriteFactory(
     if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
       throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
     }
-    const config = await manager.resolveEncryptedRoostDirectWriteConfig();
+    const initialConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
     const dbPath = join(
-      config.repositoryDirectory,
+      initialConfig.repositoryDirectory,
       'roost',
       `remote-write-${randomUUID()}.sqlite3`
     );
@@ -875,10 +880,12 @@ export function createEncryptedRoostDirectWriteFactory(
     };
     await mkdir(dirname(dbPath), { recursive: true });
     let baseServices: RoostSessionBackendServices | undefined;
-    let sync: RoostStreamsSyncLegacy | undefined;
+    let activeSync: RoostStreamsSyncLegacy | undefined;
     let untrackSync: (() => void) | undefined;
-    try {
-      sync = new RoostStreamsSyncLegacy({
+    const createTrackedSync = (
+      config: Awaited<ReturnType<typeof manager.resolveEncryptedRoostDirectWriteConfig>>
+    ): RoostStreamsSyncLegacy => {
+      const sync = new RoostStreamsSyncLegacy({
         workspaceId: config.workspaceId,
         streamsBaseUrl: config.streamsBaseUrl,
         bucketId: config.bucketId,
@@ -894,33 +901,59 @@ export function createEncryptedRoostDirectWriteFactory(
         ...(config.fetch ? { fetch: config.fetch } : {}),
         logger: config.logger,
       });
-      untrackSync = config.trackSync(sync);
+      const detach = config.trackSync(sync, () => {
+        if (activeSync === sync) {
+          activeSync = undefined;
+          untrackSync = undefined;
+        }
+      });
+      activeSync = sync;
+      untrackSync = detach;
+      return sync;
+    };
+    const ensureActiveSync = async (): Promise<RoostStreamsSyncLegacy> => {
+      if (activeSync) return activeSync;
+      const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+      if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+      if (activeSync) return activeSync;
+      return createTrackedSync(freshConfig);
+    };
+    let disposed = false;
+    try {
+      createTrackedSync(initialConfig);
       baseServices = await createRoostNodeSessionServices(doc, {
         dbPath,
         overrideEncryptedDbPath: true,
       });
     } catch (error) {
-      await Promise.resolve(baseServices?.dispose?.()).catch(() => {});
-      await sync?.close().catch(() => {});
+      let cleanRelease = true;
+      await Promise.resolve(baseServices?.dispose?.()).catch(() => {
+        cleanRelease = false;
+      });
+      const pendingSync = activeSync;
+      activeSync = undefined;
+      await pendingSync?.close().catch(() => {
+        cleanRelease = false;
+      });
       untrackSync?.();
-      await cleanupDbFiles();
+      untrackSync = undefined;
+      if (cleanRelease) await cleanupDbFiles();
       throw error;
     }
 
-    const activeSync = sync;
     const activeServices = baseServices;
-    let disposed = false;
     let writeSerial: Promise<void> = Promise.resolve();
     const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
       const next = writeSerial.then(async () => {
         if (disposed) throw new Error('Encrypted Roost write backend is disposed');
-        const pulled = await activeSync.syncSession(doc.sessionId);
+        const syncForWrite = await ensureActiveSync();
+        const pulled = await syncForWrite.syncSession(doc.sessionId);
         if (!pulled) {
           throw new Error('Encrypted Roost history stream is unavailable; retry when online.');
         }
         const result = await work();
         await activeServices.flushLocalWrites?.();
-        const pushed = await activeSync.syncSession(doc.sessionId);
+        const pushed = await syncForWrite.syncSession(doc.sessionId);
         if (!pushed) {
           throw new Error('Encrypted Roost history write was not confirmed by Loro Streams.');
         }
@@ -951,22 +984,34 @@ export function createEncryptedRoostDirectWriteFactory(
       },
       waitUntilSynced: async (options) => {
         await writeSerial;
-        return await activeSync.syncSession(doc.sessionId, options);
+        const syncForWait = await ensureActiveSync();
+        return await syncForWait.syncSession(doc.sessionId, options);
       },
       dispose: async () => {
         if (disposed) return;
         disposed = true;
+        let cleanRelease = true;
         try {
           await writeSerial;
         } finally {
+          const pendingSync = activeSync;
+          activeSync = undefined;
+          const releaseTrack = untrackSync;
+          untrackSync = undefined;
           try {
             await activeServices.dispose?.();
+          } catch (error) {
+            cleanRelease = false;
+            throw error;
           } finally {
             try {
-              await activeSync.close();
+              await pendingSync?.close();
+            } catch (error) {
+              cleanRelease = false;
+              throw error;
             } finally {
-              untrackSync?.();
-              await cleanupDbFiles();
+              releaseTrack?.();
+              if (cleanRelease) await cleanupDbFiles();
             }
           }
         }

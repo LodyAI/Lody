@@ -8,11 +8,16 @@ import {
   E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
   isMemberSignableInput,
+  permissionResponseContent,
+  permissionResponseDigest,
+  permissionResponseSubject,
   scheduleDeclarationMessageId,
   sessionDocSchema,
+  stripPermissionOutcomeE2eeIntent,
   turnExecutionContent,
   turnExecutionDigest,
 } from '../src';
+import { applyRoostPermissionResponses } from '../src/session-data/roost-message-state';
 
 const config = buildSessionTurnInputConfig({
   inputBlocks: [{ type: 'text', text: 'Synthetic signed input' }],
@@ -157,5 +162,98 @@ describe('encrypted execution intent', () => {
   it('names schedule declarations by definition or manual run', () => {
     expect(scheduleDeclarationMessageId()).toBe('definition');
     expect(scheduleDeclarationMessageId('ab'.repeat(32))).toBe(`manual:${'ab'.repeat(32)}`);
+  });
+
+  it('canonicalizes permissionResponse (kind 4) intents and filters unsigned Roost overlays when required', () => {
+    const cleanOutcome = { outcome: 'selected' as const, optionId: 'allow_once' };
+    const signedRecord = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      signer: new Uint8Array(32).fill(5),
+      signature: new Uint8Array(64).fill(6),
+    });
+    const wrongKindRecord = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.memberInput,
+      signer: new Uint8Array(32).fill(5),
+      signature: new Uint8Array(64).fill(6),
+    });
+    expect(decodeE2eeIntentRecord(signedRecord)?.kind).toBe(E2EE_INTENT_KIND.permissionResponse);
+    expect(
+      stripPermissionOutcomeE2eeIntent({
+        ...cleanOutcome,
+        e2eeIntent: signedRecord,
+      } as never)
+    ).toEqual(cleanOutcome);
+    expect(
+      permissionResponseContent({ ...cleanOutcome, e2eeIntent: signedRecord })
+    ).toBe(permissionResponseContent(cleanOutcome));
+    expect(
+      permissionResponseDigest({ ...cleanOutcome, e2eeIntent: signedRecord })
+    ).toBe(permissionResponseDigest(cleanOutcome));
+    const subject = permissionResponseSubject({
+      targetMachineId: 'machine-1',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+    });
+    expect(subject).toEqual({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      targetMachineId: 'machine-1',
+      scope: 'session-1',
+      messageId: 'req-1',
+      contentDigest: permissionResponseDigest(cleanOutcome),
+    });
+    expect(() =>
+      permissionResponseSubject({
+        targetMachineId: '',
+        sessionId: 'session-1',
+        requestId: 'req-1',
+        outcome: cleanOutcome,
+      })
+    ).toThrow('e2ee_permission_response_invalid');
+
+    const turn = {
+      id: 'turn-1',
+      role: 'assistant' as const,
+      timestamp: '2026-10-27T00:00:00.000Z',
+      items: [
+        {
+          type: 'tool_call' as const,
+          toolCallId: 'tool-1',
+          title: 'Run',
+          permissionRequest: {
+            requestId: 'req-1',
+            toolCall: { toolCallId: 'tool-1' },
+            options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' as const }],
+          },
+        },
+      ],
+    };
+    const responses = [
+      { requestId: 'req-1', assistantBusinessId: 'turn-1', outcome: { outcome: 'cancelled' as const } },
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: Object.assign({ outcome: 'cancelled' as const }, { e2eeIntent: wrongKindRecord }),
+      },
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: Object.assign({}, cleanOutcome, { e2eeIntent: signedRecord }),
+      },
+    ];
+    const plaintextApplied = applyRoostPermissionResponses(turn, responses);
+    expect((plaintextApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest?.outcome).toEqual({
+      outcome: 'cancelled',
+    });
+    const encryptedApplied = applyRoostPermissionResponses(turn, responses, {
+      requireE2eeIntent: true,
+    });
+    expect(
+      (encryptedApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest
+        ?.outcome
+    ).toEqual({
+      ...cleanOutcome,
+      e2eeIntent: signedRecord,
+    });
   });
 });

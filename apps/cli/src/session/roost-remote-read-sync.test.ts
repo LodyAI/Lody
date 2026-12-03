@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duration, Effect, Fiber, Scope } from 'effect';
+import { Duration, Effect, Exit, Fiber, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
@@ -31,7 +31,7 @@ import {
   roostRemoteLocalStreamId,
 } from './roost-remote-read-sync';
 import { createDaemonRemoteRoostSessionHistoryFactory } from './roost-remote-session';
-import { roostStreamsSyncRemoteId } from './roost-streams-sync';
+import { RoostSyncDrainIncompleteError, roostStreamsSyncRemoteId } from './roost-streams-sync';
 import type { SessionBackend } from './session-backend';
 
 const formatOffset = (value: number) => String(value).padStart(20, '0');
@@ -1963,7 +1963,8 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
           const closeFiber = yield* sync.close.pipe(Effect.forkChild);
           yield* TestClock.adjust(Duration.millis(200));
-          yield* Fiber.join(closeFiber);
+          const closeExit = yield* Fiber.await(closeFiber);
+          expect(Exit.isFailure(closeExit)).toBe(true);
           expect(stalledLeaseReleased).toBe(true);
 
           releaseStalledImport.resolve();
@@ -2034,12 +2035,12 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           );
         await legacySaveEntered.promise;
 
-        await syncLegacyStall.close();
+        await expect(syncLegacyStall.close()).rejects.toBeInstanceOf(RoostSyncDrainIncompleteError);
         expect(legacyLeaseReleased).toBe(true);
         expect(await stalledReadOutcome).toBeInstanceOf(Error);
       } finally {
         releaseLegacySave.resolve();
-        await syncLegacyStall.close();
+        await syncLegacyStall.close().catch(() => {});
         await extraPoolLease.release();
       }
 
@@ -2104,8 +2105,9 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           yield* Effect.promise(() => warmupSaveEntered.promise);
 
           const closeFiber = yield* sync.close.pipe(Effect.forkChild);
-          yield* TestClock.adjust(Duration.millis(80));
-          yield* Fiber.join(closeFiber);
+          yield* TestClock.adjust(Duration.millis(200));
+          const warmupCloseExit = yield* Fiber.await(closeFiber);
+          expect(Exit.isFailure(warmupCloseExit)).toBe(true);
           expect(warmupLeaseReleased).toBe(true);
         })
       ).pipe(Effect.provide(TestClock.layer()));

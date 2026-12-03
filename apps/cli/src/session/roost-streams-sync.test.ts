@@ -35,6 +35,7 @@ import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   ROOST_STREAMS_EXPLICIT_SYNCED_TABLE,
   RoostStreamsSyncLegacy,
+  RoostSyncDrainIncompleteError,
   createRoostExplicitAdapter,
   makeRoostStreamsSync,
   roostStreamsSyncRemoteId,
@@ -1444,12 +1445,12 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         controller.abort();
         await expect(waiter).resolves.toBe(false);
         const closedPromise = lockSync.close();
-        await expect(closedPromise).resolves.toBeUndefined();
+        await expect(closedPromise).rejects.toBeInstanceOf(RoostSyncDrainIncompleteError);
         lockRelease.resolve();
         await expect(holder).resolves.toBe(false);
       } finally {
         lockRelease.resolve();
-        await lockSync.close();
+        await lockSync.close().catch(() => {});
       }
 
       const acquireGate = Promise.withResolvers<void>();
@@ -1779,7 +1780,8 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
             yield* Effect.promise(() => stalledEntered.get(s4)!.promise);
             const closing = yield* Effect.forkChild(sync.close);
             yield* TestClock.adjust(Duration.millis(200));
-            yield* Fiber.join(closing);
+            const closeExit = yield* Fiber.await(closing);
+            expect(Exit.isFailure(closeExit)).toBe(true);
             expect(ownerReleased).toBe(1);
             yield* Scope.close(scope, Exit.void);
 
@@ -2583,27 +2585,34 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       // Direct encrypted CLI remote write factory: refuses pre-Streams owner, writes via ephemeral DB over lody-ec, and deletes ephemeral files on dispose.
       const directWriteDir = join(dir, 'direct-write-repo');
       let ownerCaps: Record<string, number> = { sessionHistory: 5 };
-      const trackedAuxSyncs = new Set<RoostStreamsSyncLegacy>();
+      const trackedAuxSyncs = new Map<RoostStreamsSyncLegacy, (() => void) | undefined>();
+      let transportIncarnation = 1;
       const fakeManager = {
         repo: {
           getDocMeta: async () => ({ meta: { protocolCapabilities: ownerCaps } }),
         },
-        resolveEncryptedRoostDirectWriteConfig: async () => ({
-          workspaceId,
-          streamsBaseUrl: server.baseUrl,
-          bucketId: 'lody-ec',
-          repositoryDirectory: directWriteDir,
-          auth: () => Effect.succeed('tok-e2ee'),
-          payloadProtection: { resolveProvider: () => peerProvider },
-          logger: getDefaultLogger(),
-          fetch: server.fetch,
-          trackSync: (sync: RoostStreamsSyncLegacy) => {
-            trackedAuxSyncs.add(sync);
-            return () => {
-              trackedAuxSyncs.delete(sync);
-            };
-          },
-        }),
+        resolveEncryptedRoostDirectWriteConfig: async () => {
+          const boundIncarnation = transportIncarnation;
+          return {
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: directWriteDir,
+            auth: () =>
+              boundIncarnation === transportIncarnation
+                ? Effect.succeed(`tok-e2ee-${boundIncarnation}`)
+                : Effect.fail(new Error('Token provider closed')),
+            payloadProtection: { resolveProvider: () => peerProvider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: (sync: RoostStreamsSyncLegacy, onDetach?: () => void) => {
+              trackedAuxSyncs.set(sync, onDetach);
+              return () => {
+                trackedAuxSyncs.delete(sync);
+              };
+            },
+          };
+        },
       };
       const fakeDoc = {
         sessionId,
@@ -2621,6 +2630,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       ownerCaps = { sessionHistory: 5, e2eeRoostStreams: 1 };
       const directBackend = await directWriteFactory(fakeDoc);
       const directCanary = 'CANARY-ENCRYPTED-CLI-DIRECT-WRITE';
+      const reconnectCanary = 'CANARY-ENCRYPTED-CLI-DIRECT-RECONNECT';
       try {
         expect(trackedAuxSyncs.size).toBe(1);
         await directBackend.appendHistoryTurn({
@@ -2633,6 +2643,27 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           items: [{ type: 'text', text: directCanary }],
           fileDiff: [],
         } as never);
+        expect(trackedAuxSyncs.size).toBe(1);
+
+        // Simulate detachRemoteStreamsTransport -> reconnect (closes tracked auxiliary sync and invalidates old token provider).
+        transportIncarnation += 1;
+        const detached = [...trackedAuxSyncs.entries()];
+        trackedAuxSyncs.clear();
+        for (const [sync, onDetach] of detached) {
+          onDetach?.();
+          await sync.close();
+        }
+        await directBackend.appendHistoryTurn({
+          id: 'e2ee-turn-direct-4',
+          role: 'user',
+          userId: 'member-1',
+          timestamp: '2026-12-03T00:00:03.000Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: reconnectCanary }],
+          fileDiff: [],
+        } as never);
+        expect(trackedAuxSyncs.size).toBe(1);
       } finally {
         await directBackend.dispose?.();
       }
@@ -2640,6 +2671,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       expect(readdirSync(join(directWriteDir, 'roost'))).toEqual([]);
       for (const body of server.streams.get(ecPath)?.bodies ?? []) {
         expect(Buffer.from(body).includes(Buffer.from(directCanary))).toBe(false);
+        expect(Buffer.from(body).includes(Buffer.from(reconnectCanary))).toBe(false);
       }
       await expect(ownerSync.syncSession(sessionId)).resolves.toBe(true);
       await ownerHistory.catchUpIndex();
@@ -2648,6 +2680,12 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       expect(toApplicationJson(ownerSeenDirect[0]!.primary.content)).toMatchObject({
         id: 'e2ee-turn-direct-3',
         items: [{ type: 'text', text: directCanary }],
+      });
+      const ownerSeenReconnect = await ownerHistory.readVisibleByBusinessId('e2ee-turn-direct-4');
+      expect(ownerSeenReconnect).toHaveLength(1);
+      expect(toApplicationJson(ownerSeenReconnect[0]!.primary.content)).toMatchObject({
+        id: 'e2ee-turn-direct-4',
+        items: [{ type: 'text', text: reconnectCanary }],
       });
     } finally {
       await ownerSync.close();

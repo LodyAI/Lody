@@ -1233,6 +1233,58 @@ void test('signs a schedule declaration over the fingerprint it computes itself'
   )
 })
 
+void test('signs a permissionResponse intent (kind 4) over canonical outcome and rejects bad inputs', async (t) => {
+  const { permissionResponseSubject } = await import('@lody/shared')
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+      const status = yield* owner.host.status(workspaceId)
+      const input = {
+        targetMachineId: 'fixture-machine',
+        sessionId: 'session-perm-1',
+        requestId: 'req-perm-1',
+        outcome: { outcome: 'selected', optionId: 'allow_once', e2eeIntent: 'ignored-spoof' }
+      }
+      const record = decodeE2eeIntentRecord(
+        yield* owner.host.signPermissionResponse(workspaceId, input)
+      )
+      assert.equal(record.kind, 4)
+      assert.equal(Buffer.from(record.signer).toString('hex'), status.signingPublicKey)
+      const subject = permissionResponseSubject(input)
+      const intent = {
+        ...subject,
+        genesis: Result.getOrThrow(Bytes.genesisHash(Buffer.from(status.genesisHash, 'hex'))),
+        workspaceId,
+        contentDigest: Buffer.from(subject.contentDigest, 'hex')
+      }
+      assert.equal(
+        Result.isSuccess(verifyExecutionIntent(intent, record.signer, record.signature)),
+        true
+      )
+      assert.equal(
+        Result.isFailure(
+          verifyExecutionIntent(
+            { ...intent, messageId: 'req-perm-2' },
+            record.signer,
+            record.signature
+          )
+        ),
+        true
+      )
+      const refused = yield* Effect.result(
+        owner.host.signPermissionResponse(workspaceId, {
+          ...input,
+          outcome: { outcome: 'unknown' }
+        })
+      )
+      assert.equal(refused.failure.code, 'invalid-input')
+    })
+  )
+})
+
 void test('passive cache state never opens workspace custody or changes sibling entries', async (t) => {
   const directory = await fixture(t)
   await execute(

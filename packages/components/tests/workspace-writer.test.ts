@@ -235,3 +235,83 @@ it('persists machine memory associations through the real Flock writer without t
   await expect(editMemoryAssociation(runtime, entry)).rejects.toThrow('no longer exists');
   expect(await read('machine-a')).toEqual([]);
 });
+
+it('signs respondSessionPermission on encrypted workspaces and fails closed without signer or machineId', async () => {
+  const recorded: Array<{ requestId: string; outcome: unknown }> = [];
+  const signedInputs: Array<Record<string, unknown>> = [];
+  const makeWriter = (opts: {
+    machineId?: string;
+    signPermissionResponse?: (input: Record<string, unknown>) => Promise<string>;
+  }) =>
+    createDirectWorkspaceWriter({
+      protectedContent: true,
+      signPermissionResponse: opts.signPermissionResponse as never,
+      repo: {
+        getDocMeta: async () =>
+          opts.machineId ? { meta: { machineId: opts.machineId } } : { meta: {} },
+      } as never,
+      acquireSessionStore: async () =>
+        ({
+          sessionData: {
+            commands: {
+              respondPermission: async (requestId: string, outcome: unknown) => {
+                recorded.push({ requestId, outcome });
+                return true;
+              },
+            },
+          },
+        }) as never,
+      releaseSessionStoreRef: () => {},
+      acquirePreviewVisualCommentStore: async () => {
+        throw new Error('not used');
+      },
+      releasePreviewVisualCommentStoreRef: () => {},
+    });
+
+  await expect(
+    makeWriter({ machineId: 'machine-a' }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Encrypted permission response signing is unavailable');
+
+  await expect(
+    makeWriter({
+      signPermissionResponse: async () => 'signed-intent',
+    }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Session execution machine is unavailable');
+
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-intent-token';
+    },
+  }).respondSessionPermission('session-1', 'req-1', {
+    outcome: 'selected',
+    optionId: 'allow_once',
+    e2eeIntent: 'spoofed',
+  } as never);
+
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'allow_once',
+        e2eeIntent: 'signed-intent-token',
+      },
+    },
+  ]);
+});

@@ -77,6 +77,7 @@ export type RoostSessionBackendServices = {
   readonly readLatestUserId?: () => Promise<string | undefined>;
   readonly agentWrites: SessionAgentWrites;
   readonly adoptPermissionOutcome?: SessionBackend['adoptPermissionOutcome'];
+  readonly readPermissionResponses?: SessionBackend['readPermissionResponses'];
   readonly setPlan: (entries: readonly SessionPlanEntry[]) => Promise<void>;
   readonly readDispatchHistory?: (
     includeTurnIds: readonly string[]
@@ -372,6 +373,15 @@ export class RoostSessionBackend implements SessionBackend {
     options?: { readonly turnId?: string }
   ): Promise<boolean> {
     return this.services.sessionData.commands.respondPermission(requestId, outcome, options);
+  }
+
+  readPermissionResponses(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<PermissionOutcome[]> {
+    return this.services.readPermissionResponses
+      ? this.services.readPermissionResponses(requestId, options)
+      : Promise.resolve([]);
   }
 
   adoptPermissionOutcome(
