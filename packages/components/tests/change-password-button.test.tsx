@@ -1,11 +1,33 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { vi } from 'vitest';
+import { vi, beforeEach } from 'vitest';
+import { frameSteps, MotionGlobalConfig } from 'framer-motion';
+
+let previousSkipAnimations: boolean | undefined;
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  previousSkipAnimations = MotionGlobalConfig.skipAnimations;
+  MotionGlobalConfig.skipAnimations = true;
+});
+
+async function flushMotion() {
+  // The step transition waits for Motion exit completion. Drive its real queue
+  // rather than relying on a shared worker's requestAnimationFrame scheduler.
+  for (let frame = 0; frame < 3; frame++) {
+    await act(async () => {
+      for (const step of Object.values(frameSteps)) {
+        step.process({ delta: 16, timestamp: performance.now(), isProcessing: true });
+      }
+    });
+  }
+}
 let root: Root;
 const cleanup = () => {
   act(() => root?.unmount());
   document.body.innerHTML = '';
+  MotionGlobalConfig.skipAnimations = previousSkipAnimations;
+  vi.unstubAllGlobals();
 };
 const render = (element: React.ReactNode) => {
   const host = document.createElement('div');
@@ -35,12 +57,12 @@ const screen = {
   },
   queryByLabelText: byLabel,
   findByText: async (text: string) => {
-    await act(async () => {});
+    await flushMotion();
     await vi.waitFor(() => expect(byText(text)).toBeTruthy());
     return byText(text)!;
   },
   findByLabelText: async (text: string) => {
-    await act(async () => {});
+    await flushMotion();
     await vi.waitFor(() => expect(byLabel(text)).toBeTruthy());
     return byLabel(text)!;
   },
