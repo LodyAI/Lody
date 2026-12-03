@@ -164,6 +164,38 @@ describe('BillingSettingsView', () => {
     }
   );
 
+  it.each([
+    { canManageBilling: true, billingDetailsPortalSupported: true, visible: true },
+    { canManageBilling: true, billingDetailsPortalSupported: false, visible: false },
+    { canManageBilling: false, billingDetailsPortalSupported: true, visible: false },
+  ])(
+    'gates updating billing details on billing permission ($canManageBilling) and backend support ($billingDetailsPortalSupported)',
+    async ({ canManageBilling, billingDetailsPortalSupported, visible }) => {
+      let opened = 0;
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_1',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          canManageBilling,
+          billingDetailsPortalSupported,
+        },
+        onBillingDetails: () => {
+          opened += 1;
+        },
+      });
+      const button = Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Update billing details'
+      );
+      expect(Boolean(button)).toBe(visible);
+      if (button) {
+        await act(async () => button.click());
+        expect(opened).toBe(1);
+      }
+    }
+  );
+
   it.each(['month', 'year'] as const)(
     'shows the same dated plan summary for paid Plus (%s)',
     async (billingInterval) => {

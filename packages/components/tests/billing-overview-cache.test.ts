@@ -78,6 +78,7 @@ describe('billing-overview-cache', () => {
       const rawOverview = { ...legacyOverview } as Record<string, unknown>;
       for (const field of [
         'giftStackingSupported',
+        'billingDetailsPortalSupported',
         'referralRewardsSupported',
         'giftStartsAt',
         'giftEndsAt',
@@ -101,6 +102,7 @@ describe('billing-overview-cache', () => {
 
       expect(readBillingOverviewCache('workspace-1', 'session-1')).toMatchObject({
         giftStackingSupported: false,
+        billingDetailsPortalSupported: false,
         referralRewardsSupported: false,
         giftStartsAt: null,
         giftEndsAt: null,
@@ -126,6 +128,16 @@ describe('billing-overview-cache', () => {
       expect(readBillingOverviewCache('workspace-1', 'session-1')?.referralRewardsSupported).toBe(
         true
       );
+    });
+
+    it('refreshes billing-details portal availability even when all other billing fields match', () => {
+      const current = overview({ billingDetailsPortalSupported: false });
+      const enabled = overview({ billingDetailsPortalSupported: true });
+      expect(reconcileBillingOverview(current, enabled)).toBe(enabled);
+      writeBillingOverviewCache('workspace-1', 'session-1', enabled);
+      expect(
+        readBillingOverviewCache('workspace-1', 'session-1')?.billingDetailsPortalSupported
+      ).toBe(true);
     });
 
     it('keeps first-visit billing actions disabled until permissions are confirmed', () => {
