@@ -20,6 +20,7 @@ type Bootstrap = {
   supported: boolean;
   selectedProvider: string | null;
   selectedMethod: string | null;
+  consumeAuthentication: () => void;
   prepare: (providerId: string, method: string) => Promise<void>;
 };
 const preparations = new WeakMap<object, Map<string, Promise<boolean>>>();
@@ -115,7 +116,16 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
   };
   return (
     <BootstrapContext.Provider
-      value={{ setup, busy, failed, supported, selectedProvider, selectedMethod, prepare }}
+      value={{
+        setup,
+        busy,
+        failed,
+        supported,
+        selectedProvider,
+        selectedMethod,
+        prepare,
+        consumeAuthentication: () => setSelectedMethod(null),
+      }}
     >
       {children}
     </BootstrapContext.Provider>

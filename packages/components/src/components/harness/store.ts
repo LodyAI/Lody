@@ -10,14 +10,7 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import {
-  MODELS,
-  type Autonomy,
-  type Effort,
-  type FsScope,
-  type Network,
-  type AuthMethod,
-} from './catalog';
+import { type Autonomy, type Effort, type FsScope, type Network, type AuthMethod } from './catalog';
 
 export interface HarnessConfig {
   mainModel: string;
@@ -77,6 +70,8 @@ export interface HarnessState {
    * them — pairing surfaces a real machine rather than minting a fake row.
    */
   activeDevice: string | null;
+  authenticationMethods: import('./catalog').AuthenticationMethod[];
+  authenticationStatus: 'loading' | 'ready' | 'error' | 'unsupported';
   credentials: Record<string, Credential>;
   customs: CustomProvider[];
   models: SorbetModel[];
@@ -140,6 +135,8 @@ const DEFAULT_PROFILE: HarnessConfig = {
 const initial = (): HarnessState => ({
   version: 1,
   activeDevice: null,
+  authenticationMethods: [],
+  authenticationStatus: 'loading',
   credentials: {},
   customs: [],
   models: [],
@@ -170,6 +167,8 @@ function hydrate() {
       state = {
         ...initial(),
         ...parsed,
+        authenticationMethods: [],
+        authenticationStatus: 'loading',
         credentials: {},
         customs: [],
         models: [],
@@ -186,6 +185,8 @@ function commit(next: HarnessState) {
   try {
     // Only what the surface owns is persisted; machine-owned lists are a view.
     const {
+      authenticationMethods: _authenticationMethods,
+      authenticationStatus: _authenticationStatus,
       credentials: _credentials,
       customs: _customs,
       models: _models,
@@ -244,12 +245,7 @@ export function overriddenKeys(s: HarnessState, device: string | null): ConfigKe
   return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
 }
 
-/**
- * The static-catalogue model pool — kept for reconciling legacy picks. The
- * Models page itself reads the machine's ACP capability entry instead
- * (`device-capabilities.ts`); an endpoint's models still count here because
- * that entry is exactly what the probe that discovered them writes.
- */
+/** The selected machine's reported model pool; absent models are never invented. */
 export function availableModels(s: HarnessState) {
   if (s.models.length > 0) {
     return s.models.map((model) => ({
@@ -260,7 +256,7 @@ export function availableModels(s: HarnessState) {
       tier: 'balanced' as const,
     }));
   }
-  return MODELS.filter((model) => s.credentials[model.provider]);
+  return [];
 }
 
 /**
@@ -283,6 +279,12 @@ function reconcileModels(s: HarnessState): HarnessState {
 /* ── actions ───────────────────────────────────────────────────────────── */
 
 export const harness = {
+  applyAuthentication(
+    authenticationMethods: HarnessState['authenticationMethods'],
+    authenticationStatus: HarnessState['authenticationStatus']
+  ) {
+    commit({ ...state, authenticationMethods, authenticationStatus });
+  },
   /**
    * The machine's answer to a credentials/providers read. Reconciliation keeps
    * the model picks pointing at providers that still exist. Only a `mirrored`
@@ -315,6 +317,8 @@ export const harness = {
     commit({
       ...state,
       activeDevice: device,
+      authenticationMethods: [],
+      authenticationStatus: 'loading',
       credentials: {},
       customs: [],
       models: [],

@@ -13,7 +13,7 @@ import { ArrowLeft, ArrowRight, Minus, X } from 'lucide-react';
 
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 
-import { AUTONOMY, PROVIDERS } from './catalog';
+import { AUTONOMY, providerRows } from './catalog';
 import { useDeviceCapabilities } from './device-capabilities';
 import { ModelsPanel, PermissionsPanel, PluginsPanel, ProvidersPanel } from './panels';
 import { Button, DrawnCheck, Kbd, Spinner, soft } from './primitives';
@@ -380,7 +380,13 @@ function Review({
   }, [at]);
 
   const providers = [
-    ...PROVIDERS.filter((p) => state.credentials[p.id]).map((p) => p.name),
+    ...providerRows(
+      state.authenticationMethods,
+      Object.keys(state.credentials),
+      state.customs.map((custom) => custom.id)
+    )
+      .filter((p) => state.credentials[p.id])
+      .map((p) => p.name),
     ...state.customs.filter((c) => state.credentials[c.id]).map((c) => c.name),
   ];
   const providersValue = providers.length

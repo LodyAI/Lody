@@ -2448,14 +2448,23 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       : supportsSorbetRpc
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
         : 'sorbetCredentialsRemote';
+    const catalogRead =
+      request.method === 'sorbet/credentials-list' && request.params.configId === undefined;
+    const credentialsVersion = catalogRead ? SORBET_CREDENTIALS_PROTOCOL_VERSION : 1;
     if (
       !machineSupportsProtocolCapability(
         { protocolCapabilities },
         capability,
-        supportsSorbetRpc && !local
-          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-          : SORBET_CREDENTIALS_PROTOCOL_VERSION
-      )
+        supportsSorbetRpc && !local ? SORBET_REMOTE_RPC_PROTOCOL_VERSION : credentialsVersion
+      ) ||
+      (catalogRead &&
+        !local &&
+        supportsSorbetRpc &&
+        !machineSupportsProtocolCapability(
+          { protocolCapabilities },
+          MACHINE_PROTOCOL_CAPABILITIES.sorbetCredentials,
+          credentialsVersion
+        ))
     ) {
       throw new Error('Sorbet credentials are unsupported on this machine.');
     }

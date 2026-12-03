@@ -698,6 +698,10 @@ function formatLiveActivityUpdatedAt(value: number, nowMs: number): string {
 
 export interface MessageHandlerConfig {
   sorbetCredentials?: {
+    catalog: (signal?: AbortSignal) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
     list: (
       configId: AgentConfigId,
       signal?: AbortSignal
@@ -8644,6 +8648,22 @@ export class MessageHandler {
             throw new Error('Sorbet host settings operation failed');
           }
         }
+        if (request.method === 'sorbet/credentials-list') {
+          try {
+            const { SorbetCredentialsResultSchema } =
+              await import('@lody/shared/local-machine-rpc');
+            const credentials = request.params.configId
+              ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
+              : [];
+            return SorbetCredentialsResultSchema.parse({
+              type: 'sorbet/credentials-list',
+              ...(await this.sorbetCredentials.catalog(signal)),
+              credentials,
+            });
+          } catch {
+            throw new Error('Sorbet credentials operation failed');
+          }
+        }
         const configId = request.params.configId as AgentConfigId;
         const config = await this.workspaceDocument.getAgentConfigForMachineLaunch(
           configId,
@@ -8657,14 +8677,7 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials configuration unavailable');
         try {
-          const { SorbetCredentialsResultSchema, SorbetProvidersResultSchema } =
-            await import('@lody/shared/local-machine-rpc');
-          if (request.method === 'sorbet/credentials-list') {
-            return SorbetCredentialsResultSchema.parse({
-              type: 'sorbet/credentials-list',
-              credentials: await this.sorbetCredentials.list(configId, signal),
-            });
-          }
+          const { SorbetProvidersResultSchema } = await import('@lody/shared/local-machine-rpc');
           if (request.method === 'sorbet/credentials-logout') {
             await this.sorbetCredentials.logout(configId, request.params.providerId, signal);
             this.mirrorSorbetStoreAfterWrite();

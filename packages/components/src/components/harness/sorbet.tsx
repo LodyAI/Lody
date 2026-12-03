@@ -109,9 +109,7 @@ export type SorbetStoreAccess = 'store' | 'outdated' | 'needs-encryption';
 
 /** The wire version this store operation needs, on either channel. */
 const storeProtocolVersion = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
-  capability === 'sorbetProviders'
-    ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
-    : SORBET_CREDENTIALS_PROTOCOL_VERSION;
+  capability === 'sorbetProviders' ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION : 1;
 
 /** Whether the machine serves both store protocols over one channel. */
 function servesStore(machine: MachineViewMeta, local: boolean): boolean {
@@ -338,6 +336,46 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
 
   useEffect(() => {
+    let active = true;
+    const local = machineId === localMachineId;
+    const supportsCatalog =
+      !!machine &&
+      (machineSupportsProtocolCapability(
+        machine,
+        local ? 'sorbetCredentials' : 'sorbetCredentialsRemote',
+        SORBET_CREDENTIALS_PROTOCOL_VERSION
+      ) ||
+        (!local &&
+          machineSupportsProtocolCapability(
+            machine,
+            MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+            SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          ) &&
+          machineSupportsProtocolCapability(
+            machine,
+            'sorbetCredentials',
+            SORBET_CREDENTIALS_PROTOCOL_VERSION
+          )));
+    harness.applyAuthentication([], isLoading ? 'loading' : 'unsupported');
+    if (!runtime || !machineId || !supportsCatalog || isLoading) return;
+    harness.applyAuthentication([], 'loading');
+    void runtime
+      .requestLocalSorbetCredentials(machineId, { method: 'sorbet/credentials-list', params: {} })
+      .then((result) => {
+        if (!active) return;
+        if (result.type === 'sorbet/credentials-list' && result.authenticationMethods) {
+          harness.applyAuthentication(result.authenticationMethods, 'ready');
+        } else harness.applyAuthentication([], 'unsupported');
+      })
+      .catch(() => {
+        if (active) harness.applyAuthentication([], 'error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [runtime, machine, machineId, localMachineId, isLoading, version]);
+
+  useEffect(() => {
     const current = ++generation.current;
     // First decide what the rows can even be told, then read — in that order,
     // so a machine switch never leaves a stale list painted as current.
@@ -515,7 +553,11 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     }
   }, [runtime, machineIdRef, configIdRef, refreshCapabilities]);
   const actions = useMemo<SorbetActions>(() => {
-    if (!runtime || !machineIdRef || !configIdRef) return noopActions;
+    if (!runtime) return noopActions;
+    if (!machineIdRef || !configIdRef) {
+      // Catalog discovery is machine-wide and must remain retryable before setup.
+      return { ...noopActions, refresh: async () => reread() };
+    }
     const machineId = machineIdRef;
     const configId = configIdRef;
     return {

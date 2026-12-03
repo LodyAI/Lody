@@ -6,7 +6,6 @@ import {
   overriddenKeys,
   getHarness,
 } from '../src/components/harness/store';
-import { MODELS } from '../src/components/harness/catalog';
 
 /**
  * The harness config model: one shared profile, per-device overrides that fall
@@ -59,7 +58,13 @@ describe('harness store', () => {
   });
 
   it('replaces a model whose provider leaves the machine read', () => {
-    const anthropicModel = MODELS.find((model) => model.provider === 'anthropic')!;
+    const anthropicModel = {
+      id: 'anthropic/runtime-model',
+      providerId: 'anthropic',
+      modelId: 'runtime-model',
+      displayName: 'Runtime model',
+      selector: 'anthropic/runtime-model',
+    };
     // What the machine reported last: anthropic had a key, now it is gone.
     harness.applyRemote({
       credentials: {
@@ -71,11 +76,12 @@ describe('harness store', () => {
         },
       },
       customs: [],
+      models: [anthropicModel],
       status: 'ready',
     });
     harness.set('profile', 'mainModel', anthropicModel.id);
 
-    harness.applyRemote({ credentials: {}, customs: [], status: 'ready' });
+    harness.applyRemote({ credentials: {}, customs: [], models: [], status: 'ready' });
 
     const config = getHarness().profile;
     // The machine no longer reports the provider, so the pick clears instead

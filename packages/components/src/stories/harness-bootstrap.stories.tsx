@@ -4,7 +4,6 @@ import { Provider, createStore } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-  SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   getMachineRoomId,
   serializeMachineFlockKey,
@@ -25,6 +24,30 @@ import { localProbeResultAtom } from '@/atoms/local-probe';
 import { machineFlockRowsByWorkspaceAtom } from '@/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { SettingsStoryProviders, RoutedStory } from './settings-story-shell';
+
+const authenticationMethods = [
+  {
+    id: 'sorbet:anthropic:oauth',
+    providerId: 'anthropic',
+    providerName: 'Anthropic',
+    type: 'oauth',
+    name: 'Claude subscription',
+    isCustom: false,
+  },
+  ...[
+    ['xiaomi', 'Xiaomi MiMo'],
+    ['xiaomi-token-plan-cn', 'Xiaomi Token Plan (China)'],
+    ['zai', 'Z.AI'],
+    ['new-provider', 'New Runtime Provider'],
+  ].map(([providerId, providerName]) => ({
+    id: `sorbet:${providerId}:api_key`,
+    providerId,
+    providerName,
+    type: 'api_key' as const,
+    name: 'API key',
+    isCustom: false,
+  })),
+];
 
 const machineId = 'bootstrap-preview-machine' as MachineId;
 const workspaceId = 'bootstrap-preview-workspace' as WorkspaceId;
@@ -82,7 +105,7 @@ function Preview({ phase }: { phase: Phase }) {
       raceLimits: {},
       protocolCapabilities: {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-        sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
+        sorbetCredentials: 2,
         sorbetProviders: SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
       },
       acpCapabilities: {
@@ -135,6 +158,11 @@ function Preview({ phase }: { phase: Phase }) {
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug: 'bootstrap-preview',
+      requestLocalSorbetCredentials: async () => ({
+        type: 'sorbet/credentials-list',
+        credentials: [],
+        authenticationMethods,
+      }),
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
       subscribeMachineAcpAuthenticationProgress: () => () => {},

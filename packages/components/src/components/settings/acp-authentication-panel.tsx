@@ -268,7 +268,9 @@ export function AcpAuthenticationPanel({
   compact = false,
   layout = 'default',
   onlyMethodId,
+  onlyMethodType,
   autoStart = false,
+  onAutoStart,
   excludedMethodIds,
   reauthentication = false,
   providerName,
@@ -291,12 +293,16 @@ export function AcpAuthenticationPanel({
    */
   layout?: 'default' | 'rows' | 'action';
   onlyMethodId?: string;
+  /** The selected catalog method's type; its id remains opaque. */
+  onlyMethodType?: 'oauth' | 'api_key';
   /**
    * Resume the original method click after provider preparation opens this panel.
    * External authorization still uses the existing Open authorization action so
    * the browser receives a user gesture instead of a background popup request.
    */
   autoStart?: boolean;
+  /** Consumes the originating action once its deferred authentication begins. */
+  onAutoStart?: () => void;
   excludedMethodIds?: readonly string[];
   reauthentication?: boolean;
   /**
@@ -996,11 +1002,13 @@ export function AcpAuthenticationPanel({
   );
 
   const actionMethodId = onlyMethodId ?? advertisedMethods[0]?.id;
-  const actionAuthType = actionMethodId?.endsWith(':oauth')
-    ? 'oauth'
-    : actionMethodId?.endsWith(':api_key')
-      ? 'api_key'
-      : undefined;
+  const actionAuthType =
+    onlyMethodType ??
+    (actionMethodId?.endsWith(':oauth')
+      ? 'oauth'
+      : actionMethodId?.endsWith(':api_key')
+        ? 'api_key'
+        : undefined);
   const actionLabel =
     actionAuthType === 'oauth'
       ? t('agents.authentication.signInShort', 'Sign in')
@@ -1144,9 +1152,17 @@ export function AcpAuthenticationPanel({
     )
       return;
     autoStarted.current = true;
+    onAutoStart?.();
     setActionOpen(true);
     void startAuthenticationFromPersistedConfig(actionMethodId);
-  }, [autoStart, authArgs, interactiveProtocolSupported, canSelectAuthMethod, actionMethodId]);
+  }, [
+    autoStart,
+    authArgs,
+    interactiveProtocolSupported,
+    canSelectAuthMethod,
+    actionMethodId,
+    onAutoStart,
+  ]);
 
   if (layout === 'action' && !actionMethodId) return null;
 

@@ -110,8 +110,9 @@ export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
 export const MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION = 1;
 /** v2 adds `complete`: finish a waiting sign-in from a pasted callback URL. */
 export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
-export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 1;
-export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 1;
+/** v2 adds machine-wide authentication discovery before Provider publication. */
+export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
+export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
 /** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
 export const SORBET_PROVIDERS_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
