@@ -2347,5 +2347,67 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => load.finish());
       expect(composer.value).toBe('set from elsewhere');
     });
+
+    it('stops message recall at loadedFrom instead of walking unloaded sentinel slots', async () => {
+      const base = historyView();
+      const loadedFrom = 5;
+      const hydrated = new Set<number>([8]);
+      const probed: number[] = [];
+      const acquired: Array<[number, number]> = [];
+      const pagedView: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        get loadedFrom() {
+          return loadedFrom;
+        },
+        get hasMoreOlder() {
+          return true;
+        },
+        index: (i) => {
+          probed.push(i);
+          if (i < loadedFrom) {
+            return {
+              id: `__unloaded__:${i}`,
+              role: 'user',
+              timestamp: '',
+              itemCount: 0,
+            };
+          }
+          return base.index(i);
+        },
+        isHydrated: (i) => hydrated.has(i),
+        turn: (i) => (hydrated.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => {
+          acquired.push([from, to]);
+          for (let i = from; i < to; i += 1) hydrated.add(i);
+          return { ready: Promise.resolve(), release: () => undefined };
+        },
+      };
+      const composer = await renderRecall(pagedView);
+      composer.focus();
+
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(acquired).toEqual([[loadedFrom, 8]]);
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(probed.every((i) => i >= loadedFrom)).toBe(true);
+      expect(acquired.every(([from]) => from >= loadedFrom)).toBe(true);
+
+      const tailOnlyAssistant: ConversationView = {
+        ...pagedView,
+        get loadedFrom() {
+          return 8;
+        },
+      };
+      probed.length = 0;
+      const emptyComposer = await renderRecall(tailOnlyAssistant);
+      emptyComposer.focus();
+      expect((await press(emptyComposer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(emptyComposer.value).toBe('');
+      expect(probed.every((i) => i >= 8)).toBe(true);
+    });
   });
 });

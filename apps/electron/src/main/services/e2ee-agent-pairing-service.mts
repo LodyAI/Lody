@@ -5,6 +5,7 @@ import {
   LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS,
   LocalE2eeRecoveryFailureSchema
 } from '@lody/shared/e2ee-local-pairing'
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import type { E2eeRefreshOptions } from '@lody/platform'
 import type { CliService } from './cli-service'
 import type { desktopE2eeCloudClient, withDesktopE2eeAccount } from './e2ee-account-runtime'
@@ -44,7 +45,7 @@ export interface DesktopAgentPairingPorts {
   ): void
   refresh(workspaceId: string, options?: E2eeRefreshOptions): Promise<unknown>
   /** Origins a remote machine offer names for this deployment. */
-  remoteMachineEndpoints(): { deploymentUrl: string; ingressUrl: string }
+  remoteMachineEndpoints(): { deploymentUrl: string; ingressUrl: string } | null
 }
 
 /** The local agent's optional ledger handoff: this host's complete verified originals
@@ -173,12 +174,17 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
 
   const beginRemoteMachineEffect = (workspaceId: string, id: number) =>
     Effect.gen(function* () {
+      const rawEndpoints = ports.remoteMachineEndpoints()
+      const deploymentUrl = normalizeHttpsOrigin(rawEndpoints?.deploymentUrl)
+      const ingressUrl = normalizeHttpsOrigin(rawEndpoints?.ingressUrl)
+      if (!deploymentUrl || !ingressUrl) return yield* Effect.fail(publicError('e2ee_unavailable'))
       const state = yield* opened(workspaceId, id, (owner) =>
         Effect.gen(function* () {
           const credential = yield* owner.bootstrap.deviceCredential(workspaceId)
           const offer = yield* owner.host.remoteMachineOffer(workspaceId, {
             accountId: owner.accountId,
-            ...ports.remoteMachineEndpoints()
+            deploymentUrl,
+            ingressUrl
           })
           return { credential, offer, accountId: owner.accountId }
         })

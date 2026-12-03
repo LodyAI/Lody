@@ -1,5 +1,6 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 import { SidebarSearchFixture } from '../support/fixtures/sidebar-search-fixture.js';
 import { SidebarSearchPage } from '../support/pages/sidebar-search-page.js';
 
@@ -21,7 +22,7 @@ Given('用户已在隔离桌面配置侧栏搜索测试 Agent', async function (
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new SidebarSearchFixture(
-    `${this.artifacts.scenarioDir}/sidebar-search-scripted-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'sidebar-search-scripted-acp.ndjson')
   );
   const page = new SidebarSearchPage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

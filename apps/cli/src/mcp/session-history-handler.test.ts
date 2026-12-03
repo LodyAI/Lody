@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { Loro } from 'loro-crdt';
 import { createLoroSessionData, type SessionId, type SessionTurn } from '@lody/shared/session-data';
-import { buildSessionHistoryForReader } from './session-history-handler';
+import { assistantOutputPreview, assistantOutputText } from '@/orchestration/coordinator-model';
+import { buildSessionHistoryForReader, readSessionHistoryTurn } from './session-history-handler';
 
 // The production composition (`pageVisibleTranscript` + the real transcript
 // formatter + `buildSessionHistoryPage`) over a real Loro page reader. Only the
@@ -219,5 +220,286 @@ describe('MCP session_history production composition', () => {
       expect.objectContaining({ text: 'first', truncated: true, originalChars: 17 }),
       expect.objectContaining({ text: 'secon', truncated: true, originalChars: 18 }),
     ]);
+  });
+
+  it('pages a real Roost backend backward and forward with cursor v2, byte-cap trim, and failure notices', async () => {
+    const [
+      { mkdtemp, rm },
+      { tmpdir },
+      { join },
+      { installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('node:fs/promises'),
+      import('node:os'),
+      import('node:path'),
+      import('../session/roost-node-session'),
+      import('../session/session-backend'),
+      import('../lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-mcp-roost-cursor-v2-'));
+    const roostSessionId = 'synthetic-roost-mcp' as SessionId;
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'history.db') });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(roostSessionId), {
+        id: roostSessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const doc = new SessionDocument(repo, roostSessionId, async () => {});
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(roostSessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+      const backend = await createSessionBackend(doc, { historyBackend: 'roost' });
+
+      await backend.appendHistoryTurn({
+        id: 'ru-0',
+        role: 'user',
+        status: 'failed',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'rn-0',
+        role: 'system',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'chat_failed',
+            meta: {
+              reason: 'acp_upstream_api_error',
+              message: "You've hit your 5-hour limit · resets 6am (UTC)",
+            },
+          },
+        ],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-1',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-2',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:03.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.flushLocalWrites();
+
+      const back1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        maxBytes: 128 * 1024,
+      });
+      expect(back1.items.map((item) => item.id)).toEqual(['ra-1', 'ra-2']);
+      expect(typeof back1.nextCursor).toBe('string');
+
+      const back2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        cursor: back1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(back2.items).toEqual([
+        expect.objectContaining({
+          id: 'ru-0',
+          isError: true,
+          errorReason: 'usage_limit',
+        }),
+      ]);
+      expect(back2.nextCursor).toBeUndefined();
+
+      const fwd1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd1.items.map((item) => item.id)).toEqual(['ru-0', 'ra-1']);
+      expect(fwd1.items[0]).toMatchObject({ isError: true, errorReason: 'usage_limit' });
+      expect(typeof fwd1.nextCursor).toBe('string');
+
+      const fwd2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        cursor: fwd1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd2.items.map((item) => item.id)).toEqual(['ra-2']);
+
+      await doc.destroy({ preserveStatus: true });
+    } finally {
+      await repo.destroy();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('MCP session_history by turnId', () => {
+  const agentAuthor = (source: string) => ({
+    v: 1 as const,
+    kind: 'agent' as const,
+    sessionId: source,
+    turnId: 'turn-1',
+    agentConfigId: 'config-1',
+    cliType: 'builtin' as const,
+    agentType: 'claude',
+    name: 'Claude Code',
+    role: { id: 'role-1', revision: 1, name: 'Reviewer', emoji: 'R' },
+    model: { id: 'model-1', name: 'Synthetic Model', source: 'runtime' as const },
+    reasoningEffort: 'high',
+  });
+
+  const reviewTurn = (text: string): SessionTurn => ({
+    id: 'assistant:turn-1',
+    role: 'assistant',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    author: agentAuthor(sessionId),
+    items: [
+      { type: 'text', text: Array.from(text).slice(0, 9_000).join('') },
+      {
+        type: 'tool_call',
+        toolCallId: 'tool-1',
+        title: 'Read file',
+        kind: 'read',
+        status: 'completed',
+      },
+      { type: 'text', text: Array.from(text).slice(9_000).join('') },
+    ],
+    fileDiff: [],
+  });
+
+  it('continues an Operation output preview with exactly the omitted text', async () => {
+    const data = createLoroSessionData({ sessionId, doc: new Loro() });
+    const review = Array.from({ length: 400 }, (_, index) => `P${index} finding 🚀 detail.`).join(
+      '\n'
+    );
+    await data.commands.appendTurn(reviewTurn(review));
+    const read = await data.history.readTurn('assistant:turn-1');
+    if (read.state !== 'ready') throw new Error('turn not readable');
+    const full = Array.from(assistantOutputText(read.turn) ?? '');
+    const preview = assistantOutputPreview(read.turn, { sessionId, turnId: 'assistant:turn-1' });
+    if (!preview?.omitted || !preview.continue) throw new Error('expected a truncated preview');
+    expect(Object.keys(preview)).toEqual([
+      'truncated',
+      'totalChars',
+      'omitted',
+      'continue',
+      'text',
+    ]);
+    expect(preview).toMatchObject({
+      totalChars: full.length,
+      continue: { sessionId, turnId: 'assistant:turn-1', offset: preview.omitted.from },
+    });
+
+    const missing = preview.omitted.to - preview.omitted.from;
+    const chunks: string[] = [];
+    let offset: number | undefined = preview.continue.offset;
+    while (offset !== undefined && offset < preview.omitted.to) {
+      const reply = await readSessionHistoryTurn({
+        sessionId,
+        history: data.history,
+        turnId: preview.continue.turnId,
+        offset,
+        maxChars: Math.min(4_000, preview.omitted.to - offset),
+        maxBytes: 128 * 1024,
+      });
+      expect(reply.item).toMatchObject({ totalChars: full.length, offset });
+      chunks.push(reply.item.text as string);
+      offset = reply.item.nextOffset as number | undefined;
+    }
+    const restored = chunks.join('');
+    expect(Array.from(restored)).toHaveLength(missing);
+    const [head, tail] = preview.text.split('\n…\n');
+    expect(`${head}${restored}${tail}`).toBe(full.join(''));
+  });
+
+  it('bounds one entry by bytes, compacts its author and rejects unknown ids', async () => {
+    const data = createLoroSessionData({ sessionId, doc: new Loro() });
+    await data.commands.appendTurn(reviewTurn('🚀'.repeat(60_000)));
+    await data.commands.appendTurn({
+      id: 'user-2',
+      role: 'user',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      author: agentAuthor('source-session'),
+      items: [{ type: 'text', text: 'follow up' }],
+      fileDiff: [],
+    });
+    const wide = await readSessionHistoryTurn({
+      sessionId,
+      history: data.history,
+      turnId: 'assistant:turn-1',
+      maxChars: 60_000,
+      maxBytes: 128 * 1024,
+    });
+    expect(Buffer.byteLength(JSON.stringify(wide), 'utf8')).toBeLessThanOrEqual(128 * 1024);
+    expect(wide.item).toMatchObject({ offset: 0, totalChars: 60_002 });
+    expect(wide.item.nextOffset).toBe(Array.from(wide.item.text as string).length);
+    expect(wide.item.author).toEqual({
+      kind: 'agent',
+      name: 'Claude Code',
+      role: 'Reviewer',
+      model: 'Synthetic Model',
+    });
+    const relayed = await readSessionHistoryTurn({
+      sessionId,
+      history: data.history,
+      turnId: 'user-2',
+      maxBytes: 128 * 1024,
+    });
+    expect(relayed.item).toMatchObject({
+      text: 'follow up',
+      totalChars: 9,
+      author: { kind: 'agent', sessionId: 'source-session', turnId: 'turn-1' },
+    });
+    expect(relayed.item).not.toHaveProperty('nextOffset');
+    const verbose = await readSessionHistoryTurn({
+      sessionId,
+      history: data.history,
+      turnId: 'user-2',
+      maxBytes: 128 * 1024,
+      verbose: true,
+    });
+    expect(verbose.item.author).toEqual(agentAuthor('source-session'));
+    const page = await buildSessionHistoryForReader({
+      sessionId,
+      history: data.history,
+      limit: 1,
+      maxBytes: 128 * 1024,
+    });
+    expect(page.items[0]?.author).toEqual({
+      kind: 'agent',
+      name: 'Claude Code',
+      role: 'Reviewer',
+      model: 'Synthetic Model',
+      sessionId: 'source-session',
+      turnId: 'turn-1',
+    });
+    await expect(
+      readSessionHistoryTurn({
+        sessionId,
+        history: data.history,
+        turnId: 'assistant:missing',
+        maxBytes: 128 * 1024,
+      })
+    ).rejects.toMatchObject({ code: 'TURN_NOT_FOUND', retryable: false });
   });
 });

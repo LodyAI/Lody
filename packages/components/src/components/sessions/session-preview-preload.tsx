@@ -45,6 +45,9 @@ export function SessionPreviewPreload({
       !enabled ||
       session.isArchived ||
       !runtime ||
+      (runtime.contentMode === 'e2ee' &&
+        runtime.protectedCodeCollabRole &&
+        runtime.protectedCodeCollabRole.get() !== 'write') ||
       !user?.id ||
       !candidateUrl ||
       !endpointId ||

@@ -2,13 +2,22 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { toShared } from '@/platform/process-options';
-import { isMissingEmail } from '@lody/shared';
+import {
+  buildGitHubNoreplyEmail,
+  DEFAULT_AI_GIT_AUTHOR_EMAIL,
+  DEFAULT_AI_GIT_AUTHOR_NAME,
+  DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE,
+  isMissingEmail,
+  isUsableCommitEmail,
+  resolveConfiguredLodyGitIdentity,
+  type GitIdentityAccountProfile,
+  type MemberGitIdentityPreference,
+  type ResolvedLodyGitIdentityKind,
+} from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-
 import { runCommandTextSyncLegacy } from '@lody/shared/node/process';
 
-export const DEFAULT_AI_GIT_AUTHOR_NAME = 'LodyAI';
-export const DEFAULT_AI_GIT_AUTHOR_EMAIL = 'agent@lody.ai';
+export { buildGitHubNoreplyEmail, DEFAULT_AI_GIT_AUTHOR_EMAIL, DEFAULT_AI_GIT_AUTHOR_NAME };
 
 export type GitIdentity = {
   name: string;
@@ -31,67 +40,54 @@ export type MachineGitIdentity = {
   untrustedRepositoryIdentity: boolean;
   /**
    * The effective name or email comes from repository/worktree config the owner set (not a
-   * Lody-managed shared clone). It is the most specific choice and wins over "Act as you".
+   * Lody-managed shared clone).
    */
   repositoryIdentity: boolean;
   /** Process env and user-level config only, read lazily when the effective value is untrusted. */
   userLevel: () => PartialGitIdentity;
 };
 
+export type GitIdentityPreferenceInput = Pick<
+  MemberGitIdentityPreference,
+  'mode' | 'overrideMyMachine' | 'customName' | 'customEmail'
+>;
+
 export type GitIdentityResolutionOptions = {
   /** Only machine-owner turns may use the machine's Git identity. */
   preferMachineIdentity: boolean;
-  /**
-   * The requester approved committing as themselves ("Act as you" for GitHub).
-   * Their Lody identity then wins over local Git configuration.
-   */
-  personalIdentityEnabled?: boolean;
+  /** Requester's workspace Git commit identity preference (defaults to auto, no override). */
+  preference?: GitIdentityPreferenceInput;
   /** Session workdir whose effective Git configuration the owner keeps. */
   workdir?: string;
   /** Injected machine identity; the default probes Git in `workdir`. */
   machine?: MachineGitIdentity;
 };
 
+export type GitIdentityResolutionSource =
+  | 'repository_config'
+  | 'host_config'
+  | 'lody_account'
+  | 'github_noreply'
+  | 'custom'
+  | 'neutral_fallback';
+
 /**
  * `inject: true` exports the identity as `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, which beats
  * every Git config scope. `inject: false` leaves resolution to Git, so repository,
  * conditional and user-level config keep working; `name`/`email` are then informational.
  */
-export type SessionGitIdentity = GitIdentity & { inject: boolean };
+export type SessionGitIdentity = GitIdentity & {
+  inject: boolean;
+  source: GitIdentityResolutionSource;
+};
 
 const trimNonEmpty = (value?: string | null): string | undefined => {
   const trimmed = value?.trim();
   return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
 };
 
-const isUsableEmail = (email?: string | null): email is string => {
-  const trimmed = trimNonEmpty(email);
-  return trimmed !== undefined && !isMissingEmail(trimmed);
-};
-
-/**
- * Build the canonical GitHub no-reply commit email for an account.
- *
- * GitHub attributes commits authored with `<id>+<login>@users.noreply.github.com`
- * to that account, so this is the only usable commit identity for a user whose
- * stored account email is a missing-email placeholder (GitHub sign-up without a
- * public email). Both parts are required: the id-only form is not an attribution
- * address.
- */
-export const buildGitHubNoreplyEmail = (
-  githubAccountId?: string | null,
-  githubLogin?: string | null
-): string | undefined => {
-  const accountId = trimNonEmpty(githubAccountId);
-  const login = trimNonEmpty(githubLogin);
-  if (!accountId || !login || !/^\d+$/.test(accountId)) {
-    return undefined;
-  }
-  return `${accountId}+${login}@users.noreply.github.com`;
-};
-
 const normalizeName = (name: string | undefined, email: string): string => {
-  if (name !== undefined && !isMissingEmail(name)) {
+  if (name !== undefined && isUsableCommitEmail(email) && !isMissingEmail(name)) {
     return name;
   }
   return email;
@@ -253,11 +249,15 @@ export const probeMachineGitIdentity = (workdir: string): MachineGitIdentity => 
     (name !== undefined && REPOSITORY_SCOPES.has(name.scope)) ||
     (email !== undefined && REPOSITORY_SCOPES.has(email.scope));
   const untrusted = repositoryScoped && isLodyManagedSharedClone(workdir);
+  let cachedUserLevel: PartialGitIdentity | undefined;
   return {
     effective: { name: env.name ?? name?.value, email: env.email ?? email?.value },
     untrustedRepositoryIdentity: untrusted,
     repositoryIdentity: repositoryScoped && !untrusted,
-    userLevel: () => readHostDefaultGitIdentity(workdir),
+    userLevel: () => {
+      cachedUserLevel ??= readHostDefaultGitIdentity(workdir);
+      return cachedUserLevel;
+    },
   };
 };
 
@@ -265,11 +265,12 @@ const NEUTRAL_IDENTITY: SessionGitIdentity = {
   name: DEFAULT_AI_GIT_AUTHOR_NAME,
   email: DEFAULT_AI_GIT_AUTHOR_EMAIL,
   inject: true,
+  source: 'neutral_fallback',
 };
 
 const usableIdentity = (identity: PartialGitIdentity): GitIdentity | undefined => {
   const email = trimNonEmpty(identity.email);
-  if (!isUsableEmail(email)) return undefined;
+  if (!isUsableCommitEmail(email)) return undefined;
   return { name: normalizeName(trimNonEmpty(identity.name), email), email };
 };
 
@@ -280,44 +281,97 @@ const resolveMachineIdentity = (machine: MachineGitIdentity): SessionGitIdentity
     // Without a configured name Git would guess one from the OS account; keep the
     // previous email-as-name rule instead, which needs the environment.
     const nameConfigured = trimNonEmpty(machine.effective.name) === effective.name;
-    return { ...effective, inject: !nameConfigured };
+    return {
+      ...effective,
+      inject: !nameConfigured,
+      source: machine.repositoryIdentity ? 'repository_config' : 'host_config',
+    };
   }
   const userLevel = usableIdentity(machine.userLevel());
-  return userLevel ? { ...userLevel, inject: true } : undefined;
+  return userLevel ? { ...userLevel, inject: true, source: 'host_config' } : undefined;
+};
+
+const mapConfiguredSource = (kind: ResolvedLodyGitIdentityKind): GitIdentityResolutionSource =>
+  kind === 'account' ? 'lody_account' : kind;
+
+const probeMachineForWorkdir = (workdir?: string): MachineGitIdentity => {
+  if (workdir !== undefined) {
+    return probeMachineGitIdentity(workdir);
+  }
+  const hostDefault = readHostDefaultGitIdentity();
+  return {
+    effective: hostDefault,
+    untrustedRepositoryIdentity: false,
+    repositoryIdentity: false,
+    userLevel: () => hostDefault,
+  };
+};
+
+export const inspectMachineGitIdentity = (
+  workdir?: string
+): { machine: MachineGitIdentity; usable: boolean } => {
+  const machine = probeMachineForWorkdir(workdir);
+  return {
+    machine,
+    usable: resolveMachineIdentity(machine) !== undefined,
+  };
 };
 
 /**
- * Commit identity precedence:
- * 1. for the machine owner, an identity configured in the workdir's own repository;
- * 2. the requester's own identity, only when they approved it ("Act as you");
- * 3. for the machine owner, whatever else Git resolves in the workdir (left to Git itself);
- * 4. the neutral LodyAI identity.
- * A non-owner never reaches the machine's identity, and an unapproved requester's account
- * email never enters a commit.
+ * Commit identity resolution:
+ *
+ * - On the requester's own machine (`preferMachineIdentity = true`):
+ *   - `overrideMyMachine = true`: always export the configured Lody identity (beats both
+ *     host and repository config); fall back to machine config -> LodyAI only if unavailable.
+ *   - `overrideMyMachine = false` (default): prefer native machine/repository Git config
+ *     (ignoring untrusted Lody shared-clone repo config); if unconfigured, fall back to
+ *     the configured Lody identity -> LodyAI.
+ * - On another member's or shared machine (`preferMachineIdentity = false`):
+ *   - Never read or inherit machine Git config.
+ *   - Always export the requester's configured Lody identity, or fall back to LodyAI.
  */
 export const resolveSessionGitIdentity = (
-  requested: PartialGitIdentity,
+  requested: GitIdentityAccountProfile,
   options: GitIdentityResolutionOptions
 ): SessionGitIdentity => {
-  const machine = options.preferMachineIdentity
-    ? (options.machine ??
-      (options.workdir !== undefined
-        ? probeMachineGitIdentity(options.workdir)
-        : {
-            effective: readHostDefaultGitIdentity(),
-            untrustedRepositoryIdentity: false,
-            repositoryIdentity: false,
-            userLevel: () => readHostDefaultGitIdentity(),
-          }))
-    : undefined;
-  const machineIdentity = machine ? resolveMachineIdentity(machine) : undefined;
-  if (machine?.repositoryIdentity && machineIdentity) return machineIdentity;
+  const preference = options.preference ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
+  const configured = resolveConfiguredLodyGitIdentity(preference, requested);
 
-  // Missing-email addresses are auth placeholders, not commit identities.
-  const requestedIdentity = usableIdentity(requested);
-  if (options.personalIdentityEnabled && requestedIdentity) {
-    return { ...requestedIdentity, inject: true };
+  if (!options.preferMachineIdentity) {
+    if (configured) {
+      return {
+        name: configured.name,
+        email: configured.email,
+        inject: true,
+        source: mapConfiguredSource(configured.kind),
+      };
+    }
+    return NEUTRAL_IDENTITY;
   }
 
-  return machineIdentity ?? NEUTRAL_IDENTITY;
+  if (preference.overrideMyMachine && configured) {
+    return {
+      name: configured.name,
+      email: configured.email,
+      inject: true,
+      source: mapConfiguredSource(configured.kind),
+    };
+  }
+
+  const machine = options.machine ?? probeMachineForWorkdir(options.workdir);
+  const machineIdentity = resolveMachineIdentity(machine);
+  if (machineIdentity) {
+    return machineIdentity;
+  }
+
+  if (configured) {
+    return {
+      name: configured.name,
+      email: configured.email,
+      inject: true,
+      source: mapConfiguredSource(configured.kind),
+    };
+  }
+
+  return NEUTRAL_IDENTITY;
 };

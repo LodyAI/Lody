@@ -20,7 +20,6 @@ import {
   loadWorkspaceDataSetting,
   preloadSettingsPanel,
 } from './settings-code';
-import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import {
   lazy,
@@ -318,12 +317,7 @@ function SettingsModalBody() {
   const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
   const resolvedTheme = useResolvedTheme();
-  const shortcutsAllowed = useWorkspaceFeature('shortcuts');
-  const sharingAllowed = useWorkspaceFeature('sharing');
-  const platformTabs = useVisibleSettingsTabs().filter(
-    (tab) =>
-      (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) && (tab.id !== 'shares' || sharingAllowed)
-  );
+  const platformTabs = useVisibleSettingsTabs();
   const visibleTabs = isNativeAppShell()
     ? platformTabs.filter((tab) => tab.id !== 'billing')
     : platformTabs;
@@ -653,7 +647,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
     case 'workspace':
       return <WorkspaceSettings />;
     case 'people':
-      return <AccountSettingsComponent surface="workspace" />;
+      return <WorkspaceSettings />;
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':

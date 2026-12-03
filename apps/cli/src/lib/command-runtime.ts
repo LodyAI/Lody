@@ -1,6 +1,7 @@
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
   LORO_STREAMS_BUCKET_ID,
@@ -25,6 +26,7 @@ import {
   isSessionDocRoomId,
   isTimeSynced,
   syncTime,
+  type LocalMachineRpcRequest,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
   type LodyError,
@@ -40,6 +42,7 @@ import {
   makeLocalControlClientAuto,
   makeLocalProbeClientAuto,
   type LocalControlClientAutoOptions,
+  type LocalIpcRequestOptions,
   type LocalProbeClientAutoOptions,
 } from '@lody/shared/node/local-ipc';
 import { AuthClient } from '@/lib/auth';
@@ -185,6 +188,23 @@ export function classifyLocalDaemonIpcError(
     retryable,
     cause: error,
   });
+}
+
+/**
+ * One Machine RPC to this machine's own daemon, returning its unparsed result.
+ * An unreachable or busy daemon throws {@link LocalDaemonAvailabilityError};
+ * a refusal by the method throws its error code as the message.
+ */
+export async function localMachineRpc(
+  request: LocalMachineRpcRequest,
+  options?: LocalIpcRequestOptions
+): Promise<unknown> {
+  const outcome = await Effect.runPromise(
+    Effect.result(makeLocalControlClientAuto().machineRpc(request, options))
+  );
+  if (outcome._tag === 'Failure') throw classifyLocalDaemonIpcError(outcome.failure);
+  if (!outcome.success.ok) throw new Error(outcome.success.error);
+  return outcome.success.result;
 }
 
 type LocalIpcDiscoveryOptions = Pick<
@@ -415,24 +435,17 @@ export async function withMachineRpcClient<T>(
           process.env.LODY_LORO_RPC_CONNECT_TIMEOUT_MS ?? '',
           10
         );
-        const wsAuthCallback = webSocketEnabled
-          ? streamsTokenProvider.createAuthCallback()
-          : undefined;
+        const authCallback = streamsTokenProvider.createAuthCallback();
         return createLoroStreamsJsonStreamClient({
           bucketId: LORO_STREAMS_BUCKET_ID,
           getToken: () => streamsTokenProvider.getToken(),
+          auth: authCallback,
           getBaseUrl: () => streamsTokenProvider.getGatewayBaseUrl() ?? baseUrl,
           ...loroStreamsWebSocketOptions(
             webSocketEnabled,
             baseUrl,
             args.workspaceId,
-            wsAuthCallback
-              ? async ({ reason, previousToken }) =>
-                  await wsAuthCallback({
-                    reason: reason === 'reauth' ? 'unauthorized' : 'request',
-                    previousToken,
-                  })
-              : undefined
+            webSocketEnabled ? createLoroStreamsWebSocketAuth(authCallback) : undefined
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),
@@ -932,10 +945,16 @@ export async function syncWorkspaceMetaForRead(
 export async function syncDocForRead(
   manager: Pick<LoroDocumentManager, 'syncDocOrThrow'>,
   docId: string,
-  reason: string
+  reason: string,
+  options: { retainLoadedDocs?: boolean } = {}
 ): Promise<void> {
   try {
-    await manager.syncDocOrThrow(docId, { reason });
+    await manager.syncDocOrThrow(docId, {
+      reason,
+      ...(options.retainLoadedDocs !== undefined
+        ? { retainLoadedDocs: options.retainLoadedDocs }
+        : {}),
+    });
   } catch (error) {
     throw buildOfflineHint(error);
   }

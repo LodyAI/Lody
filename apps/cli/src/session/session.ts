@@ -144,7 +144,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
   private agentProcess: SessionProcessHandle | null = null;
   private termination: SessionTermination | null = null;
   private readonly sandbox: SessionSandbox;
-  private personalIdentityEnabled = false;
   private gitIdentity: { id: string; name: string; email: string };
   public agentClient: AgentClient | null = null;
   public acpSessionId: ACPSessionId | null = null;
@@ -431,29 +430,29 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     userId: string | undefined,
     options: {
       preferMachineIdentity: boolean;
-      personalIdentityEnabled?: boolean;
-      /** Approved account identity for an owner turn, whose dispatch profile is a placeholder. */
-      personalIdentity?: { name: string; email: string };
+      preference?: import('@lody/shared').MemberGitIdentityPreference;
+      accountProfile?: import('@lody/shared').GitIdentityAccountProfile;
+      machine?: import('./git-identity').MachineGitIdentity;
     }
   ): void {
     const configEnv = this.config.env ?? {};
-    if (options.personalIdentityEnabled !== undefined) {
-      this.personalIdentityEnabled = options.personalIdentityEnabled;
-    }
-    const requested = options.personalIdentity ?? { name: userName, email: userEmail };
+    const requested = options.accountProfile ?? { name: userName, email: userEmail };
     let workdir: string | undefined;
-    try {
-      workdir = this.getWorkdir();
-    } catch {
-      workdir = undefined;
+    if (!options.machine) {
+      try {
+        workdir = this.getWorkdir();
+      } catch {
+        workdir = undefined;
+      }
     }
     // Only an explicit decision is exported: GIT_AUTHOR_*/GIT_COMMITTER_* beat every Git
-    // config scope. An owner's own Git setup is left to Git. The env is per agent process,
-    // so a shared machine never mixes requesters.
+    // config scope. An owner's own Git setup is left to Git unless they opt into overriding
+    // it. The env is per agent process, so a shared machine never mixes requesters.
     const identity = resolveSessionGitIdentity(requested, {
       preferMachineIdentity: options.preferMachineIdentity,
-      personalIdentityEnabled: options.personalIdentityEnabled ?? this.personalIdentityEnabled,
+      preference: options.preference,
       workdir,
+      machine: options.machine,
     });
     for (const [key, value] of [
       ['GIT_AUTHOR_NAME', identity.name],
@@ -467,11 +466,11 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     this.config.env = configEnv;
     this.gitIdentity = {
       id: userId ?? this.gitIdentity.id,
-      name: requested.name,
-      email: requested.email,
+      name: requested.name?.trim() || identity.name,
+      email: requested.email?.trim() || identity.email,
     };
     this.logger.debug(
-      `[${this.sessionId}] Git identity updated: ${identity.name} <${identity.email}> (${identity.inject ? 'exported' : 'native Git config'})`
+      `[${this.sessionId}] Git identity updated: ${identity.name} <${identity.email}> (source=${identity.source}, ${identity.inject ? 'exported' : 'native Git config'})`
     );
   }
 

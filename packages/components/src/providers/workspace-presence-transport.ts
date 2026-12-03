@@ -72,6 +72,7 @@ export type WorkspacePresenceTransportOptions = EphemeralRoomBaseOptions & {
 export type WorkspacePresenceTransportStartOptions = {
   baseUrl: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   auth: PresenceAuthCallback;
   shardHostSuffix?: string;
 };

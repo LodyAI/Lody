@@ -41,19 +41,38 @@ and lifecycle decisions behind them; it does not introduce additional requiremen
 
 ## Command help
 
-`lody_help({command: "lody_session_create"})` returns that command's complete
-description and input JSON Schema. `lody_help({})` lists command names and summaries.
-Help serves only bundled registrations; a command argument never selects files,
-URLs, machine state or another conversation. It executes no target command and
-changes no permissions.
+`lody_help` serves bundled registrations in three forms
+([decision](../../../../.agents/notes/implemented/feature/2026-12-01-mcp-help-on-demand.md)):
 
-[Tool help registration](tool-help.ts) preserves the original validators and
-callbacks. Tool discovery publishes only the purpose summary and a slim input
-schema: every type, enum, bound and required list, plus the short phrase on each
-top-level argument. Prose on nested fields (batch items, work contexts, unions),
-`$schema`, and generated patterns already named by a `format` are left to help, which
-returns the full description and complete schema kept once per registration.
-Validation always uses the original schema.
+- `lody_help({command})` is the default: the command's semantic description, the
+  nested field notes the catalog omits (`fields`, keyed by path such as
+  `workContext<github>.branch`), and the names of its `sections`. An action tool lists
+  every action with a one-line field summary instead.
+- `detail: "full"` adds a TypeScript-like `signature`: one line per field with its
+  bounds and description, and schemas titled with Zod `meta({ title })` written once as
+  named types. `action` narrows either form to one action.
+- `section: "batch"` or `"legacy"` returns that section's guidance and the signature of
+  the fields marked with it. Neither the default form nor the full signature includes
+  legacy fields.
+
+`lody_help({})` lists command names and summaries. A command argument never selects
+files, URLs, machine state or another conversation; help executes no target command
+and changes no permissions.
+
+Zod stays the only source. [Tool help registration](tool-help.ts) preserves the
+original validators and callbacks, and [tool-signature.ts](tool-signature.ts) renders
+help from Zod's JSON output. Tool discovery publishes only the purpose summary and a
+slim input schema: every type, enum, bound and required list, plus the short phrase on
+each top-level argument. Prose on nested fields, `$schema`, `title` and generated
+patterns already named by a `format` are left to help. A field marked with
+`HELP_SECTION_KEY: "legacy"` is not published at all, and one marked with
+`CATALOG_COLLAPSE_KEY` publishes only its type, bound and phrase. Discovery also
+normalizes non-nullable multi-type `type` arrays into `anyOf` and drops boolean `const`
+keywords for stricter MCP-to-model FunctionDeclaration converters. Validation always
+uses the original schema, so unpublished legacy fields and collapsed batch items keep
+their complete checks. A coverage test requires every field description to stay
+reachable from the catalog, default help or a section.
+
 Each registration supplies an explicit purpose summary, independent of its display
 title. Agents see these summaries in the tool list before reading help, and
 `lody_help({})` uses the same summaries. The short purpose distinguishes commands
@@ -62,18 +81,18 @@ results, and cancelling a current turn versus cancelling an Operation.
 The same path covers Session/catalog, Schedule, automation, preview and upload
 tools. Skills keep their existing resource-loading path.
 
-Server instructions and the Lody prompt require reading successful command-specific
-help before execution; tool descriptions no longer repeat the rule, which cost about
-4 KB across the catalog (see [catalog size](#catalog-size)). The index alone does not satisfy this rule,
-and the agent must not run help and the command in parallel. Already-read full help
-may be reused while it remains in context; after compaction or loss, read it again.
-This is an agent instruction,
-not a persisted read-receipt or execution gate: stateless HTTP requests do not
-share read state, and help does not block an otherwise valid operation. Tests verify
-the MCP documentation/validation boundary; they do not prove model adherence.
+The help rule is one owner-approved sentence, `LODY_HELP_INSTRUCTIONS`: read help before
+first using a command in `LODY_HELP_FIRST_COMMANDS` (create, chat, automation) in a
+conversation, and read other commands' help on demand. It appears in the server
+instructions and in the reminder that only the first prompt of an ACP session carries;
+tool descriptions do not repeat it. This is an agent instruction, not a persisted
+read-receipt or execution gate: help does not block an otherwise valid operation.
+Tests verify the documentation/validation boundary; they do not prove model adherence.
 
 Invalid command arguments retain their original validation issues and include
-the exact `lody_help({command: "..."})` call to read before correction or retry.
+the exact `lody_help({command: "..."})` call to read before correction or retry; for a
+known action the call also names the action, and the issues end with that action's
+one-line field summary.
 The SDK input adapter keeps the original JSON Schema and validator; the daemon
 registration applies the same reminder to direct-call validation failures.
 Explicit error results also retain their content and structured error/retry
@@ -99,10 +118,15 @@ low-frequency families are action tools
   switch to batch mode when `items` or `defaults` is present; that mode validates with
   the former batch schema, so single-only fields (attachments, quotes, resume, legacy
   wait, top-level target fields) are rejected there and per-item results and error codes
-  are unchanged.
-- An action tool publishes only `action` and an open `arguments` object. Each action's
-  real schema validates `arguments` (issues keep their `arguments.*` path and the help
-  reminder), and `lody_help({command})` returns every action's description and schema,
+  are unchanged. Both modes accept at most 20 items in the schema itself. Batch creates
+  are rare, so `lody_session_create` collapses `items`/`defaults` in the catalog to a
+  type and a phrase; batch chat keeps its small item schema.
+- An action tool publishes only `action` and an open `arguments` object. The `action`
+  phrase lists every action, with field names for the frequent ones
+  (`session_manage.archive`, `catalog.machines`, `operation.get`, chosen from pre-merge call
+  counts). Each action's real schema validates `arguments` (issues keep their
+  `arguments.*` path, the action's field summary and the help reminder), and
+  `lody_help({command})` returns every action's description and field summary,
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
   (rename, archive, share, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
@@ -123,7 +147,8 @@ low-frequency families are action tools
 Persisted Operation kinds (`session_create_many`, `session_chat_many`) are internal and
 did not change. Measured with an in-memory client against `buildLodyMcpServer()` on
 Linux: 40 tools and 51,355 bytes on 0f24fb82c; 30 tools and 35,596 bytes after the merges
-(#3022 as merged); 21 tools and 27,769 bytes with action tools. Dynamic tool lists (`tools/list_changed`) and
+(#3022 as merged); 21 tools and 27,769 bytes with action tools; 25,332 bytes after the
+help-on-demand change, from 28,379 on its base. Dynamic tool lists (`tools/list_changed`) and
 a search/execute meta-tool were rejected: some clients ignore list changes, a changing list
 breaks prompt caches, and one execute tool loses per-tool permissions and read-only
 annotations. `lody-mcp-server.test.ts` guards the exact published names and the read-only set.
@@ -132,7 +157,8 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/automations.ts). `skills/list` and `skills/get` return
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+`skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
 the extension through `server/discover`.
@@ -143,6 +169,8 @@ the extension through `server/discover`.
 | Manifest construction          | [Bundle construction](skills/catalog.ts)              | Parses SKILL.md frontmatter and hashes the exact resource bytes                   |
 | Automation workflow            | [Automations skill](skills/lody-automations/SKILL.md) | Routes conditions, settings and inspection to focused references                  |
 | Exact API parameters           | [Automation bundle](skills/automations.ts)            | Generates JSON Schema resources from the executing shared schemas                 |
+| Generative UI                  | [GenUI bundle](skills/genui.ts)                       | Bundles interactive `genui` authoring guide and control references                |
+| Lody user guide                | [Lody bundle](skills/lody.ts)                         | Mirrors `skills/skills/lody/` via `pnpm --filter lody run sync:lody-skill`        |
 
 The MCP host discovers entries through `skills/list`, exposes names and descriptions
 in its native skill catalog, and uses its skill-loading path to verify and activate
@@ -518,6 +546,28 @@ mention-compatible and at most 60 characters after trimming; descriptions allow 
 140 Unicode code points; instructions allow up to 32,768 characters before trimming.
 Machine/config IDs must be nonempty and at most 128 characters after trimming.
 Unsupported fields are rejected.
+
+## Entity selector resolution
+
+`entity-selector.ts` resolves Session, Agent Role, Machine, Agent configuration, Local Project, and workspace MCP server selectors to canonical IDs at the MCP Session, `lody_catalog`, and CLI `session` boundary before Operation fingerprints or CRDT writes are persisted ([decision](../../../../.agents/notes/implemented/feature/2026-11-29-mcp-entity-selector-resolution.md)):
+
+- Exact canonical IDs and `lody://session/<id>` links (including full `[@Title](lody://session/...)` Markdown mentions) resolve first.
+- Sanitized `MessageTextSpan` records in the driving Turn (`sourceTurnId`) and up to 25 recent user turns in the calling Session resolve `@slug` and chip labels next, disambiguating same-titled Sessions and binding both `roleId` and `machineId` from multi-machine Role mention chips.
+- Unique `@slug`, target `alias`, or case-insensitive `name` values and unique short ID prefixes (4–35 characters) resolve against the authorized catalog; cold-replica misses in `lody_session_create` fall through to `validateSessionCreateOptions` so unconfirmed caches still return retryable `SYNC_UNAVAILABLE`.
+- Ambiguous or unknown selectors fail closed inside the strict `LodyErrorSchema` message with `Did you mean` JSON candidates (`shortId`, `name`/`title`, `slug`) ranked by prefix/substring match and bounded Damerau-Levenshtein distance over `canReadAgentRole` and authorized Sessions/Machines only.
+- An omitted agent config with several fitting configs on the target machine fails with `AGENT_CONFIG_AMBIGUOUS` (`INVALID_ITEM` in batch items), never a guess. The message names `agentConfigId` and the five candidates most recently run on that machine (a Session there whose agent replied), each with id, name, description, brand, model and last run time, and points the rest to `lody_catalog` `agent_configs`. Same-named configs such as several `Claude Code` accounts are told apart this way. The CLI keeps its `--agent-config` wording ([decision](../../../../.agents/notes/implemented/feature/2026-12-01-mcp-create-and-catalog-readability.md)).
+
+## Create titles and machine listings
+
+`lody_session_create` accepts `title` in single mode and in batch items. It is part of
+the frozen canonical command, so retries and daemon recovery create the same name, and it
+is written as `titleSource: 'user'`, like a rename, so generated titles never replace it.
+`label` stays a batch result label; a single create that passes it gets a validation issue
+naming `title`. `lody_catalog` `machines` omits `protocolCapabilities` unless `verbose`
+(the CLI `lody discovery machines` passes it) and leaves out quota windows whose reset has
+passed. Each rate-limit key keeps only its latest snapshot, but rows from versions before
+per-config keys and configs unused since are never overwritten; deleting those rows is
+deferred until desktop and mobile quota readers are checked.
 
 ## Session management authority
 

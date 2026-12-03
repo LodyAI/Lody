@@ -141,6 +141,19 @@ export type RecoveryReplacementPort = {
   readonly finish: (input: {
     readonly compromised: boolean;
   }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
+  /** One-step whole-vault replacement with a new file, passkey, or password. */
+  readonly replace: (input: {
+    readonly method: RecoveryUnlockMethod;
+    readonly compromised: boolean;
+    readonly password?: string;
+    readonly label?: string;
+  }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
+  /** Continue an unfinished replacement by unlocking the replacing vault. */
+  readonly continue: (input: {
+    readonly method?: RecoveryUnlockMethod;
+    readonly compromised: boolean;
+    readonly options?: RecoveryUnlockOptions;
+  }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
   /** Give up an unfinished replacement. */
   readonly abandon: () => Promise<RecoveryReplacementResult>;
 };
@@ -204,6 +217,8 @@ export type RecoveryPlan = {
   readonly replacing: boolean;
   /** Known active unlock methods on the current account vault, when available. */
   readonly methods?: RecoveryMethodsSummary;
+  /** Known unlock methods on the in-progress replacement vault, when replacing. */
+  readonly replacingMethods?: RecoveryMethodsSummary;
   /** Workspaces this host can set up or holds recovery for, with their status. */
   readonly covered: readonly {
     readonly id: string;

@@ -80,14 +80,24 @@ export const LodyOperationOutputAttachmentSchema = z
 
 export type LodyOperationOutputAttachment = z.infer<typeof LodyOperationOutputAttachmentSchema>;
 
+const CharacterOffsetSchema = z.number().int().nonnegative();
 const OperationOutputPreviewSchema = z
   .object({
+    truncated: z.literal(true).optional(),
+    totalChars: CharacterOffsetSchema.optional(),
+    omitted: z
+      .object({ from: CharacterOffsetSchema, to: CharacterOffsetSchema })
+      .strict()
+      .optional(),
+    continue: z
+      .object({ sessionId: z.string(), turnId: z.string(), offset: CharacterOffsetSchema })
+      .strict()
+      .optional(),
     text: z.string(),
     attachments: z
       .array(LodyOperationOutputAttachmentSchema)
       .max(LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS)
       .optional(),
-    truncated: z.literal(true).optional(),
     omittedBytes: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -162,10 +172,7 @@ export type LodyOperationKind =
   | 'session_chat'
   | 'session_chat_many';
 
-export type OperationProgressKind = Extract<
-  LodyOperationKind,
-  'session_create' | 'session_create_many'
->;
+export type OperationProgressKind = LodyOperationKind;
 
 export type OperationProgressStatus = 'created' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -196,10 +203,19 @@ export type LodyOperationItemTarget = {
   userTurnId: string;
 };
 
+/**
+ * Keys are written in this order so a reader that keeps only the start of the JSON still
+ * sees the omitted range and the `lody_session_history` read that returns it. Offsets
+ * count Unicode code points. Previews stored before this shape carry only `truncated`
+ * and `omittedBytes`.
+ */
 export type LodyOperationOutputPreview = {
+  truncated?: true;
+  totalChars?: number;
+  omitted?: { from: number; to: number };
+  continue?: { sessionId: string; turnId: string; offset: number };
   text: string;
   attachments?: LodyOperationOutputAttachment[];
-  truncated?: true;
   omittedBytes?: number;
 };
 

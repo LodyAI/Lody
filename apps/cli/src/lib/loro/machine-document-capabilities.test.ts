@@ -149,7 +149,7 @@ describe('MachineDocument ACP capabilities', () => {
     { cliType: 'builtin' as const, agentType: 'antigravity' },
     { cliType: 'registry' as const, agentType: 'antigravity-acp' },
   ])(
-    'clears stale $cliType Antigravity quota rows and hides previously cached capability/rate limits',
+    'keeps all Antigravity quota windows visible after $cliType session snapshots',
     async (agent) => {
       const flock = new FakeMachineFlock();
       const document = new MachineDocument(
@@ -161,63 +161,69 @@ describe('MachineDocument ACP capabilities', () => {
         'machine-1' as MachineId
       );
       const configId = 'quota-provider' as AgentConfigId;
-      const staleKey = machineFlockKeys.rateLimit(configId, agent.agentType, agent.agentType);
-      flock.set(
-        staleKey,
-        {
-          limitId: agent.agentType,
-          scope: { providerId: 'antigravity' },
-          windows: [
-            {
-              label: 'Gemini Models',
-              windowDurationSeconds: 604_800,
-              usedPercent: 25,
-              resetsAtEpochSeconds: null,
-            },
-          ],
-        },
-        1
+      const windows = ['Gemini Models', 'Claude and GPT models'].flatMap((label) =>
+        [604_800, 18_000].map((windowDurationSeconds) => ({
+          label,
+          windowDurationSeconds,
+          usedPercent: 25,
+          resetsAtEpochSeconds: null,
+        }))
       );
-      // Even before capability updates run, readers hide stale Antigravity rows and capabilities.
-      const beforeRows = readMachineFlockRowsFromFlock(flock);
-      expect(getMachineFlockRateLimits(beforeRows)).toEqual({});
-      expect(
-        canShowSubscriptionRateLimits({
-          ...agent,
-          config: { env: {} },
-          capability: { version: 1, query: true },
-        })
-      ).toBe(false);
-      expect(
-        getAgentRateLimitEntries(getMachineFlockRateLimits(beforeRows), agent.agentType, configId)
-      ).toEqual([]);
-
-      // New rate-limit writes for Antigravity are rejected.
       await document.updateRateLimits(configId, agent.agentType, {
         limitId: agent.agentType,
         scope: { providerId: 'antigravity' },
-        windows: [{ windowDurationSeconds: 18_000, usedPercent: 50, resetsAtEpochSeconds: null }],
+        windows,
       });
-      // Capability writes omit rateLimits and delete stale persisted Flock rate-limit rows.
-      const session = normalizeAcpSessionCapabilities({}, { agent });
-      await document.updateAcpCapabilities(
-        configId,
-        agent.cliType,
-        agent.agentType,
-        [],
-        [],
-        undefined,
-        undefined,
-        false,
-        'same-runtime',
-        undefined,
-        false,
-        undefined,
-        { rateLimits: session.rateLimits }
-      );
-      const afterRows = readMachineFlockRowsFromFlock(flock);
-      expect(getMachineFlockAcpCapabilities(afterRows)[configId]?.rateLimits).toBeUndefined();
-      expect(flock.rows.has(JSON.stringify(staleKey))).toBe(false);
+      const write = async (rateLimits?: { version: 1; query?: true }) => {
+        await document.updateAcpCapabilities(
+          configId,
+          agent.cliType,
+          agent.agentType,
+          [],
+          [],
+          undefined,
+          undefined,
+          false,
+          'same-runtime',
+          undefined,
+          false,
+          undefined,
+          { rateLimits }
+        );
+        const rows = readMachineFlockRowsFromFlock(flock);
+        const capability = getMachineFlockAcpCapabilities(rows)[configId]?.rateLimits;
+        expect(capability).toEqual({ version: 1, query: true });
+        expect(
+          canShowSubscriptionRateLimits({
+            ...agent,
+            config: { env: { LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://localhost:8080' } },
+            capability,
+          })
+        ).toBe(true);
+        expect(
+          getAgentRateLimitEntries(getMachineFlockRateLimits(rows), agent.agentType, configId)[0]
+            ?.limits.windows
+        ).toEqual(windows);
+      };
+      await write({ version: 1, query: true });
+      for (const modelId of ['model-a', 'model-b']) {
+        const session = normalizeAcpSessionCapabilities(
+          {
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: modelId,
+                options: [{ value: modelId, name: modelId }],
+              },
+            ],
+          },
+          { agent }
+        );
+        await write(session.rateLimits);
+      }
     }
   );
 

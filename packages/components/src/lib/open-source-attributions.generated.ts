@@ -31,6 +31,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       noticePath: 'packages/components/src/lib/vscode-theme/bundled/themes/catppuccin/LICENSE',
     },
     {
+      id: 'vendored-mcp-marks-context7',
+      kind: 'vendored',
+      scope: 'vendored-icon-set',
+      name: 'Context7',
+      license: 'MIT',
+      homepage: 'https://github.com/upstash/context7',
+      author: 'Upstash, Inc.',
+      description:
+        'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+      assets: ['Official MCP catalog logos'],
+      noticePath: 'packages/shared/src/official-mcp-logo-licenses/context7-LICENSE',
+    },
+    {
       id: 'compiled-curve25519-dalek',
       kind: 'vendored',
       scope: 'compiled-webassembly',
@@ -67,6 +80,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       noticePath: 'packages/components/src/lib/vscode-theme/bundled/themes/github/LICENSE',
     },
     {
+      id: 'vendored-mcp-marks-lobe-icons',
+      kind: 'vendored',
+      scope: 'vendored-icon-set',
+      name: 'Lobe Icons',
+      license: 'MIT',
+      homepage: 'https://github.com/lobehub/lobe-icons',
+      author: 'LobeHub',
+      description:
+        'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+      assets: ['Official MCP catalog logos'],
+      noticePath: 'packages/shared/src/official-mcp-logo-licenses/lobe-icons-LICENSE',
+    },
+    {
       id: 'bundled-theme-night-owl',
       kind: 'vendored',
       scope: 'bundled-theme',
@@ -95,6 +121,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       assets: ['One Dark Pro'],
       noticePath:
         'packages/components/src/lib/vscode-theme/bundled/themes/one-dark-pro/LICENSE.txt',
+    },
+    {
+      id: 'vendored-mcp-marks-playwright',
+      kind: 'vendored',
+      scope: 'vendored-icon-set',
+      name: 'Playwright logo (playwright.dev)',
+      license: 'CC-BY-4.0',
+      homepage: 'https://github.com/microsoft/playwright.dev',
+      author: 'Microsoft Corporation',
+      description:
+        'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+      assets: ['Official MCP catalog logos'],
+      noticePath: 'packages/shared/src/official-mcp-logo-licenses/playwright-dev-LICENSE',
     },
     {
       id: 'bundled-theme-rose-pine',
@@ -135,6 +174,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
         'cfg-if 1.0.5',
       ],
       noticePath: 'packages/e2ee-core/wasm/ed25519-strict/licenses/MIT.txt',
+    },
+    {
+      id: 'vendored-mcp-marks-simple-icons',
+      kind: 'vendored',
+      scope: 'vendored-icon-set',
+      name: 'Simple Icons',
+      license: 'CC0-1.0',
+      homepage: 'https://github.com/simple-icons/simple-icons',
+      author: 'Simple Icons Collaborators',
+      description:
+        'Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.',
+      assets: ['Official MCP catalog logos'],
+      noticePath: 'packages/shared/src/official-mcp-logo-licenses/simple-icons-LICENSE.md',
     },
     {
       id: 'bundled-theme-tokyo-night',

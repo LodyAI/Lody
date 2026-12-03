@@ -1,5 +1,9 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
+import {
+  LocalSessionControlRequestSchema,
+  LocalSessionControlResponseSchema,
+} from '../src/message-schemas';
 
 import {
   isLocalSessionControlRequest,
@@ -390,5 +394,129 @@ it('validates coordinator triggers requests and responses across both IPC guards
         sessionId: 'coord-1',
       })
     ).toBe(false);
+  }
+});
+
+it('validates protocol v5 history queries, subscriptions, and responses identically in ts and cjs', () => {
+  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
+  const subscriptionId = '00000000-0000-4000-8000-000000000001';
+  const validRequests = [
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readTurns', turnIds: ['t-1', 't-2'], atCheckpoint: 'cp-1' },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readOldestPage', limit: 40, withCheckpoint: true },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readNewerPage', cursor: '00000000000000000000000000000001', limit: 25 },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readChanges', checkpoint: 'cp-1', includeBodies: true, latestLimit: 40 },
+    },
+    {
+      ...scope,
+      type: 'session/history-subscription',
+      subscription: {
+        action: 'open',
+        id: subscriptionId,
+        checkpoint: 'cp-1',
+        includeBodies: true,
+        latestLimit: 40,
+      },
+    },
+  ];
+  const invalidRequests = [
+    { ...scope, type: 'session/history-read', query: { kind: 'readTurns', turnIds: [''] } },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readNewerPage', cursor: '', limit: 10 },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readChanges', checkpoint: 'cp-1', latestLimit: 0 },
+    },
+    {
+      ...scope,
+      type: 'session/history-subscription',
+      subscription: { action: 'open', id: subscriptionId, latestLimit: 0 },
+    },
+  ];
+  for (const req of validRequests) {
+    expect(LocalSessionControlRequestSchema.safeParse(req).success).toBe(true);
+    expect(isLocalSessionControlRequest(req)).toBe(true);
+    expect(isLocalSessionControlRequestCjs(req)).toBe(true);
+  }
+  for (const req of invalidRequests) {
+    expect(LocalSessionControlRequestSchema.safeParse(req).success).toBe(false);
+  }
+  const validResponses = [
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: { rows: [], hasMoreOlder: false, cursor: null },
+      historyRevision: 2,
+      historyChange: { kind: 'structure' },
+    },
+    {
+      type: 'session/history-subscription_response',
+      sessionId: 'session-1',
+      subscriptionId,
+      event: 'publication',
+      publication: {
+        checkpoint: 'cp-2',
+        revision: 3,
+        delta: {
+          baseCheckpoint: 'cp-1',
+          includeBodies: true,
+          latestLimit: 40,
+          response: {
+            type: 'session/history-read_response',
+            sessionId: 'session-1',
+            success: true,
+            result: { state: 'ready', checkpoint: 'cp-2', ids: [] },
+            historyRevision: 3,
+          },
+        },
+      },
+    },
+  ];
+  const invalidResponses = [
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: [],
+      historyRevision: 2,
+      historyChange: { kind: 'structure', from: 1 },
+    },
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: [],
+      historyRevision: 2,
+      historyChange: { kind: 'structure', from: 5, to: 3 },
+    },
+  ];
+  for (const res of validResponses) {
+    expect(LocalSessionControlResponseSchema.safeParse(res).success).toBe(true);
+    expect(isLocalSessionControlResponse(res)).toBe(true);
+    expect(isLocalSessionControlResponseCjs(res)).toBe(true);
+  }
+  for (const res of invalidResponses) {
+    expect(LocalSessionControlResponseSchema.safeParse(res).success).toBe(false);
+    expect(isLocalSessionControlResponse(res)).toBe(false);
+    expect(isLocalSessionControlResponseCjs(res)).toBe(false);
   }
 });

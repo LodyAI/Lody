@@ -192,7 +192,10 @@ const historyMessageItemSchema = schema
             return typeof v.name === 'string' ? true : 'Missing name';
           case 'operation_progress':
             return typeof v.operationId === 'string' &&
-              (v.operationKind === 'session_create' || v.operationKind === 'session_create_many') &&
+              (v.operationKind === 'session_create' ||
+                v.operationKind === 'session_create_many' ||
+                v.operationKind === 'session_chat' ||
+                v.operationKind === 'session_chat_many') &&
               (v.originThreadId === undefined || typeof v.originThreadId === 'string') &&
               Array.isArray(v.items) &&
               v.items.every(

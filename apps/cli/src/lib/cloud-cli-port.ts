@@ -11,7 +11,7 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_SERVER_URL } from '@/utils/const';
+import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
 import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
@@ -39,8 +39,6 @@ import {
   LoroStreamsTokenPorts,
   deriveConvexSiteUrl,
   normalizeBaseUrl,
-  RoostCloudHistoryRequestError,
-  roostCloudHistoryGrantSchema,
 } from '@lody/shared';
 import {
   resolveRuntimeArtifactsBaseUrl,
@@ -52,6 +50,7 @@ import {
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
   type CloudUsageUpdateInput,
+  type CloudWorkspaceUserProfile,
   type WorkspaceSummary,
 } from '@lody/platform';
 import type { SessionUsageUpdate } from 'acp-extension-core';
@@ -423,6 +422,7 @@ export function createCloudE2eePort(
       .optional(),
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
+    shardHostSuffix: z.string().min(1).max(253).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -805,6 +805,11 @@ export function createCloudE2eePort(
         let bucketId: string | undefined;
         const ports = makeLoroStreamsTokenWebPorts({
           credential: Effect.succeed(input.credential),
+          storage: {
+            getItem: () => null,
+            setItem: () => {},
+            removeItem: () => {},
+          },
           fetchImpl: async (_endpoint, init) => {
             const request = z
               .object({ workspaceId: z.string(), rejectedToken: z.string().optional() })
@@ -821,7 +826,7 @@ export function createCloudE2eePort(
           },
         });
         const provider = yield* makeLoroStreamsTokenProvider({
-          endpoint: authBaseUrl,
+          endpoint: input.rpcOnly ? `${authBaseUrl}#e2ee-rpc` : authBaseUrl,
           workspaceId: input.workspaceId,
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
@@ -878,19 +883,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     logger: options.logger,
   });
   const billing = createCloudBillingPort({ token: options.token });
-  const requestRoostHistory = async (operation: string, request: object, signal: AbortSignal) => {
-    const response = await getCliHttpFetch({ logger: options.logger })(
-      new URL(`/api/session-history/roost-${operation}`, authSiteUrl),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.token}` },
-        body: JSON.stringify(request),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      }
-    );
-    if (!response.ok) throw new RoostCloudHistoryRequestError(response.status);
-    return response;
-  };
 
   return {
     kind: 'cloud',
@@ -898,18 +890,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     sessionSharing: createCloudSessionSharingPort(options),
     identity: options.identity,
     access: {
-      roostHistory: {
-        async uploadGrant(request, signal) {
-          const response = await requestRoostHistory('write-grant', request, signal);
-          return roostCloudHistoryGrantSchema.parse(await response.json());
-        },
-        async publish(request, signal) {
-          await requestRoostHistory('publish', request, signal);
-        },
-        async unpublish(request, signal) {
-          await requestRoostHistory('unpublish', request, signal);
-        },
-      },
       verifySessionHistoryRead: async (request) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
           new URL(
@@ -1384,4 +1364,33 @@ export async function canReadSessionForCliRequester(input: {
         { ...target, cliToken: token }
       )
     ).allowed;
+}
+
+export async function resolveWorkspaceUserProfileForCli(input: {
+  token: string;
+  workspaceId: string;
+  userId: string;
+  signal?: AbortSignal;
+}): Promise<CloudWorkspaceUserProfile | null> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) return null;
+  const client = new ConvexHttpClient(authUrl, {
+    ...(input.signal
+      ? {
+          fetch: (resource, init) => {
+            const combined =
+              init?.signal && input.signal
+                ? AbortSignal.any([init.signal, input.signal])
+                : (input.signal ?? init?.signal);
+            return fetch(resource, { ...init, signal: combined });
+          },
+        }
+      : {}),
+  });
+  const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    userId: input.userId,
+  });
+  return raw ?? null;
 }

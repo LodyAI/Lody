@@ -52,6 +52,11 @@ const DaemonPidRecordSchema = z.object({
   instanceId: z.string().min(1),
   controlToken: z.string().min(1),
   startedAtMs: z.number().finite(),
+  /**
+   * Arguments the runner passes to `lody start`, without credentials, so a
+   * restart can reproduce the same daemon. Absent on records from older runners.
+   */
+  startArgs: z.array(z.string()).optional(),
 });
 
 export type DaemonPidRecord = z.infer<typeof DaemonPidRecordSchema>;
@@ -70,7 +75,8 @@ export function writePidFile(
   pid: number,
   instanceId: string,
   controlToken: string,
-  filePath: string = DAEMON_PID_FILE
+  filePath: string = DAEMON_PID_FILE,
+  startArgs?: readonly string[]
 ): DaemonPidRecord {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -80,6 +86,7 @@ export function writePidFile(
     instanceId,
     controlToken,
     startedAtMs: Date.now(),
+    ...(startArgs ? { startArgs: [...startArgs] } : {}),
   } satisfies DaemonPidRecord;
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const fd = fs.openSync(tmpPath, 'wx', 0o600);

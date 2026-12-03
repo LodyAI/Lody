@@ -63,6 +63,7 @@ export type EphemeralRoomStartArgs = {
   bucketId?: string;
   baseUrl: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   auth: EphemeralRoomAuthCallback;
   /** Hosted shard topology (bare host suffix) injected at runtime; absent for unsharded gateways. */
   shardHostSuffix?: string;
@@ -70,6 +71,7 @@ export type EphemeralRoomStartArgs = {
 
 export type EphemeralRoomBaseOptions = {
   workspaceId: WorkspaceId;
+  authPoolKey?: string;
   /**
    * Presence subdomain shard for this tab. Defaults to a random shard so multiple
    * tabs spread across hosts and don't exhaust the browser's per-host connection
@@ -154,7 +156,8 @@ export abstract class EphemeralRoomTransport<
       ...loroStreamsWebSocketOptions(
         args.webSocketEnabled === true,
         args.baseUrl,
-        this.options.workspaceId
+        this.options.authPoolKey ?? this.options.workspaceId,
+        args.webSocketAuth
       ),
     });
     this.store = store;

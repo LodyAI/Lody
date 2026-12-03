@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  MessageContentSchema,
   normalizeSessionTurnInputConfig,
   SessionHistoryInputConfigSchema,
   LocalSessionControlResponseSchema,
@@ -36,6 +37,70 @@ describe('message-schemas machine ACP capabilities refresh', () => {
         customAcp: { command: '/tmp/untrusted-acp' },
         env: { ACP_PROVIDER_TOKEN: 'attacker-controlled' },
         runtimeOverrides: { kimiPath: '/tmp/untrusted-kimi' },
+      }).success
+    ).toBe(false);
+  });
+
+  it('strips unknown future fields from refresh responses and capability entries', () => {
+    const parsed = MachineAcpCapabilitiesRefreshResponseSchema.safeParse({
+      type: 'machine/acp-capabilities-refresh_response',
+      machineId: 'machine-1',
+      configId: 'config-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      success: true,
+      futureResponseField: 'ignored',
+      modes: [{ id: 'agent', name: 'Agent', futureModeField: true }],
+      models: [{ modelId: 'gpt-5', name: 'GPT-5', futureModelField: 1 }],
+      capability: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        modes: [{ id: 'agent', name: 'Agent', futureModeField: true }],
+        models: [{ modelId: 'gpt-5', name: 'GPT-5', futureModelField: 1 }],
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            type: 'select',
+            currentValue: 'gpt-5',
+            options: [{ value: 'gpt-5', name: 'GPT-5', futureOptionField: 'x' }],
+            futureConfigOptionField: true,
+          },
+        ],
+        availableCommands: [{ name: 'help', futureCommandField: true }],
+        systemPrompt: true,
+        fetchedAt: 1_700_000_000_000,
+      },
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data).not.toHaveProperty('futureResponseField');
+      expect(parsed.data.capability).not.toHaveProperty('systemPrompt');
+      expect(parsed.data.capability?.modes[0]).toEqual({ id: 'agent', name: 'Agent' });
+      expect(parsed.data.capability?.models[0]).toEqual({ modelId: 'gpt-5', name: 'GPT-5' });
+      expect(parsed.data.capability?.configOptions?.[0]?.options[0]).toEqual({
+        value: 'gpt-5',
+        name: 'GPT-5',
+      });
+      expect(parsed.data.capability?.availableCommands?.[0]).toEqual({ name: 'help' });
+    }
+
+    expect(
+      MachineAcpCapabilitiesRefreshResponseSchema.safeParse({
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId: 'machine-1',
+        configId: 'config-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        success: true,
+        capability: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          modes: [],
+          models: [],
+          fetchedAt: 'not-a-number',
+        },
       }).success
     ).toBe(false);
   });
@@ -734,5 +799,41 @@ describe('session-image thumbnail path', () => {
     expect(
       parseSessionImageThumbnailOptions(new URLSearchParams({ width: '180', height: '' }))
     ).toEqual({ width: 180, height: 180, fit: 'scale-down', quality: 85 });
+  });
+});
+
+describe('operation_progress message schema', () => {
+  it.each(['session_create', 'session_create_many', 'session_chat', 'session_chat_many'] as const)(
+    'accepts operationKind %s',
+    (operationKind) => {
+      const parsed = MessageContentSchema.safeParse({
+        type: 'operation_progress',
+        operationId: 'op-1',
+        operationKind,
+        items: [
+          {
+            target: { sessionId: 'session-1', userTurnId: 'turn-1' },
+            label: 'Follow up',
+            status: 'running',
+          },
+        ],
+      });
+      expect(parsed.success).toBe(true);
+    }
+  );
+
+  it('rejects unknown operationKind values', () => {
+    const parsed = MessageContentSchema.safeParse({
+      type: 'operation_progress',
+      operationId: 'op-1',
+      operationKind: 'session_unknown',
+      items: [
+        {
+          target: { sessionId: 'session-1', userTurnId: 'turn-1' },
+          status: 'running',
+        },
+      ],
+    });
+    expect(parsed.success).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SessionHistory } from '@lody/shared';
-import { subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
+import { loadedStart, subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
 import { extractSearchBlocksForMessage, type SessionSearchBlock } from '@/lib/session-chat-search';
 
 const EMPTY_BLOCKS: SessionSearchBlock[] = [];
@@ -43,7 +43,7 @@ export function useIncrementalSearchBlocks(
       if (cancelled) return;
       const cache = cacheRef.current;
       const next: SessionSearchBlock[] = [];
-      for (let i = 0; i < view.turnCount; i += 1) {
+      for (let i = loadedStart(view); i < view.turnCount; i += 1) {
         const turn = view.turn(i);
         if (!turn) continue;
         let cached = cache.get(turn);
@@ -66,7 +66,7 @@ export function useIncrementalSearchBlocks(
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = undefined;
       // Pin the new set before releasing the old one, keeping unchanged turns cached.
-      const next = view.acquireRange(0, view.turnCount);
+      const next = view.acquireRange(loadedStart(view), view.turnCount);
       range?.release();
       range = next;
       void next.ready.then(

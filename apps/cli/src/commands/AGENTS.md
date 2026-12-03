@@ -21,7 +21,7 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   require the authenticated drain receipt and process containment. POSIX npm runners
   relay an authorized, drained remote update to the managed service and keep or reclaim
   the Host lease until it reports ready (`lib/managed-daemon-migration.ts`); older and
-  Windows npm installations need explicit migration. Never install global npm packages remotely.
+  Windows npm installations need explicit migration. Never install global npm packages remotely. Only the local `lody upgrade` runs a global package install ([README](../../README.md)).
   The official installer reuses foreground authentication and initial readiness.
   The installer stops an occupying Host only after owner consent; see the upgrade contract.
   Autostart registration targets the next login/boot, never another concurrent Host;

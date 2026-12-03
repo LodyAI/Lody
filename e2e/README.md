@@ -104,6 +104,43 @@ process/resource snapshots. It writes
 Playwright `reopen/trace.zip`. The default 24-session run is a bounded baseline;
 larger counts are opt-in and do not establish a performance threshold.
 
+## PR journey selection
+
+A pull request runs desktop journeys when its body has an `E2E:` line or it carries
+the `e2e` / `e2e-full` label. The line names the features whose flows the change
+touches, for example `E2E: mcp-catalog, session-fork`. The `Desktop E2E PR` check
+(Linux, Xvfb) then runs those features in full plus every feature with a P0 journey;
+an unknown name fails the check and lists valid names. `e2e` alone runs the P0
+journeys and `e2e-full` runs every feature. Nightly and Stable still run the whole
+suite, so a missed name is caught at release, later and at higher cost.
+
+| Feature                     | Covers                                                            |
+| --------------------------- | ----------------------------------------------------------------- |
+| `agent-provider-lifecycle`  | Agent Provider configuration add, edit, disable, delete           |
+| `agent-role`                | Agent Role execution target freezing                              |
+| `conversation-context-copy` | Copying a Session's context as Markdown                           |
+| `desktop-windows` (P0)      | Multiple workspace windows                                        |
+| `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |
+| `mcp-catalog`               | Workspace MCP catalog: add, select for a turn, delete             |
+| `mcp-catalog-editing`       | Workspace MCP catalog: edit, disable, re-enable                   |
+| `onboarding` (P0)           | First local desktop launch                                        |
+| `project-lifecycle`         | Removing local project folders safely                             |
+| `project-reopen`            | Reopening local projects keeps catalog identity                   |
+| `session-follow-up` (P0)    | Follow-up messages in an idle Session                             |
+| `session-fork`              | Forking a Session to its own worktree                             |
+| `session-goal`              | Session goal control                                              |
+| `session-management`        | Session metadata, opener relations, archive, restore, delete      |
+| `session-queue`             | Message queue in a running Session                                |
+| `session-read-state`        | Unread state and reading position                                 |
+| `settings-appearance`       | Appearance theme preview and persistence                          |
+| `shortcuts` (P0)            | Desktop keyboard shortcuts                                        |
+| `sidebar-search`            | Sidebar search for local Sessions                                 |
+| `text-attachment`           | Local text attachments across Sessions                            |
+| `turn-lifecycle`            | Turns across permission requests, agent crashes and restart       |
+
+`e2e/scripts/select-pr-journeys.mjs` owns the selection and its test keeps this list
+honest about P0 features.
+
 ## Codex account acceptance
 
 The opt-in [Codex recorder](scripts/acceptance-codex-profiles.mts) exercises the built

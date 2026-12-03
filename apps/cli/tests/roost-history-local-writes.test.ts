@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Identity, decodeBatch, decodeJson } from '@loro-dev/roost';
-import { planAgentHistoryMutation, type SessionHistoryInput } from '@lody/shared';
+import {
+  SessionHistoryChangeSchema,
+  planAgentHistoryMutation,
+  type SessionHistoryInput,
+} from '@lody/shared';
 import {
   fromApplicationJson,
   toApplicationJson,
@@ -362,12 +366,11 @@ describe('local Roost history writes', () => {
         content: assistantContent('late', true),
       });
 
-      const reader = createRoostHistoryReader(
-        createRoostReadPort(history, () => ({
-          initial: history.readProjectedMessages(),
-          unsubscribe: () => {},
-        }))
-      );
+      const port = createRoostReadPort(history, () => ({
+        initial: port.readProjectedMessages(),
+        unsubscribe: () => {},
+      }));
+      const reader = createRoostHistoryReader(port);
       const projected = await reader.readAll();
       expect(projected).toHaveLength(1);
       expect(projected[0]).toMatchObject({
@@ -595,6 +598,7 @@ describe('Production Roost compact renderer receipts', () => {
         state: 'ready',
         checkpoint: await changes.checkpoint(129n),
         from: 3,
+        structure: true,
         ids: [nonce, ...otherIds],
       };
       expect(await changes.read(checkpoint, 129n)).toEqual(expected);
@@ -796,5 +800,772 @@ describe('local Roost release-candidate binding', () => {
       nextSeq: 1n,
       sealed: true,
     });
+  });
+
+  it('handles multi-writer concurrent writes, state re-migration (A->B->A), and permission adoption over sealed/unsealed turns', async () => {
+    const [
+      { RoostNativeClient },
+      { NodeLodyHistory },
+      { installRoostNodeSessionBackend, acquireRoostStreamsSyncOwner },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('@loro-dev/roost-node'),
+      import('@loro-dev/roost/lody-history'),
+      import('../src/session/roost-node-session'),
+      import('../src/session/session-backend'),
+      import('../src/lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-roost-multiwriter-'));
+    const seedB = new Uint8Array(32).fill(42);
+    const seedC = new Uint8Array(32).fill(43);
+    const ownerB = Identity.fromSeed(seedB).owner();
+    const ownerC = Identity.fromSeed(seedC).owner();
+    const sessionId = 'multiwriter-session' as import('@lody/shared').SessionId;
+    const streamId = `lody-session:${sessionId}`;
+
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'writer-a.db') });
+
+    const makeClient = (name: string, seed: Uint8Array, clockMs: bigint) =>
+      new RoostNativeClient({
+        dbPath: join(directory, `${name}.db`),
+        seed,
+        allowedOwners: 'any',
+        clockMs,
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 8 * 1024 * 1024,
+      });
+
+    const clientB = makeClient('writer-b', seedB, 1_700_000_001_000n);
+    const clientC = makeClient('writer-c', seedC, 1_700_000_002_000n);
+    const repo = await LoroRepo.create({});
+    let ownerLease: Awaited<ReturnType<typeof acquireRoostStreamsSyncOwner>> | undefined;
+
+    try {
+      await Promise.all([clientB.ready, clientC.ready]);
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        id: sessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const doc = new SessionDocument(repo, sessionId, (room) => repo.unloadDoc(room));
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+
+      const backendA = await createSessionBackend(doc, { historyBackend: 'roost' });
+      ownerLease = await acquireRoostStreamsSyncOwner();
+      const ownerA = ownerLease.owner;
+      const streamA = ownerLease.client.stream(streamId);
+      const streamB = clientB.stream(streamId);
+      const streamC = clientC.stream(streamId);
+      const historyB = new NodeLodyHistory(streamB, ownerB);
+      const historyC = new NodeLodyHistory(streamC, ownerC);
+
+      // 1. Writer B (browser) accepts a sealed user turn directly.
+      const foreignUser: SessionHistoryInput = {
+        id: 'browser-user-1',
+        role: 'user',
+        timestamp: '2026-11-01T00:00:00.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'Run checks from browser' }],
+      };
+      const browserTurn = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: foreignUser.id,
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(foreignUser),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([browserTurn.turnId]));
+
+      // 2. Writer A (CLI) updates the foreign-authored turn status -> writes a state segment.
+      const markSeen = await backendA.applyHistoryAction({
+        kind: 'user-status',
+        turnId: foreignUser.id,
+        status: 'seen',
+      });
+      expect(markSeen.matched).toBe(true);
+      expect(await backendA.readTurn(foreignUser.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: foreignUser.id, status: 'seen' },
+      });
+
+      // 3. Writer B creates a newer state segment for the same turn, then Writer A re-migrates (A -> B -> A).
+      const primaryHex = Buffer.from(browserTurn.turnId).toString('hex');
+      const stateB = await historyB.acceptState(
+        {
+          businessId: foreignUser.id,
+          primaryTurnId: browserTurn.turnId,
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(foreignUser, primaryHex, { ...foreignUser, status: 'pending' })
+          ),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([stateB.turnId]));
+      const markHandled = await backendA.applyHistoryAction({
+        kind: 'user-status',
+        turnId: foreignUser.id,
+        status: 'handled',
+      });
+      expect(markHandled.matched).toBe(true);
+      expect(await backendA.readTurn(foreignUser.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: foreignUser.id, status: 'handled' },
+      });
+
+      // 4. Permission adoption on an UNSEALED assistant primary body.
+      const unsealedAssistant: SessionHistoryInput = {
+        id: 'assistant-unsealed-perm',
+        role: 'assistant',
+        userTurnId: foreignUser.id,
+        timestamp: '2026-11-01T00:00:01.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-unsealed',
+            title: 'Unsealed tool',
+            status: 'in_progress',
+            permissionRequest: { requestId: 'req-unsealed', options: [] },
+          },
+        ],
+      };
+      await backendA.appendHistoryTurn(unsealedAssistant);
+      await backendA.flushLocalWrites();
+      expect(
+        await backendA.adoptPermissionOutcome!(
+          'req-unsealed',
+          { outcome: 'selected', optionId: 'allow-once' },
+          { turnId: unsealedAssistant.id }
+        )
+      ).toBe(true);
+      await backendA.flushLocalWrites();
+      expect(await backendA.readTurn(unsealedAssistant.id)).toMatchObject({
+        state: 'ready',
+        turn: {
+          items: [
+            {
+              permissionRequest: {
+                requestId: 'req-unsealed',
+                outcome: { outcome: 'selected', optionId: 'allow-once' },
+              },
+            },
+          ],
+        },
+      });
+
+      // 5. Permission adoption on a SEALED assistant turn that ALREADY has a browser permission_response overlaid.
+      const sealedAssistant: SessionHistoryInput = {
+        id: 'assistant-sealed-perm',
+        role: 'assistant',
+        userTurnId: foreignUser.id,
+        timestamp: '2026-11-01T00:00:02.000Z',
+        finished: true,
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-sealed',
+            title: 'Sealed tool',
+            status: 'in_progress',
+            permissionRequest: { requestId: 'req-sealed', options: [] },
+          },
+        ],
+      };
+      await backendA.appendHistoryTurn(sealedAssistant);
+      await backendA.flushLocalWrites();
+
+      // Competing permission responses from Writer B (earlier) and Writer C (later).
+      const respB = await historyB.respondPermission({
+        requestId: 'req-sealed',
+        assistantBusinessId: sealedAssistant.id,
+        outcome: fromApplicationJson({ outcome: 'selected', optionId: 'allow-once' }),
+        parents: [],
+      });
+      const respC = await historyC.respondPermission({
+        requestId: 'req-sealed',
+        assistantBusinessId: sealedAssistant.id,
+        outcome: fromApplicationJson({ outcome: 'cancelled' }),
+        parents: [],
+      });
+      await streamA.importBatch(await streamB.exportTurns([respB.turnId]));
+      await streamA.importBatch(await streamC.exportTurns([respC.turnId]));
+
+      // Projected read already sees Writer B's winning permission_response.
+      expect(await backendA.readTurn(sealedAssistant.id)).toMatchObject({
+        state: 'ready',
+        turn: {
+          items: [
+            {
+              permissionRequest: {
+                requestId: 'req-sealed',
+                outcome: { outcome: 'selected', optionId: 'allow-once' },
+              },
+            },
+          ],
+        },
+      });
+
+      // Calling adoptPermissionOutcome MUST NOT short-circuit on the overlaid projection;
+      // it must write an authoritative state segment onto the sealed assistant turn.
+      const historyA = new NodeLodyHistory(streamA, ownerA);
+      const beforeStates = await historyA.listStateSegments(
+        (await historyA.readVisibleByBusinessId(sealedAssistant.id)).at(-1)!.primary.turnId
+      );
+      expect(beforeStates).toHaveLength(0);
+
+      expect(
+        await backendA.adoptPermissionOutcome!(
+          'req-sealed',
+          { outcome: 'selected', optionId: 'allow-once' },
+          { turnId: sealedAssistant.id }
+        )
+      ).toBe(true);
+      await backendA.flushLocalWrites();
+
+      const afterStates = await historyA.listStateSegments(
+        (await historyA.readVisibleByBusinessId(sealedAssistant.id)).at(-1)!.primary.turnId
+      );
+      expect(afterStates.length).toBeGreaterThanOrEqual(1);
+
+      const foreignUnsealedAssistant: SessionHistoryInput = {
+        id: 'assistant-foreign-unsealed',
+        role: 'assistant',
+        userTurnId: foreignUser.id,
+        timestamp: '2026-11-01T00:00:03.000Z',
+        finished: false,
+        items: [{ type: 'text', text: 'partial from B' }],
+        fileDiff: [],
+      };
+      const foreignTurn = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: foreignUnsealedAssistant.id,
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(foreignUnsealedAssistant),
+        },
+        { seal: false }
+      );
+      await streamA.importBatch(await streamB.exportTurns([foreignTurn.turnId]));
+      await backendA.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: foreignUnsealedAssistant.id,
+        endedAt: 1_700_000_005_000,
+      });
+      await backendA.flushLocalWrites();
+      expect(await backendA.readTurn(foreignUnsealedAssistant.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: foreignUnsealedAssistant.id, finished: true },
+      });
+
+      const removable: SessionHistoryInput = {
+        id: 'turn-reappend-remove',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:00:04.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'v1' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(removable);
+      await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: removable.id });
+      expect(await backendA.readTurn(removable.id)).toEqual({ state: 'missing' });
+      const pubAfterRemove = await backendA.history.getPublication!();
+      expect(SessionHistoryChangeSchema.safeParse(pubAfterRemove.historyChange).success).toBe(true);
+
+      const v2Turn = { ...removable, items: [{ type: 'text' as const, text: 'v2' }] };
+      await backendA.appendHistoryTurn(v2Turn);
+      expect(await backendA.readTurn(removable.id)).toMatchObject({
+        state: 'ready',
+        turn: { items: [{ type: 'text', text: 'v2' }] },
+      });
+      expect(await backendA.inputAcceptance!.lookup(removable)).toMatchObject({
+        status: 'accepted',
+        turnId: removable.id,
+        active: false,
+      });
+      expect(await backendA.inputAcceptance!.lookup(v2Turn)).toMatchObject({
+        status: 'accepted',
+        turnId: removable.id,
+        active: true,
+      });
+      await expect(
+        backendA.inputAcceptance!.lookup({
+          ...removable,
+          items: [{ type: 'text', text: 'v3-conflict' }],
+        })
+      ).rejects.toThrow(/conflict/i);
+      await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: removable.id });
+      expect(await backendA.readTurn(removable.id)).toEqual({ state: 'missing' });
+
+      await backendA.appendHistoryTurn({
+        id: 'bulk-anchor-assistant',
+        role: 'assistant',
+        userTurnId: foreignUser.id,
+        acpTurnId: 'acp-fork-1',
+        timestamp: '2026-11-01T00:00:59.000Z',
+        finished: true,
+        items: [{ type: 'text', text: 'anchor' }],
+        fileDiff: [],
+      });
+      const bulkStart = 'bulk-u-00';
+      const bulkTurns: SessionHistoryInput[] = [
+        {
+          id: bulkStart,
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-11-01T00:01:00.000Z',
+          status: 'handled',
+          items: [{ type: 'text', text: 'bulk-0' }],
+          fileDiff: [],
+        },
+        ...Array.from(
+          { length: 31 },
+          (_, idx): SessionHistoryInput => ({
+            id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
+            role: 'assistant',
+            userTurnId: bulkStart,
+            timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
+            finished: true,
+            items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
+            fileDiff: [],
+          })
+        ),
+      ];
+      for (const turn of bulkTurns) {
+        await backendA.appendHistoryTurn(turn);
+      }
+      const bulkReplacement: SessionHistoryInput = {
+        id: 'bulk-u-replaced',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:02:00.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'replaced-all-32' }],
+        fileDiff: [],
+      };
+      const editResult = await backendA.replaceEditableTail({
+        expectedUserTurnId: bulkStart,
+        expectedForkTurnId: 'acp-fork-1',
+        replacement: bulkReplacement,
+      });
+      expect(editResult.status).toBe('accepted');
+      expect(await backendA.readTurn(bulkStart)).toEqual({ state: 'missing' });
+      expect(await backendA.readTurn(bulkReplacement.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: bulkReplacement.id },
+      });
+      const pubAfterBulk = await backendA.history.getPublication!();
+      expect(SessionHistoryChangeSchema.safeParse(pubAfterBulk.historyChange).success).toBe(true);
+
+      // 7. Concurrent multi-writer duplicate primary for the same businessId deduplicates without bricking dispatch.
+      const dupTurn: SessionHistoryInput = {
+        id: 'dup-multiwriter-user',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:03:00.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'duplicate primary from two writers' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(dupTurn);
+      const dupB = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: dupTurn.id,
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(dupTurn),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([dupB.turnId]));
+      const dedupedHistory = await backendA.readHistory();
+      expect(dedupedHistory.filter((entry) => entry.id === dupTurn.id)).toHaveLength(1);
+      const dispatchAfterDup = await backendA.readDispatchHistory([dupTurn.id]);
+      expect(dispatchAfterDup.some((entry) => entry.id === dupTurn.id)).toBe(true);
+
+      // 8. Long expectedUserTurnId (950 bytes) in replaceEditableTail stays within 1024-byte operationId cap,
+      // and >256 readTurns chunks readVisiblePrimaryTurnIdsByBusinessIds cleanly.
+      await backendA.appendHistoryTurn({
+        id: 'long-anchor-assistant',
+        role: 'assistant',
+        userTurnId: dupTurn.id,
+        acpTurnId: 'acp-fork-long',
+        timestamp: '2026-11-01T00:03:10.000Z',
+        finished: true,
+        items: [{ type: 'text', text: 'anchor-long' }],
+        fileDiff: [],
+      });
+      const longTurnId = `long-u-${'x'.repeat(940)}`;
+      await backendA.appendHistoryTurn({
+        id: longTurnId,
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:03:20.000Z',
+        status: 'handled',
+        items: [{ type: 'text', text: 'original-long' }],
+        fileDiff: [],
+      });
+      const longEdit = await backendA.replaceEditableTail({
+        expectedUserTurnId: longTurnId,
+        expectedForkTurnId: 'acp-fork-long',
+        replacement: {
+          id: 'long-u-replacement',
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-11-01T00:03:30.000Z',
+          status: 'pending',
+          items: [{ type: 'text', text: 'replaced-long' }],
+          fileDiff: [],
+        },
+      });
+      expect(longEdit.status).toBe('accepted');
+
+      const bulkReadIds = Array.from({ length: 270 }, (_, idx) =>
+        idx === 0 ? 'long-u-replacement' : `nonexistent-${idx}`
+      );
+      const bulkReads = await backendA.history.readTurns!(bulkReadIds);
+      expect(bulkReads).toHaveLength(270);
+      expect(bulkReads[0]).toMatchObject({ state: 'ready', turn: { id: 'long-u-replacement' } });
+
+      // 9. Cloud-synced stream commits upsert-turn with beforeTurnId in-place via supersedeAndAppend without generation rotation.
+      const syncedKey = new Uint8Array([1, 2, 3, 4]);
+      await streamA.compareAndWriteIndex(
+        [{ table: 'lody_streams_explicit_synced_v1', key: syncedKey, value: null }],
+        [{ table: 'lody_streams_explicit_synced_v1', key: syncedKey, value: new Uint8Array([1]) }]
+      );
+      const insertedBefore = await backendA.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: 'synced-notice-before',
+          role: 'system',
+          timestamp: '2026-11-01T00:03:25.000Z',
+          items: [{ type: 'text', text: 'in-place synced notice' }],
+          fileDiff: [],
+        } as never,
+        beforeTurnId: 'long-u-replacement',
+      });
+      expect(insertedBefore.matched).toBe(true);
+      const afterSyncedInsert = (await backendA.readHistory()).map((entry) => entry.id);
+      expect(afterSyncedInsert.slice(-2)).toEqual(['synced-notice-before', 'long-u-replacement']);
+
+      // 10. Multi-writer duplicate primaries deduplicate in paged directory reads and supersede all copies on remove-turn.
+      const dupPrimaryTurn: SessionHistoryInput = {
+        id: 'dup-primary-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:00.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'duplicate primary v1' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(dupPrimaryTurn);
+      const dupPrimaryB = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: dupPrimaryTurn.id,
+          segmentId: 'primary:peer-b',
+          parents: [],
+          content: fromApplicationJson({
+            ...dupPrimaryTurn,
+            items: [{ type: 'text', text: 'duplicate primary v2' }],
+          }),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([dupPrimaryB.turnId]));
+      await backendA.flushLocalWrites();
+      const dupPage = await backendA.history.readLatestDirectoryPage!(40);
+      expect(dupPage.rows.filter((row) => row.turnId === dupPrimaryTurn.id)).toHaveLength(1);
+      await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: dupPrimaryTurn.id });
+      expect(await backendA.readTurn(dupPrimaryTurn.id)).toEqual({ state: 'missing' });
+
+      // 11. inputAcceptance.lookup stays active after upsert-turn rewrites mutable status with same user content.
+      const statusRewriteUser: SessionHistoryInput = {
+        id: 'status-rewrite-user',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:10.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'keep my text' }],
+        fileDiff: [],
+      };
+      await backendA.inputAcceptance!.accept(statusRewriteUser);
+      await backendA.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: { ...statusRewriteUser, status: 'handled' },
+      });
+      expect(await backendA.inputAcceptance!.lookup(statusRewriteUser)).toMatchObject({
+        status: 'accepted',
+        turnId: statusRewriteUser.id,
+        active: true,
+      });
+
+      // 12. Repeated append -> remove -> append -> remove -> append with same id & content succeeds via segmentId disambiguation.
+      const repeatTurn: SessionHistoryInput = {
+        id: 'repeat-same-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:20.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'repeat identical body' }],
+        fileDiff: [],
+      };
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        await backendA.appendHistoryTurn(repeatTurn);
+        expect(await backendA.readTurn(repeatTurn.id)).toMatchObject({
+          state: 'ready',
+          turn: { id: repeatTurn.id, items: [{ type: 'text', text: 'repeat identical body' }] },
+        });
+        if (cycle < 2) {
+          await backendA.applyHistoryAction({ kind: 'remove-turn', turnId: repeatTurn.id });
+          expect(await backendA.readTurn(repeatTurn.id)).toEqual({ state: 'missing' });
+        }
+      }
+
+      // 13. In-place upsert-turn replacing user content v1 -> v2 marks lookup(v1) inactive and rejects conflicting v2 identity.
+      const replacedV1: SessionHistoryInput = {
+        id: 'replaced-user-content',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:04:30.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'content-v1' }],
+        fileDiff: [],
+      };
+      const replacedV2: SessionHistoryInput = {
+        ...replacedV1,
+        items: [{ type: 'text', text: 'content-v2' }],
+      };
+      await backendA.inputAcceptance!.accept(replacedV1);
+      await backendA.applyHistoryAction({ kind: 'upsert-turn', turn: replacedV2 });
+      expect(await backendA.inputAcceptance!.lookup(replacedV1)).toMatchObject({
+        status: 'accepted',
+        turnId: replacedV1.id,
+        active: false,
+      });
+      await expect(backendA.inputAcceptance!.lookup(replacedV2)).rejects.toMatchObject({
+        code: 'conflict',
+      });
+
+      // 14. applyAgentBatch on a sealed assistant turn commits state segment and receipt atomically so replay does not duplicate text.
+      const sealedAgentTurn: SessionHistoryInput = {
+        id: 'sealed-agent-atomic',
+        role: 'assistant',
+        userTurnId: replacedV1.id,
+        timestamp: '2026-11-01T00:04:40.000Z',
+        finished: true,
+        items: [{ type: 'text', text: 'base' }],
+        fileDiff: [],
+      };
+      await backendA.appendHistoryTurn(sealedAgentTurn);
+      await backendA.flushLocalWrites();
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: sealedAgentTurn.id,
+        operationIds: ['sealed-atomic-op-1'],
+        contents: [{ type: 'text', text: '+delta' }],
+      });
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: sealedAgentTurn.id,
+        operationIds: ['sealed-atomic-op-1'],
+        contents: [{ type: 'text', text: '+delta' }],
+      });
+      expect(await backendA.readTurn(sealedAgentTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: {
+          id: sealedAgentTurn.id,
+          items: [{ type: 'text', text: 'base+delta' }],
+        },
+      });
+
+      // 15. applyAgentBatch appending a new assistant turn with receipts records structural commitMetadata so readChanges exposes it.
+      const beforeAppendCheckpoint = await backendA.history.getCheckpoint!();
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: undefined,
+        operationIds: ['autonomous-append-op-1'],
+        contents: [{ type: 'text', text: 'autonomous-turn' }],
+      });
+      const changesAfterAppend = await backendA.history.readChanges!(beforeAppendCheckpoint);
+      expect(changesAfterAppend).toMatchObject({
+        state: 'ready',
+        structure: true,
+      });
+      if (changesAfterAppend.state === 'ready') {
+        expect(changesAfterAppend.from).toBeTypeOf('number');
+      }
+
+      await doc.destroy({ preserveStatus: true });
+    } finally {
+      await ownerLease?.release();
+      await repo.destroy();
+      await Promise.all([clientB.close(), clientC.close()]);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates cross-page multi-writer primaries across forward and backward directory pages', async () => {
+    const [
+      { RoostNativeClient },
+      { fromApplicationJson, NodeLodyHistory },
+      { acquireRoostStreamsSyncOwner, installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('@loro-dev/roost-node'),
+      import('@loro-dev/roost/lody-history'),
+      import('../src/session/roost-node-session'),
+      import('../src/session/session-backend'),
+      import('../src/lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-roost-crosspage-dup-'));
+    const seedB = new Uint8Array(32).fill(52);
+    const seedC = new Uint8Array(32).fill(53);
+    const ownerB = Identity.fromSeed(seedB).owner();
+    const ownerC = Identity.fromSeed(seedC).owner();
+    const sessionId = 'crosspage-dup-session' as import('@lody/shared').SessionId;
+    const streamId = `lody-session:${sessionId}`;
+
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'writer-a.db') });
+    const nowMs = BigInt(Date.now());
+    const clientB = new RoostNativeClient({
+      dbPath: join(directory, 'writer-b.db'),
+      seed: seedB,
+      allowedOwners: 'any',
+      clockMs: nowMs - 60_000n,
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const clientC = new RoostNativeClient({
+      dbPath: join(directory, 'writer-c.db'),
+      seed: seedC,
+      allowedOwners: 'any',
+      clockMs: nowMs + 60_000n,
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const repo = await LoroRepo.create({});
+    let ownerLease: Awaited<ReturnType<typeof acquireRoostStreamsSyncOwner>> | undefined;
+    try {
+      await Promise.all([clientB.ready, clientC.ready]);
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        id: sessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const doc = new SessionDocument(repo, sessionId, (room) => repo.unloadDoc(room));
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+
+      const backendA = await createSessionBackend(doc, { historyBackend: 'roost' });
+      ownerLease = await acquireRoostStreamsSyncOwner();
+      const streamA = ownerLease.client.stream(streamId);
+      const streamB = clientB.stream(streamId);
+      const streamC = clientC.stream(streamId);
+      const historyB = new NodeLodyHistory(streamB, ownerB);
+      const historyC = new NodeLodyHistory(streamC, ownerC);
+
+      const dupOldTurn = await historyB.accept(
+        {
+          kind: 'message',
+          businessId: 'dup-cross-page',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'dup-cross-page',
+            role: 'user',
+            userId: 'user-1',
+            timestamp: '2026-11-01T00:01:00.000Z',
+            status: 'pending',
+            items: [{ type: 'text', text: 'older-primary' }],
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamB.exportTurns([dupOldTurn.turnId]));
+      for (let i = 0; i < 6; i += 1) {
+        await backendA.appendHistoryTurn({
+          id: `dup-filler-${i}`,
+          role: 'user',
+          userId: 'user-1',
+          timestamp: `2026-11-01T00:01:0${i + 1}.000Z`,
+          status: 'pending',
+          items: [{ type: 'text', text: `filler-${i}` }],
+          fileDiff: [],
+        });
+      }
+      const dupNewTurn = await historyC.accept(
+        {
+          kind: 'message',
+          businessId: 'dup-cross-page',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'dup-cross-page',
+            role: 'user',
+            userId: 'user-1',
+            timestamp: '2026-11-01T00:02:00.000Z',
+            status: 'handled',
+            items: [{ type: 'text', text: 'newer-primary' }],
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await streamA.importBatch(await streamC.exportTurns([dupNewTurn.turnId]));
+      await backendA.flushLocalWrites();
+
+      const forwardRows: Array<{ turnId: string; status?: string }> = [];
+      let forwardPage = await backendA.history.readOldestDirectoryPage!(3);
+      expect(forwardPage.rows.some((row) => row.turnId === 'dup-cross-page')).toBe(false);
+      for (;;) {
+        for (const row of forwardPage.rows) {
+          forwardRows.push({ turnId: row.turnId, status: row.scalars.status });
+        }
+        if (!forwardPage.hasMoreNewer || !forwardPage.forwardCursor) break;
+        forwardPage = await backendA.history.readNewerDirectoryPage!(forwardPage.forwardCursor, 3);
+      }
+      expect(forwardRows.filter((row) => row.turnId === 'dup-cross-page')).toEqual([
+        { turnId: 'dup-cross-page', status: 'handled' },
+      ]);
+      expect(forwardRows.at(-1)).toEqual({ turnId: 'dup-cross-page', status: 'handled' });
+
+      const backwardRows: Array<{ turnId: string; status?: string }> = [];
+      let backwardPage = await backendA.history.readLatestDirectoryPage!(3);
+      for (;;) {
+        for (const row of backwardPage.rows) {
+          backwardRows.push({ turnId: row.turnId, status: row.scalars.status });
+        }
+        if (!backwardPage.hasMoreOlder || !backwardPage.cursor) break;
+        backwardPage = await backendA.history.readOlderDirectoryPage!(backwardPage.cursor, 3);
+      }
+      expect(backwardRows.filter((row) => row.turnId === 'dup-cross-page')).toEqual([
+        { turnId: 'dup-cross-page', status: 'handled' },
+      ]);
+
+      await doc.destroy({ preserveStatus: true });
+    } finally {
+      await ownerLease?.release();
+      await repo.destroy();
+      await Promise.all([clientB.close(), clientC.close()]);
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

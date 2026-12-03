@@ -16,6 +16,10 @@ also applies.
   random TCP port on POSIX or unique named pipe on Windows must travel together
   to Electron and all CLI descendants. Never kill or attach to a user's
   existing Lody process.
+- The scenario artifact directory is keyed by stable id, so every retry and
+  every local run shares it. Name a fixture event log or control file there only
+  through `freshScenarioFile`, which removes the previous attempt's copy;
+  otherwise a retry reads stale ACP events and reports a misleading failure.
 - Unpackaged smoke sets the existing dev-only plaintext-auth storage flag in
   that disposable profile to avoid shared macOS Keychain approval dialogs.
   These runs do not establish native Keychain acceptance or packaged auth behavior.
@@ -75,7 +79,11 @@ also applies.
   every bounded WebM to an independently retryable Daily failure Issue comment.
   Only a successful full Daily may close that Issue; smoke success never clears
   failure state that can include P1 coverage.
-- Pull-request regression also records scenarios and retains failed videos. Its
+- Pull-request regression runs on Linux when the PR body has an `E2E:` line naming
+  features or the PR carries `e2e` / `e2e-full`; named features run with every P0
+  feature ([selection](README.md#pr-journey-selection)). Keep the feature table
+  there current when adding, renaming or re-prioritising a feature. It also records
+  scenarios and retains failed videos. Its
   read-only runner uploads evidence; a trusted default-branch reconciler may
   validate that artifact and attach it only to the current matching PR head.
 - Acceptance is a separate immutable round. It captures successful user-visible

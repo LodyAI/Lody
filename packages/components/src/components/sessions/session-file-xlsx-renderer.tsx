@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, MessageSquarePlus, ZoomIn, ZoomOut } from 'lucide-react';
+import { Copy, List, MessageSquarePlus, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   setWasmSource,
   useXlsxViewerController,
@@ -11,7 +11,9 @@ import {
 import wasmUrl from '@extend-ai/react-xlsx/duke_sheets_wasm_bg.wasm?url';
 import { DocumentSelectionTooltip as Tooltip } from './document-selection-tooltip';
 import { Button } from '@lody/ui/button';
+import { Menu } from '@lody/ui/menu';
 import { Spinner } from '@lody/ui/spinner';
+import { Tabs } from '@lody/ui/tabs';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useResolvedTheme } from '@/theme-provider';
@@ -28,7 +30,20 @@ import { DocumentCaptureButton, useDocumentSelection } from './document-selectio
 setWasmSource(wasmUrl);
 
 const styles = stylex.create({
-  viewer: { width: '100%', height: '100%', minHeight: 0 },
+  viewer: {
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    height: '100%',
+    minHeight: 0,
+    minWidth: 0,
+    overflow: 'hidden',
+  },
+  gridHost: {
+    flex: '1 1 auto',
+    minHeight: 0,
+    minWidth: 0,
+  },
   loading: {
     display: 'flex',
     height: '100%',
@@ -37,7 +52,135 @@ const styles = stylex.create({
     gap: space[2],
     color: colors.secondaryLabel,
   },
+  sheetBar: {
+    display: 'flex',
+    flex: '0 0 auto',
+    alignItems: 'center',
+    gap: space[1],
+    minWidth: 0,
+    paddingInline: space[2],
+    paddingBlock: space[1],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    backgroundColor: colors.background,
+  },
+  sheetScroller: {
+    flex: '1 1 auto',
+    minWidth: 0,
+    overflowX: 'auto',
+    overflowY: 'hidden',
+    paddingBlock: '2px',
+    marginBlock: '-2px',
+    scrollbarWidth: 'none',
+  },
+  sheetTabsRoot: {
+    width: 'max-content',
+    minWidth: 0,
+  },
+  sheetTabLabel: {
+    display: 'block',
+    maxWidth: '180px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 });
+
+export function XlsxSheetBar({
+  controller,
+}: {
+  readonly controller: Pick<XlsxViewerController, 'tabs' | 'activeTabIndex' | 'setActiveTabIndex'>;
+}) {
+  const { t } = useTranslation();
+  const scrollerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    const activeTab = scroller?.querySelector<HTMLElement>(
+      `[data-xlsx-sheet-tab="${controller.activeTabIndex}"]`
+    );
+    if (!scroller || !activeTab) return;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const tabRect = activeTab.getBoundingClientRect();
+    if (tabRect.width === 0 || scrollerRect.width === 0) return;
+    if (tabRect.left < scrollerRect.left) {
+      scroller.scrollLeft -= scrollerRect.left - tabRect.left + 8;
+    } else if (tabRect.right > scrollerRect.right) {
+      scroller.scrollLeft += tabRect.right - scrollerRect.right + 8;
+    }
+  }, [controller.activeTabIndex, controller.tabs.length]);
+
+  if (controller.tabs.length === 0) return null;
+
+  const selectTabValue = (value: string) => {
+    const index = Number(value);
+    if (Number.isInteger(index) && index >= 0 && index < controller.tabs.length) {
+      controller.setActiveTabIndex(index);
+    }
+  };
+  const allSheetsLabel = t('sessions.fileViewer.office.allSheets', 'All sheets');
+
+  return (
+    <div {...stylex.props(styles.sheetBar)} data-xlsx-sheet-bar>
+      {controller.tabs.length > 1 ? (
+        <Menu.Root>
+          <Menu.Trigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={allSheetsLabel}
+                title={allSheetsLabel}
+              />
+            }
+          >
+            <List size={16} aria-hidden />
+          </Menu.Trigger>
+          <Menu.Content side="top" align="start" maxHeight="min(50vh, 20rem)">
+            <Menu.RadioGroup
+              value={String(controller.activeTabIndex)}
+              onValueChange={selectTabValue}
+            >
+              {controller.tabs.map((tab, index) => (
+                <Menu.RadioItem key={tab.id} value={String(index)} indicator="check" closeOnClick>
+                  {tab.name}
+                </Menu.RadioItem>
+              ))}
+            </Menu.RadioGroup>
+          </Menu.Content>
+        </Menu.Root>
+      ) : null}
+      <div ref={scrollerRef} {...stylex.props(styles.sheetScroller)}>
+        <Tabs.Root
+          value={String(controller.activeTabIndex)}
+          onValueChange={selectTabValue}
+          orientation="horizontal"
+          xstyle={styles.sheetTabsRoot}
+        >
+          <Tabs.List
+            size="small"
+            activateOnFocus
+            aria-label={t('sessions.fileViewer.office.sheets', 'Worksheets')}
+          >
+            {controller.tabs.map((tab, index) => (
+              <Tabs.Tab
+                key={tab.id}
+                value={String(index)}
+                title={tab.name}
+                data-xlsx-sheet-tab={index}
+              >
+                <span {...stylex.props(styles.sheetTabLabel)}>{tab.name}</span>
+              </Tabs.Tab>
+            ))}
+          </Tabs.List>
+        </Tabs.Root>
+      </div>
+    </div>
+  );
+}
 
 function XlsxToolbar({
   controller,
@@ -166,7 +309,14 @@ export function SessionFileXlsxRenderer({
   const copyingRef = useRef<AbortController | null>(null);
   const [isCopying, setIsCopying] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
-  useEffect(() => () => copyingRef.current?.abort(), [buffer]);
+  useEffect(() => {
+    setCopyStatus('');
+    setIsCopying(false);
+    return () => {
+      copyingRef.current?.abort();
+      copyingRef.current = null;
+    };
+  }, [buffer, controller.activeTabIndex]);
   const copySelection = () => {
     if (copyingRef.current || controller.isLoading || !controller.activeSheet) return;
     const request = new AbortController();
@@ -189,8 +339,10 @@ export function SessionFileXlsxRenderer({
         );
       })
       .finally(() => {
-        copyingRef.current = null;
-        setIsCopying(false);
+        if (copyingRef.current === request) {
+          copyingRef.current = null;
+          setIsCopying(false);
+        }
       });
   };
   const isGridCopyTarget = (target: EventTarget | null) =>
@@ -235,31 +387,37 @@ export function SessionFileXlsxRenderer({
           copySelection();
         }}
       >
-        <XlsxViewer
-          controller={controller}
-          height="100%"
-          isDark={isDark}
-          readOnly
-          allowResizeInReadOnly
-          showDefaultToolbar={false}
-          toolbar={() => (
-            <XlsxToolbar
-              controller={controller}
-              copyStatus={copyStatus}
-              isCopying={isCopying}
-              onCopy={copySelection}
-              path={path}
-            />
-          )}
-          loadingState={
-            <div {...stylex.props(styles.loading)} role="status">
-              <Spinner label={null} />
-              {t('sessions.fileViewer.office.loading', 'Loading document…')}
-            </div>
-          }
-          errorState={unavailable}
-          fileTooLargeState={unavailable}
-        />
+        <div {...stylex.props(styles.gridHost)}>
+          <XlsxViewer
+            controller={controller}
+            height="100%"
+            isDark={isDark}
+            readOnly
+            allowResizeInReadOnly
+            rounded={false}
+            showDefaultToolbar={false}
+            toolbar={() => (
+              <XlsxToolbar
+                controller={controller}
+                copyStatus={copyStatus}
+                isCopying={isCopying}
+                onCopy={copySelection}
+                path={path}
+              />
+            )}
+            loadingState={
+              <div {...stylex.props(styles.loading)} role="status">
+                <Spinner label={null} />
+                {t('sessions.fileViewer.office.loading', 'Loading document…')}
+              </div>
+            }
+            errorState={unavailable}
+            fileTooLargeState={unavailable}
+          />
+        </div>
+        {!controller.isLoading && !controller.error && controller.tabs.length > 0 ? (
+          <XlsxSheetBar controller={controller} />
+        ) : null}
       </div>
     </OfficeViewerFrame>
   );

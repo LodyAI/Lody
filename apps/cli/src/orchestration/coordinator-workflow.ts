@@ -359,7 +359,10 @@ export class CoordinatorWorkflow {
         return;
       }
 
-      const output = assistantOutputPreview(handoff.assistant);
+      const output = assistantOutputPreview(handoff.assistant, {
+        sessionId: child.id,
+        turnId: handoff.assistant.id,
+      });
       const itemResult: LodyOperationItemResult = {
         status: 'succeeded',
         ...(label ? { label } : {}),
@@ -504,7 +507,6 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       operation: StoredLodyOperation
     ): Effect.fn.Return<void, unknown> {
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') return;
       const metaRecord = yield* this.ports.metadata(operation.requesterSessionId);
       if (!metaRecord?.meta) return;
       const sessionDoc = yield* this.ports.session(operation.requesterSessionId);
@@ -575,7 +577,7 @@ export class CoordinatorWorkflow {
               (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
             );
             const key = getOperationProgressTargetKey(target);
-            if (userTurn.status === 'failed') {
+            if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
               statuses.set(key, 'failed');
               return;
             }
@@ -914,7 +916,10 @@ export class CoordinatorWorkflow {
       if (handoff?._tag === 'Failed') return targetFailed();
       if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
       if (handoff?._tag === 'Done') {
-        const output = assistantOutputPreview(handoff.assistant);
+        const output = assistantOutputPreview(handoff.assistant, {
+          sessionId: item.target.sessionId,
+          turnId: handoff.assistant.id,
+        });
         return {
           status: 'succeeded',
           ...(item.label ? { label: item.label } : {}),

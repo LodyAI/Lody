@@ -7,8 +7,10 @@ import {
   summarizeAgentRunConfigCapabilities,
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
-  isAntigravityQuotaDisabledEntryType,
   parseRateLimitEntryKey,
+  OFFICIAL_MCP_TEMPLATES,
+  groupWorkspaceMcpServersByOfficialTemplate,
+  describeMcpServer,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
   type AgentRole,
@@ -18,6 +20,14 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import type { RateLimit } from 'acp-extension-core';
+import {
+  formatDidYouMeanSuffix,
+  matchCandidateMachines,
+  resolveMcpAgentConfigSelection,
+  resolveMcpAgentRoleSelection,
+  resolveMcpMachineSelection,
+  type TurnMentionLookup,
+} from '@/mcp/entity-selector';
 import { mapWithConcurrency } from './bounded-concurrency';
 import type { MachinePresenceView } from './loro/doc';
 import {
@@ -58,6 +68,7 @@ export type DiscoverySource = {
   userId: string;
   /** Undefined means there is no active Turn selection to report. */
   selectedMcpServerIds?: readonly string[];
+  turnMentions?: TurnMentionLookup;
   catalogReadiness?(): {
     metadata: boolean;
     workspace: boolean;
@@ -72,6 +83,8 @@ export type DiscoverySource = {
   rateLimits?(machineId: MachineId): Promise<Record<string, RateLimit>>;
   /** Live memory/disk from the Machine itself; undefined when it cannot answer. */
   machineResources?(machine: MachineMeta): Promise<Record<string, unknown> | undefined>;
+  /** Clock for quota reset comparisons; defaults to the wall clock. */
+  nowMs?(): number;
   projects(machineId: MachineId): Promise<LocalProjectMeta[]>;
   roles(): Promise<AgentRole[]>;
   mcpServers(): Promise<WorkspaceMcpServerMeta[]>;
@@ -101,7 +114,7 @@ export function summarizeDiscoveryMcp(
   return {
     id: server.id,
     name: server.name,
-    description: server.description,
+    description: describeMcpServer(server, 'en'),
     transport: server.transport,
     configured: Boolean(server.connection),
     enabledByDefault: server.enabledByDefault === true,
@@ -109,25 +122,68 @@ export function summarizeDiscoveryMcp(
   };
 }
 
+/**
+ * Official templates as an Agent sees them: what each service is, how it signs
+ * in and which workspace entries were made from it. No endpoint, command or
+ * credential field is included, matching the workspace projection.
+ */
+export function summarizeOfficialMcpTemplates(
+  servers: readonly WorkspaceMcpServerMeta[]
+): DiscoveryRow[] {
+  const added = groupWorkspaceMcpServersByOfficialTemplate(servers);
+  return OFFICIAL_MCP_TEMPLATES.map((template) => ({
+    id: `official:${template.id}`,
+    name: template.name,
+    publisher: template.publisher,
+    description: template.description.en,
+    category: template.category,
+    transport: template.connection.transport,
+    authentication: template.authentication,
+    workspaceMcpServerIds: (added.get(template.id) ?? []).map((server) => server.id),
+  }));
+}
+
 export class ResourceDiscovery {
   constructor(private readonly source: DiscoverySource) {}
 
-  async resolveMachine(selector: string): Promise<string> {
+  private async filterVisibleMachines(candidates: readonly MachineMeta[]): Promise<MachineMeta[]> {
     const visible: MachineMeta[] = [];
-    for (const machine of await this.source.machines())
-      if (await this.source.canAccess(machine.id)) visible.push(machine);
-    const exact = visible.find((machine) => machine.id === selector);
-    if (exact) return exact.id;
-    const matches = visible.filter((machine) => machine.name === selector);
-    if (matches.length !== 1)
-      throw new Error(
-        matches.length
-          ? 'Machine name is ambiguous; use its stable id.'
-          : 'Machine not found or not readable.'
-      );
-    const match = matches[0];
-    if (!match) throw new Error('Machine not found or not readable.');
-    return match.id;
+    for (const machine of candidates) {
+      const allowed = await Promise.resolve()
+        .then(() => this.source.canAccess(machine.id))
+        .catch(() => false);
+      if (allowed) visible.push(machine);
+    }
+    return visible;
+  }
+
+  private async resolveMachineCandidates(
+    selector: string,
+    allMachines: readonly MachineMeta[]
+  ): Promise<string | undefined> {
+    const candidates = matchCandidateMachines(selector, allMachines);
+    if (!candidates.length) return undefined;
+    try {
+      return resolveMcpMachineSelection(selector, await this.filterVisibleMachines(candidates))?.id;
+    } catch (error) {
+      if ((error as { code?: string }).code === 'MACHINE_AMBIGUOUS')
+        throw new Error('Machine name is ambiguous; use its stable id.');
+      throw error;
+    }
+  }
+
+  async resolveMachine(selector: string): Promise<string> {
+    const allMachines = await this.source.machines();
+    const exact = allMachines.find((machine) => machine.id === selector);
+    if (exact && (await this.source.canAccess(exact.id))) return exact.id;
+    const resolved = await this.resolveMachineCandidates(selector, allMachines);
+    if (resolved) return resolved;
+    const visible = await this.filterVisibleMachines(allMachines);
+    const hints = formatDidYouMeanSuffix(
+      selector,
+      visible.map((m) => ({ id: m.id, name: m.name }))
+    );
+    throw new Error(`Machine not found or not readable.${hints}`);
   }
 
   private catalogSyncing(resource: DiscoveryResource): boolean {
@@ -148,10 +204,12 @@ export class ResourceDiscovery {
     id?: string
   ): Promise<DiscoveryRow[]> {
     const source = this.source;
-    if (resource === 'mcp')
-      return (await source.mcpServers()).map((server) =>
-        summarizeDiscoveryMcp(server, source.selectedMcpServerIds)
-      );
+    if (resource === 'mcp') {
+      const servers = await source.mcpServers();
+      return query.source === 'official'
+        ? summarizeOfficialMcpTemplates(servers)
+        : servers.map((server) => summarizeDiscoveryMcp(server, source.selectedMcpServerIds));
+    }
     if (resource === 'project' && query.kind === 'github') {
       return (await source.repositories()).map((repo) => ({
         id: repo.fullName,
@@ -322,17 +380,27 @@ export class ResourceDiscovery {
     query = ResourceListSchemas[resource].parse(query);
     if (query.kind === 'github' && query.machineId)
       throw new Error('GitHub repository catalog entries are not bound to a machine.');
-    const rows = (await this.rows(resource, query)).filter(
+    let effectiveMachineId = query.machineId;
+    if (effectiveMachineId && resource !== 'mcp') {
+      const allMachines = await this.source.machines();
+      if (!allMachines.some((machine) => machine.id === effectiveMachineId)) {
+        const resolved = await this.resolveMachineCandidates(effectiveMachineId, allMachines);
+        if (resolved) effectiveMachineId = resolved;
+      }
+    }
+    const effectiveQuery =
+      effectiveMachineId !== query.machineId ? { ...query, machineId: effectiveMachineId } : query;
+    const rows = (await this.rows(resource, effectiveQuery)).filter(
       (row) =>
         matchesDiscoveryQuery(
-          query.query,
+          effectiveQuery.query,
           row.id,
           row.name,
           row.description,
           typeof row.rootPath === 'string' ? row.rootPath : undefined
         ) &&
-        (!query.machineId || row.machineId === query.machineId) &&
-        (!query.onlineStatus || row.onlineStatus === query.onlineStatus)
+        (!effectiveQuery.machineId || row.machineId === effectiveQuery.machineId) &&
+        (!effectiveQuery.onlineStatus || row.onlineStatus === effectiveQuery.onlineStatus)
     );
     const page = discoveryPage(
       rows,
@@ -341,7 +409,11 @@ export class ResourceDiscovery {
       (row) => JSON.stringify([row.kind ?? resource, row.machineId ?? '', row.id])
     );
     if (resource === 'machine')
-      page.items = await this.withMachineDetails(page.items, query.includeResources === true);
+      page.items = await this.withMachineDetails(
+        page.items,
+        query.includeResources === true,
+        query.verbose === true
+      );
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
@@ -359,21 +431,24 @@ export class ResourceDiscovery {
    */
   private async withMachineDetails(
     rows: DiscoveryRow[],
-    includeResources: boolean
+    includeResources: boolean,
+    verbose: boolean
   ): Promise<DiscoveryRow[]> {
+    const nowMs = this.source.nowMs?.() ?? Date.now();
     const machines = includeResources
       ? new Map((await this.source.machines()).map((machine) => [machine.id, machine]))
       : undefined;
     return mapWithConcurrency(rows, MACHINE_DETAIL_CONCURRENCY, async (row) => {
       const rateLimits = await this.source.rateLimits?.(row.id as MachineId).catch(() => undefined);
-      const quota = rateLimits ? summarizeMachineQuota(rateLimits) : [];
+      const quota = rateLimits ? summarizeMachineQuota(rateLimits, nowMs) : [];
       const machine = machines?.get(row.id as MachineId);
       const resources =
         machine && row.onlineStatus !== 'offline'
           ? await this.source.machineResources?.(machine).catch(() => undefined)
           : undefined;
+      const { protocolCapabilities, ...summary } = row;
       return {
-        ...row,
+        ...(verbose ? { ...summary, protocolCapabilities } : summary),
         ...(quota.length ? { quota } : {}),
         ...(includeResources ? { resources: resources ?? 'unavailable' } : {}),
       };
@@ -381,19 +456,78 @@ export class ResourceDiscovery {
   }
 
   async get(resource: 'agent_config' | 'agent_role', id: string, machineId?: string) {
-    const rows = (await this.rows(resource, machineId ? { machineId } : {}, id)).filter(
-      (candidate) => candidate.id === id
-    );
-    const [row] = rows;
-    if (!row) {
-      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
-      throw new Error('RESOURCE_NOT_FOUND: resource does not exist or is not readable.');
+    let resolvedMachineId = machineId;
+    let cachedMachines: MachineMeta[] | undefined;
+    const getMachines = async () => (cachedMachines ??= await this.source.machines());
+    if (resolvedMachineId) {
+      const allMachines = await getMachines();
+      if (!allMachines.some((m) => m.id === resolvedMachineId))
+        resolvedMachineId =
+          (await this.resolveMachineCandidates(resolvedMachineId, allMachines)) ??
+          resolvedMachineId;
     }
+
+    let resolvedId = id;
+    let preferredMachineId: string | undefined;
+    const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
+      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
+      throw new Error(
+        `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
+      );
+    };
+    if (resource === 'agent_role') {
+      const readable = (await this.source.roles()).filter((r) =>
+        canReadAgentRole(r, this.source.userId)
+      );
+      if (!readable.some((r) => r.id === id)) {
+        try {
+          const matched = await resolveMcpAgentRoleSelection({
+            agentRoleSelector: id,
+            ...(resolvedMachineId ? { agentRoleMachineSelector: resolvedMachineId } : {}),
+            roleCatalog: new Map(readable.map((r) => [r.id, r])),
+            requesterUserId: this.source.userId,
+            machines: await getMachines(),
+            canAccessMachine: (mId) => this.source.canAccess(mId),
+            turnMentions: this.source.turnMentions,
+          });
+          resolvedId = matched.role.id;
+          preferredMachineId = matched.explicitOrImpliedMachineId;
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (
+            (error as { retryable?: unknown }).retryable === true ||
+            code === 'AGENT_ROLE_AMBIGUOUS'
+          )
+            throw error;
+          const byNameOrPrefix =
+            code === 'AGENT_ROLE_MACHINE_REQUIRED'
+              ? readable.filter((r) => r.name === id || r.id.startsWith(id))
+              : [];
+          if (byNameOrPrefix.length === 1) resolvedId = byNameOrPrefix[0]!.id;
+          else failNotFound(readable.map((r) => ({ id: r.id, name: r.name })));
+        }
+      }
+    }
+
+    const allRows = await this.rows(
+      resource,
+      resolvedMachineId ? { machineId: resolvedMachineId } : {},
+      resource === 'agent_role' ? resolvedId : undefined
+    );
+    if (resource === 'agent_config' && !allRows.some((c) => c.id === resolvedId))
+      resolvedId =
+        resolveMcpAgentConfigSelection(resolvedId, allRows as unknown as AgentConfigMeta[])?.id ??
+        resolvedId;
+    const rows = allRows.filter((c) => c.id === resolvedId);
+    const row =
+      (preferredMachineId ? rows.find((c) => c.machineId === preferredMachineId) : undefined) ??
+      rows[0];
+    if (!row) failNotFound(allRows.map((c) => ({ id: c.id, name: c.name })));
     // A Role on several machines has one row per machine; all are returned.
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      item: row,
+      item: row!,
       ...(this.catalogSyncing(resource)
         ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
         : {}),
@@ -439,9 +573,7 @@ export function agentConfigQuotaResetAt(
   let latest: number | undefined;
   for (const [key, value] of Object.entries(rateLimits)) {
     if (!isCurrentRateLimit(value)) continue;
-    const parsed = parseRateLimitEntryKey(key);
-    if (isAntigravityQuotaDisabledEntryType(parsed.cliType)) continue;
-    if (parsed.agentConfigId !== agentConfigId) continue;
+    if (parseRateLimitEntryKey(key).agentConfigId !== agentConfigId) continue;
     for (const window of value.windows) {
       if (window.usedPercent < 100) continue;
       const reset = quotaResetMs(window, nowMs);
@@ -451,34 +583,42 @@ export function agentConfigQuotaResetAt(
   return latest === undefined ? undefined : new Date(latest).toISOString();
 }
 
-export function summarizeMachineQuota(rateLimits: Record<string, unknown>) {
-  const nowMs = Date.now();
+/**
+ * A window whose reset has passed describes usage that is gone: rows written by versions
+ * before per-config keys, and configs not used since, are never overwritten, so they are
+ * left out rather than shown as current usage.
+ */
+const windowExpired = (window: RateLimit['windows'][number], nowMs: number): boolean =>
+  typeof window.resetsAtEpochSeconds === 'number' &&
+  Number.isFinite(window.resetsAtEpochSeconds) &&
+  window.resetsAtEpochSeconds * 1000 <= nowMs;
+
+export function summarizeMachineQuota(rateLimits: Record<string, unknown>, nowMs = Date.now()) {
   return Object.entries(rateLimits)
-    .filter((entry): entry is [string, RateLimit] => {
-      if (!isCurrentRateLimit(entry[1])) return false;
-      return !isAntigravityQuotaDisabledEntryType(parseRateLimitEntryKey(entry[0]).cliType);
-    })
+    .filter((entry): entry is [string, RateLimit] => isCurrentRateLimit(entry[1]))
     .flatMap(([key, limit]) => {
       const { agentConfigId } = parseRateLimitEntryKey(key);
-      return limit.windows.map((window) => {
-        const resetsAtMs = quotaResetMs(window, nowMs);
-        return {
-          provider: limit.scope.providerId,
-          ...(limit.scope.modelId ? { model: limit.scope.modelId } : {}),
-          ...(agentConfigId ? { agentConfigId } : {}),
-          ...(limit.limitName ? { limit: limit.limitName } : {}),
-          ...(window.label ? { label: window.label } : {}),
-          usedPercent: window.usedPercent,
-          exhausted: window.usedPercent >= 100,
-          ...(typeof window.resetsAtEpochSeconds === 'number' &&
-          Number.isFinite(window.resetsAtEpochSeconds)
-            ? { resetsAt: new Date(window.resetsAtEpochSeconds * 1000).toISOString() }
-            : {}),
-          ...(window.usedPercent >= 100 && resetsAtMs !== undefined
-            ? { unavailableUntil: new Date(resetsAtMs).toISOString() }
-            : {}),
-        };
-      });
+      return limit.windows
+        .filter((window) => !windowExpired(window, nowMs))
+        .map((window) => {
+          const resetsAtMs = quotaResetMs(window, nowMs);
+          return {
+            provider: limit.scope.providerId,
+            ...(limit.scope.modelId ? { model: limit.scope.modelId } : {}),
+            ...(agentConfigId ? { agentConfigId } : {}),
+            ...(limit.limitName ? { limit: limit.limitName } : {}),
+            ...(window.label ? { label: window.label } : {}),
+            usedPercent: window.usedPercent,
+            exhausted: window.usedPercent >= 100,
+            ...(typeof window.resetsAtEpochSeconds === 'number' &&
+            Number.isFinite(window.resetsAtEpochSeconds)
+              ? { resetsAt: new Date(window.resetsAtEpochSeconds * 1000).toISOString() }
+              : {}),
+            ...(window.usedPercent >= 100 && resetsAtMs !== undefined
+              ? { unavailableUntil: new Date(resetsAtMs).toISOString() }
+              : {}),
+          };
+        });
     })
     .sort((left, right) => right.usedPercent - left.usedPercent)
     .slice(0, MAX_QUOTA_WINDOWS);

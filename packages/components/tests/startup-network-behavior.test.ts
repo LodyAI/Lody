@@ -1042,4 +1042,88 @@ describe('startup network behavior', () => {
     await runtime1.dispose();
     await runtime2.dispose();
   });
+
+  it('treats authRequired during startup ACP capability refresh as settled without warning or re-probing on reconnect', async () => {
+    const workspaceId = 'ws-startup-acp-auth-required';
+    const machineId = 'machine-startup-acp-auth-required' as MachineId;
+    const configId = 'config-auth-required' as AgentConfigId;
+    const agentConfig: AgentConfigMeta = {
+      id: configId,
+      machineId,
+      name: 'Cursor',
+      cliType: 'registry',
+      agentType: 'cursor',
+      env: {},
+      prompt: '',
+    };
+
+    mocks.setListDocImpl(async () => [
+      { docId: `machine-${machineId}`, meta: { id: machineId }, exists: true },
+    ]);
+    mocks.setOpenFlockDocImpl(async () => ({
+      flock: {
+        scan: vi.fn(() => [{ key: machineFlockKeys.agentConfig(configId), value: agentConfig }]),
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      syncOnce: vi.fn(async () => ({
+        ok: true,
+        transports: [{ transportId: 'cloud', ok: true, failures: [] }],
+      })),
+      joinRoom: vi.fn(),
+    }));
+    let attempts = 0;
+    mocks.setRpcRefreshImpl(async (options) => {
+      attempts += 1;
+      return {
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId,
+        configId: options.configId,
+        cliType: 'registry',
+        agentType: 'cursor',
+        success: false,
+        authRequired: true,
+        error: 'Authentication required',
+      };
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      getAuthorizedMachineIds: () => new Set([machineId]),
+    });
+
+    try {
+      mocks.emitPresenceSnapshot({
+        [`machine:${machineId}`]: {
+          kind: 'machine',
+          machineId,
+          updatedAt: Date.now() + 60_000,
+        },
+      });
+      publishPresenceState('synced');
+      mocks.runCooldown();
+      await flushPromises();
+      await vi.waitFor(() => expect(attempts).toBe(1));
+
+      // Presence reconnect must not re-probe a provider that already answered authRequired.
+      publishPresenceState('connecting');
+      publishPresenceState('synced');
+      mocks.runCooldown();
+      await flushPromises();
+
+      expect(attempts).toBe(1);
+      expect(
+        warnSpy.mock.calls.filter(
+          (call) => call[0] === 'createWorkspaceRuntime: startup ACP capability refresh failed'
+        )
+      ).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      await runtime.dispose();
+    }
+  });
 });

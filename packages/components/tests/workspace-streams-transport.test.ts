@@ -31,6 +31,12 @@ import {
 import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { encodeCbor } from '@lody/e2ee-core/protocol';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
+import {
+  DS_WS_SUBPROTOCOL_V1_1,
+  decodeClientFrame,
+  encodeServerFrame,
+  type WsServerFrame,
+} from '@loro-dev/streams-client';
 import { InMemoryRemoteCursorStore, PayloadProtectionError } from '@loro-dev/streams-crdt';
 import {
   getStreamsHttpFallbackCounts,
@@ -2881,5 +2887,219 @@ describe('workspace Flock snapshot probe deduplication', () => {
     await expect(store.load(targetUrl)).resolves.toEqual(baseCursor);
     expect(headCalls).toBe(2);
     expect(getStreamsHttpFallbackCounts()['snapshot-probe']).toBe(2);
+  });
+
+  it('probes an open Streams WebSocket with PING on verifyLive reconnect and drops dead sockets', async () => {
+    createMetaServer();
+    const metaFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/ds/ws') {
+        return new Response(null, {
+          status: 426,
+          headers: { 'Sec-WebSocket-Protocol': DS_WS_SUBPROTOCOL_V1_1 },
+        });
+      }
+      return metaFetch(input, init);
+    });
+    let dropPongs = false;
+    const sockets: FakeWs[] = [];
+    const pings: Array<{ socketIndex: number; seq: bigint }> = [];
+    const joins: number[] = [];
+
+    class FakeWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = FakeWs.CONNECTING;
+      binaryType = 'arraybuffer';
+      protocol: string;
+      onopen: ((event: Event) => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onclose: ((event: CloseEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+      private readonly index: number;
+      private readonly v11: boolean;
+
+      constructor(
+        public readonly url: string,
+        protocols?: string | string[] | { protocols?: string[] }
+      ) {
+        this.index = sockets.length;
+        const requested = Array.isArray(protocols)
+          ? protocols[0]
+          : typeof protocols === 'string'
+            ? protocols
+            : protocols?.protocols?.[0];
+        this.protocol = requested ?? DS_WS_SUBPROTOCOL_V1_1;
+        this.v11 = this.protocol === DS_WS_SUBPROTOCOL_V1_1;
+        sockets.push(this);
+        queueMicrotask(() => {
+          if (this.readyState !== FakeWs.CONNECTING) return;
+          this.readyState = FakeWs.OPEN;
+          this.emit('open', new Event('open'));
+        });
+      }
+
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        const set = this.listeners.get(type) ?? new Set();
+        set.add(listener);
+        this.listeners.set(type, set);
+      }
+
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      private emit(type: string, event: unknown) {
+        if (type === 'open') this.onopen?.(event as Event);
+        if (type === 'message') this.onmessage?.(event as MessageEvent);
+        if (type === 'close') this.onclose?.(event as CloseEvent);
+        if (type === 'error') this.onerror?.(event as Event);
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+
+      private sendServer(frame: WsServerFrame) {
+        if (this.readyState !== FakeWs.OPEN) return;
+        const bytes = encodeServerFrame(frame, this.v11);
+        this.emit('message', {
+          data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        });
+      }
+
+      send(data: ArrayBuffer | Uint8Array) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const frame = decodeClientFrame(bytes, this.v11);
+        if (frame.type === 'auth') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'auth_ok',
+              reqId: frame.reqId,
+              expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+            })
+          );
+          return;
+        }
+        if (frame.type === 'join') {
+          const offset =
+            frame.offsetMode === 'numeric' && frame.offset !== undefined ? frame.offset : 100n;
+          if (!frame.headOnly) joins.push(this.index);
+          queueMicrotask(() => {
+            this.sendServer({
+              type: 'join_ok',
+              alias: frame.alias,
+              startOffset: offset,
+              streamClosed: false,
+              contentType: 'application/octet-stream',
+              ...(this.v11 ? { tailOffset: offset } : {}),
+            });
+            if (frame.headOnly) {
+              this.sendServer({
+                type: 'left',
+                alias: frame.alias,
+                serverInitiated: false,
+              });
+              return;
+            }
+            this.sendServer({
+              type: 'ctrl',
+              alias: frame.alias,
+              nextOffset: offset,
+              upToDate: true,
+              streamClosed: false,
+            });
+          });
+          return;
+        }
+        if (frame.type === 'leave') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'left',
+              alias: frame.alias,
+              serverInitiated: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'append') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'ack',
+              reqId: frame.reqId,
+              nextOffset: 100n,
+              created: false,
+              duplicate: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'ping') {
+          pings.push({ socketIndex: this.index, seq: frame.seq });
+          if (!dropPongs) {
+            queueMicrotask(() => this.sendServer({ type: 'pong', seq: frame.seq }));
+          }
+        }
+      }
+
+      close(code = 1000, reason = '') {
+        if (this.readyState === FakeWs.CLOSED) return;
+        this.readyState = FakeWs.CLOSED;
+        queueMicrotask(() => this.emit('close', { code, reason, wasClean: code === 1000 }));
+      }
+    }
+
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    vi.stubGlobal('WebSocket', FakeWs as unknown as typeof WebSocket);
+    const workspaceId = `ws-verify-live-${++sequence}` as WorkspaceId;
+    const tab = await openTab(workspaceId, undefined, true);
+    const transport = createWorkspaceStreamsTransport({
+      content: { mode: 'plaintext' },
+      repo: tab.repo,
+      workspaceId,
+      authPoolKey: `${workspaceId}:account-a`,
+      documentRemoteCursorStore: createResilientRemoteCursorStore({ dbName: tab.cursorDbName }),
+      auth: async () => 'streams-jwt',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      webSocketEnabled: true,
+    });
+    openTransports.add(transport);
+    await settle(tab.repo.addTransport('cloud', transport, { ephemeral: true }));
+    const metaSub = await settle(tab.repo.joinMetaRoom());
+    await settle(metaSub.firstSyncedWithRemote);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    const joinsBeforeReconnect = joins.length;
+    expect(joinsBeforeReconnect).toBeGreaterThanOrEqual(1);
+
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(1), { interval: 0 });
+    expect(pings[0]?.socketIndex).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    expect(joins).toHaveLength(joinsBeforeReconnect);
+
+    dropPongs = true;
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(2), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(60);
+    await vi.waitFor(() => expect(sockets[0]?.readyState).toBe(FakeWs.CLOSED), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { interval: 0 });
+    await vi.waitFor(() => expect(metaSub.status).toBe('joined'), { interval: 0 });
+    metaSub.unsubscribe();
   });
 });

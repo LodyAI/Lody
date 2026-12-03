@@ -152,6 +152,10 @@ export const daemonCommand = new Command('daemon')
       .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
       .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
       .option(
+        '--paired-workspace <account/workspace>',
+        'Run only an already paired encrypted workspace, without account login'
+      )
+      .option(
         '--skip-auth-check',
         'Skip the backend connectivity and sign-in check before entering daemon mode'
       )
@@ -165,6 +169,14 @@ export const daemonCommand = new Command('daemon')
         const passthroughArgs = buildDaemonStartPassthroughArgs(options, cmd.args);
         const platformKind = getCliPlatformKind();
 
+        if (options.pairedWorkspace && (platformKind !== 'cloud' || options.auth !== undefined)) {
+          console.error(
+            'Paired workspace mode requires cloud composition and cannot use account authentication.'
+          );
+          await exitDaemonCommand(1);
+          return;
+        }
+
         if (platformKind === 'local' && options.auth) {
           console.error('--auth is not available on the local platform.');
           await exitDaemonCommand(1);
@@ -174,7 +186,11 @@ export const daemonCommand = new Command('daemon')
         // The daemon runner is detached, so a credential problem discovered
         // inside it is invisible. Resolve authentication in this foreground
         // process first — including the interactive device-authorization flow.
-        if (platformKind === 'cloud' && (options.auth || !options.skipAuthCheck)) {
+        if (
+          platformKind === 'cloud' &&
+          !options.pairedWorkspace &&
+          (options.auth || !options.skipAuthCheck)
+        ) {
           createHybridLogger({ level: 'info' });
           const logger = getLogger('daemon');
           const authClient = new AuthClient(logger);
@@ -403,7 +419,8 @@ export const daemonCommand = new Command('daemon')
       .description('Restart the lody daemon (stop if running, then start)')
       .allowUnknownOption(true)
       .action(async (_options: unknown, cmd: Command) => {
-        const passthroughArgs = cmd.args;
+        const passthroughArgs =
+          cmd.args.length > 0 ? cmd.args : (readPidFileRecord()?.startArgs ?? []);
 
         captureDaemonEvent('daemon_restart_requested');
         const runningProbeHealth = await fetchLocalProbeHealth();

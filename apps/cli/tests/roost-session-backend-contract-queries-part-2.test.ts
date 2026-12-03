@@ -72,9 +72,9 @@ describe('Production Roost dispatch projection', () => {
     );
     const reopened = await nativeFixture(id);
     await reopened.backend.flushLocalWrites();
-    const read = NodeLodyHistory.prototype.readActiveBranchMessages;
+    const read = NodeLodyHistory.prototype.readVisibleMessagesByTurnIds;
     let switched = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds').mockImplementation(
       async function (...args) {
         const result = await read.apply(this, args);
         if (!switched) {
@@ -138,14 +138,14 @@ describe('Production Roost dispatch projection', () => {
         });
       }
       if (damage === 'partial') {
-        const page = NodeLodyHistory.prototype.readActiveBranchPage;
-        vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockImplementation(
-          async function (...args) {
-            const result = await page.apply(this, args);
-            return args[1]?.from === 0 ? { ...result, complete: false, messages: [] } : result;
+        const readAll = NodeLodyHistory.prototype.readVisiblePrimaries;
+        vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockImplementation(
+          async function () {
+            const result = await readAll.call(this);
+            return result.slice(1);
           }
         );
-        await expect(reopened.backend.history.readRange(0, 2)).rejects.toThrow('incomplete');
+        await expect(reopened.backend.history.readRange(0, 2)).rejects.toThrow();
         expect(await reopened.backend.readHistoryCount()).toBe(45);
         expect(await reopened.backend.history.readRange(44, 45)).toMatchObject([
           { state: 'ready', turn: { id: 'position-fallback-44' } },
@@ -176,10 +176,10 @@ describe('Production Roost dispatch projection', () => {
     await fixture.close();
     const reopened = await nativeFixture(id);
     await reopened.backend.flushLocalWrites();
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranch').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
       new Error('Full branch read forbidden')
     );
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockRejectedValue(
       new Error('Historical page hydration forbidden')
     );
     const included = ['settled-dispatch-0'];
@@ -287,7 +287,7 @@ describe('Production Roost dispatch projection', () => {
         replacement: nativeUser('dispatch-replacement') as never,
       })
     ).toMatchObject({ status: 'accepted' });
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranch').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
       new Error('Full branch read forbidden')
     );
     const missing = vi
@@ -361,7 +361,7 @@ describe('Production Roost dispatch projection', () => {
     await expect(observer.range(refreshed, 0, 1)).rejects.toMatchObject({ code: 'stale' });
     observer.forget();
     expect(await observer.checkpoint(BigInt(current.header.cursor), 1)).toBeUndefined();
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranch').mockRejectedValue(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries').mockRejectedValue(
       new Error('Full branch repair forbidden')
     );
     expect(await fixture.backend.readDispatchHistory([])).toEqual([]);

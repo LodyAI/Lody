@@ -7,6 +7,7 @@ import { RepoSyncError, RepoTransportError } from 'loro-repo';
 import {
   createLoroStreamUrl,
   loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsShardUrls,
@@ -47,6 +48,8 @@ export type WorkspaceStreamsTransportOptions = {
   auth: ConstructorParameters<typeof StreamsTransportAdapter>[0]['auth'];
   streamsBaseUrl: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
+  authPoolKey?: string;
   shardHostSuffix: string | undefined;
   /** Explicit transport policy, separate from workspace admission evidence. */
   content: WorkspaceStreamsContent;
@@ -130,7 +133,8 @@ export const createWorkspaceStreamsTransport = (
         ...loroStreamsWebSocketOptions(
           options.webSocketEnabled === true,
           options.streamsBaseUrl,
-          options.workspaceId
+          options.authPoolKey ?? options.workspaceId,
+          options.webSocketAuth
         ),
         baseUrl: options.streamsBaseUrl,
         shardUrls: getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix),

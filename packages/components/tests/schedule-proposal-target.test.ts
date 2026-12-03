@@ -386,6 +386,31 @@ describe('schedule-save-blockers', () => {
         collectScheduleSaveBlockers(ready({ destination: { kind: 'own_session', epoch: 0 } }), t)
       ).toEqual([]);
     });
+
+    it('requires schedules v4 only when explicit mcpServerIds are configured', () => {
+      const v3Machine = {
+        ...machine!,
+        protocolCapabilities: { schedules: 3 },
+      };
+      // Inheriting defaults stays compatible with v3 machines.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: undefined }), t)
+      ).toEqual([]);
+      // Explicit empty [] or non-empty selections require v4.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: [] }), t)
+      ).toContain(en['schedules.mcp.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({ machine: v3Machine, mcpServerIds: ['mcp-github' as never] }),
+          t
+        )
+      ).toContain(en['schedules.mcp.upgrade']);
+      // Current protocol (v4) allows explicit selections.
+      expect(
+        collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)
+      ).toEqual([]);
+    });
   });
 });
 

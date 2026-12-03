@@ -115,6 +115,9 @@ import {
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 
+/** Keyboard focus scrolls a row clear of the pinned section and subsection headers. */
+const STICKY_SECTION_HEADER_CLEARANCE = '60px';
+
 const shellStyles = stylex.create({
   recovery: {
     marginTop: 'calc(var(--spacing) * 3)',
@@ -213,8 +216,13 @@ const shellStyles = stylex.create({
   trayPadding: { padding: themeSpace[1] },
   trayItem: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   chatsPadding: { paddingTop: themeSpace[2] },
-  viewportDesktop: { paddingInline: themeSpace[1.5], paddingBottom: themeSpace[3] },
+  viewportDesktop: {
+    paddingInline: themeSpace[1.5],
+    paddingBottom: themeSpace[3],
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+  },
   viewportMobile: {
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
@@ -2246,9 +2254,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last topContent item is the GitHub
-                  Worktrees section header, whose repo list renders just below
-                  as the sibling SessionList — the header must hug its content. */}
+                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
                 {topContent ? (
                   <div
                     className={

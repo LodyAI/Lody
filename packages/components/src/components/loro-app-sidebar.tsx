@@ -558,6 +558,8 @@ import {
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarSectionHeader,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SidebarGroupActivityMark,
   SidebarSessionMetaLine,
   SessionRowOpenedByMenuItems,
@@ -981,7 +983,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>
-                  <SessionRowWorktreeIndicator isWorktree={showWorktreeIcon} />
+                  <SessionRowWorktreeIndicator isWorktree={showWorktreeIcon} atEnd={!showPr} />
                   {showPr ? (
                     <SessionPrIcon compact prStatus={prStatus} prCiState={prInfo.ciState} />
                   ) : null}
@@ -1465,7 +1467,10 @@ export const LocalProjectItem = memo(function LocalProjectItem({
     [sessionsForProject]
   );
   const revealPath = onRevealProject && formattedPath ? formattedPath : null;
-  const editProjectLabel = t('sidebar.localProjects.editProject', 'Edit project…');
+  const editProjectLabel = t(
+    'sidebar.localProjects.editProject',
+    'Combine with other folders or repositories…'
+  );
   const startCoordinatorLabel = t(
     'sidebar.localProjects.startCoordinator',
     'Start coordinator conversation'
@@ -1635,7 +1640,8 @@ export const LocalProjectItem = memo(function LocalProjectItem({
       <div
         className={cn(
           'group',
-          stylex.props(appStyles.flexRow, appStyles.projectListSpacing).className
+          stylex.props(appStyles.flexRow, appStyles.projectListSpacing).className,
+          SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS
         )}
       >
         <ContextMenu.Root onOpenChange={setProjectMenuOpen}>
@@ -1912,11 +1918,6 @@ const SortableLocalProjectItem = memo(
     prev.canReorder === next.canReorder &&
     localProjectItemPropsEqual(prev, next)
 );
-
-export const hasWorkspaceSidebarTopContent = (
-  localProjectSectionCount: number,
-  showGithubWorktrees: boolean
-): boolean => localProjectSectionCount > 0 || showGithubWorktrees;
 
 const EMPTY_REPO_STATES: SessionListRepoState[] = [];
 
@@ -3906,14 +3907,20 @@ export function LoroAppSidebar({
     (projectId: string) => requestProjectEditor({ kind: 'delete', projectId }),
     [requestProjectEditor]
   );
+  const handleFolderReady = useCallback(
+    (folder: { machineId: MachineId; localProjectId: string }) =>
+      handleNavigateToProject(folder.machineId, folder.localProjectId),
+    [handleNavigateToProject]
+  );
   const handleEditLocalProject = useCallback(
     (machineId: MachineId, localProjectId: string, name: string) =>
       requestProjectEditor({
         kind: 'create',
         seedSourceKey: `local:${machineId}:${localProjectId}`,
         seedName: name,
+        onFolderReady: handleFolderReady,
       }),
-    [requestProjectEditor]
+    [handleFolderReady, requestProjectEditor]
   );
   const handleEditRepoProject = useCallback(
     (repoFullName: string) =>
@@ -3921,8 +3928,9 @@ export function LoroAppSidebar({
         kind: 'create',
         seedSourceKey: `github:${repoFullName.toLowerCase()}`,
         seedName: repoFullName.split('/').pop() ?? repoFullName,
+        onFolderReady: handleFolderReady,
       }),
-    [requestProjectEditor]
+    [handleFolderReady, requestProjectEditor]
   );
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
@@ -3965,8 +3973,10 @@ export function LoroAppSidebar({
     pinnedItems.length === 0 && pinSections.length === 0 ? sidebarFilterPopover : null;
   const localProjectsTopContent =
     localProjectSections.length === 0 ? null : (
-      // Sections carry their own bottom margin (see sidebarTopContent): 12px
-      // when expanded, 4px when collapsed so folded sections stack compactly.
+      // Sections carry their own bottom margin: 12px expanded (wider than the
+      // 10px between repo groups and the 2-4px between a section header and its
+      // content, so headers bind to the list below them), 4px collapsed so a
+      // stack of folded sections reads as one compact block.
       <div>
         {localProjectSections.map((section, sectionIndex) => {
           const sectionCollapsed =
@@ -4049,7 +4059,12 @@ export function LoroAppSidebar({
 
           return (
             <div key={section.sectionKey} className={SIDEBAR_TOP_GROUP_SPACING(sectionCollapsed)}>
-              <div {...stylex.props(appStyles.projectListSpacing)}>
+              <div
+                className={cn(
+                  stylex.props(appStyles.projectListSpacing).className,
+                  SIDEBAR_STICKY_SECTION_HEADER_CLASS
+                )}
+              >
                 {/* No icon: a machine group reads like GitHub Worktrees and
                     Chats. "Offline" marks the exception, and hovering the
                     header tells what the group is (owner, status, OS). */}
@@ -4479,18 +4494,13 @@ export function LoroAppSidebar({
         : null,
     [githubWorktreesSectionCollapsed, sendStates, workspaceRepoSessions]
   );
-  const sidebarTopContent = hasWorkspaceSidebarTopContent(
-    localProjectSections.length,
-    showGithubWorktrees
-  ) ? (
-    // Sections carry their own bottom margin: 12px expanded (wider than the
-    // 10px between repo groups and the 2-4px between a section header and its
-    // content, so headers bind to the list below them), 4px collapsed so a
-    // stack of folded sections reads as one compact block.
-    <div>
-      {localProjectsTopContent}
-
-      {showGithubWorktrees ? (
+  // The repo list renders this header itself, so it pins while the repos scroll.
+  // Memoized: it rides in `sidebarSessionListProps`, whose identity keeps the list memoized.
+  const githubWorktreesHeaderAction =
+    localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined;
+  const githubWorktreesHeader = useMemo(
+    () =>
+      showGithubWorktrees ? (
         <SidebarSectionHeader
           label={githubWorktreesLabel}
           collapsed={githubWorktreesSectionCollapsed}
@@ -4498,13 +4508,20 @@ export function LoroAppSidebar({
           isMobile={isMobile}
           toggleLabel={toggleLabel}
           onToggleCollapsed={handleToggleGithubWorktreesSection}
-          action={
-            localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined
-          }
+          action={githubWorktreesHeaderAction}
         />
-      ) : null}
-    </div>
-  ) : null;
+      ) : null,
+    [
+      githubWorktreesCollapsedActivity,
+      githubWorktreesHeaderAction,
+      githubWorktreesLabel,
+      githubWorktreesSectionCollapsed,
+      handleToggleGithubWorktreesSection,
+      isMobile,
+      showGithubWorktrees,
+      toggleLabel,
+    ]
+  );
 
   // Chats renders after the GitHub Worktrees list so it reads as the last
   // section in Workspace mode.
@@ -4593,10 +4610,12 @@ export function LoroAppSidebar({
       onOpenPullRequest: handleOpenTaskPullRequest,
       onNavigateToNewSession: handleNavigateToNewSession,
       getSessionHref,
+      sectionHeader: githubWorktreesHeader,
     }),
     [
       activeNewSessionGroup,
       getSessionHref,
+      githubWorktreesHeader,
       githubWorktreesSectionCollapsed,
       handleArchiveSession,
       handleMarkSessionUnread,
@@ -4713,7 +4732,7 @@ export function LoroAppSidebar({
   const handleInviteClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
-    openSettings('account');
+    openSettings('workspace');
   }, [closeMobileDrawer, openSettings, workspaceSlug]);
 
   const handleLinkRepoClicked = useCallback(() => {
@@ -4960,7 +4979,7 @@ export function LoroAppSidebar({
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
-            {sidebarTopContent}
+            {localProjectsTopContent}
           </>
         }
         desktopFilterAction={sidebarFilterPopover ?? undefined}

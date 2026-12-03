@@ -14,6 +14,7 @@ import {
 import { ClientCustodyError, LedgerFeedStore, WorkspaceScope } from '@lody/e2ee-core/services';
 import { indexedDbClientStores } from '@lody/e2ee-core/adapters/indexeddb';
 import { verifyPersonalOffer } from '@lody/e2ee-client';
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import type {
   E2eeRuntimeFactory,
   E2eeWorkspacePrepareInput,
@@ -77,12 +78,13 @@ export function mobilePersonalHost(
     }
     return creation;
   };
+  const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL);
+  const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL);
+  const remoteMachineEndpoints =
+    deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : undefined;
   const entry = personalEntry({
     run,
-    remoteMachineEndpoints: {
-      deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
-      ingressUrl: import.meta.env.VITE_SERVER_URL ?? '',
-    },
+    ...(remoteMachineEndpoints ? { remoteMachineEndpoints } : {}),
     ...(iroh ? { iroh: true } : {}),
     pins: personalEntryPins('lody-e2ee:mobile:v1:entry-pins'),
     ports: (input) => {

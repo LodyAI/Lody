@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Effect, Layer } from 'effect';
 import { Automations, AutomationHost } from './runtime/engine';
@@ -12,7 +15,10 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
-import { SessionAutomationAuthority } from '@/session/session-automation-authority';
+import {
+  SessionAutomationAuthority,
+  type AutomationSessionAdmission,
+} from '@/session/session-automation-authority';
 import { shouldWatchSession } from '@/session/session-dispatch-logic';
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import type { Logger } from '@/utils/logger';
@@ -23,6 +29,7 @@ import type { WorkspaceSummary } from '@/lib/workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { AutomationLedger } from './storage/ledger';
 import { AutomationSessionActionsLegacy } from './actions/session-actions-legacy';
+import { createAutomationWorkspaceLegacy } from './workspace-legacy';
 
 function required<A>(value: A | undefined): A {
   if (value === undefined) throw new Error('Required value missing');
@@ -105,11 +112,24 @@ function groupFixture() {
       return doc;
     },
   } as unknown as LoroDocumentManager;
+  let admit: ((args: AutomationSessionAdmission) => Promise<boolean>) | undefined;
   const authority = new SessionAutomationAuthority({
     manager,
     machineId: 'machine',
     execution: {
-      acceptAutomationInput: async () => true,
+      setAutomationObservations: noop,
+      setAutomationAdmission: (check: typeof admit) => {
+        admit = check;
+      },
+      acceptAutomationInput: async (args: {
+        sessionId: SessionId;
+        turnId: string;
+        userId: string;
+        config: { _lodyAutomation?: AutomationSessionAdmission['origin'] };
+      }) => {
+        const origin = args.config._lodyAutomation;
+        return admit ? !!origin && admit({ ...args, origin }) : true;
+      },
       automationInputDisposition: () => 'unsubmitted',
       hasBlockedAutomationExecution: () => false,
       getExecutionSnapshot: (id: SessionId) => ({ hasRewriteBarrier: barriers.has(id) }),
@@ -138,6 +158,7 @@ function groupFixture() {
     authority,
     editors,
     manager,
+    logger,
     meta,
     writes,
     barriers,
@@ -163,6 +184,87 @@ const evaluateAutomationProgram = (
 const allowed = async () => ({ value: 'yes' as const, reason: 'current' });
 
 describe('Automation Session authority', () => {
+  it('queues Auto delivery after the shared tab settles even with an opened remote Session', async () => {
+    const f = groupFixture();
+    const prUrl = 'https://github.com/owner/repo/pull/1';
+    const meta = {
+      ...required(f.meta.get(f.rootId)),
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+    };
+    f.meta.set(f.rootId, meta);
+    const remoteId = 'remote-research' as SessionId;
+    f.meta.set(remoteId, {
+      ...required(f.meta.get(f.childId)),
+      id: remoteId,
+      machineId: 'remote-machine' as SessionMeta['machineId'],
+      parentSessionId: undefined,
+      openedBySessionId: f.rootId,
+    });
+    f.barriers.add(f.childId);
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-auto-delivery-'));
+    vi.useFakeTimers();
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    let host: Awaited<ReturnType<typeof createAutomationWorkspaceLegacy>> | undefined;
+    try {
+      host = await createAutomationWorkspaceLegacy({
+        lody: {
+          documentManager: f.manager,
+          getAutomationSessionAuthority: () => f.authority,
+          hasAutomationSessionWork: () => false,
+        } as unknown as Lody,
+        auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+        workspace: { id: 'workspace', contentMode: 'plaintext' } as WorkspaceSummary,
+        logger: f.logger,
+      });
+      await host.recordObservations(
+        meta,
+        'owner/repo',
+        [
+          {
+            number: 1,
+            url: prUrl,
+            status: 'open',
+            headSha: 'a'.repeat(40),
+            headRefName: 'feature',
+            ciState: 'f',
+            mergeState: null,
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now()
+      );
+      await host.command({
+        type: 'configure',
+        sessionId: f.rootId,
+        settings: { autoDeliver: { fixCi: true, resolveConflicts: false, merge: false } },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      const receipt = required(
+        host.ledger.activities().find((activity) => activity.event.source === 'lody/auto-delivery')
+      );
+      const backend = await createSessionBackend(await f.manager.getOrCreateSessionDoc(f.rootId));
+      expect(host.ledger.receipt(receipt.id)).toMatchObject({
+        state: 'blocked',
+        reason: 'session_work_active',
+      });
+      expect(await backend.getMessageQueue()).toEqual([]);
+
+      f.barriers.delete(f.childId);
+      expect(await f.authority.settled(f.rootId, 'user', receipt.id)).toMatchObject({
+        value: 'unknown',
+        reason: 'owner_unavailable',
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await backend.getMessageQueue()).toMatchObject([{ operationId: receipt.id }]);
+      expect(host.ledger.receipt(receipt.id)).toMatchObject({ state: 'queued' });
+    } finally {
+      await host?.dispose();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])(
     'activates an idle unwatched session after queue signal persistence failure: %s',
     async (failSignal) => {

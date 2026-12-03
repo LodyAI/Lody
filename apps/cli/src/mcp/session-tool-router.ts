@@ -1,5 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import {
+  actionOfCall,
   commandHelpReminder,
   type LodyToolConfig,
   type LodyToolExtra,
@@ -41,7 +42,11 @@ export function createSessionToolRegistrar(
             ? parsed.error.issues
             : [
                 ...parsed.error.issues,
-                { code: 'custom', path: [], message: commandHelpReminder(name) },
+                {
+                  code: 'custom',
+                  path: [],
+                  message: commandHelpReminder(name, actionOfCall(config.actions, args)),
+                },
               ]
         );
       }

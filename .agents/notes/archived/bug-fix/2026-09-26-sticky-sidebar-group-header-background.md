@@ -1,6 +1,7 @@
 # Sticky sidebar group headers need `bg-sidebar`, not `bg-sidebar-background`
 
 Status: implemented
+Archived: 2026-12-02
 Translation: current
 
 [中文](2026-09-26-sticky-sidebar-group-header-background.zh.md)
@@ -21,7 +22,7 @@ production section DOM in a scrollable box as regression coverage.
 ## Decision and evidence
 
 The defect came with the group-label rework
-([deep-sea palette](../feature/2026-09-25-deep-sea-palette-and-sidebar-groups.md)):
+([deep-sea palette](../../implemented/feature/2026-09-25-deep-sea-palette-and-sidebar-groups.md)):
 `sticky top-0 z-10 bg-sidebar-background` looks like the sidebar surface
 utility, but the theme key for `--sidebar-background` is `sidebar.DEFAULT`, so
 `bg-sidebar-background` resolves to nothing and the header stayed transparent.

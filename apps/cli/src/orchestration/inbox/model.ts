@@ -1,5 +1,6 @@
 import { inspect } from 'node:util';
 import { Data } from 'effect';
+import { historyOperationCompletion } from '../output-preview';
 import type {
   SessionTurnInputConfig,
   LodyOperationKind,
@@ -84,7 +85,9 @@ export const batchHistoryMembers = (
       operationId: member.operationId,
       operationKind: member.operationKind,
       ...(member.originThreadId ? { originThreadId: member.originThreadId } : {}),
-      completion: member.completion as OperationCompletionContent['completion'],
+      completion: historyOperationCompletion(
+        member.completion as OperationCompletionContent['completion']
+      ),
     };
     const size = Buffer.byteLength(JSON.stringify(item), 'utf8');
     if (bytes + size > INBOX_PREVIEW_BYTES) break;

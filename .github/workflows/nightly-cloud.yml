@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Release mode (verified = full E2E + validate; emergency = skip all tests and validate)
+        description: Release mode (verified = full E2E + validate; emergency = skip all tests and validate; gate-only = run validate and E2E without publishing)
         type: choice
         required: true
         default: verified
         options:
           - verified
           - emergency
+          - gate-only
       expected_sha:
         description: Optional 40-char commit SHA on main to freeze and publish
         type: string
@@ -23,11 +24,17 @@ on:
         type: string
         required: false
         default: ''
+      harness_ref:
+        description: Private self-host E2E harness branch, tag or SHA (try fixture changes with mode=gate-only before merging them)
+        type: string
+        required: false
+        default: main
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: lody-desktop-nightly
+  # A gate-only trial must not hold the publishing lock.
+  group: lody-desktop-nightly${{ inputs.mode == 'gate-only' && '-gate-only' || '' }}
   queue: max
   cancel-in-progress: false
 jobs:
@@ -58,12 +65,17 @@ jobs:
         with:
           name: nightly-candidate-${{ github.run_id }}
           path: candidate
+      - name: Reject an unmerged harness for a publishing run
+        if: inputs.harness_ref != '' && inputs.harness_ref != 'main' && inputs.mode != 'gate-only'
+        run: |-
+          echo '::error::harness_ref selects an unmerged harness and is accepted only with mode=gate-only.'
+          exit 1
       - name: Admit and freeze source pair
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
           NIGHTLY_BUILD_NUMBER_OFFSET: ${{ vars.NIGHTLY_BUILD_NUMBER_OFFSET }}
-          NIGHTLY_RELEASE_MODE: ${{ inputs.mode || 'verified' }}
+          NIGHTLY_RELEASE_MODE: ${{ inputs.mode == 'gate-only' && 'verified' || inputs.mode || 'verified' }}
           NIGHTLY_EXPECTED_SHA: ${{ inputs.expected_sha || '' }}
           NIGHTLY_RELEASE_REASON: ${{ inputs.reason || '' }}
         run: |-
@@ -120,8 +132,10 @@ jobs:
         run: node apps/electron/nightly-release.mjs prepare candidate/candidate.json
     if: >-
       !cancelled() &&
+      inputs.mode != 'gate-only' &&
       needs.candidate.result == 'success' &&
       needs.candidate.outputs.publish == 'true' &&
+      needs.e2e-gate.outputs.preempted != 'true' &&
       ((needs.validate.result == 'success' && needs.e2e-gate.result == 'success') ||
       (needs.validate.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.candidate.outputs.skip-validate == 'true'))
   e2e-gate:
@@ -131,6 +145,7 @@ jobs:
     with:
       source-sha: ${{ needs.candidate.outputs.oss-sha }}
       target-environment: cloud-nightly
+      harness-ref: ${{ inputs.harness_ref || 'main' }}
     secrets: inherit
   validate:
     needs: candidate
@@ -315,6 +330,10 @@ jobs:
           node-version: 22.23.4
           cache: pnpm
       - name: Install exact composition dependencies
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
         run: corepack pnpm install --frozen-lockfile --prefer-offline
       - name: Export frozen identity
         id: identity
@@ -929,7 +948,8 @@ jobs:
               sha: process.env.NIGHTLY_SHA,
             });
 
-            core.info(`Published source tagged: ${tag}`);
+            if (tag) core.info(`Published source tagged: ${tag}`);
+            else core.warning('Published but not tagged: main changed workflow files after admission.');
   notify-feishu:
     needs:
       - candidate
@@ -946,7 +966,7 @@ jobs:
       - publish-android
       - publish-cli
       - tag-release
-    if: always() && needs.candidate.outputs.publish == 'true'
+    if: always() && needs.candidate.outputs.publish == 'true' && inputs.mode != 'gate-only'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     steps:
@@ -966,5 +986,6 @@ jobs:
           RELEASE_MODE: ${{ needs.candidate.outputs.mode || 'verified' }}
           RELEASE_REASON: ${{ inputs.reason || '' }}
           SOURCE_SHA: ${{ needs.candidate.outputs.oss-sha || github.sha }}
+          GATE_PREEMPTED: ${{ needs.e2e-gate.outputs.preempted || '' }}
           JOB_RESULTS_JSON: ${{ toJSON(needs) }}
         run: node .github/scripts/feishu-alert.mjs

@@ -240,8 +240,8 @@ jobs:
 
   # Builds the iroh Node-API module, runs its Rust tests (including a local relay), then
   # the Node suites that exercise the real module and otherwise skip without it.
-  # Runs on pushes to main and manual runs only, never on pull requests, so no PR waits
-  # on its macOS runner. Not a dependency of the required Tests check.
+  # Runs on pushes to main and manual runs only, never on pull requests. Not a dependency
+  # of the required Tests check. The macOS leg runs daily in macos-product-tests.yml.
   iroh-native:
     name: Tests (iroh native, ${{ matrix.os }})
     if: github.event_name != 'pull_request'
@@ -250,7 +250,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
