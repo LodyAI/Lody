@@ -198,3 +198,17 @@ it('updates mounted product spinner announcements when language changes', async 
     container.remove();
   }
 });
+
+describe('document language', () => {
+  it('tracks committed product languages and repairs an unchanged language', async () => {
+    await setAppLanguage('zh_CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    document.documentElement.lang = 'en';
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    await setAppLanguage('unsupported');
+    expect(document.documentElement.lang).toBe('en');
+  });
+});
