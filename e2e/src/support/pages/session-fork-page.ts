@@ -40,7 +40,7 @@ export class SessionForkPage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: 'Agents', exact: true }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -151,10 +151,9 @@ export class SessionForkPage {
 
     await this.navigateToSession(resources.targetSessionId);
     await expect
-      .poll(
-        () => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath),
-        { intervals: [1_000, 2_000] }
-      )
+      .poll(() => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath), {
+        intervals: [1_000, 2_000],
+      })
       .toBe(true);
     await this.archiveAndDeleteCurrentSession(resources.targetSessionId);
     await expect
@@ -177,10 +176,10 @@ export class SessionForkPage {
     await expect(this.assistantResponse()).toBeVisible();
     await this.archiveAndDeleteCurrentSession(resources.sourceSessionId);
     await expect
-      .poll(
-        () => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath),
-        { timeout: 30_000, intervals: [1_000, 2_000] }
-      )
+      .poll(() => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath), {
+        timeout: 30_000,
+        intervals: [1_000, 2_000],
+      })
       .toBe(false);
   }
 

@@ -551,7 +551,11 @@ function SessionDeepLinkRouter() {
         : undefined;
     store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     if (sameWorkspace) {
-      openSettings(pendingAction.tab, { machineId, projectKey });
+      // Appearance is part of Preferences; older links still name it.
+      openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
+        machineId,
+        projectKey,
+      });
       return;
     }
     void navigate({

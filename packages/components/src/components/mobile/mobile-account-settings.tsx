@@ -361,6 +361,7 @@ const styles = stylex.create({
 import { useMobileSettingsFold } from './mobile-settings-fold-context';
 import { describeCliApiKey, partitionCliApiKeys } from '../settings/cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
@@ -419,6 +420,8 @@ export function MobileAccountSettings({
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
 
@@ -887,7 +890,7 @@ export function MobileAccountSettings({
             </>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {isMembersSurface ? (
             <MobileSettingsSection
               title={t('workspace.members.title')}
               actions={
@@ -981,7 +984,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+          {isMembersSurface && pendingInvitations.length > 0 ? (
             <MobileSettingsSection title={t('workspace.invitations.title')}>
               {pendingInvitations.map((invitation, index) => (
                 <div
@@ -1065,7 +1068,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && workspaceJoinRequestsSlot ? (
+          {isMembersSurface && workspaceJoinRequestsSlot ? (
             <MobileSettingsSection noCard>
               <div {...stylex.props(styles.workspaceInset)}>{workspaceJoinRequestsSlot}</div>
             </MobileSettingsSection>
@@ -1139,6 +1142,16 @@ export function MobileAccountSettings({
                   ) : null}
                 </>
               )}
+            </MobileSettingsSection>
+          ) : null}
+
+          {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+            <MobileSettingsSection
+              title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}
+            >
+              {workspaceSubpages.map((tabId, index) => (
+                <SettingsSubpageRow key={tabId} tabId={tabId} hasDivider={index > 0} />
+              ))}
             </MobileSettingsSection>
           ) : null}
 

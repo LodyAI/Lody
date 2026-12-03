@@ -249,7 +249,7 @@ export function useGitHubPrIdentity({
     return new Error(
       t(
         'sessions.prTab.repositoryIdentityUnresolved',
-        'Cannot verify this session’s repository identity. GitHub operations are paused. Ask a workspace administrator to check Settings > GitHub, the active GitHub App installation, repository access and the original PR association. Background association stops after 6 failed attempts; after fixing access, restart this machine’s Lody background agent and retry. Signing in again does not repair a missing repository link.'
+        'Cannot verify this session’s repository identity. GitHub operations are paused. Ask a workspace administrator to check Settings > Projects > GitHub connection, the active GitHub App installation, repository access and the original PR association. Background association stops after 6 failed attempts; after fixing access, restart this machine’s Lody background agent and retry. Signing in again does not repair a missing repository link.'
       )
     );
   }, [

@@ -150,7 +150,7 @@ describe('cloud PR association retry gate', () => {
       expect(f.errors[0]).toContain('stopped after 6 failed attempts');
       if (status === 403) {
         expect(f.errors[0]).toContain('repository_not_linked');
-        expect(f.errors[0]).toContain('Settings > GitHub');
+        expect(f.errors[0]).toContain('Settings > Projects > GitHub connection');
       }
       f.respond(200);
       f.advance(365 * 24 * 60 * 60_000);

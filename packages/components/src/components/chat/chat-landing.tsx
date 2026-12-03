@@ -7701,7 +7701,7 @@ function WorkspaceChatLanding({
                   ),
                   nextStepAgent: t(
                     'chat.mobileHome.onboarding.nextStepAgent',
-                    'Pick an agent in Settings → Agents, then send your first task.'
+                    'Pick an agent in Settings → AI Providers, then send your first task.'
                   ),
                 }
               : {
@@ -7754,7 +7754,7 @@ function WorkspaceChatLanding({
                   ),
                   nextStepAgent: t(
                     'chat.mobileHome.onboarding.nextStepAgent',
-                    'Pick an agent in Settings → Agents, then send your first task.'
+                    'Pick an agent in Settings → AI Providers, then send your first task.'
                   ),
                 },
           }}
@@ -7853,7 +7853,7 @@ function WorkspaceChatLanding({
               }}
               onInviteMembers={() => {
                 void navigate({
-                  to: '/$workspaceName/settings/workspace',
+                  to: '/$workspaceName/settings/people',
                   params: { workspaceName: workspaceSlug },
                 });
               }}
