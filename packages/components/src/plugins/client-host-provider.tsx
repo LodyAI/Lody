@@ -1,3 +1,5 @@
+import { useAtomValue } from 'jotai';
+import { internalExtensionsFeatureEnabledAtom } from '../atoms/settings';
 import { projectPluginValues, type WorkspaceFlockScanRow } from '@lody/shared';
 import { PluginSecretEditorProvider } from './settings-fields';
 import { clientDiagnostics } from './client-diagnostics';
@@ -199,7 +201,11 @@ export class WorkspaceClientPlugins {
   }
 }
 const Context = createContext<WorkspaceClientPlugins | null>(null);
-export const useWorkspaceClientPlugins = () => useContext(Context);
+export const useWorkspaceClientPlugins = () => {
+  const owner = useContext(Context);
+  const enabled = useAtomValue(internalExtensionsFeatureEnabledAtom);
+  return enabled ? owner : null;
+};
 export function ClientPluginHostProvider({
   admission,
   children,
@@ -207,12 +213,13 @@ export function ClientPluginHostProvider({
   admission: { storageNamespace: string; workspaceId: string; signal: AbortSignal } | null;
   children: ReactNode;
 }) {
+  const enabled = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const [binding, setBinding] = useState<{
     admission: NonNullable<typeof admission>;
     owner: WorkspaceClientPlugins;
   } | null>(null);
   useLayoutEffect(() => {
-    if (!admission || admission.signal.aborted) return;
+    if (!enabled || !admission || admission.signal.aborted) return;
     const { workspaceId, signal } = admission;
     const owner = new WorkspaceClientPlugins(workspaceId, admission.storageNamespace);
     const subscriptions = new AbortController();
@@ -236,9 +243,11 @@ export function ClientPluginHostProvider({
       signal.removeEventListener('abort', close);
       close();
     };
-  }, [admission]);
+  }, [admission, enabled]);
   const owner =
-    binding && binding.admission === admission && !admission.signal.aborted ? binding.owner : null;
+    enabled && binding && binding.admission === admission && !admission.signal.aborted
+      ? binding.owner
+      : null;
   return (
     <Context.Provider value={owner}>
       <PluginSecretEditorProvider>

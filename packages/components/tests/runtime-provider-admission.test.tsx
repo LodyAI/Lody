@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { atom, createStore, Provider } from 'jotai';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
@@ -24,7 +25,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { atom, createStore, Provider } from 'jotai';
+import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
 import {
   afterEach,
   beforeAll,
@@ -588,6 +589,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
   it.each(['plaintext', 'encrypted', 'account change'] as const)(
     'keeps the provisional Repo local and releases its content gate only for %s admission',
     async (answer) => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       const descriptor =
         Promise.withResolvers<Awaited<ReturnType<PlatformE2eeWorkspaces['describe']>>>();
@@ -631,6 +634,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
   );
 
   it('drops the admitted plugin owner across a batched logout and login with identical workspace and user IDs', async () => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
     ordinaryCloud();
     await render();
     const before = pluginOwner;

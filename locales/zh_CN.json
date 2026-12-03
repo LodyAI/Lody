@@ -1,5 +1,6 @@
 {
   "harness.bootstrap.failed": "无法完成设置操作，请重试。",
+  "settings.beta.internalExtensions": "内部扩展",
   "workflow.receiptError": "无法读取安装记录，未覆盖或移除原有记录。",
   "workflow.failed": "工作流操作失败",
   "workflow.tooManyFiles": "请选择不超过 500 个文件的配方文件夹。",

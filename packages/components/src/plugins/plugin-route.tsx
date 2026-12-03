@@ -1,3 +1,5 @@
+import { useAtomValue } from 'jotai';
+import { internalExtensionsFeatureEnabledAtom } from '../atoms/settings';
 import { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from '@tanstack/react-router';
@@ -6,7 +8,7 @@ import { pluginSafeMode } from './safe-mode';
 import { RoutedSurface } from './shell-surfaces';
 const idle = () => () => {};
 const zero = () => 0;
-export function PluginRoute(p: {
+type PluginRouteProps = {
   workspaceName: string;
   pluginId: string;
   id: string;
@@ -15,7 +17,12 @@ export function PluginRoute(p: {
   projectId?: string;
   params: Record<string, string>;
   target?: object;
-}) {
+};
+export function PluginRoute(p: PluginRouteProps) {
+  const enabled = useAtomValue(internalExtensionsFeatureEnabledAtom);
+  return enabled ? <EnabledPluginRoute {...p} /> : null;
+}
+function EnabledPluginRoute(p: PluginRouteProps) {
   const owner = useWorkspaceClientPlugins();
   const { t } = useTranslation();
   const revision = useSyncExternalStore(owner?.subscribe ?? idle, owner?.snapshot ?? zero, zero);

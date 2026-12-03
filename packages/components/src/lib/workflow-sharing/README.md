@@ -1,6 +1,7 @@
 # Workflow sharing
 
-Settings → Extensions mounts `WorkflowSharingSetting`. Select a local recipe folder
+First enable About → Developer mode → Beta features → Internal extensions.
+Then Settings → Extensions mounts `WorkflowSharingSetting`. Select a local recipe folder
 containing an awesome-lody v1 README and its referenced YAML/Markdown files. The
 importer validates the existing format; it does not fetch GitHub repositories.
 Skill and MCP resources fail preflight before any writes. Instruction-only recipes

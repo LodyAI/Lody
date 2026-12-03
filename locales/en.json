@@ -1,5 +1,6 @@
 {
   "harness.bootstrap.failed": "Could not complete setup action. Try again.",
+  "settings.beta.internalExtensions": "Internal extensions",
   "workflow.receiptError": "Installation records could not be read. They were not replaced or removed.",
   "workflow.failed": "Workflow operation failed",
   "workflow.tooManyFiles": "Select a recipe folder with at most 500 files.",
