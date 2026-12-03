@@ -4691,7 +4691,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
           prior.userId !== item.userId ||
           prior.task !== item.task ||
           !isDeepStrictEqual(prior.acpSessionConfig, item.acpSessionConfig) ||
-          !isDeepStrictEqual(prior.project, item.project)
+          !isDeepStrictEqual(prior.project, item.project) ||
+          !isDeepStrictEqual(prior.author, item.author)
         )
           throw new Error('Queue operation identity conflict');
         return prev;
@@ -4700,6 +4701,25 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       prev.mq = [...mq, { ...item, ...(operationId ? { operationId } : {}) }];
       return prev;
     });
+  }
+
+  /** Wake an idle dispatch watcher with causal proof of the current message queue frontiers. */
+  async signalMessageQueue(): Promise<void> {
+    if (!this.handle) {
+      throw new Error('SESSION_QUEUE_DOCUMENT_UNAVAILABLE');
+    }
+    const frontiers = this.handle.doc.frontiers();
+    const meta = await getAliveDocMeta<SessionMeta>(this.repo, this.roomId);
+    const updatedAt = Math.max(
+      getServerNow(),
+      (meta?.messageQueueUpdatedAt ?? 0) + 1,
+      (meta?.messageQueueCheckedAt ?? 0) + 1
+    );
+    await this.repo.upsertDocMeta(this.roomId, {
+      messageQueueUpdatedAt: updatedAt,
+      messageQueueUpdateVersion: { updatedAt, frontiers },
+    });
+    await this.repo.flush();
   }
 
   /** Promote only the locator, against current queue state; never replace a stale row. */
