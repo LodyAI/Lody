@@ -146,8 +146,10 @@ export interface LegacyBacklogPorts {
   commitReplicaDoc(docId: string, update: Uint8Array): Promise<void>;
   /** A Session document: checked patches only. */
   sessionPort(docId: string): RemoteSessionDocPort;
-  /** The engine's version of a Session, after a bounded pull from its remote. */
-  sessionVersion(docId: string): Promise<Readonly<Record<string, number>>>;
+  /** A bounded pull of a Session from its remote: whether it completed, and the engine's version. */
+  sessionVersion(
+    docId: string
+  ): Promise<{ pulled: boolean; version: Readonly<Record<string, number>> }>;
 }
 
 /** Items already replayed or refused for good, keyed per item; kept by the engine. */
@@ -167,14 +169,18 @@ export interface LegacyBacklogReplay {
 }
 
 /**
- * A failure that a later attempt can overcome. Everything else (a refusal by
- * main, an invalid write, a missing Session) is final for that item.
+ * A refusal no later attempt can change: main's Session or patch rules, an
+ * invalid write, a refused metadata command, or a Session deleted meanwhile.
+ * Anything else (host handoff, a writer lock, a closed connection, an error
+ * never seen before) is retried.
  */
-export const isTransientReplayFailure = (error: unknown) => {
+export const isPermanentReplayRefusal = (error: unknown) => {
   const name = (error as { name?: unknown } | null)?.name;
-  if (name === 'RemoteWriteConflictError' || name === 'RemoteWriteIndeterminateError') return true;
+  if (name === 'HistoryWriteError') return true;
   const message = String((error as { message?: unknown } | null)?.message ?? error);
-  return /native_repo_disconnected|disconnected|destroyed|timed? ?out|ipc|ECONN|network|offline|unavailable/i.test(
+  if (name === 'ExternalMetadataNotCommittedError')
+    return !/disconnected|conflict|handoff|busy|timed? ?out/i.test(message);
+  return /native_doc_patch_denied|native_doc_write_denied|native_doc_read_denied|native_meta_scope_denied|native_doc_deleted|session_deleted|room_deleted/.test(
     message
   );
 };
@@ -248,7 +254,7 @@ export async function replayLegacyBacklog(input: {
       if (outcome === 'written') result.written += 1;
       await progress.settle(key, outcome);
     } catch (error) {
-      if (isTransientReplayFailure(error)) {
+      if (!isPermanentReplayRefusal(error)) {
         result.deferred.push(key);
         return;
       }
@@ -325,24 +331,20 @@ export async function replayLegacyBacklog(input: {
       });
       continue;
     }
-    // Appended before the engine holds its history, a turn would merge ahead of it.
-    if (known) {
-      let engineVersion: Readonly<Record<string, number>>;
-      try {
-        engineVersion = await ports.sessionVersion(docId);
-      } catch {
-        result.deferred.push(`session:${docId}`);
-        continue;
-      }
-      const confirmedPeers = new Map(
-        Object.entries(known).filter(
-          (entry): entry is [string, number] => typeof entry[1] === 'number'
-        )
-      );
-      if (!covers(confirmedPeers, engineVersion as ConfirmedVersion)) {
-        result.deferred.push(`session:${docId}`);
-        continue;
-      }
+    // Appended before the engine holds its history, a turn would merge ahead of it or
+    // repeat it: every Session waits for a completed pull, also one with no record.
+    let engine: Awaited<ReturnType<LegacyBacklogPorts['sessionVersion']>> | undefined;
+    try {
+      engine = await ports.sessionVersion(docId);
+    } catch {}
+    const confirmedPeers = new Map(
+      Object.entries(known ?? {}).filter(
+        (entry): entry is [string, number] => typeof entry[1] === 'number'
+      )
+    );
+    if (!engine?.pulled || (known && !covers(confirmedPeers, engine.version as ConfirmedVersion))) {
+      result.deferred.push(`session:${docId}`);
+      continue;
     }
     const base = confirmedDoc(doc, known).toJSON() as Record<string, unknown>;
     const local = doc.toJSON() as Record<string, unknown>;
@@ -413,4 +415,36 @@ export async function replayLegacyBacklog(input: {
     }
   }
   return result;
+}
+
+/**
+ * Runs `round` until nothing is deferred or `signal` aborts. Between rounds it
+ * waits for the content remote when it is not replicating yet (so a window opened
+ * offline replays as soon as it is online), and otherwise backs off, bounded.
+ */
+export async function replayLegacyBacklogUntilDone(input: {
+  round(): Promise<LegacyBacklogReplay | undefined>;
+  /** Resolves true once the content remote replicates, false after `timeoutMs`. */
+  waitForRemote(timeoutMs: number): Promise<boolean>;
+  signal: AbortSignal;
+  onRound?(replay: LegacyBacklogReplay): void;
+  firstDelayMs?: number;
+  maxDelayMs?: number;
+}) {
+  const { signal } = input;
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+    });
+  const wait = (ms: number) => input.waitForRemote(ms).catch(() => false);
+  for (let delay = input.firstDelayMs ?? 2_000; !signal.aborted;) {
+    const replay = await input.round();
+    if (replay) input.onRound?.(replay);
+    if (!replay?.deferred.length || signal.aborted) return replay;
+    if (await wait(1)) await pause(delay);
+    else await Promise.race([wait(delay), pause(delay)]);
+    delay = Math.min(delay * 2, input.maxDelayMs ?? 5 * 60_000);
+  }
+  return undefined;
 }

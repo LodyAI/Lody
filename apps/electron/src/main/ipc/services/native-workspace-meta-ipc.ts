@@ -9,7 +9,8 @@ import {
   nativeRepoDataDir,
   readLegacyBacklogProgress,
   settleLegacyBacklogItem,
-  syncNativeColdRooms
+  nativeRemoteReady,
+  pullNativeRooms
 } from '@lody/shared/node/native-repo'
 import {
   finishPendingNativeWipes,
@@ -39,6 +40,7 @@ import {
   NativeLegacyBacklogSchema,
   NativeLegacyBacklogSettleSchema,
   NativeSessionVersionSchema,
+  NativeRemoteWaitSchema,
   NativeDocReadSchema,
   NATIVE_DOC_CHANNEL,
   NATIVE_FLOCK_CHANNEL,
@@ -512,7 +514,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     if (backlogClaims.get(key) === getIpcContext().event.sender) backlogClaims.delete(key)
   }
 
-  /** A Session's engine version after a bounded pull from its remote. */
+  /** A bounded pull of a Session from its remote: whether it completed, and the engine's version. */
   @IpcMethod()
   async sessionVersion(input: unknown) {
     const { workspaceId, docId } = NativeSessionVersionSchema.parse(input)
@@ -520,12 +522,22 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     const { client } = await connect()
     const room = { kind: 'loro_doc' as const, id: docId }
     await createDocRoom(client, workspaceId, docId)
-    await syncNativeColdRooms(client, workspaceId, [room])
-    try {
-      return (await client.inspectDocCausal(workspaceId, room)).version
-    } catch (error) {
-      if (/room_not_found/.test(String((error as Error)?.message ?? error))) return {}
-      throw error
+    const pulled = await pullNativeRooms(client, workspaceId, [room])
+    return { pulled, version: (await client.inspectDocCausal(workspaceId, room)).version }
+  }
+
+  /** Resolves true once the workspace's content remote replicates, false after `timeoutMs`. */
+  @IpcMethod()
+  async waitForContentRemote(input: unknown) {
+    const { workspaceId, timeoutMs } = NativeRemoteWaitSchema.parse(input)
+    await admit(workspaceId)
+    const { client } = await connect()
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      if (await nativeRemoteReady(client, workspaceId)) return true
+      const left = deadline - Date.now()
+      if (left <= 0) return false
+      await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, left)))
     }
   }
 

@@ -243,7 +243,7 @@ void test('access loss releases established views and discards replies in flight
  * receipt) in `docId`, replayed through a port that checks each patch exactly as
  * main's applyDocPatch does: the Session write rules, then the patch rules.
  */
-async function replayInto(docId, { receiptUserId, change } = {}) {
+async function replayInto(docId, { receiptUserId, change, failure } = {}) {
   const legacy = new LoroDoc()
   createHistoryWriter(legacy).append({
     id: 'offline-turn',
@@ -274,6 +274,7 @@ async function replayInto(docId, { receiptUserId, change } = {}) {
     }),
     readPathAt: async (path) => ({ value: engine[path[0]], roomTxId: engine.tx }),
     applyPatch: async (ops, precondition) => {
+      if (failure) throw failure
       await authorizeNativeSessionAccess(access({}, change), meta, 'ws', docId, 'write')
       authorizeSessionPatch(ops, 'me')
       for (const op of ops) {
@@ -303,7 +304,7 @@ async function replayInto(docId, { receiptUserId, change } = {}) {
       commitFlock: async () => {},
       commitReplicaDoc: async () => {},
       sessionPort: () => port,
-      sessionVersion: async () => ({})
+      sessionVersion: async () => ({ pulled: true, version: {} })
     }
   })
   return { replay, engine }
@@ -341,5 +342,19 @@ void test("a replayed legacy backlog passes main's Session write checks, and is 
     assert.ok(result.refused.every((each) => reason.test(each.reason)))
     if (!options.receiptUserId) assert.deepEqual(engine.history, [])
     assert.deepEqual(engine.humanInputReceipts, {})
+  }
+})
+
+void test('a replay failure it does not recognize as a refusal is retried later, never dropped', async () => {
+  for (const failure of [
+    new Error('RepoWriterLocked: another writer holds the store'),
+    new Error('connection closed while the host hands off'),
+    new Error('something never seen before')
+  ]) {
+    const { replay, engine } = await replayInto('session-mine', { failure })
+    const result = await replay
+    assert.deepEqual(result.refused, [])
+    assert.deepEqual(result.deferred, ['turn:session-mine:offline-turn'])
+    assert.deepEqual(engine.history, [])
   }
 })

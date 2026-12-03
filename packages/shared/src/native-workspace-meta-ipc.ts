@@ -238,6 +238,13 @@ export const NativeLegacyBacklogSettleSchema = NativeLegacyBacklogSchema.extend(
 }).strict();
 /** A Session's engine version, read before a backlog replay writes into it. */
 export const NativeSessionVersionSchema = SessionDocTarget.strict();
+export const NativeRemoteWaitSchema = Workspace.extend({
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(5 * 60_000),
+}).strict();
 
 export const NativeDocPatchSchema = SessionDocTarget.extend({
   ops: z.array(PatchOp).min(1).max(256),
