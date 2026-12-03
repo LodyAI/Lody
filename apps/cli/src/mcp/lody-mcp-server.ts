@@ -36,6 +36,7 @@ import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
 import {
   enrichAgentMessageAuthorModel,
   snapshotAgentRole,
+  formatExternalMessageAuthorName,
   readMessageAuthor,
   type AgentMessageAuthor,
 } from '@lody/shared';
@@ -4185,7 +4186,9 @@ const appendQuotedMessages = async (
           ? `human user ${author.userId}`
           : author?.kind === 'agent'
             ? `agent in Session ${author.sessionId}`
-            : turn.role;
+            : author?.kind === 'external'
+              ? formatExternalMessageAuthorName(author)
+              : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
       const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
       blocks.push(

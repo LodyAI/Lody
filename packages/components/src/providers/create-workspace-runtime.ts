@@ -233,7 +233,6 @@ import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
 import {
   createRemoteRoostSessionDataFactory,
   createRoostSessionDataFactoryForMachine,
-  type RemoteRoostSessionBridgeOptions,
 } from '@/lib/roost-session-bridge';
 
 declare global {
@@ -2361,7 +2360,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestSessionHistoryRead,
-    subscribeSessionHistory,
     requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,
@@ -5625,64 +5623,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           window.removeEventListener('offline', wakeReader);
           readerWakes.clear();
         };
-        const bridge: RemoteRoostSessionBridgeOptions = {
-          ...(cloudPlaneEnabled && !protectedContent && Boolean(deps.accountId?.trim())
-            ? {
-                onHistorySync: (next: RoostHistorySyncState) => {
-                  historySync = next;
-                  for (const listener of historySyncListeners) listener();
-                },
-                cloudHistory: (targetSessionId: SessionId) => {
-                  const replica = createRoostHistoryReplica({
-                    accountId: deps.accountId,
-                    workspaceId,
-                    sessionId: targetSessionId,
-                    webSocketEnabled: streamsWebSocketEnabled,
-                    wsAuthPoolKey,
-                    ...(streamsWebSocketEnabled
-                      ? { webSocketAuth: workspaceStreamsWebSocketAuth }
-                      : {}),
-                    isSyncAllowed: () =>
-                      !disposePromise && (Boolean(authToken) || !authTokenResolved),
-                    resolveStreamsTransport: (accessOptions) =>
-                      getWorkspaceStreamsGrant({
-                        forceRefresh: accessOptions?.forceRefresh,
-                        ...(accessOptions?.previousToken !== undefined
-                          ? { previousToken: accessOptions.previousToken }
-                          : {}),
-                        signal: accessOptions?.signal
-                          ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
-                          : sessionReaderAbort.signal,
-                      }),
-                  });
-                  activeRoostReplicas.add(replica);
-                  const originalDispose = replica.dispose;
-                  return {
-                    ...replica,
-                    dispose: () => {
-                      activeRoostReplicas.delete(replica);
-                      originalDispose();
-                    },
-                  };
-                },
-              }
-            : {}),
+        const sharedBridgeOptions = {
           coherentInspection: () => machineSupportsSessionHistoryInspection(ownerMachineMeta),
           cursorPaging: () => machineSupportsSessionHistoryProtocol(ownerMachineMeta),
           incremental: () => machineSupportsSessionHistoryIncremental(ownerMachineMeta),
           patches: () => machineSupportsSessionHistoryPatches(ownerMachineMeta),
-          cacheNamespace: protectedContent
-            ? encryptedLocalInstance(deps.e2eeLocalIdentity!)
-            : undefined,
-          live: () =>
-            !protectedContent && machineSupportsSessionHistorySubscription(ownerMachineMeta),
-          ...(protectedContent
-            ? { pollIntervalMs: 5000 }
-            : { subscribeHistory: subscribeSessionHistory }),
           active: () =>
             document.visibilityState !== 'hidden' &&
             (targetRouter.getPlaneForMachine(machineId) === 'local' || isBrowserOnline()),
-          subscribeWake: (wake) => {
+          subscribeWake: (wake: () => void) => {
             readerWakes.add(wake);
             return () => {
               readerWakes.delete(wake);
@@ -5691,24 +5640,71 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           accountId: deps.accountId,
           workspaceId,
           machineId,
-          requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
-            await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
-          requestHistoryWrite: async ({
-            machineId: targetMachineId,
-            sessionId: targetSessionId,
-            operation,
-            payload,
-          }) =>
-            await requestSessionHistoryWrite(targetMachineId, {
-              sessionId: targetSessionId,
-              operation,
-              payload,
-            }),
         };
         rendererSessionDataFactory = protectedContent
-          ? createRemoteRoostSessionDataFactory(bridge)
+          ? createRemoteRoostSessionDataFactory({
+              ...sharedBridgeOptions,
+              cacheNamespace: encryptedLocalInstance(deps.e2eeLocalIdentity!),
+              live: () => false,
+              pollIntervalMs: 5000,
+              requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
+                await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
+              requestHistoryWrite: async ({
+                machineId: targetMachineId,
+                sessionId: targetSessionId,
+                operation,
+                payload,
+              }) =>
+                await requestSessionHistoryWrite(targetMachineId, {
+                  sessionId: targetSessionId,
+                  operation,
+                  payload,
+                }),
+            })
           : createRoostSessionDataFactoryForMachine({
-              ...bridge,
+              ...sharedBridgeOptions,
+              ...(cloudPlaneEnabled && Boolean(deps.accountId?.trim())
+                ? {
+                    onHistorySync: (next: RoostHistorySyncState) => {
+                      historySync = next;
+                      for (const listener of historySyncListeners) listener();
+                    },
+                    cloudHistory: (targetSessionId: SessionId) => {
+                      const replica = createRoostHistoryReplica({
+                        accountId: deps.accountId,
+                        workspaceId,
+                        sessionId: targetSessionId,
+                        webSocketEnabled: streamsWebSocketEnabled,
+                        wsAuthPoolKey,
+                        ...(streamsWebSocketEnabled
+                          ? { webSocketAuth: workspaceStreamsWebSocketAuth }
+                          : {}),
+                        isSyncAllowed: () =>
+                          !disposePromise && (Boolean(authToken) || !authTokenResolved),
+                        resolveStreamsTransport: (accessOptions) =>
+                          getWorkspaceStreamsGrant({
+                            forceRefresh: accessOptions?.forceRefresh,
+                            ...(accessOptions?.previousToken !== undefined
+                              ? { previousToken: accessOptions.previousToken }
+                              : {}),
+                            signal: accessOptions?.signal
+                              ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
+                              : sessionReaderAbort.signal,
+                          }),
+                      });
+                      activeRoostReplicas.add(replica);
+                      const originalDispose = replica.dispose;
+                      return {
+                        ...replica,
+                        dispose: () => {
+                          activeRoostReplicas.delete(replica);
+                          originalDispose();
+                        },
+                      };
+                    },
+                  }
+                : {}),
+              live: () => machineSupportsSessionHistorySubscription(ownerMachineMeta),
               resolvePlane: async (targetMachineId) => {
                 await waitForContentAdmission();
                 const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {

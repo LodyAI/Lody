@@ -86,6 +86,11 @@ export type RoostSessionBackendServices = {
     select: SessionDispatchSelector
   ) => Promise<SessionDispatchSelection>;
   readonly initialize?: (options: { readonly skipAutoRead: boolean }) => Promise<void>;
+  /**
+   * True for non-owner read replicas: opening the session never arms auto-read
+   * seen-marking writes or pins an observation listener for auto-read.
+   */
+  readonly disableAutoRead?: boolean;
   readonly flushLocalWrites?: () => Promise<void>;
   /**
    * Confirms local history durability and any backend-owned synchronization
@@ -211,7 +216,7 @@ export class RoostSessionBackend implements SessionBackend {
 
   async initialize(options: { skipAutoRead: boolean }): Promise<void> {
     await this.services.initialize?.(options);
-    if (options.skipAutoRead) return;
+    if (options.skipAutoRead || this.services.disableAutoRead) return;
 
     const markLatestPendingUserAsSeen = async (): Promise<void> => {
       if (this.autoReadInFlight) return this.autoReadInFlight;
@@ -235,6 +240,8 @@ export class RoostSessionBackend implements SessionBackend {
     const observation = this.history.observe(() => {
       void markLatestPendingUserAsSeen().catch(() => {});
     });
+    void observation.initial.catch(() => {});
+    void observation.initialPage?.catch(() => {});
     this.autoReadUnsubscribe = observation.unsubscribe;
     await markLatestPendingUserAsSeen();
   }
@@ -325,6 +332,8 @@ export class RoostSessionBackend implements SessionBackend {
 
   subscribeHistory(listener: () => void): () => void {
     const observation = this.history.observe(() => listener());
+    void observation.initial.catch(() => {});
+    void observation.initialPage?.catch(() => {});
     return observation.unsubscribe;
   }
 

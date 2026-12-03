@@ -129,7 +129,7 @@ Ownership: [README.md](README.md).
   dialog resends the same content as a new ordinary message, then marks the old
   entry `canceled` while retaining the marker as a tombstone. Never automatically
   dispatch or revive the old turn.
-- Frozen Agent/Role names/icons never use human profiles or live catalogs. Human names
+- Frozen Agent/Role and external authors never use human profiles or live catalogs. Human names
   sit right of time; only desktop avatars open accessible name/email cards.
 - Attachment layout, preview continuity, and mobile previews follow
   [session-files-rendering.md](session-files-rendering.md).

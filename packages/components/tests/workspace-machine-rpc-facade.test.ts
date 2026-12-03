@@ -112,6 +112,31 @@ describe('createWorkspaceMachineRpcFacade', () => {
     }
   });
 
+  it('fails closed for plaintext remote session history RPC reads and writes', async () => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('Plaintext remote session history must not use machine RPC');
+      },
+    });
+    await expect(
+      facade.requestSessionHistoryRead(remoteMachineId, sessionId, { kind: 'count' })
+    ).rejects.toThrow('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
+    await expect(
+      facade.requestSessionHistoryWrite(remoteMachineId, {
+        sessionId,
+        operation: 'replace',
+        payload: { turnId: 'turn-1', entry: {} },
+      })
+    ).rejects.toThrow('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
+  });
+
   it('negotiates blob persistence and read-classified encrypted diff calls', async () => {
     for (const [plane, protectedContent, supported, persist] of [
       ['local', false, true, false],

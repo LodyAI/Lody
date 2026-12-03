@@ -201,6 +201,8 @@ import {
   type WorkspaceId,
   type SessionPullRequestView,
   type SessionPullRequestLinkListItem,
+  isHumanOrLegacyMessageAuthor,
+  readMessageAuthor,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -4000,17 +4002,23 @@ export const SessionChatInterface = memo(
     // Faces only when someone else has queued here; one sender needs no column.
     const showQueueSenderAvatars =
       isMultiMember &&
-      messageQueue.some((item) => Boolean(item.userId) && item.userId !== queuedEditorUserId);
+      messageQueue.some(
+        (item) =>
+          Boolean(item.userId) &&
+          item.userId !== queuedEditorUserId &&
+          isHumanOrLegacyMessageAuthor(item.author)
+      );
     const renderQueueSenderAvatar = useMemo(
       () =>
         showQueueSenderAvatars
-          ? (item: MessageQueueItem) => (
-              <QueueSenderAvatar
-                userId={item.userId}
-                userName={item.userName}
-                workspaceId={workspaceId as WorkspaceId | null}
-              />
-            )
+          ? (item: MessageQueueItem) =>
+              isHumanOrLegacyMessageAuthor(item.author) ? (
+                <QueueSenderAvatar
+                  userId={item.userId}
+                  userName={item.userName}
+                  workspaceId={workspaceId as WorkspaceId | null}
+                />
+              ) : null
           : undefined,
       [showQueueSenderAvatars, workspaceId]
     );
@@ -7155,8 +7163,13 @@ export const SessionChatInterface = memo(
           // Stop's cancellation receipt stays final. An explicit resend owns a
           // distinct, stable id so retries cannot revive or duplicate the old input.
           const userTurnId = item.paused ? `queue-resend:${originalTurnId}` : originalTurnId;
+          const queuedAuthor = !item.paused ? readMessageAuthor(item.author) : undefined;
           const { entry } = await addSessionHistory(
-            { ...pendingHistoryEntry, id: userTurnId },
+            {
+              ...pendingHistoryEntry,
+              id: userTurnId,
+              ...(queuedAuthor ? { author: queuedAuthor } : {}),
+            },
             guide && targetTurnId ? { guideExpectedTurnId: targetTurnId } : { dispatch: true }
           );
           await removeMessageQueueItem(item.$cid);

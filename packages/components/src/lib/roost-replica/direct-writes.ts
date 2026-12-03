@@ -120,10 +120,7 @@ export function createDirectWriteOperations(
         if (reply.writeBlocked) {
           const blocked = new RoostCloudHistoryRequestError(reply.httpStatus ?? 403);
           core.writeBlockedError = blocked;
-          core.report(
-            { ...core.status, writeBlocked: true, httpStatus: blocked.status },
-            core.status.phase === 'retrying' ? new RoostCloudHistoryTransportError() : undefined
-          );
+          core.report({ ...core.status, writeBlocked: true, httpStatus: blocked.status });
           throw blocked;
         }
         throw deserializeChannelError(
@@ -135,7 +132,7 @@ export function createDirectWriteOperations(
       if (reply.acked && resumeWriteBlocked && core.writeBlockedError) {
         core.writeBlockedError = undefined;
         if (core.status.phase !== 'retrying' && core.status.phase !== 'refused') {
-          core.report({ phase: 'ready' }, undefined);
+          core.report({ phase: 'ready' });
         }
       }
       return reply.acked;
@@ -400,5 +397,41 @@ export function createDirectWriteOperations(
     return true;
   };
 
-  return { acceptUserTurn, lookupUserTurn, respondPermission };
+  const replaceTurn = async (turnId: string, turn: SessionTurn): Promise<void> => {
+    if (turn.id !== turnId) throw new Error(`Cannot change Roost turn id ${turnId}`);
+    if (typeof turn.timestamp !== 'string') {
+      throw new Error(`Roost turn ${turnId} must include a timestamp`);
+    }
+    await probeWriteBlockedIfNeeded();
+    core.assertWritable();
+    core.ensureLeadershipStarted();
+    const read = await core.readTurnById(turnId);
+    core.assertWritable();
+    if (read.state !== 'ready') throw new Error(`Roost turn ${turnId} not found`);
+    if (read.turn.role !== turn.role) {
+      throw new Error(`Cannot change Roost turn role for ${turnId}`);
+    }
+    const local = await core.ensureLocal();
+    const visible = await local.history.readVisibleByBusinessId(turnId);
+    const latest = visible.at(-1);
+    if (!latest) throw new Error(`Roost turn ${turnId} not found`);
+    const suffix =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const normalizedEntry = toStorageJson(turn);
+    await local.history.acceptState({
+      businessId: turnId,
+      primaryTurnId: latest.primary.turnId,
+      suffix,
+      content: fromApplicationJson(normalizedEntry),
+      parents: [],
+      seal: true,
+    });
+    core.notifyLocalChange({ kind: 'changed', ids: [turnId] });
+    nudgeLeaderWrites(core.isLeader ? core.leaderRuntime : undefined, core.localWriteWakes);
+    core.channel.post({ kind: 'local-write', fromTabId: core.channel.tabId, turnId });
+  };
+
+  return { acceptUserTurn, lookupUserTurn, respondPermission, replaceTurn };
 }

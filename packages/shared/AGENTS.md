@@ -75,7 +75,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 - Mirror's text-event optimization ships upstream in pinned `loro-mirror`; no local patch
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
-- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
+- External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.

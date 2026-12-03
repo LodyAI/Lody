@@ -1,5 +1,4 @@
 import type { SessionProjectRun } from './workspace-project';
-import type { RoostCloudHistoryBinding } from './roost-cloud-history';
 import type { SessionEntry, SessionFileDiff } from './session-data/domain';
 import type { InferInputType, InferType } from 'loro-mirror';
 import {
@@ -703,9 +702,6 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   agentType: AgentType;
   /** Backend selected when this session was created. Missing means legacy Loro. */
   historyBackend?: SessionHistoryBackendKind;
-  /** The history generation and author that the owning machine published to Streams. */
-  roostCloudGeneration?: RoostCloudHistoryBinding['generation'];
-  roostCloudAuthor?: string;
   agentConfigId?: AgentConfigId;
   /**
    * Agent Role this session was created from, and the Role revision that was
@@ -960,13 +956,26 @@ export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'p
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
-  'project' | 'acpSessionConfig' | 'paused' | 'userName'
+  'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author'
 > & {
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
+  author?: import('./message-author').MessageAuthor;
   acpSessionConfig?: import('./ai').ACPSessionConfig &
     Pick<import('./ai').SessionTurnInputConfig, '_lodyAutomation'>;
+};
+
+/**
+ * Fields written when saving a composer edit of a queued row. `author` is a
+ * required key so taking ownership explicitly clears any external origin rather
+ * than leaving stale Loro metadata behind.
+ */
+export type QueuedMessageEditPatch = Pick<
+  MessageQueueItem,
+  'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+> & {
+  author: import('./message-author').MessageAuthor | undefined;
 };
 
 /**

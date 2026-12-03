@@ -27,6 +27,7 @@ import {
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { SessionManager } from '@/session/session-manager';
 import { installRoostNodeSessionBackend } from '@/session/roost-node-session';
+import { createDaemonRemoteRoostSessionHistoryFactory } from '@/session/roost-remote-session';
 import { routeRemoteOwnedSessionHistory } from '@/session/session-backend';
 import { createCommandSessionHistoryFactory } from '@/lib/command-runtime';
 import pkg from '@/pkg';
@@ -312,28 +313,42 @@ export class Lody {
       });
     }
     // Commands the daemon executes may touch Sessions owned by other machines; their
-    // Roost history lives with that owner, never in this machine's database.
-    const ownerHistoryRouter =
+    // Roost history lives with that owner, never in this machine's owned database.
+    // Plaintext daemons read remote-owned Roost sessions via a read-only partial
+    // replica over Loro Streams and keep Stage 1 writes on executing-machine RPC.
+    const commandHistoryFactory =
       options.cloudPort.kind === 'local'
         ? undefined
-        : routeRemoteOwnedSessionHistory(
-            options.machineId,
-            createCommandSessionHistoryFactory(
-              () => {
-                if (!manager) throw new Error('Workspace document manager is unavailable');
-                return manager;
-              },
-              {
-                token: options.token,
-                userId: options.userId,
-                userName: options.userId,
-                userEmail: '',
-                machineId: options.machineId,
-                machineName: options.machineName,
-              },
-              options.workspaceId
-            )
+        : createCommandSessionHistoryFactory(
+            () => {
+              if (!manager) throw new Error('Workspace document manager is unavailable');
+              return manager;
+            },
+            {
+              token: options.token,
+              userId: options.userId,
+              userName: options.userId,
+              userEmail: '',
+              machineId: options.machineId,
+              machineName: options.machineName,
+            },
+            options.workspaceId
           );
+    const ownerHistoryRouter = !commandHistoryFactory
+      ? undefined
+      : routeRemoteOwnedSessionHistory(
+          options.machineId,
+          e2ee
+            ? commandHistoryFactory
+            : createDaemonRemoteRoostSessionHistoryFactory(
+                {
+                  getSync: () => manager?.getRoostRemoteReadSync(),
+                  subscribe: (sessionId, listener) =>
+                    manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
+                },
+                commandHistoryFactory
+              )
+        );
     manager = await traceAsync(
       options.logger,
       'startup.loro_document_manager',

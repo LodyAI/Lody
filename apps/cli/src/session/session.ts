@@ -7,6 +7,7 @@ import EventEmitter from 'eventemitter3';
 import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
+import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
 import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
@@ -600,8 +601,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       withDefaultAcpPathEntries(agentEnv, this.config.agentType)
     );
     const policy = this.credentials.mode === 'managed' ? this.credentials.lease : undefined;
+    const isNonOwner = Boolean(policy && (!policy.active || !policy.allowLocalAuth));
     if (policy) {
-      if (!policy.active || !policy.allowLocalAuth) {
+      if (isNonOwner) {
         clearGitHubTokenEnv(finalEnv);
         applyNonOwnerShellEnv(finalEnv, policy.stateFilePath);
       } else if (policy.stateFilePath) {
@@ -617,6 +619,15 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         )
           finalEnv[key] = configEnv[key];
       }
+    }
+    /** Owner sessions only: skip RYUGI_HOSTS_CONFIG when local owner auth is disabled. */
+    if (!isNonOwner) {
+      applyRyugiHostsConfigEnv(finalEnv, {
+        onError: (error) =>
+          this.logger.debug(
+            `[${this.sessionId}] Skipping Ryugi hosts config injection: ${formatErrorMessage(error)}`
+          ),
+      });
     }
     /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; agents are normal Node processes and must not inherit it. agent-client.ts/pi-extensions.ts read process.env directly, so this stays last. */
     delete finalEnv.ELECTRON_RUN_AS_NODE;

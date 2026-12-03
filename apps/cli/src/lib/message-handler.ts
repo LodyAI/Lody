@@ -2812,7 +2812,8 @@ export class MessageHandler {
         const title = (source?.meta as SessionMeta | undefined)?.title;
         return formatAgentSenderHeader(author, title);
       }
-      if (author?.kind === 'system') return undefined;
+      /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
+      if (author?.kind === 'system' || author?.kind === 'external') return undefined;
       const speakerId = (author?.userId ?? input.turn.userId)?.trim();
       if (!speakerId) return undefined;
       return this.humanSpeakers.changed(sessionId, userTurnId, speakerId, this.userId)
@@ -3772,7 +3773,6 @@ export class MessageHandler {
         this.activateConversationTurnForACPUpdates(sessionId, turnId),
       clearConversationTurn: (sessionId, turnId) =>
         this.clearConversationTurnIfMatches(sessionId, turnId),
-      getActiveTurnId: (sessionId) => this.store.getActiveTurnId(sessionId),
       clearActiveTurnId: (sessionId, turnId) => this.clearActiveTurnIdIfMatches(sessionId, turnId),
       hasPromptEventsForTurn: (sessionId, turnId) => this.hasPromptEventsForTurn(sessionId, turnId),
       observePromptContentForTurn: (sessionId, turnId) =>

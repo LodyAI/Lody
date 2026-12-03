@@ -32,7 +32,6 @@ import {
 } from './roost-replica/channel-rpc';
 import { createDirectWriteOperations } from './roost-replica/direct-writes';
 import {
-  canReadRoostHistoryFromOwnerAfter,
   deserializeChannelError,
   isTerminalRefusalStatus,
   normalizeReplicaFailure,
@@ -70,11 +69,7 @@ import {
   type OpenedLocalReplica,
 } from './roost-replica/storage';
 
-export {
-  ROOST_HISTORY_REPLICA_DB_PREFIX,
-  canReadRoostHistoryFromOwnerAfter,
-  resetRoostDeviceIdentityCacheForTests,
-};
+export { ROOST_HISTORY_REPLICA_DB_PREFIX, resetRoostDeviceIdentityCacheForTests };
 
 export type RoostStreamsTransportAccess = {
   readonly token: string;
@@ -111,12 +106,12 @@ export type RoostAcceptedUserTurn = {
 export type RoostHistoryReplica = {
   readonly history: SessionHistoryReader;
   syncStatus(): RoostCloudSyncState;
-  ownerReadAllowed(): boolean;
   watchSyncStatus(listener: () => void): () => void;
   prepareLatestWindow(): Promise<void>;
   readPublishedSnapshot(): Promise<SessionEntry[]>;
   acceptUserTurn(entry: SessionTurn): Promise<RoostAcceptedUserTurn>;
   lookupUserTurn(entry: SessionTurn): Promise<SessionInputAcceptanceResult>;
+  replaceTurn(turnId: string, turn: SessionTurn): Promise<void>;
   respondPermission(
     requestId: string,
     outcome: PermissionOutcome,
@@ -141,7 +136,6 @@ export function createRoostHistoryReplica(
   const statusListeners = new Set<() => void>();
   const channel = createReplicaChannelClient(lockName, options.disableWebLocks, abort.signal);
 
-  let lastFailure: unknown;
   let openedPromise: Promise<OpenedLocalReplica> | undefined;
   let openedLocal: OpenedLocalReplica | undefined;
   let lastAttemptWasLeader = false;
@@ -184,7 +178,7 @@ export function createRoostHistoryReplica(
       if (core.writeBlockedError) throw core.writeBlockedError;
       if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
     },
-    report(next, failure) {
+    report(next) {
       if (abort.signal.aborted) return;
       if (core.refusedError && next.phase !== 'refused') return;
       const effective: RoostCloudSyncState =
@@ -195,12 +189,7 @@ export function createRoostHistoryReplica(
               ...(next.httpStatus === undefined ? { httpStatus: core.writeBlockedError.status } : {}),
             }
           : next;
-      const ownerRecoveryChanged =
-        canReadRoostHistoryFromOwnerAfter(lastFailure) !==
-        canReadRoostHistoryFromOwnerAfter(failure);
-      lastFailure = failure;
       if (
-        !ownerRecoveryChanged &&
         core.status.phase === effective.phase &&
         core.status.httpStatus === effective.httpStatus &&
         core.status.writeBlocked === effective.writeBlocked
@@ -258,9 +247,9 @@ export function createRoostHistoryReplica(
           () => purge,
           () => purge
         );
-        core.report(refusedStatus, error);
+        core.report(refusedStatus);
       } else {
-        core.report(refusedStatus, error);
+        core.report(refusedStatus);
         core.notifyLocalChange({ kind: 'structure' });
       }
     },
@@ -269,7 +258,7 @@ export function createRoostHistoryReplica(
       core.refusedError = refusal;
       core.hasAuthorizedWindow = false;
       core.localWrittenIds.clear();
-      core.report({ phase: 'refused', httpStatus: refusal.status }, refusal);
+      core.report({ phase: 'refused', httpStatus: refusal.status });
       channel.rejectPending(refusal);
       return refusal;
     },
@@ -459,9 +448,9 @@ export function createRoostHistoryReplica(
             const refusal = toRefusalError(classified);
             if (refusal) core.latchRefusal(refusal);
             else if (classified instanceof RoostCloudHistoryRequestError) {
-              core.report({ phase: 'retrying', httpStatus: classified.status }, classified);
+              core.report({ phase: 'retrying', httpStatus: classified.status });
             } else {
-              core.report({ phase: 'retrying' }, classified);
+              core.report({ phase: 'retrying' });
             }
             runError = core.refusedError ?? classified;
           }
@@ -530,18 +519,15 @@ export function createRoostHistoryReplica(
       core.hasAuthorizedWindow = true;
     }
     if (nextStatus.phase === 'retrying') {
-      const { retryStatus, failure } = toRetryFailure(nextStatus.httpStatus);
-      core.report(
-        {
-          phase: 'retrying',
-          ...(nextStatus.writeBlocked ? { writeBlocked: true } : {}),
-          ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
-        },
-        failure
-      );
+      const { retryStatus } = toRetryFailure(nextStatus.httpStatus);
+      core.report({
+        phase: 'retrying',
+        ...(nextStatus.writeBlocked ? { writeBlocked: true } : {}),
+        ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+      });
       return;
     }
-    core.report(nextStatus, undefined);
+    core.report(nextStatus);
   };
 
   const awaitReadyLeaderOnChannel = async (): Promise<LeaderRuntime | undefined> => {
@@ -839,7 +825,7 @@ export function createRoostHistoryReplica(
       }
       if (error instanceof Error && error.name === 'AbortError') throw error;
       const failure = new RoostCloudHistoryTransportError();
-      core.report({ phase: 'retrying' }, failure);
+      core.report({ phase: 'retrying' });
       throw failure;
     }
     if (reply === 'promoted') {
@@ -850,14 +836,11 @@ export function createRoostHistoryReplica(
     core.assertNotRefused();
     if (reply.status.phase === 'retrying' || !reply.initialized) {
       const { retryStatus, failure } = toRetryFailure(reply.status.httpStatus);
-      core.report(
-        {
-          phase: 'retrying',
-          ...(reply.status.writeBlocked ? { writeBlocked: true } : {}),
-          ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
-        },
-        failure
-      );
+      core.report({
+        phase: 'retrying',
+        ...(reply.status.writeBlocked ? { writeBlocked: true } : {}),
+        ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+      });
       throw failure;
     }
   };
@@ -1151,7 +1134,7 @@ export function createRoostHistoryReplica(
     const leaderClose = leaderOps.teardownLeaderRuntime();
     await Promise.allSettled([activeLeaderRun, leaderClose, leaderOps.getActiveTeardown()]);
     if (!abort.signal.aborted && !core.refusedError && core.leaderAttemptSeq === suspendSeq) {
-      core.report({ phase: 'idle' }, undefined);
+      core.report({ phase: 'idle' });
     }
   };
 
@@ -1202,7 +1185,6 @@ export function createRoostHistoryReplica(
   return {
     history,
     syncStatus: () => core.status,
-    ownerReadAllowed: () => canReadRoostHistoryFromOwnerAfter(lastFailure),
     watchSyncStatus(listener) {
       statusListeners.add(listener);
       return () => {
@@ -1213,6 +1195,7 @@ export function createRoostHistoryReplica(
     readPublishedSnapshot,
     acceptUserTurn: directWrites.acceptUserTurn,
     lookupUserTurn: directWrites.lookupUserTurn,
+    replaceTurn: directWrites.replaceTurn,
     respondPermission: directWrites.respondPermission,
     suspendSync,
     refresh,

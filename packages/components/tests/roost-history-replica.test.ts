@@ -714,7 +714,6 @@ describe('createRoostHistoryReplica (M4)', () => {
     try {
       await expect(tokenRefused.prepareLatestWindow()).rejects.toMatchObject({ status: 403 });
       expect(tokenRefused.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 403 });
-      expect(tokenRefused.ownerReadAllowed()).toBe(false);
       await expect(
         tokenRefused.acceptUserTurn(makeUserTurn('u-revoked', 'no', 1))
       ).rejects.toMatchObject({ status: 403 });
@@ -905,11 +904,9 @@ describe('createRoostHistoryReplica (M4)', () => {
       await vi.waitFor(() => {
         expect(leader.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 401 });
       });
-      expect(leader.ownerReadAllowed()).toBe(false);
       await vi.waitFor(() => {
         expect(follower.syncStatus()).toMatchObject({ phase: 'refused', httpStatus: 401 });
       });
-      expect(follower.ownerReadAllowed()).toBe(false);
 
       const refusedIdx = observedStatuses.indexOf('refused');
       expect(refusedIdx).toBeGreaterThanOrEqual(0);
@@ -1462,6 +1459,94 @@ describe('createRoostHistoryReplica (M4)', () => {
       expect((await replica.history.readAll()).map((entry) => entry.id)).toEqual(['signout-t0']);
     } finally {
       replica.dispose();
+    }
+  });
+
+  it('commits direct replaceTurn as a sealed state segment and syncs it to Streams', async () => {
+    const workspaceId = 'ws-replace' as WorkspaceId;
+    const sessionId = 'sess-replace' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 91, [1], 'rep-', 'initial-');
+    const targetId = 'rep-00';
+
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const writerReplica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'replace-writer',
+      seedByte: 92,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-replace',
+    });
+    try {
+      await writerReplica.prepareLatestWindow();
+      const before = await writerReplica.history.readTurn(targetId);
+      expect(before.state).toBe('ready');
+      if (before.state !== 'ready') throw new Error('expected ready turn');
+
+      await expect(
+        writerReplica.replaceTurn(targetId, { ...before.turn, id: 'wrong-id' })
+      ).rejects.toThrow(`Cannot change Roost turn id ${targetId}`);
+      await expect(
+        writerReplica.replaceTurn(targetId, { ...before.turn, role: 'assistant' })
+      ).rejects.toThrow(`Cannot change Roost turn role for ${targetId}`);
+
+      const changes: unknown[] = [];
+      const obs = writerReplica.history.observe((change) => {
+        changes.push(change);
+      });
+      try {
+        await obs.initial;
+        const updatedTurn = {
+          ...before.turn,
+          items: [{ type: 'text' as const, text: 'updated-proposal-outcome' }],
+        };
+        const initialPostedCount = server.postedBatches.length;
+        await writerReplica.replaceTurn(targetId, updatedTurn);
+
+        expect(changes).toContainEqual({ kind: 'changed', ids: [targetId] });
+        const afterLocal = await writerReplica.history.readTurn(targetId);
+        expect(afterLocal).toMatchObject({
+          state: 'ready',
+          turn: {
+            id: targetId,
+            items: [{ type: 'text', text: 'updated-proposal-outcome' }],
+          },
+        });
+        await vi.waitFor(() => {
+          expect(server.postedBatches.length).toBeGreaterThan(initialPostedCount);
+        });
+      } finally {
+        obs.unsubscribe();
+      }
+    } finally {
+      writerReplica.dispose();
+    }
+
+    // A fresh reader replica joining the same stream projects the replaced turn.
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const readerReplica = makeReplica({
+      workspaceId,
+      sessionId,
+      dbSuffix: 'replace-reader',
+      seedByte: 93,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      token: 'tok-replace',
+    });
+    try {
+      await readerReplica.prepareLatestWindow();
+      const read = await readerReplica.history.readTurn(targetId);
+      expect(read).toMatchObject({
+        state: 'ready',
+        turn: {
+          id: targetId,
+          items: [{ type: 'text', text: 'updated-proposal-outcome' }],
+        },
+      });
+    } finally {
+      readerReplica.dispose();
     }
   });
 });

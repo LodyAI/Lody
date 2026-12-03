@@ -38,7 +38,7 @@ import {
 
 import { createConversationViewFromReader } from '../src/lib/conversation-view/create-conversation-view-from-reader';
 import { resolveLocalSessionControlTimeoutMs } from '../../../apps/electron/src/main/services/local-session-control-budget';
-import type { SessionDataChange } from '@lody/shared/session-data';
+import type { SessionDataChange, SessionInputAcceptanceResult } from '@lody/shared/session-data';
 
 function limitReplicaStorage(isFull: () => boolean) {
   const put = IDBObjectStore.prototype.put;
@@ -66,11 +66,11 @@ describe('createConversationSession backend seam', () => {
       };
       let requests = 0;
       let sync: RoostHistorySyncState | undefined;
-      const data = createRemoteRoostSessionDataFactory({
+      const data = createRoostSessionDataFactoryForMachine({
         workspaceId,
         machineId,
-        requestHistoryRead: ownerRead,
-        requestHistoryWrite: ownerRead,
+        resolvePlane: async () => 'cloud',
+        sendControl: ownerRead,
         onHistorySync: (next) => {
           sync = next;
         },
@@ -103,7 +103,7 @@ describe('createConversationSession backend seam', () => {
   );
 
   it.each(['unavailable', 'exceeds local storage quota'] as const)(
-    'keeps a cached history private when the cloud %s and the machine denies access',
+    'keeps cached history private and fails closed without RPC fallback when the cloud %s',
     async (cloud) => {
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'workspace' as WorkspaceId;
@@ -122,17 +122,12 @@ describe('createConversationSession backend seam', () => {
       };
       const doc = new LoroDoc();
       let sync: RoostHistorySyncState | undefined;
-      const data = createRemoteRoostSessionDataFactory({
+      const data = createRoostSessionDataFactoryForMachine({
         workspaceId,
         machineId,
-        requestHistoryRead: async () => ({
-          type: 'session/history-read_response',
-          sessionId,
-          success: false,
-          error: 'session_history_read_denied',
-        }),
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected history write');
+        resolvePlane: async () => 'cloud',
+        sendControl: async () => {
+          throw new Error('Cloud plane must not fall back to local/owner control');
         },
         onHistorySync: (next) => {
           sync = next;
@@ -168,9 +163,13 @@ describe('createConversationSession backend seam', () => {
           [oldTurn],
           1
         );
-        await expect(data.history.readLatestDirectoryPage!(40)).rejects.toMatchObject({
-          name: 'RoostHistoryError',
-        });
+        if (cloud === 'unavailable') {
+          await expect(data.history.readLatestDirectoryPage!(40)).rejects.toMatchObject({
+            status: 503,
+          });
+        } else {
+          await expect(data.history.readLatestDirectoryPage!(40)).rejects.toThrow();
+        }
         expect(sync?.source).toBe('streams');
       } finally {
         data.dispose();
@@ -183,51 +182,15 @@ describe('createConversationSession backend seam', () => {
 
   it.each([
     'published',
-    'Streams reverse read 503',
-    'published transport 503',
-    'published replica exceeds local storage quota',
-    'published transport 503 then refusal',
-    'published transport 503 then Streams recovers first',
-    'published transport 503 then Streams refuses first',
-    'published transport 503 without an observer',
-    'published transport 503 with both sources unavailable',
-    'published transport 503 with a pending machine page when Streams recovers',
-    'published transport 503 with a pending machine page when Streams refuses',
-    'published transport 503 with a pending machine page when the conversation closes',
-    'published transport 503 with an older page across two source switches',
-    'published transport 503 then conversation closes',
-    'published live 503',
+    'published transport 503 fails closed without owner fallback',
     'published live refusal before a cached read',
   ])(
-    'opens Roost on the correct reader and resumes Streams with its owner offline (%s)',
+    'opens plaintext remote Roost exclusively on Streams with its owner offline (%s)',
     { timeout: 30_000 },
     async (startingState) => {
       const checkingLiveRefusal = startingState === 'published live refusal before a cached read';
-      const liveOutage = startingState === 'published live 503';
-      const paginating =
-        startingState === 'published transport 503 with an older page across two source switches';
-      const machinePagePending = startingState.startsWith(
-        'published transport 503 with a pending machine page'
-      );
-      const refuseDuringPage = machinePagePending && startingState.endsWith('Streams refuses');
-      const closeDuringPage = machinePagePending && startingState.endsWith('conversation closes');
-      const streamsRefusesFirst =
-        startingState === 'published transport 503 then Streams refuses first';
-      const withoutObserver = startingState === 'published transport 503 without an observer';
-      const bothUnavailable =
-        startingState === 'published transport 503 with both sources unavailable';
-      const closing = startingState === 'published transport 503 then conversation closes';
-      const slowOwner =
-        streamsRefusesFirst ||
-        withoutObserver ||
-        bothUnavailable ||
-        closing ||
-        startingState === 'published transport 503 then Streams recovers first';
-      const quotaExhausted = startingState === 'published replica exceeds local storage quota';
-      const transportOutage = startingState.startsWith('published transport 503');
-      const reverseReadOutage = startingState === 'Streams reverse read 503';
-      const cloudOutage = liveOutage || transportOutage || reverseReadOutage || quotaExhausted;
-      let cloudUnavailable = transportOutage || reverseReadOutage;
+      const transportOutage =
+        startingState === 'published transport 503 fails closed without owner fallback';
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'roost-cloud-workspace' as WorkspaceId;
       const sessionId = 'roost-cloud-session' as SessionId;
@@ -301,16 +264,11 @@ describe('createConversationSession backend seam', () => {
       const startOffset = streamOffset(initialBatch.byteLength);
       const tailOffset = streamOffset(initialBatch.byteLength + incrementalBatch.byteLength);
       const applied = Promise.withResolvers<void>();
-      const recovered = Promise.withResolvers<void>();
-      const returnedToOwner = Promise.withResolvers<void>();
       const readingLive = Promise.withResolvers<void>();
       const breakLive = Promise.withResolvers<void>();
-      const machineReading = Promise.withResolvers<void>();
-      let liveReadFailed = false;
-      let usedOwnerDuringOutage = false;
       let requestsToTail = 0;
       let failLiveWithRefusal = false;
-      let forceRefusal = false;
+      let postedBytes = 0;
 
       const streamsFetch: typeof fetch = (input, init) => {
         const read = new URL(input instanceof Request ? input.url : String(input));
@@ -327,6 +285,20 @@ describe('createConversationSession backend seam', () => {
             })
           );
         }
+        if (method === 'POST') {
+          const bodyBytes = init?.body instanceof Uint8Array ? init.body.byteLength : 1;
+          postedBytes += bodyBytes;
+          return Promise.resolve(
+            new Response(null, {
+              status: 200,
+              headers: {
+                'stream-next-offset': streamOffset(
+                  initialBatch.byteLength + incrementalBatch.byteLength + postedBytes
+                ),
+              },
+            })
+          );
+        }
         if (method === 'HEAD') {
           return Promise.resolve(
             new Response(null, {
@@ -338,9 +310,6 @@ describe('createConversationSession backend seam', () => {
           );
         }
         if (read.searchParams.get('direction') === 'backward') {
-          if (reverseReadOutage && cloudUnavailable) {
-            return Promise.resolve(new Response(null, { status: 503 }));
-          }
           return Promise.resolve(
             backwardHistoryPage([initialBatch], {
               prevOffset: 0,
@@ -355,11 +324,6 @@ describe('createConversationSession backend seam', () => {
         if (checkingLiveRefusal && live) {
           readingLive.resolve();
           return breakLive.promise.then(() => new Response(null, { status: 403 }));
-        }
-        if (liveOutage && !liveReadFailed && live) {
-          liveReadFailed = true;
-          readingLive.resolve();
-          return breakLive.promise.then(() => new Response(null, { status: 503 }));
         }
         if (failLiveWithRefusal && live) {
           return Promise.resolve(new Response(null, { status: 403 }));
@@ -438,33 +402,21 @@ describe('createConversationSession backend seam', () => {
       const offline = async (): Promise<never> => {
         throw new Error('Synthetic owner is offline');
       };
-      let replicaFull = quotaExhausted;
-      const quota = quotaExhausted ? limitReplicaStorage(() => replicaFull) : undefined;
       let replica: ReturnType<typeof createRoostHistoryReplica>;
       let sync: RoostHistorySyncState | undefined;
       const dbName = `lody-roost-replica-v2:${startingState.replaceAll(' ', '_')}`;
       const open = (
         resolveStreamsTransport: Parameters<
           typeof createRoostHistoryReplica
-        >[0]['resolveStreamsTransport'],
-        owner: Parameters<
-          typeof createRemoteRoostSessionDataFactory
-        >[0]['requestHistoryRead'] = offline
+        >[0]['resolveStreamsTransport']
       ) =>
-        createRemoteRoostSessionDataFactory({
+        createRoostSessionDataFactoryForMachine({
           workspaceId,
           machineId,
-          onCloudHistoryRoute: (active) => {
-            if (active) {
-              if (usedOwnerDuringOutage) recovered.resolve();
-            } else if (cloudOutage) {
-              if (usedOwnerDuringOutage) returnedToOwner.resolve();
-              usedOwnerDuringOutage = true;
-            }
-          },
+          resolvePlane: async () => 'cloud',
+          sendControl: offline,
           onHistorySync: (next) => {
             sync = next;
-            if (next.source === 'machine' && next.httpStatus === 503) machineReading.resolve();
           },
           cloudHistory: () =>
             (replica = createRoostHistoryReplica({
@@ -479,129 +431,30 @@ describe('createConversationSession backend seam', () => {
                 if ('checkpoint' in state && state.checkpoint === tailOffset) applied.resolve();
               },
             })),
-          requestHistoryRead: owner,
-          requestHistoryWrite: offline,
         })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
-      const timedOut: Parameters<
-        typeof createRemoteRoostSessionDataFactory
-      >[0]['requestHistoryRead'] = async () => ({
-        type: 'session/history-read_response',
-        sessionId,
-        success: false,
-        error: 'Synthetic owner is offline',
-        rpcFailure: {
-          source: 'transport',
-          code: 'response_timeout',
-          requestId: 'synthetic-owner-read',
-          machineId,
-        },
-      });
-      const ownerTurn = quotaExhausted ? { ...turn, id: 'machine-message' } : turn;
-      const ownerRead: Parameters<
-        typeof createRemoteRoostSessionDataFactory
-      >[0]['requestHistoryRead'] = async (_machine, _session, query) => ({
-        type: 'session/history-read_response',
-        sessionId,
-        success: true,
-        historyCount: paginating ? 2 : 1,
-        historyRevision: 1,
-        result:
-          query.kind === 'count'
-            ? paginating
-              ? 2
-              : 1
-            : query.kind === 'readLatestPage'
-              ? {
-                  startPosition: paginating ? 1 : 0,
-                  totalCount: paginating ? 2 : 1,
-                  hasMoreOlder: paginating,
-                  cursor: paginating ? 'machine-older' : null,
-                  rows: [createRoostDirectoryRow(paginating ? 1 : 0, ownerTurn)],
-                }
-              : { state: 'ready', turn: ownerTurn },
-        pageTurns: [ownerTurn],
-      });
-      const ownerStarted = Promise.withResolvers<void>();
-      const ownerReply = Promise.withResolvers<Awaited<ReturnType<typeof ownerRead>>>();
-      const delayedRequest = slowOwner
-        ? 'count'
-        : machinePagePending
-          ? 'readLatestPage'
-          : paginating
-            ? 'readOlderPage'
-            : undefined;
-      const requestOwner: typeof ownerRead = (machine, session, query) => {
-        if (query.kind !== delayedRequest) return ownerRead(machine, session, query);
-        ownerStarted.resolve();
-        return ownerReply.promise;
-      };
-      let transportCalls = 0;
+
       const resolveStreamsTransport = async () => {
-        transportCalls++;
-        if (
-          cloudUnavailable &&
-          !reverseReadOutage &&
-          (!withoutObserver || transportCalls === 1)
-        ) {
+        if (transportOutage) {
           throw new RoostCloudHistoryRequestError(503);
-        }
-        if (
-          forceRefusal ||
-          startingState === 'published transport 503 then refusal' ||
-          streamsRefusesFirst ||
-          refuseDuringPage
-        ) {
-          throw new RoostCloudHistoryRequestError(403);
         }
         return {
           gatewayBaseUrl,
           token: 'synthetic-read-grant',
         };
       };
-      const first = open(resolveStreamsTransport, !cloudOutage ? offline : requestOwner);
-      if (cloudOutage || checkingLiveRefusal) {
+      const first = open(resolveStreamsTransport);
+      if (checkingLiveRefusal) {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       }
-      let closed = false;
       try {
-        if (slowOwner) {
-          const observation = withoutObserver ? undefined : first.history.observe(() => {});
-          void observation?.initial.catch(() => {});
-          const page = observation?.initialPage ?? first.history.readLatestDirectoryPage!(40);
-          void page.catch(() => {});
-          await ownerStarted.promise;
-          if (closing) {
-            first.dispose();
-            closed = true;
-            await expect(page).rejects.toMatchObject({ name: 'AbortError' });
-          } else if (bothUnavailable) {
-            ownerReply.resolve(await timedOut(machineId, sessionId, { kind: 'count' }));
-            await expect(page).rejects.toMatchObject({
-              failure: { source: 'transport', code: 'response_timeout' },
-            });
-            cloudUnavailable = false;
-            await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-              rows: [{ turnId: turn.id }],
-            });
-          } else {
-            cloudUnavailable = false;
-            await vi.advanceTimersByTimeAsync(0);
-            if (streamsRefusesFirst) {
-              await expect(page).rejects.toMatchObject({ status: 403 });
-              expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
-            } else {
-              await expect(page).resolves.toMatchObject({ rows: [{ turnId: turn.id }] });
-              expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-            }
-          }
-          ownerReply.resolve(await ownerRead(machineId, sessionId, { kind: 'count' }));
-          await vi.advanceTimersByTimeAsync(0);
-          expect(usedOwnerDuringOutage).toBe(false);
-          observation?.unsubscribe();
-          return;
-        }
         const observation = first.history.observe(() => {});
         void observation.initial.catch(() => {});
+        if (transportOutage) {
+          await expect(observation.initialPage).rejects.toMatchObject({ status: 503 });
+          expect(sync).toMatchObject({ source: 'streams', phase: 'retrying', httpStatus: 503 });
+          observation.unsubscribe();
+          return;
+        }
         if (checkingLiveRefusal) {
           await observation.initialPage;
           await expect(first.history.readTurn(turn.id)).resolves.toMatchObject({
@@ -615,91 +468,6 @@ describe('createConversationSession backend seam', () => {
             expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
           });
           await expect(first.history.readTurn(turn.id)).rejects.toMatchObject({ status: 403 });
-          observation.unsubscribe();
-          return;
-        }
-        if (machinePagePending || paginating) {
-          const initialPage = observation.initialPage!;
-          const oldCursor = paginating ? (await initialPage).cursor! : undefined;
-          const request = oldCursor
-            ? first.history.readOlderDirectoryPage!(oldCursor, 40)
-            : initialPage;
-          void request.catch(() => {});
-          await ownerStarted.promise;
-          expect(sync).toMatchObject({ source: 'machine', phase: 'retrying', httpStatus: 503 });
-          if (closeDuringPage) {
-            first.dispose();
-            closed = true;
-            await expect(request).rejects.toMatchObject({ name: 'AbortError' });
-          } else {
-            cloudUnavailable = false;
-            await vi.advanceTimersByTimeAsync(1_000);
-            await recovered.promise;
-            if (refuseDuringPage) {
-              await expect(request).rejects.toMatchObject({ status: 403 });
-            } else if (oldCursor) {
-              await expect(request).rejects.toThrow('Roost history source changed');
-              await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-                rows: [{ turnId: turn.id }],
-              });
-              await expect(first.history.readOlderDirectoryPage!(oldCursor, 40)).rejects.toThrow(
-                'Roost history source changed'
-              );
-            } else {
-              await expect(request).resolves.toMatchObject({ rows: [{ turnId: turn.id }] });
-              const retiredTurn = { ...turn, id: 'retired-machine-turn' };
-              ownerReply.resolve({
-                ...(await ownerRead(machineId, sessionId, { kind: 'readLatestPage', limit: 40 })),
-                result: {
-                  startPosition: 0,
-                  totalCount: 1,
-                  hasMoreOlder: false,
-                  cursor: null,
-                  rows: [createRoostDirectoryRow(0, retiredTurn)],
-                },
-                pageTurns: [retiredTurn],
-              });
-              await vi.advanceTimersByTimeAsync(0);
-              expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-              await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-                rows: [{ turnId: turn.id }],
-              });
-            }
-          }
-          observation.unsubscribe();
-          return;
-        }
-        if (cloudOutage) {
-          await expect(observation.initialPage).resolves.toMatchObject({
-            rows: [{ turnId: ownerTurn.id }],
-          });
-          if (liveOutage) {
-            await vi.advanceTimersByTimeAsync(0);
-            await readingLive.promise;
-            expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-            breakLive.resolve();
-            await machineReading.promise;
-            await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-              rows: [{ turnId: turn.id }],
-            });
-          }
-          expect(sync?.source).toBe('machine');
-          if (!quotaExhausted) expect(sync).toMatchObject({ phase: 'retrying', httpStatus: 503 });
-          replicaFull = false;
-          cloudUnavailable = false;
-          await vi.advanceTimersByTimeAsync(1_000);
-          await recovered.promise;
-          if (startingState === 'published transport 503 then refusal') {
-            await expect(first.history.readLatestDirectoryPage!(40)).rejects.toMatchObject({
-              status: 403,
-            });
-            expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
-          } else {
-            await expect(first.history.readLatestDirectoryPage!(40)).resolves.toMatchObject({
-              rows: [{ turnId: turn.id }],
-            });
-            expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
-          }
           observation.unsubscribe();
           return;
         }
@@ -722,15 +490,20 @@ describe('createConversationSession backend seam', () => {
           { id: turn.id },
           { id: reply.id },
         ]);
+        const updatedReply = {
+          ...reply,
+          items: [{ type: 'text' as const, text: 'Proposal outcome stamped directly' }],
+        };
+        await first.commands.replaceTurn(reply.id, updatedReply);
+        expect(await first.history.readTurn(reply.id)).toMatchObject({
+          state: 'ready',
+          turn: updatedReply,
+        });
         observation.unsubscribe();
         expect(replica).toBeDefined();
       } finally {
-        if (!closed) first.dispose();
-        quota?.mockRestore();
-        if (delayedRequest) {
-          ownerReply.resolve(await timedOut(machineId, sessionId, { kind: 'count' }));
-        }
-        if (cloudOutage || checkingLiveRefusal) {
+        first.dispose();
+        if (checkingLiveRefusal) {
           vi.useRealTimers();
         }
       }
@@ -739,6 +512,13 @@ describe('createConversationSession backend seam', () => {
         const page = await reopened.history.readLatestDirectoryPage?.(40);
         expect(page?.rows).toMatchObject([{ turnId: turn.id }, { turnId: reply.id }]);
         expect(await reopened.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
+        expect(await reopened.history.readTurn(reply.id)).toMatchObject({
+          state: 'ready',
+          turn: {
+            id: reply.id,
+            items: [{ type: 'text', text: 'Proposal outcome stamped directly' }],
+          },
+        });
       } finally {
         reopened.dispose();
       }
@@ -1145,6 +925,38 @@ describe('createConversationSession backend seam', () => {
           expect(owner).toBe(machineId);
           return plane;
         },
+        cloudHistory: () => ({
+          history: {
+            count: async () => (admitted ? 1 : 0),
+            readAt: async () => ({ state: 'missing' }),
+            readTurn: async () => ({ state: 'missing' }),
+            readRange: async () => [],
+            readDirectory: async () => [],
+            readAll: async () => (admitted ? [entry] : []),
+            readTurnOutput: async () => [],
+            observe: () => ({
+              initial: Promise.resolve([]),
+              initialPage: Promise.resolve({ rows: [], hasMoreOlder: false, cursor: null }),
+              unsubscribe: () => {},
+            }),
+          },
+          syncStatus: () => ({ phase: 'ready' }),
+          watchSyncStatus: () => () => {},
+          prepareLatestWindow: async () => {},
+          readPublishedSnapshot: async () => (admitted ? [entry] : []),
+          acceptUserTurn: async () => {
+            throw new Error('An input for the now-local owner must not use cloud replica');
+          },
+          lookupUserTurn: async () => {
+            if (plane === 'local') throw new Error('Local history must use local control');
+            return receipt() as SessionInputAcceptanceResult;
+          },
+          replaceTurn: async () => {},
+          respondPermission: async () => false,
+          suspendSync: async () => {},
+          refresh: () => {},
+          dispose: () => {},
+        }),
         sendControl: async (request) => {
           expect(request.machineId).toBe(machineId);
           expect(request.sessionId).toBe(sessionId);
@@ -1185,22 +997,6 @@ describe('createConversationSession backend seam', () => {
             ],
           };
         },
-        requestHistoryRead: async (owner, id) => {
-          expect(owner).toBe(machineId);
-          expect(id).toBe(sessionId);
-          if (plane === 'local') throw new Error('Local history must use local control');
-          return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            result: receipt(),
-            historyRevision: admitted ? 1 : 0,
-            historyCount: admitted ? 1 : 0,
-          };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('An input for the now-local owner must not use cloud RPC');
-        },
       });
       const doc = new LoroDoc();
       const session = factory({ doc, sessionId, backendKind: 'roost' });
@@ -1228,6 +1024,118 @@ describe('createConversationSession backend seam', () => {
       }
     }
   );
+
+  it('reconciles local <-> cloud reads on plane switches even when inactive or before wake refresh runs', async () => {
+    const sessionId = 'plane-switch-inactive' as SessionId;
+    const machineId = 'machine-dual' as MachineId;
+    const workspaceId = 'workspace-dual' as WorkspaceId;
+    const localTurn: SessionEntry = {
+      id: 'local-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:00:00.000Z',
+      items: [{ type: 'text', text: 'from local IPC' }],
+      fileDiff: [],
+      finished: true,
+    };
+    const cloudTurn: SessionEntry = {
+      id: 'cloud-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:01:00.000Z',
+      items: [{ type: 'text', text: 'from cloud Streams' }],
+      fileDiff: [],
+      finished: true,
+    };
+    let plane: 'local' | 'cloud' = 'local';
+    let wake: (() => void) | undefined;
+    let cloudRefreshCount = 0;
+    const factory = createRoostSessionDataFactoryForMachine({
+      accountId: 'synthetic-account',
+      workspaceId,
+      machineId,
+      resolvePlane: async () => plane,
+      active: () => false,
+      subscribeWake: (listener) => {
+        wake = listener;
+        return () => {
+          wake = undefined;
+        };
+      },
+      cloudHistory: () => ({
+        history: {
+          count: async () => 1,
+          readAt: async () => ({ state: 'ready', turn: cloudTurn }),
+          readTurn: async (id) =>
+            id === cloudTurn.id ? { state: 'ready', turn: cloudTurn } : { state: 'missing' },
+          readRange: async () => [{ state: 'ready', turn: cloudTurn }],
+          readDirectory: async () => [],
+          readAll: async () => [cloudTurn],
+          readTurnOutput: async () => [],
+          observe: () => ({
+            initial: Promise.resolve([]),
+            initialPage: Promise.resolve({ rows: [], hasMoreOlder: false, cursor: null }),
+            unsubscribe: () => {},
+          }),
+        },
+        syncStatus: () => ({ phase: 'ready' }),
+        watchSyncStatus: () => () => {},
+        prepareLatestWindow: async () => {},
+        readPublishedSnapshot: async () => [cloudTurn],
+        acceptUserTurn: async () => ({ status: 'accepted', turnId: cloudTurn.id, active: false }),
+        lookupUserTurn: async () => ({ status: 'unobserved' }),
+        replaceTurn: async () => {},
+        respondPermission: async () => false,
+        suspendSync: async () => {},
+        refresh: () => {
+          cloudRefreshCount += 1;
+        },
+        dispose: () => {},
+      }),
+      sendControl: async (request) => {
+        if (request.type !== 'session/history-read') throw new Error('Unexpected local request');
+        return {
+          ok: true,
+          responses: [
+            {
+              type: 'session/history-read_response',
+              sessionId,
+              success: true,
+              result:
+                request.query.kind === 'readTurn'
+                  ? request.query.turnId === localTurn.id
+                    ? { state: 'ready', turn: localTurn }
+                    : { state: 'missing' }
+                  : [localTurn],
+              historyRevision: 1,
+              historyCount: 1,
+            },
+          ],
+        };
+      },
+    });
+    const session = factory({ doc: new LoroDoc(), sessionId, backendKind: 'roost' });
+    try {
+      expect(await session.history.readAll()).toMatchObject([{ id: localTurn.id }]);
+
+      plane = 'cloud';
+      wake?.();
+      expect(await session.history.readAll()).toMatchObject([{ id: cloudTurn.id }]);
+      expect(cloudRefreshCount).toBe(0);
+
+      plane = 'local';
+      expect(await session.history.readTurn(localTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: localTurn.id },
+      });
+
+      plane = 'cloud';
+      expect(await session.history.readTurn(cloudTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: cloudTurn.id },
+      });
+    } finally {
+      session.dispose?.();
+    }
+  });
 
   it.each(['reader', 'view'] as const)(
     'makes the initial %s readable without depending on another owner round trip',
@@ -2855,46 +2763,88 @@ it.each(['edit', 'append'] as const)(
       const online = Promise.withResolvers<() => void>();
       const changed = Promise.withResolvers<void>();
       const changes: SessionDataChange[] = [];
-      const data = createRemoteRoostSessionDataFactory({
+      const openSubscriptions = new Map<string, () => void>();
+      const data = createLocalRoostSessionDataFactory({
         incremental: true,
         live: true,
         workspaceId: h.workspaceId,
         machineId: h.machineId,
-        subscribeHistory: async (_machine, _session, _open, publish, signal) => {
-          const done = Promise.withResolvers<void>();
-          signal.addEventListener('abort', () => done.resolve(), { once: true });
-          online.resolve(() => publish(head));
-          await done.promise;
-        },
-        requestHistoryRead: async (_machine, _session, query) => {
-          if (query.kind !== 'readChanges') throw new Error('Unexpected owner read');
-          expect(query.checkpoint).toBe('checkpoint-1');
-          const nextTurns = appended ? [...h.entries, turn] : [h.entries[0]!, turn];
-          return {
-            ...h.reply(2, {
-              state: 'ready',
-              checkpoint: head.checkpoint,
-              ...(appended ? { structure: true as const } : {}),
-              ids,
-              bodies: {
-                changed: appended ? [] : [turn],
-                ...(appended
-                  ? {
-                      latestPage: {
-                        checkpoint: head.checkpoint,
-                        rows: nextTurns.map((entry) => createRoostDirectoryRow(undefined, entry)),
-                        hasMoreOlder: false,
-                        cursor: null,
-                      },
-                      latestTurns: nextTurns,
-                    }
-                  : { suffix: [] }),
-              },
-            }).responses[0]!,
-            historyCount: count,
-          };
-        },
-        requestHistoryWrite: async () => {
+        sendControl: async (request, onEvent) => {
+          if (request.type === 'session/history-subscription') {
+            if (request.subscription.action === 'close') {
+              openSubscriptions.get(request.subscription.id)?.();
+              openSubscriptions.delete(request.subscription.id);
+              return {
+                ok: true,
+                responses: [
+                  {
+                    type: 'session/history-subscription_response',
+                    sessionId: request.sessionId,
+                    subscriptionId: request.subscription.id,
+                    event: 'closed',
+                  },
+                ],
+              };
+            }
+            const done = Promise.withResolvers<void>();
+            openSubscriptions.set(request.subscription.id, () => done.resolve());
+            online.resolve(() =>
+              onEvent?.({
+                type: 'session/history-subscription_response',
+                sessionId: request.sessionId,
+                subscriptionId: request.subscription.id,
+                event: 'publication',
+                publication: head,
+              })
+            );
+            await done.promise;
+            return {
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-subscription_response',
+                  sessionId: request.sessionId,
+                  subscriptionId: request.subscription.id,
+                  event: 'closed',
+                },
+              ],
+            };
+          }
+          if (request.type === 'session/history-read') {
+            if (request.query.kind !== 'readChanges') throw new Error('Unexpected owner read');
+            expect(request.query.checkpoint).toBe('checkpoint-1');
+            const nextTurns = appended ? [...h.entries, turn] : [h.entries[0]!, turn];
+            return {
+              ok: true,
+              responses: [
+                {
+                  ...h.reply(2, {
+                    state: 'ready',
+                    checkpoint: head.checkpoint,
+                    ...(appended ? { structure: true as const } : {}),
+                    ids,
+                    bodies: {
+                      changed: appended ? [] : [turn],
+                      ...(appended
+                        ? {
+                            latestPage: {
+                              checkpoint: head.checkpoint,
+                              rows: nextTurns.map((entry) =>
+                                createRoostDirectoryRow(undefined, entry)
+                              ),
+                              hasMoreOlder: false,
+                              cursor: null,
+                            },
+                            latestTurns: nextTurns,
+                          }
+                        : { suffix: [] }),
+                    },
+                  }).responses[0]!,
+                  historyCount: count,
+                },
+              ],
+            };
+          }
           throw new Error('Unexpected write');
         },
       })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
@@ -2947,52 +2897,97 @@ it.each([false, true])(
     const open = () => {
       const online = Promise.withResolvers<(revision: number) => void>();
       let applied = Promise.withResolvers<void>();
-      const data = createRemoteRoostSessionDataFactory({
+      const openSubscriptions = new Map<string, () => void>();
+      const data = createLocalRoostSessionDataFactory({
         workspaceId: h.workspaceId,
         machineId: h.machineId,
         incremental: true,
         live: true,
-        subscribeHistory: async (_machine, _session, _open, publish, signal) => {
-          const done = Promise.withResolvers<void>();
-          signal.addEventListener('abort', () => done.resolve(), { once: true });
-          online.resolve((next) => publish({ checkpoint: `checkpoint-${next}`, revision: next }));
-          await done.promise;
-        },
-        requestHistoryRead: async (_machine, _session, query) => {
-          if (query.kind === 'readOlderPage') {
-            const readIndex = ++olderReads;
-            const targetRevision = readIndex === 1 ? 1 : revision;
-            const turnToReturn = editOlder && targetRevision > 1 ? patched : older;
-            if (readIndex === 1) {
-              started.resolve();
-              await gate.promise;
+        sendControl: async (request, onEvent) => {
+          if (request.type === 'session/history-subscription') {
+            if (request.subscription.action === 'close') {
+              openSubscriptions.get(request.subscription.id)?.();
+              openSubscriptions.delete(request.subscription.id);
+              return {
+                ok: true,
+                responses: [
+                  {
+                    type: 'session/history-subscription_response',
+                    sessionId: request.sessionId,
+                    subscriptionId: request.subscription.id,
+                    event: 'closed',
+                  },
+                ],
+              };
             }
-            return h.reply(
-              targetRevision,
-              {
-                checkpoint: `checkpoint-${targetRevision}`,
-                rows: [createRoostDirectoryRow(undefined, turnToReturn)],
-                hasMoreOlder: false,
-                cursor: null,
-              },
-              [turnToReturn]
-            ).responses[0]!;
-          }
-          if (query.kind !== 'readChanges') throw new Error('Unexpected owner read');
-          return h.reply(revision, {
-            state: 'ready',
-            checkpoint: `checkpoint-${revision}`,
-            ids: editOlder && revision === 2 ? [tail.id, older.id] : [tail.id],
-            bodies: {
-              changed: [
-                { ...tail, items: [{ type: 'text', text: `Agent output ${revision}` }] },
-                ...(editOlder && revision === 2 ? [patched] : []),
+            const done = Promise.withResolvers<void>();
+            openSubscriptions.set(request.subscription.id, () => done.resolve());
+            online.resolve((next) =>
+              onEvent?.({
+                type: 'session/history-subscription_response',
+                sessionId: request.sessionId,
+                subscriptionId: request.subscription.id,
+                event: 'publication',
+                publication: { checkpoint: `checkpoint-${next}`, revision: next },
+              })
+            );
+            await done.promise;
+            return {
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-subscription_response',
+                  sessionId: request.sessionId,
+                  subscriptionId: request.subscription.id,
+                  event: 'closed',
+                },
               ],
-              suffix: [],
-            },
-          }).responses[0]!;
-        },
-        requestHistoryWrite: async () => {
+            };
+          }
+          if (request.type === 'session/history-read') {
+            if (request.query.kind === 'readOlderPage') {
+              const readIndex = ++olderReads;
+              const targetRevision = readIndex === 1 ? 1 : revision;
+              const turnToReturn = editOlder && targetRevision > 1 ? patched : older;
+              if (readIndex === 1) {
+                started.resolve();
+                await gate.promise;
+              }
+              return {
+                ok: true,
+                responses: [
+                  h.reply(
+                    targetRevision,
+                    {
+                      checkpoint: `checkpoint-${targetRevision}`,
+                      rows: [createRoostDirectoryRow(undefined, turnToReturn)],
+                      hasMoreOlder: false,
+                      cursor: null,
+                    },
+                    [turnToReturn]
+                  ).responses[0]!,
+                ],
+              };
+            }
+            if (request.query.kind !== 'readChanges') throw new Error('Unexpected owner read');
+            return {
+              ok: true,
+              responses: [
+                h.reply(revision, {
+                  state: 'ready',
+                  checkpoint: `checkpoint-${revision}`,
+                  ids: editOlder && revision === 2 ? [tail.id, older.id] : [tail.id],
+                  bodies: {
+                    changed: [
+                      { ...tail, items: [{ type: 'text', text: `Agent output ${revision}` }] },
+                      ...(editOlder && revision === 2 ? [patched] : []),
+                    ],
+                    suffix: [],
+                  },
+                }).responses[0]!,
+              ],
+            };
+          }
           throw new Error('Unexpected write');
         },
       })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });

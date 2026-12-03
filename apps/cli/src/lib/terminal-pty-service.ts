@@ -22,6 +22,7 @@ import { getCachedLoginShellEnvSyncLegacy } from '@/agent/login-shell-env';
 import { mergeLoginShellEnv, withDefaultAcpPathEntries } from '@/agent/setting';
 import { LODY_GIT_CRED_CONTEXT_TOKEN_ENV } from '@/lib/git-credential-broker';
 import { clearManagedGhTokenEnv, LODY_MANAGED_GH_TOKEN_SHA256_ENV } from '@/lib/gh-token-env';
+import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { makeProcessRunnerLegacy } from '@lody/shared/node/process';
@@ -137,6 +138,7 @@ function buildTerminalEnv(sessionId: string): NodeJS.ProcessEnv {
   for (const key of TERMINAL_ENV_BLOCKLIST) {
     delete merged[key];
   }
+  applyRyugiHostsConfigEnv(merged);
   return merged;
 }
 
