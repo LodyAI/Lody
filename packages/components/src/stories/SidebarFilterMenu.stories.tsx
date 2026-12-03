@@ -3,10 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 
-import {
-  SidebarFilterPopover,
-  type SidebarFilterMember,
-} from '@/components/sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterMember } from '@/components/sidebar-filter-menu';
 import { toggleTaskOwnerSelection } from '@/lib/session-visibility';
 import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
 import type { SidebarChatScope, SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -73,15 +70,12 @@ function FilterShell({
   organize: organizeArg,
   scope: scopeArg,
   defaultOpen,
-  ownerOpen: ownerOpenArg,
   members,
   memberIds: memberIdsArg = [],
 }: {
   organize: SidebarOrganizeMode;
   scope: SidebarChatScope;
   defaultOpen?: boolean;
-  /** Open the Owner list with the menu. */
-  ownerOpen?: boolean;
   members?: SidebarFilterMember[];
   memberIds?: string[];
 }) {
@@ -93,11 +87,11 @@ function FilterShell({
   const scope = selection.scope;
   const setScope = (next: SidebarChatScope) => setSelection({ scope: next, memberIds: [] });
   const [open, setOpen] = useState(!!defaultOpen);
-  const [ownerOpen, setOwnerOpen] = useState(!!ownerOpenArg);
   const currentUserId = members?.find((member) => member.isCurrentUser)?.userId;
   const [showUpdatedProjectNames, setShowUpdatedProjectNames] = useState(true);
   const [showBranchNames, setShowBranchNames] = useState(false);
   const [hideEmptyProjects, setHideEmptyProjects] = useState(true);
+  const [hasUnreadItems, setHasUnreadItems] = useState(true);
 
   return (
     <div {...stylex.props(storyLayout.row)}>
@@ -129,13 +123,17 @@ function FilterShell({
             <span {...stylex.props(themeStyles.hint)}>Hide empty projects:</span>{' '}
             <span {...stylex.props(themeStyles.layout)}>{hideEmptyProjects ? 'on' : 'off'}</span>
           </div>
+          <div {...stylex.props(themeStyles.spaced)}>
+            <span {...stylex.props(themeStyles.hint)}>Unread rows:</span>{' '}
+            <span {...stylex.props(themeStyles.layout)}>{hasUnreadItems ? 'yes' : 'none'}</span>
+          </div>
         </div>
         <p {...stylex.props(storyLayoutStyles.caption2)}>
-          Click the filter icon to open the popover. Selections update the panel above.
+          Click the filter icon to open the menu. Selections update the panel above.
         </p>
       </div>
       <div {...stylex.props(storyLayout.row2)}>
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organize}
           scope={scope}
           onOrganizeChange={setOrganize}
@@ -147,14 +145,14 @@ function FilterShell({
           }
           open={open}
           onOpenChange={setOpen}
-          ownerOpen={ownerOpen}
-          onOwnerOpenChange={setOwnerOpen}
           showUpdatedProjectNames={showUpdatedProjectNames}
           onShowUpdatedProjectNamesChange={setShowUpdatedProjectNames}
           showBranchNames={showBranchNames}
           onShowBranchNamesChange={setShowBranchNames}
           hideEmptyProjects={hideEmptyProjects}
           onHideEmptyProjectsChange={setHideEmptyProjects}
+          hasUnreadItems={hasUnreadItems}
+          onMarkAllRead={() => setHasUnreadItems(false)}
           {...(defaultOpen ? { side: 'top', align: 'end' } : null)}
         />
       </div>
@@ -163,7 +161,7 @@ function FilterShell({
 }
 
 const meta = {
-  title: 'Sidebar/SidebarFilterPopover',
+  title: 'Sidebar/SidebarFilterMenu',
   component: FilterShell,
   parameters: {
     layout: 'padded',
@@ -176,7 +174,7 @@ const meta = {
   argTypes: {
     organize: {
       control: 'inline-radio',
-      options: ['workspace', 'updated'],
+      options: ['workspace', 'updated', 'status'],
     },
     scope: {
       control: 'inline-radio',
@@ -215,7 +213,6 @@ const teamMembers: SidebarFilterMember[] = [
   })),
 ];
 
-/** The menu stays three task rows; the Owner row names who is chosen. */
 export const OwnerFilterApplied: Story = {
   args: {
     organize: 'status',
@@ -226,7 +223,6 @@ export const OwnerFilterApplied: Story = {
   },
 };
 
-/** The Owner list in a 50-person team: search first, you on top, chosen people next. */
 export const OwnerListLargeTeam: Story = {
   args: {
     organize: 'status',
@@ -234,7 +230,6 @@ export const OwnerListLargeTeam: Story = {
     members: teamMembers,
     memberIds: ['u-0', 'u-11', 'u-22'],
     defaultOpen: true,
-    ownerOpen: true,
   },
 };
 
@@ -266,7 +261,6 @@ const barStoryStyles = stylex.create({
   },
 });
 
-/** The applied filter above the sidebar list, as Linear writes it. */
 export const OwnerFilterBarOnePerson: StoryObj<typeof OwnerBarShell> = {
   render: () => <OwnerBarShell memberIds={['u-0']} />,
 };
