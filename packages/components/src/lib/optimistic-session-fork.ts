@@ -36,7 +36,6 @@ export type OptimisticForkRecord = {
 
 export type OptimisticForkRegistry = {
   readonly active: Readonly<Record<string, OptimisticForkRecord>>;
-  /** Bounded terminal outcomes so Send Gate distinguishes completed (true) from dismissed (false). */
   readonly settled: Readonly<Record<string, boolean>>;
 };
 
@@ -209,7 +208,6 @@ export function dismissOptimisticFork(
   };
 }
 
-/** O(1) completion check: `SessionForkService` appends `session-fork-origin:<id>` last. */
 export function hasForkOriginNotice(
   view: Pick<ConversationView, 'indexOf'> | null | undefined,
   targetSessionId: SessionId
@@ -220,11 +218,6 @@ export function hasForkOriginNotice(
 
 type JotaiStoreLike = Pick<ReturnType<typeof createStore>, 'get' | 'sub'>;
 
-/**
- * Wait until an optimistic fork settles (both doc history and session meta ready)
- * or fails/dismisses/aborts. Subscribes directly to the Jotai store with zero
- * module-level Maps so unmount/abort leaves no retained listeners.
- */
 export function waitForOptimisticForkSettlement(
   store: JotaiStoreLike,
   targetSessionId: SessionId,

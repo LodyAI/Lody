@@ -111,8 +111,6 @@ export function useOptimisticForkChatSurface({
     history: ConversationView;
   } | null>(null);
 
-  // Hold a ref-counted handle to the source store while showing the preview so
-  // reconnect GC cannot dispose it after navigating away (e.g. worktree fork).
   useEffect(() => {
     if (!sourceSessionId || !runtime) {
       setAcquiredSourceHistory(null);
@@ -170,8 +168,6 @@ export function useOptimisticForkChatSurface({
     };
   }, [forkPreviewConversationView]);
 
-  // Observe the single mounted session doc for completion (`session-fork-origin`
-  // landed and `forkOperation` cleared), worktree-saga failure, or sync error.
   useEffect(() => {
     if (!optimisticFork || optimisticFork.status.kind !== 'awaiting-ready' || !sessionDocReady) {
       return;
@@ -395,7 +391,6 @@ export function useSessionForkController({
     return map;
   }, [activeRecords]);
 
-  // Second readiness barrier: mark `metaReady` once real session metadata syncs.
   useEffect(() => {
     const readyTargets: SessionId[] = [];
     for (const record of activeRecords) {
@@ -494,8 +489,6 @@ export function useSessionForkController({
         response = await runtime.requestSessionFork(source.machineId, request, requestOptions);
       }
 
-      // If the user dismissed the optimistic fork while the RPC was in flight,
-      // do not revive it or hijack navigation.
       if (!(targetSessionId in store.get(optimisticForkRegistryAtom).active)) {
         return;
       }

@@ -2538,9 +2538,7 @@ export interface SessionChatInterfaceProps {
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
   onNavigateSession?: (target: SessionNavigationTarget) => void;
-  /** Retry a failed optimistic fork targeting this session. */
   onRetryOptimisticFork?: (targetSessionId: SessionId) => void;
-  /** Dismiss a failed optimistic fork targeting this session. */
   onDismissOptimisticFork?: (targetSessionId: SessionId) => void;
 }
 
