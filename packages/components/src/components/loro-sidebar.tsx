@@ -25,7 +25,11 @@ import {
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { cn } from '@/lib/utils';
-import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shell-script';
+import {
+  BOOT_SHELL_SIDEBAR_WIDTH,
+  getNavigationSidebarDefaultWidth,
+  isMobileSidebarDevice,
+} from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -93,7 +97,7 @@ import {
   type SidebarPinSectionActions,
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
-import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -944,9 +948,8 @@ const defaultLabels: LoroSidebarLabels = {
   workspaceSyncing: 'Syncing workspace…',
   filter: {
     triggerAriaLabel: 'Filter sidebar',
-    organizeHeading: 'View',
-    showHeading: 'Tasks',
-    detailsHeading: 'Details',
+    groupLabel: 'View',
+    tasksLabel: 'Tasks',
     organizeProject: 'Project',
     organizeUpdated: 'Updated',
     organizeStatus: 'Status',
@@ -955,11 +958,14 @@ const defaultLabels: LoroSidebarLabels = {
     hideEmptyProjects: 'Hide Empty Projects',
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
+    memberYou: 'You',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
     emptyAllTasksHint: 'Tasks in this workspace will appear here.',
     showAllTasksAction: 'Show all tasks',
+    actionsHeading: 'Actions',
+    markAllRead: 'Mark all as read',
   },
   updated: {
     heading: 'Chats',
@@ -1304,7 +1310,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   workspaceSyncing = false,
   isElectron = false,
   isElectronMacOS: _isElectronMacOS = false,
-  defaultWidth = DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+  defaultWidth,
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
@@ -1424,8 +1430,10 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => Math.max(resolvedMinWidth + 40, maxWidth),
     [resolvedMinWidth, maxWidth]
   );
+  const resolvedDefaultWidth =
+    defaultWidth ?? getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
   const [sidebarWidth, setSidebarWidth] = useState(() =>
-    clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth)
+    clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth)
   );
   const [isResizing, setIsResizing] = useState(false);
   const resizeStateRef = useRef({ pointerId: -1, startX: 0, startWidth: 0 });
@@ -1433,8 +1441,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const canResize = !isMobile && !overlay;
 
   useEffect(() => {
-    setSidebarWidth(clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth));
-  }, [defaultWidth, resolvedMinWidth, resolvedMaxWidth]);
+    setSidebarWidth(clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth));
+  }, [resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth]);
 
   useEffect(() => {
     if (canResize) return;
@@ -1540,7 +1548,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   // local fallback covers direct uses (e.g. stories) that do not pass one.
   const sectionHeaderFilterAction = !isMobile
     ? (desktopFilterAction ?? (
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organizeMode}
           scope={chatScope}
           onOrganizeChange={onOrganizeModeChange}
@@ -2419,7 +2427,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           </div>
 
           {isMobile ? (
-            <SidebarFilterPopover
+            <SidebarFilterMenu
               organize={organizeMode}
               scope={chatScope}
               onOrganizeChange={onOrganizeModeChange}

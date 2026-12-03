@@ -11,7 +11,7 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const styles = stylex.create({
-  menuButton: { display: { default: 'inline-flex', '@media (min-width: 768px)': 'none' } },
+  menuButton: { display: 'inline-flex' },
   root: {
     position: 'relative',
     display: 'flex',
