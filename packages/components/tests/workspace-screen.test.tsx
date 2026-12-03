@@ -179,6 +179,12 @@ describe('WorkspaceScreen write recovery', () => {
         .querySelector('#onboarding-workspace-slug')!
         .dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
     });
+    expect(
+      container.querySelector('#onboarding-workspace-name')?.getAttribute('aria-invalid')
+    ).toBe('true');
+    expect(
+      container.querySelector('#onboarding-workspace-slug')?.getAttribute('aria-invalid')
+    ).toBe('true');
     expect(container.textContent).toContain('Workspace name is required');
     expect(container.textContent).toContain('Workspace handle is required');
     expect(findButton(container, 'Create & continue').disabled).toBe(true);
