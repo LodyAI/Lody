@@ -28,6 +28,7 @@ import {
   replayLegacyBacklog,
   replayLegacyBacklogUntilDone,
   type LegacyBacklogReplay,
+  type LegacyBacklogScope,
 } from '@lody/shared/native-legacy-backlog';
 import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
@@ -344,7 +345,7 @@ export async function replayRendererLegacyBacklog(input: {
   if (!api) throw new Error('native_meta_ipc_unavailable');
   const { workspaceId, storage, signal } = input;
   const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
-  const once = async () => {
+  const once = async (scope?: LegacyBacklogScope) => {
     const settled = await api.beginLegacyBacklog({ workspaceId, source });
     if (!settled) return undefined;
     try {
@@ -365,6 +366,7 @@ export async function replayRendererLegacyBacklog(input: {
         ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
         isSessionDoc: isNativeSessionDocId,
         isReplicaDoc: isNativeReplicaDocId,
+        ...(scope ? { scope } : {}),
         ports: {
           commitMeta: (command) => input.meta.commit(command),
           commitFlock: (flockDocId, bundle) =>

@@ -615,7 +615,11 @@ is final (`isPermanentReplayRefusal`: main's Session or patch rules, an invalid
 write, a refused metadata command, a deleted Session); anything else is retried.
 While items are deferred and the window is open, `replayLegacyBacklogUntilDone`
 runs again as soon as the content remote replicates (`waitForContentRemote`), or
-after a backoff bounded at five minutes. Settled items are kept per renderer
+after a backoff bounded at five minutes; a retry covers only the rooms the
+previous round deferred (`deferredScope`). A round that defers nothing settles
+`replica-done`, after which no start reads the replica's documents. A confirmed
+Session the remote no longer holds, or Meta marks deleted, is refused as
+`session_deleted` instead of waiting forever. Settled items are kept per renderer
 source in the migrations room (`readLegacyBacklogProgress`), so a write-back
 resets them with every other marker and a later enable replays what the replica
 holds then. Main lets one window of a replica replay at a time. Limits: the Meta
