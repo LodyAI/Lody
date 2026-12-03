@@ -56,6 +56,7 @@ import {
   CoordinatorConversationPreviewProvider,
   type CoordinatorConversationValue,
 } from './coordinator-conversation';
+import { useCoordinatorReadBubbles } from './coordinator-read-bubbles';
 import { CoordinatorComposerReplyBanner } from './coordinator-reply-ui';
 import {
   collectThreadLinkedSessionIds,
@@ -637,6 +638,7 @@ export function CoordinatorThreadPanel({
   const botProfile = readSessionBotProfile(coordinatorMeta);
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
+  const { readBubbleKeys, toggleBubbleRead } = useCoordinatorReadBubbles(coordinatorSessionId);
 
   const nestedConversationValue = useMemo<CoordinatorConversationValue>(
     () => ({
@@ -651,6 +653,8 @@ export function CoordinatorThreadPanel({
       supportedActionCommands,
       onExecuteBubbleAction,
       onDismissBubbleCard,
+      readBubbleKeys,
+      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       botAvatarUrl,
@@ -663,8 +667,10 @@ export function CoordinatorThreadPanel({
       onOpenTask,
       onSendReply,
       preferredMergeMethod,
+      readBubbleKeys,
       supportedActionCommands,
       tasks,
+      toggleBubbleRead,
     ]
   );
 

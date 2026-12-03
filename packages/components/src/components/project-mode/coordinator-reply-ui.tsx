@@ -2,7 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import { DEFAULT_BOT_NAME, type CoordinatorReplyRef } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { Check, ChevronRight, Copy, MessageSquareText, Reply, X } from 'lucide-react';
+import { Check, CheckCheck, ChevronRight, Copy, MessageSquareText, Reply, X } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { writeTextToClipboard } from '@/lib/clipboard';
@@ -195,6 +195,9 @@ const styles = stylex.create({
   sideCellCopied: {
     color: colors.success,
   },
+  sideCellReadActive: {
+    color: colors.accent,
+  },
   sideDivider: {
     width: 1,
     height: 14,
@@ -361,11 +364,15 @@ export function CoordinatorBubbleSideActions({
   copyText,
   isHovered = false,
   alwaysRevealActions = false,
+  isRead = false,
+  onToggleRead,
   onReply,
 }: {
   copyText: string;
   isHovered?: boolean;
   alwaysRevealActions?: boolean;
+  isRead?: boolean;
+  onToggleRead?: () => void;
   onReply?: () => void;
 }) {
   const { t } = useTranslation();
@@ -394,10 +401,28 @@ export function CoordinatorBubbleSideActions({
     label: string;
     dataAttr: Record<string, string>;
     isCopied?: boolean;
+    isReadActive?: boolean;
+    ariaPressed?: boolean;
     icon: ReactNode;
     onClick: () => void;
   }> = [];
 
+  if (onToggleRead) {
+    const readLabel = isRead
+      ? t('projectMode.reply.markUnread', 'Mark as unread')
+      : t('projectMode.reply.markRead', 'Mark as read');
+    items.push({
+      key: 'toggle-read',
+      label: readLabel,
+      dataAttr: {
+        'data-coordinator-bubble-toggle-read': isRead ? 'read' : 'unread',
+      },
+      isReadActive: isRead,
+      ariaPressed: isRead,
+      icon: <CheckCheck size={13.5} aria-hidden="true" />,
+      onClick: onToggleRead,
+    });
+  }
   if (hasCopy) {
     const copyLabel = copied
       ? t('projectMode.reply.copied', 'Copied')
@@ -456,8 +481,13 @@ export function CoordinatorBubbleSideActions({
                       item.onClick();
                     }}
                     aria-label={item.label}
+                    aria-pressed={item.ariaPressed}
                     {...item.dataAttr}
-                    {...stylex.props(styles.sideCellBtn, item.isCopied && styles.sideCellCopied)}
+                    {...stylex.props(
+                      styles.sideCellBtn,
+                      item.isCopied && styles.sideCellCopied,
+                      item.isReadActive && styles.sideCellReadActive
+                    )}
                   >
                     {item.icon}
                   </button>

@@ -40,6 +40,12 @@ import {
   resetCoordinatorAvatarPlaybackForTest,
   seedCoordinatorAvatarStreamSnapshot,
 } from '../src/components/project-mode/coordinator-avatar-mood';
+import {
+  readCoordinatorReadBubbleKeys,
+  resetCoordinatorReadBubblesCacheForTest,
+  toggleCoordinatorReadBubbleKey,
+  toggleCoordinatorReadGroupExpanded,
+} from '../src/components/project-mode/coordinator-read-bubbles';
 import type { ProjectBoardRow } from '../src/components/project-mode/project-board-model';
 import type { TurnIndexRow } from '../src/lib/conversation-view';
 
@@ -1952,5 +1958,174 @@ describe('Sticky work-group summary resolution', () => {
         getItemOffset: geom.getItemOffset,
       })
     ).toBe(36);
+  });
+
+  it('folds consecutive read Bot messages into collapsible groups, opens on expand or search, and toggles back to unread', () => {
+    const turn1 = wrap(
+      makeMessage(
+        'bot-turn-1',
+        'assistant',
+        [
+          {
+            type: 'coordinator_message',
+            id: 'b1',
+            body: '第一条处理完的同步消息',
+            card: {
+              kind: 'decision',
+              title: '旧决策卡',
+              summary: '应该和第一条气泡一起折叠',
+            },
+          },
+          {
+            type: 'coordinator_message',
+            id: 'b2',
+            body: '第二条处理完的同步消息',
+          },
+        ],
+        true
+      )
+    );
+    const turn2 = wrap(
+      makeMessage(
+        'bot-turn-2',
+        'assistant',
+        [
+          {
+            type: 'coordinator_message',
+            id: 'b3',
+            body: '跨回合的第三条已读消息',
+          },
+          {
+            type: 'coordinator_message',
+            id: 'b4',
+            body: '仍然需要关注的未读消息',
+          },
+        ],
+        true
+      )
+    );
+    const userMsg = wrap(makeMessage('user-turn-3', 'user', [text('收到')], true));
+    const turn4 = wrap(
+      makeMessage(
+        'bot-turn-4',
+        'assistant',
+        [{ type: 'coordinator_message', id: 'b5', body: '用户回复之后的另一条已读消息' }],
+        true
+      )
+    );
+
+    const items = [turn1, turn2, userMsg, turn4];
+    const k1 = formatCoordinatorBubbleKey('bot-turn-1', 'b1');
+    const k2 = formatCoordinatorBubbleKey('bot-turn-1', 'b2');
+    const k3 = formatCoordinatorBubbleKey('bot-turn-2', 'b3');
+    const k5 = formatCoordinatorBubbleKey('bot-turn-4', 'b5');
+
+    const readKeys = new Set([k1, k2, k3, k5]);
+    const collapsed = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: 'bot-turn-4',
+      expansionVersion: 0,
+      coordinatorBubbles: true,
+      readCoordinatorBubbleKeys: readKeys,
+    });
+
+    expect(
+      collapsed.map((row) =>
+        row.type === 'assistant'
+          ? row.content.kind === 'coordinator_read_group_header'
+            ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
+            : row.content.kind === 'coordinator_bubble'
+              ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
+              : row.content.kind
+          : row.type
+      )
+    ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'standard', 'group:1:closed']);
+
+    const expandedKeys = toggleCoordinatorReadGroupExpanded(new Set(), [k1, k2, k3], true);
+    const expanded = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: 'bot-turn-4',
+      expansionVersion: 0,
+      coordinatorBubbles: true,
+      readCoordinatorBubbleKeys: readKeys,
+      expandedReadCoordinatorBubbleKeys: expandedKeys,
+    });
+
+    expect(
+      expanded.map((row) =>
+        row.type === 'assistant'
+          ? row.content.kind === 'coordinator_read_group_header'
+            ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
+            : row.content.kind === 'coordinator_bubble'
+              ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
+              : row.content.kind
+          : row.type
+      )
+    ).toEqual([
+      'group:3:open',
+      'bubble:b1:start=true:read=true',
+      'coordinator_card',
+      'bubble:b2:start=false:read=true',
+      'bubble:b3:start=true:read=true',
+      'bubble:b4:start=true:read=false',
+      'standard',
+      'group:1:closed',
+    ]);
+
+    const afterUnreadMiddle = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: 'bot-turn-4',
+      expansionVersion: 0,
+      coordinatorBubbles: true,
+      readCoordinatorBubbleKeys: new Set([k1, k3, k5]),
+      expandedReadCoordinatorBubbleKeys: new Set([k1, k3]),
+    });
+
+    expect(
+      afterUnreadMiddle.map((row) =>
+        row.type === 'assistant'
+          ? row.content.kind === 'coordinator_read_group_header'
+            ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
+            : row.content.kind === 'coordinator_bubble'
+              ? `bubble:${row.content.entry.id}:read=${Boolean(row.content.isRead)}`
+              : row.content.kind
+          : row.type
+      )
+    ).toEqual([
+      'group:1:open',
+      'bubble:b1:read=true',
+      'coordinator_card',
+      'bubble:b2:read=false',
+      'group:1:open',
+      'bubble:b3:read=true',
+      'bubble:b4:read=false',
+      'standard',
+      'group:1:closed',
+    ]);
+
+    const openedBySearch = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: 'bot-turn-4',
+      expansionVersion: 0,
+      coordinatorBubbles: true,
+      readCoordinatorBubbleKeys: readKeys,
+      activeSearchBlockId: getCoordinatorMessageSearchBlockId('bot-turn-1', 1),
+    });
+    expect(
+      openedBySearch[0]?.type === 'assistant' &&
+        openedBySearch[0].content.kind === 'coordinator_read_group_header' &&
+        openedBySearch[0].content.expanded
+    ).toBe(true);
+
+    const collapsedHeader = collapsed[0] as AssistantChatVirtualRow;
+    const expandedHeader = expanded[0] as AssistantChatVirtualRow;
+    expect(areAssistantChatVirtualRowsEqual(collapsedHeader, expandedHeader)).toBe(false);
+
+    resetCoordinatorReadBubblesCacheForTest();
+    expect(readCoordinatorReadBubbleKeys('bot-session-1').size).toBe(0);
+    expect(toggleCoordinatorReadBubbleKey('bot-session-1', k1)).toBe(true);
+    expect(readCoordinatorReadBubbleKeys('bot-session-1').has(k1)).toBe(true);
+    expect(toggleCoordinatorReadBubbleKey('bot-session-1', k1)).toBe(false);
+    expect(readCoordinatorReadBubbleKeys('bot-session-1').has(k1)).toBe(false);
   });
 });

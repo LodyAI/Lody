@@ -173,7 +173,9 @@ import {
   Brain,
   BrushCleaning,
   Check,
+  CheckCheck,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Circle,
   Clock3,
@@ -349,6 +351,10 @@ import {
   CoordinatorInlineQuoteChip,
   CoordinatorThreadReplyCountPill,
 } from '@/components/project-mode/coordinator-reply-ui';
+import {
+  isCoordinatorReadGroupExpanded,
+  toggleCoordinatorReadGroupExpanded,
+} from '@/components/project-mode/coordinator-read-bubbles';
 import {
   getOperationCompletionItems,
   hasVisibleOperationContent,
@@ -1677,6 +1683,16 @@ type AssistantVirtualContent =
       itemIndex: number;
       /** First bubble of this turn: carries the avatar, name and time. */
       isRunStart: boolean;
+      /** Bubble was marked as read by the user and is currently shown inside an expanded read group. */
+      isRead?: boolean;
+    }
+  /** Coordinator conversation: collapsible disclosure row for consecutive read Bot messages. */
+  | {
+      kind: 'coordinator_read_group_header';
+      groupKey: string;
+      bubbleKeys: readonly string[];
+      count: number;
+      expanded: boolean;
     }
   /** Coordinator conversation: standalone proactive next-step or decision card. */
   | {
@@ -2488,6 +2504,149 @@ const isHiddenCoordinatorSystemMessage = (message: SessionHistoryParsed): boolea
 };
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
+function getReadCoordinatorBubbleKeyForRow(
+  row: ChatVirtualRow | undefined,
+  readKeys: ReadonlySet<string>
+): string | null {
+  if (!row || row.type !== 'assistant') return null;
+  if (row.content.kind !== 'coordinator_bubble' && row.content.kind !== 'coordinator_card') {
+    return null;
+  }
+  const key = formatCoordinatorBubbleKey(row.item.message.id, row.content.entry.id);
+  return readKeys.has(key) ? key : null;
+}
+
+function resolveCoordinatorBubbleRunStart(
+  row: ChatVirtualRow,
+  prevEmittedRow: ChatVirtualRow | undefined,
+  readKeys: ReadonlySet<string>
+): ChatVirtualRow {
+  if (row.type !== 'assistant' || row.content.kind !== 'coordinator_bubble') {
+    return row;
+  }
+  const isRead = row.content.isRead === true;
+  let prevMatchesRun = false;
+  if (
+    prevEmittedRow?.type === 'assistant' &&
+    prevEmittedRow.item.message.id === row.item.message.id
+  ) {
+    if (prevEmittedRow.content.kind === 'coordinator_bubble') {
+      prevMatchesRun = (prevEmittedRow.content.isRead === true) === isRead;
+    } else if (prevEmittedRow.content.kind === 'coordinator_card') {
+      prevMatchesRun =
+        readKeys.has(
+          formatCoordinatorBubbleKey(
+            prevEmittedRow.item.message.id,
+            prevEmittedRow.content.entry.id
+          )
+        ) === isRead;
+    }
+  }
+  const nextIsRunStart = !prevMatchesRun;
+  if (row.content.isRunStart === nextIsRunStart) {
+    return row;
+  }
+  return {
+    ...row,
+    content: {
+      ...row.content,
+      isRunStart: nextIsRunStart,
+    },
+  };
+}
+
+function foldReadCoordinatorRows(
+  rows: readonly ChatVirtualRow[],
+  readKeys: ReadonlySet<string>,
+  expandedKeys: ReadonlySet<string> | undefined,
+  activeSearchBlockId: string | null | undefined
+): ChatVirtualRow[] {
+  const out: ChatVirtualRow[] = [];
+  let index = 0;
+
+  while (index < rows.length) {
+    const row = rows[index]!;
+    if (!getReadCoordinatorBubbleKeyForRow(row, readKeys)) {
+      out.push(resolveCoordinatorBubbleRunStart(row, out[out.length - 1], readKeys));
+      index += 1;
+      continue;
+    }
+
+    const runRows: AssistantChatVirtualRow[] = [];
+    const bubbleKeys: string[] = [];
+    const seenBubbleKeys = new Set<string>();
+    while (index < rows.length) {
+      const candidate = rows[index]!;
+      const bubbleKey = getReadCoordinatorBubbleKeyForRow(candidate, readKeys);
+      if (!bubbleKey || candidate.type !== 'assistant') break;
+      runRows.push(candidate);
+      if (candidate.content.kind === 'coordinator_bubble' && !seenBubbleKeys.has(bubbleKey)) {
+        seenBubbleKeys.add(bubbleKey);
+        bubbleKeys.push(bubbleKey);
+      }
+      index += 1;
+    }
+
+    if (bubbleKeys.length === 0) {
+      for (const runRow of runRows) {
+        out.push(runRow);
+      }
+      continue;
+    }
+
+    const firstRow = runRows[0]!;
+    const lastRow = runRows[runRows.length - 1]!;
+    const groupKey = bubbleKeys[0]!;
+    const matchesActiveSearch = Boolean(
+      activeSearchBlockId &&
+      runRows.some(
+        (runRow) =>
+          runRow.content.kind === 'coordinator_bubble' &&
+          getCoordinatorMessageSearchBlockId(runRow.item.message.id, runRow.content.itemIndex) ===
+            activeSearchBlockId
+      )
+    );
+    const expanded =
+      matchesActiveSearch || isCoordinatorReadGroupExpanded(bubbleKeys, expandedKeys);
+
+    out.push({
+      type: 'assistant',
+      key: `coordinator-read-group:${groupKey}`,
+      messageIndex: firstRow.messageIndex,
+      item: firstRow.item,
+      content: {
+        kind: 'coordinator_read_group_header',
+        groupKey,
+        bubbleKeys,
+        count: bubbleKeys.length,
+        expanded,
+      },
+      isFirstRowForMessage: firstRow.isFirstRowForMessage,
+      isLastRowForMessage: !expanded && lastRow.isLastRowForMessage,
+      endsRound: !expanded && lastRow.endsRound,
+    });
+
+    if (expanded) {
+      for (const runRow of runRows) {
+        if (runRow.content.kind === 'coordinator_bubble') {
+          const readRow: AssistantChatVirtualRow = {
+            ...runRow,
+            content: {
+              ...runRow.content,
+              isRead: true,
+            },
+          };
+          out.push(resolveCoordinatorBubbleRunStart(readRow, out[out.length - 1], readKeys));
+        } else {
+          out.push(runRow);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
 export const buildChatVirtualRows = ({
   items,
   lastAssistantMessageId,
@@ -2499,6 +2658,8 @@ export const buildChatVirtualRows = ({
   copyContextAvailable = false,
   groupCreatedSessions = true,
   coordinatorBubbles = false,
+  readCoordinatorBubbleKeys,
+  expandedReadCoordinatorBubbleKeys,
   selectionLayouts,
 }: {
   selectionLayouts?: ReadonlyMap<string, SelectionTurnLayout>;
@@ -2513,6 +2674,8 @@ export const buildChatVirtualRows = ({
   groupCreatedSessions?: boolean;
   /** Coordinator conversation: one reply bubble per coordinator_message, without work or duration. */
   coordinatorBubbles?: boolean;
+  readCoordinatorBubbleKeys?: ReadonlySet<string>;
+  expandedReadCoordinatorBubbleKeys?: ReadonlySet<string>;
 }): ChatVirtualRow[] => {
   const rows: ChatVirtualRow[] = [];
 
@@ -2942,6 +3105,15 @@ export const buildChatVirtualRows = ({
     rows.push(...assistantRows);
   }
 
+  if (coordinatorBubbles && readCoordinatorBubbleKeys && readCoordinatorBubbleKeys.size > 0) {
+    return foldReadCoordinatorRows(
+      rows,
+      readCoordinatorBubbleKeys,
+      expandedReadCoordinatorBubbleKeys,
+      activeSearchBlockId
+    );
+  }
+
   return rows;
 };
 
@@ -3040,6 +3212,12 @@ const engineRowOf = (row: ChatVirtualRow): EngineRow => {
         itemIdentity: content.entry.id,
         firstItemIndex: content.itemIndex,
         estimate: ENGINE_ROW_ESTIMATE_PX.content,
+      };
+    case 'coordinator_read_group_header':
+      return {
+        ...base,
+        turnId,
+        estimate: ENGINE_ROW_ESTIMATE_PX.compact,
       };
     case 'coordinator_notice':
       return {
@@ -3350,6 +3528,37 @@ export const SessionChatStreamView = forwardRef<
         initialWindowReady
       );
     }, [coordinatorAvatarScopeKey, coordinatorBubbles, initialWindowReady, items]);
+    const [expandedReadCoordinatorBubbleKeys, setExpandedReadCoordinatorBubbleKeys] = useState<
+      ReadonlySet<string>
+    >(() => new Set());
+    const [expandedReadScopeSessionId, setExpandedReadScopeSessionId] = useState(sessionId);
+    if (expandedReadScopeSessionId !== sessionId) {
+      setExpandedReadScopeSessionId(sessionId);
+      if (expandedReadCoordinatorBubbleKeys.size > 0) {
+        setExpandedReadCoordinatorBubbleKeys(new Set());
+      }
+    }
+    const handleCoordinatorReadGroupExpandedChange = useCallback(
+      (bubbleKeys: readonly string[], nextExpanded: boolean) => {
+        setExpandedReadCoordinatorBubbleKeys((prev) =>
+          toggleCoordinatorReadGroupExpanded(prev, bubbleKeys, nextExpanded)
+        );
+      },
+      []
+    );
+    const coordinatorToggleBubbleRead = coordinatorContext?.onToggleBubbleRead;
+    const handleCoordinatorBubbleToggleRead = useCallback(
+      (bubbleKey: string) => {
+        setExpandedReadCoordinatorBubbleKeys((prev) => {
+          if (!prev.has(bubbleKey)) return prev;
+          const next = new Set(prev);
+          next.delete(bubbleKey);
+          return next;
+        });
+        coordinatorToggleBubbleRead?.(bubbleKey);
+      },
+      [coordinatorToggleBubbleRead]
+    );
     const virtualRows = useMemo(() => {
       // Expansion lives in the module cache so virtualized child rows retain
       // their state after unmounting; this counter is its React invalidation
@@ -3366,6 +3575,8 @@ export const SessionChatStreamView = forwardRef<
         selectionLayouts,
         groupCreatedSessions: messageSelection === null,
         coordinatorBubbles,
+        readCoordinatorBubbleKeys: coordinatorContext?.readBubbleKeys,
+        expandedReadCoordinatorBubbleKeys,
       });
       if (!localUserMessages?.length) return rows;
       const local = new Map(localUserMessages.map((message) => [message.id, message]));
@@ -3394,6 +3605,8 @@ export const SessionChatStreamView = forwardRef<
       return merged;
     }, [
       coordinatorBubbles,
+      coordinatorContext?.readBubbleKeys,
+      expandedReadCoordinatorBubbleKeys,
       messageSelection,
       selectionLayouts,
       activeSearchBlockId,
@@ -4313,6 +4526,10 @@ export const SessionChatStreamView = forwardRef<
               onFilePathClick={onFilePathClick}
               onGroupExpandedChange={handleAssistantGroupExpandedChange}
               onWorkedGroupExpandedChange={handleAssistantWorkedGroupExpandedChange}
+              onCoordinatorReadGroupExpandedChange={handleCoordinatorReadGroupExpandedChange}
+              onCoordinatorBubbleToggleRead={
+                coordinatorToggleBubbleRead ? handleCoordinatorBubbleToggleRead : undefined
+              }
               isTurnHovered={hoveredAssistantMessageId === row.item.message.id}
               onTurnHoverChange={handleAssistantTurnHoverChange}
               isLatestTurn={row.item.message.id === lastAssistantMessageId}
@@ -8251,6 +8468,8 @@ interface AssistantChatItemProps {
     segmentKey: string
   ) => void;
   onWorkedGroupExpandedChange: (messageId: string, segmentKey: string, expanded: boolean) => void;
+  onCoordinatorReadGroupExpandedChange?: (bubbleKeys: readonly string[], expanded: boolean) => void;
+  onCoordinatorBubbleToggleRead?: (bubbleKey: string) => void;
   isTurnHovered: boolean;
   onTurnHoverChange: (messageId: string, hovered: boolean) => void;
   /** The conversation's newest assistant turn: on mobile its actions rest visible. */
@@ -8284,10 +8503,20 @@ const areAssistantVirtualContentsEqual = (
         b.kind === 'coordinator_bubble' &&
         a.itemIndex === b.itemIndex &&
         a.isRunStart === b.isRunStart &&
+        Boolean(a.isRead) === Boolean(b.isRead) &&
         a.entry.id === b.entry.id &&
         a.entry.body === b.entry.body &&
         a.entry.images === b.entry.images &&
         a.entry.files === b.entry.files
+      );
+    case 'coordinator_read_group_header':
+      return (
+        b.kind === 'coordinator_read_group_header' &&
+        a.groupKey === b.groupKey &&
+        a.count === b.count &&
+        a.expanded === b.expanded &&
+        a.bubbleKeys.length === b.bubbleKeys.length &&
+        a.bubbleKeys.every((key, idx) => key === b.bubbleKeys[idx])
       );
     case 'coordinator_card':
       return (
@@ -8370,6 +8599,8 @@ const areAssistantChatItemPropsEqual = (
   prev.onFilePathClick === next.onFilePathClick &&
   prev.onGroupExpandedChange === next.onGroupExpandedChange &&
   prev.onWorkedGroupExpandedChange === next.onWorkedGroupExpandedChange &&
+  prev.onCoordinatorReadGroupExpandedChange === next.onCoordinatorReadGroupExpandedChange &&
+  prev.onCoordinatorBubbleToggleRead === next.onCoordinatorBubbleToggleRead &&
   prev.onFork === next.onFork &&
   prev.forkWorktreeAvailability === next.forkWorktreeAvailability &&
   prev.onForkWorktreeMenuOpen === next.onForkWorktreeMenuOpen &&
@@ -8396,6 +8627,8 @@ const AssistantChatItem = memo(function AssistantChatItem({
   onFilePathClick,
   onGroupExpandedChange,
   onWorkedGroupExpandedChange,
+  onCoordinatorReadGroupExpandedChange,
+  onCoordinatorBubbleToggleRead,
   isTurnHovered,
   onTurnHoverChange,
   isLatestTurn,
@@ -8431,10 +8664,23 @@ const AssistantChatItem = memo(function AssistantChatItem({
             entry={content.entry}
             itemIndex={content.itemIndex}
             isRunStart={content.isRunStart}
+            isRead={content.isRead === true}
+            onToggleRead={onCoordinatorBubbleToggleRead}
             fallbackTimestamp={message.timestamp}
             sessionId={row.item.sessionId}
             onFilePathClick={onFilePathClick}
             conversationFontSize={conversationFontSize}
+          />
+        );
+      case 'coordinator_read_group_header':
+        return (
+          <CoordinatorReadGroupRow
+            groupKey={content.groupKey}
+            count={content.count}
+            expanded={content.expanded}
+            onToggleExpanded={() =>
+              onCoordinatorReadGroupExpandedChange?.(content.bubbleKeys, !content.expanded)
+            }
           />
         );
       case 'coordinator_card':
@@ -8605,6 +8851,8 @@ const AssistantChatItem = memo(function AssistantChatItem({
         return isCardContentBlock(content.block) ? cardSiblingGap : turnSiblingGap;
       case 'coordinator_bubble':
         return coordinatorBubbleStyles.siblingGap;
+      case 'coordinator_read_group_header':
+        return coordinatorBubbleStyles.readGroupGap;
       case 'coordinator_card':
         return isSupersededCoordinatorCard
           ? coordinatorBubbleStyles.supersededCardGap
@@ -8642,6 +8890,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
 
   const isCoordinatorRow =
     content.kind === 'coordinator_bubble' ||
+    content.kind === 'coordinator_read_group_header' ||
     content.kind === 'coordinator_card' ||
     content.kind === 'coordinator_notice';
 
@@ -8885,11 +9134,58 @@ const CoordinatorStreamLatestBubbleContext = createContext<ReadonlyMap<string, s
 
 const CoordinatorSupersededCardsContext = createContext<ReadonlySet<string> | undefined>(undefined);
 
+function CoordinatorReadGroupRow({
+  groupKey,
+  count,
+  expanded,
+  onToggleExpanded,
+}: {
+  groupKey: string;
+  count: number;
+  expanded: boolean;
+  onToggleExpanded: () => void;
+}) {
+  const { t } = useTranslation();
+  const label =
+    count === 1
+      ? t('projectMode.reply.readGroupCountOne', {
+          count,
+          defaultValue: '{{count}} read message',
+        })
+      : t('projectMode.reply.readGroupCountMany', {
+          count,
+          defaultValue: '{{count}} read messages',
+        });
+
+  return (
+    <div {...stylex.props(coordinatorBubbleStyles.readGroupRail)}>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={onToggleExpanded}
+        data-coordinator-read-group-header={groupKey}
+        data-coordinator-read-group-count={String(count)}
+        {...stylex.props(coordinatorBubbleStyles.readGroupButton)}
+      >
+        <CheckCheck size={13} aria-hidden="true" />
+        <span>{label}</span>
+        {expanded ? (
+          <ChevronDown size={13} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={13} aria-hidden="true" />
+        )}
+      </button>
+    </div>
+  );
+}
+
 function CoordinatorReplyBubble({
   messageId,
   entry,
   itemIndex,
   isRunStart,
+  isRead = false,
+  onToggleRead,
   fallbackTimestamp,
   sessionId,
   onFilePathClick,
@@ -8899,6 +9195,8 @@ function CoordinatorReplyBubble({
   entry: Extract<MessageContent, { type: 'coordinator_message' }>;
   itemIndex: number;
   isRunStart: boolean;
+  isRead?: boolean;
+  onToggleRead?: (bubbleKey: string) => void;
   fallbackTimestamp?: string;
   sessionId: SessionId;
   onFilePathClick?: (filePath: string) => void;
@@ -8998,9 +9296,11 @@ function CoordinatorReplyBubble({
               ref={bubbleRef}
               onPointerEnter={handleInteractiveEnter}
               onPointerLeave={handleInteractiveLeave}
+              data-coordinator-bubble-read={isRead ? '' : undefined}
               {...stylex.props(
                 conversationSurface.bubble,
                 coordinatorBubbleStyles.bubble,
+                isRead && coordinatorBubbleStyles.bubbleRead,
                 isRunStart && coordinatorBubbleStyles.bubbleRunStart,
                 hasCardPayload && coordinatorBubbleStyles.bubbleWithOptions
               )}
@@ -9049,6 +9349,8 @@ function CoordinatorReplyBubble({
                 copyText={entry.body}
                 isHovered={isBubbleHovered}
                 alwaysRevealActions={isMobile && mobileActionsRevealed}
+                isRead={isRead}
+                onToggleRead={onToggleRead ? () => onToggleRead(bubbleKey) : undefined}
                 onReply={
                   coordinator?.onReplyToBubble
                     ? () =>
@@ -9350,6 +9652,42 @@ const coordinatorBubbleStyles = stylex.create({
     paddingTop: 6,
     paddingBottom: 0,
   },
+  readGroupGap: {
+    paddingTop: 4,
+    paddingBottom: 0,
+  },
+  readGroupRail: {
+    display: 'flex',
+    alignItems: 'center',
+    paddingInlineStart: 42,
+  },
+  readGroupButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    marginInlineStart: -8,
+    paddingBlock: 4,
+    paddingInline: 8,
+    borderWidth: 0,
+    borderRadius: radius.medium,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+    },
+    color: {
+      default: colors.tertiaryLabel,
+      ':hover': colors.secondaryLabel,
+    },
+    fontFamily: 'inherit',
+    fontSize: textScale.footnoteSize,
+    lineHeight: textScale.footnoteLeading,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    cursor: 'pointer',
+    transitionProperty: 'background-color, color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.pro,
+  },
   cardGap: {
     paddingTop: space[2],
     paddingBottom: 0,
@@ -9434,7 +9772,7 @@ const coordinatorBubbleStyles = stylex.create({
     paddingInlineStart: 42,
     paddingInlineEnd: {
       default: 0,
-      '@media (min-width: 640px)': 71,
+      '@media (min-width: 640px)': 101,
     },
   },
   bubble: {
@@ -9443,6 +9781,10 @@ const coordinatorBubbleStyles = stylex.create({
     gap: 8,
     backgroundColor: colors.elevatedBackground,
     boxShadow: shadow.card,
+  },
+  bubbleRead: {
+    backgroundColor: colors.wellBackground,
+    boxShadow: 'none',
   },
   bubbleRunStart: {
     borderStartStartRadius: radius.mini,
@@ -9457,7 +9799,7 @@ const coordinatorBubbleStyles = stylex.create({
     flexShrink: 0,
     minWidth: {
       default: 0,
-      '@media (min-width: 640px)': 71,
+      '@media (min-width: 640px)': 101,
     },
     paddingInlineStart: space[2],
   },

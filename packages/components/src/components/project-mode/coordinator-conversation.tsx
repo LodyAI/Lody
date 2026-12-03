@@ -30,6 +30,7 @@ import {
   type CoordinatorCardFeedbackRequest,
 } from './use-coordinator-action-executor';
 import type { CoordinatorPreviewChildAttentionItem } from './coordinator-child-attention-cards';
+import { useCoordinatorReadBubbles } from './coordinator-read-bubbles';
 
 /**
  * Project mode: the coordinator's conversation shows people what changed, not
@@ -57,6 +58,8 @@ type CoordinatorConversationValue = {
   onExecuteBubbleAction?: (req: CoordinatorBubbleActionExecutionRequest) => Promise<void> | void;
   onSubmitCardFeedback?: (req: CoordinatorCardFeedbackRequest) => Promise<boolean> | boolean;
   onDismissBubbleCard?: (req: CoordinatorCardDismissRequest) => Promise<void> | void;
+  readBubbleKeys?: ReadonlySet<string>;
+  onToggleBubbleRead?: (bubbleKey: string) => void;
   previewChildAttention?: readonly CoordinatorPreviewChildAttentionItem[];
 };
 
@@ -108,6 +111,7 @@ export function CoordinatorConversationProvider({
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const tasks = useCoordinatorTasksData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
+  const { readBubbleKeys, toggleBubbleRead } = useCoordinatorReadBubbles(coordinatorSessionId);
   const {
     executeBubbleAction,
     submitCardFeedback,
@@ -142,6 +146,8 @@ export function CoordinatorConversationProvider({
       onExecuteBubbleAction: executeBubbleAction,
       onSubmitCardFeedback: submitCardFeedback,
       onDismissBubbleCard: dismissCard,
+      readBubbleKeys,
+      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       acceptTasks,
@@ -156,10 +162,12 @@ export function CoordinatorConversationProvider({
       onOpenThread,
       onReplyToBubble,
       preferredMergeMethod,
+      readBubbleKeys,
       replyCountByRootId,
       submitCardFeedback,
       supportedCommands,
       tasks,
+      toggleBubbleRead,
     ]
   );
   return (

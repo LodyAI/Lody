@@ -30,6 +30,7 @@ import {
 } from '../src/components/project-mode/coordinator-needs-you-island';
 import {
   CoordinatorComposerReplyBanner,
+  CoordinatorBubbleSideActions,
   CoordinatorInlineQuoteChip,
 } from '../src/components/project-mode/coordinator-reply-ui';
 import { CoordinatorObservabilityHeaderButton } from '../src/components/project-mode/coordinator-observability-panel';
@@ -1233,5 +1234,50 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(saved[0]?.name).toBe('林克');
     expect(saved[0]?.customPrompt).toBe('保持简洁，优先列出风险');
     expect(saved[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it('places the mark-read button before Copy and Reply in CoordinatorBubbleSideActions and toggles read state', async () => {
+    function SideActionsHarness() {
+      const [isRead, setIsRead] = React.useState(false);
+      return React.createElement(CoordinatorBubbleSideActions, {
+        copyText: '同步一下当前进度',
+        isHovered: true,
+        isRead,
+        onToggleRead: () => setIsRead((prev) => !prev),
+        onReply: () => undefined,
+      });
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(React.createElement(SideActionsHarness));
+    });
+
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttons).toHaveLength(3);
+    expect(buttons[0]?.getAttribute('data-coordinator-bubble-toggle-read')).toBe('unread');
+    expect(buttons[0]?.getAttribute('aria-pressed')).toBe('false');
+    expect(buttons[1]?.hasAttribute('data-coordinator-bubble-copy')).toBe(true);
+    expect(buttons[2]?.hasAttribute('data-coordinator-bubble-reply')).toBe(true);
+
+    await act(async () => {
+      buttons[0]!.click();
+    });
+
+    const toggledBtn = container.querySelector<HTMLButtonElement>(
+      '[data-coordinator-bubble-toggle-read]'
+    );
+    expect(toggledBtn?.getAttribute('data-coordinator-bubble-toggle-read')).toBe('read');
+    expect(toggledBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => {
+      toggledBtn!.click();
+    });
+
+    expect(toggledBtn?.getAttribute('data-coordinator-bubble-toggle-read')).toBe('unread');
+    expect(toggledBtn?.getAttribute('aria-pressed')).toBe('false');
   });
 });
