@@ -58,7 +58,7 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
     const f = envelopeFixture(),
       file = pinFile(),
       old = f.view();
-    f.append([5, f.owner.raw]);
+    f.append([5, f.owner.deviceId.toBytes()]);
     const high = f.view();
     let current = old;
     await Effect.runPromise(
@@ -100,8 +100,8 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
       )
     );
     const fork = envelopeFixture();
-    f.append([5, f.owner.raw]);
-    fork.append([5, fork.phone.raw]);
+    f.append([5, f.owner.deviceId.toBytes()]);
+    fork.append([5, fork.phone.deviceId.toBytes()]);
     await Effect.runPromise(
       Effect.scoped(
         Effect.flatMap(
@@ -139,7 +139,7 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
                   ? `CREATE TRIGGER fail_pin BEFORE UPDATE ON ledger_pin BEGIN SELECT RAISE(${fault === 'abort' ? "ABORT,'fault'" : 'IGNORE'}); END`
                   : `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : `genesis='${'00'.repeat(32)}'`} WHERE id=1; END`
               );
-              f.append([5, f.owner.raw]);
+              f.append([5, f.owner.deviceId.toBytes()]);
               const high = f.view();
               current = high;
               const read = yield* Effect.exit(ledger.current());

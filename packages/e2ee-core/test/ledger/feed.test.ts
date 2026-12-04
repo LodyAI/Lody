@@ -116,7 +116,7 @@ describe('verified ledger increments without known-record skipping', () => {
     const f = envelopeFixture(),
       view = f.view(),
       state = { view, offset: 'opaque/current', bootstrap: false };
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const records = f.records().slice(-1),
       after = f.view();
     expect(
@@ -613,7 +613,7 @@ describe('durable full-history feed boundary', () => {
             expect(Result.isFailure(yield* Effect.result(competing.accept(page, endpoint)))).toBe(
               true
             );
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const after = f.view();
             expect(
               Result.isFailure(
@@ -744,7 +744,7 @@ describe('durable full-history feed boundary', () => {
               firstCheckpoint
             );
             borrowed[1]!.fill(0);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const all = f.records(),
               page = {
                 requestOffset: 'opaque/2',
@@ -793,7 +793,7 @@ describe('durable full-history feed boundary', () => {
       const f = envelopeFixture(),
         dir = mkdtempSync(path.join(tmpdir(), 'ledger-final-')),
         file = path.join(dir, 'feed.sqlite');
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       const endpoint = { head: f.view().head, length: f.view().length };
       try {
         await Effect.runPromise(

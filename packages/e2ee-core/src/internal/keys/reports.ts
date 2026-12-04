@@ -6,12 +6,14 @@ import { ContentError, ValidationError } from '../foundation/errors';
 import { keyId } from '../foundation/identifiers';
 import { concat } from '../foundation/concat';
 import {
+  isEpochPublication,
   hashRecordBytes,
   decodeRecord,
   hasVerifiedRecordHash,
   epochHistoryPacket,
   type LedgerView,
 } from '../ledger';
+import { deviceTransportKey } from '../ledger/replay';
 import { verifySignature } from '../foundation/signature';
 
 /** SHA-256 hex digest used to name envelope frames and reports. */
@@ -161,15 +163,14 @@ export function checkLocalPublication(
     )
       return yield* invalid();
     const decoded = yield* decodeRecord(record);
-    if (keyId(decoded.body.signer.toBytes()) !== c.recipient) return yield* invalid();
+    // Installation reports name the recipient by its Ed25519 transport key.
+    const signer = Result.getOrUndefined(deviceTransportKey(view, decoded.body.signer));
+    if (!signer || keyId(signer.toBytes()) !== c.recipient) return yield* invalid();
     const b = decoded.body;
     const commitment =
       b.type === 'genesis'
         ? b.epochCommitment.toBytes()
-        : (b.operation.type === 'abandonEpoch' ||
-              b.operation.type === 'publishEpoch' ||
-              b.operation.type === 'removeMemberAndPublishEpoch') &&
-            b.operation.epoch === c.epoch
+        : isEpochPublication(b.operation) && b.operation.epoch === c.epoch
           ? b.operation.commitment.toBytes()
           : null;
     if (

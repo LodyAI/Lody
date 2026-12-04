@@ -27,6 +27,21 @@ import * as Protocol from '../../src/protocol';
 import fixture from '../client-custody-vector.json';
 import { copyEpochKeyBytes, disposeEpochKey } from '../../src/internal/foundation/epoch-key';
 import hpke from '../hpke-vector.json';
+import { deriveDeviceKeySet } from '../../src/internal/crypto/device-keys';
+import type { DeviceKeySigner } from '../../src/internal/crypto/device-signer';
+import { ContentError } from '../../src/internal/foundation/errors';
+/** These stores never sign ledger records; any attempt is refused. */
+const storesOnlyLedgerSigner = (): DeviceKeySigner => {
+  const set = Result.getOrThrow(
+    deriveDeviceKeySet({
+      signatureSeed: new Uint8Array(32).fill(0xe1),
+      encryptionSeed: new Uint8Array(32).fill(0xe2),
+      transportSeed: new Uint8Array(32).fill(0xe3),
+    })
+  );
+  const refuse = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
+  return { deviceId: set.deviceId, keyBundle: set.bundle, signControl: refuse, signDevice: refuse };
+};
 const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, (x) => parseInt(x, 16));
 const hex = (value: Uint8Array) =>
   Array.from(value, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -127,7 +142,11 @@ export async function boot(
         }),
         indexedDbClientKeyStores({ databaseName, binding, mode, maxTasks }).pipe(
           Layer.provide(
-            Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption })
+            Layer.succeed(DeviceIdentity, {
+              signer: device,
+              ledgerSigner: storesOnlyLedgerSigner(),
+              encryptionKeyPair: device.encryption,
+            })
           )
         ),
         indexedDbClientInstallationStore({
@@ -181,6 +200,7 @@ export async function invoke(action: string) {
                     Layer.succeed(WorkspaceScope, { genesis: binding.genesis }),
                     Layer.succeed(DeviceIdentity, {
                       signer: device,
+                      ledgerSigner: storesOnlyLedgerSigner(),
                       encryptionKeyPair: device.encryption,
                     })
                   )

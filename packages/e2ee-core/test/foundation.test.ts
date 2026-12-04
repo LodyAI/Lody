@@ -115,11 +115,13 @@ describe('bounded canonical CBOR', () => {
     for (const wire of [
       '81'.repeat(10) + '00',
       '9821' + '00'.repeat(33),
-      '590801' + '00'.repeat(2049),
+      '591001' + '00'.repeat(4097),
     ])
       expect(Result.isFailure(decodeCbor(hex(wire)))).toBe(true);
     expect(Result.isFailure(decodeCbor(new Uint8Array(8193)))).toBe(true);
-    expect(Result.isFailure(encodeCbor([new Uint8Array(2049)]))).toBe(true);
+    // formats-v1 §1.1: a 2,049-byte control key fits; 4,097 bytes do not.
+    expect(Result.isSuccess(encodeCbor([new Uint8Array(4096)]))).toBe(true);
+    expect(Result.isFailure(encodeCbor([new Uint8Array(4097)]))).toBe(true);
   });
   it('keeps candidate envelopes compatible while isolating their count and byte budgets', () => {
     const entry = [new Uint8Array(32), new Uint8Array(256)];

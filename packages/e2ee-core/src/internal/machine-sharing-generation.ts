@@ -1,5 +1,7 @@
 import { Result } from 'effect';
+import * as Bytes from './foundation/bytes';
 import type { SigningPublicKey } from './foundation/bytes';
+import { deviceIdOf } from './crypto/device-keys';
 import { ContentError } from './foundation/errors';
 import { keyId } from './foundation/identifiers';
 import {
@@ -10,6 +12,7 @@ import {
   type LedgerView,
 } from './ledger';
 import { historicalContentIdentity } from './ledger/snapshot';
+import { deviceTransportKey } from './ledger/replay';
 import type { MachineSharingBinding } from './machine-sharing';
 
 /** Exact machine AdmitDevice original and its one-based verified ledger position. */
@@ -18,7 +21,7 @@ export interface MachineSharingAdmission {
   readonly length: number;
 }
 const brand = Symbol('VerifiedMachineSharingGeneration');
-/** Genuine ledger-qualified machine incarnation. Generation is its initial admission signing key (hex32).
+/** Genuine ledger-qualified machine incarnation. Generation is its initial admission's deviceId (hex32).
  * Atomic replacement retains the root; revoke/remove then readmission starts a different root. */
 export interface VerifiedMachineSharingGeneration {
   readonly [brand]: true;
@@ -61,7 +64,7 @@ export function verifyMachineSharingGeneration(input: {
     if (!current || current.kind !== 'machine' || current.machineId !== input.machineId)
       return yield* fail('policy-generation-mismatch');
     const ownerMembershipId = keyId(current.membershipId.toBytes());
-    let previous: SigningPublicKey | undefined,
+    let previous: Bytes.DeviceId | undefined,
       generation = '',
       position = 0;
     for (const step of input.admissionChain) {
@@ -83,24 +86,29 @@ export function verifyMachineSharingGeneration(input: {
         body.operation.machineId !== input.machineId
       )
         return yield* fail('machine-generation-proof-unavailable');
-      const author = yield* map(historicalContentIdentity(input.ledger, body.signer));
+      const author = yield* map(
+        Result.flatMap(deviceTransportKey(input.ledger, body.signer), (key) =>
+          historicalContentIdentity(input.ledger, key)
+        )
+      );
       if (keyId(author.memberInstance.toBytes()) !== ownerMembershipId)
         return yield* fail('policy-generation-mismatch');
       const operation = body.operation;
       if (previous ? !operation.replaces?.equals(previous) : operation.replaces !== null)
         return yield* fail('machine-generation-proof-unavailable');
-      if (!previous) generation = keyId(operation.signingPublicKey.toBytes());
-      previous = operation.signingPublicKey;
+      const admitted = Result.getOrThrow(Bytes.deviceId(deviceIdOf(operation.keyBundle)));
+      if (!previous) generation = keyId(admitted.toBytes());
+      previous = admitted;
       position = step.length;
     }
-    if (!previous?.equals(input.device)) return yield* fail('policy-generation-mismatch');
+    if (!previous?.equals(current.deviceId)) return yield* fail('policy-generation-mismatch');
     const proof: VerifiedMachineSharingGeneration = Object.freeze({
       [brand]: true as const,
       generation,
     });
     generations.set(proof, {
       ledger: input.ledger,
-      device: previous,
+      device: input.device,
       binding: {
         genesisHash: keyId(input.ledger.genesis.toBytes()),
         machineId: input.machineId,

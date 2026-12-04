@@ -1,5 +1,6 @@
 import { Effect, Result } from 'effect';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../crypto/device-keys';
+import { openDeviceKeySigner, type DeviceKeySigner } from '../crypto/device-signer';
 import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
@@ -23,6 +24,8 @@ export interface RecoveryIdentity extends DeviceSigner {
   readonly keyBundle: DeviceKeyBundle;
   /** R's deviceId, recomputed on import and equal to the package's `deviceId`. */
   readonly deviceId: Uint8Array;
+  /** R's post-quantum ledger signer; valid until {@link disposeRecoveryIdentity}. */
+  readonly ledgerSigner: DeviceKeySigner;
 }
 
 const hexOf = (bytes: Uint8Array) =>
@@ -151,14 +154,23 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
           signing
         )
       );
+      // R's ledger signer holds its own seed copy until the identity is disposed.
+      const ledger = await Effect.runPromise(
+        openDeviceKeySigner({
+          signatureSeed: value.signatureSeed,
+          encryptionPublicKey: value.encryptionPublic,
+          transportPublicKey: value.transportPublic,
+        })
+      );
       const identity: RecoveryIdentity = Object.freeze({
         ...signer,
         encryptionPublicKey: managed.success.enc,
         encryption: managed.success.encryption,
         keyBundle: set.bundle,
         deviceId: set.deviceId,
+        ledgerSigner: ledger.signer,
       });
-      closers.set(identity, managed.success.close);
+      closers.set(identity, Effect.andThen(ledger.close, managed.success.close));
       return identity;
     } catch (cause) {
       await managed.success.closeAsync();

@@ -269,7 +269,7 @@ describe('durable exact-byte epoch delivery', () => {
         'create',
         remote.service
       );
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       remote.restore();
       const failed = await run(
         Effect.result(deliverEpochEnvelope({ context: f.context, ledger: f.ledger })),
@@ -311,7 +311,7 @@ describe('durable exact-byte epoch delivery', () => {
         'create',
         remote.service
       );
-      f.append([5, f.owner.raw]);
+      f.append([5, f.owner.deviceId.toBytes()]);
       const revoked = f.view();
       let first = true;
       const ledger = () =>

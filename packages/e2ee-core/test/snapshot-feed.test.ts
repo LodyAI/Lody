@@ -52,7 +52,7 @@ async function fixture() {
     kind: 'personal',
     headSignature: signed.headSignature,
   };
-  f.append([5, f.phone.raw]);
+  f.append([5, f.phone.deviceId.toBytes()]);
   const next = f.view(),
     suffix = f.records().slice(view.length),
     dir = mkdtempSync(join(tmpdir(), 'e2ee-snapshot-feed-'));
@@ -94,8 +94,13 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
             : decodeRetainedCbor(saved.bytes)
         ) as CborValue[];
         const body = kind === 'snapshot' ? (root[0] as CborValue[]) : root;
-        const state = body[kind === 'snapshot' ? 5 : 4] as CborValue[];
-        state[7] = [1, 3];
+        // Snapshot v7 (formats-v1 §7.1) keeps capabilities at index 6: inside the
+        // endorsed envelope's snapshot bytes, or the retained state's snapshot array.
+        if (kind === 'snapshot') {
+          const snapshot = ok(decodeRetainedCbor(body[5])) as CborValue[];
+          snapshot[6] = [1, 3];
+          body[5] = ok(encodeRetainedCbor(snapshot));
+        } else (body[1] as CborValue[])[6] = [1, 3];
         const bodyBytes = ok(encodeSnapshotCbor(body));
         const bytes =
           kind === 'snapshot'

@@ -5,7 +5,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, webkit, type Page, type BrowserContext } from '@playwright/test';
 import { expect, it } from 'vitest';
-import vector from './ledger-v1-vector.json';
+import ledgerV2 from './ledger-v2-vector.json';
+// Independent ledger v2 records (formats-v1 Part A) with their record hashes.
+const vector = {
+  anchor: ledgerV2.genesis.recordHash,
+  records: ledgerV2.records.map((hex, index) => ({ hex, hash: ledgerV2.recordHashes[index]! })),
+};
 
 type Fixture = {
   boot(

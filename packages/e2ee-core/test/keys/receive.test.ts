@@ -657,7 +657,7 @@ describe('durable finite epoch receive and original-report queue', () => {
             },
           });
           const installed = yield* receiver.receive(f.owner.publicKey, frame);
-          f.append([5, f.owner.raw]);
+          f.append([5, f.owner.deviceId.toBytes()]);
           expect(
             Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
           ).toBe(true);
@@ -703,7 +703,7 @@ describe('durable finite epoch receive and original-report queue', () => {
           });
           const installed = yield* receiver.receive(f.owner.publicKey, frame),
             original = new Uint8Array(rows(journal)[0]!.report!);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
           expect(yield* receiver.results()).toEqual([{ id: installed.id, outcome: 'Revoked' }]);
           expect(new Uint8Array(rows(journal)[0]!.report!)).toEqual(original);

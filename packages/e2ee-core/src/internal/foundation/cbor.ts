@@ -10,7 +10,7 @@ export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 /** Local candidate envelope list budget (fits 4096 X-Wing envelopes). */
 export const MAX_CANDIDATE_ENVELOPES_BYTES = 8 * 1024 * 1024;
 /** Per byte string in a record (large enough for 1216-byte X-Wing public keys). Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
-export const MAX_BSTR_BYTES = 2048;
+export const MAX_BSTR_BYTES = 4096;
 /** Values accepted by the bounded canonical CBOR codec: integers, byte strings, text, booleans, null and arrays of these. */
 export type CborValue = null | boolean | number | Uint8Array | readonly CborValue[];
 type Result<A> = Result.Result<A, ValidationError>;
@@ -298,6 +298,19 @@ export const encodeCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
     const bytes = yield* encodeCanonical(value);
     yield* decodeCbor(bytes);
+    return bytes;
+  });
+
+/** Possession evidence profile (formats-v1 §1.1): the ledger subset with a 16 KiB total budget. */
+export const MAX_EVIDENCE_BYTES = 16 * 1024;
+/** Decode canonical possession evidence under its own budget; record limits are unchanged. */
+export const decodeEvidenceCbor = (input: unknown): Result<CborValue> =>
+  decodeBounded(input, MAX_EVIDENCE_BYTES, MAX_ARRAY_LENGTH);
+/** Encode canonical possession evidence under its own budget and verify the round trip. */
+export const encodeEvidenceCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
+  Result.gen(function* () {
+    const bytes = yield* encodeBounded(value, MAX_EVIDENCE_BYTES);
+    yield* decodeEvidenceCbor(bytes);
     return bytes;
   });
 

@@ -354,7 +354,7 @@ describe('authenticated SQLite key mailbox', () => {
     const f = envelopeFixture(),
       dbPath = file(),
       old = f.view();
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -499,7 +499,7 @@ describe('authenticated SQLite key mailbox', () => {
           yield* Deferred.succeed(release, undefined);
           expect(Exit.isSuccess(yield* Fiber.await(worker))).toBe(true);
           expect(yield* sender.read('01'.repeat(16))).toEqual(original);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(
             Result.isFailure(yield* Effect.result(sender.put('02'.repeat(16), original)))
           ).toBe(true);
@@ -644,7 +644,7 @@ describe('verified mailbox observations across failed pin writes', () => {
                 db.exec(
                   `CREATE TRIGGER fail_pin AFTER UPDATE ON mailbox_meta BEGIN UPDATE mailbox_meta SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
                 );
-              f.append([5, f.phone.raw]);
+              f.append([5, f.phone.deviceId.toBytes()]);
               current = f.view();
               expect(Exit.isFailure(yield* Effect.exit(receiver.fetch(0, null, 100)))).toBe(true);
               expect(db.prepare('SELECT genesis,count FROM mailbox_meta WHERE id=1').get()).toEqual(

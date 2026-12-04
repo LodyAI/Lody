@@ -1,11 +1,6 @@
 import Database from 'better-sqlite3';
-import {
-  createHash,
-  createPrivateKey,
-  createPublicKey,
-  generateKeyPairSync,
-  sign,
-} from 'node:crypto';
+import { p384 } from '@noble/curves/nist.js';
+import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { runNativeChild } from '../native-child';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,10 +10,8 @@ import { Context, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'ef
 import { afterEach, describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import {
-  decodeCbor,
-  decodeRetainedCbor,
+  bytesEqual,
   encodeCbor,
-  encodeRetainedCbor,
   MAX_SNAPSHOT_BYTES,
   type CborValue,
 } from '../../src/internal/foundation/cbor';
@@ -27,8 +20,6 @@ import {
   decodeRecord,
   extendLedger,
   hashRecordBytes,
-  possessionSigningBytes,
-  recordSigningBytes,
   verifyLedger,
   restoreVerifiedState,
   exportVerifiedState,
@@ -36,7 +27,7 @@ import {
 } from '../../src/internal/ledger';
 import {
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '../../src/internal/ledger/admission';
 import { prepareLedgerRecord, signLedgerRecord } from '../../src/internal/ledger/signing';
@@ -75,36 +66,24 @@ import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { createEncryptionHandle } from '../../src/internal/foundation/encryption-handle';
 import { synthetic } from './protection-fixture';
 import { makeWorkspaceControlHandle } from '../../src/internal/testing/workspace';
+import type { DeviceKeySigner } from '../../src/internal/crypto/device-signer';
+import { RECORD_SIGNATURE_CONTEXT } from '../../src/internal/ledger/records';
+import {
+  decodeRetainedStateV7,
+  encodeRetainedStateV7,
+  type DeviceEntry,
+} from '../../src/internal/ledger/state-v7';
+import { deviceIdOf, type DeviceKeyBundle } from '../../src/internal/crypto/device-keys';
+import {
+  admitDeviceOperation,
+  admitMemberOperation,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+  type TestDevice,
+} from '../ledger-devices';
 const ok = Result.getOrThrow;
-function memberDevice(seed: number) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, seed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = ok(
-    Bytes.signingPublicKey(
-      new Uint8Array(
-        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-      )
-    )
-  );
-  return {
-    publicKey,
-    encryptionPublicKey: ok(
-      Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(seed))!)
-    ),
-    signBytes: (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey)),
-    signer: {
-      publicKey,
-      sign: (message: Uint8Array) =>
-        Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, privateKey))))),
-    },
-  };
-}
+const memberDevice = (seed: number) => testDevice(seed);
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -139,36 +118,24 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
     persist();
   };
   let revokedSeed = 30;
+  const signOrdinary = (operation: CborValue, signer: TestDevice = f.owner) =>
+    signRecord(signer, ordinaryBody(view.head.toBytes(), signer, operation));
   const admitDevice = (seed: number) => {
-    const device = memberDevice(seed),
-      membership = view.inspectState().owner;
-    const proof = device.signBytes(
-      ok(
-        possessionSigningBytes({
-          genesis: f.context.genesis,
-          targetMembershipId: membership,
-          signingPublicKey: device.publicKey,
-          encryptionPublicKey: device.encryptionPublicKey,
+    const device = memberDevice(seed);
+    append(
+      signOrdinary(
+        admitDeviceOperation(device, {
+          genesis: f.context.genesis.toBytes(),
+          membershipId: view.inspectState().owner.toBytes(),
           kind: 'personal',
         })
       )
     );
-    const operation = [
-      4,
-      0,
-      device.publicKey.toBytes(),
-      device.encryptionPublicKey.toBytes(),
-      proof,
-    ] as const;
-    const body = ok(encodeCbor([view.head.toBytes(), f.owner.publicKey.toBytes(), operation]));
-    append(ok(encodeCbor([ok(decodeCbor(body)), f.owner.signBytes(recordSigningBytes(body))])));
     return device;
   };
   const requestRotation = () => {
     const device = admitDevice(++revokedSeed);
-    const operation = [5, device.publicKey.toBytes()] as const;
-    const body = ok(encodeCbor([view.head.toBytes(), f.owner.publicKey.toBytes(), operation]));
-    append(ok(encodeCbor([ok(decodeCbor(body)), f.owner.signBytes(recordSigningBytes(body))])));
+    append(signOrdinary([5, device.deviceId.toBytes()]));
   };
   requestRotation();
   for (let index = 2; index < activeDevices; index++) admitDevice(50 + index);
@@ -235,17 +202,20 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
         return mode === 'lost-ack' ? Effect.fail(new LedgerLogError()) : Effect.void;
       }),
   });
-  const signer = {
-    publicKey: f.owner.publicKey,
-    sign: (message: Uint8Array) =>
+  const signer = f.owner.signer;
+  // Counts ledger record signatures (composite control signatures over `sig/v2`).
+  const ledgerSigner: DeviceKeySigner = {
+    ...f.owner.ledgerSigner,
+    signControl: (ctx, message) =>
       Effect.sync(() => {
-        if (new TextDecoder().decode(message.subarray(0, 17)) === 'lody-e2ee/sig/v1\0') signed++;
-      }).pipe(Effect.andThen(f.owner.signer.sign(message))),
+        if (bytesEqual(ctx, RECORD_SIGNATURE_CONTEXT)) signed++;
+      }).pipe(Effect.andThen(f.owner.ledgerSigner.signControl(ctx, message))),
   };
   const open = Effect.fnUntraced(function* (
     openMode: 'create' | 'open' = 'create',
     options: {
       signer?: typeof signer;
+      ledgerSigner?: DeviceKeySigner;
       native?: typeof native.protector;
       lookup?: () => Effect.Effect<LedgerView, unknown>;
       remote?: typeof remote;
@@ -269,6 +239,7 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
       mode: openMode,
       genesis: f.context.genesis,
       signer: options.signer ?? signer,
+      ledgerSigner: options.ledgerSigner ?? ledgerSigner,
       ledger,
       installed,
       protector: options.native ?? native.protector,
@@ -307,6 +278,7 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
     open,
     row,
     append,
+    signOrdinary,
     view: () => view,
     records: () => records.map((r) => new Uint8Array(r)),
     mode: (next: typeof mode) => {
@@ -558,12 +530,7 @@ describe('durable local epoch rotation', () => {
       const f = fixture();
       const bob = memberDevice(60),
         membership = ok(Bytes.membershipId(new Uint8Array(16).fill(66)));
-      const add = (operation: import('../../src/internal/foundation/cbor').CborValue) => {
-        const body = [f.view().head.toBytes(), f.owner.publicKey.toBytes(), operation] as const;
-        f.append(
-          ok(encodeCbor([body, f.owner.signBytes(recordSigningBytes(ok(encodeCbor(body))))]))
-        );
-      };
+      const add = (operation: CborValue) => f.append(f.signOrdinary(operation));
       let spent = 0;
       const remote = LedgerLog.of({
         ...f.remote,
@@ -593,26 +560,15 @@ describe('durable local epoch rotation', () => {
       await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const request = yield* prepareJoinRequest({
-              genesis: f.context.genesis,
-              requestId: ok(Bytes.requestId(new Uint8Array(16).fill(67))),
-              userId: ok(Bytes.userId(new Uint8Array(32).fill(66))),
-              encryptionPublicKey: bob.encryptionPublicKey,
-              expiresAt: null,
-              signer: bob.signer,
-            });
-            add([
-              1,
-              membership.toBytes(),
-              [
-                request.requestId.toBytes(),
-                request.userId.toBytes(),
-                request.signingPublicKey.toBytes(),
-                request.encryptionPublicKey.toBytes(),
-                null,
-                request.signature.toBytes(),
-              ],
-            ]);
+            add(
+              admitMemberOperation(bob, {
+                genesis: f.context.genesis.toBytes(),
+                membershipId: membership.toBytes(),
+                requestId: ok(Bytes.requestId(new Uint8Array(16).fill(67))).toBytes(),
+                userId: ok(Bytes.userId(new Uint8Array(32).fill(66))).toBytes(),
+                expiresAt: null,
+              })
+            );
             add([9, [2]]);
             if (governance === 'abandonEpoch')
               add([7, 1, new Uint8Array(32).fill(55), new Uint8Array(72).fill(9)]);
@@ -624,6 +580,7 @@ describe('durable local epoch rotation', () => {
             const control = yield* makeWorkspaceControlHandle({
               genesis: f.context.genesis,
               signer: f.owner.signer,
+              ledgerSigner: f.owner.ledgerSigner,
               checkpoint: point,
               client: { current, read: current },
               journal,
@@ -635,17 +592,16 @@ describe('durable local epoch rotation', () => {
                 genesis: f.context.genesis,
                 membershipId: f.view().inspectState().owner,
                 kind: 'personal',
-                encryptionPublicKey: device.encryptionPublicKey,
-                signer: device.signer,
+                signer: device.ledgerSigner,
               });
-              yield* control.acknowledge(yield* control.execute(consent));
+              yield* control.acknowledge(yield* control.execute(consent.command));
               yield* control.acknowledge(
-                yield* control.execute({ _tag: 'RevokeDevice', target: device.publicKey })
+                yield* control.execute({ _tag: 'RevokeDevice', target: device.deviceId })
               );
             }
             const before = f.view().head;
             const refusal = yield* Effect.result(
-              control.execute({ _tag: 'RevokeDevice', target: f.phone.publicKey })
+              control.execute({ _tag: 'RevokeDevice', target: f.phone.deviceId })
             );
             expect(Result.isFailure(refusal) && refusal.failure).toMatchObject({
               reason: 'self-service-rate-limited',
@@ -678,10 +634,7 @@ describe('durable local epoch rotation', () => {
 
   it('recovers a withheld epoch from a held base key through staged exact originals and retained retries', async () => {
     const f = fixture();
-    const add = (operation: import('../../src/internal/foundation/cbor').CborValue) => {
-      const body = [f.view().head.toBytes(), f.owner.publicKey.toBytes(), operation] as const;
-      f.append(ok(encodeCbor([body, f.owner.signBytes(recordSigningBytes(ok(encodeCbor(body))))])));
-    };
+    const add = (operation: CborValue) => f.append(f.signOrdinary(operation));
     add([9, [2]]);
     add([7, 1, new Uint8Array(32).fill(55), new Uint8Array(72).fill(9)]);
     let original: Uint8Array;
@@ -739,14 +692,14 @@ describe('durable local epoch rotation', () => {
           const group = (yield* f.staging.readGroup(ok(getCommittedEpochStagingKey(f.view(), 1))))!;
           const check = (
             input: EpochStagedGroup,
-            principal = f.owner.publicKey,
+            principal = f.owner.bundle,
             genesis = f.context.genesis
           ) => checkEpochStageRequest({ genesis, principal, group: input });
           expect(Result.isSuccess(check(group))).toBe(true);
-          expect(Result.isFailure(check(group, f.phone.publicKey))).toBe(true);
+          expect(Result.isFailure(check(group, f.phone.bundle))).toBe(true);
           expect(
             Result.isFailure(
-              check(group, f.owner.publicKey, ok(Bytes.genesisHash(new Uint8Array(32).fill(99))))
+              check(group, f.owner.bundle, ok(Bytes.genesisHash(new Uint8Array(32).fill(99))))
             )
           ).toBe(true);
           const record = new Uint8Array(group.record);
@@ -899,13 +852,13 @@ describe('durable local epoch rotation', () => {
                       ok(
                         encodeCbor([
                           f.view().head.toBytes(),
-                          f.phone.publicKey.toBytes(),
-                          [5, f.owner.publicKey.toBytes()],
+                          f.phone.deviceId.toBytes(),
+                          [5, f.owner.deviceId.toBytes()],
                         ])
                       )
                     )
                   ),
-                  f.phone.signer
+                  f.phone.ledgerSigner
                 )
               );
               expect(
@@ -952,45 +905,43 @@ describe('durable local epoch rotation', () => {
     }
   });
   it('includes a genuine Guest personal device in the complete poststate group and opens its real HPKE frame', async () => {
-    const f = fixture(),
-      guest = memberDevice(47);
+    const f = fixture();
     const guestEncryption = ok(createEncryptionHandle(new Uint8Array(32).fill(47)));
     const pair = guestEncryption.encryption;
-    const encryptionPublicKey = guestEncryption.enc;
+    const guest = testDevice(47, { encryptionPublicKey: guestEncryption.enc.toBytes() });
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const membershipId = ok(Bytes.membershipId(new Uint8Array(16).fill(47)));
-          const request = yield* prepareJoinRequest({
+          const { request } = yield* prepareMemberJoin({
             genesis: f.context.genesis,
             requestId: ok(Bytes.requestId(new Uint8Array(16).fill(48))),
             userId: ok(Bytes.userId(new Uint8Array(32).fill(47))),
-            encryptionPublicKey,
             expiresAt: null,
-            signer: guest.signer,
+            signer: guest.ledgerSigner,
           });
           f.append(
             yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'AdmitMember',
                   membershipId,
                   request,
                 })
               ),
-              f.owner.signer
+              f.owner.ledgerSigner
             )
           );
           f.append(
             yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'SetRole',
                   membershipId,
                   role: 'guest',
                 })
               ),
-              f.owner.signer
+              f.owner.ledgerSigner
             )
           );
           const { rotation } = yield* f.open();
@@ -1082,40 +1033,38 @@ describe('durable local epoch rotation', () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const request = yield* prepareJoinRequest({
+          const { request } = yield* prepareMemberJoin({
             genesis: f.context.genesis,
             requestId: ok(Bytes.requestId(new Uint8Array(16).fill(91))),
             userId: ok(Bytes.userId(new Uint8Array(32).fill(90))),
-            encryptionPublicKey: devices[0]!.encryptionPublicKey,
             expiresAt: null,
-            signer: devices[0]!.signer,
+            signer: devices[0]!.ledgerSigner,
           });
           f.append(
             yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'AdmitMember',
                   membershipId: target,
                   request,
                 })
               ),
-              f.owner.signer
+              f.owner.ledgerSigner
             )
           );
           for (const [index, kind] of ['machine', 'recovery'].entries()) {
             const device = devices[index + 1]!,
-              command = yield* prepareDeviceAdmission({
+              { command } = yield* prepareDeviceAdmission({
                 genesis: f.context.genesis,
                 membershipId: target,
-                encryptionPublicKey: device.encryptionPublicKey,
                 kind: kind as 'machine' | 'recovery',
                 ...(kind === 'machine' ? { machineId: 'removed-member-machine' } : {}),
-                signer: device.signer,
+                signer: device.ledgerSigner,
               });
             f.append(
               yield* signLedgerRecord(
-                ok(prepareLedgerCommand(f.view(), devices[0]!.publicKey, command)),
-                devices[0]!.signer
+                ok(prepareLedgerCommand(f.view(), devices[0]!.deviceId, command)),
+                devices[0]!.ledgerSigner
               )
             );
           }
@@ -1179,6 +1128,8 @@ describe('durable local epoch rotation', () => {
       JSON.stringify({
         genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
         publisher: Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+        publisherSeed: f.owner.seed,
+        publisherEncryptionSeed: 100,
         files: f.files,
         initial,
         candidate: original.record.toString('hex'),
@@ -1250,6 +1201,7 @@ describe('durable local epoch rotation', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.owner.signer,
+            ledgerSigner: f.owner.ledgerSigner,
             pair,
             ledger,
             remote: ownerRemote,
@@ -1403,6 +1355,8 @@ describe('durable local epoch rotation', () => {
         JSON.stringify({
           genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
           publisher: Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+          publisherSeed: f.owner.seed,
+          publisherEncryptionSeed: 100,
           files: f.files,
           initial: f.records().map((r) => Buffer.from(r).toString('hex')),
           candidate: before.record.toString('hex'),
@@ -1486,11 +1440,15 @@ describe('durable local epoch rotation', () => {
           const original = f.row()!;
           const view = f.view(),
             body = ok(
-              encodeCbor([view.head.toBytes(), f.owner.publicKey.toBytes(), [5, f.phone.raw]])
+              encodeCbor([
+                view.head.toBytes(),
+                f.owner.deviceId.toBytes(),
+                [5, f.phone.deviceId.toBytes()],
+              ])
             );
           const competitor = yield* signLedgerRecord(
             ok(prepareLedgerRecord(view, body)),
-            f.owner.signer
+            f.owner.ledgerSigner
           );
           f.append(competitor);
           const conflict = yield* rotation.resume();
@@ -1531,11 +1489,13 @@ describe('durable local epoch rotation', () => {
             const body = ok(
               encodeCbor([
                 view.head.toBytes(),
-                f.owner.publicKey.toBytes(),
+                f.owner.deviceId.toBytes(),
                 [7, 2, commitment.toBytes(), packet],
               ])
             );
-            f.append(yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), f.owner.signer));
+            f.append(
+              yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), f.owner.ledgerSigner)
+            );
             const resumed = yield* rotation.resume();
             expect(resumed?.record).toEqual(first!.record);
             expect(f.view().inspectState().epoch.number).toBe(2);
@@ -1731,12 +1691,12 @@ describe('durable local epoch rotation', () => {
                 body = ok(
                   encodeCbor([
                     view.head.toBytes(),
-                    f.owner.publicKey.toBytes(),
+                    f.owner.deviceId.toBytes(),
                     [7, 2, commitment.toBytes(), packet],
                   ])
                 );
               f.append(
-                yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), f.owner.signer)
+                yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), f.owner.ledgerSigner)
               );
               db.exec('DROP TRIGGER hold_install');
               const result = yield* rotation.resume();
@@ -1921,9 +1881,15 @@ describe('durable local epoch rotation', () => {
           yield* Effect.exit(rotation.publish());
           const before = selected,
             body = ok(
-              encodeCbor([before.head.toBytes(), f.owner.publicKey.toBytes(), [5, f.phone.raw]])
+              encodeCbor([
+                before.head.toBytes(),
+                f.owner.deviceId.toBytes(),
+                [5, f.phone.deviceId.toBytes()],
+              ])
             );
-          f.append(yield* signLedgerRecord(ok(prepareLedgerRecord(before, body)), f.owner.signer));
+          f.append(
+            yield* signLedgerRecord(ok(prepareLedgerRecord(before, body)), f.owner.ledgerSigner)
+          );
           selected = f.view();
           const db = new Database(path.join(path.dirname(f.files.candidate), 'ledger-pin.sqlite'));
           try {
@@ -2063,7 +2029,7 @@ describe('durable local epoch rotation', () => {
           const body = ok(
             encodeCbor([
               currentView.head.toBytes(),
-              f.owner.publicKey.toBytes(),
+              f.owner.deviceId.toBytes(),
               [
                 7,
                 nextEpoch,
@@ -2074,7 +2040,7 @@ describe('durable local epoch rotation', () => {
           );
           const valid = yield* signLedgerRecord(
             ok(prepareLedgerRecord(currentView, body)),
-            f.owner.signer
+            f.owner.ledgerSigner
           );
           const forged = new Uint8Array(valid);
           forged[forged.length - 1]! ^= 0xff;
@@ -2107,10 +2073,7 @@ describe('durable local epoch rotation', () => {
       bob = memberDevice(82);
     const membershipA = ok(Bytes.membershipId(new Uint8Array(16).fill(81))),
       membershipB = ok(Bytes.membershipId(new Uint8Array(16).fill(82)));
-    const add = (operation: import('../../src/internal/foundation/cbor').CborValue) => {
-      const body = [f.view().head.toBytes(), f.owner.publicKey.toBytes(), operation] as const;
-      f.append(ok(encodeCbor([body, f.owner.signBytes(recordSigningBytes(ok(encodeCbor(body))))])));
-    };
+    const add = (operation: CborValue) => f.append(f.signOrdinary(operation));
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -2118,26 +2081,15 @@ describe('durable local epoch rotation', () => {
             [alice, membershipA, 81],
             [bob, membershipB, 82],
           ] as const) {
-            const req = yield* prepareJoinRequest({
-              genesis: f.context.genesis,
-              requestId: ok(Bytes.requestId(new Uint8Array(16).fill(seed))),
-              userId: ok(Bytes.userId(new Uint8Array(32).fill(seed))),
-              encryptionPublicKey: dev.encryptionPublicKey,
-              expiresAt: null,
-              signer: dev.signer,
-            });
-            add([
-              1,
-              mem.toBytes(),
-              [
-                req.requestId.toBytes(),
-                req.userId.toBytes(),
-                req.signingPublicKey.toBytes(),
-                req.encryptionPublicKey.toBytes(),
-                null,
-                req.signature.toBytes(),
-              ],
-            ]);
+            add(
+              admitMemberOperation(dev, {
+                genesis: f.context.genesis.toBytes(),
+                membershipId: mem.toBytes(),
+                requestId: ok(Bytes.requestId(new Uint8Array(16).fill(seed))).toBytes(),
+                userId: ok(Bytes.userId(new Uint8Array(32).fill(seed))).toBytes(),
+                expiresAt: null,
+              })
+            );
           }
           let failNextUnprotect = false;
           const native = {
@@ -2225,68 +2177,84 @@ describe('durable local epoch rotation', () => {
   it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
     const f = fixture(0, 1);
     const saved = ok(exportVerifiedState(f.view()));
-    const root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    const state = root[4] as CborValue[];
-    const existingDevices = state[1] as Uint8Array;
-    const existingJoins = state[2] as Uint8Array;
-    const existingActiveEnc = state[9] as Uint8Array;
-
-    const existingCount = existingDevices.length / 70;
-    const rows: { pk: Uint8Array; row: Uint8Array; enc?: Uint8Array; oldIndex?: number }[] = [];
-    let encOffset = 0;
-    for (let i = 0; i < existingCount; i++) {
-      const row = existingDevices.slice(i * 70, (i + 1) * 70);
-      const active = row[69] === 1;
-      const enc = active
-        ? existingActiveEnc.slice(encOffset * 1216, (encOffset + 1) * 1216)
-        : undefined;
-      if (active) encOffset++;
-      rows.push({ pk: row.slice(0, 32), row, enc, oldIndex: i });
-    }
+    const retained = ok(
+      decodeRetainedStateV7(saved.bytes, {
+        genesis: saved.genesis.toBytes(),
+        position: saved.length - 1,
+        head: saved.head.toBytes(),
+      })
+    );
+    const owner = retained.tables.memberships.find((m) => m.role === 'owner')!.membershipId;
+    // Own retained state skips curve and X-Wing re-validation but keeps every
+    // digest and deviceId binding, so synthetic rows carry valid points and consistent digests.
+    const sha = (bytes: Uint8Array) => new Uint8Array(createHash('sha256').update(bytes).digest());
+    const tagged = (length: number, tag: number, i: number) => {
+      const bytes = new Uint8Array(length).fill(tag);
+      new DataView(bytes.buffer).setUint32(1, i);
+      return bytes;
+    };
     const baseEnc = deriveXWingPublicKey(new Uint8Array(32).fill(91))!;
     const extraDevices = 1600;
+    const extra: DeviceEntry[] = [];
     for (let i = 0; i < extraDevices; i++) {
-      const { publicKey } = generateKeyPairSync('ed25519');
-      const pk = new Uint8Array(publicKey.export({ format: 'der', type: 'spki' }).subarray(-32));
-      const enc = new Uint8Array(baseEnc);
-      enc[0] = i & 0xff;
-      enc[1] = (i >> 8) & 0x07;
-      enc[2] = 0;
-      const digest = createHash('sha256').update(enc).digest();
-      const row = new Uint8Array(70);
-      row.set(pk, 0);
-      row.set(digest, 32);
-      row[69] = 1;
-      rows.push({ pk, row, enc });
+      const transport = new Uint8Array(
+        createPublicKey(
+          createPrivateKey({
+            key: Buffer.concat([
+              Buffer.from('302e020100300506032b657004220420', 'hex'),
+              tagged(32, 0xee, i),
+            ]),
+            format: 'der',
+            type: 'pkcs8',
+          })
+        )
+          .export({ format: 'der', type: 'spki' })
+          .subarray(-32)
+      );
+      const encryption = new Uint8Array(baseEnc);
+      encryption[0] = i & 0xff;
+      encryption[1] = (i >> 8) & 0x07;
+      encryption[2] = 0;
+      const control = new Uint8Array([
+        ...tagged(1952, 0xa1, i),
+        ...p384.getPublicKey(tagged(48, 0x12, i), false),
+      ]);
+      const signing = p384.getPublicKey(tagged(48, 0x13, i), false);
+      extra.push({
+        deviceId: deviceIdOf({
+          controlPublicKey: control,
+          signingPublicKey: signing,
+          encryptionPublicKey: encryption,
+          transportPublicKey: transport,
+        } as DeviceKeyBundle),
+        membershipId: owner,
+        kind: 'personal',
+        active: true,
+        mlDsaKeyDigest: sha(control.subarray(0, 1952)),
+        controlP384KeyDigest: sha(control.subarray(1952)),
+        signingP384KeyDigest: sha(signing),
+        encryptionKeyDigest: sha(encryption),
+        transportKeyDigest: sha(transport),
+        signingPublicKey: signing,
+        controlPublicKey: control,
+        encryptionPublicKey: encryption,
+        transportPublicKey: transport,
+      });
     }
-    rows.sort((a, b) => Buffer.compare(a.pk, b.pk));
-    const oldToNew = new Map<number, number>();
-    const devices = new Uint8Array(rows.length * 70);
-    const activeEncs: Uint8Array[] = [];
-    rows.forEach((item, index) => {
-      if (item.oldIndex !== undefined) oldToNew.set(item.oldIndex, index);
-      devices.set(item.row, index * 70);
-      if (item.enc) activeEncs.push(item.enc);
-    });
-    const activeEnc = new Uint8Array(activeEncs.length * 1216);
-    activeEncs.forEach((enc, index) => activeEnc.set(enc, index * 1216));
-    const joins = new Uint8Array(existingJoins);
-    const joinView = new DataView(joins.buffer, joins.byteOffset, joins.byteLength);
-    for (let offset = 0; offset < joins.length; offset += 20) {
-      joinView.setUint32(offset, oldToNew.get(joinView.getUint32(offset))!);
-    }
-    const targetLength = rows.length + 10;
-    const largeState = [...state];
-    largeState[1] = devices;
-    largeState[2] = joins;
-    largeState[9] = activeEnc;
-    const largeRoot = [...root];
-    largeRoot[2] = targetLength;
-    largeRoot[4] = largeState;
-    largeRoot[6] = targetLength - 1;
-    largeRoot[7] = saved.head.toBytes();
-    largeRoot[8] = new Uint8Array(0);
-    const largeBytes = ok(encodeRetainedCbor(largeRoot));
+    const targetLength = retained.tables.devices.length + extraDevices + 10;
+    const largeBytes = ok(
+      encodeRetainedStateV7({
+        ...retained,
+        tables: {
+          ...retained.tables,
+          position: targetLength - 1,
+          devices: [...retained.tables.devices, ...extra],
+        },
+        hashesOffset: targetLength - 1,
+        hashes: [saved.head.toBytes()],
+        epochPublications: [],
+      })
+    );
 
     let currentView = ok(
       restoreVerifiedState({

@@ -37,6 +37,7 @@ export {
   type DeviceKeyBundle,
   type DeviceKeySet,
 } from '../internal/crypto/device-keys';
+export { makeDeviceKeySigner, type DeviceKeySigner } from '../internal/crypto/device-signer';
 export {
   signVerified,
   nativeDeviceSigner,
@@ -146,7 +147,7 @@ export {
 } from '../internal/ledger/signing';
 export * from '../internal/ledger/snapshot';
 export {
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareDeviceAdmission,
   prepareLedgerCommand,
   signGenesisRecord,

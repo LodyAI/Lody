@@ -1,4 +1,5 @@
-import { Effect } from 'effect';
+import { p384 } from '@noble/curves/nist.js';
+import { Effect, Result } from 'effect';
 import { NativeSignatureError } from '../foundation/signature';
 import { ValidationError } from '../foundation/errors';
 
@@ -246,4 +247,44 @@ export function verifyDeviceP384(
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
   return verifyP384(publicKey, deviceSigningInput(domain, encoding), signature);
+}
+
+/**
+ * Synchronous strict verification for replay and hosts without WebCrypto:
+ * the same pre-checks as {@link verifyP384}, then `@noble/curves` ECDSA-P384
+ * with SHA-384 and its low-S rule (`s > (n − 1)/2` is high), so both paths
+ * accept exactly the same inputs.
+ */
+export function verifyP384Sync(
+  publicKey: unknown,
+  message: Uint8Array,
+  signature: unknown
+): Result.Result<void, ValidationError> {
+  if (!p384PublicKeyValid(publicKey))
+    return Result.fail(new ValidationError({ code: 'invalid-key' }));
+  if (!p384SignatureValid(signature))
+    return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  try {
+    if (
+      p384.verify(signature as Uint8Array, message, publicKey as Uint8Array, {
+        prehash: true,
+        lowS: true,
+        format: 'compact',
+      })
+    )
+      return Result.succeed(undefined);
+  } catch {
+    // Pre-checked inputs never throw; any library refusal is a bad signature.
+  }
+  return Result.fail(new ValidationError({ code: 'bad-signature' }));
+}
+
+/** Synchronous device P-384 verification over `domain || encoding`. */
+export function verifyDeviceP384Sync(
+  publicKey: unknown,
+  domain: Uint8Array,
+  encoding: Uint8Array,
+  signature: unknown
+): Result.Result<void, ValidationError> {
+  return verifyP384Sync(publicKey, deviceSigningInput(domain, encoding), signature);
 }

@@ -28,6 +28,7 @@
  * @module
  */
 export * from './staging';
+export * from './quota';
 export {
   EpochStagingError,
   ownEpochStagedGroup,

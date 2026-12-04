@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
 import { extendLedger } from '@lody/e2ee-core/protocol';
 import { issueWorkspaceInvitation, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import type { TestDevice } from './ledger-devices';
 import { envelopeFixture } from './keys/fixture';
 const ok = Result.getOrThrow;
 describe('independently imported workspace invitations', () => {
@@ -29,7 +30,7 @@ describe('independently imported workspace invitations', () => {
     );
     const qualified = ok(verifyWorkspaceInvitationSnapshot(issued.pin, issued.receipt));
     expect(qualified.view.verification).toBe('endorsed-snapshot');
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const after = f.view(),
       suffix = f.records().slice(before.length);
     const extended = ok(
@@ -113,6 +114,7 @@ describe('workspace governance safeguards', () => {
         Layer.mergeAll(
           Layer.succeed(DeviceIdentity, {
             signer: f.owner.signer,
+            ledgerSigner: f.owner.ledgerSigner,
             encryptionKeyPair: {} as CryptoKeyPair,
           }),
           Layer.succeed(LedgerSync, { current: state, refresh: state }),
@@ -135,7 +137,7 @@ describe('workspace governance safeguards', () => {
         Effect.gen(function* () {
           const control = yield* WorkspaceControl;
           const rejected = yield* Effect.result(
-            control.execute({ _tag: 'RevokeDevice', target: f.owner.publicKey })
+            control.execute({ _tag: 'RevokeDevice', target: f.owner.deviceId })
           );
           expect(
             Result.isFailure(rejected) && (rejected.failure as { reason: string }).reason
@@ -143,7 +145,7 @@ describe('workspace governance safeguards', () => {
           expect(view().inspectState().devices.size).toBe(2);
           yield* control.execute({
             _tag: 'RevokeDevice',
-            target: f.owner.publicKey,
+            target: f.owner.deviceId,
             confirmedRecoveryOnly: true,
           });
           expect(view().inspectState().devices.size).toBe(1);
@@ -158,7 +160,7 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
   const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
   const { Layer } = await import('effect');
   const {
-    prepareJoinRequest,
+    prepareMemberJoin,
     prepareLedgerCommand,
     prepareDeviceAdmission,
     signLedgerRecord,
@@ -179,14 +181,13 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
     recovery = f.ed(24),
     personal = f.ed(25);
   const member = ok(Bytes.membershipId(new Uint8Array(16).fill(23)));
-  const encryptionPublicKey = ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(23)));
-  const append = (
-    signer: typeof f.owner.signer,
-    command: Parameters<typeof prepareLedgerCommand>[2]
-  ) =>
+  const append = (signer: TestDevice, command: Parameters<typeof prepareLedgerCommand>[2]) =>
     Effect.gen(function* () {
       records.push(
-        yield* signLedgerRecord(ok(prepareLedgerCommand(view(), signer.publicKey, command)), signer)
+        yield* signLedgerRecord(
+          ok(prepareLedgerCommand(view(), signer.deviceId, command)),
+          signer.ledgerSigner
+        )
       );
       view();
     });
@@ -197,6 +198,7 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
       Layer.mergeAll(
         Layer.succeed(DeviceIdentity, {
           signer: f.owner.signer,
+          ledgerSigner: f.owner.ledgerSigner,
           encryptionKeyPair: {} as CryptoKeyPair,
         }),
         Layer.succeed(LedgerSync, { current: state, refresh: state }),
@@ -217,29 +219,27 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const request = yield* prepareJoinRequest({
+        const { request } = yield* prepareMemberJoin({
           genesis: f.context.genesis,
           requestId: ok(Bytes.requestId(new Uint8Array(16).fill(23))),
           userId: ok(Bytes.userId(new Uint8Array(32).fill(23))),
-          encryptionPublicKey,
           expiresAt: null,
-          signer: bob.signer,
+          signer: bob.ledgerSigner,
         });
-        yield* append(f.owner.signer, { _tag: 'AdmitMember', membershipId: member, request });
+        yield* append(f.owner, { _tag: 'AdmitMember', membershipId: member, request });
         yield* append(
-          bob.signer,
-          yield* prepareDeviceAdmission({
+          bob,
+          (yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: member,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(24))),
             kind: 'recovery',
-            signer: recovery.signer,
-          })
+            signer: recovery.ledgerSigner,
+          })).command
         );
-        yield* append(bob.signer, { _tag: 'RevokeDevice', target: bob.publicKey });
+        yield* append(bob, { _tag: 'RevokeDevice', target: bob.deviceId });
         const command = { _tag: 'TransferOwner' as const, successorMembershipId: member };
         // Legacy v1 still authorizes and replays this record; only new workflow intent is refused.
-        expect(Result.isSuccess(prepareLedgerCommand(view(), f.owner.publicKey, command))).toBe(
+        expect(Result.isSuccess(prepareLedgerCommand(view(), f.owner.deviceId, command))).toBe(
           true
         );
         const control = yield* WorkspaceControl;
@@ -249,23 +249,22 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
         );
         expect(view().inspectState().owner.equals(member)).toBe(false);
         yield* append(
-          recovery.signer,
-          yield* prepareDeviceAdmission({
+          recovery,
+          (yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: member,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(25))),
             kind: 'personal',
-            signer: personal.signer,
-          })
+            signer: personal.ledgerSigner,
+          })).command
         );
         yield* control.execute(command);
         expect(view().inspectState().owner.equals(member)).toBe(true);
-        yield* append(personal.signer, {
+        yield* append(personal, {
           _tag: 'TransferOwner',
           successorMembershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
         });
-        yield* append(personal.signer, { _tag: 'RevokeDevice', target: recovery.publicKey });
-        yield* append(personal.signer, { _tag: 'RevokeDevice', target: personal.publicKey });
+        yield* append(personal, { _tag: 'RevokeDevice', target: recovery.deviceId });
+        yield* append(personal, { _tag: 'RevokeDevice', target: personal.deviceId });
         const noDevices = yield* Effect.result(control.execute(command));
         expect(
           Result.isFailure(noDevices) && (noDevices.failure as { reason: string }).reason

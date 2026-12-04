@@ -28,6 +28,13 @@ const result = await Effect.runPromise(
           publicKey: f.owner.publicKey,
           sign: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
         },
+        // Ledger identity only: the distributor recognizes its own publications, never signs.
+        ledgerSigner: {
+          deviceId: f.owner.ledgerSigner.deviceId,
+          keyBundle: f.owner.ledgerSigner.keyBundle,
+          signControl: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
+          signDevice: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
+        },
         pair,
         ledger: f.ledger,
         remote,

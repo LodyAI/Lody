@@ -2,6 +2,7 @@ import { Data, HashMap, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   epochPublicationRecord,
@@ -9,7 +10,7 @@ import {
   hashRecordBytes,
   type LedgerView,
 } from '../ledger';
-import { internalViewState } from '../ledger/replay';
+import { deviceTransportKey, internalViewState } from '../ledger/replay';
 import { authenticateEpochEnvelope, authenticateEpochEnvelopeSignature } from './envelope';
 import * as Bytes from '../foundation/bytes';
 
@@ -71,9 +72,7 @@ export function ownEpochStagedGroup(input: EpochStagedGroup) {
     if (
       keyId(hashRecordBytes(record).toBytes()) !== key.recordHash ||
       parsed.body.type !== 'ordinary' ||
-      (parsed.body.operation.type !== 'abandonEpoch' &&
-        parsed.body.operation.type !== 'publishEpoch' &&
-        parsed.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(parsed.body.operation) ||
       parsed.body.operation.epoch !== key.epoch ||
       keyId(parsed.body.operation.commitment.toBytes()) !== key.commitment
     )
@@ -125,7 +124,10 @@ export function authenticateEpochStagedGroup(
       record.body.type !== 'ordinary'
     )
       return yield* Result.fail(fail('uncommitted'));
-    const sender = record.body.signer;
+    // Envelopes are still signed by the publishing device's Ed25519 transport key.
+    const sender = yield* Result.mapError(deviceTransportKey(view, record.body.signer), () =>
+      fail('invalid-group')
+    );
     for (const row of group.envelopes) {
       const context = {
         genesis: view.genesis,

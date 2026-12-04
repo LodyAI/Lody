@@ -36,6 +36,7 @@ import {
   sqliteLocalStores,
 } from '@lody/e2ee-core/adapters/node-sqlite';
 import { envelopeFixture, recipientPair } from './keys/fixture';
+import type { TestDevice } from './ledger-devices';
 import { synthetic } from './keys/protection-fixture';
 
 const okMailbox = (
@@ -56,7 +57,8 @@ describe('E2eeWorkflows composition', () => {
       phonePair = await recipientPair(),
       native = synthetic();
     dirs.push(dir);
-    const device = (name: string, signer: DeviceSigner, encryptionKeyPair: CryptoKeyPair) => {
+    const device = (name: string, dev: TestDevice, encryptionKeyPair: CryptoKeyPair) => {
+      const { signer, ledgerSigner } = dev;
       const directory = path.join(dir, name);
       mkdirSync(directory);
       return (host: Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>) =>
@@ -92,13 +94,13 @@ describe('E2eeWorkflows composition', () => {
           Layer.provideMerge(
             Layer.mergeAll(
               Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }),
-              Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair })
+              Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair })
             )
           )
         );
     };
-    const owner = device('owner', f.owner.signer, {} as CryptoKeyPair),
-      phone = device('phone', f.phone.signer, phonePair);
+    const owner = device('owner', f.owner, {} as CryptoKeyPair),
+      phone = device('phone', f.phone, phonePair);
 
     await Effect.runPromise(
       Effect.scoped(
@@ -165,11 +167,8 @@ describe('E2eeWorkflows composition', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const platform = (
-            name: string,
-            signer: DeviceSigner,
-            encryptionKeyPair: CryptoKeyPair
-          ) => {
+          const platform = (name: string, dev: TestDevice, encryptionKeyPair: CryptoKeyPair) => {
+            const { signer, ledgerSigner } = dev;
             const directory = path.join(dir, name);
             mkdirSync(directory);
             const state = () =>
@@ -224,7 +223,7 @@ describe('E2eeWorkflows composition', () => {
                     Layer.provideMerge(
                       Layer.mergeAll(
                         Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }),
-                        Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair })
+                        Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair })
                       )
                     )
                   ),
@@ -286,7 +285,7 @@ describe('E2eeWorkflows composition', () => {
               expect(round.deliveryResults.items.map((item) => item.outcome)).toEqual(['Observed']);
             }
             yield* owner.close();
-          }).pipe(Effect.provide(platform('owner', f.owner.signer, {} as CryptoKeyPair)));
+          }).pipe(Effect.provide(platform('owner', f.owner, {} as CryptoKeyPair)));
           // Phone: one key round fetches, installs and reports the key.
           yield* Effect.gen(function* () {
             const phone = yield* E2eeWorkspace.open();
@@ -297,7 +296,7 @@ describe('E2eeWorkflows composition', () => {
             expect(yield* Effect.flip(phone.rotationStatus())).toMatchObject({
               reason: 'closed',
             });
-          }).pipe(Effect.provide(platform('phone', f.phone.signer, phonePair)));
+          }).pipe(Effect.provide(platform('phone', f.phone, phonePair)));
         })
       )
     );

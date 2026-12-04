@@ -195,7 +195,9 @@ export class KeyDistributor extends Context.Service<
     KeyDistributor,
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
+      const identity = ownIdentity(yield* DeviceIdentity);
+      const signer = identity.signer;
+      const ledgerDeviceId = Result.getOrThrow(Bytes.deviceId(identity.ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
       const keys = yield* InstalledEpochKeys;
       const receiver = yield* KeyReceiver;
@@ -341,7 +343,7 @@ export class KeyDistributor extends Context.Service<
             return yield* fail('invalid-input');
           const original = new Uint8Array(record),
             decoded = yield* Effect.fromResult(decodeRecord(original));
-          if (decoded.body.signer.equals(signer.publicKey))
+          if (decoded.body.signer.equals(ledgerDeviceId))
             yield* receiver.recordLocalInstallation(original);
         }
         const state = view.inspectState(),

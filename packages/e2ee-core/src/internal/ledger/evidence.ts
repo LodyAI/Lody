@@ -1,0 +1,193 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { Effect, Result } from 'effect';
+import * as Bytes from '../foundation/bytes';
+import {
+  bytesEqual,
+  decodeEvidenceCbor,
+  encodeEvidenceCbor,
+  type CborValue,
+} from '../foundation/cbor';
+import type { ContentError } from '../foundation/errors';
+import type { NativeSignatureError } from '../foundation/signature';
+import { verifyCompositeSync } from '../crypto/composite-signature';
+import type { DeviceKeyBundle } from '../crypto/device-keys';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { verifyDeviceP384Sync } from '../crypto/p384';
+import { LedgerError } from './errors';
+import { encodeMachineId } from './machine-id';
+import { domain, keyBundleCbor, kindTag, parseKeyBundle, type DeviceKind } from './records';
+
+/**
+ * Off-ledger possession evidence (formats-v1 §5). The joining device signs the
+ * evidence body with both its device P-384 key and its composite control key;
+ * admission records carry only `possessionDigest`. Evidence proves possession
+ * of the two signing keys and consent to this exact admission, never authority.
+ */
+
+/** Domain of member-admission evidence (tag 1). */
+export const JOIN_EVIDENCE_DOMAIN = domain('join-evidence/v1');
+/** Domain of device-admission evidence (tag 4). */
+export const DEVICE_EVIDENCE_DOMAIN = domain('possess/v3');
+const DIGEST_DOMAIN = domain('possess-evidence/v1');
+
+/** Fields of tag 1 evidence, equal field by field to the admission record. */
+export interface MemberEvidenceFields {
+  readonly genesis: Bytes.GenesisHash;
+  readonly requestId: Bytes.RequestId;
+  readonly userId: Bytes.UserId;
+  readonly keyBundle: DeviceKeyBundle;
+  readonly expiresAt: number | null;
+}
+/** Fields of tag 4 evidence; `targetMembershipId` is the approving signer's membership. */
+export interface DeviceEvidenceFields {
+  readonly genesis: Bytes.GenesisHash;
+  readonly targetMembershipId: Bytes.MembershipId;
+  readonly kind: DeviceKind;
+  readonly keyBundle: DeviceKeyBundle;
+  /** Required exactly for machines. */
+  readonly machineId?: string;
+}
+
+const lift = <A>(result: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
+  Result.mapError(result, (error) => new LedgerError({ code: error.code }));
+const proofFailure = () => new LedgerError({ code: 'bad-proof' });
+
+function memberBody(fields: MemberEvidenceFields): Result.Result<CborValue, LedgerError> {
+  const expires = fields.expiresAt;
+  if (expires !== null && (!Number.isSafeInteger(expires) || expires < 0))
+    return Result.fail(new LedgerError({ code: 'canonical' }));
+  return Result.succeed([
+    fields.genesis.toBytes(),
+    fields.requestId.toBytes(),
+    fields.userId.toBytes(),
+    keyBundleCbor(fields.keyBundle),
+    expires,
+  ]);
+}
+function deviceBody(fields: DeviceEvidenceFields): Result.Result<CborValue, LedgerError> {
+  return Result.gen(function* () {
+    if (fields.kind !== 'machine' && fields.machineId !== undefined)
+      return yield* Result.fail(new LedgerError({ code: 'canonical' }));
+    const machine = fields.kind === 'machine' ? [yield* encodeMachineId(fields.machineId)] : [];
+    return [
+      fields.genesis.toBytes(),
+      fields.targetMembershipId.toBytes(),
+      kindTag(fields.kind),
+      keyBundleCbor(fields.keyBundle),
+      ...machine,
+    ];
+  });
+}
+
+/** `possessionDigest = SHA-256("lody-e2ee/possess-evidence/v1\0" || evidence)`. */
+export const possessionDigestOf = (evidence: Uint8Array): Bytes.PossessionDigest =>
+  Result.getOrThrow(
+    Bytes.possessionDigest(sha256.create().update(DIGEST_DOMAIN).update(evidence).digest())
+  );
+
+const sign = Effect.fnUntraced(function* (
+  signer: DeviceKeySigner,
+  evidenceDomain: Uint8Array,
+  body: CborValue
+) {
+  const bodyBytes = yield* Effect.fromResult(lift(encodeEvidenceCbor(body)));
+  const deviceSignature = yield* signer.signDevice(evidenceDomain, bodyBytes);
+  const controlSignature = yield* signer.signControl(evidenceDomain, bodyBytes);
+  const evidence = yield* Effect.fromResult(
+    lift(encodeEvidenceCbor([body, deviceSignature, controlSignature]))
+  );
+  return Object.freeze({ evidence, possessionDigest: possessionDigestOf(evidence) });
+});
+
+/**
+ * The joining device's tag 1 evidence over its own key bundle. Returns the
+ * exact evidence bytes to retain and submit, and the digest the admission
+ * record carries.
+ */
+export const signMemberEvidence = (
+  signer: DeviceKeySigner,
+  fields: Omit<MemberEvidenceFields, 'keyBundle'>
+): Effect.Effect<
+  { readonly evidence: Uint8Array; readonly possessionDigest: Bytes.PossessionDigest },
+  LedgerError | ContentError
+> =>
+  Effect.flatMap(
+    Effect.fromResult(memberBody({ ...fields, keyBundle: signer.keyBundle })),
+    (body) => sign(signer, JOIN_EVIDENCE_DOMAIN, body)
+  );
+
+/** The joining device's tag 4 evidence over its own key bundle. */
+export const signDeviceEvidence = (
+  signer: DeviceKeySigner,
+  fields: Omit<DeviceEvidenceFields, 'keyBundle'>
+): Effect.Effect<
+  { readonly evidence: Uint8Array; readonly possessionDigest: Bytes.PossessionDigest },
+  LedgerError | ContentError
+> =>
+  Effect.flatMap(
+    Effect.fromResult(deviceBody({ ...fields, keyBundle: signer.keyBundle })),
+    (body) => sign(signer, DEVICE_EVIDENCE_DOMAIN, body)
+  );
+
+function verify(
+  evidence: unknown,
+  evidenceDomain: Uint8Array,
+  expectedBody: CborValue,
+  keyBundle: DeviceKeyBundle,
+  digest: Bytes.PossessionDigest
+): Result.Result<void, LedgerError | NativeSignatureError> {
+  return Result.gen(function* () {
+    if (!(evidence instanceof Uint8Array)) return yield* Result.fail(proofFailure());
+    if (!possessionDigestOf(evidence).equals(digest)) return yield* Result.fail(proofFailure());
+    const root = yield* Result.mapError(decodeEvidenceCbor(evidence), () => proofFailure());
+    if (!Array.isArray(root) || root.length !== 3) return yield* Result.fail(proofFailure());
+    const bodyBytes = yield* Result.mapError(encodeEvidenceCbor(root[0]!), () => proofFailure());
+    const expectedBytes = yield* lift(encodeEvidenceCbor(expectedBody));
+    // Field-by-field equality with the admission record, compared as canonical bytes.
+    if (!bytesEqual(bodyBytes, expectedBytes)) return yield* Result.fail(proofFailure());
+    yield* Result.mapError(
+      verifyDeviceP384Sync(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
+      () => proofFailure()
+    );
+    yield* Result.mapError(
+      verifyCompositeSync(keyBundle.controlPublicKey, evidenceDomain, bodyBytes, root[2]),
+      (error) => (error._tag === 'NativeSignatureError' ? error : proofFailure())
+    );
+    return undefined;
+  });
+}
+
+/**
+ * Verifies tag 1 evidence against the admission record's fields and
+ * `possessionDigest`: digest, exact body, device signature and composite
+ * signature. `bad-proof` on any mismatch; `native-unavailable` gives no verdict.
+ */
+export function verifyMemberEvidence(
+  evidence: unknown,
+  expected: MemberEvidenceFields & { readonly possessionDigest: Bytes.PossessionDigest }
+): Result.Result<void, LedgerError | NativeSignatureError> {
+  return Result.flatMap(memberBody(expected), (body) =>
+    verify(evidence, JOIN_EVIDENCE_DOMAIN, body, expected.keyBundle, expected.possessionDigest)
+  );
+}
+
+/** Verifies tag 4 evidence against the admission record's fields and `possessionDigest`. */
+export function verifyDeviceEvidence(
+  evidence: unknown,
+  expected: DeviceEvidenceFields & { readonly possessionDigest: Bytes.PossessionDigest }
+): Result.Result<void, LedgerError | NativeSignatureError> {
+  return Result.flatMap(deviceBody(expected), (body) =>
+    verify(evidence, DEVICE_EVIDENCE_DOMAIN, body, expected.keyBundle, expected.possessionDigest)
+  );
+}
+
+/** Decodes the key bundle an evidence body names, for callers that learn keys from evidence. */
+export function evidenceKeyBundle(evidence: unknown): Result.Result<DeviceKeyBundle, LedgerError> {
+  return Result.gen(function* () {
+    const root = yield* Result.mapError(decodeEvidenceCbor(evidence), () => proofFailure());
+    if (!Array.isArray(root) || root.length !== 3 || !Array.isArray(root[0]))
+      return yield* Result.fail(proofFailure());
+    const body = root[0];
+    return yield* parseKeyBundle(body[3]!);
+  });
+}
