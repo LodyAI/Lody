@@ -740,11 +740,8 @@ describe('native encrypted workspace', () => {
       cleanups.push(async () => wa.close());
       cleanups.push(async () => wb.close());
       for (const d of [a, b]) await createDocRoom(d.client, ws, room.id);
-      /**
-       * A live room of `a` reads `b`'s write over the expected transport; when
-       * `exclusive`, never over the other.
-       */
-      const readsLive = async (note: string, exclusive: boolean) => {
+      /** A live room of `a` reads `b`'s write over the expected transport, never the other. */
+      const readsLive = async (note: string) => {
         const from = proxy.seen.length;
         const interest = await a.client.holdRoomInterest(ws, [room]);
         await write(b.client, note);
@@ -758,14 +755,14 @@ describe('native encrypted workspace', () => {
           .poll(() => proxy.seen.slice(from), { timeout: 30_000 })
           .toContain(row.expected);
         await interest.release();
-        if (exclusive && row.absent) expect(proxy.seen.slice(from)).not.toContain(row.absent);
+        if (row.absent) expect(proxy.seen.slice(from)).not.toContain(row.absent);
       };
-      await readsLive('live-before-restart', true);
+      await readsLive('live-before-restart');
 
       const before = a.syncs();
       process.kill(await hostPid(a.dataDir), 'SIGKILL');
       await expect.poll(() => a.syncs() > before, { timeout: 30_000 }).toBe(true);
-      await readsLive('live-after-restart', false);
+      await readsLive('live-after-restart');
     },
     90_000
   );
