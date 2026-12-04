@@ -1678,6 +1678,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             selected={showSelectedState}
             isWaitingPermission={session.isWaitingPermission}
             isWorking={session.isWorking}
+            hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
             restIcon={
               isChatSession ? (
