@@ -39,7 +39,9 @@ async function logHost(dataDir: string, entry: Record<string, unknown>) {
 /**
  * The separate host process. `files.lock` makes it unique: a second launch
  * attaches as a client and exits. It keeps no client of its own, so the engine
- * idles out after the last daemon or desktop connection closes.
+ * idles out after the last daemon or desktop connection closes. A start or stop
+ * that passes the engine's limit ends the process (`exitOnStall`), releasing the
+ * lock, so a stuck host never keeps the directory from the next launch.
  */
 export async function runNativeRepoHost(
   dataDir: string,
@@ -64,6 +66,7 @@ export async function runNativeRepoHost(
     addon,
     dataDir,
     idleMs: NATIVE_REPO_HOST_IDLE_MS,
+    exitOnStall: true,
     clientOptions: { autoReconnect: false },
   });
   const engine = host.engine;

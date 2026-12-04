@@ -174,6 +174,9 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 - The engine runs only in the separate host process. Daemon and desktop main each
   hold one `connectNativeRepo` connection for every observation and command; they
   never stop the host, and a missing host is relaunched by whichever side reconnects.
+  A host holding `files.lock` while it starts or stops is waited for, never joined
+  by a second launch; the host runs with `exitOnStall`, so one past the engine's
+  limit exits and releases the lock instead of being raced.
 - A host lacking this build's engine capabilities is never used, and one of an
   earlier release is replaced: `connectNativeRepo` launches this build's host,
   which takes it over through the SDK handoff. Never signal or kill a host to

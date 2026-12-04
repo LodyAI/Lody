@@ -20,6 +20,7 @@ export const NATIVE_ENGINE_EVENT_KINDS = [
   'hostTakeover',
   'hostDisconnect',
   'hostReconnect',
+  'hostStall',
   'migrationFailure',
   'writeBackFailure',
 ] as const;
