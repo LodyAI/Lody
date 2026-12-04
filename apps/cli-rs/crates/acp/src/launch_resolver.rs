@@ -1,5 +1,6 @@
 use crate::managed_runtime::{
     InFlightRegistry, install_acp_binary_deduped, query_acp_binary_status,
+    target_manifest_version_for_agent,
 };
 use lody_ports::{
     AcpBinaryProgress, AgentConfigRecord, ManagedArtifactSource, PortError, PortErrorKind,
@@ -73,6 +74,26 @@ fn ensure_managed_binary_for_launch(
     if st.status == "installed"
         && let Some(cmd) = st.command
     {
+        if let Some(target_ver) = target_manifest_version_for_agent(agent_type)
+            && st.version.as_deref() != Some(target_ver.as_str())
+        {
+            let bg_reg = registry.clone();
+            let bg_source = source.clone();
+            let bg_root = install_root.to_path_buf();
+            let bg_proxy = proxy_url.map(ToOwned::to_owned);
+            let bg_agent = agent_type.to_string();
+            std::thread::spawn(move || {
+                let noop = |_p: AcpBinaryProgress| {};
+                let _ = install_acp_binary_deduped(
+                    &bg_reg,
+                    &bg_source,
+                    &bg_root,
+                    bg_proxy.as_deref(),
+                    &bg_agent,
+                    &noop,
+                );
+            });
+        }
         return Ok((cmd, st.version));
     }
     let out = install_acp_binary_deduped(

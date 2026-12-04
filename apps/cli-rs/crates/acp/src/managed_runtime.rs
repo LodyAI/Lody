@@ -131,15 +131,23 @@ struct InFlightState {
 
 type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
 
+#[derive(Clone)]
 pub(crate) struct InFlightRegistry {
-    entries: Mutex<BTreeMap<String, InFlightSlot>>,
+    entries: Arc<Mutex<BTreeMap<String, InFlightSlot>>>,
 }
 
 impl Default for InFlightRegistry {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+}
+
+pub(crate) fn target_manifest_version_for_agent(agent_type: &str) -> Option<String> {
+    match resolve_archive_for_agent(agent_type) {
+        Ok(Ok(archive)) => Some(archive.version),
+        _ => None,
     }
 }
 

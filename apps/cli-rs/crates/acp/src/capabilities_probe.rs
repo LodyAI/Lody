@@ -416,6 +416,12 @@ pub(crate) fn probe_acp_capabilities(
         available_commands = advertised_commands;
     }
 
+    let strip_model_selector = |opts: &[AcpConfigOptionSummary]| -> Vec<AcpConfigOptionSummary> {
+        opts.iter()
+            .filter(|o| !(o.category.as_deref() == Some("model") && o.option_type == "select"))
+            .cloned()
+            .collect()
+    };
     let mut observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>> =
         BTreeMap::new();
     if let Some(model_opt) = config_options
@@ -427,7 +433,10 @@ pub(crate) fn probe_acp_capabilities(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        observed_model_config_options.insert(current_model.to_string(), config_options.clone());
+        observed_model_config_options.insert(
+            current_model.to_string(),
+            strip_model_selector(&config_options),
+        );
     }
 
     if read_model_options
@@ -471,7 +480,8 @@ pub(crate) fn probe_acp_capabilities(
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
                     if !sw_opts.is_empty() {
-                        observed_model_config_options.insert(choice.value.clone(), sw_opts);
+                        observed_model_config_options
+                            .insert(choice.value.clone(), strip_model_selector(&sw_opts));
                     }
                 }
                 Err(_) => break,
