@@ -1,3 +1,4 @@
+import { pluginProposalMetaSchema } from './plugins/proposal';
 import {
   ManagedDaemonUpdateStatusSchema,
   ManagedDaemonUpgradeOptionsSchema,
@@ -3019,6 +3020,12 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       githubRepoFullName: z.string().nullable(),
       workingTree: z
         .object({
+          upstream: z
+            .object({
+              ahead: z.number().int().nonnegative(),
+              behind: z.number().int().nonnegative(),
+            })
+            .optional(),
           clean: z.boolean(),
           staged: z.boolean(),
           unstaged: z.boolean(),
@@ -4135,6 +4142,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('task_proposal'),
     meta: TaskProposalMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('plugin_proposal'),
+    meta: pluginProposalMetaSchema.optional(),
   }),
   z.object({
     type: z.literal('system_notice'),

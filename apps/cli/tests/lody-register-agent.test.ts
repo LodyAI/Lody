@@ -1,4 +1,5 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { registerTestExtension } from './internal-extension-fixture';
+import { mkdirSync, writeFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
@@ -540,6 +541,151 @@ describe('Lody.registerAgent', () => {
 });
 
 describe('Lody workspace cloud-port composition', () => {
+  it('keeps ordinary catalog reads available when the encrypted plugin host cannot start', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-start-failure-'));
+    const manager = {
+      pluginWorkflows: LoroDocumentManager.prototype.pluginWorkflows,
+      workflowProviders: LoroDocumentManager.prototype.workflowProviders,
+      ensureMachineFlockDocJoined: () => {},
+    } as unknown as LoroDocumentManager;
+    const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue(manager);
+    const repositoryDirectory = join(directory, 'blocked');
+    writeFileSync(repositoryDirectory, 'not a directory');
+    const native = vi.spyOn(encryptedWorkspace, 'openCliE2eeWorkspaceLegacy').mockResolvedValue({
+      repositoryDirectory,
+      pluginAuthoritySignal: new AbortController().signal,
+      startRpc: async () => {},
+      stopRpc: async () => {},
+      close: async () => {},
+    } as never);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      const owner = await Lody.create({
+        logger: createSilentLogger(),
+        workspaceId: 'workspace',
+        contentMode: 'e2ee',
+        genesisHash: 'aa'.repeat(32),
+        userId: 'owner',
+        machineId: 'm',
+        machineName: 'Machine',
+        token: 'test',
+        memoryPressure: {} as never,
+        machineLifecycleCapability: {
+          launchMode: 'foreground',
+          canRemoteRestart: false,
+          canRemoteUpgrade: false,
+          reason: 'not_daemon',
+        },
+        cloudPort: createTestCloudPort({ kind: 'cloud', e2ee: {} as never }),
+      });
+      try {
+        await owner.start();
+        expect(await manager.workflowProviders('m')).toEqual([]);
+        await expect(
+          owner.dispatchEncryptedPluginControl({ action: 'logs', pluginId: 'example' })
+        ).rejects.toThrow('unavailable');
+      } finally {
+        await owner.cleanup();
+      }
+    } finally {
+      native.mockRestore();
+      docs.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it('opens internal extension custody before RPC and isolates enablement by encrypted identity', async () => {
+    registerTestExtension();
+    const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-custody-'));
+    const controller = new AbortController();
+    const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
+      sessions: new Map(),
+      ensureMachineFlockDocJoined: () => {},
+    } as unknown as LoroDocumentManager);
+    let repositoryDirectory = join(directory, 'identity-a', 'genesis-a', 'device-a');
+    const native = vi.spyOn(encryptedWorkspace, 'openCliE2eeWorkspaceLegacy').mockImplementation(
+      async () =>
+        ({
+          repositoryDirectory,
+          pluginAuthoritySignal: controller.signal,
+          startRpc: async () => {},
+          stopRpc: async () => {},
+          close: async () => {},
+        }) as never
+    );
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      for (const [index, id] of ['identity-a', 'identity-b', 'identity-a'].entries()) {
+        repositoryDirectory = join(
+          directory,
+          id,
+          index === 1 ? 'genesis-b' : 'genesis-a',
+          'device-a'
+        );
+        const owner = await Lody.create({
+          logger: createSilentLogger(),
+          workspaceId: 'workspace',
+          contentMode: 'e2ee',
+          genesisHash: (index === 1 ? 'bb' : 'aa').repeat(32),
+          userId: id,
+          machineId: 'm',
+          machineName: 'Machine',
+          token: 'test',
+          cloudPort: createTestCloudPort({ kind: 'cloud', e2ee: {} as never }),
+          memoryPressure: {} as never,
+          localPlugin: () => {
+            throw Error('plaintext plugin owner consulted');
+          },
+          machineLifecycleCapability: {
+            launchMode: 'foreground',
+            canRemoteRestart: false,
+            canRemoteUpgrade: false,
+            reason: 'not_daemon',
+          },
+        });
+        try {
+          const rpc = (mocks.runtimeOptions.at(-1) as MachineRuntimeOptions).handlerConfig
+            .pluginRpc!;
+          const catalog = () =>
+            rpc(
+              { workspaceId: 'workspace', machineId: 'm', method: 'plugin/catalog', params: {} },
+              { machineOwner: true, userId: id }
+            );
+          await expect(catalog()).rejects.toThrow('unavailable');
+          await owner.start();
+          if (index === 0)
+            await rpc(
+              {
+                workspaceId: 'workspace',
+                machineId: 'm',
+                method: 'plugin/control',
+                params: {
+                  pluginId: 'test-extension',
+                  action: 'enable',
+                  changes: { featureEnabled: false },
+                },
+              },
+              { machineOwner: true, userId: id }
+            );
+          expect(await catalog()).toMatchObject({
+            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
+          });
+          if (index === 2) {
+            controller.abort();
+            await expect(catalog()).rejects.toThrow('unavailable');
+            await expect(owner.dispatchEncryptedPluginControl({ action: 'list' })).rejects.toThrow(
+              'unavailable'
+            );
+          }
+        } finally {
+          await owner.cleanup();
+        }
+      }
+    } finally {
+      native.mockRestore();
+      docs.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
   it.each([undefined, 'plaintext', 'e2ee'] as const)(
     'retains account GitHub credentials without hosted PR linkage (mode=%s)',
     async (contentMode) => {

@@ -1,3 +1,5 @@
+import { registerTestExtension } from './internal-extension-fixture';
+import { Registry } from '../src/plugins/workflow/plugin-registry';
 import {
   getLocalIpcServerCredentials,
   LOCAL_IPC_TOKEN_HEADER,
@@ -22,6 +24,7 @@ import {
   LOCAL_CONTROL_HEADER,
   LOCAL_SESSION_CONTROL_PATH,
   makeLocalControlClientSocket,
+  requestLocalPluginControl,
   makeLocalProbeClientSocket,
   readLocalDaemonRunFile,
 } from '@lody/shared/node/local-ipc';
@@ -165,6 +168,77 @@ function postOversizedControlBody(
 }
 
 describe('local IPC socket server', () => {
+  it('dispatches owner plugin control with credentials discovered from the daemon run file', async () => {
+    const paths = makePaths();
+    const config = makeServerConfig(paths);
+    await startLocalIpcSocketServers({
+      ...config,
+      control: { ...config.control, dispatchPlugin: async (raw) => ({ received: raw }) },
+    });
+    const command = { action: 'logs', pluginId: 'demo' };
+    const reply = await Effect.runPromise(
+      requestLocalPluginControl({ command }, { runFilePath: paths.runFilePath })
+    );
+    expect(reply.payload).toEqual({ ok: true, received: { command } });
+  });
+  it('authenticates builtin controls and retains extension data across reload and disable', async () => {
+    registerTestExtension();
+    const { makePluginRuntime } = await import('../src/plugins/plugin-runtime');
+    const root = makeTempDir(),
+      paths = makePaths(),
+      config = makeServerConfig(paths);
+    const daemon = makePluginRuntime(root, 'workspace', 'machine', () => {});
+    try {
+      await daemon.runPromise(
+        Effect.flatMap(Registry, (r) =>
+          r.dispatch({
+            action: 'enable',
+            pluginId: 'test-extension',
+            changes: { featureEnabled: false },
+          })
+        )
+      );
+      await startLocalIpcSocketServers({
+        ...config,
+        control: {
+          ...config.control,
+          approvePluginAction: async () => true,
+          dispatchPlugin: (raw) =>
+            daemon.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(raw.command))),
+        },
+      });
+      const denied = await Effect.runPromise(
+        requestLocalPluginControl(
+          { command: { action: 'reload', pluginId: 'test-extension' } },
+          { socketPath: paths.controlSocketPath, token: '0'.repeat(64) }
+        ).pipe(Effect.flip)
+      );
+      expect(denied).toMatchObject({ status: 401 });
+      const journal = path.join(root, 'data', 'test-extension', 'journal');
+      await fs.promises.writeFile(journal, 'keep');
+      for (const action of ['reload', 'disable'] as const) {
+        const response = await Effect.runPromise(
+          requestLocalPluginControl(
+            { command: { action, pluginId: 'test-extension' } },
+            { runFilePath: paths.runFilePath }
+          )
+        );
+        expect(response.response.status).toBe(200);
+      }
+      const inspection = await daemon.runPromise(
+        Effect.flatMap(Registry, (r) =>
+          r.dispatch({ action: 'inspect', pluginId: 'test-extension' })
+        )
+      );
+      expect(inspection).toMatchObject({
+        lifecycle: 'Disabled',
+        preferences: { featureEnabled: false },
+      });
+      expect(await fs.promises.readFile(journal, 'utf8')).toBe('keep');
+    } finally {
+      await daemon.dispose();
+    }
+  });
   afterEach(async () => {
     await stopLocalIpcSocketServers();
     for (const tempDir of tempDirs.splice(0)) {

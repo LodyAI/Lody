@@ -245,7 +245,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 ## 9. 产品接入边界
 
 - **内容路径：**小内容整份加密，大文件分块并验证加密清单、顺序、长度和所属工作区；正文、附件、机器通信、预览与直连逐条检查。未完成内容保护的功能不开放，不回退明文。MVP presence 单独采用已批准的最小明文白名单，发布前过滤。
-- **其他加密通道：**机器 RPC 中传递的秘密（`rpc-secret`）和会话分享投递，从 P-256 和 RSA-2048 改为 X-Wing（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#12-其他加密路径)）。加密工作区只接受新版本；普通工作区在过渡期内保留旧版本。
+- **其他加密通道：**机器 RPC 中传递的秘密（`rpc-secret`）和会话分享投递，从 P-256 和 RSA-2048 改为 X-Wing（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#12-其他加密路径)）。其中 `rpc-secret` 在加密工作区只接受 v2，普通工作区在过渡期内保留 v1；会话分享投递以双公钥过渡，客户端根据对方提供的公钥与 WebAssembly 是否可用选择 v2 或 v1。
 - **云端与 AI：**云端转送密文，需要正文的任务由获准设备执行；用户交给机器或 AI 的明文处于这些接收端的信任范围。通知默认不含正文，公开分享须明确发布副本。
 - **界面：**首次使用先走必要步骤，剩余设置保留可继续的待办。登录、设备批准、拿钥、文档可用与机器执行各有独立状态，不统称“已就绪”。
 - **删除：**退出登录、清理本地、注销账号、删除工作区分别说明影响；主动永久删除须明确确认并提供事先导出的机会，不能静默丢弃唯一草稿；上述凭据确认的成员移除，以及仅限本设备身份的凭据确认本设备撤销，是自动清理本地工作区的明确例外。
@@ -259,7 +259,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；实际迁移与未定协议见[迁移指南](../../.agents/docs/e2ee-migration.zh.md)（归档记录，不逐项更新状态）；逐项实施清单未公开。
 
-0.21 版是草案修订。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)。owner 已于 2026-12-04 批准本文及这些修订（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
+0.21 版是已批准的冻结前修订（2026-12-04 批准，[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。0.21 修订的精确字节布局、规范编码与域字符串见 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)（草案）。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)，上述配套 Spec 均已于 2026-12-04 与本文一起批准。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
 
 本公开 Spec 保留固定来源的设计意图。文中的独立包实现指来源原型，不表示本公共仓已完成。私有设计线的 22 项决策记录未公开，本文已同步其方案方向。[恢复保险库](recovery-vault.zh.md)（2026-10-31 整体批准，2026-11-06 修订）与[桌面密钥保管](desktop-custody.zh.md) Spec 有已批准基线；批准不代表已实现、已部署或真机验收，恢复保险库仍不在 MVP 内。
 
