@@ -38,9 +38,12 @@ test('runs for the components the e2ee-client browser suite bundles', () => {
     'packages/components/src/lib/e2ee-account.ts',
     'packages/components/src/providers/workspace-runtime-retirements.ts',
     'packages/components/tests/browser/e2ee-control-route-fixture.tsx',
+    'packages/components/src/providers/cloud-e2ee-workspaces.ts',
+    'packages/components/tests/fixtures/e2ee-workspaces.ts',
+    'packages/ui/src/tokens/colors.stylex.ts',
   ])
     assert.equal(
-      planE2eeBrowser(affected({ seeds: ['@lody/components'], files: [file] })),
+      planE2eeBrowser(affected({ seeds: ['@lody/components', '@lody/ui'], files: [file] })),
       true,
       file
     );

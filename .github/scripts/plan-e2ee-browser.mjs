@@ -7,8 +7,9 @@ import { pathToFileURL } from 'node:url';
 export const E2EE_BROWSER_PACKAGES = Object.freeze(['@lody/e2ee-core', '@lody/e2ee-client']);
 
 /**
- * Components the e2ee-client browser suite bundles directly although they are not
- * dependencies of `@lody/e2ee-client`.
+ * Files outside the E2EE dependency closure that the e2ee-client browser suites
+ * bundle (components and ui tokens). Traced from the suites' esbuild metafiles;
+ * when a suite starts bundling another such file, add it here.
  */
 export const E2EE_BROWSER_COMPONENT_PATHS = Object.freeze([
   'packages/components/src/routes/workspace/e2ee/',
@@ -16,6 +17,50 @@ export const E2EE_BROWSER_COMPONENT_PATHS = Object.freeze([
   'packages/components/src/lib/e2ee-',
   'packages/components/src/providers/workspace-runtime-retirements.ts',
   'packages/components/tests/browser/',
+  'packages/components/src/atoms/runtime.ts',
+  'packages/components/src/atoms/workspace-context.ts',
+  'packages/components/src/lib/app-location.ts',
+  'packages/components/src/lib/auth-bootstrap.ts',
+  'packages/components/src/lib/auth-client-singleton.ts',
+  'packages/components/src/lib/auth-response.ts',
+  'packages/components/src/lib/auth.ts',
+  'packages/components/src/lib/avatar-cache.ts',
+  'packages/components/src/lib/clear-local-cache.ts',
+  'packages/components/src/lib/client-build-info.ts',
+  'packages/components/src/lib/client-log.ts',
+  'packages/components/src/lib/current-user.ts',
+  'packages/components/src/lib/deferred-posthog.ts',
+  'packages/components/src/lib/desktop-window.ts',
+  'packages/components/src/lib/device-class.ts',
+  'packages/components/src/lib/diff-blob-cache.ts',
+  'packages/components/src/lib/eager-sync-high-water-cache.ts',
+  'packages/components/src/lib/electron-ipc-client.ts',
+  'packages/components/src/lib/electron.ts',
+  'packages/components/src/lib/local-storage-cache.ts',
+  'packages/components/src/lib/login-hint-cookie.ts',
+  'packages/components/src/lib/native-app-info.ts',
+  'packages/components/src/lib/native-platform.ts',
+  'packages/components/src/lib/onesignal.ts',
+  'packages/components/src/lib/organization-session-queries.ts',
+  'packages/components/src/lib/posthog-analytics.ts',
+  'packages/components/src/lib/posthog-privacy.ts',
+  'packages/components/src/lib/push-notifications.ts',
+  'packages/components/src/lib/roost-history-cache.ts',
+  'packages/components/src/lib/roost-replica/db-names.ts',
+  'packages/components/src/lib/session-input-storage.ts',
+  'packages/components/src/lib/shortcut-token-attempt.ts',
+  'packages/components/src/lib/usage-sharing.ts',
+  'packages/components/src/lib/utils.ts',
+  'packages/components/src/lib/window-preparation.ts',
+  'packages/components/src/lib/workspace-sender-identity.ts',
+  'packages/components/src/lib/workspace.ts',
+  'packages/components/src/providers/cloud-e2ee-workspaces.ts',
+  'packages/components/src/providers/eager-sync-admission.ts',
+  'packages/components/src/providers/eager-sync-snapshot-cache.ts',
+  'packages/components/src/style/theme-scale.stylex.ts',
+  'packages/components/tests/fixtures/e2ee-workspaces.ts',
+  'packages/ui/src/tokens/colors.stylex.ts',
+  'packages/ui/src/tokens/scales.stylex.ts',
 ]);
 
 /**
