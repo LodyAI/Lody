@@ -1,4 +1,7 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { readPluginCatalog } from '../src/plugins/workspace-catalog';
+import { routedPluginPort } from '../src/plugins/workspace-plugin-registry';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
 import { pluginManifestSchema } from '@lody/shared/plugins/manifest-schema';
 import { PluginQueryRegistry } from '../src/plugins/query-registry';
 const manifest = pluginManifestSchema.parse({
@@ -71,16 +74,6 @@ it('delivers declared audio and revokes only the disabled installation’s playb
 });
 
 describe('machine catalog routing', () => {
-  let readPluginCatalog: typeof import('../src/plugins/workspace-catalog').readPluginCatalog;
-  let routedPluginPort: typeof import('../src/plugins/workspace-plugin-registry').routedPluginPort;
-  let WorkspaceClientPlugins: typeof import('../src/plugins/client-host-provider').WorkspaceClientPlugins;
-
-  beforeAll(async () => {
-    ({ readPluginCatalog } = await import('../src/plugins/workspace-catalog'));
-    ({ routedPluginPort } = await import('../src/plugins/workspace-plugin-registry'));
-    ({ WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider'));
-  });
-
   it('calls the target catalog generation rather than the primary machine and fences late replies', async () => {
     const owner = new WorkspaceClientPlugins('w', 'routing');
     const a = 'alpha' as import('@lody/shared').MachineId,
@@ -645,7 +638,6 @@ it('retains failed cleanup for retry while independently closing sibling extensi
 });
 
 it('retains machine-only workflow contributions without executing a client registry', async () => {
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   const owner = new WorkspaceClientPlugins('w', 'account');
   const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
     workspaceId: 'w',
@@ -680,7 +672,6 @@ it('retains machine-only workflow contributions without executing a client regis
 });
 
 it('routes to the requested machine and prefers a usable compiled client over machine metadata', async () => {
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   type Entry = import('../src/plugins/client-host-provider').ClientCatalogInstallation;
   const owner = new WorkspaceClientPlugins('w', 'routes');
   const machine = (id: string, enabled = true): Entry => ({
