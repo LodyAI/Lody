@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { useCloudAction, usePlatformCapability } from '@lody/platform/react';
-import type { CloudMachinePowerState } from '@lody/cloud-api';
+import type {
+  CloudMachineLifecycleState,
+  CloudMachinePowerState,
+  CloudMachineSummary,
+} from '@lody/cloud-api';
 import type { MachineId } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
@@ -29,6 +33,7 @@ export type CloudMachineWakeCoordinator = {
     workspaceId: string;
     machineId: MachineId;
     isReadyCloudMachine: boolean;
+    lifecycleState?: CloudMachineLifecycleState | string | null;
     powerState?: CloudMachinePowerState;
     isRealOnline: boolean;
     reason?: CloudMachineWakeReason;
@@ -42,6 +47,10 @@ export type CloudMachineWakeCoordinator = {
     machineId: MachineId,
     powerState: CloudMachinePowerState | undefined
   ) => void;
+  consumePendingSendWakes: (
+    workspaceId: string,
+    machinesById: ReadonlyMap<MachineId, Pick<CloudMachineSummary, 'lifecycleState'>>
+  ) => MachineId[];
   reset: () => void;
 };
 
@@ -55,6 +64,7 @@ export function createCloudMachineWakeCoordinator(options?: {
   const now = options?.now ?? (() => Date.now());
   const entries = new Map<string, WakeEntry>();
   const lastObservedPowerStates = new Map<string, CloudMachinePowerState>();
+  const pendingSendWakeKeys = new Set<string>();
 
   const clearEntryTimer = (entry: WakeEntry) => {
     if (entry.timeoutTimer !== null) {
@@ -84,12 +94,38 @@ export function createCloudMachineWakeCoordinator(options?: {
     }
   };
 
+  const consumePendingSendWakes = (
+    workspaceId: string,
+    machinesById: ReadonlyMap<MachineId, Pick<CloudMachineSummary, 'lifecycleState'>>
+  ): MachineId[] => {
+    const prefix = `${workspaceId}:`;
+    const readyMachineIds: MachineId[] = [];
+    for (const key of [...pendingSendWakeKeys]) {
+      if (!key.startsWith(prefix)) continue;
+      const machineId = key.slice(prefix.length) as MachineId;
+      const machine = machinesById.get(machineId);
+      if (!machine) {
+        pendingSendWakeKeys.delete(key);
+        continue;
+      }
+      if (isCloudMachineWakeable(machine)) {
+        pendingSendWakeKeys.delete(key);
+        readyMachineIds.push(machineId);
+      } else if (machine.lifecycleState !== 'updating_spec') {
+        pendingSendWakeKeys.delete(key);
+      }
+    }
+    return readyMachineIds;
+  };
+
   return {
     notePowerState,
+    consumePendingSendWakes,
     ensureAwake: async ({
       workspaceId,
       machineId,
       isReadyCloudMachine,
+      lifecycleState,
       powerState,
       isRealOnline,
       reason = 'intent',
@@ -108,6 +144,11 @@ export function createCloudMachineWakeCoordinator(options?: {
       const skipAlreadyOnline = !isForced && !isExplicitSend && isRealOnline && !explicitlySleeping;
 
       if (!isReadyCloudMachine || skipAlreadyOnline) {
+        if (isExplicitSend && lifecycleState === 'updating_spec') {
+          pendingSendWakeKeys.add(key);
+        } else if (lifecycleState !== 'updating_spec' || skipAlreadyOnline) {
+          pendingSendWakeKeys.delete(key);
+        }
         if (existing) {
           clearEntryTimer(existing);
           entries.delete(key);
@@ -115,6 +156,8 @@ export function createCloudMachineWakeCoordinator(options?: {
         onClearWaking(machineId);
         return;
       }
+
+      pendingSendWakeKeys.delete(key);
 
       if (existing?.inFlight) {
         if (isForced) {
@@ -171,6 +214,7 @@ export function createCloudMachineWakeCoordinator(options?: {
       }
       entries.clear();
       lastObservedPowerStates.clear();
+      pendingSendWakeKeys.clear();
     },
   };
 }
@@ -190,18 +234,6 @@ export function useEnsureCloudMachineAwake() {
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const realOnlineMachineIds = useRealOnlineMachineIds();
 
-  useEffect(() => {
-    const workspaceId = store.get(currentWorkspaceIdAtom);
-    if (!workspaceId) return;
-    for (const machine of cloudMachinesById.values()) {
-      sharedWakeCoordinator.notePowerState(
-        workspaceId,
-        machine.lodyMachineId as MachineId,
-        machine.powerState
-      );
-    }
-  }, [cloudMachinesById, store]);
-
   const cloudAccountAvailableRef = useRef(cloudAccountAvailable);
   cloudAccountAvailableRef.current = cloudAccountAvailable;
   const ensureAwakeActionRef = useRef(ensureAwakeAction);
@@ -211,7 +243,7 @@ export function useEnsureCloudMachineAwake() {
   const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
   realOnlineMachineIdsRef.current = realOnlineMachineIds;
 
-  return useCallback(
+  const ensureAwake = useCallback(
     async (
       machineId: MachineId | string | null | undefined,
       options?: EnsureCloudMachineAwakeOptions
@@ -229,6 +261,7 @@ export function useEnsureCloudMachineAwake() {
         workspaceId,
         machineId: typedMachineId,
         isReadyCloudMachine: isWakeable,
+        lifecycleState: cloudMachine?.lifecycleState,
         powerState: cloudMachine?.powerState,
         isRealOnline,
         reason: options?.reason,
@@ -244,6 +277,27 @@ export function useEnsureCloudMachineAwake() {
     },
     [store]
   );
+
+  useEffect(() => {
+    const workspaceId = store.get(currentWorkspaceIdAtom);
+    if (!workspaceId) return;
+    for (const machine of cloudMachinesById.values()) {
+      sharedWakeCoordinator.notePowerState(
+        workspaceId,
+        machine.lodyMachineId as MachineId,
+        machine.powerState
+      );
+    }
+    if (!cloudAccountAvailable) return;
+    for (const readyMachineId of sharedWakeCoordinator.consumePendingSendWakes(
+      workspaceId,
+      cloudMachinesById
+    )) {
+      void ensureAwake(readyMachineId, { reason: 'send' });
+    }
+  }, [cloudAccountAvailable, cloudMachinesById, ensureAwake, store]);
+
+  return ensureAwake;
 }
 
 /** Wakes a cloud machine only on user intent changes or initial catalog load, never on heartbeat expiry. */

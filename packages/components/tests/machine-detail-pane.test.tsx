@@ -867,5 +867,25 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       });
     });
     expect(actionCalls).toHaveLength(4);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
+      });
+    });
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(4);
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(5);
   });
 });

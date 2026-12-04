@@ -440,6 +440,63 @@ describe('createCloudMachineWakeCoordinator', () => {
       onClearWaking: (id) => waking.delete(id),
     });
     expect(wakeRequests).toEqual(['send-1', 'send-after-sleep-reset']);
+
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: false,
+      lifecycleState: 'updating_spec',
+      powerState: 'asleep',
+      isRealOnline: false,
+      reason: 'send',
+      requestEnsureAwake: async () => {
+        wakeRequests.push('unexpected-during-updating-spec');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['send-1', 'send-after-sleep-reset']);
+    expect(
+      coordinator.consumePendingSendWakes(
+        'ws-1',
+        new Map([
+          [
+            machineId,
+            makeCloudMachine({ lodyMachineId: machineId, lifecycleState: 'updating_spec' }),
+          ],
+        ])
+      )
+    ).toEqual([]);
+    expect(
+      coordinator.consumePendingSendWakes(
+        'ws-1',
+        new Map([
+          [machineId, makeCloudMachine({ lodyMachineId: machineId, lifecycleState: 'ready' })],
+        ])
+      )
+    ).toEqual([machineId]);
+    expect(
+      coordinator.consumePendingSendWakes(
+        'ws-1',
+        new Map([
+          [machineId, makeCloudMachine({ lodyMachineId: machineId, lifecycleState: 'ready' })],
+        ])
+      )
+    ).toEqual([]);
+
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: false,
+      lifecycleState: 'updating_spec',
+      powerState: 'asleep',
+      isRealOnline: false,
+      reason: 'send',
+      requestEnsureAwake: async () => {},
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(coordinator.consumePendingSendWakes('ws-1', new Map())).toEqual([]);
   });
 });
 
