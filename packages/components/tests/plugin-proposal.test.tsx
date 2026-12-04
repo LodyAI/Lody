@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { initI18n } from '../src/i18n';
+import { PluginProposalNotice } from '../src/components/ai-gui/plugin-proposal-notice';
 import {
   PluginProposalCard,
   type PluginReview,
@@ -126,7 +127,6 @@ vi.mock('@/hooks/use-online-machines', () => ({
 }));
 vi.mock('@/plugins/client-host-provider', () => ({ useWorkspaceClientPlugins: () => null }));
 it('binds the system turn to its session and forwards only its frozen artifact to the human decision port', async () => {
-  const { PluginProposalNotice } = await import('../src/components/ai-gui/plugin-proposal-notice');
   const meta = {
     workspaceId: 'w',
     machineId: r.machineId,

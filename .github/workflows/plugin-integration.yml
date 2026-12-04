@@ -98,12 +98,57 @@ jobs:
           cd apps/mobile-capacitor/android && ./gradlew :app:assembleDebug
       - name: Installed Android WebView verifies packed bytes and restores its IndexedDB after reload
         run: |
+          diagnostics="$RUNNER_TEMP/plugin-emulator-diagnostics"
+          mkdir -p "$diagnostics"
+          emulator_pid=''
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if (( status != 0 )); then
+              {
+                printf 'Integration exit status: %s\nEmulator PID: %s\n' "$status" "${emulator_pid:-not-started}"
+                timeout 5 adb devices -l
+                timeout 5 "$ANDROID_HOME/emulator/emulator" -version
+                tail -c 65536 "$RUNNER_TEMP/emulator.log"
+              } 2>&1 | tail -c 73728 >"$diagnostics/startup.txt"
+              # Only this synthetic emulator's startup output, never app logs or environment dumps.
+              cat "$diagnostics/startup.txt"
+            fi
+            if [[ -n "$emulator_pid" ]]; then
+              timeout 5 adb -s emulator-5554 emu kill
+              kill "$emulator_pid" 2>/dev/null
+              # A failed adb shutdown must not leave the owned emulator running.
+              # shellcheck disable=SC2016
+              timeout 10 bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$emulator_pid"
+              kill -KILL "$emulator_pid" 2>/dev/null
+              wait "$emulator_pid" 2>/dev/null
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
           sudo setfacl -m u:"$USER":rw /dev/kvm
           echo no | avdmanager create avd -n plugin -k 'system-images;android-36;google_apis;x86_64'
-          "$ANDROID_HOME/emulator/emulator" -avd plugin -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
-          trap 'adb emu kill || true' EXIT
-          # The nested shell polls the emulator inside the startup deadline.
+          "$ANDROID_HOME/emulator/emulator" -avd plugin -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          # Poll both process liveness and readiness; bound hung adb calls inside the total deadline.
           # shellcheck disable=SC2016
-          timeout 300 bash -c 'adb wait-for-device; until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 1; done'
-          adb install apps/mobile-capacitor/android/app/build/outputs/apk/debug/*.apk
+          timeout 300 bash -c '
+            while kill -0 "$1" 2>/dev/null; do
+              boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") || boot=""
+              [[ "$boot" == 1 ]] && exit 0
+              sleep 1
+            done
+            echo "Emulator exited before Android boot completed" >&2
+            exit 1
+          ' _ "$emulator_pid"
+          adb -s emulator-5554 install apps/mobile-capacitor/android/app/build/outputs/apk/debug/*.apk
           node e2e/scripts/plugin-capacitor-webview.mjs
+      - name: Retain bounded synthetic emulator diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plugin-emulator-diagnostics
+          path: ${{ runner.temp }}/plugin-emulator-diagnostics/startup.txt
+          if-no-files-found: ignore
+          retention-days: 7
