@@ -306,11 +306,10 @@ rl.on('line', (line) => {
         protocolVersion: 2,
         info: { name: 'mock-v2', version: '2.3.4' },
         capabilities: {
-          session: { options: {}, fork: {}, setTitle: {}, archive: {} },
-          mcpTransports: { acp: true },
+          session: { options: {}, fork: {}, title: {}, archive: {}, mcp: { acp: {}, http: {}, stdio: {} } },
           _meta: { 'ai.lody/sessionSteer': { version: 1 } },
         },
-        authMethods: [{ id: 'oauth-v2', name: 'OAuth V2', type: 'agent' }],
+        authMethods: [{ methodId: 'oauth-v2', name: 'OAuth V2', type: 'agent' }],
       },
     });
     return;
@@ -322,7 +321,7 @@ rl.on('line', (line) => {
       result: {
         configOptions: [
           {
-            id: 'mode',
+            configId: 'mode',
             name: 'Mode',
             category: 'mode',
             type: 'select',
@@ -330,13 +329,13 @@ rl.on('line', (line) => {
             options: [{ value: 'code', name: 'Code' }, { value: 'plan', name: 'Plan' }],
           },
           {
-            id: 'model',
+            configId: 'model',
             name: 'Model',
             category: 'model',
             type: 'select',
             currentValue: 'm-fast',
             options: [
-              { group: 'Primary', options: [{ value: 'm-fast', name: 'Fast V2' }, { value: 'm-deep', name: 'Deep V2' }] },
+              { groupId: 'Primary', options: [{ value: 'm-fast', name: 'Fast V2' }, { value: 'm-deep', name: 'Deep V2' }] },
             ],
           },
         ],

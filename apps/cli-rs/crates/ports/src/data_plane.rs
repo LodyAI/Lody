@@ -643,4 +643,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+
+    fn write_acp_model_config_options(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _config_id: &str,
+        _source_version: &str,
+        _per_model: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }

@@ -500,4 +500,47 @@ impl DataPlaneSyncPort for LoroEngineHub {
             &Value::Object(next),
         )
     }
+
+    fn write_acp_model_config_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        source_version: &str,
+        per_model: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        if per_model.is_empty() {
+            return Ok(());
+        }
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        for (idx, (model_id, config_options)) in per_model.iter().enumerate() {
+            if model_id.trim().is_empty() {
+                continue;
+            }
+            let shape_id = format!("s{idx}");
+            let shape_val = json!({
+                "version": 1,
+                "configOptions": config_options,
+            });
+            self.flock_put(
+                workspace_id,
+                &machine_flock,
+                &["acpModelConfigOptionsShape", config_id, &shape_id],
+                &shape_val,
+            )?;
+            let pointer_val = json!({
+                "version": 1,
+                "sourceVersion": source_version,
+                "shape": shape_id,
+            });
+            self.flock_put(
+                workspace_id,
+                &machine_flock,
+                &["acpModelConfigOptions", config_id, model_id],
+                &pointer_val,
+            )?;
+        }
+        Ok(())
+    }
 }

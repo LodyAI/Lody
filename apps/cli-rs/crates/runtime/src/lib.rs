@@ -2665,6 +2665,20 @@ impl DaemonRuntime {
                     &request.config_id,
                     &entry,
                 );
+                if !outcome.observed_model_config_options.is_empty() {
+                    let per_model: BTreeMap<String, Value> = outcome
+                        .observed_model_config_options
+                        .iter()
+                        .map(|(m, opts)| (m.clone(), json!(opts)))
+                        .collect();
+                    let _ = dp.write_acp_model_config_options(
+                        &request.workspace_id,
+                        &self.deps.machine_id.0,
+                        &request.config_id,
+                        &outcome.source_version,
+                        &per_model,
+                    );
+                }
             } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
                 let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
                 let _ = dp.write_acp_auth_methods(

@@ -164,7 +164,8 @@ pub fn parse_auth_methods(raw: Option<&Value>) -> Vec<AcpAuthMethodSummary> {
             continue;
         };
         let Some(id) = obj
-            .get("id")
+            .get("methodId")
+            .or_else(|| obj.get("id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -282,7 +283,9 @@ pub fn extract_negotiated_capabilities(
             .map(ToOwned::to_owned);
         let caps = init_res.get("capabilities");
         let session = caps.and_then(|c| c.get("session"));
-        let mcp = caps.and_then(|c| c.get("mcpTransports"));
+        let mcp = caps
+            .and_then(|c| c.get("mcpTransports"))
+            .or_else(|| session.and_then(|s| s.get("mcp")));
         let meta = caps.and_then(|c| c.get("_meta"));
 
         let bool_or_obj = |v: Option<&Value>| match v {
@@ -291,6 +294,13 @@ pub fn extract_negotiated_capabilities(
             _ => false,
         };
 
+        let session_archive = bool_or_obj(session.and_then(|s| s.get("archive")))
+            || meta
+                .and_then(|m| {
+                    read_lody_meta_feature(m, "ai.lody/session_archive", "sessionArchive")
+                })
+                .is_some();
+
         return NegotiatedAcpCapabilities {
             protocol_version,
             agent_name,
@@ -298,21 +308,17 @@ pub fn extract_negotiated_capabilities(
             auth_methods,
             options_probe: bool_or_obj(session.and_then(|s| s.get("options"))),
             session_fork: bool_or_obj(session.and_then(|s| s.get("fork"))),
-            session_archive: bool_or_obj(session.and_then(|s| s.get("archive"))),
-            session_set_title: bool_or_obj(session.and_then(|s| s.get("setTitle"))),
+            session_archive,
+            session_set_title: bool_or_obj(
+                session.and_then(|s| s.get("setTitle").or_else(|| s.get("title"))),
+            ),
             session_resume: bool_or_obj(session.and_then(|s| s.get("resume"))),
             session_load_legacy: false,
-            mcp_acp_channel: mcp
-                .and_then(|m| m.get("acp"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            mcp_http: mcp
-                .and_then(|m| m.get("http"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            mcp_acp_channel: bool_or_obj(mcp.and_then(|m| m.get("acp"))),
+            mcp_http: bool_or_obj(mcp.and_then(|m| m.get("http"))),
             mcp_stdio: mcp
                 .and_then(|m| m.get("stdio"))
-                .and_then(Value::as_bool)
+                .map(|v| bool_or_obj(Some(v)))
                 .unwrap_or(true),
             acknowledged_steer: parse_acknowledged_steer_v1_or_v2(protocol_version, init_res),
             goal_actions: parse_goal_actions(meta),

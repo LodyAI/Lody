@@ -173,6 +173,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub modes: Vec<AcpModeSummary>,
     pub models: Vec<AcpModelSummary>,
     pub config_options: Vec<AcpConfigOptionSummary>,
+    #[serde(default)]
+    pub observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>>,
     pub available_commands: Vec<AcpCommandSummary>,
     pub session_fork: bool,
     pub acknowledged_steer: bool,

@@ -10,6 +10,7 @@ use lody_ports::{
     ManagedArtifactSource, PortError, PortErrorKind, PortResult,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,7 +26,8 @@ fn normalize_config_options(raw: Option<&Value>) -> Vec<AcpConfigOptionSummary> 
             continue;
         };
         let Some(id) = obj
-            .get("id")
+            .get("configId")
+            .or_else(|| obj.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
@@ -67,11 +69,11 @@ fn normalize_config_options(raw: Option<&Value>) -> Vec<AcpConfigOptionSummary> 
                 let Some(eobj) = entry.as_object() else {
                     continue;
                 };
-                if eobj.contains_key("group")
-                    && let Some(children) = eobj.get("options").and_then(Value::as_array)
-                {
+                if let Some(children) = eobj.get("options").and_then(Value::as_array) {
                     let group_name = eobj
                         .get("name")
+                        .or_else(|| eobj.get("group"))
+                        .or_else(|| eobj.get("groupId"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
                     for child in children {
@@ -363,6 +365,7 @@ pub(crate) fn probe_acp_capabilities(
                 modes: Vec::new(),
                 models: Vec::new(),
                 config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
                 available_commands: Vec::new(),
                 session_fork: negotiated.session_fork,
                 acknowledged_steer: negotiated.acknowledged_steer,
@@ -384,6 +387,7 @@ pub(crate) fn probe_acp_capabilities(
                 modes: Vec::new(),
                 models: Vec::new(),
                 config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
                 available_commands: Vec::new(),
                 session_fork: negotiated.session_fork,
                 acknowledged_steer: negotiated.acknowledged_steer,
@@ -412,6 +416,20 @@ pub(crate) fn probe_acp_capabilities(
         available_commands = advertised_commands;
     }
 
+    let mut observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>> =
+        BTreeMap::new();
+    if let Some(model_opt) = config_options
+        .iter()
+        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
+        && let Some(current_model) = model_opt
+            .current_value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        observed_model_config_options.insert(current_model.to_string(), config_options.clone());
+    }
+
     if read_model_options
         && !use_options_probe
         && let Some(acp_session_id) = session_resp.get("sessionId").and_then(Value::as_str)
@@ -426,21 +444,37 @@ pub(crate) fn probe_acp_capabilities(
             }
             let sw_id = next_id;
             next_id += 1;
+            let sw_params = if negotiated.protocol_version == AcpProtocolVersion::V2 {
+                json!({
+                    "sessionId": acp_session_id,
+                    "configId": model_opt.id,
+                    "type": "id",
+                    "value": choice.value,
+                })
+            } else {
+                json!({
+                    "sessionId": acp_session_id,
+                    "configId": model_opt.id,
+                    "value": choice.value,
+                })
+            };
             let sw_req = json!({
                 "jsonrpc": "2.0",
                 "id": sw_id,
                 "method": "session/set_config_option",
-                "params": {
-                    "sessionId": acp_session_id,
-                    "configId": model_opt.id,
-                    "value": choice.value,
-                },
+                "params": sw_params,
             });
             if write_jsonrpc_line(&mut stdin, &sw_req).is_err() {
                 break;
             }
-            if read_rpc_response_sync(&mut reader, sw_id, |_| {}).is_err() {
-                break;
+            match read_rpc_response_sync(&mut reader, sw_id, |_| {}) {
+                Ok(sw_resp) => {
+                    let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
+                    if !sw_opts.is_empty() {
+                        observed_model_config_options.insert(choice.value.clone(), sw_opts);
+                    }
+                }
+                Err(_) => break,
             }
         }
     }
@@ -471,6 +505,7 @@ pub(crate) fn probe_acp_capabilities(
         modes,
         models,
         config_options,
+        observed_model_config_options,
         available_commands,
         session_fork: negotiated.session_fork,
         acknowledged_steer: negotiated.acknowledged_steer,
