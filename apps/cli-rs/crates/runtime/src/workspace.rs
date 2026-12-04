@@ -1,5 +1,6 @@
 use crate::actor::SessionHandle;
 use crate::automation_runner::ManagedRunRegistry;
+use crate::remote_sync_runner::WorkspaceRemoteSyncState;
 use lody_app::AttachedWorkspaceView;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -36,6 +37,7 @@ pub struct WorkspaceMount {
     pub supervisor_shutdown_rx: watch::Receiver<bool>,
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
+    pub remote_sync_state: Arc<Mutex<WorkspaceRemoteSyncState>>,
     pub supervisor_task: Option<JoinHandle<()>>,
 }
 
@@ -52,6 +54,7 @@ impl WorkspaceMount {
             supervisor_shutdown_rx,
             managed_runs: Arc::new(ManagedRunRegistry::default()),
             active_automation_checks: Arc::new(Mutex::new(HashSet::new())),
+            remote_sync_state: Arc::new(Mutex::new(WorkspaceRemoteSyncState::default())),
             supervisor_task: None,
         }
     }

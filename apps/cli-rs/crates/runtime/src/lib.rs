@@ -4,6 +4,7 @@
 pub mod actor;
 pub mod automation_runner;
 pub mod pr_poller_runner;
+pub mod remote_sync_runner;
 pub mod schedule_runner;
 pub mod workspace;
 
@@ -37,6 +38,9 @@ use lody_ports::{
     validate_schedule_title,
 };
 pub use pr_poller_runner::{PrPollPassSummary, PrPollTargetSpec, poll_github_targets};
+pub use remote_sync_runner::{
+    DEFAULT_CLOUD_REMOTE_ID, WorkspaceRemoteSyncState, tick_workspace_remote_sync,
+};
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -331,6 +335,7 @@ impl DaemonRuntime {
         let mut shutdown_rx = mount.supervisor_shutdown_rx.clone();
         let managed_runs = Arc::clone(&mount.managed_runs);
         let active_checks = Arc::clone(&mount.active_automation_checks);
+        let remote_sync_state = Arc::clone(&mount.remote_sync_state);
         let rt_clone = self.clone();
         let ws_clone = workspace_id.clone();
 
@@ -341,6 +346,12 @@ impl DaemonRuntime {
                     break;
                 }
                 let now_ms = current_epoch_ms_i64();
+                let remote_next =
+                    tick_workspace_remote_sync(&rt_clone, &ws_clone, &remote_sync_state, now_ms)
+                        .await;
+                if *shutdown_rx.borrow_and_update() {
+                    break;
+                }
                 let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
                     .await
                     .ok()
@@ -398,7 +409,10 @@ impl DaemonRuntime {
                 if *shutdown_rx.borrow_and_update() {
                     break;
                 }
-                let combined = [sched_next, auto_next, pr_next].into_iter().flatten().min();
+                let combined = [remote_next, sched_next, auto_next, pr_next]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let after_ms = current_epoch_ms_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
@@ -462,6 +476,11 @@ impl DaemonRuntime {
     }
 
     fn erase_local_workspace_stores(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        ignore_unwired(
+            self.deps
+                .engine
+                .remove_workspace_remote(workspace_id, DEFAULT_CLOUD_REMOTE_ID),
+        )?;
         self.deps.inbox.erase_workspace_inbox(workspace_id)?;
         self.deps.diff_store.erase_workspace_diffs(workspace_id)?;
         ignore_unwired(

@@ -7,10 +7,12 @@ use crate::intent::{
 use lody_ports::{
     EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent, PortError,
     PortErrorKind, PortResult, QueuedDraftItem, SessionId, SessionMetaSnapshot, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
-use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey, RpcResult, V2Error};
+use loro_repo_engine::{
+    ClientRequest, DocRootContainerKind, RemoteConfig, RoomKey, RpcResult, V2Error,
+};
 use loro_repo_types::{WirePatch, WirePath};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -405,5 +407,42 @@ impl EnginePort for RepoEngineClient {
                 content_digest: &digest,
             },
         )
+    }
+
+    fn configure_workspace_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        config: &WorkspaceRemoteSyncConfig,
+    ) -> PortResult<()> {
+        let remote = RemoteConfig {
+            remote_id: config.remote_id.clone(),
+            base_url: config.sync_url.clone(),
+            encrypted: config.encrypted,
+            bucket: None,
+            space: None,
+            snapshot_zstd: true,
+            paused: false,
+            auth_token: Some(config.auth_token.clone()),
+            routes: Vec::new(),
+            shard_urls: None,
+            aad_domain: config.aad_domain.clone(),
+        };
+        self.hub.configure_remote(workspace_id, remote)
+    }
+
+    fn sync_workspace_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+        self.hub.sync_remote(workspace_id, remote_id)
+    }
+
+    fn remove_workspace_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+    ) -> PortResult<()> {
+        self.hub.remove_remote(workspace_id, remote_id)
     }
 }

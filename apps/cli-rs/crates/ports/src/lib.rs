@@ -21,7 +21,8 @@ pub use data_plane::{
     ScheduleDestination, ScheduleEditPatch, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
     ScheduleRetryPolicy, SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus,
-    TurnTerminalOutcome, UnavailableScheduleRepo, validate_schedule_identifier,
+    TurnTerminalOutcome, UnavailableScheduleRepo, WorkspaceRemoteSyncConfig,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, validate_schedule_identifier,
     validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
 };
 pub use error::{PortError, PortErrorKind, PortResult};

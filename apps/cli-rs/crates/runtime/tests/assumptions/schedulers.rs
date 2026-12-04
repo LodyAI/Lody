@@ -1692,3 +1692,305 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offline() {
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, MachineAccessCheck, MachineAccessDecision, ProfileId, StreamsSyncToken,
+        WellKnownDiscoveryDocument, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
+        WorkspaceRemoteSyncOutcome,
+    };
+    use lody_runtime::{WorkspaceRemoteSyncState, tick_workspace_remote_sync};
+    use std::sync::atomic::AtomicBool;
+
+    struct FakeControlPlane {
+        mint_count: AtomicUsize,
+        next_expiry_ms: Mutex<u64>,
+        fail_mint: AtomicBool,
+    }
+
+    impl ControlPlanePort for FakeControlPlane {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            if self.fail_mint.load(Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "backend offline",
+                ));
+            }
+            let seq = self.mint_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let exp = *self.next_expiry_ms.lock().unwrap();
+            Ok(StreamsSyncToken {
+                token: format!("sync_tok_{seq}"),
+                sync_url: "https://streams.example.test".to_string(),
+                expires_at_epoch_ms: exp,
+            })
+        }
+
+        fn verify_session_history_read(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+            _session_id: &SessionId,
+            _request_token: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct FakeBackend {
+        profile: BackendProfile,
+        cp: Arc<FakeControlPlane>,
+    }
+
+    impl BackendPort for FakeBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self.cp.as_ref()
+        }
+    }
+
+    struct RemoteSyncEngine {
+        mode: WorkspaceSecurityMode,
+        configured: Mutex<Vec<WorkspaceRemoteSyncConfig>>,
+        sync_calls: AtomicUsize,
+        fail_next_with_401: AtomicBool,
+    }
+
+    impl EnginePort for RemoteSyncEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn read_workspace_security_mode(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(self.mode.clone())
+        }
+
+        fn read_session_meta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+
+        fn upsert_session_meta(&self, _meta: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn promote_next_queued_draft(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+            Ok(None)
+        }
+
+        fn set_message_queue_paused(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+            _paused: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn install_workspace_epoch_keys(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _keys: &[lody_ports::EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn configure_workspace_remote(
+            &self,
+            _workspace_id: &WorkspaceId,
+            config: &WorkspaceRemoteSyncConfig,
+        ) -> PortResult<()> {
+            self.configured.lock().unwrap().push(config.clone());
+            Ok(())
+        }
+
+        fn sync_workspace_remote(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _remote_id: &str,
+        ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_with_401.swap(false, Ordering::SeqCst) {
+                return Ok(WorkspaceRemoteSyncOutcome {
+                    health: WorkspaceRemoteSyncHealth::AuthRequired,
+                    pending_outbox: 2,
+                    last_error: Some("401 unauthorized".to_string()),
+                });
+            }
+            Ok(WorkspaceRemoteSyncOutcome {
+                health: WorkspaceRemoteSyncHealth::Current,
+                pending_outbox: 0,
+                last_error: None,
+            })
+        }
+    }
+
+    let cp = Arc::new(FakeControlPlane {
+        mint_count: AtomicUsize::new(0),
+        next_expiry_ms: Mutex::new(1_300_000),
+        fail_mint: AtomicBool::new(false),
+    });
+    let backend = Arc::new(FakeBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof_sync".to_string()),
+            server_origin: "https://cloud.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_sync".to_string(),
+                control_api_url: "https://cloud.example.test".to_string(),
+                auth_issuer_url: "https://cloud.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: Some("https://streams.example.test".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: Arc::clone(&cp),
+    });
+    let engine = Arc::new(RemoteSyncEngine {
+        mode: WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "ab".repeat(32),
+        },
+        configured: Mutex::new(Vec::new()),
+        sync_calls: AtomicUsize::new(0),
+        fail_next_with_401: AtomicBool::new(false),
+    });
+
+    let mid = MachineId("m_sync".to_string());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(backend),
+        },
+        Duration::from_millis(100),
+    );
+
+    let local_state = Arc::new(Mutex::new(WorkspaceRemoteSyncState::default()));
+    assert_eq!(
+        tick_workspace_remote_sync(
+            &runtime,
+            &WorkspaceId("local".to_string()),
+            &local_state,
+            1_000_000,
+        )
+        .await,
+        None
+    );
+    assert_eq!(cp.mint_count.load(Ordering::SeqCst), 0);
+
+    let ws_cloud = WorkspaceId("ws_cloud_1".to_string());
+    let sync_state = Arc::new(Mutex::new(WorkspaceRemoteSyncState::default()));
+    let next1 = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_000_000)
+        .await
+        .expect("scheduled next wake");
+    assert_eq!(next1, 1_030_000);
+    assert_eq!(cp.mint_count.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 1);
+    {
+        let cfgs = engine.configured.lock().unwrap();
+        assert_eq!(cfgs.len(), 1);
+        assert!(cfgs[0].encrypted);
+        assert_eq!(
+            cfgs[0].aad_domain.as_deref(),
+            Some(format!("lody-e2ee:{}", "ab".repeat(32)).as_str())
+        );
+        assert_eq!(cfgs[0].auth_token, "sync_tok_1");
+    }
+
+    engine.fail_next_with_401.store(true, Ordering::SeqCst);
+    *cp.next_expiry_ms.lock().unwrap() = 1_500_000;
+    let next2 = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_030_000)
+        .await
+        .expect("recovered after reactive 401 refresh");
+    assert_eq!(next2, 1_060_000);
+    assert_eq!(cp.mint_count.load(Ordering::SeqCst), 2);
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        engine.configured.lock().unwrap().last().unwrap().auth_token,
+        "sync_tok_2"
+    );
+
+    *cp.next_expiry_ms.lock().unwrap() = 1_900_000;
+    let _ = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_445_000)
+        .await
+        .expect("proactive refresh within 60s lead window");
+    assert_eq!(cp.mint_count.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        engine.configured.lock().unwrap().last().unwrap().auth_token,
+        "sync_tok_3"
+    );
+
+    cp.fail_mint.store(true, Ordering::SeqCst);
+    let backoff1 = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_850_000)
+        .await
+        .expect("offline backoff 1");
+    assert_eq!(backoff1, 1_855_000);
+    let backoff2 = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_855_000)
+        .await
+        .expect("offline backoff 2");
+    assert_eq!(backoff2, 1_865_000);
+    assert_eq!(sync_state.lock().unwrap().consecutive_failures, 2);
+
+    runtime.shutdown().await;
+}

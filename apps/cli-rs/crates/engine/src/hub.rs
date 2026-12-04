@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use lody_ports::{
     EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
@@ -13,7 +13,7 @@ use loro_repo_engine::{
     ClientRequest, DocRootContainerKind, EncryptionPolicy, KeyEpoch, RemoteConfig, RoomKey,
     RoomKind, RpcResult, V2ContentProtector, V2Engine, V2Error,
 };
-use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, WireValue};
+use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, WireValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,6 +305,96 @@ impl LoroEngineHub {
             remote,
         })?;
         Ok(())
+    }
+
+    pub fn remove_remote(&self, workspace_id: &WorkspaceId, remote_id: &str) -> PortResult<()> {
+        let _ = self.execute(ClientRequest::RemoveRemote {
+            namespace: workspace_id.0.clone(),
+            remote_id: remote_id.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn sync_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+        let engine = Arc::clone(&self.engine);
+        let req = ClientRequest::SyncNamespace {
+            namespace: workspace_id.0.clone(),
+            remote_id: Some(remote_id.to_string()),
+        };
+        let sync_res = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.block_on(engine.execute_async(req)),
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                rt.block_on(engine.execute_async(req))
+            }
+        };
+        let sync_err = match sync_res {
+            Ok(_) => None,
+            Err(err) => Some(map_v2_err(err)),
+        };
+        if let Ok(outcome) = self.remote_status(workspace_id, remote_id) {
+            if outcome.health == WorkspaceRemoteSyncHealth::AuthRequired {
+                return Ok(outcome);
+            }
+            if let Some(err) = sync_err {
+                return Err(err);
+            }
+            return Ok(outcome);
+        }
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+        Ok(WorkspaceRemoteSyncOutcome {
+            health: WorkspaceRemoteSyncHealth::Current,
+            pending_outbox: 0,
+            last_error: None,
+        })
+    }
+
+    pub fn remote_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+        let res = self.execute(ClientRequest::GetRemoteStatus {
+            namespace: workspace_id.0.clone(),
+            remote_id: Some(remote_id.to_string()),
+        })?;
+        let RpcResult::RemoteStatusSnapshot { statuses } = res else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected rpc result for get_remote_status",
+            ));
+        };
+        let Some(status) = statuses.into_iter().find(|s| s.remote_id == remote_id) else {
+            return Ok(WorkspaceRemoteSyncOutcome {
+                health: WorkspaceRemoteSyncHealth::Idle,
+                pending_outbox: 0,
+                last_error: None,
+            });
+        };
+        let health = match status.health {
+            RemoteHealthState::Idle => WorkspaceRemoteSyncHealth::Idle,
+            RemoteHealthState::CatchingUp => WorkspaceRemoteSyncHealth::CatchingUp,
+            RemoteHealthState::Current => WorkspaceRemoteSyncHealth::Current,
+            RemoteHealthState::Paused => WorkspaceRemoteSyncHealth::Paused,
+            RemoteHealthState::AuthRequired => WorkspaceRemoteSyncHealth::AuthRequired,
+            RemoteHealthState::WriteDenied => WorkspaceRemoteSyncHealth::WriteDenied,
+            RemoteHealthState::ProtectionBlocked => WorkspaceRemoteSyncHealth::ProtectionBlocked,
+            RemoteHealthState::Retrying => WorkspaceRemoteSyncHealth::Retrying,
+        };
+        Ok(WorkspaceRemoteSyncOutcome {
+            health,
+            pending_outbox: status.pending_outbox,
+            last_error: status.last_error,
+        })
     }
 
     pub fn ensure_room(

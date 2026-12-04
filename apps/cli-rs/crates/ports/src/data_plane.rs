@@ -176,6 +176,37 @@ pub struct EpochKeyMaterial {
     pub key_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRemoteSyncConfig {
+    pub remote_id: String,
+    pub sync_url: String,
+    pub auth_token: String,
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aad_domain: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRemoteSyncHealth {
+    Idle,
+    CatchingUp,
+    Current,
+    Paused,
+    AuthRequired,
+    WriteDenied,
+    ProtectionBlocked,
+    Retrying,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRemoteSyncOutcome {
+    pub health: WorkspaceRemoteSyncHealth,
+    pub pending_outbox: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 pub trait EnginePort: Send + Sync {
     fn is_connected(&self) -> bool;
     fn read_workspace_security_mode(
@@ -225,6 +256,30 @@ pub trait EnginePort: Send + Sync {
         Err(PortError::capability_unavailable(
             "e2eeScheduleAuthorization",
         ))
+    }
+    fn configure_workspace_remote(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _config: &WorkspaceRemoteSyncConfig,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn sync_workspace_remote(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _remote_id: &str,
+    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "workspace remote sync unavailable",
+        ))
+    }
+    fn remove_workspace_remote(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _remote_id: &str,
+    ) -> PortResult<()> {
+        Ok(())
     }
 }
 

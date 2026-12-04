@@ -39,7 +39,22 @@ fn load_backend_profile(base_data_dir: &std::path::Path) -> Option<Arc<dyn Backe
     let profile_path = base_data_dir.join("backend-profile.json");
     let raw = std::fs::read_to_string(profile_path).ok()?;
     let profile: lody_ports::BackendProfile = serde_json::from_str(&raw).ok()?;
-    Some(Arc::new(lody_backend::ConnectedBackend::new(profile)))
+    let cred_path = profile
+        .isolated_data_dir(base_data_dir)
+        .join("credentials.json");
+    let bearer_token = std::fs::read_to_string(cred_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|val| {
+            val.get("token")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    Some(Arc::new(
+        lody_backend::ConnectedBackend::new(profile).with_bearer_token(bearer_token),
+    ))
 }
 
 #[cfg(not(feature = "connected"))]

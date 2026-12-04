@@ -362,4 +362,30 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
             .verify_schedule_authorization(&ws, "sched_e2ee", "fp_tampered")
             .unwrap()
     );
+
+    engine
+        .configure_workspace_remote(
+            &ws,
+            &lody_ports::WorkspaceRemoteSyncConfig {
+                remote_id: "lody-cloud".to_string(),
+                sync_url: "https://streams.example.test".to_string(),
+                auth_token: "tok_v1".to_string(),
+                encrypted: true,
+                aad_domain: Some(format!("lody-e2ee:{}", hex_encode_32(&genesis))),
+            },
+        )
+        .unwrap();
+    let status = hub.remote_status(&ws, "lody-cloud").unwrap();
+    assert_eq!(status.health, lody_ports::WorkspaceRemoteSyncHealth::Idle);
+
+    engine.remove_workspace_remote(&ws, "lody-cloud").unwrap();
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
