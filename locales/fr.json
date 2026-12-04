@@ -7015,6 +7015,7 @@
   "sessions.access.opening": "Ouverture de la conversation",
   "sessions.access.readFailed": "Impossible de vérifier si cette conversation est partagée avec vous. Vérifiez votre connexion et réessayez.",
   "sessions.access.readonly": "Lecture seule",
+  "sessions.access.readonlyComposer": "Cette conversation est en lecture seule",
   "sessions.access.readonlyMachine": "Lecture seule · Exécutée sur {{machine}}",
   "sessions.access.reference": "Référencer dans une nouvelle session",
   "e2ee.machineSharing.pendingSession": "Modification en attente : {{action}} l’accès en lecture pour {{name}}",

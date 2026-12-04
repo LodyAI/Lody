@@ -7146,6 +7146,7 @@
   "sessions.access.opening": "正在開啟對話",
   "sessions.access.readFailed": "無法確認此對話是否已與你共享。請檢查網路連線後重試。",
   "sessions.access.readonly": "唯讀",
+  "sessions.access.readonlyComposer": "此對話為唯讀",
   "sessions.access.readonlyMachine": "唯讀 · 執行於 {{machine}}",
   "sessions.access.reference": "在新的工作階段中引用",
   "e2ee.machineSharing.pendingSession": "待處理的變更：為 {{name}} {{action}}讀取權限",
