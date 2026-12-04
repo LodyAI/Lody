@@ -52,7 +52,7 @@ import type {
 } from '@lody/shared';
 import {
   IosSimulatorRemoteResponseSchema,
-  type RpcSecretPublicKey,
+  type AnyRpcSecretPublicKey,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
   type PreviewControlProof,
@@ -433,7 +433,7 @@ type RpcServerDeps = {
     requesterUserId: string;
     operation: RemoteAutomationOperation;
     proof: RemoteAutomationProof;
-    responseKey: RpcSecretPublicKey;
+    responseKey: AnyRpcSecretPublicKey;
   }) => Promise<RemoteAutomationRpcResult>;
   pingMachine?: (args: { requestId: string }) => Promise<MachinePingResponse>;
   restartMachine?: (args: {
@@ -635,10 +635,13 @@ type RpcServerDeps = {
     character?: number;
   }) => Promise<CodeCollabV2LspUnsupported>;
   controlIosSimulator?: (
-    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKey }
+    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: AnyRpcSecretPublicKey }
   ) => Promise<IosSimulatorResponse>;
   controlAndroidEmulator?: (
-    args: AndroidEmulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKey }
+    args: AndroidEmulatorRequest & {
+      proof: PreviewControlProof;
+      responseKey: AnyRpcSecretPublicKey;
+    }
   ) => Promise<AndroidEmulatorResponse>;
   getSessionPreviewStatus?: (args: {
     sessionId: SessionId;
@@ -1314,7 +1317,7 @@ export class LoroStreamsMachineRpcServer {
             }
             if (this.sorbetRecipients.size >= 128 || this.sorbetRecipients.has(params.requestId))
               throw new Error('Sorbet remote request could not be prepared.');
-            const recipient = await createRpcSecretRecipient();
+            const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
             const runtimeNonce = crypto.randomUUID();
             const expiresAt = this.now() + 60_000;
             this.sorbetRecipients.set(params.requestId, {
@@ -1529,7 +1532,10 @@ export class LoroStreamsMachineRpcServer {
             return;
           }
           const isStart = request.params.action === 'start';
-          const recipient = isStart ? await createRpcSecretRecipient() : undefined;
+          const recipient =
+            request.params.action === 'start'
+              ? await createRpcSecretRecipient(request.params.rpcSecretVersion ?? 1)
+              : undefined;
           if (recipient) {
             this.acpAuthorizationCodeRecipients.set(request.params.requestId, recipient);
           }

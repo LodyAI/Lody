@@ -27,6 +27,18 @@ export { verifySignature, verifyContentSignature } from '../internal/foundation/
 export { ed25519WasmActive } from '../internal/foundation/ed25519-wasm';
 /** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
 export { xwingHpkeWasmActive } from '../internal/crypto/xwing-hpke-wasm';
+/** Single-shot X-Wing sealed boxes for arbitrary-length plaintext, WebAssembly only
+ * (no JavaScript fallback); used by `rpc-secret` v2 and session-share delivery v2. */
+export {
+  XWING_SEALED_BOX_SEED_BYTES,
+  XWING_SEALED_BOX_PUBLIC_KEY_BYTES,
+  XWING_SEALED_BOX_OVERHEAD_BYTES,
+  XWingSealedBoxError,
+  xwingSealedBoxAvailable,
+  generateXWingSealedBoxKey,
+  sealXWingSealedBox,
+  openXWingSealedBox,
+} from '../internal/crypto/xwing-sealed-box';
 export {
   signVerified,
   nativeDeviceSigner,

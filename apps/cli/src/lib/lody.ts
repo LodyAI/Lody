@@ -60,7 +60,7 @@ interface LodyOptions {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').RpcSecretPublicKey;
+      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   logger: Logger;

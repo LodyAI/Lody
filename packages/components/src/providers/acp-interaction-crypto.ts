@@ -1,13 +1,14 @@
 import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
-import { RpcSecretEnvelopeSchema, RpcSecretPublicKeySchema } from '@lody/shared';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from '@lody/shared';
 import {
   e2eeAcpInteractionInputContext,
   e2eeAcpInteractionResponseContext,
 } from '@lody/shared/e2ee-rpc';
 
-/** Memory-only response key and target-key input sealing for one interaction. */
+/** Memory-only response key and target-key input sealing for one interaction.
+ * Encrypted workspaces use `rpc-secret` v2 only; v1 keys and envelopes are refused. */
 export async function createAcpInteractionCrypto() {
-  const recipient = await createRpcSecretRecipient();
+  const recipient = await createRpcSecretRecipient(2);
   return {
     responseRecipient: {
       publicKey: recipient.publicKey,
@@ -20,7 +21,7 @@ export async function createAcpInteractionCrypto() {
         envelope: unknown;
       }): Promise<unknown> {
         const plaintext = await recipient.decrypt(
-          RpcSecretEnvelopeSchema.parse(args.envelope),
+          RpcSecretEnvelopeV2Schema.parse(args.envelope),
           e2eeAcpInteractionResponseContext(args)
         );
         return JSON.parse(plaintext) as unknown;
@@ -38,7 +39,7 @@ export async function createAcpInteractionCrypto() {
       const plaintext = JSON.stringify(args.input);
       if (plaintext === undefined) throw new Error('Invalid ACP interaction input');
       return encryptRpcSecret(
-        RpcSecretPublicKeySchema.parse(args.publicKey),
+        RpcSecretPublicKeyV2Schema.parse(args.publicKey),
         plaintext,
         e2eeAcpInteractionInputContext(args)
       );

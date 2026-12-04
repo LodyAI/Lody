@@ -1455,13 +1455,13 @@ it('shares the feature codec with the ordinary read adapter for a Guest, with co
   }
 });
 
-it('protects interaction progress from another workspace member and binds both directions to the signed identity', async () => {
+it('protects interaction progress from another workspace member and binds both directions to the signed identity with rpc-secret v2', async () => {
   const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
   const { e2eeAcpInteractionInputContext, e2eeAcpInteractionResponseContext } =
     await import('@lody/shared/e2ee-rpc');
   const { E2eeAcpInteractionResultSchema } = await import('@lody/shared/local-machine-rpc');
-  const initiator = await createRpcSecretRecipient();
-  const other = await createRpcSecretRecipient();
+  const initiator = await createRpcSecretRecipient(2);
+  const other = await createRpcSecretRecipient(2);
   const identity = {
     workspaceId: 'workspace',
     machineId: 'machine',
@@ -1492,7 +1492,7 @@ it('protects interaction progress from another workspace member and binds both d
   expect(E2eeAcpInteractionResultSchema.safeParse(result).success).toBe(true);
   expect(E2eeAcpInteractionResultSchema.safeParse({ ...result, progress }).success).toBe(false);
   expect(JSON.stringify(result)).not.toContain('SYNTHETIC-CODE');
-  const target = await createRpcSecretRecipient();
+  const target = await createRpcSecretRecipient(2);
   const inputContext = e2eeAcpInteractionInputContext({
     ...identity,
     interactionId: 'interaction',

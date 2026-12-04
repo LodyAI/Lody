@@ -61,10 +61,12 @@ vi.mock('@lody/shared/session-sharing', async (original) => ({
 import {
   prepareSharePackage,
   createShareDeliveryKey,
+  createShareDeliveryXWingKey,
   decryptShareDelivery,
   decodeShareHistoryBytes,
   type PreparedSharePackage,
 } from '@lody/shared/session-sharing';
+import { xwingSealedBoxPort } from '@lody/loro-streams-rpc';
 import { userAtom } from '../src/atoms';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
@@ -102,7 +104,12 @@ describe('static publication client lifecycle', () => {
   let candidates = ['root'];
   let publication: Promise<void> | undefined;
   let confirmation:
-    | { requestId: string; sessionIds: string[]; deliveryPublicKey: string }
+    | {
+        requestId: string;
+        sessionIds: string[];
+        deliveryPublicKey: string;
+        deliveryXWingPublicKey?: string;
+      }
     | undefined;
   function Harness() {
     control = useSessionShareManagement(
@@ -988,6 +995,25 @@ describe('static publication client lifecycle', () => {
       'a'.repeat(64)
     );
     expect(control.result?.url).toBe('https://share.test/s/share#access=v1.' + 'a'.repeat(64));
+  });
+  it('delivers version 2 when the requesting CLI offered an X-Wing key', async () => {
+    const xwing = await createShareDeliveryXWingKey(xwingSealedBoxPort);
+    confirmation = {
+      requestId: 'request',
+      sessionIds: ['root'],
+      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: xwing.xwingPublicKey,
+    };
+    await render();
+    await act(async () => control.onPublish());
+    const delivery = cloud.mutation.mock.calls[0]?.[1].delivery;
+    expect(delivery.version).toBe(2);
+    expect(
+      await decryptShareDelivery(recipient.privateKey, 'request', delivery, {
+        key: xwing,
+        box: xwingSealedBoxPort,
+      })
+    ).toBe('a'.repeat(64));
   });
   it("publishes an independent MCP link without requiring another device's existing secret", async () => {
     cloud.state = entry;

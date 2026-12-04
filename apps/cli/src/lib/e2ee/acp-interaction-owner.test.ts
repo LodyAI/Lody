@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
 import {
+  RpcSecretEnvelopeV2Schema,
+  RpcSecretPublicKeyV2Schema,
+  type RpcSecretEnvelopeV2,
+  type RpcSecretPublicKeyV2,
+} from '@lody/shared';
+import {
   e2eeAcpInteractionInputContext,
   e2eeAcpInteractionResponseContext,
 } from '@lody/shared/e2ee-rpc';
+import {
+  E2eeAcpInteractionParamsSchema,
+  E2eeAcpInteractionResultSchema,
+} from '@lody/shared/local-machine-rpc';
 import { createAcpInteractionOwner as createRawOwner } from './acp-interaction-owner';
 
 // Existing behavior tests exercise an activated interaction.
@@ -37,15 +47,60 @@ const identity = {
   interactionRequestId: id,
 };
 
+// Encrypted workspaces use rpc-secret v2 only, exactly as the CLI composes the owner.
+const createV2Recipient = async () => {
+  const recipient = await createRpcSecretRecipient(2);
+  return {
+    publicKey: RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
+    decrypt: (envelope: RpcSecretEnvelopeV2, context: string) =>
+      recipient.decrypt(envelope, context),
+  };
+};
+const encryptV2 = async (key: RpcSecretPublicKeyV2, plaintext: string, context: string) =>
+  RpcSecretEnvelopeV2Schema.parse(await encryptRpcSecret(key, plaintext, context));
+
 describe('encrypted ACP interaction owner', () => {
+  it('refuses rpc-secret v1 keys and envelopes at the encrypted request and result boundary', async () => {
+    const v1 = await createRpcSecretRecipient();
+    const v2 = await createV2Recipient();
+    const start = { action: 'start', kind: 'probe', configId: 'config' } as const;
+    expect(
+      E2eeAcpInteractionParamsSchema.safeParse({ ...start, responseKey: v1.publicKey }).success
+    ).toBe(false);
+    expect(
+      E2eeAcpInteractionParamsSchema.safeParse({ ...start, responseKey: v2.publicKey }).success
+    ).toBe(true);
+    const submit = { action: 'submit', interactionRequestId: id, interactionId: 'input' } as const;
+    expect(
+      E2eeAcpInteractionParamsSchema.safeParse({
+        ...submit,
+        inputEnvelope: await encryptRpcSecret(v1.publicKey, '{}', 'context'),
+      }).success
+    ).toBe(false);
+    expect(
+      E2eeAcpInteractionParamsSchema.safeParse({
+        ...submit,
+        inputEnvelope: await encryptV2(v2.publicKey, '{}', 'context'),
+      }).success
+    ).toBe(true);
+    expect(
+      E2eeAcpInteractionResultSchema.safeParse({
+        type: 'machine/acp-interaction',
+        interactionRequestId: id,
+        state: 'running',
+        inputPublicKey: v1.publicKey,
+      }).success
+    ).toBe(false);
+  });
+
   it('reserves without work, fences cancellation and refuses old activation after restart', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let starts = 0;
     const options: Parameters<typeof createRawOwner>[0] = {
       workspaceId: 'workspace',
       machineId: 'machine',
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       submit: async () => {},
       start: () => {
         starts++;
@@ -88,7 +143,7 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('encrypts progress and results, binds the device and accepts each input only once', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let finish: (result: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
       finish = resolve;
@@ -98,8 +153,8 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: identity.workspaceId,
       machineId: identity.machineId,
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       start: (args) => {
         progress = args.onProgress;
         return { result: raw, cancel: () => finish({ cancelled: true }) };
@@ -135,7 +190,7 @@ describe('encrypted ACP interaction owner', () => {
     await expect(
       owner.handle({ action: 'poll', interactionRequestId: id }, context(pollId, 'b'.repeat(64)))
     ).rejects.toThrow('e2ee_acp_not_found');
-    const ciphertext = await encryptRpcSecret(
+    const ciphertext = await encryptV2(
       first.inputPublicKey!,
       'synthetic input',
       e2eeAcpInteractionInputContext({ ...identity, interactionId: 'challenge' })
@@ -181,7 +236,7 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('replays ordered progress until acknowledged and drains it before completion', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let finish: (value: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
       finish = resolve;
@@ -190,8 +245,8 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       submit: async () => {},
       start: (args) => {
         progress = args.onProgress;
@@ -252,7 +307,7 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('cancels on progress overflow without discarding queued events', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let finish: (value: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
       finish = resolve;
@@ -262,8 +317,8 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       submit: async () => {},
       start: (args) => {
         progress = args.onProgress;
@@ -315,13 +370,13 @@ describe('encrypted ACP interaction owner', () => {
   it('binds early cancellations to the device and expires bounded tombstones', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
       let starts = 0;
       const owner = createAcpInteractionOwner({
         workspaceId: 'workspace',
         machineId: 'machine',
-        createRecipient: createRpcSecretRecipient,
-        encrypt: encryptRpcSecret,
+        createRecipient: createV2Recipient,
+        encrypt: encryptV2,
         submit: async () => {},
         start: () => {
           starts++;
@@ -367,7 +422,7 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('coalesces download snapshots while keeping delivered events and authentication prompts ordered', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let progress: (value: unknown) => void = () => {};
     let finish: (value: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
@@ -377,8 +432,8 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       submit: async () => {},
       start: (args) => {
         signal = args.signal;
@@ -441,7 +496,7 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('allows fresh ciphertext after definite decrypt failure but fences uncertain submissions', async () => {
-    const initiator = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
     let finish: (value: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
       finish = resolve;
@@ -450,8 +505,8 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
-      createRecipient: createRpcSecretRecipient,
-      encrypt: encryptRpcSecret,
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
       start: () => ({ result: raw, cancel: () => {} }),
       submit: async () => {
         attempts++;
@@ -467,7 +522,7 @@ describe('encrypted ACP interaction owner', () => {
       },
       context()
     );
-    const wrong = await encryptRpcSecret(
+    const wrong = await encryptV2(
       started.inputPublicKey!,
       'x',
       e2eeAcpInteractionInputContext({ ...identity, interactionId: 'other' })
@@ -482,7 +537,7 @@ describe('encrypted ACP interaction owner', () => {
     await expect(owner.handle(request, context('3'.repeat(32)))).rejects.toThrow(
       'e2ee_acp_input_replay'
     );
-    const valid = await encryptRpcSecret(
+    const valid = await encryptV2(
       started.inputPublicKey!,
       'x',
       e2eeAcpInteractionInputContext({ ...identity, interactionId: 'code' })
@@ -490,7 +545,7 @@ describe('encrypted ACP interaction owner', () => {
     await expect(
       owner.handle({ ...request, inputEnvelope: valid }, context('4'.repeat(32)))
     ).rejects.toThrow('uncertain');
-    const another = await encryptRpcSecret(
+    const another = await encryptV2(
       started.inputPublicKey!,
       'x',
       e2eeAcpInteractionInputContext({ ...identity, interactionId: 'code' })
@@ -505,8 +560,8 @@ describe('encrypted ACP interaction owner', () => {
   });
 
   it('fences pending decrypt and cancels immediately on revocation', async () => {
-    const initiator = await createRpcSecretRecipient();
-    const target = await createRpcSecretRecipient();
+    const initiator = await createV2Recipient();
+    const target = await createV2Recipient();
     const authority = new AbortController();
     let release: () => void = () => {};
     let decryptStarted: () => void = () => {};
@@ -525,7 +580,7 @@ describe('encrypted ACP interaction owner', () => {
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
-      encrypt: encryptRpcSecret,
+      encrypt: encryptV2,
       createRecipient: async () => ({
         publicKey: target.publicKey,
         decrypt: async (envelope, aad) => {
@@ -556,7 +611,7 @@ describe('encrypted ACP interaction owner', () => {
         authority: { signal: authority.signal, isCurrent: () => !authority.signal.aborted },
       }
     );
-    const envelope = await encryptRpcSecret(
+    const envelope = await encryptV2(
       start.inputPublicKey!,
       'secret',
       e2eeAcpInteractionInputContext({ ...identity, interactionId: 'input' })
@@ -587,15 +642,15 @@ describe('encrypted ACP interaction owner', () => {
   it('bounds shutdown while cancelling independent raw owners', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
       const releases: Array<() => void> = [];
       const signals: AbortSignal[] = [];
       const owner = createAcpInteractionOwner({
         workspaceId: 'workspace',
         machineId: 'machine',
         closeTimeoutMs: 1000,
-        createRecipient: createRpcSecretRecipient,
-        encrypt: encryptRpcSecret,
+        createRecipient: createV2Recipient,
+        encrypt: encryptV2,
         submit: async () => {},
         start: ({ signal }) => {
           signals.push(signal);
@@ -639,7 +694,7 @@ describe('encrypted ACP interaction owner', () => {
   it('keeps an admitted operation alive after its start envelope expires', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
       let finish: (value: unknown) => void = () => {};
       const raw = new Promise<unknown>((resolve) => {
         finish = resolve;
@@ -648,8 +703,8 @@ describe('encrypted ACP interaction owner', () => {
       const owner = createAcpInteractionOwner({
         workspaceId: 'workspace',
         machineId: 'machine',
-        createRecipient: createRpcSecretRecipient,
-        encrypt: encryptRpcSecret,
+        createRecipient: createV2Recipient,
+        encrypt: encryptV2,
         submit: async () => {},
         start: ({ signal }) => {
           signal.addEventListener('abort', () => {
@@ -684,8 +739,8 @@ describe('encrypted ACP interaction owner', () => {
   it('does not start work when key preparation outlives the envelope', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
-      const recipient = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
+      const recipient = await createV2Recipient();
       let release: (value: typeof recipient) => void = () => {};
       const preparation = new Promise<typeof recipient>((resolve) => {
         release = resolve;
@@ -695,7 +750,7 @@ describe('encrypted ACP interaction owner', () => {
         workspaceId: 'workspace',
         machineId: 'machine',
         createRecipient: () => preparation,
-        encrypt: encryptRpcSecret,
+        encrypt: encryptV2,
         submit: async () => {},
         start: () => {
           started = true;
@@ -724,7 +779,7 @@ describe('encrypted ACP interaction owner', () => {
   it('retains capacity after response encryption fails until raw work settles', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
       let finish: (value: unknown) => void = () => {};
       const raw = new Promise<unknown>((resolve) => {
         finish = resolve;
@@ -734,7 +789,7 @@ describe('encrypted ACP interaction owner', () => {
         machineId: 'machine',
         maxSessions: 1,
         maxLifetimeMs: 1000,
-        createRecipient: createRpcSecretRecipient,
+        createRecipient: createV2Recipient,
         encrypt: async () => {
           throw new Error('encryption failed');
         },
@@ -772,7 +827,7 @@ describe('encrypted ACP interaction owner', () => {
   it('cancels raw work at expiry and fences late completion', async () => {
     vi.useFakeTimers();
     try {
-      const initiator = await createRpcSecretRecipient();
+      const initiator = await createV2Recipient();
       let finish: (result: unknown) => void = () => {};
       let aborted = false;
       const raw = new Promise<unknown>((resolve) => {
@@ -781,8 +836,8 @@ describe('encrypted ACP interaction owner', () => {
       const owner = createAcpInteractionOwner({
         workspaceId: 'workspace',
         machineId: 'machine',
-        createRecipient: createRpcSecretRecipient,
-        encrypt: encryptRpcSecret,
+        createRecipient: createV2Recipient,
+        encrypt: encryptV2,
         maxLifetimeMs: 1000,
         start: ({ signal }) => {
           signal.addEventListener('abort', () => {

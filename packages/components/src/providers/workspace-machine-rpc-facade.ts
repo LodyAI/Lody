@@ -13,7 +13,11 @@ import {
   type AndroidEmulatorCommand,
   type AndroidEmulatorResponse,
 } from '@lody/shared';
-import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
+import {
+  rpcSecretKeyVersion,
+  type FileDownloadRequest,
+  type FileDownloadResponse,
+} from '@lody/shared';
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
@@ -38,7 +42,11 @@ import {
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
 } from '@lody/shared/local-machine-rpc';
-import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
+import {
+  createRpcSecretRecipient,
+  encryptRpcSecret,
+  selectRpcSecretVersion,
+} from '@lody/loro-streams-rpc';
 import type { PreviewControlOperation } from '@lody/shared';
 import { mintPreviewControlProof } from '@/lib/preview-control-api';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
@@ -1378,8 +1386,12 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
     let current = operation;
     const waits: Extract<RemoteAutomationResult, { type: 'list' }>['waits'] = [];
+    // The response is encrypted to this key, so its version follows what the machine accepts.
+    const secretVersion = await selectRpcSecretVersion(
+      await deps.getMachineProtocolCapabilities(machineId)
+    );
     while (true) {
-      const responseRecipient = await createRpcSecretRecipient();
+      const responseRecipient = await createRpcSecretRecipient(secretVersion);
       const intent = {
         workspaceId,
         machineId,
@@ -1709,7 +1721,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient();
+      const responseRecipient = await createRpcSecretRecipient(
+        await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+      );
       const response = await (
         await getMachineRpcClient(machineId)
       ).requestIosSimulatorControl({
@@ -1803,7 +1817,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (result.sessionId !== sessionId) throw new Error('Simulator Session mismatch.');
         return result;
       }
-      const responseRecipient = await createRpcSecretRecipient();
+      const responseRecipient = await createRpcSecretRecipient(
+        await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+      );
       const response = await (
         await getMachineRpcClient(machineId)
       ).requestAndroidEmulatorControl({
@@ -2385,10 +2401,22 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const parsedOperation = SorbetRemoteControlOperationSchema.parse(operation);
     const client = await getMachineRpcClient(machineId);
     const requestId = crypto.randomUUID();
-    const prepared = await client.requestMachineSorbetControl({ action: 'prepare', requestId });
-    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== machineId)
+    const secretVersion = await selectRpcSecretVersion(
+      await deps.getMachineProtocolCapabilities(machineId)
+    );
+    const prepared = await client.requestMachineSorbetControl({
+      action: 'prepare',
+      requestId,
+      ...(secretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
+    });
+    if (
+      !prepared ||
+      prepared.action !== 'prepare' ||
+      prepared.machineId !== machineId ||
+      rpcSecretKeyVersion(prepared.operationPublicKey) !== secretVersion
+    )
       throw new Error('Sorbet remote request could not be prepared.');
-    const responseRecipient = await createRpcSecretRecipient();
+    const responseRecipient = await createRpcSecretRecipient(secretVersion);
     const context = JSON.stringify([
       'machine/sorbet-control',
       workspaceId,

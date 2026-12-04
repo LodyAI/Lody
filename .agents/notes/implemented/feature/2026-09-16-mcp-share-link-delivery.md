@@ -60,6 +60,12 @@ publication is part of this change. Public and hosting changes require coordinat
 Regression tests reject a different workspace writer's direct API request and fence
 legacy pending, confirmed, sealed and published requests, including replay paths.
 
+Delivery version 2 replaces RSA-2048 OAEP with an X-Wing sealed box bound to the same
+request ID and origin (post-quantum proposal, [PR #3782](https://github.com/LodyAI/Lody/pull/3782)).
+While version 1 clients exist, an updated CLI's request carries both keys from creation,
+and a client encrypts version 2 only when the request offers an X-Wing key and it has
+WebAssembly.
+
 Implementation: [PR #762](https://github.com/LodyAI/Lody/pull/762).
 Integration retains the non-virtualized card boundary; explicit upload signals verify
 that scrolling and confirmation updates cannot interrupt automatic publication.

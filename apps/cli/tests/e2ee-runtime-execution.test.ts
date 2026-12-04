@@ -2533,13 +2533,26 @@ describe('machine execution authorization freshness', () => {
           const { createRpcSecretRecipient, encryptRpcSecret } = yield* Effect.promise(
             () => import('@lody/loro-streams-rpc')
           );
-          const recipient = yield* Effect.promise(createRpcSecretRecipient);
+          const { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } = yield* Effect.promise(
+            () => import('@lody/shared')
+          );
+          // Encrypted workspaces use rpc-secret v2 only.
+          const createRecipient = async () => {
+            const created = await createRpcSecretRecipient(2);
+            return {
+              publicKey: RpcSecretPublicKeyV2Schema.parse(created.publicKey),
+              decrypt: (envelope: unknown, context: string) =>
+                created.decrypt(RpcSecretEnvelopeV2Schema.parse(envelope), context),
+            };
+          };
+          const recipient = yield* Effect.promise(createRecipient);
           let taskAborted = false;
           const owner = createAcpInteractionOwner({
             workspaceId: 'workspace',
             machineId: 'machine',
-            createRecipient: createRpcSecretRecipient,
-            encrypt: encryptRpcSecret,
+            createRecipient,
+            encrypt: async (key, plaintext, context) =>
+              RpcSecretEnvelopeV2Schema.parse(await encryptRpcSecret(key, plaintext, context)),
             submit: async () => {},
             start: ({ signal }) => ({
               result: new Promise((resolve) => {
@@ -2862,7 +2875,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
         const { createRpcSecretRecipient } = yield* Effect.promise(
           () => import('@lody/loro-streams-rpc')
         );
-        const recipient = yield* Effect.promise(() => createRpcSecretRecipient());
+        const recipient = yield* Effect.promise(() => createRpcSecretRecipient(2));
         const started = deferred<void>();
         const stopped = deferred<void>();
         let cancelled = false;

@@ -8,7 +8,7 @@ import {
   e2eeAcpInteractionInputContext,
   e2eeAcpInteractionResponseContext,
 } from '@lody/shared/e2ee-rpc';
-import type { RpcSecretEnvelope, RpcSecretPublicKey } from '@lody/shared';
+import type { RpcSecretEnvelopeV2, RpcSecretPublicKeyV2 } from '@lody/shared';
 
 type Params = z.infer<typeof E2eeAcpInteractionParamsSchema>;
 type Start = Extract<Params, { action: 'start' }>;
@@ -20,8 +20,8 @@ type Context = {
   authority?: { isCurrent(): boolean; signal: AbortSignal };
 };
 type Recipient = {
-  publicKey: RpcSecretPublicKey;
-  decrypt(envelope: RpcSecretEnvelope, context: string): Promise<string>;
+  publicKey: RpcSecretPublicKeyV2;
+  decrypt(envelope: RpcSecretEnvelopeV2, context: string): Promise<string>;
 };
 type Work = { result: Promise<unknown>; cancel(): Promise<void> | void };
 
@@ -56,7 +56,11 @@ export function createAcpInteractionOwner(options: {
   workspaceId: string;
   machineId: string;
   createRecipient(): Promise<Recipient>;
-  encrypt(key: RpcSecretPublicKey, plaintext: string, context: string): Promise<RpcSecretEnvelope>;
+  encrypt(
+    key: RpcSecretPublicKeyV2,
+    plaintext: string,
+    context: string
+  ): Promise<RpcSecretEnvelopeV2>;
   start(args: {
     requestId: string;
     configId: Start['configId'];

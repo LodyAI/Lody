@@ -6,8 +6,11 @@ import { z } from 'zod';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   createShareDeliveryKey,
+  createShareDeliveryXWingKey,
   ShareDeliveryPublicKeySchema,
+  ShareDeliveryXWingPublicKeySchema,
   decryptShareDelivery,
+  type XWingSealedBoxPort,
 } from '@lody/shared/session-share-delivery';
 import { createSessionShareUrl } from '@lody/shared/session-share-credentials';
 import type { SessionShareRequestInput } from '@lody/shared/session-sharing';
@@ -21,13 +24,25 @@ const keySchema = z
       .min(2000)
       .max(8192)
       .regex(/^[a-f0-9]+$/),
+    // Version 2 (X-Wing) half, present only in keys created by a CLI with WebAssembly.
+    // Older files keep only RSA, so a request never changes keys after it was sent.
+    xwingPublicKey: ShareDeliveryXWingPublicKeySchema.optional(),
+    xwingSeed: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   })
-  .strict();
+  .strict()
+  .refine((key) => (key.xwingPublicKey === undefined) === (key.xwingSeed === undefined));
+
+const loadSealedBox = async (): Promise<XWingSealedBoxPort> =>
+  (await import('@lody/loro-streams-rpc')).xwingSealedBoxPort;
 
 /** Durable before intent submission, account/session scoped, atomic across MCP processes. */
 export async function loadShareDeliveryKey(
   scope: string,
-  directory = join(getLodyDataDir(), 'share-delivery-keys')
+  directory = join(getLodyDataDir(), 'share-delivery-keys'),
+  box?: XWingSealedBoxPort
 ) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `${createHash('sha256').update(scope).digest('hex')}.json`);
@@ -38,7 +53,15 @@ export async function loadShareDeliveryKey(
   }
   const temporary = `${path}.${randomUUID()}`;
   try {
-    await writeFile(temporary, JSON.stringify(await createShareDeliveryKey()), {
+    const sealedBox = box ?? (await loadSealedBox());
+    const xwing = (await sealedBox.available())
+      ? await createShareDeliveryXWingKey(sealedBox)
+      : undefined;
+    const created = {
+      ...(await createShareDeliveryKey()),
+      ...(xwing ? { xwingPublicKey: xwing.xwingPublicKey, xwingSeed: xwing.xwingSeed } : {}),
+    };
+    await writeFile(temporary, JSON.stringify(created), {
       flag: 'wx',
       mode: 0o600,
       flush: true,
@@ -58,7 +81,8 @@ export async function requestSessionShare(
   port: CloudSessionSharingPort,
   input: Omit<SessionShareRequestInput, 'deliveryPublicKey'>,
   authenticatedUserId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { keyDirectory?: string; box?: XWingSealedBoxPort } = {}
 ) {
   if (input.requesterUserId !== authenticatedUserId) {
     throw new Error(
@@ -72,10 +96,16 @@ export async function requestSessionShare(
       input.requesterUserId,
       input.sourceSessionId,
       input.requestId,
-    ])
+    ]),
+    options.keyDirectory,
+    options.box
   );
   signal?.throwIfAborted();
-  const accepted = await port.request({ ...input, deliveryPublicKey: key.publicKey });
+  const accepted = await port.request({
+    ...input,
+    deliveryPublicKey: key.publicKey,
+    ...(key.xwingPublicKey ? { deliveryXWingPublicKey: key.xwingPublicKey } : {}),
+  });
   // Bounded below common MCP request timeouts. Reusing requestId resumes on a later turn.
   const deadline = Date.now() + 25_000;
   for (;;) {
@@ -97,7 +127,13 @@ export async function requestSessionShare(
       const secret = await decryptShareDelivery(
         key.privateKey,
         outcome.shareRequestId,
-        outcome.delivery
+        outcome.delivery,
+        key.xwingPublicKey && key.xwingSeed
+          ? {
+              key: { xwingPublicKey: key.xwingPublicKey, xwingSeed: key.xwingSeed },
+              box: options.box ?? (await loadSealedBox()),
+            }
+          : undefined
       );
       return {
         ...result,

@@ -147,3 +147,60 @@ describe('WebAssembly X-Wing HPKE', () => {
     }
   });
 });
+
+describe('X-Wing sealed box (rpc-secret v2 and share delivery v2)', () => {
+  const info = new TextEncoder().encode('lody-test-box/v1\0');
+  const aad = new TextEncoder().encode('bound context');
+  const ok = <A>(result: Result.Result<A, Protocol.XWingSealedBoxError>): A => {
+    if (Result.isFailure(result)) throw result.failure;
+    return result.success;
+  };
+  const code = (result: Result.Result<unknown, Protocol.XWingSealedBoxError>) =>
+    Result.isFailure(result) ? result.failure.code : 'ok';
+
+  it('opens with the seed and the exact info and aad, and with an independent HPKE implementation', () => {
+    const key = ok(Protocol.generateXWingSealedBoxKey());
+    expect(key.publicKey.byteLength).toBe(Protocol.XWING_SEALED_BOX_PUBLIC_KEY_BYTES);
+    expect(Buffer.from(key.publicKey)).toEqual(Buffer.from(jsXWingDerivePublicKey(key.seed)!));
+    const plaintext = new TextEncoder().encode('https://viewer.example/secret#'.repeat(300));
+    const sealed = ok(Protocol.sealXWingSealedBox(key.publicKey, info, aad, plaintext));
+    expect(sealed.byteLength).toBe(plaintext.byteLength + Protocol.XWING_SEALED_BOX_OVERHEAD_BYTES);
+    expect(Buffer.from(ok(Protocol.openXWingSealedBox(key.seed, info, aad, sealed)))).toEqual(
+      Buffer.from(plaintext)
+    );
+
+    // The layout is HPKE(enc || wrapped CEK) followed by ChaCha20-Poly1305 under a zero nonce.
+    const cek = jsXWingOpen(
+      key.seed,
+      sealed.subarray(0, 1120),
+      info,
+      aad,
+      sealed.subarray(1120, 1168)
+    )!;
+    expect(cek.byteLength).toBe(32);
+
+    const other = ok(Protocol.generateXWingSealedBoxKey());
+    expect(code(Protocol.openXWingSealedBox(other.seed, info, aad, sealed))).toBe('open-failed');
+    expect(code(Protocol.openXWingSealedBox(key.seed, aad, aad, sealed))).toBe('open-failed');
+    expect(code(Protocol.openXWingSealedBox(key.seed, info, info, sealed))).toBe('open-failed');
+    const tampered = new Uint8Array(sealed);
+    tampered[tampered.length - 1] ^= 1;
+    expect(code(Protocol.openXWingSealedBox(key.seed, info, aad, tampered))).toBe('open-failed');
+    expect(code(Protocol.sealXWingSealedBox(new Uint8Array(1216), info, aad, plaintext))).toBe(
+      'invalid-input'
+    );
+  });
+
+  it('has no JavaScript fallback: without WebAssembly every operation is unavailable', () => {
+    const key = ok(Protocol.generateXWingSealedBoxKey());
+    const sealed = ok(Protocol.sealXWingSealedBox(key.publicKey, info, aad, new Uint8Array(3)));
+    setXWingHpkeWasmEnabled(false);
+    resetXWingHpkeWasmForTests();
+    expect(Protocol.xwingSealedBoxAvailable()).toBe(false);
+    expect(code(Protocol.generateXWingSealedBoxKey())).toBe('unavailable');
+    expect(code(Protocol.sealXWingSealedBox(key.publicKey, info, aad, new Uint8Array(3)))).toBe(
+      'unavailable'
+    );
+    expect(code(Protocol.openXWingSealedBox(key.seed, info, aad, sealed))).toBe('unavailable');
+  });
+});
