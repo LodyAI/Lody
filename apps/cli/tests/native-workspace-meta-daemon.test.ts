@@ -50,6 +50,7 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
+import { LegacyConfirmationUnavailableError } from '@lody/shared/native-legacy-backlog';
 import {
   cliLegacyConfirmedVersions,
   createCliSqliteRepoStore,
@@ -627,7 +628,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
           attachNativeEngine: async () => {
             daemon = await attach(client, dataDir, 'machine-daemon', seeds.daemon);
           },
-          confirmed: cliLegacyConfirmedVersions(nativeStore, bucketId),
+          confirmed: cliLegacyConfirmedVersions(nativeStore, () => bucketId),
         }
       );
       const onNative = await LoroRepo.createWithExternalMetadata<JsonObject>(
@@ -716,7 +717,12 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const bucketId = 'lody-e2ee-test';
     const sessionDoc = getSessionRoomId('confirmed-session' as SessionId);
     const dataDir = nativeRepoDataDir('cloud');
-    const pendingFor = async (ws: string, confirmed: boolean) => {
+    /** `live`: the content bucket the daemon knows at each lookup (none before its first token). */
+    const pendingFor = async (
+      ws: string,
+      confirmed: boolean,
+      live: () => string | undefined = () => bucketId
+    ) => {
       const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
       const open = () => createCliSqliteRepoStore(ws as WorkspaceId, undefined, storeDir);
       const released = await LoroRepo.create<JsonObject>({
@@ -808,7 +814,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
               scheduleRetry: () => () => {},
             });
           },
-          confirmed: cliLegacyConfirmedVersions(store, bucketId),
+          confirmed: cliLegacyConfirmedVersions(store, live),
         }
       );
       const repo = await LoroRepo.createWithExternalMetadata<JsonObject>(
@@ -836,5 +842,28 @@ describe('native Workspace Meta in the CLI daemon', () => {
     // cursors (never synced): all of it is queued.
     expect(await pendingFor('ws-e2ee-confirmed', true)).toBe(0);
     expect(await pendingFor('ws-e2ee-unconfirmed', false)).toBeGreaterThan(0);
+
+    // Opened before the first content token: the bucket the replica's cursors
+    // recorded answers, so the Session is listed and nothing confirmed is re-signed.
+    expect(await pendingFor('ws-e2ee-bucket-later', true, () => undefined)).toBe(0);
+    // Nothing recorded and no token yet: the engine is not attached and the
+    // daemon stays legacy for this start; once the bucket is known it migrates.
+    let attached = false;
+    let known: string | undefined;
+    const ws = 'ws-e2ee-never-synced';
+    const store = await createCliSqliteRepoStore(
+      ws as WorkspaceId,
+      undefined,
+      await fs.mkdtemp(path.join(tempDir, 'deferred-'))
+    );
+    await expect(
+      openNativeWorkspaceMeta(ws, store.storageAdapter, store.dbPath, logger(), {
+        attachNativeEngine: async () => void (attached = true),
+        confirmed: cliLegacyConfirmedVersions(store, () => known),
+      })
+    ).rejects.toThrow(LegacyConfirmationUnavailableError);
+    expect(attached).toBe(false);
+    known = bucketId;
+    expect(await pendingFor(ws, false, () => known)).toBeGreaterThan(0);
   }, 60_000);
 });
