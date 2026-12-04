@@ -20,7 +20,6 @@ import type {
   RepoClient,
   RoomKey,
 } from '@loro-dev/loro-repo-client';
-import { startDetachedProcessLegacy } from './process';
 import { getLodyDataDir } from './installation-profile';
 import { recordNativeEvent } from './native-diagnostics';
 import type { PlatformKind } from '../platform-kind';
@@ -271,6 +270,12 @@ export interface NativeRepoHostLauncher {
   readonly command: string;
   readonly args: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * The engine package's `spawnDetachedHost`, for a process whose own bundle
+   * does not ship the engine (desktop main loads it from the embedded CLI).
+   * Without it, this process imports the engine package itself.
+   */
+  readonly spawn?: (command: string, args: string[], env: Record<string, string>) => number;
 }
 
 const RECONNECT_MAX_DELAY_MS = 2_000;
@@ -293,28 +298,41 @@ async function openTransport(dataDir: string) {
   return connectSocketTransport(endpoint.socket);
 }
 
+const ENGINE_PACKAGE = '@loro-dev/loro-repo-engine';
+
+/** This process's own engine package: the CLI and tests ship it beside this module. */
+async function engineSpawn(): Promise<NonNullable<NativeRepoHostLauncher['spawn']>> {
+  const engine = (await import(
+    /* @vite-ignore */ ENGINE_PACKAGE
+  )) as typeof import('@loro-dev/loro-repo-engine');
+  return (command, args, env) => engine.spawnDetachedHost(command, args, { env });
+}
+
 /**
  * The host outlives whoever launched it, so it must not keep that process's
  * descriptors or handles: a pipe it held would keep the launcher's own parent
- * waiting for end-of-file (a test runner waiting for Electron to close).
- * `startDetachedProcessLegacy` gives it none, on every platform. The host owns
- * its own lifetime (files.lock + idle exit); this process never stops it.
+ * waiting for end-of-file (a test runner waiting for Electron to close). The
+ * engine's `spawnDetachedHost` gives it only stdio on the null device, on every
+ * platform. The host owns its own lifetime (files.lock + idle exit); this
+ * process never stops it.
  */
-function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
+async function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
   const launcher = resolveLauncher();
+  const spawn = launcher.spawn ?? (await engineSpawn());
+  const env = Object.fromEntries(
+    Object.entries(launcher.env ?? process.env).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined
+    )
+  );
   recordNativeEvent('hostLaunch');
-  startDetachedProcessLegacy({
-    command: launcher.command,
-    args: [...launcher.args, dataDir],
-    env: launcher.env ?? process.env,
-  });
+  spawn(launcher.command, [...launcher.args, dataDir], env);
 }
 
 async function connectOrLaunch(dataDir: string, launcher: () => NativeRepoHostLauncher) {
   try {
     return await openTransport(dataDir);
   } catch {
-    launchHost(dataDir, launcher);
+    await launchHost(dataDir, launcher);
     const deadline = Date.now() + TAKEOVER_WAIT_MS;
     for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
       try {
@@ -371,10 +389,10 @@ export function connectNativeRepo(options: {
     const running = await readEngineEndpoint(dataDir).catch(() => undefined);
     if (running && engineIsOlder(running)) {
       recordNativeEvent('hostTakeover');
-      launchHost(dataDir, options.launcher);
+      await launchHost(dataDir, options.launcher);
     }
-    const client = await connectEngine(dataDir, clientOptions).catch(() => {
-      launchHost(dataDir, options.launcher);
+    const client = await connectEngine(dataDir, clientOptions).catch(async () => {
+      await launchHost(dataDir, options.launcher);
       return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
     });
     let lost = false;
