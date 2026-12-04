@@ -144,7 +144,7 @@ export class Lody {
   private supportRegistryAgentTypes: string[];
   private cleanedUp = false;
   private startingEncryptedHost?: PluginRuntime;
-  private encryptedPlugin?: Promise<PluginRuntime>;
+  private encryptedPlugin?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
@@ -679,8 +679,11 @@ export class Lody {
         } finally {
           this.startingEncryptedHost = undefined;
         }
-      })();
-      await this.encryptedPlugin.catch(() => this.logger.warn('Encrypted plugin host unavailable'));
+      })().catch(() => {
+        this.logger.warn('Encrypted plugin host unavailable');
+        return undefined;
+      });
+      await this.encryptedPlugin;
       identity.pluginAuthoritySignal.throwIfAborted();
       if (this.encryptedRevocation || this.cleanedUp) throw Error('Plugin identity closed');
     }
@@ -886,7 +889,7 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
-        await (await this.encryptedPlugin?.catch(() => undefined))?.dispose();
+        await (await this.encryptedPlugin)?.dispose();
       }
     }
   };
