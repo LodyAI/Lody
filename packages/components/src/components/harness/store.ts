@@ -16,7 +16,6 @@ export interface HarnessConfig {
   mainModel: string;
   subModel: string;
   effort: Effort;
-  fallback: boolean;
   autonomy: Autonomy;
   fsScope: FsScope;
   network: Network;
@@ -125,7 +124,6 @@ const DEFAULT_PROFILE: HarnessConfig = {
   mainModel: '',
   subModel: '',
   effort: 'medium',
-  fallback: true,
   autonomy: 'smart',
   fsScope: 'workspace',
   network: 'allowlist',

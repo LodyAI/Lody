@@ -184,10 +184,7 @@ export function Settings({
                 <ProvidersPanel />
               </Section>
             ) : page === 'models' ? (
-              <Section
-                title="Models"
-                hint="Which model plays which role, and what happens when one is unavailable."
-              >
+              <Section title="Models">
                 <ModelsPanel scope={scope} />
               </Section>
             ) : page === 'plugins' ? (
