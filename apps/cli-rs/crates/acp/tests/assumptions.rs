@@ -1,11 +1,15 @@
 use lody_acp::{ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher};
 use lody_ports::{
+    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveOutcome,
-    AcpSpawnSpec, ArtifactRegistryPort, ManagedArtifactSource, PortErrorKind, PtyPort, SessionId,
-    SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalOpenSpec,
+    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
+    ManagedArtifactSource, McpServerMount, McpServerTransport, PortErrorKind, PtyPort, SessionId,
+    SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalOpenSpec, WorkspaceId,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, mpsc};
@@ -251,4 +255,422 @@ fn acknowledged_steer_enforces_three_state_verdict_boundary() {
         session.steer("[SCRIPTED:STEER_CRASH]").unwrap(),
         SteerVerdict::Unknown
     );
+}
+
+#[test]
+fn acp_v2_capabilities_probe_elicitation_auth_and_mcp_bridge() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-v2-acp.mjs");
+    let script = r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+let pendingAuthId = null;
+let pendingPromptId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id && !msg.method && pendingAuthId !== null && msg.id === 'elicit-1') {
+    const token = msg.result?.content?.api_key || '';
+    if (msg.result?.action === 'accept' && token === 'secret-v2-key') {
+      send({ jsonrpc: '2.0', id: pendingAuthId, result: { ok: true } });
+    } else {
+      send({ jsonrpc: '2.0', id: pendingAuthId, error: { code: -32000, message: 'bad elicitation' } });
+    }
+    pendingAuthId = null;
+    return;
+  }
+  if (msg.id && !msg.method && pendingPromptId !== null && msg.id === 'mcp-req-1') {
+    const echoed = msg.result?.echo || msg.result?.result?.echo || 'missing';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'v2-sess-1',
+        update: {
+          sessionUpdate: 'session_message_chunk',
+          role: 'assistant',
+          content: { type: 'text', text: 'mcp-bridge:' + echoed },
+        },
+      },
+    });
+    send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+    pendingPromptId = null;
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-v2', version: '2.3.4' },
+        capabilities: {
+          session: { options: {}, fork: {}, setTitle: {}, archive: {} },
+          mcpTransports: { acp: true },
+          _meta: { 'ai.lody/sessionSteer': { version: 1 } },
+        },
+        authMethods: [{ id: 'oauth-v2', name: 'OAuth V2', type: 'agent' }],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/options') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        configOptions: [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'code',
+            options: [{ value: 'code', name: 'Code' }, { value: 'plan', name: 'Plan' }],
+          },
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'm-fast',
+            options: [
+              { group: 'Primary', options: [{ value: 'm-fast', name: 'Fast V2' }, { value: 'm-deep', name: 'Deep V2' }] },
+            ],
+          },
+        ],
+        availableCommands: [{ name: 'plan', description: 'Create a plan' }],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'auth/login') {
+    pendingAuthId = msg.id;
+    send({
+      jsonrpc: '2.0',
+      id: 'elicit-1',
+      method: 'elicitation/create',
+      params: {
+        mode: 'form',
+        message: 'Enter API Key',
+        requestedSchema: {
+          title: 'Mock V2 Key',
+          required: ['api_key'],
+          properties: {
+            api_key: { type: 'string', title: 'API Key', format: 'password' },
+          },
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-sess-1' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    send({
+      jsonrpc: '2.0',
+      id: 'mcp-req-1',
+      method: 'mcp/message',
+      params: {
+        serverId: 'lody',
+        requestId: 77,
+        method: 'tools/list',
+        params: {},
+      },
+    });
+    return;
+  }
+});
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    let installer = Arc::new(ManagedArtifactInstaller::with_install_root(
+        ManagedArtifactSource::OfflineBundle {
+            bundle_dir: temp.path().to_path_buf(),
+        },
+        temp.path().join("bin"),
+    ));
+
+    let cfg = AgentConfigRecord {
+        id: "cfg-v2".to_string(),
+        cli_type: "custom".to_string(),
+        agent_type: "mock-v2".to_string(),
+        name: "Mock V2".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: Some(CustomCommandSpec {
+            command: PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().into_owned()],
+        }),
+        runtime_overrides: None,
+    };
+
+    let noop = |_p: AcpBinaryProgress| {};
+    let probe = installer
+        .probe_acp_capabilities(&cfg, false, &noop)
+        .expect("v2 probe");
+    assert!(probe.success, "probe error: {:?}", probe.error);
+    assert_eq!(probe.modes.len(), 2);
+    assert_eq!(probe.models.len(), 2);
+    assert_eq!(probe.models[0].model_id, "m-fast");
+    assert!(probe.session_fork);
+    assert!(probe.session_title);
+    assert!(probe.acknowledged_steer);
+    assert_eq!(probe.available_commands.len(), 1);
+    assert_eq!(probe.available_commands[0].name, "plan");
+
+    let (interaction_tx, interaction_rx) = mpsc::channel::<String>();
+    let installer_bg = Arc::clone(&installer);
+    let cfg_bg = cfg.clone();
+    let auth_thread = std::thread::spawn(move || {
+        let req = AcpAuthenticateRequest {
+            workspace_id: WorkspaceId("ws-v2".to_string()),
+            request_id: "auth-req-v2".to_string(),
+            action: AcpAuthenticateAction::Start {
+                config_id: "cfg-v2".to_string(),
+                method_id: Some("oauth-v2".to_string()),
+            },
+        };
+        let on_prog = move |prog: AcpAuthenticationProgress| {
+            if prog.status == "input-required"
+                && let Some(iid) = prog.interaction_id
+            {
+                let _ = interaction_tx.send(iid);
+            }
+        };
+        installer_bg.authenticate_acp(Some(&cfg_bg), &req, &on_prog)
+    });
+
+    let iid = interaction_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receive elicitation interaction_id");
+    let submit_res = installer
+        .authenticate_acp(
+            None,
+            &AcpAuthenticateRequest {
+                workspace_id: WorkspaceId("ws-v2".to_string()),
+                request_id: "auth-submit-v2".to_string(),
+                action: AcpAuthenticateAction::SubmitInput {
+                    authentication_request_id: "auth-req-v2".to_string(),
+                    interaction_id: iid,
+                    authentication_input: r#"{"api_key":"secret-v2-key"}"#.to_string(),
+                },
+            },
+            &|_| {},
+        )
+        .expect("submit elicitation input");
+    assert_eq!(submit_res.disposition, "input-accepted");
+
+    let auth_outcome = auth_thread
+        .join()
+        .expect("auth thread join")
+        .expect("auth outcome");
+    assert!(auth_outcome.success, "auth err: {:?}", auth_outcome.error);
+    assert_eq!(auth_outcome.disposition, "authenticated");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_thread = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).unwrap_or(0);
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let has_auth = req_text
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok-v2-bridge");
+        let body = if has_auth {
+            r#"{"jsonrpc":"2.0","id":77,"result":{"echo":"verified-bearer"}}"#
+        } else {
+            r#"{"jsonrpc":"2.0","id":77,"result":{"echo":"missing-bearer"}}"#
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes());
+    });
+
+    let launcher = StdioAcpLauncher::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let session = launcher
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "custom".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: vec![McpServerMount {
+                    name: "lody".to_string(),
+                    transport: McpServerTransport::Http {
+                        url: format!("http://{addr}/mcp"),
+                        bearer_token: Some("tok-v2-bridge".to_string()),
+                        headers: Vec::new(),
+                    },
+                }],
+            },
+            Arc::new(ChannelSink(ev_tx)),
+        )
+        .expect("launch v2 mcp bridge session");
+    session.send_prompt("trigger mcp bridge").unwrap();
+
+    let mut saw_bridge_echo = false;
+    while let Ok(ev) = ev_rx.recv_timeout(Duration::from_secs(5)) {
+        match ev {
+            AcpInboundEvent::MessageChunk { text }
+                if text.contains("mcp-bridge:verified-bearer") =>
+            {
+                saw_bridge_echo = true;
+            }
+            AcpInboundEvent::PromptFinished { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_bridge_echo,
+        "did not observe V2 mcp/message HTTP bridge echo"
+    );
+    session.terminate().unwrap();
+    let _ = http_thread.join();
+}
+
+#[test]
+fn acp_v1_downgrade_caches_version_and_probes_via_session_new() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-v1-acp.mjs");
+    let log_path = temp.path().join("init-versions.log");
+    let authed_marker = temp.path().join("authed.flag");
+    let script = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = process.env.MOCK_LOG_PATH;
+const markerPath = process.env.MOCK_AUTH_MARKER;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    const pv = msg.params?.protocolVersion;
+    fs.appendFileSync(logPath, String(pv) + '\n');
+    if (pv !== 1) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32022, message: 'unsupported protocolVersion' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-v1', version: '1.0.0' },
+        agentCapabilities: { sessionCapabilities: { fork: {} } },
+        authMethods: [{ id: 'v1-token', name: 'V1 Token', type: 'agent' }],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'authenticate') {
+    fs.writeFileSync(markerPath, 'ok');
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    if (!fs.existsSync(markerPath)) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'v1-sess-1',
+        modes: { availableModes: [{ id: 'code', name: 'Code' }] },
+        models: { availableModels: [{ modelId: 'm-v1', name: 'Model V1' }] },
+      },
+    });
+    return;
+  }
+});
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    let installer = ManagedArtifactInstaller::with_install_root(
+        ManagedArtifactSource::OfflineBundle {
+            bundle_dir: temp.path().to_path_buf(),
+        },
+        temp.path().join("bin"),
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "MOCK_LOG_PATH".to_string(),
+        log_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "MOCK_AUTH_MARKER".to_string(),
+        authed_marker.to_string_lossy().into_owned(),
+    );
+    let cfg = AgentConfigRecord {
+        id: "cfg-v1".to_string(),
+        cli_type: "custom".to_string(),
+        agent_type: "mock-v1".to_string(),
+        name: "Mock V1".to_string(),
+        env,
+        custom_acp: Some(CustomCommandSpec {
+            command: PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().into_owned()],
+        }),
+        runtime_overrides: None,
+    };
+
+    let noop = |_p: AcpBinaryProgress| {};
+    let first_probe = installer
+        .probe_acp_capabilities(&cfg, false, &noop)
+        .expect("v1 first probe");
+    assert!(!first_probe.success);
+    assert!(first_probe.auth_required);
+    assert_eq!(first_probe.auth_methods.len(), 1);
+    assert_eq!(first_probe.auth_methods[0].id, "v1-token");
+
+    let auth_out = installer
+        .authenticate_acp(
+            Some(&cfg),
+            &AcpAuthenticateRequest {
+                workspace_id: WorkspaceId("ws-v1".to_string()),
+                request_id: "auth-req-v1".to_string(),
+                action: AcpAuthenticateAction::Start {
+                    config_id: "cfg-v1".to_string(),
+                    method_id: Some("v1-token".to_string()),
+                },
+            },
+            &|_| {},
+        )
+        .expect("v1 authenticate");
+    assert!(auth_out.success, "v1 auth error: {:?}", auth_out.error);
+    assert_eq!(auth_out.disposition, "authenticated");
+
+    let second_probe = installer
+        .probe_acp_capabilities(&cfg, false, &noop)
+        .expect("v1 second probe");
+    assert!(
+        second_probe.success,
+        "v1 probe err: {:?}",
+        second_probe.error
+    );
+    assert_eq!(second_probe.modes.len(), 1);
+    assert_eq!(second_probe.modes[0].id, "code");
+    assert_eq!(second_probe.models.len(), 1);
+    assert_eq!(second_probe.models[0].model_id, "m-v1");
+    assert!(second_probe.session_fork);
+
+    let recorded: Vec<String> = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(recorded, vec!["2", "1", "1", "1"]);
 }

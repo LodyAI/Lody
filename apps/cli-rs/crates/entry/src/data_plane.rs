@@ -379,10 +379,72 @@ impl DataPlaneHub {
             .unwrap_or_default()
     }
 
+    fn all_subscribers(&self, workspace_id: &str, room: &DataPlaneRoom) -> Vec<PeerSubscription> {
+        let rooms = self.rooms.lock().expect("dp rooms lock");
+        rooms
+            .get(&(workspace_id.to_string(), room.clone()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn broadcast_raw(&self, line: &str) {
         let conns = self.connections.lock().expect("dp conn lock");
         for tx in conns.values() {
             let _ = tx.send(line.to_string());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DataPlaneBroadcaster {
+    hub: Arc<DataPlaneHub>,
+}
+
+impl DataPlaneBroadcaster {
+    pub async fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let subs = self.hub.all_subscribers(workspace_id, &room);
+        if subs.is_empty() {
+            return;
+        }
+        let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+        for sub in subs {
+            let sync_port = Arc::clone(&self.hub.sync_port);
+            let ws_owned = WorkspaceId(workspace_id.to_string());
+            let room_owned = room.clone();
+            let last_ver = sub.last_sent_version.clone();
+            let exp = tokio::task::spawn_blocking(move || {
+                sync_port.export_room_delta(&ws_owned, &room_owned, last_ver.as_deref())
+            })
+            .await;
+            if let Ok(Ok(res)) = exp {
+                self.hub.update_peer_version(
+                    sub.conn_id,
+                    workspace_id,
+                    &sub.peer_id,
+                    &room,
+                    res.server_version.clone(),
+                );
+                if let Some(delta) = res.payload
+                    && let Ok(payloads) = encode_delta_payloads(&self.hub, delta)
+                {
+                    for pl in payloads {
+                        let mut upd = Map::new();
+                        upd.insert("type".to_string(), json!("update"));
+                        upd.insert(
+                            "protocolVersion".to_string(),
+                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                        );
+                        upd.insert("workspaceId".to_string(), json!(workspace_id));
+                        upd.insert("peerId".to_string(), json!(sub.peer_id));
+                        upd.insert("room".to_string(), room_val.clone());
+                        if let Some(sv) = &res.server_version {
+                            upd.insert("serverVersion".to_string(), json!(sv));
+                        }
+                        upd.insert("payload".to_string(), pl);
+                        send_json(&sub.tx, &Value::Object(upd));
+                    }
+                }
+            }
         }
     }
 }
@@ -976,6 +1038,27 @@ pub async fn start_local_loro_data_plane_server_with_machine(
     local_machine: Option<LocalMachineDataPlaneConfig>,
     shutdown: Arc<Notify>,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    let (path, _broadcaster, handle) = start_local_loro_data_plane_server_with_broadcaster(
+        data_dir,
+        namespace,
+        token,
+        sync_port,
+        local_machine,
+        shutdown,
+    )
+    .await?;
+    Ok((path, handle))
+}
+
+#[cfg(unix)]
+pub async fn start_local_loro_data_plane_server_with_broadcaster(
+    data_dir: &Path,
+    namespace: &str,
+    token: String,
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+    local_machine: Option<LocalMachineDataPlaneConfig>,
+    shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
@@ -991,6 +1074,9 @@ pub async fn start_local_loro_data_plane_server_with_machine(
         .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
         .unwrap_or_default();
     let hub = DataPlaneHub::new(sync_port, local_machine);
+    let broadcaster = DataPlaneBroadcaster {
+        hub: Arc::clone(&hub),
+    };
     for ws in &initial_workspaces {
         hub.ensure_workspace_registered(ws).await;
     }
@@ -1110,7 +1196,7 @@ pub async fn start_local_loro_data_plane_server_with_machine(
         let _ = fs::remove_file(&sock_for_cleanup);
     });
 
-    Ok((socket_path, handle))
+    Ok((socket_path, broadcaster, handle))
 }
 
 #[cfg(not(unix))]
@@ -1136,6 +1222,21 @@ pub async fn start_local_loro_data_plane_server_with_machine(
     _local_machine: Option<LocalMachineDataPlaneConfig>,
     _shutdown: Arc<Notify>,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "local Loro data-plane server currently requires Unix domain sockets",
+    ))
+}
+
+#[cfg(not(unix))]
+pub async fn start_local_loro_data_plane_server_with_broadcaster(
+    _data_dir: &Path,
+    _namespace: &str,
+    _token: String,
+    _sync_port: Arc<dyn DataPlaneSyncPort>,
+    _local_machine: Option<LocalMachineDataPlaneConfig>,
+    _shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
     Err(PortError::new(
         PortErrorKind::Unavailable,
         "local Loro data-plane server currently requires Unix domain sockets",

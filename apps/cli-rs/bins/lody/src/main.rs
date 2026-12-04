@@ -189,7 +189,8 @@ fn compose_runtime(
         pty: Arc::new(PortablePtyManager::new()),
         worktree: Arc::new(GitWorktreeManager::new(repos_root)),
         backend,
-    });
+    })
+    .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>);
 
     if let Some(exe) = exe_for_mcp {
         runtime = runtime.with_mcp_stdio_mount_builder(Arc::new(move |sid, ws, mid, cwd| {

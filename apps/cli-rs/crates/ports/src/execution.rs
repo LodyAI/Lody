@@ -66,6 +66,187 @@ pub struct AcpBinaryInstallOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcpProtocolVersion {
+    V1 = 1,
+    V2 = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAuthMethodSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub method_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModeSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModelSummary {
+    pub model_id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConfigOptionChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConfigOptionSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(rename = "type")]
+    pub option_type: String,
+    pub current_value: Value,
+    #[serde(default)]
+    pub options: Vec<AcpConfigOptionChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCommandSummary {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigRecord {
+    pub id: String,
+    pub cli_type: String,
+    pub agent_type: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_acp: Option<CustomCommandSpec>,
+    #[serde(default)]
+    pub runtime_overrides: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCapabilityRefreshRequest {
+    pub workspace_id: WorkspaceId,
+    pub config_id: String,
+    pub force: bool,
+    pub read_model_options: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCapabilityRefreshOutcome {
+    pub config_id: String,
+    pub cli_type: String,
+    pub agent_type: String,
+    pub success: bool,
+    pub modes: Vec<AcpModeSummary>,
+    pub models: Vec<AcpModelSummary>,
+    pub config_options: Vec<AcpConfigOptionSummary>,
+    pub available_commands: Vec<AcpCommandSummary>,
+    pub session_fork: bool,
+    pub acknowledged_steer: bool,
+    pub session_title: bool,
+    pub goal_actions: Vec<String>,
+    pub source_version: String,
+    pub auth_required: bool,
+    pub auth_methods: Vec<AcpAuthMethodSummary>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum AcpAuthenticateAction {
+    Start {
+        config_id: String,
+        method_id: Option<String>,
+    },
+    Cancel {
+        authentication_request_id: String,
+    },
+    SubmitCode {
+        authentication_request_id: String,
+        authorization_code: String,
+    },
+    SubmitInput {
+        authentication_request_id: String,
+        interaction_id: String,
+        authentication_input: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthenticateRequest {
+    pub workspace_id: WorkspaceId,
+    pub request_id: String,
+    pub action: AcpAuthenticateAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAuthenticationProgress {
+    pub request_id: String,
+    pub agent_type: String,
+    pub status: String,
+    pub stream: Option<String>,
+    pub authorization_url: Option<String>,
+    pub user_code: Option<String>,
+    pub accepts_authorization_code: Option<bool>,
+    pub auth_methods: Option<Vec<AcpAuthMethodSummary>>,
+    pub interaction_id: Option<String>,
+    pub message: Option<String>,
+    pub form: Option<Value>,
+    pub expires_in_seconds: Option<u64>,
+    pub runtime_name: Option<String>,
+    pub runtime_phase: Option<String>,
+    pub runtime_percent: Option<u8>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAuthenticateOutcome {
+    pub request_id: String,
+    pub agent_type: String,
+    pub success: bool,
+    pub disposition: String,
+    pub capabilities_refreshed: Option<bool>,
+    pub auth_required: Option<bool>,
+    pub auth_methods: Option<Vec<AcpAuthMethodSummary>>,
+    pub error: Option<String>,
+}
+
 pub trait ArtifactRegistryPort: Send + Sync {
     fn source(&self) -> &ManagedArtifactSource;
     fn ensure_installed(&self, artifact_id: &str, version: &str) -> PortResult<InstalledArtifact>;
@@ -97,6 +278,24 @@ pub trait ArtifactRegistryPort: Send + Sync {
             version: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
+    }
+
+    fn probe_acp_capabilities(
+        &self,
+        _config: &AgentConfigRecord,
+        _read_model_options: bool,
+        _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        Err(PortError::capability_unavailable("acpCapabilityProbe"))
+    }
+
+    fn authenticate_acp(
+        &self,
+        _config: Option<&AgentConfigRecord>,
+        _request: &AcpAuthenticateRequest,
+        _on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        Err(PortError::capability_unavailable("acpAuthentication"))
     }
 }
 

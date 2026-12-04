@@ -614,4 +614,33 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<Option<String>> {
         Ok(None)
     }
+
+    fn read_agent_config(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
+    fn write_acp_capabilities(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _config_id: &str,
+        _entry: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn write_acp_auth_methods(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _config_id: &str,
+        _auth_methods: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }

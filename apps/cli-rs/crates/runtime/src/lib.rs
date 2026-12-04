@@ -28,10 +28,13 @@ use lody_kernel::{
     next_supervisor_wake_deadline_ms,
 };
 use lody_ports::{
-    AcpLauncherPort, AdmittedTurnInput, ArtifactRegistryPort, AutomationProgramContext,
-    AutomationSandboxPort, AutomationStorePort, AutomationWaitRecord, AutomationWorkspaceScope,
-    BackendPort, DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, InboxCategory,
-    InboxStorePort, MachineIdentityPort, McpServerMount, PrPollerStorePort, PreviewCandidateRecord,
+    AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
+    AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
+    ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
+    AutomationWaitRecord, AutomationWorkspaceScope, BackendPort, DataPlaneSyncPort, DiffStorePort,
+    EnginePort, GithubPollerClientPort, HistoryPort, InboxCategory, InboxStorePort,
+    MachineIdentityPort, McpServerMount, PrPollerStorePort, PreviewCandidateRecord,
     ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
     SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
@@ -87,6 +90,7 @@ pub struct DaemonDependencies {
 #[derive(Clone)]
 pub struct DaemonRuntime {
     deps: Arc<DaemonDependencies>,
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
@@ -136,6 +140,7 @@ impl DaemonRuntime {
         });
         Self {
             deps: Arc::new(deps),
+            data_plane: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
@@ -144,6 +149,11 @@ impl DaemonRuntime {
             settling_timeout,
             owned_tokio,
         }
+    }
+
+    pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
+        self.data_plane = Some(data_plane);
+        self
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
@@ -2446,6 +2456,229 @@ impl DaemonRuntime {
     }
 }
 
+const ACP_CAPABILITY_CACHE_VERSION: u64 = 14;
+
+fn normalize_cli_and_agent_type(
+    raw_cli: Option<&str>,
+    raw_agent: Option<&str>,
+) -> (String, String) {
+    let cli = raw_cli.map(str::trim).unwrap_or("");
+    let agent = raw_agent.map(str::trim).unwrap_or("");
+    if matches!(cli, "builtin" | "registry" | "custom") && !agent.is_empty() {
+        return (cli.to_string(), agent.to_string());
+    }
+    if cli.is_empty() && matches!(agent, "claude" | "codex") {
+        return ("builtin".to_string(), agent.to_string());
+    }
+    if matches!(cli, "claude" | "codex") {
+        let resolved_agent = if agent.is_empty() { cli } else { agent };
+        return ("builtin".to_string(), resolved_agent.to_string());
+    }
+    let resolved_cli = if matches!(cli, "builtin" | "registry" | "custom") {
+        cli.to_string()
+    } else {
+        "builtin".to_string()
+    };
+    let resolved_agent = if !agent.is_empty() {
+        agent.to_string()
+    } else if !cli.is_empty() {
+        cli.to_string()
+    } else {
+        "custom".to_string()
+    };
+    (resolved_cli, resolved_agent)
+}
+
+fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
+    let (cli_type, agent_type) = normalize_cli_and_agent_type(
+        raw.get("cliType").and_then(Value::as_str),
+        raw.get("agentType").and_then(Value::as_str),
+    );
+    let id = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(config_id)
+        .to_string();
+    let name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(agent_type.as_str())
+        .to_string();
+    let mut env = BTreeMap::new();
+    if let Some(obj) = raw.get("env").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                env.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    let custom_acp = raw.get("customAcp").and_then(|c| {
+        let cmd = c
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let args = c
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(CustomCommandSpec {
+            command: PathBuf::from(cmd),
+            args,
+        })
+    });
+    let runtime_overrides = raw.get("runtimeOverrides").cloned();
+    AgentConfigRecord {
+        id,
+        cli_type,
+        agent_type,
+        name,
+        env,
+        custom_acp,
+        runtime_overrides,
+    }
+}
+
+fn normalize_auth_methods_json(methods: &[lody_ports::AcpAuthMethodSummary]) -> Vec<Value> {
+    methods
+        .iter()
+        .map(|m| {
+            let mut obj = serde_json::Map::new();
+            let method_type = match m.method_type.as_deref() {
+                Some("env_var") => "env_var",
+                Some("terminal") => "terminal",
+                _ => "agent",
+            };
+            obj.insert("type".to_string(), json!(method_type));
+            if !m.id.trim().is_empty() {
+                obj.insert("id".to_string(), json!(m.id));
+            }
+            if !m.name.trim().is_empty() {
+                obj.insert("name".to_string(), json!(m.name));
+            }
+            if let Some(desc) = &m.description
+                && !desc.trim().is_empty()
+            {
+                obj.insert("description".to_string(), json!(desc));
+            }
+            if let Some(args) = &m.args {
+                obj.insert("args".to_string(), json!(args));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn build_acp_capability_cache_entry(outcome: &AcpCapabilityRefreshOutcome) -> Value {
+    let mut entry = serde_json::Map::new();
+    entry.insert("cliType".to_string(), json!(outcome.cli_type));
+    entry.insert("agentType".to_string(), json!(outcome.agent_type));
+    entry.insert(
+        "cacheVersion".to_string(),
+        json!(ACP_CAPABILITY_CACHE_VERSION),
+    );
+    entry.insert("provenance".to_string(), json!("runtime"));
+    if !outcome.source_version.trim().is_empty() {
+        entry.insert("sourceVersion".to_string(), json!(outcome.source_version));
+    }
+    entry.insert("modes".to_string(), json!(outcome.modes));
+    entry.insert("models".to_string(), json!(outcome.models));
+    if !outcome.config_options.is_empty() {
+        entry.insert("configOptions".to_string(), json!(outcome.config_options));
+    }
+    entry.insert(
+        "availableCommands".to_string(),
+        json!(outcome.available_commands),
+    );
+    if !outcome.auth_methods.is_empty() {
+        entry.insert(
+            "authMethods".to_string(),
+            Value::Array(normalize_auth_methods_json(&outcome.auth_methods)),
+        );
+    }
+    if outcome.session_fork {
+        entry.insert("sessionFork".to_string(), json!(true));
+    }
+    if outcome.session_title {
+        entry.insert("sessionTitle".to_string(), json!(true));
+    }
+    if outcome.acknowledged_steer {
+        entry.insert("acknowledgedSteer".to_string(), json!(true));
+    }
+    if !outcome.goal_actions.is_empty() {
+        entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
+    }
+    entry.insert("fetchedAt".to_string(), json!(current_epoch_ms_u64()));
+    Value::Object(entry)
+}
+
+impl DaemonRuntime {
+    fn resolve_agent_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<AgentConfigRecord> {
+        let dp = self.data_plane.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })?;
+        let raw = dp
+            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("agent config '{config_id}' not found on machine"),
+                )
+            })?;
+        Ok(parse_agent_config_record(config_id, &raw))
+    }
+
+    fn run_acp_capability_refresh(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
+        let outcome = self.deps.artifacts.probe_acp_capabilities(
+            &cfg,
+            request.read_model_options,
+            on_progress,
+        )?;
+        if let Some(dp) = &self.data_plane {
+            if outcome.success {
+                let entry = build_acp_capability_cache_entry(&outcome);
+                let _ = dp.write_acp_capabilities(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                    &entry,
+                );
+            } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
+                let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+                let _ = dp.write_acp_auth_methods(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                    &methods,
+                );
+            }
+        }
+        Ok(outcome)
+    }
+}
+
 impl ApplicationService for DaemonRuntime {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2519,5 +2752,63 @@ impl ApplicationService for DaemonRuntime {
         self.deps
             .artifacts
             .acp_binary_install(agent_type, on_progress)
+    }
+
+    fn refresh_acp_capabilities(
+        &self,
+        caller: &VerifiedPrincipal,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot refresh host ACP capabilities",
+            ));
+        }
+        self.run_acp_capability_refresh(request, on_progress)
+    }
+
+    fn authenticate_acp(
+        &self,
+        caller: &VerifiedPrincipal,
+        request: &AcpAuthenticateRequest,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot authenticate host ACP providers",
+            ));
+        }
+        let cfg = match &request.action {
+            AcpAuthenticateAction::Start { config_id, .. } => {
+                Some(self.resolve_agent_config(&request.workspace_id, config_id)?)
+            }
+            AcpAuthenticateAction::Cancel { .. }
+            | AcpAuthenticateAction::SubmitCode { .. }
+            | AcpAuthenticateAction::SubmitInput { .. } => None,
+        };
+        let mut outcome =
+            self.deps
+                .artifacts
+                .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+        if outcome.disposition == "authenticated"
+            && let AcpAuthenticateAction::Start { config_id, .. } = &request.action
+        {
+            let refresh_req = AcpCapabilityRefreshRequest {
+                workspace_id: request.workspace_id.clone(),
+                config_id: config_id.clone(),
+                force: true,
+                read_model_options: false,
+            };
+            let noop = |_prog: AcpBinaryProgress| {};
+            let refreshed = self
+                .run_acp_capability_refresh(&refresh_req, &noop)
+                .map(|r| r.success)
+                .unwrap_or(false);
+            outcome.capabilities_refreshed = Some(refreshed);
+        }
+        Ok(outcome)
     }
 }

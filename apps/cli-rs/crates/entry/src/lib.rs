@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod acp_ipc;
 pub mod data_plane;
 pub mod ipc;
 pub mod mcp_http;
@@ -8,9 +9,11 @@ pub mod terminal;
 
 use clap::{Parser, Subcommand};
 pub use data_plane::{
-    LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES, LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-    LocalMachineDataPlaneConfig, resolve_data_plane_socket_path,
-    start_local_loro_data_plane_server, start_local_loro_data_plane_server_with_machine,
+    DataPlaneBroadcaster, LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
+    LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION, LocalMachineDataPlaneConfig,
+    resolve_data_plane_socket_path, start_local_loro_data_plane_server,
+    start_local_loro_data_plane_server_with_broadcaster,
+    start_local_loro_data_plane_server_with_machine,
 };
 pub use ipc::{
     DaemonRunMetadata, format_history_json, probe_live_daemon, query_live_daemon_machine_id,

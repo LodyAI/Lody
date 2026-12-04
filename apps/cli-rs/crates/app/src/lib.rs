@@ -1,24 +1,28 @@
 #![forbid(unsafe_code)]
 
 pub use lody_ports::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AnchorSyncStatus,
-    AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
-    AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
-    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, CustomCommandSpec, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope,
-    DiffFileEntry, DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult,
-    HistoryBlock, HistoryTurnRecord, InboxCategory, LocalMachineRegistration,
-    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, MAX_SCHEDULE_PROMPT_BYTES,
-    MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, PendingInboxInputSummary, PermissionDecision, PlatformCapability,
-    PortError, PortErrorKind, PortResult, PreparedProjectAdd, PreviewCandidateRecord, ProfileId,
-    ProjectFileReadResult, ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing,
-    ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord,
-    SessionId, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION,
-    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent,
-    TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode,
+    AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
+    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
+    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary,
+    AcpProtocolVersion, AgentConfigRecord, AnchorSyncStatus, AutomationActivityCursor,
+    AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
+    BackendProfile, BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
+    BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
+    CustomCommandSpec, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
+    EntitlementStatus, FileSearchResult, HistoryBlock, HistoryTurnRecord, InboxCategory,
+    LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
+    McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
+    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
+    ProjectSkillGroupEntry, ProjectSkillsListing, ScannedFileEntry, ScannedFileIndex,
+    ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionId, SessionMetaSnapshot,
+    SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
+    TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
+    TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -805,5 +809,21 @@ pub trait ApplicationService: Send + Sync {
             version: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
+    }
+    fn refresh_acp_capabilities(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _request: &AcpCapabilityRefreshRequest,
+        _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        Err(PortError::capability_unavailable("acpCapabilityProbe"))
+    }
+    fn authenticate_acp(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _request: &AcpAuthenticateRequest,
+        _on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        Err(PortError::capability_unavailable("acpAuthentication"))
     }
 }

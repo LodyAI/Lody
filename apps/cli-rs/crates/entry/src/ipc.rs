@@ -1,3 +1,8 @@
+use crate::acp_ipc::{
+    format_acp_authenticate_response, format_acp_authentication_progress,
+    format_acp_binary_install_response, format_acp_binary_progress_response,
+    format_acp_binary_status_response, format_acp_capabilities_refresh_response,
+};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -6,14 +11,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_core::Stream;
 use lody_app::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AppCommand, AppQuery, AppResponse,
-    ApplicationService, BranchListQuery, BrowseDirectoryQuery, CustomCommandSpec, HistoryBlock,
+    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
+    AcpCapabilityRefreshRequest, AppCommand, AppQuery, AppResponse, ApplicationService,
+    BranchListQuery, BrowseDirectoryQuery, CustomCommandSpec, DataPlaneRoom, HistoryBlock,
     HistoryTurnRecord, LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError,
     PortErrorKind, PortResult, SessionId, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
     WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -105,6 +111,7 @@ fn current_epoch_ms() -> u64 {
 struct ServerState {
     service: Arc<dyn ApplicationService>,
     mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
+    data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     machine_id: String,
     home_dir: String,
     version: String,
@@ -226,100 +233,6 @@ impl Stream for NdjsonChannelStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx)
     }
-}
-
-fn format_acp_binary_status_response(machine_id: &str, st: &AcpBinaryStatus) -> Value {
-    let mut obj = Map::new();
-    obj.insert(
-        "type".to_string(),
-        json!("machine/acp-binary-status_response"),
-    );
-    obj.insert("machineId".to_string(), json!(machine_id));
-    obj.insert("agentType".to_string(), json!(st.agent_type));
-    obj.insert("success".to_string(), json!(st.error.is_none()));
-    obj.insert("status".to_string(), json!(st.status));
-    if let Some(v) = &st.command {
-        obj.insert("command".to_string(), json!(v));
-    }
-    if let Some(v) = &st.install_path {
-        obj.insert("installPath".to_string(), json!(v));
-    }
-    if let Some(v) = &st.platform_arch {
-        obj.insert("platformArch".to_string(), json!(v));
-    }
-    if let Some(v) = &st.version {
-        obj.insert("version".to_string(), json!(v));
-    }
-    if let Some(v) = &st.current {
-        obj.insert("current".to_string(), json!(v));
-    }
-    if let Some(v) = &st.required {
-        obj.insert("required".to_string(), json!(v));
-    }
-    if let Some(v) = &st.error {
-        obj.insert("error".to_string(), json!(v));
-    }
-    Value::Object(obj)
-}
-
-fn format_acp_binary_progress_response(machine_id: &str, prog: &AcpBinaryProgress) -> Value {
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), json!("machine/acp-binary-progress"));
-    obj.insert("machineId".to_string(), json!(machine_id));
-    obj.insert("agentType".to_string(), json!(prog.agent_type));
-    obj.insert("status".to_string(), json!(prog.status));
-    if let Some(v) = prog.downloaded_bytes {
-        obj.insert("downloadedBytes".to_string(), json!(v));
-    }
-    if let Some(v) = prog.total_bytes {
-        obj.insert("totalBytes".to_string(), json!(v));
-    }
-    if let Some(v) = prog.percent {
-        obj.insert("percent".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.platform_arch {
-        obj.insert("platformArch".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.version {
-        obj.insert("version".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.current {
-        obj.insert("current".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.required {
-        obj.insert("required".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.command {
-        obj.insert("command".to_string(), json!(v));
-    }
-    if let Some(v) = &prog.error {
-        obj.insert("error".to_string(), json!(v));
-    }
-    Value::Object(obj)
-}
-
-fn format_acp_binary_install_response(machine_id: &str, out: &AcpBinaryInstallOutcome) -> Value {
-    let mut obj = Map::new();
-    obj.insert(
-        "type".to_string(),
-        json!("machine/acp-binary-install_response"),
-    );
-    obj.insert("machineId".to_string(), json!(machine_id));
-    obj.insert("agentType".to_string(), json!(out.agent_type));
-    obj.insert("success".to_string(), json!(out.success));
-    if let Some(v) = &out.command {
-        obj.insert("command".to_string(), json!(v));
-    }
-    if let Some(v) = &out.install_path {
-        obj.insert("installPath".to_string(), json!(v));
-    }
-    if let Some(v) = &out.version {
-        obj.insert("version".to_string(), json!(v));
-    }
-    if let Some(v) = &out.error {
-        obj.insert("error".to_string(), json!(v));
-    }
-    Value::Object(obj)
 }
 
 fn send_ndjson_response_frame(tx: &mpsc::UnboundedSender<Result<String, io::Error>>, resp: &Value) {
@@ -1824,6 +1737,347 @@ async fn handle_session_control(
                 }
             }
         }
+        "machine/acp-capabilities-refresh" => {
+            let config_id = payload
+                .get("configId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if config_id.is_empty() {
+                return session_control_err(&headers, "missing configId");
+            }
+            let force = payload
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let read_model_options = payload
+                .get("readModelOptions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ws_str = workspace_id.0.clone();
+            let machine_id = st.machine_id.clone();
+            let dp_broadcaster = st.data_plane.clone();
+            let req = AcpCapabilityRefreshRequest {
+                workspace_id,
+                config_id: config_id.clone(),
+                force,
+                read_model_options,
+            };
+            if wants_ndjson(&headers) {
+                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                tokio::spawn(async move {
+                    let tx_progress = tx.clone();
+                    let mid_progress = machine_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let progress_cb = move |prog: AcpBinaryProgress| {
+                            let val = format_acp_binary_progress_response(&mid_progress, &prog);
+                            send_ndjson_response_frame(&tx_progress, &val);
+                        };
+                        service.refresh_acp_capabilities(&caller, &req, &progress_cb)
+                    })
+                    .await;
+                    let final_val = match res {
+                        Ok(Ok(outcome)) => {
+                            if let Some(dp) = dp_broadcaster {
+                                let room = DataPlaneRoom::FlockDoc {
+                                    flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                                };
+                                dp.notify_room_updated(&ws_str, room).await;
+                            }
+                            format_acp_capabilities_refresh_response(&machine_id, &outcome)
+                        }
+                        Ok(Err(err)) => json!({
+                            "type": "machine/acp-capabilities-refresh_response",
+                            "machineId": machine_id,
+                            "configId": config_id,
+                            "cliType": "builtin",
+                            "agentType": "custom",
+                            "success": false,
+                            "error": err.to_string(),
+                        }),
+                        Err(err) => json!({
+                            "type": "machine/acp-capabilities-refresh_response",
+                            "machineId": machine_id,
+                            "configId": config_id,
+                            "cliType": "builtin",
+                            "agentType": "custom",
+                            "success": false,
+                            "error": err.to_string(),
+                        }),
+                    };
+                    send_ndjson_response_frame(&tx, &final_val);
+                    let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                });
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/x-ndjson"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Body::from_stream(NdjsonChannelStream { rx }),
+                )
+                    .into_response()
+            } else {
+                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected_cb = Arc::clone(&collected);
+                let mid_cb = machine_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let progress_cb = move |prog: AcpBinaryProgress| {
+                        let val = format_acp_binary_progress_response(&mid_cb, &prog);
+                        collected_cb.lock().expect("progress lock").push(val);
+                    };
+                    service.refresh_acp_capabilities(&caller, &req, &progress_cb)
+                })
+                .await;
+                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if let Some(dp) = dp_broadcaster {
+                            let room = DataPlaneRoom::FlockDoc {
+                                flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                            };
+                            dp.notify_room_updated(&ws_str, room).await;
+                        }
+                        responses.push(format_acp_capabilities_refresh_response(
+                            &machine_id,
+                            &outcome,
+                        ));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Ok(Err(err)) => {
+                        responses.push(json!({
+                            "type": "machine/acp-capabilities-refresh_response",
+                            "machineId": machine_id,
+                            "configId": config_id,
+                            "cliType": "builtin",
+                            "agentType": "custom",
+                            "success": false,
+                            "error": err.to_string(),
+                        }));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Err(e) => session_control_err(&headers, &e.to_string()),
+                }
+            }
+        }
+        "machine/acp-authenticate" => {
+            let request_id = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let action_str = payload.get("action").and_then(Value::as_str).unwrap_or("");
+            if request_id.is_empty() {
+                return session_control_err(&headers, "missing requestId");
+            }
+            let action = match action_str {
+                "start" => {
+                    let config_id = payload
+                        .get("configId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if config_id.is_empty() {
+                        return session_control_err(&headers, "missing configId");
+                    }
+                    let method_id = payload
+                        .get("methodId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    AcpAuthenticateAction::Start {
+                        config_id,
+                        method_id,
+                    }
+                }
+                "cancel" => {
+                    let authentication_request_id = payload
+                        .get("authenticationRequestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if authentication_request_id.is_empty() {
+                        return session_control_err(&headers, "missing authenticationRequestId");
+                    }
+                    AcpAuthenticateAction::Cancel {
+                        authentication_request_id,
+                    }
+                }
+                "submit-code" => {
+                    let authentication_request_id = payload
+                        .get("authenticationRequestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let authorization_code = payload
+                        .get("authorizationCode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if authentication_request_id.is_empty() || authorization_code.is_empty() {
+                        return session_control_err(
+                            &headers,
+                            "missing authenticationRequestId or authorizationCode",
+                        );
+                    }
+                    AcpAuthenticateAction::SubmitCode {
+                        authentication_request_id,
+                        authorization_code,
+                    }
+                }
+                "submit-input" => {
+                    let authentication_request_id = payload
+                        .get("authenticationRequestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let interaction_id = payload
+                        .get("interactionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let authentication_input = payload
+                        .get("authenticationInput")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if authentication_request_id.is_empty()
+                        || interaction_id.is_empty()
+                        || authentication_input.is_empty()
+                    {
+                        return session_control_err(
+                            &headers,
+                            "missing authenticationRequestId, interactionId, or authenticationInput",
+                        );
+                    }
+                    AcpAuthenticateAction::SubmitInput {
+                        authentication_request_id,
+                        interaction_id,
+                        authentication_input,
+                    }
+                }
+                other => {
+                    return session_control_err(
+                        &headers,
+                        &format!("unsupported acp-authenticate action '{other}'"),
+                    );
+                }
+            };
+            let ws_str = workspace_id.0.clone();
+            let machine_id = st.machine_id.clone();
+            let dp_broadcaster = st.data_plane.clone();
+            let req = AcpAuthenticateRequest {
+                workspace_id,
+                request_id: request_id.clone(),
+                action,
+            };
+            if wants_ndjson(&headers) {
+                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                tokio::spawn(async move {
+                    let tx_progress = tx.clone();
+                    let mid_progress = machine_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let progress_cb = move |prog: AcpAuthenticationProgress| {
+                            let val = format_acp_authentication_progress(&mid_progress, &prog);
+                            send_ndjson_response_frame(&tx_progress, &val);
+                        };
+                        service.authenticate_acp(&caller, &req, &progress_cb)
+                    })
+                    .await;
+                    let final_val = match res {
+                        Ok(Ok(outcome)) => {
+                            if outcome.capabilities_refreshed == Some(true)
+                                && let Some(dp) = dp_broadcaster
+                            {
+                                let room = DataPlaneRoom::FlockDoc {
+                                    flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                                };
+                                dp.notify_room_updated(&ws_str, room).await;
+                            }
+                            format_acp_authenticate_response(&machine_id, &outcome)
+                        }
+                        Ok(Err(err)) => json!({
+                            "type": "machine/acp-authenticate_response",
+                            "machineId": machine_id,
+                            "requestId": request_id,
+                            "agentType": "custom",
+                            "success": false,
+                            "disposition": "error",
+                            "error": err.to_string(),
+                        }),
+                        Err(err) => json!({
+                            "type": "machine/acp-authenticate_response",
+                            "machineId": machine_id,
+                            "requestId": request_id,
+                            "agentType": "custom",
+                            "success": false,
+                            "disposition": "error",
+                            "error": err.to_string(),
+                        }),
+                    };
+                    send_ndjson_response_frame(&tx, &final_val);
+                    let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                });
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/x-ndjson"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Body::from_stream(NdjsonChannelStream { rx }),
+                )
+                    .into_response()
+            } else {
+                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected_cb = Arc::clone(&collected);
+                let mid_cb = machine_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let progress_cb = move |prog: AcpAuthenticationProgress| {
+                        let val = format_acp_authentication_progress(&mid_cb, &prog);
+                        collected_cb.lock().expect("progress lock").push(val);
+                    };
+                    service.authenticate_acp(&caller, &req, &progress_cb)
+                })
+                .await;
+                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if outcome.capabilities_refreshed == Some(true)
+                            && let Some(dp) = dp_broadcaster
+                        {
+                            let room = DataPlaneRoom::FlockDoc {
+                                flock_doc_id: format!("{ws_str}:mf:{machine_id}"),
+                            };
+                            dp.notify_room_updated(&ws_str, room).await;
+                        }
+                        responses.push(format_acp_authenticate_response(&machine_id, &outcome));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Ok(Err(err)) => {
+                        responses.push(json!({
+                            "type": "machine/acp-authenticate_response",
+                            "machineId": machine_id,
+                            "requestId": request_id,
+                            "agentType": "custom",
+                            "success": false,
+                            "disposition": "error",
+                            "error": err.to_string(),
+                        }));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Err(e) => session_control_err(&headers, &e.to_string()),
+                }
+            }
+        }
         "session/turn_diff" => {
             let turn_id = TurnId(
                 payload
@@ -2250,19 +2504,20 @@ pub async fn serve_local_daemon_with_data_plane(
         &default_machine_name,
     );
 
-    let (dp_path, dp_task) = if let Some(sync_port) = data_plane {
-        let (path, task) = crate::data_plane::start_local_loro_data_plane_server_with_machine(
-            data_dir,
-            namespace,
-            token.clone(),
-            sync_port,
-            Some(local_machine_cfg),
-            Arc::clone(&shutdown),
-        )
-        .await?;
-        (Some(path), Some(task))
+    let (dp_path, dp_broadcaster, dp_task) = if let Some(sync_port) = data_plane {
+        let (path, broadcaster, task) =
+            crate::data_plane::start_local_loro_data_plane_server_with_broadcaster(
+                data_dir,
+                namespace,
+                token.clone(),
+                sync_port,
+                Some(local_machine_cfg),
+                Arc::clone(&shutdown),
+            )
+            .await?;
+        (Some(path), Some(broadcaster), Some(task))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let meta = DaemonRunMetadata {
@@ -2291,6 +2546,7 @@ pub async fn serve_local_daemon_with_data_plane(
     let shared = Arc::new(ServerState {
         service,
         mcp_dispatcher,
+        data_plane: dp_broadcaster,
         machine_id,
         home_dir: home_dir.to_string_lossy().into_owned(),
         version: version.to_string(),

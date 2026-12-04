@@ -1,16 +1,24 @@
 #![forbid(unsafe_code)]
 
+mod authentication;
+mod capabilities_probe;
 pub mod github_poller;
+mod launch_resolver;
 mod managed_runtime;
+pub mod protocol;
 pub mod pty;
 
 pub use github_poller::HttpGithubPollerClient;
+pub use protocol::ProtocolVersionCache;
 
 use lody_ports::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpEventSink, AcpInboundEvent,
-    AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
-    AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
-    McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
+    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpProtocolVersion,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
+    AgentConfigRecord, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
+    McpHttpHeader, McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult,
+    SteerVerdict,
 };
 pub use pty::PortablePtyManager;
 use serde::Deserialize;
@@ -49,6 +57,8 @@ pub struct ManagedArtifactInstaller {
     install_root: PathBuf,
     proxy_url: Option<String>,
     in_flight: managed_runtime::InFlightRegistry,
+    version_cache: protocol::ProtocolVersionCache,
+    auth_coordinator: authentication::AcpAuthCoordinator,
 }
 
 impl ManagedArtifactInstaller {
@@ -65,6 +75,8 @@ impl ManagedArtifactInstaller {
             install_root: install_root.into(),
             proxy_url: None,
             in_flight: managed_runtime::InFlightRegistry::default(),
+            version_cache: protocol::ProtocolVersionCache::default(),
+            auth_coordinator: authentication::AcpAuthCoordinator::default(),
         }
     }
 
@@ -255,6 +267,42 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             agent_type,
             on_progress,
         ))
+    }
+
+    fn probe_acp_capabilities(
+        &self,
+        config: &AgentConfigRecord,
+        read_model_options: bool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        capabilities_probe::probe_acp_capabilities(
+            &self.in_flight,
+            &self.version_cache,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            read_model_options,
+            on_progress,
+        )
+    }
+
+    fn authenticate_acp(
+        &self,
+        config: Option<&AgentConfigRecord>,
+        request: &AcpAuthenticateRequest,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        self.auth_coordinator.handle(
+            &self.in_flight,
+            &self.version_cache,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            request,
+            on_progress,
+        )
     }
 }
 
@@ -495,6 +543,13 @@ struct SteerWaiter {
 const STEER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const JSONRPC_INVALID_REQUEST_CODE: i64 = -32600;
 
+#[derive(Clone)]
+struct HttpMcpBridgeTarget {
+    url: String,
+    bearer_token: Option<String>,
+    headers: Vec<McpHttpHeader>,
+}
+
 struct SharedProcessState {
     pid: u32,
     stdin: Mutex<Option<ChildStdin>>,
@@ -502,6 +557,7 @@ struct SharedProcessState {
     pending_rpc: Mutex<HashMap<u64, mpsc::Sender<Result<Value, Value>>>>,
     steer_waiters: Mutex<HashMap<String, SteerWaiter>>,
     pending_permissions: Mutex<HashMap<String, Value>>,
+    mcp_http_bridges: Mutex<HashMap<String, HttpMcpBridgeTarget>>,
     init_rpc_id: AtomicU64,
     session_new_rpc_id: AtomicU64,
     advertises_session_activity: AtomicBool,
@@ -532,13 +588,13 @@ impl SharedProcessState {
         self.call_blocking_tracked(method, params, timeout, None)
     }
 
-    fn call_blocking_tracked(
+    fn call_blocking_raw(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
         tracked_id_slot: Option<&AtomicU64>,
-    ) -> PortResult<Value> {
+    ) -> Result<Value, Result<Value, PortError>> {
         let req_id = self.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         if let Some(slot) = tracked_id_slot {
             slot.store(req_id, Ordering::SeqCst);
@@ -558,21 +614,35 @@ impl SharedProcessState {
                 .lock()
                 .expect("pending_rpc lock")
                 .remove(&req_id);
-            return Err(err);
+            return Err(Err(err));
         }
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(rpc_err)) => Err(PortError::new(PortErrorKind::Internal, rpc_err.to_string())),
+            Ok(Err(rpc_err)) => Err(Ok(rpc_err)),
             Err(_) => {
                 self.pending_rpc
                     .lock()
                     .expect("pending_rpc lock")
                     .remove(&req_id);
-                Err(PortError::new(
+                Err(Err(PortError::new(
                     PortErrorKind::Timeout,
                     format!("acp '{method}' timed out"),
-                ))
+                )))
             }
+        }
+    }
+
+    fn call_blocking_tracked(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        tracked_id_slot: Option<&AtomicU64>,
+    ) -> PortResult<Value> {
+        match self.call_blocking_raw(method, params, timeout, tracked_id_slot) {
+            Ok(val) => Ok(val),
+            Err(Ok(rpc_err)) => Err(PortError::new(PortErrorKind::Internal, rpc_err.to_string())),
+            Err(Err(err)) => Err(err),
         }
     }
 
@@ -581,6 +651,15 @@ impl SharedProcessState {
             return;
         }
         let _ = self.stdin.lock().expect("acp stdin lock").take();
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < deadline {
+            if let Ok(mut child) = self.child.lock()
+                && let Ok(Some(_)) = child.try_wait()
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
         #[cfg(unix)]
         if self.pid > 0 {
             let neg_pgid = format!("-{}", self.pid);
@@ -644,6 +723,25 @@ fn spawn_acp_process(
         }
     };
 
+    let mut mcp_http_bridges = HashMap::new();
+    for m in &spec.mcp_mounts {
+        if let McpServerTransport::Http {
+            url,
+            bearer_token,
+            headers,
+        } = &m.transport
+        {
+            mcp_http_bridges.insert(
+                m.name.clone(),
+                HttpMcpBridgeTarget {
+                    url: url.clone(),
+                    bearer_token: bearer_token.clone(),
+                    headers: headers.clone(),
+                },
+            );
+        }
+    }
+
     let shared = Arc::new(SharedProcessState {
         pid,
         stdin: Mutex::new(Some(stdin)),
@@ -651,6 +749,7 @@ fn spawn_acp_process(
         pending_rpc: Mutex::new(HashMap::new()),
         steer_waiters: Mutex::new(HashMap::new()),
         pending_permissions: Mutex::new(HashMap::new()),
+        mcp_http_bridges: Mutex::new(mcp_http_bridges),
         init_rpc_id: AtomicU64::new(0),
         session_new_rpc_id: AtomicU64::new(0),
         advertises_session_activity: AtomicBool::new(false),
@@ -668,6 +767,7 @@ fn spawn_acp_process(
 
 pub struct StdioAcpSession {
     acp_session_id: String,
+    protocol_version: AcpProtocolVersion,
     advertises_session_activity: bool,
     steer_capability: Option<AcknowledgedSteerCapability>,
     shared: Arc<SharedProcessState>,
@@ -681,18 +781,59 @@ impl StdioAcpSession {
     ) -> PortResult<Self> {
         let shared = spawn_acp_process(spec, sink)?;
 
-        let handshake = (|| -> PortResult<(String, bool, Option<AcknowledgedSteerCapability>)> {
-            let init_res = shared.call_blocking_tracked(
+        let handshake = (|| -> PortResult<(
+            String,
+            AcpProtocolVersion,
+            bool,
+            Option<AcknowledgedSteerCapability>,
+        )> {
+            let (protocol_version, init_res) = match shared.call_blocking_raw(
                 "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientInfo": { "name": "lody", "version": "0.1.0" }
-                }),
+                protocol::v2_initialize_params(false),
                 handshake_timeout,
                 Some(&shared.init_rpc_id),
-            )?;
-            let (advertises_activity, _, steer_capability) =
+            ) {
+                Ok(res) => {
+                    if protocol::is_valid_v2_init_result(&res) {
+                        (AcpProtocolVersion::V2, res)
+                    } else {
+                        (AcpProtocolVersion::V1, res)
+                    }
+                }
+                Err(Ok(rpc_err)) => {
+                    let err_obj = protocol::JsonRpcErrorObj {
+                        code: rpc_err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+                        message: rpc_err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP initialize error")
+                            .to_string(),
+                        data: rpc_err.get("data").cloned(),
+                    };
+                    if protocol::is_v2_downgrade_error(&err_obj) {
+                        let v1_res = shared.call_blocking_tracked(
+                            "initialize",
+                            protocol::v1_initialize_params(false),
+                            handshake_timeout,
+                            Some(&shared.init_rpc_id),
+                        )?;
+                        (AcpProtocolVersion::V1, v1_res)
+                    } else {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            rpc_err.to_string(),
+                        ));
+                    }
+                }
+                Err(Err(err)) => return Err(err),
+            };
+
+            let negotiated = protocol::extract_negotiated_capabilities(protocol_version, &init_res);
+            let (mut advertises_activity, _, steer_capability) =
                 parse_lody_extension_capabilities(&init_res);
+            if protocol_version == AcpProtocolVersion::V2 {
+                advertises_activity = true;
+            }
             shared
                 .advertises_session_activity
                 .store(advertises_activity, Ordering::SeqCst);
@@ -702,28 +843,48 @@ impl StdioAcpSession {
                 .iter()
                 .map(|m| match &m.transport {
                     McpServerTransport::Http { url, headers, .. } => {
-                        let headers_json: Vec<Value> = headers
-                            .iter()
-                            .map(|h| json!({ "name": h.name, "value": h.value }))
-                            .collect();
-                        json!({
-                            "name": m.name,
-                            "type": "http",
-                            "url": url,
-                            "headers": headers_json,
-                        })
+                        if protocol_version == AcpProtocolVersion::V2
+                            && negotiated.mcp_acp_channel
+                        {
+                            json!({
+                                "type": "acp",
+                                "name": m.name,
+                                "serverId": m.name,
+                            })
+                        } else {
+                            let headers_json: Vec<Value> = headers
+                                .iter()
+                                .map(|h| json!({ "name": h.name, "value": h.value }))
+                                .collect();
+                            json!({
+                                "name": m.name,
+                                "type": "http",
+                                "url": url,
+                                "headers": headers_json,
+                            })
+                        }
                     }
                     McpServerTransport::Stdio { command, args, env } => {
                         let env_json: Vec<Value> = env
                             .iter()
                             .map(|e| json!({ "name": e.name, "value": e.value }))
                             .collect();
-                        json!({
-                            "name": m.name,
-                            "command": command,
-                            "args": args,
-                            "env": env_json,
-                        })
+                        if protocol_version == AcpProtocolVersion::V2 {
+                            json!({
+                                "type": "stdio",
+                                "name": m.name,
+                                "command": command,
+                                "args": args,
+                                "env": env_json,
+                            })
+                        } else {
+                            json!({
+                                "name": m.name,
+                                "command": command,
+                                "args": args,
+                                "env": env_json,
+                            })
+                        }
                     }
                 })
                 .collect();
@@ -752,12 +913,18 @@ impl StdioAcpSession {
                 .current_acp_session_id
                 .lock()
                 .expect("current_acp_session_id lock") = Some(sid.clone());
-            Ok((sid, advertises_activity, steer_capability))
+            Ok((sid, protocol_version, advertises_activity, steer_capability))
         })();
 
         match handshake {
-            Ok((acp_session_id, advertises_session_activity, steer_capability)) => Ok(Self {
+            Ok((
                 acp_session_id,
+                protocol_version,
+                advertises_session_activity,
+                steer_capability,
+            )) => Ok(Self {
+                acp_session_id,
+                protocol_version,
                 advertises_session_activity,
                 steer_capability,
                 shared,
@@ -805,6 +972,28 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            if !self.shared.prompt_in_flight.load(Ordering::SeqCst) {
+                return Ok(SteerVerdict::NotApplied);
+            }
+            let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
+            let idempotency_key = format!("v2-steer-{}-{req_id}", self.shared.pid);
+            let res = self.shared.call_blocking(
+                "session/prompt",
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "idempotencyKey": idempotency_key,
+                    "steer": true,
+                }),
+                STEER_WAIT_TIMEOUT,
+            );
+            return match res {
+                Ok(_) => Ok(SteerVerdict::Applied),
+                Err(err) if err.kind == PortErrorKind::Timeout => Ok(SteerVerdict::Unknown),
+                Err(_) => Ok(SteerVerdict::NotApplied),
+            };
+        }
         let Some(cap) = &self.steer_capability else {
             return Ok(SteerVerdict::NotApplied);
         };
@@ -1183,6 +1372,60 @@ fn run_stdout_reader(
                     }
                 }
             }
+            "mcp/message" => {
+                if let Some(raw_id) = msg.get("id").cloned() {
+                    let server_id = params
+                        .get("serverId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("lody")
+                        .to_string();
+                    let target = shared
+                        .mcp_http_bridges
+                        .lock()
+                        .expect("mcp_http_bridges lock")
+                        .get(&server_id)
+                        .cloned()
+                        .or_else(|| {
+                            shared
+                                .mcp_http_bridges
+                                .lock()
+                                .expect("mcp_http_bridges lock")
+                                .values()
+                                .next()
+                                .cloned()
+                        });
+                    let shared_reply = Arc::clone(&shared);
+                    let params_owned = params.clone();
+                    thread::spawn(move || {
+                        let outcome = match target {
+                            Some(t) => protocol::forward_mcp_message_to_http(
+                                &t.url,
+                                t.bearer_token.as_deref(),
+                                &t.headers,
+                                &params_owned,
+                            ),
+                            None => json!({
+                                "error": {
+                                    "code": -32603,
+                                    "message": "No HTTP MCP bridge target registered for serverId",
+                                }
+                            }),
+                        };
+                        let mut reply = serde_json::Map::new();
+                        reply.insert("jsonrpc".to_string(), json!("2.0"));
+                        reply.insert("id".to_string(), raw_id);
+                        if let Some(err) = outcome.get("error") {
+                            reply.insert("error".to_string(), err.clone());
+                        } else {
+                            reply.insert(
+                                "result".to_string(),
+                                outcome.get("result").cloned().unwrap_or_else(|| json!({})),
+                            );
+                        }
+                        let _ = shared_reply.write_json(&Value::Object(reply));
+                    });
+                }
+            }
             "session/request_permission" => {
                 if let Some(raw_id) = msg.get("id").cloned() {
                     let req_id = raw_id
@@ -1236,10 +1479,16 @@ fn run_stdout_reader(
 fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
     let kind = update
         .get("sessionUpdate")
+        .or_else(|| update.get("type"))
         .and_then(Value::as_str)
         .unwrap_or("");
     match kind {
-        "agent_message_chunk" => {
+        "agent_message_chunk" | "session_message_chunk" => {
+            if kind == "session_message_chunk"
+                && update.get("role").and_then(Value::as_str) == Some("user")
+            {
+                return;
+            }
             if let Some(text) = update
                 .get("content")
                 .and_then(|c| c.get("text"))
@@ -1248,6 +1497,21 @@ fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
                 sink.on_acp_event(AcpInboundEvent::MessageChunk {
                     text: text.to_string(),
                 });
+            }
+        }
+        "state_update" => {
+            if let Some(state) = update.get("state").and_then(Value::as_str) {
+                let activity = match state {
+                    "working" | "running" | "waiting_permission" => {
+                        Some(AcpNativeActivity::Running)
+                    }
+                    "background" => Some(AcpNativeActivity::Background),
+                    "idle" => Some(AcpNativeActivity::Idle),
+                    _ => None,
+                };
+                if let Some(act) = activity {
+                    sink.on_acp_event(AcpInboundEvent::SessionActivity { activity: act });
+                }
             }
         }
         "tool_call" | "tool_call_update" => {

@@ -45,8 +45,8 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionInputWithdraw": 1,
         "sessionInputAcceptance": 1,
         "sessionInputDispatch": 1,
-        "sessionHistory": 4,
-        "sessionHistoryIncremental": 1,
+        "sessionHistory": 5,
+        "sessionHistoryIncremental": 2,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
         "localProjectBranchListing": 1,
@@ -54,9 +54,14 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectRemoval": 1,
         "localFileResources": 1,
         "sessionDirectoryListing": 1,
-        "schedules": 3,
+        "schedules": 4,
         "terminalNotifications": 1,
         "sessionCollaborationControl": 1,
+        "acpCapabilityRefreshCache": 1,
+        "acpModelOptionsRead": 1,
+        "acpProtocolAuthentication": 2,
+        "acpAuthenticationInteractions": 2,
+        "acpAuthenticationMethodSelection": 1,
     })
 }
 
@@ -392,5 +397,107 @@ impl DataPlaneSyncPort for LoroEngineHub {
             return Ok(None);
         }
         Ok(Some(STANDARD.encode(bytes)))
+    }
+
+    fn read_agent_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        if let Some(val) =
+            self.flock_get_optional(workspace_id, &machine_flock, &["agentConfig", config_id])?
+            && val.is_object()
+        {
+            return Ok(Some(val));
+        }
+
+        let cancelled = self
+            .flock_get_optional(
+                workspace_id,
+                &machine_flock,
+                &["providerSetupCancellation", config_id],
+            )?
+            .is_some();
+        if !cancelled
+            && let Some(setup) = self.flock_get_optional(
+                workspace_id,
+                &machine_flock,
+                &["providerSetup", config_id],
+            )?
+            && let Some(cfg) = setup.get("config")
+            && cfg.is_object()
+        {
+            return Ok(Some(cfg.clone()));
+        }
+
+        let agent_room_id = format!("agent-{config_id}");
+        let meta_room = RoomKey::meta();
+        let active = self
+            .flock_get_optional(workspace_id, &meta_room, &["e", &agent_room_id])?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if active {
+            let rows = self.flock_scan_prefix(workspace_id, &meta_room, &["m", &agent_room_id])?;
+            let mut map = serde_json::Map::new();
+            for (key, val) in rows {
+                if key.len() == 2
+                    && let Some(obj) = val.as_object()
+                {
+                    for (k, v) in obj {
+                        map.insert(k.clone(), v.clone());
+                    }
+                } else if key.len() >= 3 {
+                    map.insert(key[2].clone(), val);
+                }
+            }
+            if !map.is_empty() {
+                map.entry("id".to_string())
+                    .or_insert_with(|| json!(config_id));
+                return Ok(Some(Value::Object(map)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn write_acp_capabilities(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        entry: &Value,
+    ) -> PortResult<()> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        self.flock_put(
+            workspace_id,
+            &machine_flock,
+            &["acpCapability", config_id],
+            entry,
+        )
+    }
+
+    fn write_acp_auth_methods(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        auth_methods: &Value,
+    ) -> PortResult<()> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        let mut next = self
+            .flock_get_optional(workspace_id, &machine_flock, &["acpCapability", config_id])?
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        next.insert("authMethods".to_string(), auth_methods.clone());
+        self.flock_put(
+            workspace_id,
+            &machine_flock,
+            &["acpCapability", config_id],
+            &Value::Object(next),
+        )
     }
 }
