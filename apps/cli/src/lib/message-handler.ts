@@ -2046,7 +2046,7 @@ export class MessageHandler {
       },
     };
     const systemNotice: SessionHistoryInput = {
-      id: `system-notice-${Date.now()}`,
+      id: `system-notice-${uuidV4()}`,
       role: 'system',
       timestamp: new Date().toISOString(),
       read: undefined,
