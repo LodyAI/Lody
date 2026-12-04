@@ -359,6 +359,16 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     if (saved.pairingSessionId !== sessionId) return yield* fail('scope-mismatch');
     return saved;
   });
+  /** The device a journaled original admitted for exactly this join request, if it is one. */
+  const resumedMemberAdmission = (record: Uint8Array, requestId: string) => {
+    const decoded = decodeRecord(new Uint8Array(record));
+    if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') return undefined;
+    const operation = decoded.success.body.operation;
+    return operation.type === 'admitMember' &&
+      toHex(operation.request.requestId.toBytes()) === requestId
+      ? toHex(operation.request.keyBundle.transportPublicKey)
+      : undefined;
+  };
   /** Whether a journaled original carries exactly this governance command. */
   const sameIntent = (record: Uint8Array, command: Parameters<Session['execute']>[0]) => {
     const decoded = decodeRecord(new Uint8Array(record));
@@ -590,27 +600,21 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                 // An earlier approval whose reply was lost left its signed original in the
                 // journal: resubmit those exact bytes and settle them before anything new.
                 const resumed = yield* session.resume();
+                let device: string | undefined;
                 if (resumed) {
                   yield* session.acknowledge(resumed);
                   if (resumed.outcome !== 'Committed') return { admitted: false, keyPending: true };
+                  device = resumedMemberAdmission(resumed.record, requestId);
                 }
-                // Decided against the verified ledger: an applicant the resumed original
-                // admitted needs no second signature.
-                const admission = yield* session.members.admission(requestId, mode);
-                let device: string;
-                if (admission) {
-                  const { command, evidence } = admission;
-                  const result = yield* session.execute(command, evidence);
-                  yield* session.acknowledge(result);
-                  if (result.outcome !== 'Committed') return { admitted: false, keyPending: true };
-                  device = toHex(command.request.keyBundle.transportPublicKey);
-                } else {
-                  const material = yield* session.members.read(requestId);
-                  if (material.state !== 'committed') return { admitted: false, keyPending: true };
-                  device = toHex(
-                    decodeMemberKeyPackage(material.keyPackageHex).request.keyBundle
-                      .transportPublicKey
-                  );
+                if (device === undefined) {
+                  const verified = yield* session.members.admission(requestId, mode);
+                  if (verified.command) {
+                    const result = yield* session.execute(verified.command, verified.evidence);
+                    yield* session.acknowledge(result);
+                    if (result.outcome !== 'Committed')
+                      return { admitted: false, keyPending: true };
+                  }
+                  device = verified.device;
                 }
                 if (!deliveries.has(requestId))
                   deliveries.set(requestId, { device, state: 'pending' });
