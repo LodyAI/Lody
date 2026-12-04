@@ -290,7 +290,7 @@ async function replayInto(docId, { receiptUserId, change, failure } = {}) {
     storage,
     confirmed: legacyConfirmedVersions({
       workspaceId: 'ws',
-      bucketId: 'bucket',
+      bucketId: () => 'bucket',
       storage,
       docCursors: { load: async () => null, save: async () => {} },
       docStreamUrls: async () => []
