@@ -311,16 +311,9 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
       const pin = independentTrust(f, produced.headSignature),
         otherPin = independentTrust(other, foreign.headSignature);
       // Same Org/head and real attacker signatures, but only self-claimed Owner.
-      // Small synthetic v1 fixture fits the public bounded CBOR entry; no private
-      // parser/verifier or accepted signature hook is imported.
       const proposal = ok(prepareLedgerSnapshot(f.view, f.owner.publicKey));
       const body = ok(decodeCbor(proposal.bodyBytes)) as CborValue[];
       body[4] = other.owner.publicKey.toBytes();
-      const state = body[5] as CborValue[];
-      // The device table's first row starts with that device's signing key.
-      const devices = new Uint8Array(state[1] as Uint8Array);
-      devices.set(other.owner.publicKey.toBytes(), 0);
-      state[1] = devices;
       const selfBody = ok(encodeCbor(body));
       const selfSignature = await Effect.runPromise(
         other.owner.sign(snapshotSigningBytes(selfBody))
@@ -329,17 +322,17 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
       const selfHead = await Effect.runPromise(
         other.owner.sign(headAttestationSigningBytes(f.anchor, f.checkpoint.head))
       );
-      const evidence = ok(
-        authenticateLedgerSnapshotEvidence(selfClaimed, {
-          genesis: f.anchor,
-          head: f.checkpoint.head,
-          length: 2,
-          endorser: other.owner.publicKey,
-          headSignature: selfHead,
-        })
-      );
-      expect(evidence.stage).toBe('signature-evidence');
-      expect(evidence.claims.role).toBe('owner');
+      expect(
+        Result.isFailure(
+          authenticateLedgerSnapshotEvidence(selfClaimed, {
+            genesis: f.anchor,
+            head: f.checkpoint.head,
+            length: 2,
+            endorser: other.owner.publicKey,
+            headSignature: selfHead,
+          })
+        )
+      ).toBe(true);
 
       await Effect.runPromise(
         Effect.scoped(

@@ -79,7 +79,13 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
                   )
                 )
               ).toBe(true);
-              const bad = { ...request, userId: ok(Bytes.userId(new Uint8Array(32).fill(254))) };
+              const bad = {
+                ...request,
+                request: {
+                  ...request.request,
+                  userId: ok(Bytes.userId(new Uint8Array(32).fill(254))),
+                },
+              };
               expect(Result.isFailure(yield* Effect.result(mailbox.put(identity, bad)))).toBe(true);
               expect(yield* mailbox.list(owner)).toEqual([labJoinWire(request)]);
               expect(

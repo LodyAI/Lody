@@ -20,7 +20,9 @@ export const xwingPk = (n: number) =>
   ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
 /** Synthetic account and seeds, real ledger v2 signatures and public protocol codec. */
 export function history(syntheticSigningSeed = 51) {
-  const device = testDevice(syntheticSigningSeed, { encryptionSeed: 54 });
+  const device = testDevice(syntheticSigningSeed, {
+    encryptionSeed: syntheticSigningSeed === 51 ? 54 : syntheticSigningSeed,
+  });
   const owner = Object.freeze({
     ...device.signer,
     ledgerSigner: device.ledgerSigner,
