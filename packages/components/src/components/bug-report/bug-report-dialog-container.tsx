@@ -52,7 +52,8 @@ async function loadNativeDiagnosticsPreview(workspaceId: string): Promise<string
   const parsed = NativeEngineDiagnosticsSchema.safeParse(
     await collect(workspaceId).catch(() => null)
   );
-  if (!parsed.success) return null;
+  // Only a workspace this desktop actually runs on the engine has anything to show.
+  if (!parsed.success || !parsed.data.workspace.attached) return null;
   const preview = JSON.stringify(parsed.data, null, 2);
   return new TextEncoder().encode(preview).byteLength <= NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES
     ? preview
