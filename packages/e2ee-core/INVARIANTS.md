@@ -39,6 +39,14 @@
   public key. Every P-384 verifier first requires a 97-byte on-curve point with coordinates
   below p and a 96-byte `r||s` with 1 ≤ r < n, 1 ≤ s ≤ (n−1)/2; signers emit low-S
   (`test/pq-signature.test.ts`).
+  Composite verification takes its own copy of key, ctx, message and signature at
+  entry; ML-DSA, P-384 and the success cache all use that copy. Only a complete
+  asynchronous verification (WebAssembly ML-DSA plus WebCrypto ECDSA after the strict
+  pre-checks) adds an exact tuple to the bounded success cache that synchronous replay
+  consults. A cache hit proves the mathematics only, never permission or authority.
+  `test/pq-signature-vector.json` comes from an independent Python generator
+  (cryptography + dilithium-py) written from the byte layouts; never regenerate it
+  from this code.
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
   stay with the platform. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.

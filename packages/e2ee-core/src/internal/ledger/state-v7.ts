@@ -6,6 +6,7 @@ import {
   decodeRetainedCbor,
   decodeSnapshotCbor,
   encodeCbor,
+  encodeSnapshotCbor,
   encodeRetainedCbor,
   type CborValue,
 } from '../foundation/cbor';
@@ -594,12 +595,15 @@ const liftCbor = <A>(r: Result.Result<A, { readonly code: LedgerErrorCode }>): R
  * them, requires raw control/encryption/transport keys exactly for active
  * devices and a machine binding exactly for machines, and fails `canonical` on
  * malformed or duplicate rows. It does not re-run the decode invariants: the
- * caller encodes state it already verified. Bounded by the retained-state CBOR
- * budget (64 MiB).
+ * caller encodes state it already verified. There is no fixed total size; an
+ * optional `budget` fails `oversize` above it.
  */
-export function encodeSnapshotV7(tables: AuthorizationTables): Res<Uint8Array<ArrayBuffer>> {
+export function encodeSnapshotV7(
+  tables: AuthorizationTables,
+  budget?: number
+): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
-    Result.flatMap(snapshotValue(tables), (value) => liftCbor(encodeRetainedCbor(value)))
+    Result.flatMap(snapshotValue(tables), (value) => liftCbor(encodeSnapshotCbor(value, budget)))
   );
 }
 
@@ -1145,6 +1149,13 @@ function checkRetainedLocal(
       previous = epoch;
     }
   });
+}
+
+/** The head a retained-state v7 value claims (`[version, snapshot, …]`, snapshot field 4); unverified, for locating a committed local origin. */
+export function claimedRetainedHead(value: CborValue): Uint8Array | undefined {
+  const snapshot = Array.isArray(value) ? value[1] : undefined;
+  const head = Array.isArray(snapshot) ? snapshot[4] : undefined;
+  return head instanceof Uint8Array ? head : undefined;
 }
 
 /**

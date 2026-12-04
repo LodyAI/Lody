@@ -97,4 +97,8 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   require. Inspection results and borrowed signers hand out independent byte copies.
   Snapshot and retained decoders share replay's tag 11 back-link rule and retained
   publication slots must hold their own epoch's publication. Snapshots have no fixed
-  total size; the receiver's download budget bounds them.
+  total size: the caller's budget bounds them (receiver download budget, a feed's
+  `budget.maxBytes`, or the held bytes).
+- The cooperative async replay only warms the composite cache: it ignores warm-up
+  failures, including `native-unavailable`, because the synchronous kernel re-verifies
+  every signature and alone decides acceptance and the failure position.

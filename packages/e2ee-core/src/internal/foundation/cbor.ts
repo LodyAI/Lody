@@ -338,7 +338,8 @@ export const encodeCandidateEnvelopesCbor = (value: CborValue): Result<Uint8Arra
 /**
  * Snapshot bytes (formats-v1 §7): a few arrays of byte-string tables. There is
  * no fixed total: the 2 MiB of §7.2 limits each chunk, and the total is bounded
- * by the receiver's download `budget` (defaulting to the bytes it already holds).
+ * by the caller's `budget` (a receiver's download budget; a decoder without one
+ * is bounded by the bytes it already holds, an encoder by the state it encodes).
  * Ordinary record limits remain unchanged.
  */
 export const decodeSnapshotCbor = (input: unknown, budget?: number): Result<CborValue> => {
@@ -351,16 +352,14 @@ export const decodeRetainedCbor = (input: unknown): Result<CborValue> =>
   decodeBounded(input, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
 export const encodeRetainedCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   encodeBounded(value, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
-/** A producer encodes its own state, which never exceeds what it can retain (the retained-state budget). */
-export const encodeSnapshotCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
+/** Canonical snapshot bytes under the caller's optional `budget` (see {@link decodeSnapshotCbor}). */
+export const encodeSnapshotCbor = (
+  value: CborValue,
+  budget = Number.MAX_SAFE_INTEGER
+): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
-    const bytes = yield* encodeBounded(
-      value,
-      MAX_RETAINED_STATE_BYTES,
-      MAX_ARRAY_LENGTH,
-      MAX_RETAINED_STATE_BYTES
-    );
-    yield* decodeSnapshotCbor(bytes);
+    const bytes = yield* encodeBounded(value, budget, MAX_ARRAY_LENGTH, budget);
+    yield* decodeSnapshotCbor(bytes, budget);
     return bytes;
   });
 
