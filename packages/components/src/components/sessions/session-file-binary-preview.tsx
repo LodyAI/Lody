@@ -14,9 +14,7 @@ import { SessionFileNoticeCard } from './session-file-error-state';
 import { DocumentSelectionSurface } from './document-selection-surface';
 import type { DocumentSelection } from '@/lib/document-selection';
 
-// `pdfjs-dist` (JS + viewer CSS + worker URL) stays out of the eager
-// file-viewer chunk; it loads only when a PDF preview actually mounts,
-// matching how `SessionFileOfficePreview` lazy-loads its renderers.
+// Keep PDF.js and its viewer CSS out of the eager file-viewer chunk.
 const LazySessionFilePdfPreview = lazy(() =>
   import('./session-file-pdf-preview').then((module) => ({
     default: module.SessionFilePdfPreview,
