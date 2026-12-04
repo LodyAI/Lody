@@ -3,7 +3,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
-import { IosSimulatorResponseSchema, AndroidEmulatorResponseSchema } from '@lody/shared';
+import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
+import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
 import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import {
   E2eeFeatureInputSchema,

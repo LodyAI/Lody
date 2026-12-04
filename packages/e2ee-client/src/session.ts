@@ -1485,20 +1485,14 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             if (mode !== 'explicit') return yield* fail('invalid-input');
-            const pinned = memberPreviews.get(requestId);
-            let keyPackageHex: string;
-            if (pinned !== undefined) {
-              keyPackageHex = pinned;
-            } else {
-              const port = yield* membersPort();
-              const material = yield* port.read(memberAccess(), requestId);
-              if (
-                material.workspaceId !== prepared.binding.workspaceId ||
-                material.requestId !== requestId
-              )
-                return yield* fail('conflict');
-              keyPackageHex = material.keyPackageHex;
-            }
+            const port = yield* membersPort();
+            const material = yield* port.read(memberAccess(), requestId);
+            if (
+              material.workspaceId !== prepared.binding.workspaceId ||
+              material.requestId !== requestId
+            )
+              return yield* fail('conflict');
+            const keyPackageHex = material.keyPackageHex;
             const proof = yield* memberProof(keyPackageHex);
             // The signed request's own id must be the approved id.
             if (toHex(proof.request.requestId.toBytes()) !== requestId)
