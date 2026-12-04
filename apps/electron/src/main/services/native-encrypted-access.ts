@@ -146,7 +146,6 @@ function attach(
     pendingWipe: nativePendingWipeMarker(dataDir, workspaceId),
     identities: nativeLocalIdentities(dataDir, workspaceId),
     onOpenPending: () => catchUpNativeWorkspace(workspaceId),
-    // The first failure and every tenth: offline, the backoff retries every 30 s.
     onRemoteConfigureFailure: (error) => {
       if (configureFailures++ % 10 === 0)
         console.warn('[native-meta] content remote not configured yet; retrying', {
