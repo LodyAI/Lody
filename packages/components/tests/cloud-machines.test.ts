@@ -525,7 +525,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       expect(wakeRequests).toEqual(['send-fail-1']);
       expect(waking.has(machineId)).toBe(false);
 
-      // Immediate retry within 5s cooldown must be suppressed for automatic send wakes.
       nowMs += 1;
       await coordinator.ensureAwake({
         workspaceId: 'ws-1',
@@ -542,7 +541,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       });
       expect(wakeRequests).toEqual(['send-fail-1']);
 
-      // After cooldown expires, automatic send wake is allowed again.
       nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS;
       vi.advanceTimersByTime(CLOUD_MACHINE_WAKE_COOLDOWN_MS);
       let rejectFirst!: (error: Error) => void;
@@ -564,7 +562,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       expect(wakeRequests).toEqual(['send-fail-1', 'stale-request']);
       expect(waking.has(machineId)).toBe(true);
 
-      // Machine transitions to updating_spec, deferring send, then returns to ready and starts a new wake.
       await coordinator.ensureAwake({
         workspaceId: 'ws-1',
         machineId,
@@ -596,7 +593,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       });
       expect(waking.has(machineId)).toBe(true);
 
-      // When the superseded first request fails, it must not clear the fresh request's waking hint.
       rejectFirst(new Error('stale failure'));
       await firstInFlight;
       expect(waking.has(machineId)).toBe(true);
