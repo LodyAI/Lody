@@ -56,6 +56,7 @@ import {
   type SessionTurn,
   type SessionTurnRead,
   createRoostDirectoryRow,
+  isValidRoostPrimaryContent,
   stripMutableUserTurnFields,
   selectTurnOutput,
   selectHistoryActionRows,
@@ -442,6 +443,9 @@ const createNodeServicesForLease = async (
     return content;
   };
 
+  const isValidPrimary = (primary: HistoryProjectedMessage): boolean =>
+    isValidRoostPrimaryContent(decodedContent(primary));
+
   const isAssistantPrimary = (primary: HistoryProjectedMessage): boolean => {
     const content = decodedContent(primary);
     return record(content) && content.role === 'assistant';
@@ -460,14 +464,15 @@ const createNodeServicesForLease = async (
   const choosePreferredPrimaryMessage = (
     candidates: readonly HistoryProjectedMessage[]
   ): HistoryProjectedMessage | undefined => {
-    if (candidates.length === 0) return undefined;
-    if (candidates.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
-      return candidates.at(-1);
+    const valid = candidates.filter(isValidPrimary);
+    if (valid.length === 0) return undefined;
+    if (valid.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+      return valid.at(-1);
     }
     let latestLocalAssistant: HistoryProjectedMessage | undefined;
     let latestLocalNonAssistant: HistoryProjectedMessage | undefined;
     let latestNonAssistant: HistoryProjectedMessage | undefined;
-    for (const candidate of candidates) {
+    for (const candidate of valid) {
       if (isAssistantPrimary(candidate)) {
         if (isOwnedByLocal(candidate)) latestLocalAssistant = candidate;
       } else {
@@ -477,19 +482,20 @@ const createNodeServicesForLease = async (
     }
     if (latestLocalAssistant) return latestLocalAssistant;
     if (latestLocalNonAssistant) return latestLocalNonAssistant;
-    if (isAssistantPrimary(candidates[0]!)) return candidates[0];
-    return latestNonAssistant ?? candidates.at(-1);
+    if (isAssistantPrimary(valid[0]!)) return valid[0];
+    return latestNonAssistant ?? valid.at(-1);
   };
 
   const choosePreferredVisibleEntry = (
     candidates: readonly VisibleMessageEntry[]
   ): VisibleMessageEntry | undefined => {
-    if (candidates.length === 0) return undefined;
-    if (candidates.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
-      return candidates.at(-1);
+    const valid = candidates.filter((item) => isValidPrimary(item.primary));
+    if (valid.length === 0) return undefined;
+    if (valid.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+      return valid.at(-1);
     }
-    const winner = choosePreferredPrimaryMessage(candidates.map((item) => item.primary));
-    return winner ? candidates.find((item) => item.primary === winner) : candidates.at(-1);
+    const winner = choosePreferredPrimaryMessage(valid.map((item) => item.primary));
+    return winner ? valid.find((item) => item.primary === winner) : valid.at(-1);
   };
 
   const selectPreferredPrimaryTurnIds = async (
@@ -501,8 +507,8 @@ const createNodeServicesForLease = async (
     const duplicateTurnIds: Uint8Array[] = [];
     for (const [businessId, turnIds] of idsByBusiness) {
       if (turnIds.length === 0) continue;
-      if (turnIds.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
-        selected.set(businessId, turnIds.at(-1)!);
+      if (turnIds.length === 1) {
+        selected.set(businessId, turnIds[0]!);
         continue;
       }
       duplicateGroups.push({ businessId, turnIds });
@@ -516,8 +522,7 @@ const createNodeServicesForLease = async (
           .map((turnId) => byHex.get(bytesHex(turnId)))
           .filter((message): message is HistoryProjectedMessage => message !== undefined);
         const winner = choosePreferredPrimaryMessage(primaries);
-        const winningTurnId = winner?.turnId ?? turnIds.at(-1);
-        if (winningTurnId) selected.set(businessId, winningTurnId);
+        if (winner) selected.set(businessId, winner.turnId);
       }
     }
     return selected;
@@ -578,6 +583,7 @@ const createNodeServicesForLease = async (
     cache = true,
     cacheCursor?: bigint
   ): Promise<SessionEntry[]> => {
+    const validVisible = visible.filter((item) => isValidPrimary(item.primary));
     const result: SessionEntry[] = [];
     const projectOne = async (item: VisibleMessageEntry): Promise<SessionEntry> => {
       let turn = projectVisibleEntryWithoutPermissions(item);
@@ -598,10 +604,10 @@ const createNodeServicesForLease = async (
       }
       return detach ? clone(turn) : turn;
     };
-    for (let start = 0; start < visible.length; start += 8) {
+    for (let start = 0; start < validVisible.length; start += 8) {
       result.push(
         ...(await Promise.all(
-          visible.slice(start, start + 8).map(async (item) => {
+          validVisible.slice(start, start + 8).map(async (item) => {
             await Effect.runPromise(Semaphore.take(lease.projectionLanes, 1));
             try {
               return await projectOne(item);
@@ -873,11 +879,12 @@ const createNodeServicesForLease = async (
   };
 
   const dedupeVisibleEntries = (items: readonly VisibleMessageEntry[]): VisibleMessageEntry[] => {
+    const validItems = items.filter((item) => isValidPrimary(item.primary));
     if (!sessionDoc.encryptedRepositoryDirectory) {
       const seen = new Set<string>();
       const kept: VisibleMessageEntry[] = [];
-      for (let i = items.length - 1; i >= 0; i -= 1) {
-        const item = items[i]!;
+      for (let i = validItems.length - 1; i >= 0; i -= 1) {
+        const item = validItems[i]!;
         const id = item.primary.businessId;
         if (seen.has(id)) continue;
         seen.add(id);
@@ -887,7 +894,7 @@ const createNodeServicesForLease = async (
       return kept;
     }
     const groups = new Map<string, VisibleMessageEntry[]>();
-    for (const item of items) {
+    for (const item of validItems) {
       const id = item.primary.businessId;
       const group = groups.get(id);
       if (group) group.push(item);
@@ -898,13 +905,14 @@ const createNodeServicesForLease = async (
       const winner = choosePreferredVisibleEntry(group);
       if (winner) winners.set(id, winner);
     }
-    return items.filter((item) => winners.get(item.primary.businessId) === item);
+    return validItems.filter((item) => winners.get(item.primary.businessId) === item);
   };
   const filterLatestVisibleEntries = async (
     source: NodeLodyHistory,
     items: readonly VisibleMessageEntry[]
   ): Promise<VisibleMessageEntry[]> => {
-    const businessIds = [...new Set(items.map((item) => item.primary.businessId))];
+    const validItems = items.filter((item) => isValidPrimary(item.primary));
+    const businessIds = [...new Set(validItems.map((item) => item.primary.businessId))];
     if (businessIds.length === 0) return [];
     const idsByBusiness = new Map<string, readonly Uint8Array[]>();
     for (let offset = 0; offset < businessIds.length; offset += 256) {
@@ -916,7 +924,7 @@ const createNodeServicesForLease = async (
       }
     }
     const latestByBusinessId = await selectPreferredPrimaryTurnIds(source, idsByBusiness);
-    return items.filter((item) => {
+    return validItems.filter((item) => {
       const latest = latestByBusinessId.get(item.primary.businessId);
       return latest !== undefined && bytesHex(latest) === bytesHex(item.primary.turnId);
     });
@@ -1716,6 +1724,9 @@ const createNodeServicesForLease = async (
           if (end !== 0) throw staleRead();
           break;
         }
+        if (page.entries.some((item) => !isValidPrimary(item.primary))) {
+          throw duplicatePrimarySentinel;
+        }
         const projected = await projectVisibleEntries(source, page.entries, false, false);
         const start = end - projected.length;
         if (start < 0) throw duplicatePrimarySentinel;
@@ -1740,7 +1751,10 @@ const createNodeServicesForLease = async (
         });
         yield selected;
         end = start;
-        if (end === 0) break;
+        if (end === 0) {
+          if (page.hasMore) throw duplicatePrimarySentinel;
+          break;
+        }
         if (!page.hasMore || !page.oldestTurnId) throw staleRead();
         page = await source.readVisiblePrimaryPage({
           before: page.oldestTurnId,

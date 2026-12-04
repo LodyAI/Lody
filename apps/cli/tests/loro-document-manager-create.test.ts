@@ -2674,6 +2674,36 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     });
     await expect(postDisposeManager.cleanUp()).rejects.toThrow(/Session sess-roost-unload-busy/);
     expect(postDisposeFailClosed).toBe(1);
+
+    let transientReadClosed = 0;
+    const transientReadGate = Promise.withResolvers<void>();
+    const transientReadManager = makeManager({
+      onClose: async () => {
+        transientReadClosed += 1;
+      },
+    });
+    Object.assign(transientReadManager, { roostCloudHistoryDrainBudgetMs: 15 });
+    const trackedOp = (
+      transientReadManager as unknown as {
+        trackTransientSessionOp: <T>(op: () => Promise<T>) => Promise<T>;
+      }
+    ).trackTransientSessionOp(async () => {
+      await transientReadGate.promise;
+    });
+    await expect(transientReadManager.cleanUp()).rejects.toThrow(/Transient session reads/);
+    expect(transientReadClosed).toBe(0);
+    await expect(
+      transientReadManager.getOrCreateSessionDoc('sess-after-cleanup' as SessionId)
+    ).rejects.toThrow(/closing/i);
+    await expect(
+      transientReadManager.getSessionHistorySnapshot('sess-after-cleanup' as SessionId)
+    ).rejects.toThrow(/closing/i);
+    transientReadGate.resolve();
+    await trackedOp;
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transientReadClosed).toBe(1);
   });
 
   it('wakes encrypted Roost sync and remote-read sync on subscribeEpochReady and unsubscribes on cleanUp', async () => {

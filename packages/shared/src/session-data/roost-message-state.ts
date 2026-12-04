@@ -307,6 +307,9 @@ export function projectRoostEntry(
       ) {
         throw new Error('Roost state record has invalid items');
       }
+      if (!isValidRoostDispatchScalars(next)) {
+        throw new Error('Roost state record has invalid scalar fields');
+      }
       projected = next;
       break;
     } catch (error) {
@@ -317,6 +320,68 @@ export function projectRoostEntry(
   return permissionResponses?.length
     ? applyRoostPermissionResponses(projected, permissionResponses)
     : projected;
+}
+
+const VALID_ROOST_TURN_ROLES = new Set(['user', 'assistant', 'system']);
+const VALID_ROOST_TURN_STATUSES = new Set([
+  'prepared',
+  'pending',
+  'pending_apply',
+  'delivery_unknown',
+  'seen',
+  'processing',
+  'handled',
+  'failed',
+  'canceled',
+]);
+
+export function isValidRoostPrimaryContent(value: unknown): value is Record<string, unknown> {
+  return (
+    isPlainObject(value) &&
+    typeof value.role === 'string' &&
+    VALID_ROOST_TURN_ROLES.has(value.role) &&
+    typeof value.timestamp === 'string'
+  );
+}
+
+export function isValidRoostDispatchScalars(value: Record<string, unknown>): boolean {
+  if (
+    value.status !== undefined &&
+    (typeof value.status !== 'string' || !VALID_ROOST_TURN_STATUSES.has(value.status))
+  ) {
+    return false;
+  }
+  if (value.read !== undefined && typeof value.read !== 'boolean') return false;
+  if (value.userTurnId !== undefined && typeof value.userTurnId !== 'string') return false;
+  if (
+    value.endedAt !== undefined &&
+    (typeof value.endedAt !== 'number' || !Number.isFinite(value.endedAt))
+  ) {
+    return false;
+  }
+  if (
+    value.startedAt !== undefined &&
+    (typeof value.startedAt !== 'number' || !Number.isFinite(value.startedAt))
+  ) {
+    return false;
+  }
+  if (
+    value.permissionWaitMs !== undefined &&
+    (typeof value.permissionWaitMs !== 'number' || !Number.isFinite(value.permissionWaitMs))
+  ) {
+    return false;
+  }
+  if (value.finished !== undefined && typeof value.finished !== 'boolean') return false;
+  if (value.acpTurnId !== undefined && typeof value.acpTurnId !== 'string') return false;
+  if (
+    value.cancellationReason !== undefined &&
+    value.cancellationReason !== 'user_stop' &&
+    value.cancellationReason !== 'machine_update'
+  ) {
+    return false;
+  }
+  if (value.sendStatus !== undefined && value.sendStatus !== 'timeout') return false;
+  return true;
 }
 
 export function normalizeRoostSessionEntry(businessId: string, value: unknown): SessionEntry {

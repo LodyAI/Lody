@@ -1,4 +1,3 @@
-import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import { sha256Hex } from './incremental-sha256';
 import { scheduleDefinitionFingerprint } from './schedule-registry';
 import type { ScheduleDocument } from './schedule-types';
@@ -13,6 +12,8 @@ import {
   SessionHistoryInputConfigSchema,
 } from './message-schemas';
 import type { PermissionOutcome } from './message';
+
+type PermissionRequestInput = Parameters<typeof buildToolCallFromPermissionRequest>[1];
 
 /**
  * Encrypted execution intent (owner decision 2026-11-10). Every executable input
@@ -346,7 +347,7 @@ export function extractPermissionResponsePrompt(
 
 export function applyPermissionRequestToToolCall(
   requestId: string,
-  request: RequestPermissionRequest,
+  request: PermissionRequestInput,
   priorToolCall?: unknown
 ): Extract<import('./ai').MessageContent, { type: 'tool_call' }> {
   if (
@@ -369,7 +370,7 @@ export function applyPermissionRequestToToolCall(
 
 export function extractPermissionResponsePromptFromRequest(
   requestId: string,
-  request: RequestPermissionRequest,
+  request: PermissionRequestInput,
   priorToolCall?: unknown
 ): PermissionResponsePromptBinding | undefined {
   return extractPermissionResponsePrompt(

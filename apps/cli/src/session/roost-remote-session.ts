@@ -19,6 +19,7 @@ import {
   createRoostDirectoryRow,
   createRoostSessionData,
   historyQueryRow,
+  isValidRoostPrimaryContent,
   normalizeRoostSessionEntry,
   parseRoostPermissionResponse,
   projectRoostEntry,
@@ -71,6 +72,24 @@ const isAssistantPrimary = (content: unknown): boolean =>
   !Array.isArray(content) &&
   (content as Record<string, unknown>).role === 'assistant';
 
+function selectValidVisibleEntry(
+  entries: readonly VisibleMessageEntry[],
+  encrypted: boolean
+): VisibleMessageEntry | undefined {
+  const valid = entries.filter((item) =>
+    isValidRoostPrimaryContent(toApplicationJson(item.primary.content))
+  );
+  if (valid.length === 0) return undefined;
+  if (
+    encrypted &&
+    valid.length > 1 &&
+    isAssistantPrimary(toApplicationJson(valid[0]!.primary.content))
+  ) {
+    return valid[0];
+  }
+  return valid.at(-1);
+}
+
 async function selectCanonicalPrimaryTurnIds(
   history: NodeLodyHistory,
   turnIdsByBusinessId: ReadonlyMap<string, readonly Uint8Array[]>,
@@ -81,8 +100,8 @@ async function selectCanonicalPrimaryTurnIds(
   const duplicates: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
   for (const [businessId, turnIds] of turnIdsByBusinessId) {
     if (turnIds.length === 0) continue;
-    if (!encrypted || turnIds.length === 1) {
-      selected.set(businessId, turnIds.at(-1)!);
+    if (turnIds.length === 1) {
+      selected.set(businessId, turnIds[0]!);
       continue;
     }
     duplicates.push({ businessId, turnIds });
@@ -92,11 +111,12 @@ async function selectCanonicalPrimaryTurnIds(
   const toFetch: Uint8Array[] = [];
   const fetchedKeys = new Set<string>();
   for (const { turnIds } of duplicates) {
-    const earliest = turnIds[0]!;
-    const key = hex(earliest);
-    if (!knownPrimariesByTurnHex?.has(key) && !fetchedKeys.has(key)) {
-      fetchedKeys.add(key);
-      toFetch.push(earliest);
+    for (const turnId of turnIds) {
+      const key = hex(turnId);
+      if (!knownPrimariesByTurnHex?.has(key) && !fetchedKeys.has(key)) {
+        fetchedKeys.add(key);
+        toFetch.push(turnId);
+      }
     }
   }
   const fetchedByHex = new Map<string, VisibleMessageEntry['primary']>();
@@ -109,13 +129,20 @@ async function selectCanonicalPrimaryTurnIds(
     }
   }
   for (const { businessId, turnIds } of duplicates) {
-    const earliest = turnIds[0]!;
-    const key = hex(earliest);
-    const earliestPrimary = knownPrimariesByTurnHex?.get(key) ?? fetchedByHex.get(key);
-    const earliestContent = earliestPrimary
-      ? toApplicationJson(earliestPrimary.content)
-      : undefined;
-    selected.set(businessId, isAssistantPrimary(earliestContent) ? earliest : turnIds.at(-1)!);
+    const valid: Array<{ turnId: Uint8Array; content: Record<string, unknown> }> = [];
+    for (const turnId of turnIds) {
+      const key = hex(turnId);
+      const primary = knownPrimariesByTurnHex?.get(key) ?? fetchedByHex.get(key);
+      const content = primary ? toApplicationJson(primary.content) : undefined;
+      if (isValidRoostPrimaryContent(content)) {
+        valid.push({ turnId, content });
+      }
+    }
+    if (valid.length === 0) continue;
+    selected.set(
+      businessId,
+      encrypted && isAssistantPrimary(valid[0]!.content) ? valid[0]!.turnId : valid.at(-1)!.turnId
+    );
   }
   return selected;
 }
@@ -158,6 +185,7 @@ async function filterLatestVisibleEntries(
     }
   }
   return items.filter((item) => {
+    if (!isValidRoostPrimaryContent(toApplicationJson(item.primary.content))) return false;
     const latest = latestByBusinessId.get(item.primary.businessId);
     return latest !== undefined && hex(latest) === hex(item.primary.turnId);
   });
@@ -192,6 +220,7 @@ async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
+    if (!isValidRoostPrimaryContent(primaryContent)) continue;
     const ignoreForeignStates =
       item.primary.sealed === false || (encrypted && isAssistantPrimary(primaryContent));
     const states = ignoreForeignStates
@@ -497,12 +526,7 @@ export function createRoostRemoteReadSessionServices(
           visible = await handle.history.readVisibleByBusinessId(turnId);
         }
       }
-      const entry =
-        encrypted &&
-        visible.length > 1 &&
-        isAssistantPrimary(toApplicationJson(visible[0]!.primary.content))
-          ? visible[0]
-          : visible.at(-1);
+      const entry = selectValidVisibleEntry(visible, encrypted);
       if (!entry) return { state: 'missing' as const };
       const [projected] = await projectVisibleEntries(handle.history, [entry], encrypted);
       return projected

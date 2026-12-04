@@ -510,6 +510,8 @@ export class LoroDocumentManager {
    */
   private readonly sessionDocLastAccessMs = new Map<SessionId, number>();
   private readonly sessionDocCleanup = new Map<SessionId, Promise<void>>();
+  private readonly activeTransientSessionOps = new Set<Promise<unknown>>();
+  private readonly cleanupAbortController = new AbortController();
   machine: MachineDocument | null = null;
   private readonly workspaceId: WorkspaceId;
   private readonly userId: string;
@@ -2733,10 +2735,26 @@ export class LoroDocumentManager {
       throw new Error('e2ee_history_backend_unavailable');
   }
 
+  private trackTransientSessionOp<T>(op: () => Promise<T>): Promise<T> {
+    if (this.cleaningUp) {
+      return Promise.reject(new Error('Workspace document manager is closing'));
+    }
+    const promise = Promise.resolve().then(op);
+    this.activeTransientSessionOps.add(promise);
+    void promise.then(
+      () => this.activeTransientSessionOps.delete(promise),
+      () => this.activeTransientSessionOps.delete(promise)
+    );
+    return promise;
+  }
+
   async getOrCreateSessionDoc(
     sessionId: SessionId,
     options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean } = {}
   ): Promise<SessionDocument> {
+    if (this.cleaningUp) {
+      throw new Error('Workspace document manager is closing');
+    }
     this.assertHistoryBackend(options.historyBackend);
     const docId = getSessionRoomId(sessionId);
     // An activated SessionDocument owns the live cloud room from here on. Stop
@@ -2787,6 +2805,9 @@ export class LoroDocumentManager {
     // open a fresh handle; otherwise the unload could evict the document that
     // the newly activated SessionDocument is about to retain.
     const initPromise = this.withLocalDocOwnership(docId, async () => {
+      if (this.cleaningUp) {
+        throw new Error('Workspace document manager is closing');
+      }
       const sessionDoc = new SessionDocument(
         this.repo,
         sessionId,
@@ -2816,8 +2837,21 @@ export class LoroDocumentManager {
       });
       // If cleanup ran while we were initializing, destroy the orphaned doc
       // instead of registering it (cleanUp/cleanSessionDoc only sees this.sessions).
-      if (sessionDoc.isDestroyed) {
-        throw new Error(`Session doc ${sessionId} was destroyed during init`);
+      if (sessionDoc.isDestroyed || this.cleaningUp) {
+        if (!sessionDoc.isDestroyed) {
+          try {
+            await sessionDoc.destroy({ preserveStatus: true });
+          } catch (error) {
+            if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
+              this.recordEncryptedRoostHandleError(error);
+            }
+          }
+        }
+        throw new Error(
+          this.cleaningUp
+            ? 'Workspace document manager is closing'
+            : `Session doc ${sessionId} was destroyed during init`
+        );
       }
       this.sessions.set(sessionId, sessionDoc);
       this.sessionDocLastAccessMs.set(sessionId, Date.now());
@@ -2841,6 +2875,9 @@ export class LoroDocumentManager {
   }
 
   async getSessionHistorySnapshot(sessionId: SessionId): Promise<SessionHistoryInput[]> {
+    if (this.cleaningUp) {
+      throw new Error('Workspace document manager is closing');
+    }
     const active = this.sessions.get(sessionId);
     if (active) {
       this.sessionDocLastAccessMs.set(sessionId, Date.now());
@@ -2857,42 +2894,47 @@ export class LoroDocumentManager {
     // Cancel any renderer-only cloud bridge first, then serialize the complete
     // open/read/destroy lifecycle with raw leave and live SessionDocument takeover.
     this.cancelLocalDocRoomBridge(docId);
-    return await this.withLocalDocOwnership(docId, async () => {
-      const sessionDoc = new SessionDocument(
-        this.repo,
-        sessionId,
-        (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
-        this.logger,
-        this.sessionHistoryFactory ?? this.ownerHistoryRouter,
-        this.encryptedWorkspace?.repositoryDirectory,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        this.workspaceId
-      );
-      const meta = await this.repo.getDocMeta(docId);
-      const historyBackend = !isLoroRepoDocDeleted(meta)
-        ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
-        : undefined;
-      this.assertHistoryBackend(historyBackend);
-      await sessionDoc.init({
-        skipAutoRead: true,
-        ...(historyBackend ? { historyBackend } : {}),
-      });
-      try {
-        return await (await createSessionBackend(sessionDoc)).readHistory();
-      } finally {
-        try {
-          await sessionDoc.destroy({ preserveStatus: true });
-        } catch (error) {
-          if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
-            this.recordEncryptedRoostHandleError(error);
-          }
-          throw error;
+    return await this.trackTransientSessionOp(() =>
+      this.withLocalDocOwnership(docId, async () => {
+        if (this.cleaningUp) {
+          throw new Error('Workspace document manager is closing');
         }
-      }
-    });
+        const sessionDoc = new SessionDocument(
+          this.repo,
+          sessionId,
+          (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
+          this.logger,
+          this.sessionHistoryFactory ?? this.ownerHistoryRouter,
+          this.encryptedWorkspace?.repositoryDirectory,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          this.workspaceId
+        );
+        const meta = await this.repo.getDocMeta(docId);
+        const historyBackend = !isLoroRepoDocDeleted(meta)
+          ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
+          : undefined;
+        this.assertHistoryBackend(historyBackend);
+        await sessionDoc.init({
+          skipAutoRead: true,
+          ...(historyBackend ? { historyBackend } : {}),
+        });
+        try {
+          return await (await createSessionBackend(sessionDoc)).readHistory();
+        } finally {
+          try {
+            await sessionDoc.destroy({ preserveStatus: true });
+          } catch (error) {
+            if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
+              this.recordEncryptedRoostHandleError(error);
+            }
+            throw error;
+          }
+        }
+      })
+    );
   }
 
   /**
@@ -2911,77 +2953,100 @@ export class LoroDocumentManager {
     read: (sessionDoc: SessionDocument) => Promise<T>,
     options: { remoteSyncTimeoutMs: number }
   ): Promise<T> {
+    if (this.cleaningUp) {
+      throw new Error('Workspace document manager is closing');
+    }
     if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) {
       return await read(await this.getOrCreateSessionDoc(sessionId));
     }
     const docId = getSessionRoomId(sessionId);
-    const temporary = await this.withLocalDocOwnership(docId, async () => {
-      // A live owner may have adopted the doc while this read waited.
-      if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) return null;
-      const sessionDoc = new SessionDocument(
-        this.repo,
-        sessionId,
-        // A local renderer or a retained room still uses the loaded doc.
-        async (readDocId) => {
-          if (this.localRendererDocRooms.has(readDocId) || this.localDocRoomBridges.has(readDocId))
-            return;
-          await this.unloadDocRoom(readDocId);
-        },
-        this.logger,
-        this.sessionHistoryFactory ?? this.ownerHistoryRouter,
-        this.encryptedWorkspace?.repositoryDirectory,
-        undefined,
-        undefined,
-        undefined,
-        options.remoteSyncTimeoutMs,
-        this.workspaceId
-      );
-      const meta = await this.repo.getDocMeta(docId);
-      const historyBackend = !isLoroRepoDocDeleted(meta)
-        ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
-        : undefined;
-      this.assertHistoryBackend(historyBackend);
-      await sessionDoc.init({
-        skipAutoRead: true,
-        remoteSync: false,
-        ...(historyBackend ? { historyBackend } : {}),
-      });
-      // A room already retained for this doc is still in a slow or stuck first
-      // sync; waiting again would only add latency to every read.
-      const syncPending = this.localDocRoomBridges.has(docId);
-      const room = await this.joinTransientDocRoom(sessionId, docId);
-      let outcome: { ok: true; value: T } | { ok: false; error: unknown };
-      try {
-        if (room && !syncPending && options.remoteSyncTimeoutMs > 0) {
-          await withTimeout(
-            streamsRoomBinding(room).firstSyncedWithRemote,
-            options.remoteSyncTimeoutMs,
-            `Timeout waiting for transient session doc sync (room=${docId})`
-          ).catch((error: unknown) => {
-            this.logger.debug(
-              `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
-            );
-          });
+    const temporary = await this.trackTransientSessionOp(() =>
+      this.withLocalDocOwnership(docId, async () => {
+        if (this.cleaningUp) {
+          throw new Error('Workspace document manager is closing');
         }
-        outcome = { ok: true, value: await read(sessionDoc) };
-      } catch (error) {
-        outcome = { ok: false, error };
-      }
-      // Registered before the wrapper is destroyed, so its unload is skipped
-      // and the in-flight first sync is not aborted.
-      if (room) this.retainTransientDocRoom(sessionId, docId, room);
-      // The read already completed; a failed wrapper cleanup only leaves the
-      // doc loaded for its next holder and must not replace that result.
-      await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
-        if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
-          this.recordEncryptedRoostHandleError(error);
-        }
-        this.logger.debug(
-          `[${sessionId}] Transient session doc cleanup failed: ${formatErrorMessage(error)}`
+        // A live owner may have adopted the doc while this read waited.
+        if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) return null;
+        const sessionDoc = new SessionDocument(
+          this.repo,
+          sessionId,
+          // A local renderer or a retained room still uses the loaded doc.
+          async (readDocId) => {
+            if (
+              this.localRendererDocRooms.has(readDocId) ||
+              this.localDocRoomBridges.has(readDocId)
+            )
+              return;
+            await this.unloadDocRoom(readDocId);
+          },
+          this.logger,
+          this.sessionHistoryFactory ?? this.ownerHistoryRouter,
+          this.encryptedWorkspace?.repositoryDirectory,
+          undefined,
+          undefined,
+          undefined,
+          options.remoteSyncTimeoutMs,
+          this.workspaceId
         );
-      });
-      return outcome;
-    });
+        const meta = await this.repo.getDocMeta(docId);
+        const historyBackend = !isLoroRepoDocDeleted(meta)
+          ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
+          : undefined;
+        this.assertHistoryBackend(historyBackend);
+        await sessionDoc.init({
+          skipAutoRead: true,
+          remoteSync: false,
+          ...(historyBackend ? { historyBackend } : {}),
+        });
+        // A room already retained for this doc is still in a slow or stuck first
+        // sync; waiting again would only add latency to every read.
+        const syncPending = this.localDocRoomBridges.has(docId);
+        const room = this.cleaningUp ? null : await this.joinTransientDocRoom(sessionId, docId);
+        let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+        try {
+          if (room && !syncPending && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
+            const abortSignal = this.cleanupAbortController.signal;
+            let onAbort: (() => void) | undefined;
+            const cleanupAbortPromise = new Promise<void>((_, reject) => {
+              onAbort = () => reject(new Error('Workspace document manager is closing'));
+              if (abortSignal.aborted) onAbort();
+              else abortSignal.addEventListener('abort', onAbort, { once: true });
+            });
+            try {
+              await withTimeout(
+                Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
+                options.remoteSyncTimeoutMs,
+                `Timeout waiting for transient session doc sync (room=${docId})`
+              ).catch((error: unknown) => {
+                this.logger.debug(
+                  `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
+                );
+              });
+            } finally {
+              if (onAbort) abortSignal.removeEventListener('abort', onAbort);
+            }
+          }
+          outcome = { ok: true, value: await read(sessionDoc) };
+        } catch (error) {
+          outcome = { ok: false, error };
+        }
+        // Registered before the wrapper is destroyed, so its unload is skipped
+        // and the in-flight first sync is not aborted.
+        if (room && !this.cleaningUp) this.retainTransientDocRoom(sessionId, docId, room);
+        else if (room) room.unsubscribe();
+        // The read already completed; a failed wrapper cleanup only leaves the
+        // doc loaded for its next holder and must not replace that result.
+        await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
+          if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
+            this.recordEncryptedRoostHandleError(error);
+          }
+          this.logger.debug(
+            `[${sessionId}] Transient session doc cleanup failed: ${formatErrorMessage(error)}`
+          );
+        });
+        return outcome;
+      })
+    );
     if (!temporary) return await read(await this.getOrCreateSessionDoc(sessionId));
     if (!temporary.ok) throw temporary.error;
     return temporary.value;
@@ -3427,6 +3492,7 @@ export class LoroDocumentManager {
 
   async cleanUp(options: { fast?: boolean; preserveSessionStatus?: boolean } = {}) {
     this.cleaningUp = true;
+    this.cleanupAbortController.abort();
     const failures: Error[] = [];
     const recordFailure = (scope: string, cause: unknown, persistenceUnconfirmed = false) => {
       const reasons = cleanupFailureReasons(cause);
@@ -3505,13 +3571,45 @@ export class LoroDocumentManager {
     // An init rejection has no registered doc. A destroy rejection must be reported.
     await Promise.allSettled(this.pendingSessionDocs.values());
     this.pendingSessionDocs.clear();
+    const unsettledTransientOps: Promise<unknown>[] = [];
+    let encryptedTransientUnsettled = false;
+    const transientOps = [...this.activeTransientSessionOps];
+    if (transientOps.length > 0) {
+      const transientAll = Promise.allSettled(transientOps);
+      if (this.encryptedWorkspace) {
+        const budgetMs = Math.max(0, this.roostCloudHistoryDrainBudgetMs);
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          transientAll.then(() => {
+            settled = true;
+          }),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (!settled) {
+          encryptedTransientUnsettled = true;
+          unsettledTransientOps.push(transientAll);
+          recordFailure(
+            'Transient session reads',
+            new Error('Transient session reads did not finish before encrypted workspace close'),
+            true
+          );
+        }
+      } else {
+        await transientAll;
+      }
+    }
     this.localDocRoomBridges.clear();
     for (const bridge of this.localFlockRoomBridges.values()) {
       bridge.sub?.unsubscribe();
     }
     this.localFlockRoomBridges.clear();
 
-    let encryptedRoostHandleUnconfirmed = false;
+    let encryptedRoostHandleUnconfirmed = encryptedTransientUnsettled;
     for (const sessionId of [...this.sessions.keys()]) {
       const sessionDoc = this.sessions.get(sessionId);
       await attempt(
@@ -3578,18 +3676,23 @@ export class LoroDocumentManager {
     if (this.encryptedWorkspace && encryptedRoostHandleUnconfirmed) {
       await this.encryptedWorkspace.stopRpc?.().catch(() => undefined);
       if (
-        encryptedRoostDrainUnsettled &&
-        finalEncryptedDrain &&
+        (encryptedRoostDrainUnsettled || encryptedTransientUnsettled) &&
+        (!encryptedRoostDrainUnsettled || finalEncryptedDrain) &&
         !this.unresolvedEncryptedRoostHandleError &&
         !this.deferredEncryptedWorkspaceCloseAttached
       ) {
         this.deferredEncryptedWorkspaceCloseAttached = true;
         const encryptedWorkspace = this.encryptedWorkspace;
-        void finalEncryptedDrain.promise
-          .then((errors) => {
+        const drainPromise =
+          encryptedRoostDrainUnsettled && finalEncryptedDrain
+            ? finalEncryptedDrain.promise
+            : Promise.resolve([] as readonly unknown[]);
+        void Promise.all([drainPromise, Promise.allSettled(unsettledTransientOps)])
+          .then(([errors]) => {
             if (
               errors.some(isRoostHandleReleaseUnconfirmed) ||
-              this.unresolvedEncryptedRoostHandleError
+              this.unresolvedEncryptedRoostHandleError ||
+              this.activeTransientSessionOps.size > 0
             ) {
               return;
             }

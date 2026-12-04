@@ -44,6 +44,8 @@ export {
   collectPendingPermissionRequestIds,
   applyRoostPermissionResponses,
   projectRoostEntry,
+  isValidRoostPrimaryContent,
+  isValidRoostDispatchScalars,
   normalizeRoostSessionEntry,
   stripMutableUserTurnFields,
   type RoostMessageStatePatch,

@@ -2135,7 +2135,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         if (activeEnsureCount > 0) {
           activeEnsureIdle ??= Deferred.makeUnsafe<void>();
           const elapsedAfterFibers = Math.max(0, (yield* Clock.currentTimeMillis) - closeStartedAt);
-          const ensureBudgetMs = Math.max(1, backgroundBudgetMs - elapsedAfterFibers);
+          const ensureBudgetMs = Math.max(
+            acquiringFloorBudgetMs,
+            backgroundBudgetMs - elapsedAfterFibers
+          );
           const ensureOk = yield* awaitBounded(Deferred.await(activeEnsureIdle), ensureBudgetMs);
           if (!ensureOk) incompletePhases.push('active-ensure');
         }

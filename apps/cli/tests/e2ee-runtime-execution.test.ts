@@ -4955,6 +4955,80 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const queryAfterShadow = await backend.readHistoryQuery?.({ transcriptVisibility: true });
       expect(queryAfterShadow?.some((row) => row.id === 'assistant:preempted-u1')).toBe(true);
       expect(queryAfterShadow?.some((row) => row.id === 'user-after-preempted')).toBe(true);
+
+      // Final Audit P1-2, P1-3, P1-4: malformed scalar state, malformed primary items, standalone malformed primary, and malformed duplicate primary must never brick projection or dispatch index.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: `state:${userPrimaryHex}:${foreignOwnerHex}:bad-scalars`,
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'user',
+            timestamp: '2026-12-04T00:03:03.000Z',
+            status: 'invalid_status',
+            read: 'yes',
+            endedAt: 'not-a-number',
+            items: [{ type: 'text', text: 'bad scalars state' }],
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-bad-primary-items',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-bad-primary-items',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:10.000Z',
+            items: 'not-an-array',
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'standalone-malformed-primary',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({ broken: true }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: 'primary:malformed-dup',
+          parents: [],
+          content: encodeRoostContent({}),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const protectedAfterMalformed = await backend.readTurn('user-protected-1');
+      expect(protectedAfterMalformed.state).toBe('ready');
+      expect(
+        (protectedAfterMalformed as { state: 'ready'; turn: { role: string; status?: string } })
+          .turn.role
+      ).toBe('user');
+      expect(
+        (protectedAfterMalformed as { state: 'ready'; turn: { status?: string } }).turn.status
+      ).not.toBe('invalid_status');
+      const queryAfterMalformed = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      expect(queryAfterMalformed?.some((row) => row.id === 'user-protected-1')).toBe(true);
+      expect(queryAfterMalformed?.some((row) => row.id === 'user-bad-primary-items')).toBe(true);
+      expect(queryAfterMalformed?.some((row) => row.id === 'standalone-malformed-primary')).toBe(
+        false
+      );
+      const dispatchAfterMalformed = await backend.readDispatchHistory(['user-protected-1']);
+      expect(dispatchAfterMalformed.some((row) => row.id === 'user-protected-1')).toBe(true);
     } finally {
       await Promise.allSettled([
         backend.dispose?.(),

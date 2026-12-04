@@ -2441,7 +2441,10 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         if (activeJoinCount > 0) {
           activeJoinIdle ??= Deferred.makeUnsafe<void>();
           const elapsedAfterFibers = Math.max(0, (yield* Clock.currentTimeMillis) - closeStartedAt);
-          const joinBudgetMs = Math.max(1, backgroundBudgetMs - elapsedAfterFibers);
+          const joinBudgetMs = Math.max(
+            acquiringFloorBudgetMs,
+            backgroundBudgetMs - elapsedAfterFibers
+          );
           const joinOk = yield* awaitBounded(Deferred.await(activeJoinIdle), joinBudgetMs);
           if (!joinOk) incompletePhases.push('active-join');
         }

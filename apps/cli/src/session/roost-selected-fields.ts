@@ -7,6 +7,8 @@ import {
 } from '@loro-dev/roost/lody-history';
 import { decodeJson } from '@loro-dev/roost';
 import {
+  isValidRoostDispatchScalars,
+  isValidRoostPrimaryContent,
   projectRoostSegments,
   type SessionEntry,
   type RoostHistorySegment,
@@ -358,8 +360,13 @@ export async function readRoostSelectedEntries(
       member.physicalSegmentId ?? member.segmentId
     );
     const content = await selectedValue(host, member.turnId, { path: [key('content')] }, shape);
+    if (isPrimarySegmentId(member.segmentId)) {
+      if (!isValidRoostPrimaryContent(content)) continue;
+      primaries.set(member.businessId, { member, content });
+    } else if (!primaries.has(member.businessId)) {
+      continue;
+    }
     segments.push({ ...member, content, sealed: false });
-    if (isPrimarySegmentId(member.segmentId)) primaries.set(member.businessId, { member, content });
   }
   const entries = projectRoostSegments(segments) as SessionEntry[];
   for (let index = 0; index < entries.length; index++) {
@@ -395,6 +402,7 @@ export async function readRoostSelectedEntries(
           projected.id !== entry.id ||
           projected.role !== entry.role ||
           typeof projected.timestamp !== 'string' ||
+          !isValidRoostDispatchScalars(projected) ||
           (projected.items !== undefined &&
             (!Array.isArray(projected.items) || !projected.items.every(plain)))
         ) {
