@@ -877,13 +877,9 @@ it('round-trips structured E2EE IPC errors and classifies desktop storage/custod
     code: 'self_service_rate_limited',
     retryAt: 1_800_000_000_000,
   });
-  const mismatch = encodeE2eeIpcError({
-    kind: 'pairing-code-mismatch',
-    code: 'pairing-code-mismatch',
-    attemptsLeft: 2,
-  });
+  const mismatch = encodeE2eeIpcError({ kind: 'code', code: 'pairing-code-mismatch' });
   const err = await withAccountPairingCode(
     Promise.reject(new Error(`Error invoking remote: Error: ${mismatch}`))
   ).catch((cause: unknown) => cause);
-  expect(err).toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft: 2 });
+  expect(err).toMatchObject({ code: 'pairing-code-mismatch' });
 });

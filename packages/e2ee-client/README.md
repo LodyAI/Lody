@@ -272,30 +272,31 @@ workflow's.
 
 Identity protection comes from each host's platform (`PersonalHostPlatform.protection`).
 
-## Automatic device verification
+## Automatic pairing by code
 
-`./automatic-pairing` owns a ten-minute, current-workspace verification attempt.
-A personal device first verifies its retained local identity, then commits its
-P-256 ephemeral key and nonce before the new device reveals its own key. Both
-devices derive the same six-digit SAS: the new device shows it, and the approver
-signs only after the person types a matching code (`approveAutomaticPairing(id,
-code)`; the review DTO omits it). The third wrong entry declines the request on
-that approver. Lockout never waits for the relay (the hosted client queues mutations
-while offline): the native decline is bounded to five seconds, one `declined` write is
-kept outstanding, and a failed one is resent on later discovery rounds until delivered
-or expired. A restarted approver cannot regain attempts: its new
-commitment differs from the relay's frozen first responder, so the request is no
-longer approvable anywhere. Separate HKDF labels derive the
-128-bit secret used by the existing account request/approval HMAC workflow;
-neither private ephemeral keys nor the secret reach the relay. The short code is
-for comparison, never a login token or a truncated pairing secret.
+`./automatic-pairing` owns a ten-minute, current-workspace request. The new device asks
+its host for a `requester-shows` account pairing request with that deadline and no
+pairing string, so the host draws the 128-bit secret and journals the request before
+any network step; the page shows the resulting code, and a computer also shows it as the
+ordinary `lody://pair/…` QR code. It then announces the request (account, workspace,
+genesis, device name, deadline) to the account's other devices. The announcement is
+discovery only and never carries the code.
+
+An approving device first verifies its retained local identity before presenting an
+announcement. Nothing is signed until the person types, pastes or scans the new device's
+code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate the
+request under that code, and accepts it only if it names the announced workspace with
+the announced deadline (`pairing-code-mismatch` otherwise). The verified review lists the
+approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set
+once through the existing request/approval HMAC workflow. A wrong code ends nothing:
+guessing a 128-bit code is infeasible, so there is no attempt counter.
 
 The application owns this coordinator independently of content readers. Leaving a
-page or choosing Later retains the attempt in that owner; account replacement or
-shutdown disposes it. Restart loses the ephemeral secret and requires a new attempt,
-while retaining the device identity. The first responding foreground device is
-frozen for the attempt; use the help action to cancel and start again with another
-device if that responder quits. Transient errors retry exact originals. Approval
+page or choosing Later retains the request in that owner; account replacement or
+shutdown disposes it. A host restart loses the memory-only secret and requires a new
+request, while retaining the device identity. A retry after a lost reply finds the same
+retained request by its deadline; another window's open request is refused as
+`pairing-elsewhere`, never adopted or replaced. Transient errors retry exact originals. Approval
 means verified admission; the content route still opens its reader and installs the
 current key before use. Public relay terminal state cannot grant access.
 
@@ -314,7 +315,7 @@ and other workspaces are unaffected. Only an explicit new start pairs a revoked
 device again, as a fresh request without the retained-credential shortcut; a
 removed member needs a new invitation, and a new start only re-verifies.
 
-A renderer reload can lose its automatic exchange while the native account owner
+A renderer reload can lose its automatic request while the native account owner
 still holds the previous request. Recovery shows that request's workspace names
 and expiry, then requires a separate confirmation to end it. Hosts expose the
 public `lookupId` only with exact-ID cancellation support. Recovery cancels only
@@ -325,7 +326,7 @@ never calls unscoped cancellation. Retired advisory discovery rows expire natura
 the server's indexed cleanup owns erasure, so an unavailable cleanup write cannot
 undo native cancellation or prevent a fresh safe request.
 
-See the [pairing decision and protocol review limit](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#automatic-current-workspace-verification-2026-11-10).
+See the [code-only pairing decision](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
 
 ## Restore from a vault
 

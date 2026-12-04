@@ -831,9 +831,17 @@ it.each(['automatic', 'scanned'] as const)(
         return joined;
       },
       close: async () => {},
-      requestAccountPairing: async () => {
+      // Pairing again draws a fresh requester-shown code.
+      requestAccountPairing: async (input: { expiresAt?: number }) => {
         requests += 1;
-        throw new Error('e2ee_network');
+        return {
+          lookupId: 'c3'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38',
+          expiresAt: input.expiresAt,
+          status: 'waiting',
+          workspaces: [{ workspaceId, name: 'Protected', state: 'pending' }],
+        };
       },
       accountPairingRequest: async () => null,
       cancelAccountPairing: async () => {},
@@ -919,6 +927,7 @@ it.each(['automatic', 'scanned'] as const)(
       expect(container.textContent).not.toContain('e2ee.auto.revoked.title');
       expect(container.textContent).not.toContain('e2ee.auto.syncing.title');
       expect(container.textContent).toContain('e2ee.auto.waiting.title');
+      expect(requests).toBe(1);
     } finally {
       automatic.disposeAutomaticPairing();
     }
@@ -1342,7 +1351,7 @@ it.each(['held-native-round', 'late-key-notification'])(
           workspaceName: 'Protected',
           deviceName: 'Synthetic phone',
           expiresAt: Date.now() + 600_000,
-          comparisonCode: '528193',
+          pairingString: '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38',
           phase: installed ? 'joined' : 'syncing',
         };
       },
@@ -2183,7 +2192,7 @@ it('renders automatic pairing before public describe/history settle and retries 
           workspaceId,
           workspaceName: 'Protected',
           deviceName: 'Phone',
-          comparisonCode: null,
+          pairingString: null,
           expiresAt: Date.now() + 600_000,
           phase: 'preparing',
         }),

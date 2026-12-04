@@ -1087,13 +1087,6 @@ function publicE2eeFailure(error: unknown): Error {
     return projected
   }
   if (code === 'restart-required') return accountFailure(code)
-  if (code === 'pairing-code-mismatch') {
-    const attemptsLeft =
-      error && typeof error === 'object' && 'attemptsLeft' in error
-        ? (error.attemptsLeft as number | undefined)
-        : undefined
-    return createE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
-  }
   if (code === 'self_service_rate_limited') {
     const retryAt =
       error && typeof error === 'object' && 'retryAt' in error

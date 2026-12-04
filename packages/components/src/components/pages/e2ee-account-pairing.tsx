@@ -158,7 +158,7 @@ function usePoll(
     };
   }, [active, ms, subscribe, immediate]);
 }
-function CopyCodeButton({ value }: { value: string }) {
+export function CopyCodeButton({ value }: { value: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -328,9 +328,7 @@ export function E2eeAccountPairingRequest(props: {
   const { video, state: cameraState } = useQrCamera(camera, (scanned) => {
     setCamera(false);
     const value = scanned.trim();
-    const wrong = /^lody:\/\/auto-pair\?/i.test(value)
-      ? 'e2ee.instantQr.wrongRole'
-      : localCodeError(value);
+    const wrong = localCodeError(value);
     if (wrong) return setError(wrong);
     setEntering(false);
     setInput('');

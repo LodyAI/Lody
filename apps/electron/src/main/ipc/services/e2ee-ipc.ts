@@ -1655,22 +1655,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined
       // Raw causes stay in main; the IPC decorator logs rejected Errors.
       if (code && E2EE_PAIRING_REFUSAL_CODES.has(code as never)) {
-        const attemptsLeft =
-          code === 'pairing-code-mismatch' &&
-          error &&
-          typeof error === 'object' &&
-          'attemptsLeft' in error &&
-          typeof error.attemptsLeft === 'number' &&
-          Number.isSafeInteger(error.attemptsLeft) &&
-          error.attemptsLeft >= 0
-            ? error.attemptsLeft
-            : undefined
         // eslint-disable-next-line preserve-caught-error
-        throw new Error(
-          code === 'pairing-code-mismatch'
-            ? encodeE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
-            : encodeE2eeIpcError({ kind: 'code', code })
-        )
+        throw new Error(encodeE2eeIpcError({ kind: 'code', code }))
       }
       // eslint-disable-next-line preserve-caught-error
       throw new Error('e2ee_host_operation_failed')

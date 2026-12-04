@@ -25,6 +25,7 @@ import {
   parsePairingString,
   verifyPairingApprovalTag,
   verifyPairingRequestTag,
+  type PairingApproval,
   type PairingKeys,
   type PairingRequest,
   type PairingRequestRow,
@@ -56,6 +57,47 @@ const NO_INVITATION_DIGEST = new Uint8Array(32);
 const NO_INVITATION = new Uint8Array([0]);
 const isHistoryRow = (digest: Uint8Array) => digest.every((byte) => byte === 0);
 const WORKSPACE_CONCURRENCY = 4;
+
+/**
+ * The hash an approval row binds for each admitted workspace, and that the new device
+ * looks up in its verified ledger before installing (formats-v1 §17.2
+ * `admissionRecordHash`). Approver and requester share this one definition, so the
+ * ledger's record hash changes in one place.
+ */
+export const admissionRecordHash = (record: Uint8Array): Uint8Array =>
+  hashRecordBytes(record).toBytes();
+
+/** One admission an approval publishes, from the approver's journal. */
+export interface PairingApprovalAdmission {
+  readonly genesis: Uint8Array;
+  /** The approving device's identity in this workspace. */
+  readonly approver: Uint8Array;
+  /** The exact admission record this device appended. */
+  readonly record: Uint8Array;
+  /** The snapshot invitation, or `null` when the new device installs from history. */
+  readonly invitation: Uint8Array | null;
+}
+
+/**
+ * The approval the pairing secret's MAC covers: the request digest, the approving device
+ * named by the first row, and per workspace its genesis and the `admissionRecordHash` of
+ * the exact record appended, so the new device accepts only that record. Every field the
+ * tag binds is chosen here. `admissions` are in ascending genesis order.
+ */
+export const pairingApprovalOf = (
+  requestDigest: Uint8Array,
+  admissions: readonly PairingApprovalAdmission[]
+): PairingApproval => ({
+  requestDigest,
+  // Each row's record hash binds that workspace's signer; this field names the first
+  // one so the approval has a single stable approver key.
+  approverSigningPublicKey: admissions[0]!.approver,
+  rows: admissions.map((item) => ({
+    genesis: item.genesis,
+    admissionRecordHash: admissionRecordHash(item.record),
+    invitationDigest: item.invitation ? sha256(item.invitation) : NO_INVITATION_DIGEST,
+  })),
+});
 /** Default bound on waiting for first key delivery attempts before publishing. */
 const FIRST_KEY_DELIVERY_WAIT_MS = 400;
 /** Typed refusals the UI explains (`@lody/platform` `E2eeAccountPairingErrorCode`). */
@@ -545,7 +587,7 @@ export function makeAccountPairing(input: {
   const requestAccountPairing = Effect.fnUntraced(function* (options: {
     pairingString?: string;
     expiresAt?: number;
-    /** Automatic discovery must never replace another window's retained request. */
+    /** Automatic requests must never adopt or replace another window's retained request. */
     preserveExisting?: true;
     workspaceId?: string;
     workspace?: { workspaceId: string; name: string; genesisHash: string };
@@ -568,8 +610,12 @@ export function makeAccountPairing(input: {
           )
         : false;
     if (current && open && (options.pairingString === undefined || sameCode)) {
+      // An automatic request names its own deadline: another window's open request,
+      // which has a different one, is never adopted or replaced.
       if (options.expiresAt !== undefined && current.expires_at !== options.expiresAt)
-        return yield* Effect.fail(fail('pairing-tampered'));
+        return yield* Effect.fail(
+          fail(options.preserveExisting ? 'pairing-elsewhere' : 'pairing-tampered')
+        );
       // Retry the exact original; a retry never extends the request.
       const request = yield* fromResult(decodePairingRequest(current.request), 'corrupt');
       const workspaces = yield* requesterWorkspaces(hints, requestedGeneses(request));
@@ -1268,22 +1314,15 @@ export function makeAccountPairing(input: {
                 outcomes.set(item.workspace.workspaceId, 'awaiting-delivery');
             if (deliverable.length > 0 && !withheld) {
               deliverable.sort((a, b) => (a.journaled.genesis < b.journaled.genesis ? -1 : 1));
-              const approval = {
-                requestDigest: yield* fromResult(pairingRequestDigest(request), 'corrupt'),
-                // Each row's record hash binds that workspace's signer; this field
-                // names the first one so the approval has a single stable approver key.
-                approverSigningPublicKey: deliverable[0]!.workspace.signingPublicKey,
-                rows: deliverable.map((item) => ({
+              const approval = pairingApprovalOf(
+                yield* fromResult(pairingRequestDigest(request), 'corrupt'),
+                deliverable.map((item) => ({
                   genesis: item.workspace.genesis,
-                  // The ledger's own record hash, so the new device finds the record.
-                  admissionRecordHash: hashRecordBytes(
-                    new Uint8Array(item.journaled.record)
-                  ).toBytes(),
-                  invitationDigest: item.invitation
-                    ? sha256(item.invitation)
-                    : NO_INVITATION_DIGEST,
-                })),
-              };
+                  approver: item.workspace.signingPublicKey,
+                  record: new Uint8Array(item.journaled.record),
+                  invitation: item.invitation,
+                }))
+              );
               const bytes = yield* fromResult(encodePairingApproval(approval), 'invalid-input');
               const tag = yield* fromResult(pairingApprovalTag(keys, approval), 'invalid-input');
               // Never publish an approval this device could not itself verify.

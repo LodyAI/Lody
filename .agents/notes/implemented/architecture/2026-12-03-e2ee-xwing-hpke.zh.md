@@ -56,4 +56,4 @@ Owner Zixuan Chen（zxch3n）批准在生产格式冻结前将 Lody 固定 HPKE 
   - **私有托管后端：** Convex / 网关的信封帧上限、加入申请上限与 1,216 字节公钥校验位于本公开仓之外，上线对接托管服务前须同步调升至 2,048 字节信封与 1,216 字节公钥上限。
   - **WebKit 浏览器套件：** 本次验证环境未安装 Playwright WebKit 二进制，已运行 Chromium 浏览器加密与保管测试，WebKit 需在已安装对应二进制的宿主机上复验。
   - **外部密码学审计：** 新增的 `wasm/xwing-hpke` crate 及纯 JS RFC 9180 + `@noble/post-quantum` 回退目前仅经过自动化差分与 KAT 验证，须纳入后续第三方外部密码学审计范围。
-  - **六位码自动配对 ECDH：** 自动配对中的临时 P-256 ECDH 握手（`packages/e2ee-client/src/automatic-pairing-crypto.ts`）本次保持不变；它仅保护短时配对认证而非长期代次密钥。
+  - **六位码自动配对 ECDH：** 自动配对中的临时 P-256 ECDH 握手本次保持不变；它仅保护短时配对认证而非长期代次密钥。它已于 2026-12-04 移除，改用 128 位配对码（[仅配对码批准](../../proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#仅配对码批准2026-12-04)）。

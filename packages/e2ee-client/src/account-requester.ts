@@ -9,12 +9,8 @@ import type {
 } from '@lody/cloud-api';
 import { BackendError, type KeyMailbox } from '@lody/e2ee-core/services';
 import type { E2eeAccountPairingRuntime, E2eeWorkspaceRuntime } from '@lody/platform';
-import {
-  accountUserId,
-  decodeRecord,
-  hashRecordBytes,
-  type LedgerView,
-} from '@lody/e2ee-core/protocol';
+import { accountUserId, decodeRecord, type LedgerView } from '@lody/e2ee-core/protocol';
+import { admissionRecordHash as recordHashOf } from './account-pairing';
 import type {
   AccountPairingApproverFilter,
   AccountPairingApproverBatch,
@@ -542,10 +538,7 @@ export function makePortableAccountPairingRequester(input: {
                 const record = checked.history
                   .flatMap((page) => page.recordsHex)
                   .map(fromHex)
-                  .find(
-                    (bytes) =>
-                      toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                  );
+                  .find((bytes) => toHex(recordHashOf(bytes)) === toHex(admissionRecordHash));
                 if (!record) return yield* Effect.fail(fail('missing-binding'));
                 const decoded = decodeRecord(record);
                 const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
@@ -583,8 +576,7 @@ export function makePortableAccountPairingRequester(input: {
               /^(?:[0-9a-f]{2})+$/.test(hints.admissionRecordHex)
             ) {
               const bytes = fromHex(hints.admissionRecordHex);
-              if (toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash))
-                inline = bytes;
+              if (toHex(recordHashOf(bytes)) === toHex(admissionRecordHash)) inline = bytes;
             }
             const checked =
               inline && cached
@@ -599,9 +591,7 @@ export function makePortableAccountPairingRequester(input: {
               checked.history
                 .flatMap((page) => page.recordsHex)
                 .map(fromHex)
-                .find(
-                  (bytes) => toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                );
+                .find((bytes) => toHex(recordHashOf(bytes)) === toHex(admissionRecordHash));
             if (!record) return yield* Effect.fail(fail('missing-binding'));
             const decoded = decodeRecord(record);
             if (

@@ -168,7 +168,7 @@ it('browser device requests retain personal-computer consent while automatic ope
   );
 });
 
-it('automatic-capable browsers choose recovery without pairing, or consent before the existing six-digit approval flow', async () => {
+it('automatic-capable browsers choose recovery without pairing, or consent before the code approval flow', async () => {
   const { E2eeAutomaticPairingPage } =
     await import('../src/components/pages/e2ee-automatic-pairing');
   const host = requesterHost();
@@ -190,7 +190,7 @@ it('automatic-capable browsers choose recovery without pairing, or consent befor
         workspaceId: 'workspace-A',
         workspaceName: 'Alpha',
         deviceName: 'Web',
-        comparisonCode: '123456',
+        pairingString: CODE,
         expiresAt: NOW + 600_000,
       };
     },
@@ -214,7 +214,7 @@ it('automatic-capable browsers choose recovery without pairing, or consent befor
   expect(host.state).toBeNull();
   await click('e2ee.accountPair.request.start');
   expect(requested).toBe(true);
-  expect(container.textContent).toContain('123 456');
+  expect(container.textContent).toContain(CODE);
   expect(host.state).toBeNull();
 });
 
@@ -247,13 +247,29 @@ describe('instant QR join and form-factor pairing', () => {
   };
   const review = {
     id: 'request',
-    requestId: 'native-request',
     workspaceId: 'w1',
     workspaceName: 'Synthetic team',
     deviceName: 'Phone',
     expiresAt: NOW + 600_000,
     phase: 'waiting' as const,
   };
+  /** The same request once the host verified it under the entered code. */
+  const verifiedReview = {
+    ...review,
+    requestId: 'native-request',
+    workspaces: [{ workspaceId: 'w1', name: 'Synthetic team' }],
+  };
+  const enterCode = async (value: string) => {
+    const input = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const press = async (testId: string) =>
+    act(async () =>
+      document.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click()
+    );
 
   it('presents a request in a visible but unfocused window, and at once when a hidden window is shown again', async () => {
     const { E2eeAutomaticPairingInbox } =
@@ -289,11 +305,17 @@ describe('instant QR join and form-factor pairing', () => {
       await import('../src/components/pages/e2ee-automatic-pairing');
     const { ForceDesktopLayoutProvider } = await import('../src/hooks/use-mobile');
     let offers = 0;
-    const entered: [string, string, readonly string[] | undefined][] = [];
+    const checked: [string, string][] = [];
+    const approved: [string, readonly string[] | undefined][] = [];
     const runtime = {
-      pendingAutomaticPairing: async () => (entered.length ? [] : [review]),
-      approveAutomaticPairing: async (id: string, code: string, ids?: readonly string[]) => {
-        entered.push([id, code, ids]);
+      pendingAutomaticPairing: async () =>
+        approved.length ? [] : checked.length ? [verifiedReview] : [review],
+      verifyAutomaticPairingCode: async (id: string, code: string) => {
+        checked.push([id, code]);
+        return verifiedReview;
+      },
+      approveAutomaticPairing: async (id: string, ids?: readonly string[]) => {
+        approved.push([id, ids]);
       },
       declineAutomaticPairing: async () => {},
       // The Add device card keeps this offer; the approval window never starts one.
@@ -317,32 +339,63 @@ describe('instant QR join and form-factor pairing', () => {
     expect(document.querySelector('[role="tablist"]')).toBeNull();
     expect(document.querySelector('[data-testid="e2ee-approval-scan-start"]')).toBeNull();
     expect(document.body.textContent).toContain('e2ee.auto.scopeListedOne');
-    const input = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        input,
-        '654321'
-      );
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () =>
-      (
-        document.querySelector('[data-testid="e2ee-approval-authorize"]') as HTMLButtonElement
-      ).click()
-    );
+    // Nothing can be approved before the new device's code is checked.
+    expect(document.querySelector('[data-testid="e2ee-approval-authorize"]')).toBeNull();
+    await enterCode(CODE);
+    await press('e2ee-approval-check');
     await flush();
-    expect(entered).toEqual([['request', '654321', ['w1']]]);
+    expect(checked).toEqual([['request', CODE]]);
+    expect(document.querySelector('[data-testid="e2ee-approval-verified"]')).not.toBeNull();
+    await press('e2ee-approval-authorize');
+    await flush();
+    expect(approved).toEqual([['request', ['w1']]]);
     expect(offers).toBe(0);
+  });
+
+  it('refuses a malformed code locally and names a code from another request, signing nothing', async () => {
+    const { E2eeAutomaticPairingInbox } =
+      await import('../src/components/pages/e2ee-automatic-pairing');
+    const checked: string[] = [];
+    const runtime = {
+      pendingAutomaticPairing: async () => [review],
+      verifyAutomaticPairingCode: async (_id: string, code: string) => {
+        checked.push(code);
+        throw Object.assign(new Error('e2ee_pairing-code-mismatch'), {
+          code: 'pairing-code-mismatch',
+        });
+      },
+      approveAutomaticPairing: async () => {
+        throw new Error('nothing may be signed');
+      },
+      declineAutomaticPairing: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    await act(async () => root.render(<E2eeAutomaticPairingInbox runtime={runtime} />));
+    await flush();
+    await enterCode(TYPO);
+    await press('e2ee-approval-check');
+    await flush();
+    // A checksum error never reaches the host.
+    expect(checked).toEqual([]);
+    expect(document.body.textContent).toContain('e2ee.accountPair.code.');
+    await enterCode(CODE);
+    await press('e2ee-approval-check');
+    await flush();
+    expect(checked).toEqual([CODE]);
+    expect(document.body.textContent).toContain('e2ee.auto.codeMismatch');
+    // The field stays editable: a mistyped request is not ended.
+    const field = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
+    expect(field.disabled).toBe(false);
+    expect(document.querySelector('[data-testid="e2ee-approval-authorize"]')).toBeNull();
   });
 
   it('approves every listed workspace by default and passes exactly the ticked ones', async () => {
     const { E2eeAutomaticPairingInbox } =
       await import('../src/components/pages/e2ee-automatic-pairing');
     const { ForceDesktopLayoutProvider } = await import('../src/hooks/use-mobile');
-    const approved: [string, string, readonly string[] | undefined][] = [];
+    const approved: [string, readonly string[] | undefined][] = [];
     let rows = [
       {
-        ...review,
+        ...verifiedReview,
         workspaces: [
           { workspaceId: 'w1', name: 'Synthetic team' },
           { workspaceId: 'w2', name: 'Beta' },
@@ -352,8 +405,8 @@ describe('instant QR join and form-factor pairing', () => {
     ];
     const runtime = {
       pendingAutomaticPairing: async () => rows,
-      approveAutomaticPairing: async (id: string, code: string, ids?: readonly string[]) => {
-        approved.push([id, code, ids]);
+      approveAutomaticPairing: async (id: string, ids?: readonly string[]) => {
+        approved.push([id, ids]);
         rows = [];
       },
       declineAutomaticPairing: async () => {},
@@ -382,17 +435,9 @@ describe('instant QR join and form-factor pairing', () => {
     await act(async () => box('w2').click());
     expect(box('w2').getAttribute('aria-checked')).toBe('false');
     expect(authorize().textContent).toBe('e2ee.auto.authorizeSelected {"count":2}');
-    const input = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        input,
-        '123456'
-      );
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
     await act(async () => authorize().click());
     await flush();
-    expect(approved).toEqual([['request', '123456', ['w1', 'w3']]]);
+    expect(approved).toEqual([['request', ['w1', 'w3']]]);
   });
 
   it('names a single workspace without checkboxes and approves exactly that one', async () => {
@@ -400,10 +445,8 @@ describe('instant QR join and form-factor pairing', () => {
       await import('../src/components/pages/e2ee-automatic-pairing');
     const approved: (readonly string[] | undefined)[] = [];
     const runtime = {
-      pendingAutomaticPairing: async () => [
-        { ...review, workspaces: [{ workspaceId: 'w1', name: 'Synthetic team' }] },
-      ],
-      approveAutomaticPairing: async (_id: string, _code: string, ids?: readonly string[]) => {
+      pendingAutomaticPairing: async () => [verifiedReview],
+      approveAutomaticPairing: async (_id: string, ids?: readonly string[]) => {
         approved.push(ids);
       },
       declineAutomaticPairing: async () => {},
@@ -416,14 +459,6 @@ describe('instant QR join and form-factor pairing', () => {
       '[data-testid="e2ee-approval-authorize"]'
     )!;
     expect(authorize.textContent).toBe('e2ee.auto.authorize');
-    const input = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        input,
-        '123456'
-      );
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
     await act(async () => authorize.click());
     await flush();
     expect(approved).toEqual([['w1']]);
@@ -454,13 +489,6 @@ describe('instant QR join and form-factor pairing', () => {
       await flush();
       await click('e2ee.accountPair.request.haveCode');
       await click('e2ee.accountPair.request.scan');
-      // The other role's code is named, and nothing is sent.
-      await act(async () => qr.scan!('lody://auto-pair?id=request&code=123456'));
-      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-        'e2ee.instantQr.wrongRole'
-      );
-      expect(host.started).toEqual([{}]);
-      await click('e2ee.accountPair.request.scan');
       await act(async () => qr.scan!(`lody://pair/${CODE.replace(/-/g, '')}`));
       await flush();
       expect(host.started).toEqual([
@@ -472,7 +500,7 @@ describe('instant QR join and form-factor pairing', () => {
       restoreCamera();
     }
   });
-  it('guides to the six-digit flow and opens the offline code panel inside the Add device card', async () => {
+  it('guides to the code approval flow and opens the manual code panel inside the Add device card', async () => {
     const { E2eeAddDeviceCard } = await import('../src/components/pages/e2ee-instant-qr');
     const runtime = {
       accountPairingCode: async () => ({ pairingString: CODE, expiresAt: NOW + 600_000 }),
@@ -494,7 +522,7 @@ describe('instant QR join and form-factor pairing', () => {
     );
     // The card's own heading names the task; the panel adds none of its own.
     expect(text()).not.toContain('e2ee.accountPair.approve.title');
-    // The card points at the six-digit flow and offers no QR code of its own.
+    // The card points at the code approval flow and offers no QR code of its own.
     expect(text()).toContain('e2ee.addDevice.lead');
     expect(document.querySelector('[data-testid="e2ee-add-device-show-qr"]')).toBeNull();
     expect(qr.payloads).toEqual([]);
@@ -503,18 +531,20 @@ describe('instant QR join and form-factor pairing', () => {
     expect(document.querySelector('[data-testid="e2ee-add-device"]')).toBeNull();
   });
 
-  it('on a phone approves by scanning the new screen, ignoring another request without using an attempt', async () => {
+  it('on a phone checks a scanned pairing code, ignoring anything else without sending it', async () => {
     const restoreCamera = withCamera();
     const { E2eeAutomaticPairingInbox } =
       await import('../src/components/pages/e2ee-automatic-pairing');
     const { ForceMobileLayoutProvider } = await import('../src/hooks/use-mobile');
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    const entered: [string, string][] = [];
+    const checked: [string, string][] = [];
     const runtime = {
-      pendingAutomaticPairing: async () => (entered.length ? [] : [review]),
-      approveAutomaticPairing: async (id: string, code: string) => {
-        entered.push([id, code]);
+      pendingAutomaticPairing: async () => [checked.length ? verifiedReview : review],
+      verifyAutomaticPairingCode: async (id: string, code: string) => {
+        checked.push([id, code]);
+        return verifiedReview;
       },
+      approveAutomaticPairing: async () => {},
       declineAutomaticPairing: async () => {},
     } as unknown as E2eeWorkspaceRuntime;
     const scanStart = () =>
@@ -532,22 +562,24 @@ describe('instant QR join and form-factor pairing', () => {
       expect(document.querySelector('[data-testid="e2ee-approval-code"]')).not.toBeNull();
       expect(document.querySelector('[data-testid="e2ee-instant-qr"]')).toBeNull();
       await act(async () => scanStart()!.click());
-      await act(async () => qr.scan!('lody://auto-pair?id=someone-else&code=123456'));
+      await act(async () => qr.scan!('https://example.invalid/not-a-pairing-code'));
       await flush();
-      expect(entered).toEqual([]);
-      expect(document.body.textContent).toContain('e2ee.auto.scan.otherRequest');
+      expect(checked).toEqual([]);
+      expect(document.body.textContent).toContain('e2ee.auto.scan.unreadable');
       await act(async () => scanStart()!.click());
-      await act(async () => qr.scan!('lody://auto-pair?id=request&code=654321'));
+      const scanned = `lody://pair/${CODE.replace(/-/g, '')}`;
+      await act(async () => qr.scan!(scanned));
       await flush();
-      // Scanning is entering the shown code: the host still compares it before signing.
-      expect(entered).toEqual([['request', '654321']]);
+      // Scanning is entering the shown code: the host still verifies the request under it.
+      expect(checked).toEqual([['request', scanned]]);
+      expect(document.querySelector('[data-testid="e2ee-approval-verified"]')).not.toBeNull();
     } finally {
       focus.mockRestore();
       restoreCamera();
     }
   });
 
-  it('on a new phone shows its six-digit code at once, with no scan or QR code', async () => {
+  it('on a new phone shows its pairing code at once, with no scan or QR code', async () => {
     const restoreCamera = withCamera();
     const { E2eeAutomaticPairingPage } =
       await import('../src/components/pages/e2ee-automatic-pairing');
@@ -560,7 +592,7 @@ describe('instant QR join and form-factor pairing', () => {
         workspaceId: 'w1',
         workspaceName: 'Alpha',
         deviceName: 'Phone',
-        comparisonCode: phase === 'waiting' ? '123456' : null,
+        pairingString: phase === 'waiting' ? CODE : null,
         expiresAt: NOW + 300_000,
         phase,
       }),
@@ -589,7 +621,7 @@ describe('instant QR join and form-factor pairing', () => {
       await tick(2000);
       await flush();
       // The code is the page's one instruction; nothing offers to scan another device.
-      expect(text()).toContain('123 456');
+      expect(text()).toContain(CODE);
       expect(text()).toContain('e2ee.auto.showCode');
       expect(text()).not.toContain('e2ee.auto.scanJoin');
       expect(container.querySelector('[data-testid="e2ee-qr-viewfinder"]')).toBeNull();
@@ -612,7 +644,7 @@ describe('instant QR join and form-factor pairing', () => {
         workspaceId: 'w1',
         workspaceName: 'Alpha',
         deviceName: 'Desk',
-        comparisonCode: '123456',
+        pairingString: CODE,
         expiresAt: NOW + 300_000,
         phase: 'waiting',
       }),
@@ -633,8 +665,8 @@ describe('instant QR join and form-factor pairing', () => {
         )
       );
       await flush();
-      expect(qr.payloads.at(-1)).toBe('lody://auto-pair?id=request&code=123456');
-      expect(text()).toContain('123 456');
+      expect(qr.payloads.at(-1)).toBe(`lody://pair/${CODE.replace(/-/g, '')}`);
+      expect(text()).toContain(CODE);
       expect(text()).toContain('e2ee.auto.showCode');
       expect(text()).not.toContain('e2ee.auto.scanJoin');
       expect(container.querySelector('[data-testid="e2ee-qr-viewfinder"]')).toBeNull();
@@ -698,175 +730,6 @@ describe('pairing hardening', () => {
     return () => delete (navigator as { mediaDevices?: unknown }).mediaDevices;
   };
 
-  it('shows the code an external auto-pair link carried and waits for explicit approval', async () => {
-    const { E2eeAutomaticPairingInbox } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
-    const other = { ...review, id: 'other-request', deviceName: 'Other laptop' };
-    let rows: (typeof review)[] = [];
-    const entered: [string, string][] = [];
-    const joined: { pairingString: string; preserveExisting?: boolean }[] = [];
-    const runtime = {
-      pendingAutomaticPairing: async () => rows,
-      approveAutomaticPairing: async (id: string, code: string) => {
-        entered.push([id, code]);
-      },
-      declineAutomaticPairing: async () => {},
-      requestAccountPairing: async (input: {
-        pairingString: string;
-        preserveExisting?: boolean;
-      }) => {
-        joined.push(input);
-        return {
-          lookupId: 'a'.repeat(32),
-          direction: 'approver-shows',
-          pairingString: null,
-          expiresAt: NOW + 600_000,
-          status: 'joined',
-          workspaces: [{ workspaceId: 'w1', name: 'Alpha', state: 'joined', approval: 'approved' }],
-        };
-      },
-      accountPairingRequest: async () => null,
-      cancelAccountPairing: async () => {},
-    } as unknown as E2eeWorkspaceRuntime;
-    // The app was woken by the link before the request reached this device; even if another
-    // waiting row arrives ahead of it, the link claims its own row rather than the first row.
-    (window as { __LODY_PENDING_E2EE_PAIR_URL__?: string }).__LODY_PENDING_E2EE_PAIR_URL__ =
-      'lody://auto-pair?id=request&code=246810';
-    await act(async () => root.render(<E2eeAutomaticPairingInbox runtime={runtime} />));
-    await flush();
-    expect(entered).toEqual([]);
-    rows = [other, review];
-    await tick(2000);
-    await flush();
-    // External BROWSABLE links are untrusted: show the carried code to compare instead of a
-    // field to fill, and never sign without a click.
-    expect(entered).toEqual([]);
-    expect(document.body.textContent).toContain('Phone');
-    const linked = () =>
-      document.querySelector('[data-testid="e2ee-approval-linked"]')?.textContent ?? '';
-    expect(linked()).toContain('246 810');
-    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
-    // While an approval surface is already open, neither an auto-pair link for another waiting
-    // request nor a stray pair link can swap the target or start a background join.
-    await act(async () =>
-      window.dispatchEvent(
-        new CustomEvent('lody:e2ee-pair-url', {
-          detail: { url: 'lody://auto-pair?id=other-request&code=135790' },
-        })
-      )
-    );
-    await act(async () =>
-      window.dispatchEvent(
-        new CustomEvent('lody:e2ee-pair-url', {
-          detail: { url: `lody://pair/${CODE.replace(/-/g, '')}` },
-        })
-      )
-    );
-    await flush();
-    expect(joined).toEqual([]);
-    expect(document.body.textContent).toContain('Phone');
-    expect(linked()).toContain('246 810');
-    await act(async () =>
-      (
-        document.querySelector('[data-testid="e2ee-approval-authorize"]') as HTMLButtonElement
-      ).click()
-    );
-    await flush();
-    expect(entered).toEqual([['request', '246810']]);
-    rows = [review];
-    // A link for a request this device does not have opens and sends nothing.
-    await act(async () =>
-      window.dispatchEvent(
-        new CustomEvent('lody:e2ee-pair-url', {
-          detail: { url: 'lody://auto-pair?id=someone-else&code=135790' },
-        })
-      )
-    );
-    await flush();
-    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
-    expect(entered).toEqual([['request', '246810']]);
-  });
-
-  it('returns a linked code that does not match to ordinary entry, using the attempt', async () => {
-    const { E2eeAutomaticPairingInbox } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
-    const entered: string[] = [];
-    const runtime = {
-      pendingAutomaticPairing: async () => [review],
-      approveAutomaticPairing: async (_id: string, code: string) => {
-        entered.push(code);
-        throw Object.assign(new Error('e2ee_pairing-code-mismatch'), {
-          code: 'pairing-code-mismatch',
-          attemptsLeft: 2,
-        });
-      },
-      declineAutomaticPairing: async () => {},
-    } as unknown as E2eeWorkspaceRuntime;
-    (window as { __LODY_PENDING_E2EE_PAIR_URL__?: string }).__LODY_PENDING_E2EE_PAIR_URL__ =
-      'lody://auto-pair?id=request&code=246810';
-    await act(async () => root.render(<E2eeAutomaticPairingInbox runtime={runtime} />));
-    await flush();
-    expect(document.querySelector('[data-testid="e2ee-approval-linked"]')).not.toBeNull();
-    await act(async () =>
-      (
-        document.querySelector('[data-testid="e2ee-approval-authorize"]') as HTMLButtonElement
-      ).click()
-    );
-    await flush();
-    expect(entered).toEqual(['246810']);
-    expect(document.querySelector('[data-testid="e2ee-approval-linked"]')).toBeNull();
-    const field = document.querySelector('[data-testid="e2ee-approval-code"]') as HTMLInputElement;
-    expect(field.value).toBe('');
-    expect(document.body.textContent).toContain('e2ee.auto.codeMismatch');
-  });
-
-  it('never joins from a system-camera pair link on the new-device page', async () => {
-    const { E2eeAutomaticPairingPage } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
-    const requested: unknown[] = [];
-    const runtime = {
-      automaticPairingState: async () => ({
-        id: 'request',
-        workspaceId: 'w1',
-        workspaceName: 'Alpha',
-        deviceName: 'Phone',
-        comparisonCode: '123456',
-        expiresAt: NOW + 300_000,
-        phase: 'waiting',
-      }),
-      requestAccountPairing: async (input: unknown) => {
-        requested.push(input);
-        return {};
-      },
-      accountPairingRequest: async () => null,
-    } as unknown as E2eeWorkspaceRuntime;
-    (window as { __LODY_PENDING_E2EE_PAIR_URL__?: string }).__LODY_PENDING_E2EE_PAIR_URL__ =
-      `lody://pair/${CODE.replace(/-/g, '')}`;
-    await act(async () =>
-      root.render(
-        <E2eeAutomaticPairingPage
-          runtime={runtime}
-          workspaceId="w1"
-          onJoined={() => {}}
-          onBack={() => {}}
-        />
-      )
-    );
-    await flush();
-    await act(async () =>
-      window.dispatchEvent(
-        new CustomEvent('lody:e2ee-pair-url', {
-          detail: { url: `lody://pair/${CODE.replace(/-/g, '')}` },
-        })
-      )
-    );
-    await flush();
-    // The page keeps showing its own code; it never submits another device's.
-    expect(requested).toEqual([]);
-    expect(text()).toContain('123 456');
-    delete (window as { __LODY_PENDING_E2EE_PAIR_URL__?: string }).__LODY_PENDING_E2EE_PAIR_URL__;
-  });
-
   it('leaves for code pairing at once even when the relay cannot confirm the cancellation', async () => {
     const { E2eeAutomaticPairingPage } =
       await import('../src/components/pages/e2ee-automatic-pairing');
@@ -878,7 +741,7 @@ describe('pairing hardening', () => {
         workspaceId: 'w1',
         workspaceName: 'Alpha',
         deviceName: 'Desk',
-        comparisonCode: null,
+        pairingString: null,
         expiresAt: NOW + 300_000,
         phase: 'preparing',
       }),
@@ -1008,7 +871,7 @@ describe('pairing hardening', () => {
         workspaceId: 'w1',
         workspaceName: 'Alpha',
         deviceName: 'Phone',
-        comparisonCode: '123456',
+        pairingString: CODE,
         phase: 'syncing' as const,
         expiresAt: NOW + 600_000,
       }),
@@ -1070,7 +933,7 @@ describe('pairing hardening', () => {
           workspaceId: 'w1',
           workspaceName: 'Alpha',
           deviceName: 'Phone',
-          comparisonCode: '123456',
+          pairingString: CODE,
           phase: 'syncing' as const,
           expiresAt: NOW + 600_000,
         }),
@@ -1100,7 +963,7 @@ describe('pairing hardening', () => {
     }
   });
 
-  it('approver discovers a post-reveal accountPairing submission even when subscribeAutomaticPairing stays quiet', async () => {
+  it('approver discovers an announced request by polling even when subscribeAutomaticPairing stays quiet', async () => {
     const { E2eeAutomaticPairingInbox } =
       await import('../src/components/pages/e2ee-automatic-pairing');
     let submitted = false;
