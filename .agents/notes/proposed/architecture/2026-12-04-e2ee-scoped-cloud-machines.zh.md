@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-平台托管的云端机器运行在服务端管理的计算环境中，容器内没有 OS 钥匙串。若在 E2EE 工作区直接沿用现行普通机器（`kind = 1`），会把工作区组织密钥 `K_e` 与全部历史交给平台，使被攻破的云机能够反向签发执行意图控制用户本地设备，并把团队云机的生命周期与配额错误地绑定在单个成员身上。结合 owner 于 2026-12-04 给出的 12 项回复——尤其是“倾向于让云机不进入主账本”的方向——本提案在 10 个维度上对比三种放置架构：**（i）作为 `kind = 3` 进入主账本**、**（ii）独立云机账本**、以及**（iii）完全不进账本（Admin 在 `WorkspaceFlock` 签名登记 + 会话写者个人设备签发复合签名委托授权）**，并推荐 **（iii）**。采用（iii）后，**`formats-v1` 主账本零改动、不需要 `capability 3`、不需要 `SnapshotV8` 或 `stateDigestVersion = 2`**，且在结构上天然保证云机绝不接收 `K_e`、绝不能签检查点（`tag 13`）；同时实现最小权限按对话 X-Wing 授钥、硬单向跨机控制、按 `cloudDeviceId` 独立命名的通道密钥、严格 15 分钟新鲜度与设备绑定的工作区级凭证。第 1 部分说明冻结前核查的哪些结论仍然成立（v1 零字节改动；#3806/#3813 规则仍保护后续能力，#3802 实现待验收）。所有云机格式与运行时均未实现，上线前 E2EE 工作区不得接入平台托管云机。
+平台托管的云端机器运行在服务端管理的计算环境中，容器内没有 OS 钥匙串。若在 E2EE 工作区直接沿用现行普通机器（`kind = 1`），会把工作区组织密钥 `K_e` 与全部历史交给平台，使被攻破的云机能够反向签发执行意图控制用户本地设备，并把团队云机的生命周期与配额错误地绑定在单个成员身上。结合 owner 于 2026-12-04 给出的 12 项回复——尤其是“倾向于让云机不进入主账本”的方向——本提案在 10 个维度上对比三种放置架构：**（i）作为 `kind = 3` 进入主账本**、**（ii）独立云机账本**、以及**（iii）完全不进账本（Admin 在 `WorkspaceFlock` 签名登记 + 绑定每次换代记录的每纪元合格云机清单 + 会话写者个人设备签发复合签名委托授权）**，并**有条件推荐（iii）（推荐强度：中）**——前提是补齐并强制执行三条每纪元清单硬规则（每次换代跨 `tag 7/8/11/12` 只持久化并签发一份绑定已提交换代记录哈希的清单、所有发钥入口必查清单、后续换代从上一份已验清单继承）；若 owner 要求“相同的主账本安全码必须保证相同的云机清单”，则应选择 **（i）**。采用（iii）后，**`formats-v1` 主账本零改动、不需要 `capability 3`、不需要 `SnapshotV8` 或 `stateDigestVersion = 2`**，且在结构上天然保证云机绝不接收 `K_e`、绝不能签检查点（`tag 13`）；同时实现最小权限按对话 X-Wing 授钥、硬单向跨机控制、按 `cloudDeviceId` 独立命名的通道密钥、严格 15 分钟新鲜度与设备绑定的工作区级凭证。第 1 部分说明冻结前核查的哪些结论仍然成立（v1 零字节改动；#3806/#3813 规则仍保护后续能力，#3802 实现待验收）。所有云机格式与运行时均未实现，上线前 E2EE 工作区不得接入平台托管云机。
 
 ## 背景
 
@@ -57,8 +57,8 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
 
 | 对比维度 | （i）主账本 `kind = 3` | （ii）独立云机账本 | （iii）完全不进账本（推荐） |
 | --- | --- | --- | --- |
-| **可审计性** | 最强：所有成员的主账本重放与 `stateDigest`/安全码自动覆盖全部云机；授权记录在 `WorkspaceFlock`。 | 同步该账本的成员可审计，但若主账本不锚定其头哈希，恶意托管端可隐藏或分叉这本账本；授权仍在 `WorkspaceFlock`。 | 所有成员本来就同步 `K_e` 加密的 `WorkspaceFlock`，可在其中完整审计所有已登记云机及全部授权（含只读）；存在常规 CRDT 扣留风险（托管端无法伪造 Admin/授权方复合签名）。 |
-| **撤销时效与强度** | 主账本单步原子 `tag 12`（撤机 + `K_{e+1}` 换代），单一账本 15 分钟新鲜度。 | 跨两本账本非原子（云机账本撤销 + 主账本 `tag 7` 换代），各端需同步两本账本的 15 分钟新鲜度。 | `WorkspaceFlock` 复合签名撤销 + 后端撤凭证/令牌 + 主账本普通 `tag 7` 换代（`K_e -> K_{e+1}`），与 owner 第 1 项决定（保留 15 分钟宽限）完全吻合；代次内软撤销依赖托管端交付与撤令牌。 |
+| **可审计性** | 最强：所有成员的主账本重放与 `stateDigest`/安全码自动覆盖全部云机（相同安全码保证相同云机清单）；按会话授权仍在 `WorkspaceFlock`。 | 同步该账本的成员可审计，但若主账本不锚定其头哈希，恶意托管端可隐藏或分叉这本账本；授权仍在 `WorkspaceFlock`。 | 同步 `WorkspaceFlock` 的成员可验签 Admin 登记与全部授权（含只读），**但**恶意托管端可把登记只给发钥成员看、对审计成员隐藏——“先登记再发钥”只保证操作顺序，不保证全员可见，因此**相同的主账本安全码不保证相同的云机清单**。 |
+| **撤销时效与强度** | 主账本单步原子 `tag 12`（撤机 + `K_{e+1}` 换代），单一账本 15 分钟新鲜度。 | 跨两本账本非原子（云机账本撤销 + 主账本 `tag 7` 换代），各端需同步两本账本的 15 分钟新鲜度。 | 复合签名撤销 + 主账本标准换代（`tag 7/8/11/12`），配套一份绑定已提交换代记录哈希并跨纪元继承的**每纪元合格云机清单（`EpochCloudRosterV1`）**；扣留清单会令云机发钥闭门停止，不影响工作区正常运行。 |
 | **配额（第 8 项）** | 主账本重放密码学强执行（独立于 4,096 持钥上限）。 | 云机账本重放密码学强执行（独立于主账本 4,096 上限）。 | 由**托管后端**执行工作区配额 + `WorkspaceFlock` 供 Admin 审计。云机本就由平台开通，无 Admin 复合签名的 VM 毫无权限；对主账本 4,096 上限零影响。 |
 | **`machineId` 唯一性（第 9 项）** | 主账本重放双向跨种类查重（保留启用前 v1 历史）。 | 主账本看不见云机 ID，必须为云机启用独立通道命名空间（`cmf:`/`crpc:`）。 | 主账本看不见云机 ID；**按 `cloudDeviceId` 独立命名云机通道**（`flock:{w}:cmf:{cloudDeviceIdHex}`、`crpc:{cloudDeviceIdHex}`）从结构上杜绝与 `kind = 1` 碰撞，且彻底消除原地换钥的 `u16` `channelDocEpoch` 回绕上限！ |
 | **通道续期（第 11 项）** | 换代 Admin 从主账本读活跃 `kind = 3` 并向密封信箱发 `e+1` 通道授权；`channelDocEpoch` 取自账本 `replacementCount`。 | 换代 Admin 读云机账本并向信箱发 `e+1` 授权；`channelDocEpoch` 取自云机账本 `replacementCount`。 | 换代 Admin 从 `WorkspaceFlock` 读活跃登记云机并向密封信箱发 `e+1` 通道授权；原地换钥生成新 `cloudDeviceId`，在 `docEpoch = 0` 自动切换全新通道密钥。 |
@@ -79,8 +79,8 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
 ### owner 可能没考虑到的问题
 
 1. **（iii）下，读端怎么判断外部公钥现在是否仍然有效？撤销声明如果被托管端扣住会怎样？**
-   - 在（iii）下没有针对 `cloudDeviceId` 的账本 CAS：`CloudMachineRevocationV1` 存在 `WorkspaceFlock` 里。如果 Admin 仅在代次内撤销云机而**不换代 `K_e`**，恶意托管端可以扣住这条 `WorkspaceFlock` 更新，读端仍会以为该云机有效。
-   - *缓解：* 每次硬撤销都配一条主账本标准 **`tag 7` 组织密钥换代**（`K_e -> K_{e+1}`）。由于所有客户端都在 15 分钟内核验主账本，且实时写验收要求 `frame.orgEpoch == currentOrgEpoch`，即使 `WorkspaceFlock` 被扣留，`tag 7` 也会在所有已同步读端立即终结实时写验收。不伴随 `tag 7` 的代次内软撤销则依赖托管端交付与撤令牌。
+   - 在（iii）下没有针对 `cloudDeviceId` 的账本 CAS：`CloudMachineRevocationV1` 存在 `WorkspaceFlock` 里。如果 Admin 仅在代次内撤销云机而**不换代 `K_e`**，恶意托管端可以扣住这条 `WorkspaceFlock` 更新，读端或发钥方仍会以为该云机有效。
+   - *缓解（每纪元清单，§3.1）：* 硬撤销配合一次主账本组织密钥换代（`tag 7/8/11/12`），换代方用复合签名签发唯一一份绑定已提交换代记录哈希的 `EpochCloudRosterV1`，并由后续换代跨纪元继承。所有发钥入口都必须核验该清单，找不到清单即停止向云机发钥（工作区本身不受影响）。同时实时写验收要求 `frame.orgEpoch == currentOrgEpoch`，因此扣留清单或 `WorkspaceFlock` 绝不可能诱骗诚实成员向已撤销云机签发 `e+1` 密钥。不伴随换代的代次内软撤销仍依赖托管端。
 2. **成员被移除（或降级、设备被撤销）时，他签发的委托授权怎么处理？**
    - 在（i）/（ii）/（iii）三种架构下，读端都对照**主账本**核验授权方当前的成员资格、角色与 `kind = 0` 设备状态。一旦成员被移除（`tag 8`/`tag 10`）、降级为 Guest（`tag 3`）或其个人设备被撤销（`tag 5`/`tag 12`），所有读端核验到主账本后自动关闭其签发授权的实时写验收，无需在 `WorkspaceFlock` 另发撤销记录。若同时要令云机手里的该会话 `docKey` 失效，工作区执行一次 `K_e` 换代（`tag 8` / `tag 7`）。
 3. **（ii）下，两本账本之间怎么排序、怎么检查一致性、分叉了怎么处理？**
@@ -95,25 +95,25 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
    - **（i）下：** 在 `authorizeMachineExecution` / `contentPermissions` 内加 `kind === 'scoped_machine'` 分支。
    - **（ii）/（iii）下：** `cloudDeviceId` 不在主账本 `state.devices` 里，需新增并行的 `authorizeCloudMachineExecution`，同时接收主账本 `LedgerView` 与已验证的 `CloudMachineRegistrationV1`（（iii））或云机账本视图（（ii））——调用方（`kind = 0/1`、非 Guest）仍按主账本鉴权，目标云机（`cloudDeviceId`、`generationId`、未撤销）按登记声明/云机账本鉴权。云机侧验签调用方依然只看主账本。
 6. **审计能做到什么程度？**
-   - **（i）** 提供主账本 CAS 排序且绑定安全码的云机清单审计（授权审计在 `WorkspaceFlock`）。
+   - **（i）** 提供主账本 CAS 排序且绑定安全码的云机清单审计（相同安全码保证相同云机清单；`WorkspaceFlock` 中的按会话授权仍受常规 CRDT 扣留边界约束）。
    - **（ii）** 仅在客户端确认云机账本未被隐藏/分叉时提供哈希链清单审计（授权仍在 `WorkspaceFlock`）。
-   - **（iii）** 所有同步 `WorkspaceFlock` 的成员都能密码学核验全部 Admin 签名的登记/撤销和全部授权（含只读），托管端无法伪造复合签名；边界是托管端可扣留 `WorkspaceFlock` 更新，且云机清单不进入主账本安全码。
+   - **（iii）** 所有同步 `WorkspaceFlock` 的成员都能验签 Admin 登记/撤销和全部授权（含只读），**但有一项重要边界**：恶意托管端可以把某台云机的登记记录只给发钥成员看（使其合法发出会话密钥），同时对审计成员隐藏。“先登记再发钥”只保证操作顺序，**不保证**所有成员都看到了登记，因此**相同的主账本安全码可能对应不同的云机清单**——这是（iii）相对（i）放弃的核心保证。
 7. **恢复设备 `R` 如何处理云机？**
    - **（i）下：** `R` 从创世重放主账本时必须理解 `kind = 3` 与 `SnapshotV8`（并在 `K_e` 收件集合中排除 `kind = 3`）。
    - **（ii）/（iii）下：** `R` **完全不受影响**——`R` 只从创世重放冻结的 v1 主账本并恢复 `K_e`，根本不需要感知云机。
 8. **换代时云机的通道续期如何工作？**
    - **（i）下：** 换代 Admin 从主账本读活跃 `kind = 3` 并向密封信箱发 `e+1` 通道授权。
    - **（ii）下：** 换代 Admin 须先同步云机账本再发 `e+1` 通道授权。
-   - **（iii）下：** 换代 Admin 从 `WorkspaceFlock`（Admin 本来就同步）读活跃 `CloudMachineRegistrationV1` 并向不依赖 `K_e` 的密封信箱发 `e+1` 通道授权（`flock:{w}:cmf:{d}`、`crpc:{d}`）。若换代 Admin 暂时漏收某台新登记云机，其他看到 `K_{e+1}` 与 `WorkspaceFlock` 的在线 Admin/成员设备均可按 `grantId` 幂等补发 `e+1` 通道授权。
+   - **（iii）下：** 换代 Owner/Admin 从上一份已验证的 `EpochCloudRosterV1` 派生新纪元清单（绝不从原始 `WorkspaceFlock` 登记重新生成），将其绑定到已提交换代记录的哈希后发布，并向不依赖 `K_e` 的密封信箱发 `e+1` 通道授权（`flock:{w}:cmf:{d}`、`crpc:{d}`）。其他核验了新 `EpochCloudRosterV1` 的在线 Admin/成员设备也可按 `grantId` 幂等补发 `e+1` 通道授权。
 
 ### 结论：推荐方案、推荐强度与优缺点
 
-- **推荐方案：** **（iii）完全不进账本（`WorkspaceFlock` 中 Admin 复合签名登记 + 复合签名委托授权）**
-- **推荐强度：** 相对 **（ii）** 为**强推荐**（独立账本复杂度最高、双账本撤销非原子，且不锚进主账本仍防不住整本隐藏/分叉）；相对 **（i）** 为**中高强度推荐**（取决于 owner 更看重主账本零改动、对 `R` 零影响与约一半工程量，还是更看重把云机清单绑定进主账本安全码）。
+- **推荐方案：** **有条件推荐（iii）完全不进账本**，前提是补齐并强制执行每纪元合格云机清单（`EpochCloudRosterV1`）及其三条硬规则（§3.1）。
+- **推荐强度：** **中**（相对 **（ii）** 为强推荐；相对 **（i）** 为有条件推荐：补齐三条清单规则后，托管端扣留清单只会令云机发钥闭门停止，同时保持主账本冻结且 `R` 零受影响——**但如果 owner 要求相同的主账本安全码必须保证相同的云机清单，则应选择（i）**）。
 - **各方案优缺点总结：**
-  - **（i）主账本 `kind = 3`：** *优点：* 清单审计最强（主账本 CAS + 安全码）、单步原子 `tag 12` 撤机换代、账本密码学配额。*缺点：* 需引入 `capability 3` / `stateDigestVersion = 2` / `SnapshotV8`，牵动 `R` 与核心账本，迫使 v1 客户端遇 `[9, [3]]` 停机，工程量约 2 倍。
+  - **（i）主账本 `kind = 3`：** *优点：* 清单审计最强（相同安全码保证相同云机清单）、单步原子 `tag 12` 撤机换代、账本密码学配额。*缺点：* 需引入 `capability 3` / `stateDigestVersion = 2` / `SnapshotV8`，牵动 `R` 与核心账本，迫使 v1 客户端遇 `[9, [3]]` 停机，工程量约 2 倍。
   - **（ii）独立云机账本：** *优点：* 主账本冻结不动、不影响 `R`。*缺点：* 实现与审计成本最高（第二套账本/检查点/快照），双账本撤销非原子，不锚进主账本仍可能被整本隐藏或分叉。
-  - **（iii）完全不进账本：** *优点：* 主账本零改动（无需 `capability 3` / `SnapshotV8`）、不影响 `R`、结构上天然零 `K_e` 且零 `tag 13` 权限、按 `cloudDeviceId` 独立命名通道彻底消除 `machineId` 碰撞与 `u16` 换钥上限、工程量最低（约 0.8–1 倍第 4 阶段）。*缺点：* 配额由后端执行且托管端可扣留 `WorkspaceFlock` 更新（硬撤机依赖主账本 `tag 7` 换代），云机清单不进主账本安全码，且需并行的 `authorizeCloudMachineExecution` 路径。
+  - **（iii）完全不进账本 + `EpochCloudRosterV1`：** *优点：* 主账本零改动（无需 `capability 3` / `SnapshotV8`）、不影响 `R`、结构上天然零 `K_e` 且零 `tag 13` 权限、按 `cloudDeviceId` 独立命名通道彻底消除 `machineId` 碰撞与 `u16` 换钥上限、扣留清单仅令云机发钥闭门停止而不影响工作区、工程量最低（约 0.8–1 倍第 4 阶段）。*缺点：* 配额由后端执行，恶意托管端可把登记只给发钥方看而对审计方隐藏（相同安全码不保证相同云机清单），换代设备需持久化唯一清单，且需并行的 `authorizeCloudMachineExecution` 路径。
 
 **关于第 9 项（`machineId` 唯一性）在（iii）下的重新评估：** 云机不进主账本后，主账本无法感知云机 ID，强行做跨账本双向查重既不必要也增加耦合。在（iii）下改用**按 `cloudDeviceId` 独立命名的云机通道命名空间**（`flock:{w}:cmf:{cloudDeviceIdHex}`、`crpc:{cloudDeviceIdHex}`）更合适：
 - 从结构上彻底杜绝与 `kind = 1` 本地机（`flock:{w}:mf:{m}`、`rpc:{m_b64}`）的密钥碰撞；
@@ -133,9 +133,16 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
   - 写入 `WorkspaceFlock` 中只增、验签的云机登记表（`K_e` 加密，成员可读、云机不可读），并将公开元数据提交给托管后端用于签发设备绑定的工作区凭证。
   - 内容为 `[1, genesis, cloudDeviceId, keyBundle, machineId, generationId, replacesCloudDeviceId | null, registrarDeviceId, ledgerPosition, ledgerHead, possessionDigest]`，由主账本活跃 `owner` 或 `admin` 的 `kind = 0` 个人设备以**复合控制签名**（`ML-DSA-65 + ECDSA-P384`，域 `"lody-e2ee/cloud-machine-reg/v1\0"`）签发。
   - **原地换钥（`replacesCloudDeviceId != null`）：** Admin 用同一 `generationId` 与 `machineId` 为新 `keyBundle` / `cloudDeviceId` 签发新登记声明。因通道资源按 `cloudDeviceId` 命名，`MachineFlock` 与 RPC 通道密钥在 `docEpoch = 0` 自动轮换。旧会话授权**不在本地迁移**，换钥后须重新授予新 `cloudDeviceId`（怀疑云盘泄露时按第 1 项决定同时做一次 `tag 7` 组织密钥换代）。
-- **撤销（`CloudMachineRevocationV1` + `tag 7`）：**
+- **每纪元合格云机清单（`EpochCloudRosterV1`）——三条硬规则：**
+  1. **每次换代只认一份清单：** 每当 Owner/Admin 的 `kind = 0` 设备提交任意推进纪元的记录（`tag 7`、`tag 8`、`tag 12`，以及只有 Owner 能签的 `tag 11`），由**同一台换代签名设备**用复合签名签发唯一一份 `EpochCloudRosterV1`（域 `"lody-e2ee/epoch-cloud-roster/v1\0"`，绑定 `genesis`、`orgEpoch = e+1`、已验证换代记录的 `rotationRecordHash(32)`、`prevRosterHash(32) | null` 以及排序后的合格 `(cloudDeviceId, machineId, generationId)` 列表）。换代设备在本地持久化这份唯一清单，重试时只重发原件（绝不对同一 `rotationRecordHash` 签第二份冲突清单）。硬撤销时，撤销方 Admin 必须确认已提交的那条换代记录对应的清单确实排除了被撤销的 `cloudDeviceId`。
+  2. **所有发钥入口都必须查清单：** 首次授权、只读授权、续期、唤醒与补发都必须核验 `granteeDeviceId` 在当前 `orgEpoch` 已验证的 `EpochCloudRosterV1`（若采用选项 B，含已验证的纪元内追加记录）中。找不到当前纪元清单时，客户端立即停止向云机发钥（闭门拒绝），工作区其他功能不受影响。
+  3. **撤机结果跨纪元持续有效：** 下一次换代的 Owner/Admin 必须从**上一份已验证的 `EpochCloudRosterV1`**（若启用选项 B，加已验证的纪元内追加记录）继承合格云机集合，绝不从 `WorkspaceFlock` 里历史登记记录重新生成（否则恶意托管端隐藏撤销记录就会在 `e+2` 让被撤云机复活）。重新接纳已撤云机必须经 Admin 新的显式批准（以新 `cloudDeviceId` 签发新的 `CloudMachineRegistrationV1`）。
+- **纪元内新增云机（owner 待决项 2）：**
+  - *（A）等到下一次换代：* 新登记云机在下一次组织密钥换代签发 `EpochCloudRosterV1` 后才生效（最简单，但新增云机需要换代 `K_e`）。
+  - *（B）纪元内只增清单追加记录（推荐）：* 活跃 Owner/Admin 的 `kind = 0` 设备可在当前纪元内签发只增的 `EpochCloudRosterAddendumV1`（域 `"lody-e2ee/epoch-cloud-roster-addendum/v1\0"`），链式指向前一份清单或追加记录的哈希以新增 `cloudDeviceId`；移除/撤销云机仍须通过换代完成。若托管端扣留某条追加记录，该新云机只会闭门收不到授权。
+- **撤销（`CloudMachineRevocationV1` + 换代 + 清单排除）：**
   - 任意活跃 `owner` 或 `admin` 的 `kind = 0` 设备向 `WorkspaceFlock` 追加复合签名的 `CloudMachineRevocationV1`（`"lody-e2ee/cloud-machine-revoke/v1\0"`，绑定 `genesis`、`cloudDeviceId`、`machineId`、`revokerDeviceId`、`ledgerPosition`、`ledgerHead`），并通知后端吊销该 VM 的设备绑定凭证与流令牌。
-  - **硬驱逐（第 1 项决定）：** 为令已发会话与通道子密钥失效（或怀疑云盘泄露时），Admin 在主账本追加一条标准的 **`tag 7`（`publishEpoch`）**（`K_e -> K_{e+1}`）。按第 1 项决定，保留白皮书 0.21 的 15 分钟旧代写宽限，撤机保证如实限定为“被撤销云机无法解密以 `K_{e+1}` 封装的内容”。
+  - **硬驱逐（第 1 项决定）：** Admin 在主账本提交一次组织密钥换代（`tag 7` / `8` / `11` / `12`，推进 `K_e -> K_{e+1}`），并确认绑定该已提交 `rotationRecordHash` 的 `EpochCloudRosterV1` 确实排除了被撤销的 `cloudDeviceId`。按第 1 项决定，保留白皮书 0.21 的 15 分钟旧代写宽限，撤机保证如实限定为“被撤销云机无法解密以 `K_{e+1}` 封装的内容”。
 - **VM 加入锚点：** VM 从 Owner/Admin 签名的检查点锚点启动主账本验证（对照主账本 `genesis` 与 `checkpointHash`，扩展 0.21 第 5 阶段入口路径）。
 - **配额（第 8 项决定）：** 由托管后端按工作区执行（建议起步 `<= 64` 台活跃云机），与主账本 4,096 持钥活跃上限及 capability 2 个人 32/128 上限完全隔离。
 
@@ -264,14 +271,18 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
 
 ## 剩余待 owner 拍板的决定
 
-第 1、3、4、5、6、7、12 项已定，剩余三项架构级决策待 owner 最终拍板：
+第 1、3、4、5、6、7、12 项已定，剩余四项决策待 owner 最终拍板：
 
-1. **云机放置架构（第 2 部分——涵盖第 8、9、11 项）：**
-   - **推荐：（iii）完全不进账本**（`WorkspaceFlock` 中 Admin 复合签名登记 + 复合签名委托授权 + 按 `cloudDeviceId` 独立命名的 `cmf:`/`crpc:` 通道 + 后端工作区配额 + `tag 7` 换代后自动续期通道）。主账本零改动、无需 `capability 3` 与 `SnapshotV8`、实现量最低。
-   - *备选：* **（i）主账本 `kind = 3`**（账本密码学配额与 `stateDigest` 覆盖，但需 `capability 3`/`SnapshotV8`/`stateDigestVersion = 2` 且迫使 v1 客户端停机）或 **（ii）独立云机账本**（不改主账本，但复制整套账本/检查点/快照体系且双账本撤销非原子）。
-2. **已有会话的历史可见范围（第 2 项）：**
+1. **云机放置架构与安全码审计保证（第 2 部分——涵盖第 8、9、11 项）：**
+   - **有条件推荐（强度：中）：（iii）完全不进账本 + `EpochCloudRosterV1`**（`WorkspaceFlock` 中 Admin 登记、每次 `tag 7/8/11/12` 换代持久化唯一一份绑定 `rotationRecordHash` 的清单、所有发钥入口必查清单、跨纪元继承、按 `cloudDeviceId` 独立命名的 `cmf:`/`crpc:` 通道、后端工作区配额）。主账本零改动、`R` 零受影响、工程量最低。
+   - **如果 owner 要求“相同的主账本安全码必须保证相同的云机清单”，请选择（i）主账本 `kind = 3`**（在（iii）下，恶意托管端可以把登记只给发钥成员看而对审计成员隐藏，相同安全码可能对应不同的云机视图）。
+   - **不推荐（ii）独立云机账本**（复杂度最高、双账本撤销非原子，且不锚进主账本仍防不住整本隐藏或分叉）。
+2. **（iii）下纪元内新增云机的方式：**
+   - **（B）纪元内只增清单追加记录（推荐）：** Admin 签发只增的 `EpochCloudRosterAddendumV1` 链式指向前一份清单或追加记录哈希；撤销仍须换代。托管端扣留追加记录只会闭门（新云机收不到授权）。
+   - **（A）等到下一次换代：** 最简单、无需追加链，但新增云机需要一次组织密钥换代。
+3. **已有会话的历史可见范围（第 2 项）：**
    - **推荐：** 敏感会话仅需摘要时提供 **B1（摘要模式，`access = 0`，零原会话密钥与流令牌）**；用户明确需云机直接读写原会话时用 **方案 A（单会话授权，默认仅当前 `orgEpoch`，历史 `orgEpoch` 须显式勾选）**；**B2（交接后换用独立密钥实现连续读写）** 推迟到会话级 `docEpoch` 边界设计时再做。
-3. **写入历史一致性（第 10 项）：**
+4. **写入历史一致性（第 10 项）：**
    - **方案 (a) — 沿用白皮书 0.21 既有让步（推荐首版）：** 读端接受存在有效复合签名登记声明 + `ScopedWriteGrantNoticeV1`（`access == 2`，匹配 `grantId`/资源/用途/`orgEpoch`）的历史云机帧；截止后首次收到的旧帧可在本地标为 `"late"` 仅作提示。
      - *能保证什么：* 零 `K_e` 暴露、严格会话/`grantId` 边界；普通换代之后，只要所需的帧、写授权证明和密钥都拿得到，管理员没打开过某个会话也不会妨碍这个会话重放。
      - *剩余风险：* 共谋运营方可在该云机曾获 `read-write` 写权的资源、用途和纪元（含显式关闭、链下撤销或原地换钥未推进 `orgEpoch` 时的当前纪元）补写云机签名帧。
@@ -298,14 +309,14 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
 ### 需修订的 Spec 与新增格式（架构 (iii)）
 
 - **需修订的 Spec：** [白皮书](../../../../specs/e2ee/whitepaper.zh.md)（0.22+ 链下云机章节）、[基础边界](../../../../specs/e2ee-foundations.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[后端故障期间执行新鲜度](../../../../specs/e2ee/execution-freshness-outage.zh.md)。*（主账本 `formats-v1` §§1–8、`SnapshotV7` 与 `stateDigestVersion = 1` 零改动。）*
-- **需新增的字节格式规范：** `possess-cloud/v1`、`CloudMachineRegistrationV1`、`CloudMachineRevocationV1`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`（含 `access = 0` 摘要模式）、`ScopedWriteGrantNoticeV1`、`ScopedGrantCloseV1`、复合 `ScopedFrameAdditionalData`（`grantId` + `baseAdditionalData`）与外层 `scopedGrantId`，以及 `OrgMachineSharingPolicyV1`。
+- **需新增的字节格式规范：** `possess-cloud/v1`、`CloudMachineRegistrationV1`、`CloudMachineRevocationV1`、`EpochCloudRosterV1`（若选 B 含 `EpochCloudRosterAddendumV1`）、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`（含 `access = 0` 摘要模式）、`ScopedWriteGrantNoticeV1`、`ScopedGrantCloseV1`、复合 `ScopedFrameAdditionalData`（`grantId` + `baseAdditionalData`）与外层 `scopedGrantId`，以及 `OrgMachineSharingPolicyV1`。
 
 ### 实施阶段与依赖（架构 (iii)）
 
 | 阶段 | 范围 | 依赖本轮 0.21 阶段 |
 | --- | --- | --- |
-| **CM-1：Spec 与测试向量** | 确认上述 3 项剩余决策；编写链下云机字节格式 Spec 与独立 Python 测试向量（`possess-cloud/v1`、`CloudMachineRegistrationV1`、`CloudMachineRevocationV1`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`、`ScopedWriteGrantNoticeV1`、`ScopedFrameAdditionalData`）。 | 0.21 第 1 阶段（已完成）与第 2 阶段 |
-| **CM-2：登记、撤销、信箱与登记表** | 实现 `WorkspaceFlock` 中 Admin 复合签名登记/原地换钥/撤销、VM 检查点加入锚点、`ScopedKeyGrantV1`（`XWingSealedBox` 与 `cmf:`/`crpc:` 及精确 HKDF 资源表）、先写式 `WorkspaceFlock` 授权登记表（含只读）+ 不依赖 `K_e` 的密封信箱、登记/换钥初始通道授权、`tag 7` 换代通道续期、`ScopedWriteGrantNoticeV1` / `ScopedGrantCloseV1` 与 `OrgMachineSharingPolicyV1`。 | 0.21 第 4、5、6 阶段 |
+| **CM-1：Spec 与测试向量** | 确认上述 4 项剩余决策；编写链下云机字节格式 Spec 与独立 Python 测试向量（`possess-cloud/v1`、`CloudMachineRegistrationV1`、`CloudMachineRevocationV1`、`EpochCloudRosterV1` / `EpochCloudRosterAddendumV1`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`、`ScopedWriteGrantNoticeV1`、`ScopedFrameAdditionalData`）。 | 0.21 第 1 阶段（已完成）与第 2 阶段 |
+| **CM-2：登记、清单、撤销、信箱与登记表** | 实现 `WorkspaceFlock` 中 Admin 复合签名登记/原地换钥/撤销、每次换代持久化唯一的 `EpochCloudRosterV1`（覆盖 `tag 7/8/11/12`、跨纪元继承、可选只增追加记录、缺清单时发钥闭门停止）、VM 检查点加入锚点、`ScopedKeyGrantV1`（`XWingSealedBox` 与 `cmf:`/`crpc:` 及精确 HKDF 资源表）、先写式 `WorkspaceFlock` 授权登记表（含只读）+ 不依赖 `K_e` 的密封信箱、登记/换钥初始通道授权、换代通道续期、`ScopedWriteGrantNoticeV1` / `ScopedGrantCloseV1` 与 `OrgMachineSharingPolicyV1`。 | 0.21 第 4、5、6 阶段 |
 | **CM-3：执行鉴权、写白名单与托管端隔离** | 实现硬单向控制（云机零发起权、首版禁自指输入与定时任务）、调用端发任务前授钥核验与限权 MCP 凭据、15 分钟主账本无宽限新鲜度、Owner/Admin 分叉暂停权、无钥网关与持钥读端 `grantId` 绑定写白名单、实时新写拒收与历史重放校验、设备绑定 VM 工作区凭证、后端工作区配额、精确 Loro Streams 与按请求绑定的 RPC 回复令牌范围，以及 Role/MCP 按轮次注入。 | 0.21 第 4、5 阶段与 CM-2 |
 | **CM-4：验证、外部审计与上线** | 跨实现向量测试与负向/重放测试（v1 客户端绝不向链下云机发 `K_e`、未升级 v1 客户端遇未知 `signerDeviceId` 闭门拒绝、复制卷在 `K_{e+1}` 与 `cmf:`/`crpc:` 换钥/撤机后驱逐、**截止后实时新写入被拒**、**原授权下的历史帧可重放**、**旧帧不能冒用新授权 `grantId`**、`read-only` 写拒绝、父级 `fi:`/`fis:` 隔离、授权方失格自动关闭、反向控制与 Guest 唤醒拒绝），扩展外部密码学审计，通过后在 E2EE 工作区开放云机接入。 | 0.21 第 7 阶段与 CM-3 |
 
