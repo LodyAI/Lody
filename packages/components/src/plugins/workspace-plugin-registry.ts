@@ -13,7 +13,7 @@ import type {
   ClientHostBindings,
   ReadonlyJsonPrimitive,
 } from '@lody/plugin-sdk/client';
-import type { ClientCatalogInstallation } from './client-host-provider';
+import type { ClientCatalogInstallation, WorkspaceClientPlugins } from './client-host-provider';
 import { createPluginQueryBindings, type PluginCallPort } from './query-bindings';
 import { clientPluginEvents } from './client-events';
 
@@ -28,24 +28,53 @@ export type SurfaceFactory = (
     ReturnType<WorkspacePluginReads['bindings']> & {
       storage: import('@lody/plugin-sdk').PluginStorage;
       port: PluginCallPort;
+      resolveMachine: (machineId: string) => ClientCatalogInstallation;
       useNavigation: () => ReturnType<typeof useWorkspaceNavigation>;
       useExecute: () => ReturnType<typeof usePluginCommandBindings>['execute'];
       useLodyCommand: ClientHostBindings['useLodyCommand'];
     },
   assets: ClientPluginRegistry['assets']
 ) => Surfaces;
+export function routedPluginPort(
+  workspaceId: string,
+  resolveMachine: (id: string) => ClientCatalogInstallation
+): PluginCallPort {
+  return {
+    async call(method, descriptor, ref, input, callSignal) {
+      callSignal.throwIfAborted();
+      if (ref.workspaceId !== workspaceId)
+        throw Object.assign(Error('Workspace mismatch'), { code: 'forbidden' });
+      const destination = resolveMachine(ref.machineId);
+      if (!destination.machinePort)
+        throw Object.assign(Error('Missing plugin port'), { code: 'not_found' });
+      const data = await destination.machinePort.call(method, descriptor, ref, input, callSignal);
+      if (resolveMachine(ref.machineId).digest !== destination.digest)
+        throw Error('Target plugin changed');
+      return data;
+    },
+  };
+}
 export function createWorkspacePluginRegistry(
   entry: ClientCatalogInstallation,
-  port: PluginCallPort,
   reads: WorkspacePluginReads,
-  storageNamespace: string
+  owner: WorkspaceClientPlugins
 ): ClientCatalogInstallation['registry'] {
-  return (files, signal, queries) => {
+  return (files, signal, queries, primary = true) => {
+    const resolveMachine = (machineId: string) => {
+      signal.throwIfAborted();
+      if (!primary && machineId !== entry.dev.machineId)
+        throw Object.assign(Error('Target outside machine-bound contribution'), {
+          code: 'forbidden',
+        });
+      return owner.resolveMachine(entry.pluginId, machineId);
+    };
+    const port = routedPluginPort(entry.workspaceId, resolveMachine);
     const assets = createPluginAssets(entry.dev.manifest.assets ?? [], files, signal);
     const readConfig = (project?: ProjectRef) => {
       if (
         project &&
-        (project.workspaceId !== entry.workspaceId || project.machineId !== entry.dev.machineId)
+        (project.workspaceId !== entry.workspaceId ||
+          (!entry.readProject && project.machineId !== entry.dev.machineId))
       )
         throw Error('Invalid project configuration target');
       return Object.freeze(
@@ -55,7 +84,8 @@ export function createWorkspacePluginRegistry(
               return [];
             const value =
               (f.scope === 'project'
-                ? entry.inspection?.projectPreferences?.[project!.projectId]?.[key]
+                ? (entry.readProject?.(project!.machineId, project!.projectId) ??
+                    entry.projectValues?.[project!.projectId])?.[key]
                 : entry.inspection?.preferences[key]) ?? ('default' in f ? f.default : undefined);
             return value === undefined ? [] : [[key, value]];
           })
@@ -64,56 +94,89 @@ export function createWorkspacePluginRegistry(
     };
     const hooks = createPluginQueryBindings(queries, port, {
       workspaceId: entry.workspaceId,
-      machineId: entry.dev.machineId,
       signal,
     });
-    return {
-      ...createProductionSurfaces(
-        entry,
-        signal,
-        {
-          storage: clientStorage(
-            storageNamespace,
-            JSON.stringify([entry.sourceKey, entry.pluginId]),
-            signal
-          ),
-          port,
-          ...hooks,
-          ...reads.bindings(
+    const surfaces = createProductionSurfaces(
+      entry,
+      signal,
+      {
+        storage: clientStorage(
+          owner.storageNamespace,
+          JSON.stringify([entry.sourceKey, entry.pluginId]),
+          signal
+        ),
+        port,
+        resolveMachine,
+        ...hooks,
+        ...reads.bindings(
+          signal,
+          entry.pluginId,
+          entry.dev.manifest.permissions?.includes('unstable.rawState')
+        ),
+        useNavigation: () => useWorkspaceNavigation(entry.workspaceId, entry.dev.machineId, signal),
+        useExecute: () =>
+          usePluginCommandBindings(
+            entry.workspaceId,
+            entry.dev.machineId,
             signal,
-            entry.pluginId,
-            entry.dev.manifest.permissions?.includes('unstable.rawState')
-          ),
-          useNavigation: () =>
-            useWorkspaceNavigation(entry.workspaceId, entry.dev.machineId, signal),
-          useExecute: () =>
-            usePluginCommandBindings(
-              entry.workspaceId,
-              entry.dev.machineId,
-              signal,
-              entry.dev.manifest.permissions ?? [],
-              entry.reserveSession,
-              entry.pluginId
-            ).execute,
-          useLodyCommand(target, command) {
-            return usePluginCommandBindings(
-              entry.workspaceId,
-              entry.dev.machineId,
-              signal,
-              entry.dev.manifest.permissions ?? [],
-              entry.reserveSession,
-              entry.pluginId
-            ).useLodyCommand(target, command);
-          },
+            entry.dev.manifest.permissions ?? [],
+            resolveMachine,
+            entry.pluginId
+          ).execute,
+        useLodyCommand(target, command) {
+          return usePluginCommandBindings(
+            entry.workspaceId,
+            entry.dev.machineId,
+            signal,
+            entry.dev.manifest.permissions ?? [],
+            resolveMachine,
+            entry.pluginId
+          ).useLodyCommand(target, command);
         },
-        assets
-      ),
-      ...createPluginAppearance(entry, entry.dev.manifest, files, signal),
+      },
+      assets
+    );
+    const ignore = () => {};
+    return {
+      ...surfaces,
+      ...(primary
+        ? createPluginAppearance(entry, entry.dev.manifest, files, signal)
+        : {
+            settings: {
+              pages: {
+                add(spec) {
+                  if (spec.binding !== 'workspace') surfaces.settings.pages.add(spec);
+                },
+              },
+            },
+            commands: { register: ignore },
+            composer: {
+              ...surfaces.composer,
+              actions: { add: ignore },
+              slashCommands: { add: ignore },
+              beforeSend: ignore,
+            },
+            tools: { ...surfaces.tools, matchRender: ignore },
+            messages: { actions: { add: ignore }, renderBlock: ignore },
+            statusBar: { items: { add: ignore } },
+            session: { ...surfaces.session, headerActions: { add: ignore } },
+            sidebar: {
+              headerItems: { add: ignore },
+              footerItems: { add: ignore },
+              views: { add: ignore },
+              sessionRow: { decorate: ignore },
+            },
+            screens: { add: ignore },
+            themes: { add: ignore },
+            styles: { add: ignore },
+          }),
       signal,
       assets,
-      events: clientPluginEvents.subscribe(entry.workspaceId, signal, (e) =>
-        clientDiagnostics.report(entry, 'event_handler_failed', String(e))
-      ),
+      events: !primary
+        ? { on: () => ignore }
+        : clientPluginEvents.subscribe(entry.workspaceId, signal, (e) =>
+            clientDiagnostics.report(entry, 'event_handler_failed', String(e))
+          ),
       config: {
         get: <T extends Readonly<Record<string, ReadonlyJsonPrimitive>>>(project?: ProjectRef) =>
           readConfig(project) as T,

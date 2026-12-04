@@ -1,3 +1,5 @@
+import { registerPluginTools } from './plugin-tools';
+import { proposePlugin } from '../lib/plugin-proposal';
 import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
 import {
   acknowledgeFinishedOperation,
@@ -5775,6 +5777,28 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     }
   );
 
+  registerPluginTools(registerSessionTool, async (command) => {
+    const ctx = getSessionContext(),
+      source = await resolveInvokingTurnSource(),
+      auth = getCliAuthContextOrThrow('mcp'),
+      workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    if (!ctx.machineId || source.userId !== auth.userId || ctx.machineId !== auth.machineId)
+      throw Error('Plugin proposal requires the invoking machine member');
+    return withWorkspaceManager(auth, workspace, 'plugin-proposal', (manager) =>
+      proposePlugin(
+        manager,
+        {
+          workspaceId: workspace.id,
+          machineId: ctx.machineId,
+          sessionId: ctx.sessionId,
+          requesterUserId: source.userId,
+        },
+        command,
+        ctx.workdir,
+        !!getSessionCommandEnvironment()
+      )
+    );
+  });
   registerAgentRoleTools(
     registerSessionTool,
     async (command) => {

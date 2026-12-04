@@ -14,6 +14,8 @@ import {
   type WorkspaceRef,
 } from '@lody/plugin-sdk';
 import {
+  PluginSecretField,
+  PluginConfigForm,
   defineClientPlugin,
   useLody,
   useLodyCommand,
@@ -134,6 +136,15 @@ export const legacyEnvManifest: PluginManifest = {
 };
 
 export const minimalShellPlugin = defineClientPlugin((lody) => {
+  lody.commands.register({ id: 'inspect', title: 'Inspect selection', run: () => {} });
+  lody.composer.slashCommands.add({
+    name: 'outline',
+    description: 'Draft an outline',
+    run: (args) => `Outline: ${args}`,
+  });
+  lody.composer.beforeSend(({ text, signal }) => (signal.aborted ? undefined : text.trim()));
+  // @ts-expect-error A beforeSend hook cannot replace a signed execution envelope.
+  lody.composer.beforeSend(() => ({ signature: 'replacement' }));
   const signal: AbortSignal = lody.signal;
   void signal;
 
@@ -162,10 +173,31 @@ export const minimalShellPlugin = defineClientPlugin((lody) => {
   lody.settings.pages.add({
     id: 'tracker-installation-settings',
     title: 'Tracker Connection',
+    // @ts-expect-error The machine scope replaces the old installation binding.
     binding: 'installation',
     Component: () => null,
   });
 
+  lody.settings.pages.add({
+    id: 'preferences',
+    title: 'Preferences',
+    binding: 'workspace',
+    Component: ({ workspace }) => PluginConfigForm({ scope: 'workspace', target: workspace }),
+  });
+  lody.settings.pages.add({
+    id: 'credentials',
+    title: 'Credentials',
+    binding: 'machine',
+    Component: ({ machine }) =>
+      PluginSecretField({
+        target: machine,
+        fieldKey: 'token',
+        onSaved(state) {
+          // @ts-expect-error The host never returns the submitted password.
+          void state.value;
+        },
+      }),
+  });
   return async () => {};
 });
 
@@ -449,6 +481,9 @@ export async function verifyExtensibilityAndRawSnapshots(
     void nestedTurnCount;
   }
 
+  await lody.storage.update('selection', undefined, { turn: 'turn_1' });
+  // @ts-expect-error Raw reads are not part of the stable host query port.
+  void lody.readSnapshot;
   const rawSnap = await lody.unstable.readSnapshot({
     kind: 'session-transcript',
     session,

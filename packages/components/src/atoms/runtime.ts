@@ -491,6 +491,9 @@ export type WorkspaceRuntime = {
     options?: { timeoutMs?: number }
   ) => Promise<SessionDispatchTurnResponse | null>;
   /** Encrypted only: this device's signed schedule declaration, written in the same commit. */
+  signPluginOwnerSync?: (
+    pin: import('@lody/shared/plugins/workspace-entry').WorkspacePluginEntry
+  ) => Promise<string>;
   signScheduleDeclaration?: (
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
