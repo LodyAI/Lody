@@ -681,6 +681,7 @@ function createSensitivePathMatcher(args: {
   addEnvDirectory(env.KIMI_CODE_HOME, [['credentials'], ['config.toml']]);
   addEnvDirectory(env.GROK_HOME, [['auth.json'], ['config.toml']]);
   addEnvDirectory(env.PI_CODING_AGENT_DIR, [['auth.json'], ['models.json']]);
+  addEnvDirectory(env.MINIMAX_DATA_DIR, [['auth'], ['config.yaml']]);
 
   const posixEtcRoots = path.sep === '/' ? ['/etc', '/private/etc'] : [];
   const posixSystemRoots = path.sep === '/' ? ['/'] : [];
