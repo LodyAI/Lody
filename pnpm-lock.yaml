@@ -283,6 +283,9 @@ importers:
       '@effect/platform-node-shared':
         specifier: 'catalog:'
         version: 4.0.2(effect@4.0.2)
+      '@lody/plugin-sdk':
+        specifier: workspace:^
+        version: link:../../packages/plugin-sdk
       '@loro-dev/roost-node':
         specifier: 0.4.0
         version: 0.4.0
@@ -301,6 +304,9 @@ importers:
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
       ignore:
         specifier: 7.0.5
         version: 7.0.5
@@ -313,6 +319,9 @@ importers:
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
     devDependencies:
       '@agentclientprotocol/sdk':
         specifier: 'catalog:'
@@ -473,9 +482,6 @@ importers:
       effect:
         specifier: 'catalog:'
         version: 4.0.2
-      esbuild:
-        specifier: ^0.28.2
-        version: 0.28.2
       eventemitter3:
         specifier: ^5.0.1
         version: 5.0.4
@@ -569,9 +575,6 @@ importers:
       yauzl:
         specifier: ^3.4.0
         version: 3.4.0
-      zod:
-        specifier: 4.6.7
-        version: 4.6.7
       zstd-stream:
         specifier: ^1.1.0
         version: 1.1.0
@@ -2154,6 +2157,24 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.0.2(@opentelemetry/api@1.9.0)(@types/node@24.10.12)(@vitest/coverage-v8@5.0.2)(jsdom@26.1.0)(vite@8.2.2(@types/node@24.10.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.46.0)(tsx@4.23.13)(yaml@2.9.1))
+
+  packages/plugin-sdk:
+    devDependencies:
+      '@lody/ui':
+        specifier: workspace:*
+        version: link:../ui
+      '@types/react':
+        specifier: 'catalog:'
+        version: 19.2.17
+      react:
+        specifier: 'catalog:'
+        version: 19.2.0
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
 
   packages/shared:
     dependencies:
