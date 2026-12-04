@@ -339,6 +339,65 @@ describe('native encrypted workspace', () => {
       .toBe(0);
   }, 60_000);
 
+  it('an attachment whose first key install fails still attaches, and a write made meanwhile lands once keys install', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+
+    let accountOpen = false;
+    const failures: unknown[] = [];
+    const retries: Array<() => void> = [];
+    const wa = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: ws,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'token-a',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 480,
+      }),
+      syncKeyring: async () => {
+        if (!accountOpen) throw new Error('e2ee_account_unavailable');
+        await a.client.keyringConfigure(ws, genesis);
+        await a.client.keyringAdmit(ws, a.ledger.admitted);
+        await a.client.keyringInstallEpoch(ws, 0, epochKey);
+        await a.client.keyringSetSigner(ws, a.writer, seeds.a);
+        await a.client.keyringSetSealEpoch(ws, 0);
+        return { mayWrite: true };
+      },
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(a.dataDir, ws),
+      onInstallFailure: (error) => failures.push(error),
+      scheduleRetry: (retry) => {
+        retries.push(retry);
+        return () => {};
+      },
+    });
+    cleanups.push(async () => wa.close());
+    expect(failures).toHaveLength(1);
+    expect(retries).toHaveLength(1);
+
+    await createDocRoom(a.client, ws, room.id);
+    const pending = write(a.client, 'from-a-while-locked');
+    accountOpen = true;
+    retries.shift()!();
+    await pending;
+    await vi.waitFor(
+      async () =>
+        expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0),
+      { timeout: 20_000, interval: 100 }
+    );
+    const wb = await b.attach();
+    cleanups.push(async () => wb.close());
+    expect(
+      await createNativeRemoteHistoryPort(b.client, ws, room.id).readPath(['session'])
+    ).toEqual({
+      note: 'from-a-while-locked',
+    });
+  }, 60_000);
+
   it('a first read of a room another device wrote pulls it before answering', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);

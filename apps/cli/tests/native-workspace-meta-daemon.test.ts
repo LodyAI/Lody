@@ -831,6 +831,98 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
   }, 60_000);
 
+  it('a migrated encrypted workspace whose keys cannot install at startup still opens on the engine', async () => {
+    process.env.LODY_PLATFORM = 'cloud';
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
+    const ws = 'ws-e2ee-keys-later';
+    const sessionDoc = getSessionRoomId('keys-later' as SessionId);
+    const dataDir = nativeRepoDataDir('cloud');
+    const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
+    const openStore = () => createCliSqliteRepoStore(ws as WorkspaceId, undefined, storeDir);
+    const released = await LoroRepo.create<JsonObject>({
+      storageAdapter: (await openStore()).storageAdapter,
+      metaDebounceCommitMs: 0,
+    });
+    await released.upsertDocMeta(sessionDoc, { title: 'still listed' });
+    await released.flush();
+    await released.destroy();
+
+    const { client } = await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir,
+    });
+    const seed = new Uint8Array(32).fill(0x11);
+    const signer = new Uint8Array(
+      createPublicKey(
+        createPrivateKey({
+          key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+          format: 'der',
+          type: 'pkcs8',
+        })
+      )
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-32)
+    );
+    const start = async (keysAvailable: boolean) => {
+      const store = await openStore();
+      let handle: { close(): void } | undefined;
+      let wipe = false;
+      const native = await openNativeWorkspaceMeta(
+        ws,
+        store.storageAdapter,
+        store.dbPath,
+        logger(),
+        {
+          attachNativeEngine: async () => {
+            handle = await attachNativeEncryptedWorkspace({
+              client,
+              workspaceId: ws,
+              genesisHash: '42'.repeat(32),
+              writer: 'machine-daemon',
+              contentToken: async () => {
+                throw new Error('synthetic_offline');
+              },
+              syncKeyring: async () => {
+                if (!keysAvailable) throw new Error('e2ee_account_unavailable');
+                await client.keyringConfigure(ws, new Uint8Array(32).fill(0x42));
+                await client.keyringAdmit(ws, [signer]);
+                await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
+                await client.keyringSetSigner(ws, 'machine-daemon', seed);
+                await client.keyringSetSealEpoch(ws, 0);
+                return { mayWrite: true };
+              },
+              pendingWipe: {
+                read: async () => wipe,
+                write: async () => void (wipe = true),
+                clear: async () => void (wipe = false),
+              },
+              identities: nativeLocalIdentities(dataDir, ws),
+              scheduleRetry: () => () => {},
+            });
+          },
+          confirmed: cliLegacyConfirmedVersions(store, () => 'lody-e2ee-test'),
+        }
+      );
+      const repo = await LoroRepo.createWithExternalMetadata<JsonObject>(
+        {
+          storageAdapter: store.storageAdapter,
+          externalFlockDocs: native.flockDocs,
+          externalDocs: native.docs,
+        },
+        native.meta
+      );
+      try {
+        return (await repo.getDocMeta(sessionDoc))?.meta.title;
+      } finally {
+        await repo.destroy();
+        await native.meta.close();
+        handle?.close();
+      }
+    };
+    expect(await start(true)).toBe('still listed');
+    expect(await start(false)).toBe('still listed');
+  }, 60_000);
+
   it('an encrypted upgrade queues only what the legacy remote never confirmed', async () => {
     process.env.LODY_PLATFORM = 'cloud';
     for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';

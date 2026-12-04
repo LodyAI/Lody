@@ -459,7 +459,18 @@ unconfigured remote is therefore retried on its own backoff from 1 s, doubling t
 30 seconds, until it is configured or the attachment closes: until then nothing
 uploads or pulls, so a longer cap held offline writes for minutes after the
 network returned. A refresh restarts the backoff. Desktop main logs the first
-failed attempt and every tenth (`content remote not configured yet`).
+failed attempt and every tenth (`content remote not configured yet`). A failed
+key install (the account not open yet) no longer fails the attachment, so
+admission does not send a window to the legacy path for its whole run: the
+writer stays pending as after a host restart, the install is retried on the same
+backoff and on every refresh, and a write waits for the writer like any write in
+a restart window (`NATIVE_WRITER_WAIT_MS`). The engine refuses a write whose
+writer is not bound on this connection, so a write past that wait fails visibly,
+as an encrypted send does while the account cannot sign. Main logs the first
+failed install and every tenth (`engine keys not installed yet`). A daemon start
+that still has to import its replica writes under that writer too, so with the
+keys unavailable that first import waits and fails; a migrated workspace opens
+without writing.
 
 The engine answers reads from its local copy, so a room only another device wrote
 reads empty until something pulls it. Once the remote is configured, the
