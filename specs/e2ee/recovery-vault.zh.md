@@ -1,7 +1,7 @@
 # 恢复 vault
 
-Status: approved · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复文件服务定位符)
-Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
+Status: draft · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）
+Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复文件服务定位符) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
 Translation: current
 
 [English](recovery-vault.md)
@@ -10,7 +10,7 @@ Translation: current
 
 2026-10-28，owner Zixuan Chen（zxch3n）仅批准以下边界，见[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md)（[批准记录更新 #2032](https://github.com/LodyAI/Lody/pull/2032)）：恢复设备登记保留现有账本 tag 4 和 `lody-e2ee/possess/v2\0` 字节，genesis 不变。加密恢复包使用 `formatVersion: 1`，保存恢复 generation 和可信账本材料；可信锚来自通过认证的恢复包，见[下文提议](#可信锚)。来源定位符或服务端响应本身都不能确立可信锚，任何恢复包也不能证明账本已是最新 head。
 
-恢复验收前须导入 R 的密钥、从恢复包的 genesis 重放账本、实际解密发给 R 的当前代信封，并根据账本承诺核对恢复出的代钥。R 的签名绑定加密公钥，但单凭签名不能证明加密私钥持有。包版本和上述边界于 2026-10-28 获批；2026-10-31 owner 批准了本 Spec 整体（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复保险库桌面接入)）。恢复保险库仍不在 MVP 内。core 恢复包已携带 `formatVersion: 1`，拒绝缺失或其他版本；私钥必须是 Ed25519 与 X25519 的 48 字节 RFC 8410 PKCS#8 精确编码（owner 已于 2026-10-31 接受，见批准记录）。批准不代表已部署或真机行为已通过验收。
+恢复验收前须导入 R 的密钥、从恢复包的 genesis 重放账本、实际解密发给 R 的当前代信封，并根据账本承诺核对恢复出的代钥。R 的签名绑定加密公钥，但单凭签名不能证明加密私钥持有。包版本和上述边界于 2026-10-28 获批；2026-10-31 owner 批准了本 Spec 整体（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复保险库桌面接入)）。恢复保险库仍不在 MVP 内。core 恢复包携带 `formatVersion: 1`，拒绝缺失或其他版本；`signingPrivate` 必须是 48 字节 RFC 8410 PKCS#8 Ed25519 精确编码，`encryptionPublic` 为 1,216 字节 X-Wing 公钥，`encryptionPrivate` 为 32 字节 X-Wing 种子，`credentialSecret` 为独立随机的 32 字节秘密。批准不代表已部署或真机行为已通过验收。
 
 ## 恢复材料与密文
 
@@ -110,11 +110,11 @@ Windows Hello 或凭据提示。这是对"个人设备密钥无需每次批准"�
 平台无法强制用户在场时不保存 V，需要 V 时由用户选择恢复文件。不允许无感保存 V。保存 V
 后，新工作区的设置和每代测试无需再提供文件。
 
-**恢复设备认证。** R 的服务访问凭据用 HKDF-SHA256 从 R 的 32 字节 Ed25519 私钥种子派生，
-salt 为 genesis 哈希，info 为 `lody-e2ee/recovery-credential/v1\0` 后接 R 的签名公钥。
+**恢复设备认证。** R 的服务访问凭据用 HKDF-SHA256 从加密恢复包中独立随机的 32 字节 `credentialSecret` 派生，
+salt 为 genesis 哈希，info 为 `lody-e2ee/recovery-credential/v2\0` 后接 `membershipId`（与 R 的 Ed25519 签名种子解耦）。
 个人设备追加 R 的接纳记录时，通过现有 `credentialHash` 字段登记派生凭据的 SHA-256。
 恢复时，新设备从解密后的恢复包派生同一凭据，用于 R 的邮箱读取和 C 的接纳追加，随后丢弃。
-恢复包格式不变；持有 R 私钥本就具备 R 的账本权限，凭据不带来新能力。
+持有 R 恢复包本就具备 R 的账本权限，凭据不带来新能力。
 
 **恢复与通知。** 设备上没有某工作区身份时，"从恢复文件恢复"与配对并列。流程打开保险库，
 从恢复包的 genesis 验证账本，解密 R 的当前代信封并核对承诺，再由 R 接纳新的个人设备 C。C 的
@@ -125,8 +125,9 @@ salt 为 genesis 哈希，info 为 `lody-e2ee/recovery-credential/v1\0` 后接 R
 **Passkey PRF。** 桌面 passkey 支持使用原生 macOS AuthenticationServices 模块，属于
 [passkey 解锁](#passkey-解锁)的一部分。Windows 和 Linux 桌面使用恢复文件。
 
-**恢复包私钥。** owner 已接受两个私钥均为 48 字节 RFC 8410 PKCS#8 精确编码
-（[#2124](https://github.com/LodyAI/Lody/pull/2124)）。
+**恢复包私钥。** `signingPrivate` 为 48 字节 RFC 8410 PKCS#8 Ed25519 精确编码，
+`encryptionPublic` 为 1,216 字节 X-Wing 公钥，`encryptionPrivate` 为 32 字节 X-Wing 种子，
+`credentialSecret` 为独立随机的 32 字节秘密（冻结前 X-Wing 修订，取代 [#2124](https://github.com/LodyAI/Lody/pull/2124) 中的 48 字节 X25519 PKCS#8）。
 
 **服务端与当前缺口。** 服务端只保存 `packages/cloud-api` 已声明的不透明不可变条目与索引 CAS，
 按账号隔离；CAS 在同一事务内检查所有被引用条目都存在。按 2026-11-05 的核查，私有后端已在

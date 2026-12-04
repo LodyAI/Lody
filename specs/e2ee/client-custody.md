@@ -1,7 +1,7 @@
 # Web and mobile personal-device custody
 
-Status: approved · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
+Status: draft · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md))
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
 
 Previously approved baseline: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
 Translation: current
@@ -10,11 +10,11 @@ Translation: current
 
 An existing encrypted workspace can admit a browser profile or mobile installation
 as a personal device through the existing desktop approval flow. Login alone does
-not admit it. Each installation owns independent Ed25519/X25519 keys; tabs and
-workers in one profile share one controlled installation. This Spec extends the
-platform boundary without changing ledger v1, HPKE, signed bytes or content formats.
-It does not enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
-identifies the exact approved revision and its scope. The recovery vault has
+not admit it. Each installation owns independent Ed25519 signing and X-Wing (32-byte seed)
+encryption keys; tabs and workers in one profile share one controlled installation.
+This Spec extends the platform boundary using core's current ledger v1, X-Wing HPKE,
+signed bytes and content formats. It does not enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
+identifies the earlier approved baseline and its scope. The recovery vault has
 its own approval and is outside this work.
 
 ## Trust and protection
@@ -26,8 +26,9 @@ against malicious delivery, XSS, extensions or a compromised browser, nor promis
 hardware resistance to profile copying or reliable JavaScript zeroization. CSP,
 reviewed dependencies and controlled releases mitigate that accepted boundary.
 
-Use pure-JS Ed25519/X25519 with core's fixed strict signature verifier, existing
-HPKE parameters and secure random source. Native curve support is optional;
+Use Ed25519 signing and X-Wing (`0x647A`) HPKE (WASM primary, pure-JS fallback when
+WASM is unavailable) with core's fixed strict signature verifier, current HPKE parameters
+and secure random source. Native curve support is optional;
 iOS/iPadOS 16.4 remains supported. No global WebCrypto replacement or injectable
 verifier is permitted. Mathematical verification grants neither current device
 permission nor execution authority. Host checks remain bound to a genuine verified

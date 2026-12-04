@@ -454,7 +454,7 @@ describe('authenticated SQLite key mailbox', () => {
               hex(f.owner.raw),
               '02'.repeat(16),
               'ff'.repeat(32),
-              new Uint8Array(513)
+              new Uint8Array(2049)
             );
           } finally {
             db.close();

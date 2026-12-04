@@ -17,7 +17,7 @@ const PHASES: readonly ReceiveTaskPhase[] = [
   'Revoked',
 ];
 const SELECT =
-  'SELECT id,CASE WHEN length(body)<=256 THEN body ELSE NULL END AS body,CASE WHEN length(frame)<=512 THEN frame ELSE NULL END AS frame,CASE WHEN length(publication)<=8192 THEN publication ELSE NULL END AS publication,CASE WHEN length(report)<=512 THEN report ELSE NULL END AS report,phase FROM receive_tasks';
+  'SELECT id,CASE WHEN length(body)<=256 THEN body ELSE NULL END AS body,CASE WHEN length(frame)<=2048 THEN frame ELSE NULL END AS frame,CASE WHEN length(publication)<=8192 THEN publication ELSE NULL END AS publication,CASE WHEN length(report)<=512 THEN report ELSE NULL END AS report,phase FROM receive_tasks';
 const blob = (value: unknown) => (value instanceof Uint8Array ? new Uint8Array(value) : null);
 
 /**
@@ -39,7 +39,7 @@ export const sqliteReceiveJournal = (options: SqliteFileOptions) =>
         error: fail,
         initialize(connection) {
           connection.exec(`CREATE TABLE receive_meta(id INTEGER PRIMARY KEY CHECK(id=1),genesis TEXT NOT NULL,recipient TEXT NOT NULL);
-            CREATE TABLE receive_tasks(id TEXT PRIMARY KEY,body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 256),frame BLOB CHECK(length(frame) BETWEEN 1 AND 512),publication BLOB CHECK(length(publication) BETWEEN 1 AND 8192),report BLOB CHECK(length(report) BETWEEN 1 AND 512),phase TEXT NOT NULL CHECK(phase IN ('Install','Report','Reported','Obsolete','Revoked')),consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)));
+            CREATE TABLE receive_tasks(id TEXT PRIMARY KEY,body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 256),frame BLOB CHECK(length(frame) BETWEEN 1 AND 2048),publication BLOB CHECK(length(publication) BETWEEN 1 AND 8192),report BLOB CHECK(length(report) BETWEEN 1 AND 512),phase TEXT NOT NULL CHECK(phase IN ('Install','Report','Reported','Obsolete','Revoked')),consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)));
             CREATE INDEX receive_pending ON receive_tasks(phase,id);`);
           connection
             .prepare('INSERT INTO receive_meta(id,genesis,recipient) VALUES(1,?,?)')

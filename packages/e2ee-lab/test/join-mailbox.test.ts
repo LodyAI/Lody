@@ -10,7 +10,7 @@ import { prepareJoinRequest } from '@lody/e2ee-core/protocol';
 import type { LedgerView } from '@lody/e2ee-core';
 import { makeLabJoinMailbox, labJoinWire } from '../src/platform/join-mailbox';
 
-import { history } from './ledger-fixture';
+import { history, xwingPk } from './ledger-fixture';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 const ok = Result.getOrThrow;
@@ -46,7 +46,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
           genesis: f.anchor,
           requestId: ok(Bytes.requestId(new Uint8Array(16).fill(126))),
           userId: ok(Bytes.userId(new Uint8Array(32).fill(127))),
-          encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(28))),
+          encryptionPublicKey: xwingPk(28),
           expiresAt: null,
           signer: outsider,
         })
@@ -129,7 +129,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(130))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(131))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(32))),
+              encryptionPublicKey: xwingPk(32),
               expiresAt: 1,
               signer: outsider,
             });
@@ -193,7 +193,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(134))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(135))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(36))),
+              encryptionPublicKey: xwingPk(36),
               expiresAt: null,
               signer: outsider,
             });
@@ -260,7 +260,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(140))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(141))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(42))),
+              encryptionPublicKey: xwingPk(42),
               expiresAt: null,
               signer: outsider,
             });
@@ -273,8 +273,10 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
                 })
               );
             expect(
-              (yield* post({ ...labJoinWire(request), encryptionPublicKey: 'aa'.repeat(32) }))
-                .status
+              (yield* post({
+                ...labJoinWire(request),
+                encryptionPublicKey: Buffer.from(xwingPk(0xaa).toBytes()).toString('hex'),
+              })).status
             ).toBe(400);
             const wrongSigner = yield* prepareJoinRequest({
               ...request,

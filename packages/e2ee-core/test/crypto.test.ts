@@ -24,6 +24,7 @@ import * as Signing from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import * as Snapshots from '@lody/e2ee-core/protocol';
 import { encodeCbor, type CborValue } from '../src/internal/foundation/cbor';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import {
   Bytes,
   deriveContentKey,
@@ -576,10 +577,11 @@ describe('ledger-bound signed document workflows', () => {
     const rows = [
       record([
         1,
+        1,
         owner.raw,
         new Uint8Array(32).fill(10),
         new Uint8Array(16).fill(10),
-        new Uint8Array(32).fill(100),
+        deriveXWingPublicKey(new Uint8Array(32).fill(100))!,
         realCommitment
           ? read(
               EpochKeys.commitEpochKey(
@@ -603,7 +605,7 @@ describe('ledger-bound signed document workflows', () => {
     const append = (op: readonly CborValue[]) =>
       rows.push(record([Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner.raw, op]));
     const addPhone = () => {
-      const enc = new Uint8Array(32).fill(102);
+      const enc = deriveXWingPublicKey(new Uint8Array(32).fill(102))!;
       const proof = phone.signBytes(
         tag(
           'possess/v2',
@@ -1174,7 +1176,7 @@ describe('ledger-bound signed document workflows', () => {
           new Uint8Array(16).fill(11),
           new Uint8Array(32).fill(11),
           f.attacker.raw,
-          new Uint8Array(32).fill(103),
+          deriveXWingPublicKey(new Uint8Array(32).fill(103))!,
           null,
         ] as const;
         const message = new Uint8Array(
@@ -2687,10 +2689,11 @@ describe('ledger-bound signed document workflows', () => {
       const records = [
         record([
           1,
+          1,
           owner.raw,
           new Uint8Array(32).fill(10),
           new Uint8Array(16).fill(10),
-          new Uint8Array(32).fill(100),
+          deriveXWingPublicKey(new Uint8Array(32).fill(100))!,
           zero.toBytes(),
         ]),
       ];
@@ -2706,7 +2709,7 @@ describe('ledger-bound signed document workflows', () => {
       const append = (op: readonly CborValue[]) =>
         records.push(record([Ledger.hashRecordBytes(records.at(-1)!).toBytes(), owner.raw, op]));
       const admit = (target: ReturnType<typeof identity>, kind: number) => {
-        const enc = new Uint8Array(32).fill(120 + kind);
+        const enc = deriveXWingPublicKey(new Uint8Array(32).fill(120 + kind))!;
         const proof = target.signBytes(
           domain(
             'possess/v2',

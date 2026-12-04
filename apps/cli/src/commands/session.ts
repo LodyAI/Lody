@@ -33,6 +33,7 @@ export {
   SessionRunConfigValidationError,
 } from './session-catalog-read';
 import { sessionInboxCommand } from './session-inbox';
+import { completionItems, summarizeCompletionCounts } from '@/orchestration/inbox/model';
 import {
   formatDidYouMeanSuffix,
   resolveMcpAgentConfigSelection,
@@ -440,6 +441,7 @@ export type SessionTranscriptEntry = {
   role: SessionTranscriptRole;
   author?: MessageAuthor;
   timestamp: string;
+  completedAt?: string;
   text: string;
 };
 
@@ -605,7 +607,34 @@ function formatTranscriptImage(item: Extract<MessageContent, { type: 'image' }>)
   return fileName ? `[image: ${fileName}]` : '[image]';
 }
 
-function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
+function formatOperationCompletionSummary(
+  item: Extract<MessageContent, { type: 'operation_completion' }>
+): string {
+  const { completion } = item;
+  if (completion.type === 'error') {
+    const msg = completion.error.message.replace(/\s+/g, ' ').trim().slice(0, 200);
+    return `[operation_completion ${item.operationId} (${item.operationKind}): error ${completion.error.code}${msg ? ` - ${msg}` : ''}]`;
+  }
+  const items = completionItems(completion);
+  const targets: string[] = [];
+  for (const entry of items) {
+    if (targets.length < 5 && entry.target?.sessionId) {
+      targets.push(
+        entry.label ? `${entry.label}(${entry.target.sessionId})` : entry.target.sessionId
+      );
+    }
+  }
+  const counts = summarizeCompletionCounts(items);
+  const targetSuffix = targets.length
+    ? `; targets: ${targets.join(', ')}${items.length > targets.length ? `, +${items.length - targets.length} more` : ''}`
+    : '';
+  return `[operation_completion ${item.operationId} (${item.operationKind}): ${completion.type}${counts ? ` (${counts})` : ''}${targetSuffix}]`;
+}
+
+function formatVisibleTranscriptItem(
+  item: MessageContent,
+  options?: { summarizeOperationCompletions?: boolean }
+): string | undefined {
   if (item.type === 'text') {
     return normalizeCliValue(item.text);
   }
@@ -620,6 +649,9 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
   }
 
   if (item.type === 'operation_completion') {
+    if (options?.summarizeOperationCompletions) {
+      return formatOperationCompletionSummary(item);
+    }
     return JSON.stringify({
       type: item.type,
       deliveryId: item.deliveryId,
@@ -635,12 +667,13 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
 
 function extractTranscriptText(
   items: MessageContent[] | undefined,
-  role: SessionTranscriptRole
+  role: SessionTranscriptRole,
+  options?: { summarizeOperationCompletions?: boolean }
 ): string | undefined {
   if (role === 'assistant') {
     let lastVisible: string | undefined;
     for (const item of items ?? []) {
-      const visible = formatVisibleTranscriptItem(item);
+      const visible = formatVisibleTranscriptItem(item, options);
       if (visible) {
         lastVisible = visible;
       }
@@ -650,7 +683,7 @@ function extractTranscriptText(
 
   const parts: string[] = [];
   for (const item of items ?? []) {
-    const visible = formatVisibleTranscriptItem(item);
+    const visible = formatVisibleTranscriptItem(item, options);
     if (visible) {
       parts.push(visible);
     }
@@ -685,17 +718,27 @@ export function isVisibleTranscriptTurn(
 /** Format one raw row at its raw position, or `undefined` when not displayable. */
 export function toSessionTranscriptEntry(
   index: number,
-  entry: SessionTurn
+  entry: SessionTurn,
+  options?: { summarizeOperationCompletions?: boolean }
 ): SessionTranscriptEntry | undefined {
   if (!isVisibleTranscriptTurn(entry)) return undefined;
-  const text = extractTranscriptText(entry.items as MessageContent[] | undefined, entry.role);
+  const text = extractTranscriptText(
+    entry.items as MessageContent[] | undefined,
+    entry.role,
+    options
+  );
   if (!text) return undefined;
+  const completedAt =
+    typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt)
+      ? new Date(entry.endedAt).toISOString()
+      : undefined;
   return {
     index,
     id: entry.id,
     role: entry.role,
     ...(entry.author ? { author: entry.author } : {}),
     timestamp: entry.timestamp,
+    ...(completedAt ? { completedAt } : {}),
     text,
   };
 }
@@ -4746,8 +4789,8 @@ export async function sendSessionChatResult(
     userTurnId: string;
     chainDepth: number;
     bypassSessionQuota?: boolean;
-    /** Agent chat: steer a running turn instead of queueing behind it. */
-    steerActiveTurn?: boolean;
+    /** Agent chat delivery: `queue` queues behind active work, `steer` steers it, omitted on replay. */
+    deliveryMode?: 'queue' | 'steer';
     workspaceMetaPrewriteSatisfied?: boolean;
     prevalidatedTarget?: SessionMeta;
   },
@@ -4877,13 +4920,13 @@ export async function sendSessionChatResult(
   const derivedFrom = derivation?.derivedFrom;
   const maySteer = derivation?.principal !== 'member';
   const remoteMachine = session.machineId !== auth.machineId;
+  const activeTurnId = maySteer
+    ? remoteMachine
+      ? resolveActiveAssistantTurnId(historyForDefaults)
+      : localHost?.readActiveTurnId(sessionId)
+    : undefined;
   // A shared member's derivation never steers another principal's running turn.
-  const steerTurnId =
-    orchestration?.steerActiveTurn && maySteer
-      ? remoteMachine
-        ? resolveActiveAssistantTurnId(historyForDefaults)
-        : localHost?.readActiveTurnId(sessionId)
-      : undefined;
+  const steerTurnId = orchestration?.deliveryMode === 'steer' ? activeTurnId : undefined;
   const userTurn = await appendUserPromptHistory({
     steer: steerTurnId !== undefined,
     ...(derivedFrom ? { derivedFrom } : {}),
@@ -5038,12 +5081,13 @@ export async function sendSessionChatResult(
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
-  // A busy target without an applied steer (including an unconfirmed remote one)
-  // runs this input after the current turn. Retries keep their earlier outcome.
+  // A busy target without an applied steer (including explicit queue mode or an
+  // unconfirmed remote steer) runs this input after the current turn. Retries
+  // and daemon replays leave delivery unset.
   const ordinaryDelivery: SessionChatDelivery | undefined =
-    !orchestration?.steerActiveTurn || !maySteer || userTurn.existingStatus !== undefined
+    orchestration?.deliveryMode === undefined || !maySteer || userTurn.existingStatus !== undefined
       ? undefined
-      : steerTurnId === undefined
+      : activeTurnId === undefined
         ? 'dispatched'
         : 'queued';
   const completionAbortController = structuredOutput ? new AbortController() : undefined;

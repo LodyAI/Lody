@@ -2825,8 +2825,12 @@ export class MessageHandler {
         const source = await this.workspaceDocument.repo
           .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
           .catch(() => undefined);
-        const title = (source?.meta as SessionMeta | undefined)?.title;
-        return formatAgentSenderHeader(author, title);
+        const sourceMeta = source?.meta as SessionMeta | undefined;
+        const title = sourceMeta?.title;
+        const crossMachine = Boolean(
+          sourceMeta?.machineId && sourceMeta.machineId !== this.machineId
+        );
+        return formatAgentSenderHeader(author, title, { crossMachine });
       }
       /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
       if (author?.kind === 'system' || author?.kind === 'external') return undefined;

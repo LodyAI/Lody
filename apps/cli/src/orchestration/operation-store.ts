@@ -11,7 +11,7 @@ import path from 'node:path';
 import { InboxSqlite } from './inbox/sqlite';
 import type { InboxBatch, InboxScope } from './inbox/model';
 import { cancelManuallyStoppedTargets } from './inbox/rules';
-import { reboundOutputPreview } from './output-preview';
+import { reboundOutputPreview, truncateUtf8HeadTail } from './output-preview';
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -198,57 +198,26 @@ const normalizeCanonicalValue = (value: unknown): unknown => {
   return value;
 };
 
-const truncateUtf8 = (value: string, maxBytes: number) => {
-  const originalBytes = Buffer.byteLength(value, 'utf8');
-  if (originalBytes <= maxBytes) return { value, omittedBytes: 0 };
-  const marker = maxBytes >= 5 ? '\n…\n' : '';
-  const chars = Array.from(value);
-  const render = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    return `${chars.slice(0, headCount).join('')}${marker}${chars
-      .slice(chars.length - tailCount)
-      .join('')}`;
-  };
-  let low = 0;
-  let high = chars.length;
-  let keptCharacters = 0;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(render(middle), 'utf8') <= maxBytes) {
-      keptCharacters = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  const headCount = Math.ceil(keptCharacters / 2);
-  const tailCount = keptCharacters - headCount;
-  const kept = `${chars.slice(0, headCount).join('')}${chars.slice(chars.length - tailCount).join('')}`;
-  return {
-    value: render(keptCharacters),
-    omittedBytes: originalBytes - Buffer.byteLength(kept, 'utf8'),
-  };
-};
-
 const boundCompletionFreeText = (
   completion: LodyOperationCompletion,
   maxBytesPerText: number
 ): LodyOperationCompletion => {
   let omittedBytes = 0;
   const boundError = (error: LodyError): LodyError => {
-    const bounded = truncateUtf8(error.message, maxBytesPerText);
-    omittedBytes += bounded.omittedBytes;
-    if (error.detail === undefined) return { ...error, message: bounded.value };
-    const boundedDetail = truncateUtf8(error.detail, maxBytesPerText);
-    omittedBytes += boundedDetail.omittedBytes;
-    return { ...error, message: bounded.value, detail: boundedDetail.value };
+    const bounded = truncateUtf8HeadTail(error.message, maxBytesPerText);
+    omittedBytes += bounded.omittedBytes ?? 0;
+    if (error.detail === undefined) return { ...error, message: bounded.text };
+    const boundedDetail = truncateUtf8HeadTail(error.detail, maxBytesPerText);
+    omittedBytes += boundedDetail.omittedBytes ?? 0;
+    return { ...error, message: bounded.text, detail: boundedDetail.text };
   };
   const boundResult = (result: { items: LodyOperationItemResult[] }) => ({
     items: result.items.map((item): LodyOperationItemResult => {
-      const boundedLabel = item.label ? truncateUtf8(item.label, maxBytesPerText) : undefined;
-      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes;
-      const label = boundedLabel?.value;
+      const boundedLabel = item.label
+        ? truncateUtf8HeadTail(item.label, maxBytesPerText)
+        : undefined;
+      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes ?? 0;
+      const label = boundedLabel?.text;
       if (item.status === 'failed') {
         return {
           ...item,
@@ -266,14 +235,15 @@ const boundCompletionFreeText = (
             Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
           return { ...item, ...(label !== undefined ? { label } : {}), output: rebounded };
         }
-        const boundedOutput = truncateUtf8(item.output.text, maxBytesPerText);
-        omittedBytes += boundedOutput.omittedBytes;
-        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOutput.omittedBytes;
+        const boundedOutput = truncateUtf8HeadTail(item.output.text, maxBytesPerText);
+        const boundedOmitted = boundedOutput.omittedBytes ?? 0;
+        omittedBytes += boundedOmitted;
+        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOmitted;
         return {
           ...item,
           ...(label !== undefined ? { label } : {}),
           output: {
-            text: boundedOutput.value,
+            text: boundedOutput.text,
             ...(outputOmittedBytes > 0
               ? { truncated: true as const, omittedBytes: outputOmittedBytes }
               : {}),
@@ -1142,7 +1112,9 @@ export class LodyOperationStore {
       }
     }
     if (Buffer.byteLength(JSON.stringify(best), 'utf8') > LODY_OPERATION_COMPLETION_MAX_BYTES) {
-      throw new Error('Operation completion structural envelope exceeds the 64 KiB bound.');
+      throw new Error(
+        `Operation completion structural envelope exceeds the ${Math.round(LODY_OPERATION_COMPLETION_MAX_BYTES / 1024)} KiB bound.`
+      );
     }
     return best;
   }

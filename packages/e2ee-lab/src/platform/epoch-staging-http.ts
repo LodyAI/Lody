@@ -27,7 +27,7 @@ const Group = Schema.Struct({
   envelopes: Schema.Array(
     Schema.Struct({
       recipient: Hash,
-      frameHex: Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{2}){1,512}$/)),
+      frameHex: Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{2}){1,2048}$/)),
     })
   ).check(Schema.isMaxLength(4096)),
 });
@@ -173,7 +173,7 @@ export const makeLabEpochStagingRemote = Effect.fnUntraced(function* (input: {
           );
         }
         if (!response.body) return Result.fail(fail('invalid-response'));
-        const body = await readBoundedBody(response.body, 6 * 1024 * 1024);
+        const body = await readBoundedBody(response.body, 20 * 1024 * 1024);
         if (!body) return Result.fail(fail('invalid-response'));
         return Result.try({
           try: () => decode(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body))),
