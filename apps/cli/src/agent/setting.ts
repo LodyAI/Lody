@@ -182,6 +182,7 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
+const BUILTIN_MCODE_CAPABILITY_SOURCE_VERSION = 'builtin-mcode:local-acp';
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
 const SORBET_ACP_VERSION = '0.1.0-alpha.41';
@@ -402,6 +403,9 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'mcode') {
+        return BUILTIN_MCODE_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -743,6 +747,16 @@ async function resolveBuiltinACPProcessLaunch(
       args: ['acp', ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
       env: { DIMCODE_DISABLE_AUTOUPDATE: '1', DIMCODE_AUTOUPDATE: '0' },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'mcode') {
+    // MiniMax Code ships its own `mcode acp` ACP server and is installed by the
+    // user. Lody neither downloads nor versions it; credentials and state stay
+    // in MiniMax Code's own data directory.
+    return {
+      command: 'mcode',
+      args: ['acp', ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }

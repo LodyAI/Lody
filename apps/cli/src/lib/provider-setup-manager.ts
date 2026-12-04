@@ -79,6 +79,17 @@ const isMissingDimcodeRuntimeError = (error: string | undefined): boolean => {
   );
 };
 
+const isMissingMcodeRuntimeError = (error: string | undefined): boolean => {
+  const normalized = error?.toLowerCase() ?? '';
+  return (
+    normalized.includes('spawn mcode enoent') ||
+    normalized.includes('command not found') ||
+    normalized.includes('mcode is not recognized') ||
+    normalized.includes("'mcode' is not recognized") ||
+    normalized.includes("unknown command 'acp'")
+  );
+};
+
 /**
  * Owns the non-interactive half of built-in provider creation on the target
  * machine. Flock rows are the durable queue: syncing a row or restarting the
@@ -269,7 +280,8 @@ export class ProviderSetupManager {
         verifying.id,
         attempt,
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
-          (verifying.config.agentType === 'dimcode' && isMissingDimcodeRuntimeError(response.error))
+          (verifying.config.agentType === 'dimcode' && isMissingDimcodeRuntimeError(response.error)) ||
+          (verifying.config.agentType === 'mcode' && isMissingMcodeRuntimeError(response.error))
           ? 'runtime-unavailable'
           : 'verification-failed'
       );
