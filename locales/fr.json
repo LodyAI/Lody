@@ -6624,6 +6624,7 @@
   "scheduledMessage.removeReference": "Supprimer la référence",
   "scheduledMessage.cancelMode": "Annuler l’envoi planifié et conserver le brouillon",
   "scheduledMessage.change": "Modifier",
+  "scheduledMessage.changed": "Ce message programmé a été modifié ailleurs. Fermez-le puis rouvrez-le avant de le modifier.",
   "scheduledMessage.attachmentLimit": "Le message a atteint la limite de pièces jointes.",
   "scheduledMessage.reference": "Référence",
   "scheduledMessage.failed": "Message planifié non envoyé",

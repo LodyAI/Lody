@@ -708,6 +708,75 @@ describe('Chat-mode schedules carry no project', () => {
     expect(current?.definition.activationId).toBe('activation-B');
   });
 
+  it('an explicit replay finishes an interrupted guarded publish without regressing other edits', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            return rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    const published = (scheduleId: string) =>
+      rows.get(JSON.stringify(scheduleRegistryKeys.schedule(scheduleId))) as
+        | { activationId: string }
+        | undefined;
+    const create = (scheduleId: string) =>
+      repository.save({
+        scheduleId,
+        draft: chatDraft(),
+        actorId: 'owner',
+        now: 1,
+        activationId: 'activation-1',
+        activityId: 'created',
+        create: true,
+      });
+    const edit = (scheduleId: string) => ({
+      scheduleId,
+      draft: { ...chatDraft(), title: 'Retitled' },
+      actorId: 'owner',
+      now: 2,
+      activationId: 'activation-2',
+      activityId: 'edit',
+      expectedActivationId: 'activation-1',
+    });
+    await create('guarded');
+    await create('intervened');
+    interruptPublication = true;
+    await expect(repository.save(edit('guarded'))).rejects.toThrow('interrupted publication');
+    await expect(repository.save(edit('intervened'))).rejects.toThrow('interrupted publication');
+    expect(published('guarded')?.activationId).toBe('activation-1');
+    expect(published('intervened')?.activationId).toBe('activation-1');
+    interruptPublication = false;
+    await repository.save(edit('guarded'));
+    expect(published('guarded')?.activationId).toBe('activation-2');
+    expect((await repository.read('guarded'))?.definition.title).toBe('Retitled');
+    await repository.setEnabled({
+      scheduleId: 'intervened',
+      enabled: false,
+      actorId: 'owner',
+      now: 3,
+      activationId: 'activation-3',
+      requestId: 'pause-1',
+    });
+    await expect(repository.save(edit('intervened'))).rejects.toThrow('Schedule changed');
+    expect(published('intervened')?.activationId).toBe('activation-3');
+    expect((await repository.read('intervened'))?.definition.enabled).toBe(false);
+  });
+
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();

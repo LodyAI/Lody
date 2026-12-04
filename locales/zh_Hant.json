@@ -6755,6 +6755,7 @@
   "scheduledMessage.removeReference": "移除引用",
   "scheduledMessage.cancelMode": "取消排程傳送，保留草稿",
   "scheduledMessage.change": "變更",
+  "scheduledMessage.changed": "此排程訊息已在其他位置被修改，請關閉後重新開啟再編輯。",
   "scheduledMessage.attachmentLimit": "此訊息的附件數量已達上限。",
   "scheduledMessage.reference": "引用",
   "scheduledMessage.failed": "排程訊息未傳送",

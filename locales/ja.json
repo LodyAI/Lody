@@ -6623,6 +6623,7 @@
   "scheduledMessage.removeReference": "参照を削除",
   "scheduledMessage.cancelMode": "送信予約をキャンセルして下書きを残す",
   "scheduledMessage.change": "変更",
+  "scheduledMessage.changed": "このスケジュールメッセージは別の場所で変更されました。閉じて再度開いてください。",
   "scheduledMessage.attachmentLimit": "メッセージの添付ファイル数が上限に達しました。",
   "scheduledMessage.reference": "参照",
   "scheduledMessage.failed": "予約メッセージは送信されませんでした",

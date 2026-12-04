@@ -181,6 +181,7 @@ export const ScheduleActivitySchema = z
     requesterSessionId: identifier.optional(),
     actorId: z.string().min(1),
     createdAt: timestamp,
+    activationId: identifier.optional(),
   })
   .strict();
 export type ScheduleActivity = z.infer<typeof ScheduleActivitySchema>;

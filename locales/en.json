@@ -6756,6 +6756,7 @@
   "scheduledMessage.removeReference": "Remove reference",
   "scheduledMessage.cancelMode": "Cancel scheduled send, keep draft",
   "scheduledMessage.change": "Change",
+  "scheduledMessage.changed": "This scheduled message was changed elsewhere. Close and reopen it before editing again.",
   "scheduledMessage.attachmentLimit": "The message has reached its attachment limit.",
   "scheduledMessage.reference": "Reference",
   "scheduledMessage.failed": "Scheduled message not sent",

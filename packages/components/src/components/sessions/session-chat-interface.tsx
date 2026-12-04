@@ -6587,6 +6587,7 @@ export const SessionChatInterface = memo(
             activationId: uuidv4(),
             activityId: uuidv4(),
             create: false,
+            expectedActivationId: document.definition.activationId,
             draft: {
               title: definition.title,
               machineId: definition.machineId,
@@ -6600,8 +6601,12 @@ export const SessionChatInterface = memo(
               trigger: { kind: 'once', at },
             },
           });
-        } catch {
-          toast.error(t('scheduledMessage.saveError'));
+        } catch (error) {
+          toast.error(
+            error instanceof Error && error.name === 'ScheduleChangedError'
+              ? t('scheduledMessage.changed')
+              : t('scheduledMessage.saveError')
+          );
         }
       },
       [currentUser, runtime, scheduledTimeEdit, t]

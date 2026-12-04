@@ -6623,6 +6623,7 @@
   "scheduledMessage.removeReference": "참조 제거",
   "scheduledMessage.cancelMode": "예약 전송 취소하고 초안 유지",
   "scheduledMessage.change": "변경",
+  "scheduledMessage.changed": "이 예약 메시지는 다른 곳에서 변경되었습니다. 닫았다가 다시 열어 주세요.",
   "scheduledMessage.attachmentLimit": "메시지 첨부 파일 한도에 도달했어요.",
   "scheduledMessage.reference": "참조",
   "scheduledMessage.failed": "예약된 메시지를 보내지 못했어요",

@@ -6626,6 +6626,7 @@
   "scheduledMessage.removeReference": "Удалить ссылку",
   "scheduledMessage.cancelMode": "Отменить запланированную отправку, сохранить черновик",
   "scheduledMessage.change": "Изменить",
+  "scheduledMessage.changed": "Это запланированное сообщение было изменено в другом месте. Закройте и снова откройте его перед редактированием.",
   "scheduledMessage.attachmentLimit": "Достигнут лимит вложений в сообщении.",
   "scheduledMessage.reference": "Ссылка",
   "scheduledMessage.failed": "Запланированное сообщение не отправлено",

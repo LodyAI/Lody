@@ -6624,6 +6624,7 @@
   "scheduledMessage.removeReference": "Quitar referencia",
   "scheduledMessage.cancelMode": "Cancelar envío programado y conservar borrador",
   "scheduledMessage.change": "Cambiar",
+  "scheduledMessage.changed": "Este mensaje programado se cambió en otro lugar. Ciérralo y vuelve a abrirlo antes de editarlo.",
   "scheduledMessage.attachmentLimit": "El mensaje alcanzó el límite de archivos adjuntos.",
   "scheduledMessage.reference": "Referencia",
   "scheduledMessage.failed": "Mensaje programado no enviado",

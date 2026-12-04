@@ -6755,6 +6755,7 @@
   "scheduledMessage.removeReference": "移除引用",
   "scheduledMessage.cancelMode": "取消定时，保留草稿",
   "scheduledMessage.change": "修改",
+  "scheduledMessage.changed": "该定时消息已在其他位置被修改，请关闭后重新打开再编辑。",
   "scheduledMessage.attachmentLimit": "消息附件数量已达到上限。",
   "scheduledMessage.reference": "引用",
   "scheduledMessage.failed": "定时消息未发送",
