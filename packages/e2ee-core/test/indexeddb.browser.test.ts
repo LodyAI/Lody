@@ -177,7 +177,9 @@ it.each(['chromium', 'webkit'] as const)(
       await page.goto(url);
       await boot(page, 'originals');
       expect(await api(page, 'readPin')).toEqual({ ok: true, value: null });
-      expect(await api(page, 'haltPrefetch')).toEqual({ ok: true, value: [5, 9, null] });
+      const prefetch = await api(page, 'haltPrefetch');
+      expect(prefetch).toMatchObject({ ok: true, value: { seen: [5, 9, null] } });
+      expect(prefetch.value.heldExpiries).toBeGreaterThan(0);
       for (const action of ['writePin', 'initialize', 'prepare', 'pairPrepare'])
         expect((await api(page, action)).ok).toBe(true);
       const retained = await api(page, 'snapshot');

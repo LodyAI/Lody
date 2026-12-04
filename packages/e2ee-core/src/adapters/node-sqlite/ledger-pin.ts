@@ -104,10 +104,7 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
         const legacy = db
           .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halt'")
           .get();
-        if (!legacy) {
-          haltTableReady = true;
-          return;
-        }
+        if (!legacy) return;
         const row = db.prepare('SELECT position,head FROM upgrade_halt WHERE id=1').get() as
           | { position: unknown; head: unknown }
           | undefined;
@@ -119,7 +116,18 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
           );
         }
         db.exec('DROP TABLE upgrade_halt');
+      };
+      /** Runs `work` in an immediate transaction after the halt table is current; the table
+       * counts as current only once that transaction has committed. */
+      const inHaltTransaction = <A>(work: () => A): A => {
+        const result = db
+          .transaction(() => {
+            haltTable();
+            return work();
+          })
+          .immediate();
         haltTableReady = true;
+        return result;
       };
       const earliestHalt = () => {
         const row = db
@@ -138,44 +146,31 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
         upgradeRequired: {
           read: () =>
             sql(() => {
-              if (haltTableReady) {
-                decode();
-                return earliestHalt();
-              }
-              return db
-                .transaction(() => {
-                  haltTable();
-                  return earliestHalt();
-                })
-                .immediate();
+              if (!haltTableReady) return inHaltTransaction(earliestHalt);
+              decode();
+              return earliestHalt();
             }),
           record: (halt) =>
             sql(() =>
-              db
-                .transaction(() => {
-                  checkedHalt(halt);
-                  haltTable();
-                  db.prepare('INSERT OR IGNORE INTO upgrade_halts(position,head) VALUES(?,?)').run(
-                    halt.position,
-                    halt.head.toBytes()
-                  );
-                  if (!holds(halt)) throw fail('corrupt');
-                })
-                .immediate()
+              inHaltTransaction(() => {
+                checkedHalt(halt);
+                db.prepare('INSERT OR IGNORE INTO upgrade_halts(position,head) VALUES(?,?)').run(
+                  halt.position,
+                  halt.head.toBytes()
+                );
+                if (!holds(halt)) throw fail('corrupt');
+              })
             ),
           clear: (halt) =>
             sql(() =>
-              db
-                .transaction(() => {
-                  checkedHalt(halt);
-                  haltTable();
-                  db.prepare('DELETE FROM upgrade_halts WHERE position=? AND head=?').run(
-                    halt.position,
-                    halt.head.toBytes()
-                  );
-                  if (holds(halt)) throw fail('corrupt');
-                })
-                .immediate()
+              inHaltTransaction(() => {
+                checkedHalt(halt);
+                db.prepare('DELETE FROM upgrade_halts WHERE position=? AND head=?').run(
+                  halt.position,
+                  halt.head.toBytes()
+                );
+                if (holds(halt)) throw fail('corrupt');
+              })
             ),
         },
         writeGrace: {

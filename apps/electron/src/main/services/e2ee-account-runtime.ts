@@ -414,7 +414,6 @@ function mayOpenCold(location: IdentityLocation | undefined) {
   }
 }
 
-/** Entry boundary; account and resources remain locked until the native operation settles. */
 /**
  * Reads from the signed-in account's already open workspace for `readerId` without taking an
  * account turn, opening anything or touching custody. For hot-path checks only (the send-time
@@ -433,6 +432,7 @@ export function peekDesktopE2eeReader<A>(
   return owner ? Effect.runPromise(work(owner)) : Promise.reject(new Error('e2ee_not_open'))
 }
 
+/** Entry boundary; account and resources remain locked until the native operation settles. */
 export function withDesktopE2eeAccount<A>(
   work: (owner: Account) => Effect.Effect<A, unknown>,
   location?: IdentityLocation,

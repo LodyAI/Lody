@@ -205,6 +205,19 @@ async function fixture() {
         checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
       })
     );
+  records.push(
+    await run(
+      signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(current(), desktopId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        desktopLedger
+      )
+    )
+  );
   const position = () => `p1:workspace-A:${records.length}:synthetic:0`;
   // Ledger user IDs are canonical base32 account IDs.
   const memberAccount = 'a1b2';
