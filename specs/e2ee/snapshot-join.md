@@ -169,7 +169,7 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
 | **Recovery device `R`** (`kind = 2`, `R`-only credential) | Allowed | **Denied** | `R` always replays from genesis via paged `history` (`fromIndex = 0`) and never joins from a checkpoint snapshot; denying snapshot reads enforces least privilege. |
 | **Unjoined invitee** (holding a link or email invite token before `tag 1` commits) | **Denied** | **Denied** | See trade-off below. |
 
-- **Unjoined invitees trade-off:**
+- **Unjoined invitees trade-off & email first-use timeline (no contradiction with the `32 MiB` budget):**
   - *Alternative (allow `inviteToken` to read the anchor snapshot before `tag 1`):*
     Would let an invitee inspect the workspace before submitting a join request.
   - *Decision (Deny — Recommended):* An unjoined invitee only uses
@@ -178,9 +178,28 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     contains every member's `userId`, role, and every historical/active `machineId`;
     exposing it before an Admin commits `tag 1` would leak the full workspace roster
     to any unapproved party holding a forwarded link, and no protocol step requires
-    the snapshot before `tag 1` commits. Once `tag 1` commits, the invitee is an
-    active workspace member / bound device and reads the anchor snapshot and suffix
-    under standard member/device authentication.
+    the snapshot before `tag 1` commits.
+  - *Email invitation "first use" happens **after** `tag 1` commits:* Once an Admin
+    commits `tag 1`, the invitee is an active workspace member / bound device on
+    the server and authenticates normally to fetch its initial snapshot and suffix.
+    This step is called "unauthenticated first use" in [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib)
+    solely because — unlike a link invitation — an email invitation carries no
+    out-of-band authenticated `(checkpointPosition, checkpointHash)` anchor, so
+    the client cannot derive `B = (p + 1) * 4,096 B` from an authenticated position
+    and therefore enforces the fixed `32 MiB` local budget until safety codes are
+    compared.
+- **Meaning and boundaries of "revoked historically bound device":**
+  - *Meaning:* A device whose `deviceId` (and `credentialHash` binding) appears in
+    the workspace's verified ledger history (`deviceHistory`, i.e., genuinely admitted
+    by `tag 1` or `tag 4`) and presents that bound device credential, even after
+    revocation (`tag 5` / `tag 12`) or membership removal (`tag 8` / `tag 10`).
+  - *Strict boundaries:* Grants read-only access to **signed control-plane bytes
+    only** (`history`, `snapshotManifest`, `snapshotChunk`) solely so the device
+    can cryptographically verify its own removal and transition to a revoked state.
+    It grants **zero** access to encrypted content streams, attachments, key-delivery
+    mailboxes, epoch-key envelopes, record appends, or snapshot uploads, and **never**
+    applies to unknown, unbound, or never-admitted devices (such as pending/rejected
+    join requests or unjoined invitees) or to `R`-only credentials on snapshot endpoints.
 
 ## Durable reopening and revocation
 

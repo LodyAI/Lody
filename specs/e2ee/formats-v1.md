@@ -846,29 +846,20 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 | Object | Domain (`ASCII + \0`) | Exact signed encoding after domain | Notes |
 | --- | --- | --- | --- |
 | **Epoch staging request** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)` where `tuple` is `["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]` (1..4,096 rows sorted ascending by `recipientDeviceIdHex`; `recordHex` accepts tags 7, 8, 11, or **12**) or `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | Replaces `v1` |
-| **Installation report** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`, where `source` is `[0, senderDeviceId(32), frameDigest(32)]` or `[1, recordHash(32)]`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | Replaces `v1`; body version `1 -> 2` |
-| **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1` |
-| **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1 |
-| **Machine bootstrap record** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | Replaces `lody-e2ee-machine-bootstrap-v1` |
+| **Installation report** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`, where `source` is `[0, senderDeviceId(32), frameDigest(32)]` or `[1, recordHash(32)]`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | Replaces `v1`; body version `1 -> 2`; outer envelope wraps `bodyBytes` as a CBOR `bstr` (unlike ledger records in §4.1 where `body` is an inline CBOR `array`) |
+| **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1`; for member-join key packages (§18.1), `pairingSessionId` is `join-evidence/v1`'s `requestId` |
+| **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1; prepends raw domain bytes ending in literal `0x00` before `JSON.stringify(...)` |
+| **Machine bootstrap record** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | Replaces `lody-e2ee-machine-bootstrap-v1`; signed by the **machine's own P-384 device key** (`deviceId`); prepends raw domain bytes ending in literal `0x00` before `JSON.stringify(...)` |
+| **Fork-claim resolution** | `lody-e2ee/fork-resolution/v1\0` | `bodyBytes = encodeCbor([1, workspaceIdUtf8(bstr 1..128), genesis(32), targetMachineDeviceId(32), resolverDeviceId(32), conflictSignerDeviceId(32), conflictPosition(uint), localHead(32), claimedHead(32), requestId(16)])`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | See §15.1; signed by an active `kind = 0` personal device of the machine owner's membership; outer envelope wraps `bodyBytes` as a CBOR `bstr` |
 
 *Unsigned items (not in the table above)*: `browser-custody/writer.ts`'s `lody-e2ee/client-writer/v1` is a Web Locks lock name only (never signed), and `lody-e2ee/machine-summary/v2\0` (§16.1) is a display-only SHA-256 confirmation fingerprint (never signed), matching the proposal revision (`1cb0fe609`).
 
-### 15.1 Fork-Claim Resolution *(Pending — awaiting owner confirmation)*
+### 15.1 Fork-Claim Resolution
 
-> **Status: Pending.** Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine for that workspace until the owner resolves the conflict. The resolution records `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` so that exact conflict never halts the machine again (even when a schedule re-checks it), while inputs carrying that conflict remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of resolving.)
+Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
 
-**Alternatives for resolution mechanism and authentication:**
-
-- **Option A — ECDSA-P384 device-signed control object over RPC / `MachineFlock` (Recommended):**
-  - After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` tuple binding `(workspaceId, genesis, targetMachineDeviceId, resolverDeviceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead, requestId)` using its **ECDSA-P384 device signature** (`96 B`, §2.4) under tentative domain `lody-e2ee/fork-resolution/v1\0`.
-  - Delivered over the machine's RPC / `MachineFlock` control channel (the halted machine permits only this owner-authenticated control message to lift the halt, still enforcing ledger freshness and verifying `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId`).
-  - *Rationale:* Works for both remote/headless and local machines without SSH; uses the exact same ECDSA-P384 device signature as every other operational control object in §15; cryptographically prevents the hosted backend from forging an un-halt.
-- **Option B — Composite control signature (`ML-DSA-65 + ECDSA-P384`, §2.3):**
-  - *Trade-off:* Post-quantum signature on the resolution object, but adds ~3.4 KB overhead and custody-seed access for a local operational un-halt that grants no ledger authority and keeps conflicting inputs permanently refused.
-- **Option C — Local-only same-user OS socket command (unsigned, no new domain):**
-  - *Trade-off:* Zero new wire format, but fails on remote/headless machines without SSH and provides no cryptographic proof that an active `personal` device of the owner's membership approved resuming the machine.
-
-**Tentative registry placement (not frozen until confirmed):** If Option A is confirmed, add a **Fork-claim resolution** row to the **§15** table above and add `lody-e2ee/fork-resolution/v1\0` to **§20** under **Part B** immediately after `lody-e2ee/machine-bootstrap/v2\0`.
+- **Authentication and delivery:** After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` (`lody-e2ee/fork-resolution/v1\0`, §15 table) with its **ECDSA-P384 device signature** (`96 B`, §2.4) and delivers it over the machine's RPC / `MachineFlock` control channel. *Rationale:* fork-claim resolution is a leaf-level operational device message, consistent with the settled rule "composite signatures for control-plane authority, P-384 for leaf messages"; lifting a local machine halt is a live real-time action with no harvest-now-forge-later risk, works for both remote/headless and local machines, and cannot be forged by the hosted backend.
+- **Machine verification and persistence:** While halted for normal inputs, the machine still accepts this single owner-authenticated control message, verifying ledger freshness, checking that `targetMachineDeviceId` matches its own `deviceId`, checking that `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId` on its verified ledger, and verifying the ECDSA-P384 signature. Upon verification, the machine persists the resolution keyed by `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` and resumes normal inputs. That exact conflict never halts the machine again (even when a schedule declaration re-verifies it on its next run), while inputs carrying that conflicting claim remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of issuing a resolution.)
 
 ---
 
@@ -914,6 +905,7 @@ SHA-256(utf8(JSON.stringify([
   material.protection,
 ])))
 ```
+- **NUL-byte serialization distinction:** Because `"lody-e2ee/machine-summary/v2\0"` is element `0` **inside** `JSON.stringify([...])`, `JSON.stringify` serializes `\0` as the 6-character ASCII JSON escape `\u0000` (`5c 75 30 30 30 30`), NOT a raw `0x00` byte. By contrast, `machine-offer/v2` and `machine-bootstrap/v2` (§15) prepend the raw domain string ending in a literal `0x00` byte **before** `utf8(JSON.stringify([...]))`. Both existing byte layouts are normative and MUST be preserved verbatim.
 
 ### 16.2 Same-Machine Handoff (`/e2ee/pairing` Local Socket, `version: 2`)
 
@@ -1010,6 +1002,7 @@ PairingApprovalRowV2 = [
     "bindingSignature": "<192 lowercase hex chars (96 B ECDSA-P384)>"
   }
   ```
+  - **`bindingSignature` input:** Computed under `lody-e2ee/device-credential-binding/v2\0` (§15) using the joining device's P-384 device key, with `pairingSessionId(16)` set to the `16`-byte `requestId` from `join-evidence/v1` (§5.2) (`genesis(32) || requestId(16) || deviceId(32) || credentialHash(32)`).
 
 ### 18.2 Machine-Sharing Policy Frame (`v4`)
 
@@ -1048,7 +1041,8 @@ PairingApprovalRowV2 = [
       sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-    - **`sessions` sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's full composite ASCII sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` and compare keys by ASCII code-unit order (`a < b`). Rows MUST be strictly ascending under this composite key with no duplicates. For example, under `team` (`0`), session ID `"aa"` (`"6161:0"`) sorts **before** `"a"` (`"61:0"`) because `'6' (0x36) < ':' (0x3a)`.
+    - **`projects` (`[9]`) sorting and deduplication**: each element is a `bstr(1..256)` UTF-8 project ID, sorted **strictly ascending by raw unsigned bytewise lexicographic order** with no duplicates.
+    - **`sessions` (`[14]`) sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's full composite ASCII hex sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` and compare keys by ASCII code-unit order (`a < b`). Rows MUST be strictly ascending under this composite key with no duplicates. For example, under `team` (`0`), session ID `"aa"` (`"6161:0"`) sorts **before** `"a"` (`"61:0"`) because `'6' (0x36) < ':' (0x3a)`. *(Unlike `projects`, `sessions` uses this composite ASCII hex sort key rather than raw bytewise order.)*
 - **Receiver verification order** (all binding, signer-equality, and version checks MUST run **before** composite signature verification, preserving `readPolicyFrame` / `openMachineSharingPolicy` invariants so an old generation's policy can never authorize a re-paired generation):
   1. Verify `machineGeneration` against the current verified ledger (`requireMachineSharingGeneration`: active machine binding matches `binding.machineId`, `binding.ownerMembershipId`, and `binding.generation`).
   2. Compute `digest = SHA-256(frame)` and require `digest == expectedHead.digest`.
@@ -1164,6 +1158,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 | `lody-e2ee/machine-offer/v2\0` | B | Remote machine pairing offer signature prefix |
 | `lody-e2ee/machine-summary/v2\0` | B | Machine pairing confirmation summary SHA-256 tag |
 | `lody-e2ee/machine-bootstrap/v2\0` | B | Machine bootstrap record signature prefix |
+| `lody-e2ee/fork-resolution/v1\0` | B | Fork-claim resolution device signature prefix |
 | `lody-e2ee/pair-check/v1\0` | B | Pairing string checksum SHA-256 prefix (unchanged) |
 | `lody-e2ee/pair/v1\0` | B | Account pairing HKDF-SHA-256 salt (unchanged) |
 | `lody-e2ee/pair-request/v2` *(CBOR `tstr`, no NUL)* | B | Account pairing request v2 tuple tag |
