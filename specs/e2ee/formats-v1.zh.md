@@ -615,7 +615,7 @@ ClientCustodyAad = encodeDagCbor([
     || commitment(32)
     || epochKey(32)
   ```
-  解包时，core 核对精确长度、用途前缀、`genesis`、`deviceId`、`epoch` 与已验证账本中的 `commitment`，并必须用末尾的 `epochKey` 重新计算承诺 `commitEpochKey(genesis, epoch, epochKey)`（`SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`），要求与 `commitment` 逐字节相等后方返回 `epochKey`。
+  解包时，core 核对精确长度、用途前缀、`genesis`、`deviceId`、`epoch` 与已验证账本中的 `commitment`，并必须用末尾的 `epochKey` 重新计算承诺 `commitEpochKey(genesis, epoch, epochKey)`（`epoch == 0` 时按 §4.2 为 `SHA-256("lody-e2ee/epoch-key/v1\0" || epochKey(32))`；`epoch > 0` 时为 `SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`，与 `packages/e2ee-core/src/internal/keys/history.ts` 一致），要求与 `commitment` 逐字节相等后方返回 `epochKey`。
 - **`rotation-candidate`（`271 + len(record)` B，`MAX_BLOB = 24,576`）**：
   ```text
   RotationCandidateBody (271 + len(record) B) =
@@ -1057,13 +1057,13 @@ PairingApprovalRowV2 = [
 - **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
 - **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点既有的 v1 上下文字符串。
 - **协商与方向规则**（提案 §12）：
-  - 机器通过 `rpcSecretV2: 1` 宣告支持；即便机器已宣告该能力，`machine/acp-authenticate/start` 与 `machine/sorbet-control/prepare` 仍必须显式发送 `rpcSecretVersion: 2`（省略时机器签发 v1 公钥）。
+  - 机器通过 `rpcSecretV2: 1` 宣告支持。在普通工作区中，只有在机器宣告 `rpcSecretV2: 1` **且客户端有可用的 WebAssembly** 时才选定 v2；选定 v2 时，`machine/acp-authenticate/start` 与 `machine/sorbet-control/prepare` 必须显式发送 `rpcSecretVersion: 2`。否则应省略该字段并走 v1（省略时机器签发 v1 公钥）。
   - 请求加密到机器签发的公钥；响应加密到调用方的 `responseKey`；业务请求永不换另一版本重试。
   - 加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方均只接受 v2。
 
 ### 19.3 会话分享投递 v2
 
-- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。
+- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。双公钥分享请求以及托管端签发的自动化和预览请求中的 v2 `responseKey`，均须等托管端支持 v2 后才开始发送；在客户端由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制（当前默认关闭，关闭时分享请求只发 RSA，托管端签发的自动化与预览请求继续使用 v1 `responseKey`）。加密工作区仍只接受 v2。
 - **信封**（JSON）：
   ```json
   {

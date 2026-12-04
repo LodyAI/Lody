@@ -616,7 +616,7 @@ ClientCustodyAad = encodeDagCbor([
     || commitment(32)
     || epochKey(32)
   ```
-  On unwrap, core verifies exact length, purpose prefix, `genesis`, `deviceId`, `epoch`, and `commitment` against the verified ledger, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` (`SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`) from the trailing `epochKey` requiring exact equality with `commitment` before returning `epochKey`.
+  On unwrap, core verifies exact length, purpose prefix, `genesis`, `deviceId`, `epoch`, and `commitment` against the verified ledger, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` from the trailing `epochKey` (`epoch == 0`: `SHA-256("lody-e2ee/epoch-key/v1\0" || epochKey(32))` per §4.2; `epoch > 0`: `SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`, matching `packages/e2ee-core/src/internal/keys/history.ts`) requiring exact equality with `commitment` before returning `epochKey`.
 - **`rotation-candidate` (`271 + len(record)` B, `MAX_BLOB = 24,576`)**:
   ```text
   RotationCandidateBody (271 + len(record) B) =
@@ -1058,13 +1058,13 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 - **HPKE `info`**: `lody-machine-rpc-secret/v2\0` (UTF-8).
 - **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's v1 context string.
 - **Negotiation and direction rules** (proposal §12):
-  - Machines advertise `rpcSecretV2: 1`; even when advertised, `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST explicitly send `rpcSecretVersion: 2` (if omitted, the machine issues a v1 public key).
+  - Machines advertise `rpcSecretV2: 1`. In non-encrypted workspaces, a client selects v2 only when the machine advertises `rpcSecretV2: 1` **and** the client has working WebAssembly; when v2 is selected, `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST explicitly send `rpcSecretVersion: 2`. Otherwise the client omits `rpcSecretVersion` and uses v1 (when omitted, the machine issues a v1 public key).
   - Requests encrypt to the machine's issued public key; responses encrypt to the caller's `responseKey`; a business request is never retried under the other version.
   - Encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) accept v2 only on both sides.
 
 ### 19.3 Session-Share Delivery v2
 
-- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), carried alongside the RSA-2048 SPKI key during transition.
+- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), carried alongside the RSA-2048 SPKI key during transition. Sending dual-key share requests — as well as v2 `responseKey` on hosted-issued automation and preview requests — starts only once the hosted backend supports v2, gated on the client by `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` (currently `false` by default, in which case share requests send RSA only and hosted-issued automation/preview requests continue using v1 `responseKey`). Encrypted workspaces still accept v2 only.
 - **Envelope** (JSON):
   ```json
   {
