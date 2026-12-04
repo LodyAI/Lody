@@ -229,11 +229,11 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                           });
                           temporaryInstalled = installed;
                           return {
-                            personalSigner: fresh,
+                            personalSigner: fresh.ledgerSigner,
                             ledger: f.ledger,
                             installed,
                             fetchCurrentEnvelope,
-                            submitOriginalAsRecovery: (record, identity, _credential) =>
+                            submitOriginalAsRecovery: (record, identity, _credential, evidence) =>
                               Effect.scoped(
                                 Effect.gen(function* () {
                                   const r = yield* openLabExistingWorkspace({
@@ -246,7 +246,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                                     checkpoint: () => Effect.sync(f.point),
                                     budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
                                   });
-                                  const result = yield* r.control.executeOriginal(record);
+                                  const result = yield* r.control.executeOriginal(record, evidence);
                                   yield* r.control.acknowledge(result);
                                   return result;
                                 })

@@ -1,3 +1,4 @@
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +11,7 @@ import { Bytes } from '@lody/e2ee-core';
 import {
   signGenesisRecord,
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
@@ -40,11 +41,10 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const material = new Uint8Array(32).fill(191);
           const membership = ok(Bytes.membershipId(new Uint8Array(16).fill(192)));
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(material)),
             membershipId: membership,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(193))),
-            encryptionPublicKey: owner.enc,
           });
           // Pins are independently witnessed signed originals, never host receipts,
           // endpoint JSON or SQLite-selected head/count.
@@ -85,7 +85,9 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             const candidate =
               request.method === 'POST' &&
               new URL(request.url).pathname.endsWith('/control/append-cas')
-                ? new Uint8Array(await request.clone().arrayBuffer()).subarray(4)
+                ? Result.getOrThrow(
+                    parseLedgerAppend(new Uint8Array(await request.clone().arrayBuffer()))
+                  ).record
                 : undefined;
             const response = await fetch(request);
             if (candidate) {
@@ -187,11 +189,10 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const proof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: peer,
-            encryptionPublicKey: peer.enc,
+            signer: peer.ledgerSigner,
             kind: 'personal',
           });
-          const admission = yield* first.submit(proof);
+          const admission = yield* first.submit(proof.command, proof.evidence);
           expect(admission.outcome).toBe('Committed');
           expect(originals.at(-1)).toEqual(admission.record);
           yield* first.acknowledge(admission);
@@ -205,10 +206,9 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             expect(yield* second.text(model)).toBe(`before-${model}`);
           }
           const joinAuth = yield* identity.authenticate(joiner, 'unbound');
-          const joinRequest = yield* prepareJoinRequest({
+          const joinRequest = yield* prepareMemberJoin({
             genesis: genesis.genesis,
-            signer: joiner,
-            encryptionPublicKey: joiner.enc,
+            signer: joiner.ledgerSigner,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(194))),
             requestId: ok(Bytes.requestId(new Uint8Array(16).fill(195))),
             expiresAt: null,
@@ -246,11 +246,14 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const thirdProof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: third,
-            encryptionPublicKey: third.enc,
+            signer: third.ledgerSigner,
             kind: 'personal',
           });
-          expect(Result.isFailure(yield* Effect.result(first.submit(thirdProof)))).toBe(true);
+          expect(
+            Result.isFailure(
+              yield* Effect.result(first.submit(thirdProof.command, thirdProof.evidence))
+            )
+          ).toBe(true);
           const journal = new Database(join(directory, 'owner-journal.sqlite'), { readonly: true });
           let pendingRecord: Uint8Array;
           try {
@@ -403,11 +406,10 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
             peer = yield* generateDevice();
           const membership = ok(Bytes.membershipId(new Uint8Array(16).fill(201)));
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(202))),
             membershipId: membership,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(203))),
-            encryptionPublicKey: owner.enc,
           });
           const host = yield* makeLabHostSession({
             directory: join(directory, 'host'),
@@ -433,13 +435,12 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           const proof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: peer,
-            encryptionPublicKey: peer.enc,
+            signer: peer.ledgerSigner,
             kind: 'personal',
           });
           const admitted = yield* signLedgerRecord(
-            ok(prepareLedgerCommand(initial, owner.publicKey, proof)),
-            owner
+            ok(prepareLedgerCommand(initial, owner.deviceId, proof.command)),
+            owner.ledgerSigner
           );
           const position = (yield* host.current()).offset;
           const inserted = yield* Effect.promise(() =>
@@ -462,12 +463,12 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           );
           const revoked = yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(before, owner.publicKey, {
+              prepareLedgerCommand(before, owner.deviceId, {
                 _tag: 'RevokeDevice',
-                target: peer.publicKey,
+                target: peer.deviceId,
               })
             ),
-            owner
+            owner.ledgerSigner
           );
           const ownerAuth = yield* identity.authenticate(owner),
             peerAuth = yield* identity.authenticate(peer);
@@ -582,9 +583,8 @@ it('rereads native control before authorizing a new content stream and refuses m
         Effect.gen(function* () {
           const owner = yield* generateDevice();
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(221))),
-            encryptionPublicKey: owner.enc,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(222))),
             userId: ok(Bytes.userId(new Uint8Array(32).fill(223))),
           });

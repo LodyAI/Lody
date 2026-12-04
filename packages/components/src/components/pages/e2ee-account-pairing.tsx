@@ -487,7 +487,7 @@ export function E2eeAccountPairingRequest(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
+                  ? 'e2ee.pairing.cameraDenied'
                   : 'e2ee.verify.cameraUnavailable'
               )}
             </p>
@@ -664,7 +664,7 @@ export function E2eeAccountPairingApprove(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
+                  ? 'e2ee.pairing.cameraDenied'
                   : 'e2ee.verify.cameraUnavailable'
               )}
             </p>

@@ -1086,6 +1086,8 @@ describe('approval coverage across workspaces', () => {
       workspaceId: string
     ) => Effect.Effect<Effect.Effect<void, never> | void, unknown>;
     firstKeyDeliveryWaitMs?: number;
+    /** How many approver appends fail with an unknown outcome before they succeed. */
+    failAppends?: number;
     /** Wraps each per-workspace invitation and access call. */
     around?: <A>(step: string, work: Effect.Effect<A, unknown>) => Effect.Effect<A, unknown>;
   }) => {
@@ -1128,6 +1130,11 @@ describe('approval coverage across workspaces', () => {
     };
     const genesis = { w1: fill(0x11), w2: fill(0x12) } as const;
     const failingInstalls = new Map<string, number>();
+    // Each request draws new evidence for the same keys, as a real requester does.
+    let identities = 0,
+      signs = 0,
+      failAppends = options.failAppends ?? 0;
+    const appended: { record: Uint8Array; evidence: Uint8Array }[] = [];
     const installed: string[] = [];
     const requester = makeAccountPairing({
       store: memoryStore(),
@@ -1143,10 +1150,10 @@ describe('approval coverage across workspaces', () => {
             name: workspaceId,
             genesis: genesis[workspaceId],
             identity: () =>
-              Effect.succeed({
-                possessionEvidence: pairingEvidence(0x30 + index),
+              Effect.sync(() => ({
+                possessionEvidence: pairingEvidence(0x30 + index, Math.floor(identities++ / 2)),
                 credentialHash: fill(0x60 + index),
-              }),
+              })),
             accept: () =>
               Effect.suspend(() => {
                 const left = failingInstalls.get(workspaceId) ?? 0;
@@ -1180,8 +1187,17 @@ describe('approval coverage across workspaces', () => {
             genesis: genesis[workspaceId as 'w1' | 'w2'],
             deviceId: fill(0x70),
             sign: () =>
-              Effect.succeed({ requestId: `admit-${workspaceId}`, record: syntheticRecord(9) }),
-            append: () => Effect.void,
+              Effect.sync(() => ({
+                requestId: `admit-${workspaceId}-${++signs}`,
+                record: syntheticRecord(9 + signs),
+              })),
+            append: (_requestId, record, _credentialHash, evidence) =>
+              Effect.suspend(() => {
+                appended.push({ record, evidence });
+                return failAppends-- > 0
+                  ? Effect.fail(new Error('synthetic unknown append outcome'))
+                  : Effect.void;
+              }),
             invitation: () =>
               around(
                 `invitation:${workspaceId}`,
@@ -1206,6 +1222,8 @@ describe('approval coverage across workspaces', () => {
       installed,
       failingInstalls,
       invitationFails,
+      appended,
+      signs: () => signs,
       publishes: () => publishes,
       published: () =>
         [...approvals.values()].flat() as { invitations: { genesisHash: string }[] }[],
@@ -1217,6 +1235,34 @@ describe('approval coverage across workspaces', () => {
     Object.fromEntries(
       (state?.workspaces ?? []).map((item) => [item.workspaceId, `${item.state}/${item.approval}`])
     );
+
+  it('signs a new admission for a new request of the same keys instead of resubmitting an earlier record with new evidence', async () => {
+    const harness = setup({ approverHas: ['w1'], failAppends: 1 });
+    const approve = async () => {
+      const state = await Effect.runPromise(harness.requester.requestAccountPairing({}));
+      await Effect.runPromise(
+        harness.approver.approveAccountPairing({
+          pairingString: state.pairingString!,
+          requestId: 'request-1',
+          workspaceIds: ['w1'],
+        })
+      );
+      return state;
+    };
+    const first = await approve();
+    await Effect.runPromise(
+      harness.requester.cancelAccountPairing({ expectedLookupId: first.lookupId! })
+    );
+    await approve();
+    // Evidence is randomized per request: the second request's evidence never travels
+    // with the first record, whose possessionDigest binds the first evidence.
+    expect(harness.signs()).toBe(2);
+    expect(harness.appended.map(({ evidence }) => evidence)).toEqual([
+      pairingEvidence(0x30, 0),
+      pairingEvidence(0x30, 1),
+    ]);
+    expect(harness.appended[0]!.record).not.toEqual(harness.appended[1]!.record);
+  });
 
   it('keeps an approved workspace installing through transient failures, and names one left out', async () => {
     const harness = setup({ approverHas: ['w1'] });

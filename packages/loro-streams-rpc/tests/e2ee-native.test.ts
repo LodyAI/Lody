@@ -1680,7 +1680,7 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
       );
       expect(openedFeature1?.epoch).toBe(1);
 
-      f.ledger.append([5, f.ledger.phone.raw]);
+      f.ledger.append([5, f.ledger.phone.deviceId.toBytes()]);
       await expect(
         Effect.runPromise(receiver.prepareDispatch(f.machineId, f.input))
       ).rejects.toThrow('e2ee_device_revoked');

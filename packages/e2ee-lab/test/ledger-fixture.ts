@@ -7,7 +7,7 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
+import { frameLedgerRecord, parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { expect } from 'vitest';
 import {
   genesisBody,
@@ -20,8 +20,14 @@ export const xwingPk = (n: number) =>
   ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
 /** Synthetic account and seeds, real ledger v2 signatures and public protocol codec. */
 export function history(syntheticSigningSeed = 51) {
-  const device = testDevice(syntheticSigningSeed, { encryptionSeed: 54 });
-  const owner = Object.freeze({ ...device.signer, ledgerSigner: device.ledgerSigner });
+  const device = testDevice(syntheticSigningSeed, {
+    encryptionSeed: syntheticSigningSeed === 51 ? 54 : syntheticSigningSeed,
+  });
+  const owner = Object.freeze({
+    ...device.signer,
+    ledgerSigner: device.ledgerSigner,
+    deviceId: device.deviceId,
+  });
   const genesis = signRecord(
     device,
     genesisBody(
@@ -112,3 +118,13 @@ export function options(
     stream,
   };
 }
+/** What a host stores for one append: the record frame only; admission evidence is kept apart. */
+export function recordOnly<T extends { readonly part: { readonly body: Uint8Array } }>(
+  input: T
+): T {
+  const { record } = ok(parseLedgerAppend(input.part.body));
+  return { ...input, part: { ...input.part, body: ok(frameLedgerRecord(record)) } };
+}
+/** The record an append request carries. */
+export const appendedRecord = (input: { readonly part: { readonly body: Uint8Array } }) =>
+  ok(parseLedgerAppend(input.part.body)).record;

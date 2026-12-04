@@ -40,9 +40,8 @@ describe('current content-v0 protected snapshots with the released SDK', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(92))),
                 membershipId: f.membership,
-                encryptionPublicKey: xwingPk(93),
                 initialKey: ok(Bytes.epochKey(material)),
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
               });
               const view = ok(
                 verifyLedger({
@@ -295,9 +294,8 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(63))),
                 membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(64))),
-                encryptionPublicKey: xwingPk(65),
                 initialKey: old,
-                signer: owner,
+                signer: owner.ledgerSigner,
               });
               let view = ok(
                 verifyLedger({
@@ -310,13 +308,12 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               const consent = yield* prepareDeviceAdmission({
                 genesis: genesis.genesis,
                 membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(64))),
-                encryptionPublicKey: companion.enc,
                 kind: 'personal',
-                signer: companion,
+                signer: companion.ledgerSigner,
               });
               const admission = yield* signLedgerRecord(
-                ok(prepareLedgerCommand(view, owner.publicKey, consent)),
-                owner
+                ok(prepareLedgerCommand(view, owner.deviceId, consent.command)),
+                owner.ledgerSigner
               );
               view = ok(
                 extendLedger(view, [admission], {
@@ -438,17 +435,17 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                 if (transition === 'revoke-author')
                   return yield* signLedgerRecord(
                     ok(
-                      prepareLedgerCommand(view, companion.publicKey, {
+                      prepareLedgerCommand(view, companion.deviceId, {
                         _tag: 'RevokeDevice',
-                        target: owner.publicKey,
+                        target: owner.deviceId,
                       })
                     ),
-                    companion
+                    companion.ledgerSigner
                   );
                 const body = ok(
                   encodeCbor([
                     view.head.toBytes(),
-                    owner.publicKey.toBytes(),
+                    owner.deviceId.toBytes(),
                     [
                       7,
                       1,
@@ -464,7 +461,10 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                     ],
                   ])
                 );
-                return yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), owner);
+                return yield* signLedgerRecord(
+                  ok(prepareLedgerRecord(view, body)),
+                  owner.ledgerSigner
+                );
               });
               view = ok(
                 extendLedger(view, [record], {
@@ -526,9 +526,8 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(102))),
             membershipId: f.membership,
-            encryptionPublicKey: xwingPk(103),
             initialKey: ok(Bytes.epochKey(secret)),
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
           });
           const view = ok(
             verifyLedger({

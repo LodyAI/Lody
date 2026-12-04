@@ -41,29 +41,35 @@ describe('portable personal host admission boundary', () => {
       workspaceId: offer.workspaceId,
       genesis: f.context.genesis,
       device: f.phone.publicKey,
-      deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x1d))),
+      deviceId: f.phone.deviceId,
       installationId: 'aa'.repeat(32),
     };
     const request = {
       ...offer,
+      deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
-      encryptionPublicKey: f
-        .view()
-        .inspectState()
-        .devices.get(hex(f.phone.raw))!
-        .encryptionPublicKey.toBytes()
-        .reduce((s, n) => s + n.toString(16).padStart(2, '0'), ''),
     };
     expect(Result.isSuccess(assertPersonalAdmission(binding, request, approval.view))).toBe(true);
     for (const wrong of [
       { ...request, membershipId: 'bb'.repeat(16) },
-      { ...request, encryptionPublicKey: 'cc'.repeat(32) },
       { ...request, signingPublicKey: hex(f.owner.raw) },
+      // A request for another key set under the same transport key is not this device.
+      { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
     ])
       expect(Result.isFailure(assertPersonalAdmission(binding, wrong, approval.view))).toBe(true);
     expect(
       Result.isFailure(
         assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, approval.view)
+      )
+    ).toBe(true);
+    // A binding whose deviceId differs from the admitted device is refused as revoked.
+    expect(
+      Result.isFailure(
+        assertPersonalAdmission(
+          { ...binding, deviceId: f.owner.deviceId },
+          { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
+          approval.view
+        )
       )
     ).toBe(true);
     expect(encodePersonalInvitation(receipt).length).toBeGreaterThan(0);

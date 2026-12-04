@@ -259,7 +259,7 @@ export function makeLabHttpHost(input: {
           const owner = joins?.(anchor);
           if (!owner) return yield* reject(404);
           if (request.method === 'GET') return { requests: yield* owner.list(credential) };
-          const candidate = yield* Effect.fromResult(parseLabJoin(yield* json(request)));
+          const candidate = yield* Effect.fromResult(parseLabJoin(yield* json(request, 64 * 1024)));
           yield* owner.put(credential, candidate);
           return { ok: true };
         }

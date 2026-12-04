@@ -237,3 +237,54 @@ it('deduplicates history and vault entry reads during single-workspace disaster 
   expect(io.entryReads).toBeLessThanOrEqual(2);
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
+
+it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
+  const { Effect, Result } = await import('effect');
+  const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');
+  const P = await import('@lody/e2ee-core/protocol');
+  const { landedOriginal } = await import('../src/recovery-workspaces');
+  const { ledgerSignerFor } = await import('./ledger-signer');
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+  const [first, second, genesisRecord] = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const device = yield* importBrowserDevice({
+          signingPrivate: new Uint8Array(32).fill(31),
+          encryptionPrivate: new Uint8Array(32).fill(32),
+        });
+        // The real signer: ML-DSA and ECDSA signatures differ on every call.
+        const signer = yield* ledgerSignerFor(device);
+        const genesis = yield* P.signGenesisRecord({
+          signer,
+          initialKey: Result.getOrThrow(P.Bytes.epochKey(new Uint8Array(32).fill(33))),
+          membershipId: Result.getOrThrow(P.Bytes.membershipId(new Uint8Array(16).fill(34))),
+          userId: Result.getOrThrow(P.Bytes.userId(new Uint8Array(32).fill(35))),
+        });
+        const view = Result.getOrThrow(
+          P.verifyLedger({
+            anchor: genesis.genesis,
+            records: [genesis.record],
+            checkpoint: { head: P.hashRecordBytes(genesis.record), length: 1 },
+          })
+        );
+        const proposal = Result.getOrThrow(
+          P.prepareLedgerCommand(view, Result.getOrThrow(P.Bytes.deviceId(signer.deviceId)), {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1],
+          })
+        );
+        return [
+          yield* P.signLedgerRecord(proposal, signer),
+          yield* P.signLedgerRecord(proposal, signer),
+          genesis.record,
+        ] as const;
+      })
+    )
+  );
+  // Same body, so the same record hash and position, but other signature bytes.
+  expect(toHex(first)).not.toBe(toHex(second));
+  expect(P.hashRecordBytes(first).equals(P.hashRecordBytes(second))).toBe(true);
+  const pages = [{ recordsHex: [toHex(genesisRecord), toHex(first)] }];
+  expect(toHex(landedOriginal(pages, second)!)).toBe(toHex(first));
+  expect(landedOriginal([{ recordsHex: [toHex(genesisRecord)] }], second)).toBeUndefined();
+});

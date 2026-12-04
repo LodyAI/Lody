@@ -105,12 +105,16 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
   });
 });
 
-/** Exact current personal membership and both actual public keys, checked before any key operation. */
+/**
+ * Exact current personal membership of this identity, checked before any key operation.
+ * The admitted device is matched by its deviceId, which commits to every public key;
+ * the transport key only locates the current device entry until phase 4.
+ */
 export function assertPersonalAdmission(
   binding: ClientCustodyBinding,
   request: Pick<PersonalPairingOffer, 'workspaceId' | 'genesisHash' | 'membershipId'> & {
+    deviceId: string;
     signingPublicKey: string;
-    encryptionPublicKey: string;
   },
   view: LedgerView
 ) {
@@ -119,7 +123,8 @@ export function assertPersonalAdmission(
       binding.workspaceId !== request.workspaceId ||
       toHex(binding.genesis.toBytes()) !== request.genesisHash ||
       !view.genesis.equals(binding.genesis) ||
-      toHex(binding.device.toBytes()) !== request.signingPublicKey
+      toHex(binding.device.toBytes()) !== request.signingPublicKey ||
+      toHex(binding.deviceId.toBytes()) !== request.deviceId
     )
       return yield* Result.fail(fail('scope-mismatch'));
     yield* contentPermissions(view, binding.device);
@@ -129,8 +134,8 @@ export function assertPersonalAdmission(
     if (
       device?.kind !== 'personal' ||
       !member ||
-      toHex(device.membershipId.toBytes()) !== request.membershipId ||
-      toHex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      !device.deviceId.equals(binding.deviceId) ||
+      toHex(device.membershipId.toBytes()) !== request.membershipId
     )
       return yield* Result.fail(fail('revoked'));
     return device;
