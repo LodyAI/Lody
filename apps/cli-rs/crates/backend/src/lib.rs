@@ -57,9 +57,19 @@ fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Client> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let proxy = reqwest::Proxy::all(proxy_raw).map_err(|e| {
-            PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
-        })?;
+        let mut no_proxy_entries: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
+        for entry in &network.no_proxy {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                no_proxy_entries.push(trimmed);
+            }
+        }
+        let no_proxy_spec = no_proxy_entries.join(",");
+        let proxy = reqwest::Proxy::all(proxy_raw)
+            .map_err(|e| {
+                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
+            })?
+            .no_proxy(reqwest::NoProxy::from_string(&no_proxy_spec));
         builder = builder.proxy(proxy);
     }
     if let Some(ca_path) = &network.custom_ca_bundle_path {

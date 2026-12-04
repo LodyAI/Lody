@@ -516,6 +516,10 @@ pub fn try_execute_via_live_daemon(
     let tok = meta.token.as_deref();
 
     match action {
+        OneShotAction::Status => {
+            let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", None, None);
+            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+        }
         OneShotAction::ProjectAdd { path, .. } => {
             let machine_id =
                 query_live_daemon_machine_id(&meta).unwrap_or_else(|| "local".to_string());
@@ -543,6 +547,22 @@ pub fn try_execute_via_live_daemon(
                 Some(&json!({
                     "type": "local-project/list",
                     "machineId": machine_id,
+                })),
+            );
+            Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))
+        }
+        OneShotAction::ProjectScan { path, .. } => {
+            let machine_id =
+                query_live_daemon_machine_id(&meta).unwrap_or_else(|| "local".to_string());
+            let res = send_unix_http(
+                control,
+                "POST",
+                "/project-control",
+                tok,
+                Some(&json!({
+                    "type": "local-project/scan",
+                    "machineId": machine_id,
+                    "rootPath": path,
                 })),
             );
             Some(res.map(|(_, body)| body).map_err(|e| e.to_string()))

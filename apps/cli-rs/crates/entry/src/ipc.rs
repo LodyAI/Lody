@@ -668,6 +668,29 @@ async fn handle_project_control(
                 Err(err) => Ok(project_control_err_json("local-project/list-files", &err)),
             }
         }
+        "local-project/scan" => {
+            let root_path = payload
+                .get("rootPath")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "rootPath is required".to_string()))?;
+            let q = AppQuery::ScanProjectFiles { root_path };
+            let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            match resp {
+                Ok(AppResponse::ProjectFilesScanned { index }) => Ok(Json(json!({
+                    "ok": true,
+                    "type": "local-project/scan",
+                    "result": index,
+                }))),
+                Ok(_) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unexpected response".to_string(),
+                )),
+                Err(err) => Ok(project_control_err_json("local-project/scan", &err)),
+            }
+        }
         "local-project/list-dir" => {
             let (workspace_id, local_project_id, root_path) = extract_project_scope(&payload);
             let relative_path = payload
@@ -1555,6 +1578,31 @@ pub async fn serve_local_daemon(
         Arc::clone(&shutdown),
     )
     .await?;
+
+    let catalog_path = data_dir.join("workspace-catalog.json");
+    if !catalog_path.exists() {
+        let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
+        let default_catalog = json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "id": "local",
+                    "workspaceId": "local",
+                    "name": "Local",
+                    "slug": "local",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active"
+                }
+            ]
+        });
+        if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
+            && fs::write(&tmp_catalog, raw_cat).is_ok()
+        {
+            let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp_catalog, &catalog_path);
+        }
+    }
 
     let token = generate_ipc_token(data_dir);
     let meta = DaemonRunMetadata {

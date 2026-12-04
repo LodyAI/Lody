@@ -10,6 +10,15 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
+    static BUILT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let cache = BUILT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().expect("binary build cache lock");
+    let key = format!("{pkg}:{bin_stem}");
+    if let Some(existing) = guard.get(&key) {
+        return existing.clone();
+    }
     let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -26,6 +35,7 @@ fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
         .status()
         .expect("cargo build");
     assert!(status.success());
+    guard.insert(key, bin_path.clone());
     bin_path
 }
 

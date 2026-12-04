@@ -12,23 +12,27 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 fn scripted_acp_binary() -> PathBuf {
-    let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root");
-    let bin_name = if cfg!(windows) {
-        "lody-scripted-acp.exe"
-    } else {
-        "lody-scripted-acp"
-    };
-    let bin_path = workspace_dir.join("target").join("debug").join(bin_name);
-    let status = Command::new(env!("CARGO"))
-        .current_dir(&workspace_dir)
-        .args(["build", "-p", "lody-scripted-acp"])
-        .status()
-        .expect("build lody-scripted-acp");
-    assert!(status.success());
-    bin_path
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let bin_name = if cfg!(windows) {
+            "lody-scripted-acp.exe"
+        } else {
+            "lody-scripted-acp"
+        };
+        let bin_path = workspace_dir.join("target").join("debug").join(bin_name);
+        let status = Command::new(env!("CARGO"))
+            .current_dir(&workspace_dir)
+            .args(["build", "-p", "lody-scripted-acp"])
+            .status()
+            .expect("build lody-scripted-acp");
+        assert!(status.success());
+        bin_path
+    })
+    .clone()
 }
 
 struct ChannelSink(mpsc::Sender<AcpInboundEvent>);
