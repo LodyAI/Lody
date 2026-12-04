@@ -194,10 +194,20 @@ export class ScheduleRepository {
       assertCurrent?.();
       if (expectedActivationId !== undefined) {
         const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
-        const published = guardRegistry?.flock.get(
+        let published = guardRegistry?.flock.get(
           scheduleRegistryKeys.schedule(row.scheduleId)
         ) as { activationId?: string } | undefined;
         const documentVersion = current?.definition.activationId;
+        if (current && published && published.activationId !== documentVersion) {
+          guardRegistry?.flock.set(
+            scheduleRegistryKeys.schedule(row.scheduleId),
+            buildScheduleRegistryRow(current) as never
+          );
+          await this.repo.flush();
+          published = guardRegistry?.flock.get(
+            scheduleRegistryKeys.schedule(row.scheduleId)
+          ) as { activationId?: string } | undefined;
+        }
         const publishedVersion = published?.activationId;
         const documentMoved =
           documentVersion !== expectedActivationId &&

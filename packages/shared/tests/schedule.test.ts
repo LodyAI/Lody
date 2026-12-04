@@ -637,19 +637,19 @@ describe('Chat-mode schedules carry no project', () => {
     const registry = await port.openFlockDoc('registry');
     const scheduleKey = scheduleRegistryKeys.schedule('guarded');
     const publishedRow = registry.flock.get(scheduleKey) as { activationId: string };
-    registry.flock.set(scheduleKey, { ...publishedRow, activationId: 'row-moved' } as never);
-    await expect(
-      repository.setEnabled({
-        scheduleId: 'guarded',
-        enabled: true,
-        actorId: 'owner',
-        now: 5,
-        activationId: 'activation-3',
-        requestId: 'resume-1',
-        expectedActivationId: 'activation-2',
-      })
-    ).rejects.toThrow('Schedule changed');
-    expect((await repository.read('guarded'))?.definition.enabled).toBe(false);
+    registry.flock.set(scheduleKey, { ...publishedRow, activationId: 'row-lagging' } as never);
+    await repository.setEnabled({
+      scheduleId: 'guarded',
+      enabled: true,
+      actorId: 'owner',
+      now: 5,
+      activationId: 'activation-3',
+      requestId: 'resume-1',
+      expectedActivationId: 'activation-2',
+    });
+    expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
+    const healed = registry.flock.get(scheduleKey) as { activationId: string };
+    expect(healed.activationId).toBe('activation-3');
   });
 
   it('rejects a stale draft when a concurrent edit lands while the guard opens the registry', async () => {
@@ -775,6 +775,28 @@ describe('Chat-mode schedules carry no project', () => {
     await expect(repository.save(edit('intervened'))).rejects.toThrow('Schedule changed');
     expect(published('intervened')?.activationId).toBe('activation-3');
     expect((await repository.read('intervened'))?.definition.enabled).toBe(false);
+    interruptPublication = true;
+    await expect(
+      repository.save({
+        ...edit('guarded'),
+        now: 4,
+        activationId: 'activation-3',
+        activityId: 'edit-x',
+        expectedActivationId: 'activation-2',
+      })
+    ).rejects.toThrow('interrupted publication');
+    expect(published('guarded')?.activationId).toBe('activation-2');
+    interruptPublication = false;
+    await repository.save({
+      ...edit('guarded'),
+      draft: { ...chatDraft(), title: 'Retitled again' },
+      now: 5,
+      activationId: 'activation-4',
+      activityId: 'edit-y',
+      expectedActivationId: 'activation-3',
+    });
+    expect(published('guarded')?.activationId).toBe('activation-4');
+    expect((await repository.read('guarded'))?.definition.title).toBe('Retitled again');
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
