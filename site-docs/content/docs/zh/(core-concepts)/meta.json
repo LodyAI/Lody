@@ -6,6 +6,7 @@
     "session-tabs",
     "local-project",
     "github",
+    "gitlab",
     "worktrees",
     "encrypted-workspaces",
     "encrypted-workspaces-ledger",

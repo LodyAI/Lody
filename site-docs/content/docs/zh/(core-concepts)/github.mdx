@@ -7,9 +7,13 @@ description: 将 GitHub 仓库连接到 Lody，以支持项目克隆、Issue 和
 
 为了移动端体验和工作流的流畅性，Lody 当前将 GitHub 集成作为工作流的一部分。通过为你的仓库安装 Lody GitHub App，Lody 可以帮你在任意设备上克隆你的项目随时开始工作，可以获取到 Issue 和 PR 信息，为你提供更便捷的工作流。
 
+<Callout type="info" title="使用 GitLab 或自部署 GitLab？">
+  请参阅 [GitLab 与自部署 Git 集成](/zh/docs/gitlab)，在 **设置 → Git 集成 → GitLab** 中按机器自动探测并接入 gitlab.com 或内网自部署 GitLab。
+</Callout>
+
 ## 设置
 
-你可以通过 **设置**-**项目**-**GitHub 连接**-**管理** 按钮来跳转到 GitHub App 的安装管理界面，此界面你可以选中需要 Lody 使用的仓库，确认后会跳转回到 Lody。你选中的仓库将会显示在 **可添加到工作区的仓库** 的列表中。选择必要的仓库添加到当前工作区。
+你可以通过 **设置 → Git 集成 → GitHub → 管理** 按钮来跳转到 GitHub App 的安装管理界面，此界面你可以选中需要 Lody 使用的仓库，确认后会跳转回到 Lody。你选中的仓库将会显示在 **可添加到工作区的仓库** 的列表中。选择必要的仓库添加到当前工作区。
 
 Lody 支持单个仓库被多个工作区共享，对于其他工作区，已安装过 GitHub App 的仓库可以直接被选中添加到当前工作区。
 
@@ -21,15 +25,15 @@ Lody 支持单个仓库被多个工作区共享，对于其他工作区，已安
 
 1. 打开 [github.com/settings/installations](https://github.com/settings/installations)（个人仓库），或在所属组织的 **Settings → GitHub Apps → Lody → Configure** 页面。
 2. 卸载 **Lody** GitHub App。
-3. 回到 Lody，打开 **设置 → 项目 → GitHub 连接 → 管理** 重新安装应用，这次记得勾选所有需要 Lody 访问的仓库。
+3. 回到 Lody，打开 **设置 → Git 集成 → GitHub → 管理** 重新安装应用，这次记得勾选所有需要 Lody 访问的仓库。
 
-重新安装完成后，回到 GitHub 连接页面就可以看到对应仓库出现在列表中，并可以添加到工作区。
+重新安装完成后，回到 Git 集成的 GitHub 标签页就可以看到对应仓库出现在列表中，并可以添加到工作区。
 
 ## 个人 GitHub 身份
 
-GitHub App 安装用于授权仓库访问。个人 GitHub 身份是独立且可选的能力：只有当你希望 PR 评论、Review 操作和合并等动作显示为你自己的 GitHub 用户时，才需要开启。你可以在 **设置**-**项目**-**GitHub 连接** 中开启 **Act as you for PRs, comments, and merges**，然后完成 GitHub 账号授权。
+GitHub App 安装用于授权仓库访问。个人 GitHub 身份是独立且可选的能力：只有当你希望 PR 评论、Review 操作和合并等动作显示为你自己的 GitHub 用户时，才需要开启。你可以在 **设置 → Git 集成 → GitHub** 中开启 **Act as you for PRs, comments, and merges**，然后完成 GitHub 账号授权。
 
-授权后，GitHub 连接页面会显示已连接的 GitHub 账号。该选项不会改变 Lody 可访问哪些仓库；仓库访问仍由 GitHub App 安装决定。如果之后希望只使用 workspace 的 GitHub App 身份执行操作，也可以关闭该选项。
+授权后，GitHub 标签页会显示已连接的 GitHub 账号。该选项不会改变 Lody 可访问哪些仓库；仓库访问仍由 GitHub App 安装决定。如果之后希望只使用 workspace 的 GitHub App 身份执行操作，也可以关闭该选项。
 
 ## 选择仓库进行对话
 
