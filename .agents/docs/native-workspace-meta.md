@@ -76,10 +76,17 @@ flowchart LR
   desktop main, whose bundle does not ship it, loads the embedded CLI's copy from
   the CLI entry (`bundledNativeRepoHostLauncher`).
 - **Connection.** [`connectNativeRepo`](../../packages/shared/src/node/native-repo.ts)
-  is process-wide and memoized per data directory. If no endpoint answers, it launches
-  the host (the daemon with its own Node, desktop main with the embedded CLI runtime)
-  and waits for publication. Its reconnect factory never gives up: after a host crash,
-  whichever process reconnects first relaunches the host. Neither side ever stops the
+  is process-wide and memoized per data directory. If nothing holds `files.lock` (or
+  only a dead host's `engine.json` remains), it launches the host once (the daemon
+  with its own Node, desktop main with the embedded CLI runtime) and waits up to ten
+  seconds for publication. A holder that is still starting or stopping
+  (`EngineNotServingError`) is waited for, never joined by a second launch: the
+  engine bounds both phases (30 s each), and the host runs with `exitOnStall`, so
+  one past its limit records `engine.stalled.json` and exits, releasing the lock.
+  A stalled holder is counted (`hostStall`) and the attempt fails; the next one
+  launches. Only an earlier build's host gets a longer bounded wait, for this
+  build's host to take it over. Its reconnect factory never gives up: after a host
+  crash, whichever process reconnects first relaunches the host. Neither side ever stops the
   host, so one side quitting does not affect the other.
 - **Renderer.** A window never sees the engine. Main admits only the local
   platform's single workspace and exposes `available/open/release/commit/importLegacy`

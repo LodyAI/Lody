@@ -14,6 +14,7 @@ export type NativeEventKind =
   | 'hostTakeover'
   | 'hostDisconnect'
   | 'hostReconnect'
+  | 'hostStall'
   | 'migrationFailure'
   | 'writeBackFailure';
 
