@@ -7,6 +7,7 @@ export const MIN_TONBO_HOLD_TTL_SECONDS = 60;
 export const MAX_TONBO_HOLD_TTL_SECONDS = 3_600;
 export const DEFAULT_TONBO_HOLD_IDLE_MS = 300_000;
 export const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS = 60_000;
+export const MIN_TONBO_HOLD_RENEW_INTERVAL_MS = 15_000;
 export const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS = 5_000;
 const TONBO_HOLD_PATH = '/holds/lody-active';
 
@@ -73,6 +74,14 @@ export function resolveTonboHoldIdleWindowMs(env: NodeJS.ProcessEnv = process.en
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_TONBO_HOLD_IDLE_MS;
   return Math.round(parsed);
+}
+
+export function resolveTonboHoldRenewIntervalMs(ttlSeconds: number): number {
+  const normalizedTtl = clampTtlSeconds(ttlSeconds);
+  return Math.min(
+    DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS,
+    Math.max(MIN_TONBO_HOLD_RENEW_INTERVAL_MS, Math.floor((normalizedTtl * 1000) / 3))
+  );
 }
 
 function clampTtlSeconds(value: number): number {
@@ -146,7 +155,7 @@ export class TonboHoldManager implements TonboHoldHandle {
         : resolveTonboHoldIdleWindowMs(env);
     this.renewIntervalMs = Math.max(
       1,
-      Math.round(options.renewIntervalMs ?? DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS)
+      Math.round(options.renewIntervalMs ?? resolveTonboHoldRenewIntervalMs(this.ttlSeconds))
     );
     this.requestTimeoutMs = Math.max(
       100,

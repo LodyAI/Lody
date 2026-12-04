@@ -382,4 +382,46 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     await closedSocketManager.flush();
     await expect(closedSocketManager.stop()).resolves.toBeUndefined();
   });
+
+  it('derives default renewal interval from effective TTL so short holds renew before expiry', async () => {
+    const dir = makeTempDir();
+    const socketPath = path.join(dir, 'hold.sock');
+    const server = await startUnixHoldServer(socketPath);
+    cleanups.push(server.close);
+
+    const { timers, advanceBy } = createFakeClockAndTimers();
+    const shortManager = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath, LODY_TONBO_HOLD_TTL_SECONDS: '60' },
+      timers,
+    });
+    cleanups.push(() => shortManager.stop());
+
+    expect(shortManager.ttlSeconds).toBe(60);
+    expect(shortManager.renewIntervalMs).toBe(20_000);
+
+    shortManager.beginWork('short-turn');
+    await shortManager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT']);
+
+    // Renews at 20s and 40s, well before the 60s TTL expires.
+    advanceBy(19_999);
+    await shortManager.flush();
+    expect(server.requests).toHaveLength(1);
+
+    advanceBy(1);
+    await shortManager.flush();
+    expect(server.requests).toHaveLength(2);
+
+    advanceBy(20_000);
+    await shortManager.flush();
+    expect(server.requests).toHaveLength(3);
+
+    const defaultManager = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath },
+      timers,
+    });
+    cleanups.push(() => defaultManager.stop());
+    expect(defaultManager.ttlSeconds).toBe(300);
+    expect(defaultManager.renewIntervalMs).toBe(60_000);
+  });
 });

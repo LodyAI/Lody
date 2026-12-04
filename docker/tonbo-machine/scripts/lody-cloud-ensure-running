@@ -2,48 +2,35 @@
 set -euo pipefail
 set +x
 
-SYNC_ONLY=0
-TARGET_CLI_VERSION="${LODY_TARGET_CLI_VERSION:-}"
-
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --sync-only)
-      SYNC_ONLY=1
-      shift
-      ;;
-    --target-cli-version)
-      if [ "$#" -lt 2 ]; then
-        echo "Missing value for --target-cli-version" >&2
-        exit 1
-      fi
-      TARGET_CLI_VERSION="$2"
-      shift 2
-      ;;
-    --target-cli-version=*)
-      TARGET_CLI_VERSION="${1#--target-cli-version=}"
-      shift
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      exit 1
-      ;;
-  esac
-done
-
-TARGET_CLI_VERSION="$(printf '%s' "${TARGET_CLI_VERSION}" | tr -d '[:space:]')"
-if [ -n "${TARGET_CLI_VERSION}" ]; then
-  if ! printf '%s' "${TARGET_CLI_VERSION}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
-    echo "Invalid target CLI version: ${TARGET_CLI_VERSION}" >&2
-    exit 1
-  fi
-fi
-
 read_installed_cli_version() {
   local raw
-  if ! raw="$(lody --version 2>/dev/null)"; then
+  if ! raw="$(lody --version 9>&- 2>/dev/null)"; then
     return 0
   fi
-  printf '%s' "${raw}" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?' | head -n 1 || true
+  printf '%s' "${raw}" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?' | head -n 1 || true
+}
+
+read_daemon_phase() {
+  local status_output
+  if ! status_output="$(lody daemon status 9>&- 2>/dev/null)"; then
+    return 1
+  fi
+  printf '%s\n' "${status_output}" | sed -nE 's/^[[:space:]]*Phase:[[:space:]]*([^[:space:]]+).*$/\1/p' | head -n 1
+}
+
+is_daemon_ready() {
+  local phase
+  if ! phase="$(read_daemon_phase)"; then
+    return 1
+  fi
+  case "${phase}" in
+    running|degraded|offline)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 emit_summary_json() {
@@ -93,16 +80,78 @@ emit_summary_json() {
   fi
 }
 
+SYNC_ONLY=0
+TARGET_CLI_VERSION=""
+TARGET_CLI_VERSION_SET=0
+if [ "${LODY_TARGET_CLI_VERSION+x}" = "x" ]; then
+  TARGET_CLI_VERSION="${LODY_TARGET_CLI_VERSION}"
+  TARGET_CLI_VERSION_SET=1
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sync-only)
+      SYNC_ONLY=1
+      shift
+      ;;
+    --target-cli-version)
+      if [ "$#" -lt 2 ]; then
+        CLI_VERSION="$(read_installed_cli_version)"
+        emit_summary_json false "unknown" "" "${CLI_VERSION}" false "missing value for --target-cli-version"
+        exit 1
+      fi
+      TARGET_CLI_VERSION="$2"
+      TARGET_CLI_VERSION_SET=1
+      shift 2
+      ;;
+    --target-cli-version=*)
+      TARGET_CLI_VERSION="${1#--target-cli-version=}"
+      TARGET_CLI_VERSION_SET=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+SEMVER_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ]; then
+  if [[ ! "${TARGET_CLI_VERSION}" =~ $SEMVER_PATTERN ]]; then
+    CLI_VERSION="$(read_installed_cli_version)"
+    if [ "${SYNC_ONLY}" -eq 0 ]; then
+      emit_summary_json false "unknown" "" "${CLI_VERSION}" false "invalid target CLI version"
+    else
+      echo "Invalid target CLI version" >&2
+    fi
+    exit 1
+  fi
+fi
+
 export LODY_DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
 SECRETS_DIR="${TONBO_SECRETS_DIR:-/run/tonbo/secrets}"
 export LODY_SECRET_TOKEN_FILE="${SECRETS_DIR}/LODY_CLI_TOKEN"
 HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+LIFECYCLE_LOCK_FILE="${LODY_DATA_DIR}/cloud-lifecycle.lock"
 
 mkdir -p "${LODY_DATA_DIR}"
 chmod 0700 "${LODY_DATA_DIR}"
 
+exec 9>"${LIFECYCLE_LOCK_FILE}"
+if ! flock -w 60 9; then
+  CLI_VERSION="$(read_installed_cli_version)"
+  if [ "${SYNC_ONLY}" -eq 0 ]; then
+    emit_summary_json false "unknown" "" "${CLI_VERSION}" false "timed out waiting for cloud lifecycle lock"
+  else
+    echo "Timed out waiting for cloud lifecycle lock" >&2
+  fi
+  exit 1
+fi
+
 # Sync machine-id and credentials.json in Node so token bytes never appear on
 # process command lines or in logs.
+sync_rc=0
 MACHINE_ID="$(node --input-type=module -e '
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -226,34 +275,49 @@ if (rawSecret) {
     const envUserEmail = process.env.LODY_USER_EMAIL;
     const envUserName = process.env.LODY_USER_NAME;
     const existingUser =
-      existingCreds?.user && typeof existingCreds.user === "object" ? existingCreds.user : null;
+      existingCreds?.token === token &&
+      existingCreds?.user &&
+      typeof existingCreds.user === "object"
+        ? existingCreds.user
+        : null;
+    const existingUserId =
+      typeof existingUser?.id === "string" ? existingUser.id.trim() : "";
+    const secretUserId =
+      typeof secretJson?.user?.id === "string" ? secretJson.user.id.trim() : "";
 
     let user = null;
-    if (envUserId) {
+    if (envUserId && envUserId !== "cloud") {
       user = {
         ...(existingUser ?? {}),
         id: envUserId,
         email: typeof envUserEmail === "string" ? envUserEmail : (typeof existingUser?.email === "string" ? existingUser.email : ""),
         name: envUserName !== undefined ? envUserName : (existingUser?.name ?? null),
       };
-    } else if (typeof secretJson?.user?.id === "string" && secretJson.user.id.trim()) {
+    } else if (secretUserId && secretUserId !== "cloud") {
       user = {
         ...(existingUser ?? {}),
         ...secretJson.user,
-        id: secretJson.user.id.trim(),
+        id: secretUserId,
         email: typeof secretJson.user.email === "string" ? secretJson.user.email : "",
       };
-    } else if (typeof existingUser?.id === "string" && existingUser.id.trim() && existingUser.id !== "cloud") {
+    } else if (existingUserId && existingUserId !== "cloud") {
       user = {
         ...existingUser,
+        id: existingUserId,
         email: typeof existingUser.email === "string" ? existingUser.email : "",
       };
     } else {
       const validatedUser = await resolveUserFromAuth(token);
-      user = validatedUser ?? {
-        id: "cloud",
-        email: typeof envUserEmail === "string" ? envUserEmail : "",
-        name: envUserName ?? null,
+      const validatedUserId =
+        typeof validatedUser?.id === "string" ? validatedUser.id.trim() : "";
+      if (!validatedUser || !validatedUserId || validatedUserId === "cloud") {
+        process.stderr.write("Failed to resolve authenticated user for LODY_CLI_TOKEN\n");
+        process.stdout.write(machineId);
+        process.exit(2);
+      }
+      user = {
+        ...validatedUser,
+        id: validatedUserId,
       };
     }
 
@@ -296,7 +360,23 @@ if (rawSecret) {
 }
 
 process.stdout.write(machineId);
-')"
+' 9>&-)" || sync_rc=$?
+
+if [ "${sync_rc}" -eq 2 ]; then
+  if [ "${SYNC_ONLY}" -eq 1 ]; then
+    exit 1
+  fi
+  CLI_VERSION="$(read_installed_cli_version)"
+  emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to resolve authenticated user for LODY_CLI_TOKEN"
+  exit 1
+elif [ "${sync_rc}" -ne 0 ]; then
+  if [ "${SYNC_ONLY}" -eq 1 ]; then
+    exit 1
+  fi
+  CLI_VERSION="$(read_installed_cli_version)"
+  emit_summary_json false "unknown" "" "${CLI_VERSION}" false "failed to sync machine state"
+  exit 1
+fi
 
 if [ "${SYNC_ONLY}" -eq 1 ]; then
   exit 0
@@ -307,34 +387,68 @@ if [ -S "${HOLD_SOCKET}" ]; then
     -H "Host: tonbo" \
     -H "Content-Type: application/json" \
     -d '{"seconds":300}' \
-    "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
+    "http://tonbo/holds/lody-wake-warmup" 9>&- >/dev/null 2>&1 || true
 fi
 
 UPGRADED=false
 CLI_VERSION="$(read_installed_cli_version)"
 
-if [ -n "${TARGET_CLI_VERSION}" ] && [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
-  lody daemon stop >/dev/null 2>&1 || true
+if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+  if lody daemon status 9>&- >/dev/null 2>&1; then
+    lody daemon stop 9>&- >/dev/null 2>&1 || true
+    stopped=0
+    for _ in $(seq 1 20); do
+      if ! lody daemon status 9>&- >/dev/null 2>&1; then
+        stopped=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "${stopped}" -ne 1 ]; then
+      CLI_VERSION="$(read_installed_cli_version)"
+      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to stop existing daemon before upgrade"
+      exit 1
+    fi
+  fi
 
-  NPM_PREFIX="$(npm prefix -g 2>/dev/null || true)"
+  NPM_PREFIX="$(npm prefix -g 9>&- 2>/dev/null || true)"
   INSTALL_CMD=(npm install -g "lody@${TARGET_CLI_VERSION}")
   if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
     INSTALL_CMD=(sudo -n npm install -g "lody@${TARGET_CLI_VERSION}")
   fi
 
-  if ! "${INSTALL_CMD[@]}" >&2; then
+  if ! "${INSTALL_CMD[@]}" 9>&- >&2; then
     CLI_VERSION="$(read_installed_cli_version)"
     emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to upgrade lody CLI to ${TARGET_CLI_VERSION}"
     exit 1
   fi
 
-  UPGRADED=true
   CLI_VERSION="$(read_installed_cli_version)"
+  if [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+    emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "upgraded CLI version '${CLI_VERSION}' does not match requested '${TARGET_CLI_VERSION}'"
+    exit 1
+  fi
+
+  UPGRADED=true
 fi
 
-if lody daemon status >/dev/null 2>&1; then
-  emit_summary_json true "running" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
-  exit 0
+if lody daemon status 9>&- >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    if is_daemon_ready; then
+      emit_summary_json true "running" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
+      exit 0
+    fi
+    if ! lody daemon status 9>&- >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  phase="$(read_daemon_phase || true)"
+  if lody daemon status 9>&- >/dev/null 2>&1; then
+    emit_summary_json false "${phase:-starting}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "lody daemon is not ready (phase: ${phase:-unknown})"
+    exit 1
+  fi
 fi
 
 daemon_args=(daemon start --skip-auth-check)
@@ -342,15 +456,41 @@ if [ -n "${LODY_MACHINE_NAME:-}" ]; then
   daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
 fi
 
-lody "${daemon_args[@]}" >&2 || true
+start_output=""
+start_rc=0
+start_output="$(lody "${daemon_args[@]}" 9>&- 2>&1)" || start_rc=$?
+if [ -n "${start_output}" ]; then
+  printf '%s\n' "${start_output}" >&2
+fi
+
+if [ "${start_rc}" -ne 0 ] && ! lody daemon status 9>&- >/dev/null 2>&1; then
+  start_detail="$(printf '%s' "${start_output}" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-200)"
+  err_msg="lody daemon start failed (exit ${start_rc})"
+  if [ -n "${start_detail}" ]; then
+    err_msg="${err_msg}: ${start_detail}"
+  fi
+  emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${err_msg}"
+  exit 1
+fi
 
 for _ in $(seq 1 30); do
-  if lody daemon status >/dev/null 2>&1; then
+  if is_daemon_ready; then
     emit_summary_json true "started" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
     exit 0
   fi
   sleep 0.5
 done
 
-emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "lody daemon failed to become ready"
+phase="$(read_daemon_phase || true)"
+if lody daemon status 9>&- >/dev/null 2>&1; then
+  daemon_state="${phase:-starting}"
+  err_msg="lody daemon failed to become ready (phase: ${phase:-unknown})"
+else
+  daemon_state="stopped"
+  err_msg="lody daemon failed to become ready"
+  if [ "${start_rc}" -ne 0 ]; then
+    err_msg="${err_msg} (start exit ${start_rc})"
+  fi
+fi
+emit_summary_json false "${daemon_state}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${err_msg}"
 exit 1

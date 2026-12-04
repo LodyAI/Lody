@@ -4,6 +4,11 @@ set +x
 
 DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
 HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+LIFECYCLE_LOCK_FILE="${DATA_DIR}/cloud-lifecycle.lock"
+ENSURE_RUNNING_BIN="${LODY_ENSURE_RUNNING_BIN:-/usr/local/bin/lody-cloud-ensure-running}"
+
+mkdir -p "${DATA_DIR}"
+chmod 0700 "${DATA_DIR}"
 
 stop_requested=0
 sleep_pid=""
@@ -13,7 +18,10 @@ handle_signal() {
   if [ -n "${sleep_pid}" ]; then
     kill "${sleep_pid}" >/dev/null 2>&1 || true
   fi
-  lody daemon stop >/dev/null 2>&1 || true
+  (
+    flock -w 10 9 || true
+    lody daemon stop 9>&- >/dev/null 2>&1 || true
+  ) 9>"${LIFECYCLE_LOCK_FILE}" || true
 }
 
 trap handle_signal TERM INT
@@ -50,58 +58,103 @@ bump_backoff() {
 }
 
 while [ "${stop_requested}" -eq 0 ]; do
-  /usr/local/bin/lody-cloud-ensure-running --sync-only
-
-  if lody daemon status >/dev/null 2>&1; then
-    missing_creds_logged=0
-    now_epoch="$(date +%s)"
-    if [ "${last_healthy_since}" -eq 0 ]; then
-      last_healthy_since="${now_epoch}"
-    elif [ $((now_epoch - last_healthy_since)) -ge 30 ]; then
-      backoff_seconds=2
-    fi
-    interruptible_sleep 5
+  if ! "${ENSURE_RUNNING_BIN}" --sync-only; then
+    last_healthy_since=0
+    echo "[lody-cloud-entrypoint] identity/credential sync failed; retrying in ${backoff_seconds}s" >&2
+    interruptible_sleep "${backoff_seconds}"
+    bump_backoff
     continue
   fi
 
-  if [ "${last_healthy_since}" -ne 0 ]; then
-    now_epoch="$(date +%s)"
-    uptime_seconds=$((now_epoch - last_healthy_since))
-    last_healthy_since=0
-    if [ "${uptime_seconds}" -lt 30 ]; then
+  probe_rc=0
+  (
+    flock -x 9
+    if lody daemon status 9>&- >/dev/null 2>&1; then
+      exit 10
+    fi
+    if [ "${last_healthy_since}" -ne 0 ]; then
+      now_epoch="$(date +%s)"
+      uptime_seconds=$((now_epoch - last_healthy_since))
+      if [ "${uptime_seconds}" -lt 30 ]; then
+        exit 14
+      fi
+    fi
+    if [ ! -f "${DATA_DIR}/credentials.json" ]; then
+      exit 11
+    fi
+    daemon_args=(daemon start --skip-auth-check)
+    if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+      daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+    fi
+    if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
+      exit 12
+    fi
+    exit 13
+  ) 9>"${LIFECYCLE_LOCK_FILE}" || probe_rc=$?
+
+  case "${probe_rc}" in
+    10)
+      missing_creds_logged=0
+      now_epoch="$(date +%s)"
+      if [ "${last_healthy_since}" -eq 0 ]; then
+        last_healthy_since="${now_epoch}"
+      elif [ $((now_epoch - last_healthy_since)) -ge 30 ]; then
+        backoff_seconds=2
+      fi
+      interruptible_sleep 5
+      continue
+      ;;
+    14)
+      now_epoch="$(date +%s)"
+      uptime_seconds=$((now_epoch - last_healthy_since))
+      last_healthy_since=0
       echo "[lody-cloud-entrypoint] lody daemon exited after ${uptime_seconds}s; restarting in ${backoff_seconds}s" >&2
       interruptible_sleep "${backoff_seconds}"
       bump_backoff
       continue
-    fi
-    backoff_seconds=2
-  fi
-
-  if [ ! -f "${DATA_DIR}/credentials.json" ]; then
-    if [ "${missing_creds_logged}" -eq 0 ]; then
-      echo "[lody-cloud-entrypoint] Waiting for credentials at ${DATA_DIR}/credentials.json" >&2
-      missing_creds_logged=1
-    fi
-    interruptible_sleep "${backoff_seconds}"
-    bump_backoff
-    continue
-  fi
-
-  missing_creds_logged=0
-  daemon_args=(daemon start --skip-auth-check)
-  if [ -n "${LODY_MACHINE_NAME:-}" ]; then
-    daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
-  fi
-
-  if lody "${daemon_args[@]}" >/dev/null 2>&1; then
-    last_healthy_since="$(date +%s)"
-    interruptible_sleep 5
-  else
-    echo "[lody-cloud-entrypoint] lody daemon start failed; retrying in ${backoff_seconds}s" >&2
-    interruptible_sleep "${backoff_seconds}"
-    bump_backoff
-  fi
+      ;;
+    11)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        last_healthy_since=0
+        backoff_seconds=2
+      fi
+      if [ "${missing_creds_logged}" -eq 0 ]; then
+        echo "[lody-cloud-entrypoint] Waiting for credentials at ${DATA_DIR}/credentials.json" >&2
+        missing_creds_logged=1
+      fi
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    12)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        backoff_seconds=2
+      fi
+      missing_creds_logged=0
+      last_healthy_since="$(date +%s)"
+      interruptible_sleep 5
+      ;;
+    13)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        backoff_seconds=2
+      fi
+      last_healthy_since=0
+      missing_creds_logged=0
+      echo "[lody-cloud-entrypoint] lody daemon start failed; retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      ;;
+    *)
+      last_healthy_since=0
+      echo "[lody-cloud-entrypoint] daemon supervision step failed (exit ${probe_rc}); retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      ;;
+  esac
 done
 
-lody daemon stop >/dev/null 2>&1 || true
+(
+  flock -w 10 9 || true
+  lody daemon stop 9>&- >/dev/null 2>&1 || true
+) 9>"${LIFECYCLE_LOCK_FILE}" || true
 exit 0
