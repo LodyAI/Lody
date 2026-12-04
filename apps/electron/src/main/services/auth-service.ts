@@ -730,7 +730,6 @@ export class AuthService {
     const cookieToken = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
     if (cookieToken) {
       if (generation !== this.authGeneration) return null
-      this.rememberSessionToken(cookieToken)
       return { token: cookieToken, userId: null }
     }
 
@@ -753,6 +752,7 @@ export class AuthService {
         }
       } catch (error) {
         console.warn('[Auth] Failed to verify cached session token for CLI bootstrap', error)
+        return null
       }
       if (generation === this.authGeneration) this.lastKnownSessionToken = null
     }
