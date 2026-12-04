@@ -1068,7 +1068,7 @@ export function E2eeAutomaticPairingInbox({
                         <p role="alert" {...stylex.props(themeStyles.hint14)}>
                           {t(
                             scanState === 'denied'
-                              ? 'e2ee.verify.cameraDenied'
+                              ? 'e2ee.pairing.cameraDenied'
                               : 'e2ee.verify.cameraUnavailable'
                           )}
                         </p>
