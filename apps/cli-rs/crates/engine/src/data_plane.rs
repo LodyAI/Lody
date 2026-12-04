@@ -312,7 +312,6 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .flock_get_optional(workspace_id, &meta_room, &["m", &machine_room_id, "name"])?
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty());
-        let registered_name = existing_name.unwrap_or_else(|| registration.machine_name.clone());
 
         let existing_sessions = self
             .flock_get_optional(
@@ -323,9 +322,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .filter(Value::is_array)
             .unwrap_or_else(|| json!([]));
 
-        let fields: [(&str, Value); 8] = [
+        let mut fields: Vec<(&str, Value)> = vec![
             ("id", json!(registration.machine_id)),
-            ("name", json!(registered_name)),
             ("ownerUserId", json!(registration.owner_user_id)),
             ("hostType", json!("user")),
             ("cliVersion", json!(registration.cli_version)),
@@ -336,6 +334,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 default_machine_protocol_capabilities(),
             ),
         ];
+        if existing_name.is_none() {
+            fields.push(("name", json!(registration.machine_name)));
+        }
 
         let mut ops = Vec::with_capacity(fields.len() + 1);
         ops.push(FlockOp::Put {

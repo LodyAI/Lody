@@ -13,9 +13,10 @@ use futures_core::Stream;
 use lody_app::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpCapabilityRefreshRequest, AppCommand, AppQuery, AppResponse, ApplicationService,
-    CustomCommandSpec, DataPlaneRoom, HistoryBlock, HistoryTurnRecord, LocalMachineRegistration,
-    LocalProjectId, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId, TurnId,
-    TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
+    CustomCommandSpec, DataPlanePushSink, DataPlaneRoom, HistoryBlock, HistoryTurnRecord,
+    LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError, PortErrorKind,
+    PortResult, RemoteSyncBridge, RemoteSyncContext, SessionId, TurnId, TurnTerminalOutcome,
+    UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1388,6 +1389,7 @@ fn read_local_machine_data_plane_config(
         },
         workspace_owners,
         machine_monitor_sampler: None,
+        defer_initial_registration: false,
     }
 }
 
@@ -1400,13 +1402,14 @@ pub async fn serve_local_daemon(
     enable_mcp_http: bool,
     service: Arc<dyn ApplicationService>,
 ) -> PortResult<()> {
-    serve_local_daemon_with_data_plane(
+    serve_local_daemon_with_remote_sync(
         data_dir,
         home_dir,
         namespace,
         version,
         enable_mcp_http,
         service,
+        None,
         None,
     )
     .await
@@ -1421,6 +1424,31 @@ pub async fn serve_local_daemon_with_data_plane(
     enable_mcp_http: bool,
     service: Arc<dyn ApplicationService>,
     data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+) -> PortResult<()> {
+    serve_local_daemon_with_remote_sync(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        data_plane,
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_local_daemon_with_remote_sync(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 ) -> PortResult<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -1484,82 +1512,46 @@ pub async fn serve_local_daemon_with_data_plane(
     )
     .await?;
 
-    let identity_path = data_dir.join("local-identity.json");
-    let default_user_id = fs::read_to_string(&identity_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|parsed| {
-            parsed
-                .get("userId")
-                .and_then(Value::as_str)
-                .filter(|s| s.starts_with("local:"))
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| {
-            let uid = format!(
-                "local:{}",
-                derive_local_hex_id("lody/local-user-id/v1", &machine_id)
-            );
-            let tmp_id = data_dir.join("local-identity.json.tmp");
-            let doc = json!({
-                "userId": uid,
-                "createdAt": "2026-11-22T00:00:00.000Z"
-            });
-            if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
-                && fs::write(&tmp_id, raw_id).is_ok()
-            {
-                let _ = fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600));
-                let _ = fs::rename(&tmp_id, &identity_path);
-            }
-            uid
-        });
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
-    if !catalog_path.exists() {
-        let now_ms = current_epoch_ms();
-        let local_workspace_id = format!(
+
+    let remote_bootstrap = if let Some(bridge) = remote_sync.as_ref() {
+        let bridge_owned = Arc::clone(bridge);
+        let dd = data_dir.to_path_buf();
+        let mid = machine_id.clone();
+        tokio::task::spawn_blocking(move || bridge_owned.bootstrap_catalog(&dd, &mid))
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
+    } else {
+        None
+    };
+
+    let default_user_id = if let Some(ref boot) = remote_bootstrap {
+        crate::data_plane::write_remote_workspace_catalog(
+            &catalog_path,
+            &machine_id,
+            &default_machine_name,
+            boot,
+        );
+        boot.user_id.clone()
+    } else {
+        let derived_uid = format!(
+            "local:{}",
+            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+        );
+        let derived_ws = format!(
             "lw_{}",
             derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
         );
-        let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
-        let default_catalog = json!({
-            "version": 1,
-            "identity": {
-                "userId": default_user_id
-            },
-            "machine": {
-                "machineId": machine_id,
-                "machineName": default_machine_name
-            },
-            "workspaces": [
-                {
-                    "workspaceId": local_workspace_id,
-                    "name": "Lody",
-                    "slug": "local",
-                    "role": "owner",
-                    "contentMode": "plaintext",
-                    "state": "active",
-                    "cachedAt": now_ms,
-                    "machine": {
-                        "machineId": machine_id,
-                        "machineName": default_machine_name,
-                        "cachedAt": now_ms
-                    },
-                    "accessSnapshot": {
-                        "ownerUserId": default_user_id,
-                        "verifiedAt": "2026-11-22T00:00:00.000Z"
-                    }
-                }
-            ],
-            "sessions": []
-        });
-        if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
-            && fs::write(&tmp_catalog, raw_cat).is_ok()
-        {
-            let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
-            let _ = fs::rename(&tmp_catalog, &catalog_path);
-        }
-    }
+        crate::data_plane::ensure_local_identity_and_catalog(
+            data_dir,
+            &catalog_path,
+            &machine_id,
+            &default_machine_name,
+            &derived_uid,
+            &derived_ws,
+        )
+    };
 
     let mut local_machine_cfg = read_local_machine_data_plane_config(
         &catalog_path,
@@ -1570,10 +1562,13 @@ pub async fn serve_local_daemon_with_data_plane(
     );
     let local_user_id = local_machine_cfg.registration.owner_user_id.clone();
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
+    local_machine_cfg.defer_initial_registration = remote_bootstrap.is_some();
 
-    let (dp_path, dp_broadcaster, dp_task) = if let Some(sync_port) = data_plane {
+    let (dp_path, dp_broadcaster, dp_task, remote_handle) = if let Some(sync_port) = data_plane {
         let initial_workspaces: Vec<String> =
             local_machine_cfg.workspace_owners.keys().cloned().collect();
+        let effective_machine_name = local_machine_cfg.registration.machine_name.clone();
+        let sync_port_for_remote = Arc::clone(&sync_port);
         let (path, broadcaster, task) =
             crate::data_plane::start_local_loro_data_plane_server_with_broadcaster(
                 data_dir,
@@ -1584,17 +1579,58 @@ pub async fn serve_local_daemon_with_data_plane(
                 Arc::clone(&shutdown),
             )
             .await?;
-        service.set_data_plane_push_sink(Arc::new(broadcaster.clone()));
+
+        let started_remote = if let (Some(bridge), Some(boot)) = (remote_sync, remote_bootstrap) {
+            let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
+            let svc_for_remote = Arc::clone(&service);
+            let ctx = RemoteSyncContext {
+                machine_id: machine_id.clone(),
+                default_machine_name: effective_machine_name,
+                cli_version: version.to_string(),
+                os: resolve_host_os_name(),
+                bootstrap: boot,
+                sync_port: sync_port_for_remote,
+                local_push_sink: local_sink,
+                room_changed_notifier: Arc::new(move |ws, room| {
+                    svc_for_remote.notify_data_plane_room_changed(ws, room);
+                }),
+                machine_monitor_sampler: service.machine_monitor_sampler(),
+            };
+            let rt_handle = tokio::runtime::Handle::current();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = rt_handle.enter();
+                bridge.start(ctx)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            Some(handle)
+        } else {
+            None
+        };
+
+        let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
+        let push_sink: Arc<dyn DataPlanePushSink> = match &started_remote {
+            Some(rh) => Arc::new(crate::data_plane::CompositePushSink::new(
+                local_sink,
+                Arc::clone(rh) as Arc<dyn DataPlanePushSink>,
+            )),
+            None => local_sink,
+        };
+        service.set_data_plane_push_sink(push_sink);
         let svc_for_dp = Arc::clone(&service);
+        let remote_for_dp = started_remote.clone();
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {
             svc_for_dp.notify_data_plane_room_changed(ws, room);
+            if let Some(ref rh) = remote_for_dp {
+                rh.notify_room_updated(&ws.0, room.clone());
+            }
         }));
         for ws in initial_workspaces {
             service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
         }
-        (Some(path), Some(broadcaster), Some(task))
+        (Some(path), Some(broadcaster), Some(task), started_remote)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let meta = DaemonRunMetadata {
@@ -1696,6 +1732,9 @@ pub async fn serve_local_daemon_with_data_plane(
         });
 
     let _ = tokio::join!(probe_srv, control_srv, term_task);
+    if let Some(rh) = remote_handle {
+        rh.shutdown();
+    }
     if let Some(task) = dp_task {
         let _ = task.await;
     }
@@ -1747,6 +1786,24 @@ pub async fn serve_local_daemon_with_data_plane(
     _enable_mcp_http: bool,
     _service: Arc<dyn ApplicationService>,
     _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+) -> PortResult<()> {
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "local daemon server currently requires Unix domain sockets",
+    ))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_local_daemon_with_remote_sync(
+    _data_dir: &Path,
+    _home_dir: &Path,
+    _namespace: &str,
+    _version: &str,
+    _enable_mcp_http: bool,
+    _service: Arc<dyn ApplicationService>,
+    _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    _remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 ) -> PortResult<()> {
     Err(PortError::new(
         PortErrorKind::Unavailable,

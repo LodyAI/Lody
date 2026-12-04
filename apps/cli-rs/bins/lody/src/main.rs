@@ -11,15 +11,16 @@ use lody_entry::{
     DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
     format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
     probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
-    serve_local_daemon_with_data_plane, start_daemon_detached, stop_running_daemon,
+    serve_local_daemon_with_remote_sync, start_daemon_detached, stop_running_daemon,
     try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
     AutomationSandboxPort, AutomationStorePort, BackendPort, DataPlaneSyncPort,
     GithubPollerClientPort, MachineIdentityPort, ManagedArtifactSource, McpEnvVar, McpServerMount,
-    McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort, ScheduleLedgerPort,
-    ScheduleRepoPort, SessionId, StorageLeaseMode, StorageLeasePort, WorkspaceId,
+    McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort, RemoteSyncBridge,
+    ScheduleLedgerPort, ScheduleRepoPort, SessionId, StorageLeaseMode, StorageLeasePort,
+    WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sandbox::QuickJsAutomationSandbox;
@@ -60,6 +61,32 @@ fn load_backend_profile(base_data_dir: &std::path::Path) -> Option<Arc<dyn Backe
 
 #[cfg(not(feature = "connected"))]
 fn load_backend_profile(_base_data_dir: &std::path::Path) -> Option<Arc<dyn BackendPort>> {
+    None
+}
+
+#[cfg(feature = "connected")]
+fn build_remote_sync_bridge(
+    host_env: &HostEnv,
+    effective_data_dir: &std::path::Path,
+) -> Option<Arc<dyn RemoteSyncBridge>> {
+    let cloud_env = lody_backend::CloudEnvConfig {
+        is_cloud_platform: host_env.platform == lody_env::InstallationPlatform::Cloud,
+        auth_url: host_env.auth_url.clone(),
+        auth_site_url: host_env.auth_site_url.clone(),
+        server_url: host_env.server_url.clone(),
+        loro_streams_ws_enabled: host_env.loro_streams_ws_enabled,
+        https_proxy: host_env.https_proxy.clone(),
+        no_proxy: host_env.no_proxy.clone(),
+    };
+    lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env, effective_data_dir)
+        .map(|b| b as Arc<dyn RemoteSyncBridge>)
+}
+
+#[cfg(not(feature = "connected"))]
+fn build_remote_sync_bridge(
+    _host_env: &HostEnv,
+    _effective_data_dir: &std::path::Path,
+) -> Option<Arc<dyn RemoteSyncBridge>> {
     None
 }
 
@@ -408,8 +435,9 @@ fn main() -> ExitCode {
                     .home_dir
                     .clone()
                     .unwrap_or_else(|| effective_data_dir.clone());
+                let remote_sync = build_remote_sync_bridge(&host_env, &effective_data_dir);
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                let res = serve_local_daemon_with_data_plane(
+                let res = serve_local_daemon_with_remote_sync(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
@@ -417,6 +445,7 @@ fn main() -> ExitCode {
                     !host_env.mcp_http_disabled,
                     svc,
                     Some(data_plane),
+                    remote_sync,
                 )
                 .await;
                 match res {

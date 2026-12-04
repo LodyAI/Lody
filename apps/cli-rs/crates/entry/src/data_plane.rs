@@ -1,7 +1,8 @@
 use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlane};
 use lody_app::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
-    MachineMonitorSampler, PortError, PortErrorKind, PortResult, WorkspaceId,
+    MachineMonitorSampler, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
+    WorkspaceId,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -32,6 +33,7 @@ pub struct LocalMachineDataPlaneConfig {
     pub registration: LocalMachineRegistration,
     pub workspace_owners: BTreeMap<String, String>,
     pub machine_monitor_sampler: Option<Arc<dyn MachineMonitorSampler>>,
+    pub defer_initial_registration: bool,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -612,6 +614,185 @@ impl DataPlanePushSink for DataPlaneBroadcaster {
         self.hub
             .push_session_presence(workspace_id, session_id, status);
     }
+}
+
+pub(crate) struct CompositePushSink {
+    local: Arc<dyn DataPlanePushSink>,
+    remote: Arc<dyn DataPlanePushSink>,
+}
+
+impl CompositePushSink {
+    pub(crate) fn new(
+        local: Arc<dyn DataPlanePushSink>,
+        remote: Arc<dyn DataPlanePushSink>,
+    ) -> Self {
+        Self { local, remote }
+    }
+}
+
+impl DataPlanePushSink for CompositePushSink {
+    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.local.notify_room_updated(workspace_id, room.clone());
+        self.remote.notify_room_updated(workspace_id, room);
+    }
+
+    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
+        self.local
+            .push_session_presence(workspace_id, session_id, status.clone());
+        self.remote
+            .push_session_presence(workspace_id, session_id, status);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn write_remote_workspace_catalog(
+    catalog_path: &Path,
+    machine_id: &str,
+    fallback_machine_name: &str,
+    bootstrap: &RemoteCatalogBootstrap,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let existing_name = fs::read_to_string(catalog_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.pointer("/machine/machineName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let machine_name = bootstrap
+        .machine_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(existing_name)
+        .unwrap_or_else(|| fallback_machine_name.to_string());
+    let now_ms = current_epoch_ms();
+    let workspaces: Vec<Value> = bootstrap
+        .workspaces
+        .iter()
+        .map(|ws| {
+            json!({
+                "workspaceId": ws.workspace_id,
+                "name": ws.name,
+                "slug": ws.slug,
+                "role": ws.role,
+                "contentMode": "plaintext",
+                "state": "active",
+                "cachedAt": now_ms,
+                "machine": {
+                    "machineId": machine_id,
+                    "machineName": machine_name,
+                    "cachedAt": now_ms,
+                },
+                "accessSnapshot": {
+                    "ownerUserId": bootstrap.user_id,
+                    "verifiedAt": "2026-11-22T00:00:00.000Z",
+                },
+            })
+        })
+        .collect();
+    let catalog = json!({
+        "version": 1,
+        "identity": {
+            "userId": bootstrap.user_id,
+        },
+        "machine": {
+            "machineId": machine_id,
+            "machineName": machine_name,
+        },
+        "workspaces": workspaces,
+        "sessions": [],
+    });
+    let tmp_catalog = catalog_path.with_extension("json.tmp");
+    if let Ok(raw_cat) = serde_json::to_vec_pretty(&catalog)
+        && fs::write(&tmp_catalog, raw_cat).is_ok()
+    {
+        let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp_catalog, catalog_path);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_local_identity_and_catalog(
+    data_dir: &Path,
+    catalog_path: &Path,
+    machine_id: &str,
+    default_machine_name: &str,
+    derived_user_id: &str,
+    derived_workspace_id: &str,
+) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let identity_path = data_dir.join("local-identity.json");
+    let uid = fs::read_to_string(&identity_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|parsed| {
+            parsed
+                .get("userId")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("local:"))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| {
+            let tmp_id = data_dir.join("local-identity.json.tmp");
+            let doc = json!({
+                "userId": derived_user_id,
+                "createdAt": "2026-11-22T00:00:00.000Z"
+            });
+            if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
+                && fs::write(&tmp_id, raw_id).is_ok()
+            {
+                let _ = fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600));
+                let _ = fs::rename(&tmp_id, &identity_path);
+            }
+            derived_user_id.to_string()
+        });
+    if !catalog_path.exists() {
+        let now_ms = current_epoch_ms();
+        let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
+        let default_catalog = json!({
+            "version": 1,
+            "identity": { "userId": uid },
+            "machine": {
+                "machineId": machine_id,
+                "machineName": default_machine_name
+            },
+            "workspaces": [
+                {
+                    "workspaceId": derived_workspace_id,
+                    "name": "Lody",
+                    "slug": "local",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active",
+                    "cachedAt": now_ms,
+                    "machine": {
+                        "machineId": machine_id,
+                        "machineName": default_machine_name,
+                        "cachedAt": now_ms
+                    },
+                    "accessSnapshot": {
+                        "ownerUserId": uid,
+                        "verifiedAt": "2026-11-22T00:00:00.000Z"
+                    }
+                }
+            ],
+            "sessions": []
+        });
+        if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
+            && fs::write(&tmp_catalog, raw_cat).is_ok()
+        {
+            let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp_catalog, catalog_path);
+        }
+    }
+    uid
 }
 
 fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
@@ -1259,6 +1440,9 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
 
+    let defer_initial_reg = local_machine
+        .as_ref()
+        .is_some_and(|cfg| cfg.defer_initial_registration);
     let initial_workspaces: Vec<String> = local_machine
         .as_ref()
         .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
@@ -1267,8 +1451,10 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     let broadcaster = DataPlaneBroadcaster {
         hub: Arc::clone(&hub),
     };
-    for ws in &initial_workspaces {
-        hub.ensure_workspace_registered(ws).await;
+    if !defer_initial_reg {
+        for ws in &initial_workspaces {
+            hub.ensure_workspace_registered(ws).await;
+        }
     }
 
     let conn_seq = Arc::new(AtomicU64::new(1));

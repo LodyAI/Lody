@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub mod cloud_bridge;
+pub mod cloud_config;
+mod cloud_monitor;
+pub mod convex_client;
+pub mod loro_streams;
+
+pub use cloud_bridge::CloudSyncBridge;
+pub use cloud_config::CloudEnvConfig;
+
 use lody_ports::{
     BackendNetworkPolicy, BackendPort, BackendProfile, ControlPlanePort, EntitlementPort,
     EntitlementStatus, MachineAccessCheck, MachineAccessDecision, MachineId, PortError,

@@ -4,8 +4,11 @@ use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{
     LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
+use crate::machine_monitor::MachineMonitorSampler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_SCHEDULE_PROMPT_BYTES: usize = 32 * 1024;
 
@@ -867,4 +870,49 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCatalogWorkspace {
+    pub workspace_id: String,
+    pub name: String,
+    pub slug: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCatalogBootstrap {
+    pub user_id: String,
+    pub machine_name: Option<String>,
+    pub workspaces: Vec<RemoteCatalogWorkspace>,
+}
+
+pub type RoomChangedNotifier = Arc<dyn Fn(&WorkspaceId, &DataPlaneRoom) + Send + Sync>;
+
+pub struct RemoteSyncContext {
+    pub machine_id: String,
+    pub default_machine_name: String,
+    pub cli_version: String,
+    pub os: String,
+    pub bootstrap: RemoteCatalogBootstrap,
+    pub sync_port: Arc<dyn DataPlaneSyncPort>,
+    pub local_push_sink: Arc<dyn DataPlanePushSink>,
+    pub room_changed_notifier: RoomChangedNotifier,
+    pub machine_monitor_sampler: Option<Arc<dyn MachineMonitorSampler>>,
+}
+
+pub trait RemoteSyncHandle: DataPlanePushSink {
+    fn shutdown(&self);
+}
+
+pub trait RemoteSyncBridge: Send + Sync {
+    fn bootstrap_catalog(
+        &self,
+        data_dir: &Path,
+        machine_id: &str,
+    ) -> PortResult<Option<RemoteCatalogBootstrap>>;
+
+    fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>>;
 }

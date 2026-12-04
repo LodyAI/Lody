@@ -25,7 +25,7 @@ pub use data_plane::{
 pub use ipc::{
     DaemonRunMetadata, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
     send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane,
+    serve_local_daemon_with_data_plane, serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, MachineIdentityRestoreOutcome,

@@ -29,6 +29,7 @@ pub mod keys {
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
     pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
     pub const LODY_MCP_SOCKET_PATH: &str = "LODY_MCP_SOCKET_PATH";
     pub const LODY_MCP_SESSION_ID: &str = "LODY_MCP_SESSION_ID";
@@ -174,6 +175,7 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    pub loro_streams_ws_enabled: bool,
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
     inherited_env: BTreeMap<String, String>,
@@ -251,6 +253,9 @@ impl HostEnv {
                 trimmed(keys::LODY_SERVER_URL),
             ),
         };
+        let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
 
         let https_proxy = trimmed(keys::HTTPS_PROXY)
             .or_else(|| trimmed(keys::HTTPS_PROXY_LOWER))
@@ -311,6 +316,7 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            loro_streams_ws_enabled,
             https_proxy,
             no_proxy,
             inherited_env,
