@@ -219,6 +219,6 @@ intersected with ledger/request deadlines. A server withholding newer versions
 can hide unknown withdrawal indefinitely despite those reads. Signatures and
 local chains provide no globally-latest proof; trusting complete latest delivery
 remains pending owner confirmation. No network or execution integration is enabled
-by this contract. See the [pending Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-pending-approval-increment).
+by this contract. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 A host `self-service-rate-limited` response must mean this attempt never entered CAS; never relabel an unknown upstream outcome with it. Clients use this guarantee only for a fresh first attempt; old pending originals still reconcile. The reference host clamps clock rollback to the member’s latest persisted issue time and maps storage/closed/transport failures to 500/503/502.
