@@ -14,11 +14,16 @@ const errorCode = error => {
   const code = [error?.code, error?.cause?.code].find(value => typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value));
   return typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'unexpected_error';
 };
+// Shared by gh-shim-script.ts via template interpolation; keep githubDebugEnabled stable.
+const githubDebugEnabled = () => typeof process !== 'undefined' && process.env?.LODY_GITHUB_DEBUG === '1';
+const BENIGN_ACQUIRE_CODES = new Set(['personal_auth_missing', 'credential_missing']);
 const diagnostic = (source, stage, error) => {
   const detail = { source, stage, code: errorCode(error) };
   if (Number.isInteger(error?.status)) detail.status = error.status;
   if (typeof error?.requestId === 'string' && /^[a-f0-9-]{1,64}$/.test(error.requestId)) detail.requestId = error.requestId;
-  console.error('[Lody GitHub] ' + JSON.stringify(detail));
+  if (githubDebugEnabled() || !(stage === 'acquire' && BENIGN_ACQUIRE_CODES.has(detail.code))) {
+    console.error('[Lody GitHub] ' + JSON.stringify(detail));
+  }
   return detail;
 };
 // This file is authored by the host, never inferred from a child's token/env.
@@ -74,7 +79,7 @@ const selectGitHubCredential = async (repo, policy, localCandidate, requireWrite
       try {
         if (candidate.source === 'anonymous' && !await anonymousCandidate()) throw credentialError('anonymous_unavailable');
         if (!await verify(candidate)) throw credentialError('access_denied');
-        console.error('[Lody GitHub] ' + JSON.stringify({ source: candidate.source, stage: 'selected', repo }));
+        if (githubDebugEnabled()) console.error('[Lody GitHub] ' + JSON.stringify({ source: candidate.source, stage: 'selected', repo }));
         return candidate;
       } catch (error) { failures.push(diagnostic(candidate.source, 'access', error)); }
     }

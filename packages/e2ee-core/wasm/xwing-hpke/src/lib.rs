@@ -15,7 +15,7 @@ use hpke::{
     Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable,
     single_shot_open_inout_detached, single_shot_seal_inout_detached_with_rng,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const SEED_LEN: usize = 32;
 const PK_LEN: usize = 1216;
@@ -77,13 +77,12 @@ pub fn parse_public_key(bytes: &[u8]) -> Option<<XWingRejectNonContrib as KemTra
 }
 
 struct FixedSeedRng {
-    bytes: [u8; EKM_LEN],
+    bytes: Zeroizing<[u8; EKM_LEN]>,
     offset: usize,
 }
 
 impl Drop for FixedSeedRng {
     fn drop(&mut self) {
-        self.bytes.zeroize();
         self.offset = 0;
     }
 }
@@ -138,29 +137,34 @@ pub fn seal_epoch_key(
     }
     let pk = parse_public_key(pk_bytes)?;
     let mut rng = FixedSeedRng {
-        bytes: *ekm,
+        bytes: Zeroizing::new(*ekm),
         offset: 0,
     };
-    let mut pt = *plaintext;
+    let mut pt = Zeroizing::new(*plaintext);
     let res = single_shot_seal_inout_detached_with_rng::<
         ChaCha20Poly1305,
         HkdfSha256,
         XWingRejectNonContrib,
-    >(&OpModeS::Base, &pk, info, InOutBuf::from(&mut pt[..]), aad, &mut rng);
+    >(
+        &OpModeS::Base,
+        &pk,
+        info,
+        InOutBuf::from(&mut pt[..]),
+        aad,
+        &mut rng,
+    );
     let consumed = rng.offset;
     drop(rng);
     let (enc, tag) = match res {
         Ok(v) if consumed == EKM_LEN => v,
         _ => {
-            pt.zeroize();
             return None;
         }
     };
     let mut out = [0u8; ENC_LEN + CT_LEN];
     enc.write_exact(&mut out[..ENC_LEN]);
-    out[ENC_LEN..ENC_LEN + PT_LEN].copy_from_slice(&pt);
+    out[ENC_LEN..ENC_LEN + PT_LEN].copy_from_slice(&pt[..]);
     tag.write_exact(&mut out[ENC_LEN + PT_LEN..]);
-    pt.zeroize();
     Some(out)
 }
 
@@ -170,22 +174,30 @@ pub fn open_epoch_key(
     info: &[u8],
     aad: &[u8],
     ct_bytes: &[u8; CT_LEN],
-) -> Option<[u8; PT_LEN]> {
+) -> Option<Zeroizing<[u8; PT_LEN]>> {
     if info.len() > MAX_INFO_LEN || aad.len() > MAX_AAD_LEN {
         return None;
     }
     let sk = <XWingRejectNonContrib as KemTrait>::PrivateKey::from_bytes(seed).ok()?;
     let enc = <XWingRejectNonContrib as KemTrait>::EncappedKey::from_bytes(enc_bytes).ok()?;
     let tag = AeadTag::<ChaCha20Poly1305>::from_bytes(&ct_bytes[PT_LEN..]).ok()?;
-    let mut pt = [0u8; PT_LEN];
+    let mut pt = Zeroizing::new([0u8; PT_LEN]);
     pt.copy_from_slice(&ct_bytes[..PT_LEN]);
     let res = single_shot_open_inout_detached::<
         ChaCha20Poly1305,
         HkdfSha256,
         XWingRejectNonContrib,
-    >(&OpModeR::Base, &sk, &enc, info, InOutBuf::from(&mut pt[..]), aad, &tag);
+    >(
+        &OpModeR::Base,
+        &sk,
+        &enc,
+        info,
+        InOutBuf::from(&mut pt[..]),
+        aad,
+        &tag,
+    );
+    drop(sk);
     if res.is_err() {
-        pt.zeroize();
         return None;
     }
     Some(pt)
@@ -213,6 +225,22 @@ pub extern "C" fn xwing_output_ptr() -> *const u8 {
     }
 }
 
+/// Bytes of shadow stack cleared by `xwing_wipe`. The wasm32 stack is 1 MiB;
+/// X-Wing + ML-KEM-768 + HPKE frames sit well within 320 KiB.
+const STACK_WIPE_BYTES: usize = 320 * 1024;
+
+/// Overwrites the shadow stack region used by X-Wing / HPKE operations:
+/// expanded ML-KEM decapsulation keys, X25519 scalars, shared secrets,
+/// HPKE key-schedule intermediates and by-value returns left in dead frames
+/// are not reachable by `Zeroize` on their owners.
+#[inline(never)]
+fn wipe_stack() {
+    let mut scratch = [0u8; STACK_WIPE_BYTES];
+    core::hint::black_box(&mut scratch);
+    scratch.zeroize();
+    core::hint::black_box(&scratch);
+}
+
 #[no_mangle]
 pub extern "C" fn xwing_wipe() {
     #[allow(static_mut_refs)]
@@ -222,6 +250,7 @@ pub extern "C" fn xwing_wipe() {
         OUT_BUF.zeroize();
         OUT_BUF.clear();
     }
+    wipe_stack();
 }
 
 fn clear_in() {
@@ -336,9 +365,9 @@ pub extern "C" fn xwing_open(info_len: usize, aad_len: usize) -> u32 {
     };
     clear_in();
     match res {
-        Some(mut pt) => {
-            write_out(&pt);
-            pt.zeroize();
+        Some(pt) => {
+            write_out(&pt[..]);
+            drop(pt);
             1
         }
         None => 0,
@@ -365,7 +394,7 @@ mod tests {
         let ct: &[u8; CT_LEN] = sealed[ENC_LEN..].try_into().unwrap();
 
         let opened = open_epoch_key(&seed, enc, info, aad, ct).expect("open");
-        assert_eq!(opened, pt);
+        assert_eq!(&*opened, &pt);
 
         // Wrong AAD or info must fail
         assert!(open_epoch_key(&seed, enc, info, b"wrong-aad", ct).is_none());

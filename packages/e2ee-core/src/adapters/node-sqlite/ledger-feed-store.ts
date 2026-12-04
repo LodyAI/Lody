@@ -124,6 +124,26 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
               .deferred()
           ),
         tail: () => sql(() => meta()?.tail ?? null),
+        recordAt: (count) =>
+          sql(() =>
+            db
+              .transaction(() => {
+                const stored = meta();
+                if (
+                  !stored ||
+                  !Number.isSafeInteger(count) ||
+                  count <= stored.originCount ||
+                  count > stored.tail.count
+                )
+                  return null;
+                const row = db
+                  .prepare('SELECT record FROM feed_records WHERE position=?')
+                  .get(count) as { record?: unknown } | undefined;
+                if (!(row?.record instanceof Uint8Array)) throw fail('corrupt');
+                return new Uint8Array(row.record);
+              })
+              .deferred()
+          ),
         initialize: (origin, originCount, tail) =>
           sql(() =>
             db

@@ -384,18 +384,24 @@ describe('E2eeWorkflows composition', () => {
     };
     const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
     const message = new TextEncoder().encode('device object');
-    const borrowed = await Effect.runPromise(
+    const { borrowed, pending } = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
           const created = yield* custody.createDevice(f.context.genesis, 'personal');
           expect((yield* created.ledgerSigner.signDevice(domain, message)).length).toBe(96);
-          return created.ledgerSigner;
+          // Built while open, run only after close (as a retry would).
+          const pending = [
+            created.ledgerSigner.signDevice(domain, message),
+            created.ledgerSigner.signControl(domain, message),
+          ];
+          return { borrowed: created.ledgerSigner, pending };
         })
       )
     );
     const closed = (effect: Effect.Effect<unknown, { readonly code: string }>) =>
       Effect.runPromise(Effect.map(Effect.flip(effect), (error) => error.code));
+    for (const effect of pending) expect(await closed(effect)).toBe('closed');
     expect(await closed(borrowed.signDevice(domain, message))).toBe('closed');
     expect(await closed(borrowed.signControl(domain, message))).toBe('closed');
   });

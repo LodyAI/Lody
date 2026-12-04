@@ -26,9 +26,10 @@
   exactly what the pure-JS path accepts (`test/ed25519-wasm.test.ts`).
   Epoch HPKE uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) / HKDF-SHA256 /
   ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v2\0`)
-  via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using `XWingRejectNonContrib`)
-  with a pure-JS `@noble/post-quantum` fallback when WASM is unavailable; both paths
-  must match bit-for-bit (`test/xwing-hpke-wasm.test.ts`). Rationale:
+  exclusively via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using
+  `XWingRejectNonContrib`). There is no pure-JS fallback for X-Wing private-key
+  operations; without WebAssembly, X-Wing operations fail closed (`isWebAssemblyCryptoAvailable()`
+  reports `false`, `test/xwing-hpke-wasm.test.ts`). Rationale:
   [X-Wing HPKE decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md).
   Post-quantum signature primitives (used by custody to derive every device key bundle
   and deviceId: local-device v2, client custody and recovery package v2) derive ML-DSA-65 ξ, both
@@ -38,6 +39,14 @@
   public key. Every P-384 verifier first requires a 97-byte on-curve point with coordinates
   below p and a 96-byte `r||s` with 1 ≤ r < n, 1 ≤ s ≤ (n−1)/2; signers emit low-S
   (`test/pq-signature.test.ts`).
+  Composite verification takes its own copy of key, ctx, message and signature at
+  entry; ML-DSA, P-384 and the success cache all use that copy. Only a complete
+  asynchronous verification (WebAssembly ML-DSA plus WebCrypto ECDSA after the strict
+  pre-checks) adds an exact tuple to the bounded success cache that synchronous replay
+  consults. A cache hit proves the mathematics only, never permission or authority.
+  `test/pq-signature-vector.json` comes from an independent Python generator
+  (cryptography + dilithium-py) written from the byte layouts; never regenerate it
+  from this code.
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
   stay with the platform. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.
@@ -71,6 +80,17 @@
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
   [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+- An epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
+  rotation staging (tags 7, 8, 11, 12), redistribution, join and account-pairing
+  deliveries all reach it, and its recipient must be a current device of a genuine
+  `LedgerView` at the current epoch. No genuine view (replay, snapshot or retained
+  restore) contains or passes an unsupported capability declaration: each stops with
+  `upgrade-required`. Therefore a device admitted after such a declaration (for
+  example a future capability 3 kind) never receives an epoch key from this code, and
+  a host whose refresh fails with `upgrade-required` sends nothing. Recovery only
+  receives envelopes addressed to R and installs keys on its own host. Never add a
+  path that picks recipients from storage, a server list or caller input instead of
+  that view (`test/keys/distribution.test.ts`, `test/keys/epoch-rotation.test.ts`).
 - Key rounds attempt receive and distribution independently; report each outcome
   and retain the failed phase's retry cursor. Unknown senders request ledger refresh.
 - Durable workflows persist exact originals before any network step, retry

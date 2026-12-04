@@ -9,7 +9,7 @@ describe('session execution prompt helpers', () => {
     expect(
       buildPrompt('inspect the UI', undefined, undefined, undefined, { firstAcpTurn: true })
     ).toBe(
-      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create, lody_session_chat or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.'
+      'inspect the UI\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.'
     );
     for (const gitRepository of [true, false])
       expect(

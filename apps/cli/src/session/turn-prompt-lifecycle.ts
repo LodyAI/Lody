@@ -12,6 +12,7 @@
  *    `handoff` steer) using Effect `Deferred` instead of ad-hoc `Promise.race` loops.
  */
 
+import type { TurnStopReason } from '@lody/plugin-sdk';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
 import { getSubmissionOutcomeFromError } from '@/agent/runtime/session-runtime';
 import { isAgentDisconnectedError } from './acp-error-classification';
@@ -128,7 +129,7 @@ export const drainCancelledPromptEffect = Effect.fnUntraced(function* (
 
 /** Outcome of one logical prompt promise tracked by `PromptHandoffRun`. */
 export type PromptRunOutcome =
-  | { readonly status: 'fulfilled' }
+  | { readonly status: 'fulfilled'; readonly stopReason: TurnStopReason }
   | { readonly status: 'rejected'; readonly error: unknown };
 
 /** Logical prompt tail handle owned by the single session-owner fiber. */
@@ -149,7 +150,19 @@ export const createPromptHandoffRun = (options: {
   return {
     turnId: options.turnId,
     promptOutcome: options.promptPromise.then(
-      () => ({ status: 'fulfilled' as const }),
+      (result): PromptRunOutcome => {
+        const reason =
+          result && typeof result === 'object' && 'stopReason' in result
+            ? result.stopReason
+            : undefined;
+        return {
+          status: 'fulfilled',
+          stopReason:
+            reason === 'end_turn' || reason === 'max_tokens' || reason === 'cancelled'
+              ? reason
+              : 'unknown',
+        };
+      },
       (error: unknown) => ({ status: 'rejected' as const, error })
     ),
     successorDeferred,
@@ -181,7 +194,7 @@ export const awaitPromptHandoffTailEffect = Effect.fnUntraced(function* (args: {
       | { readonly type: 'successor' }
   ) => Effect.Effect<PromptHandoffStepDecision, unknown>;
   readonly drainIfNeeded: () => Effect.Effect<void, unknown>;
-}): Effect.fn.Return<void, unknown> {
+}): Effect.fn.Return<TurnStopReason | undefined, unknown> {
   let run = args.initialRun;
   args.setActiveRun(run);
 
@@ -213,6 +226,6 @@ export const awaitPromptHandoffTailEffect = Effect.fnUntraced(function* (args: {
     if (decision.outcome.status === 'rejected') {
       return yield* Effect.fail(decision.outcome.error);
     }
-    return;
+    return decision.outcome.stopReason;
   }
 });

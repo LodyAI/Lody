@@ -162,6 +162,11 @@ describe('bounded canonical CBOR', () => {
     expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
     expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
     expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    // Snapshot encoding has no fixed total: only the caller's budget bounds it.
+    const large = [new Uint8Array(MAX_SNAPSHOT_BYTES + 1)];
+    expect(ok(encodeSnapshotCbor(large)).byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    const capped = encodeSnapshotCbor(large, MAX_SNAPSHOT_BYTES);
+    expect(Result.isFailure(capped) && capped.failure.code).toBe('oversize');
     const snapshotAttempt = decodeSnapshotCbor(xwingBytes, MAX_SNAPSHOT_BYTES);
     expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
 
@@ -900,6 +905,7 @@ describe('execution intent v1', () => {
   it('rejects any other kind, scope, message, target, workspace, genesis or content', () => {
     for (const altered of [
       { ...intent, kind: 2 },
+      { ...intent, kind: 4 },
       { ...intent, scope: 'other-session' },
       { ...intent, messageId: 'other-turn' },
       { ...intent, targetMachineId: 'other-machine' },
@@ -913,7 +919,7 @@ describe('execution intent v1', () => {
         Result.isFailure(verifyExecutionIntent(altered, publicKey.toBytes(), hex(signatureHex)))
       ).toBe(true);
     for (const malformed of [
-      { ...intent, kind: 4 },
+      { ...intent, kind: 5 },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
     ])

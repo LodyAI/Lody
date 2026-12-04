@@ -214,6 +214,7 @@ export function deriveDeviceKeySet(seeds: {
   const transport = wasmEd25519PublicKey(transportSeed);
   if (!mldsa || !control || !device || !transport) return Result.fail(unavailable());
   const encryption = deriveXWingPublicKey(encryptionSeed);
+  if (encryption === undefined) return Result.fail(unavailable());
   if (!encryption) return Result.fail(new ValidationError({ code: 'invalid-key' }));
   const controlPublicKey = new Uint8Array(CONTROL_PUBLIC_KEY_BYTES);
   controlPublicKey.set(mldsa, 0);

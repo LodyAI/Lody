@@ -1,3 +1,4 @@
+import { isPluginMachineRequest } from './plugins/machine-rpc';
 /** Narrow dispatch intent; the target validates inputConfig with its existing turn codec. */
 export type E2eeDispatchInput = {
   sessionId: string;
@@ -61,6 +62,13 @@ const sessionRead = { lane: 'read', scope: 'session-read' } as const;
 const projectRead = { lane: 'read', scope: 'project' } as const;
 const sessionControl = { lane: 'write', scope: 'session', remoteControl: true } as const;
 export const E2EE_RPC_POLICIES = {
+  'plugin/control': machineWrite,
+  'plugin/catalog': machineWrite,
+  'plugin/session-create': machineWrite,
+  'plugin/query': machineWrite,
+  'plugin/mutate': machineWrite,
+  'plugin/attachment-search': machineWrite,
+  'plugin/attachment-resolve': machineWrite,
   'session/history-read': sessionRead,
   'session/history-write': { lane: 'write', scope: 'session' },
   'session/live-status': sessionRead,
@@ -130,6 +138,11 @@ export type E2eeFeatureTarget =
   | { kind: 'machine' }
   | { kind: 'session-read' | 'session'; sessionId: string }
   | { kind: 'project'; localProjectId: string };
+export const isE2eeSharedPluginRequest = (request: LocalMachineRpcRequest): boolean =>
+  isPluginMachineRequest(request) &&
+  request.method !== 'plugin/control' &&
+  (!('scope' in request.params) || request.params.scope !== 'machine');
+
 export function e2eeFeatureTarget(request: LocalMachineRpcRequest): E2eeFeatureTarget {
   const scope = e2eeRpcPolicy(request.method)?.scope ?? 'machine';
   const params: object = request.params;

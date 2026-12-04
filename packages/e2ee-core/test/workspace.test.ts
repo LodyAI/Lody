@@ -156,6 +156,81 @@ describe('workspace governance safeguards', () => {
   });
 });
 
+it('an approver refuses to sign an admission whose evidence matches the digest but not the fields', async () => {
+  const { WorkspaceControl, LedgerSubmission } = await import('@lody/e2ee-core');
+  const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
+  const { Layer } = await import('effect');
+  const P = await import('@lody/e2ee-core/protocol');
+  const f = envelopeFixture();
+  const records: Uint8Array[] = f.records();
+  const view = () =>
+    ok(
+      P.verifyLedger({
+        anchor: f.context.genesis,
+        records,
+        checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
+      })
+    );
+  const state = () =>
+    Effect.sync(() => ({ view: view(), bootstrap: false, offset: String(records.length) }));
+  const submitted: Uint8Array[] = [];
+  const layer = WorkspaceControl.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(DeviceIdentity, {
+          signer: f.owner.signer,
+          ledgerSigner: f.owner.ledgerSigner,
+          encryptionKeyPair: {} as CryptoKeyPair,
+        }),
+        Layer.succeed(LedgerSync, { current: state, refresh: state }),
+        Layer.succeed(LedgerSubmission, {
+          pending: () =>
+            Effect.succeed({ record: null, evidence: null, outcome: null, checkpoint: null }),
+          resume: () => Effect.succeed(null),
+          acknowledge: () => Effect.void,
+          submit: (record) =>
+            Effect.sync(() => {
+              submitted.push(record);
+              return { outcome: 'Committed' as const, record };
+            }),
+        })
+      )
+    )
+  );
+  const garbage = new Uint8Array(64).fill(7);
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const control = yield* WorkspaceControl;
+        const consent = yield* P.prepareDeviceAdmission({
+          genesis: f.context.genesis,
+          membershipId: view().inspectState().owner,
+          kind: 'personal',
+          signer: f.ed(31).ledgerSigner,
+        });
+        const forged = { ...consent.command, possessionDigest: P.possessionDigestOf(garbage) };
+        const refused = yield* Effect.flip(control.execute(forged, garbage));
+        expect(refused).toMatchObject({ code: 'bad-proof' });
+        const otherMember = yield* Effect.flip(
+          control.execute(
+            consent.command,
+            (yield* P.prepareDeviceAdmission({
+              genesis: f.context.genesis,
+              membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(99))),
+              kind: 'personal',
+              signer: f.ed(31).ledgerSigner,
+            })).evidence
+          )
+        );
+        expect(otherMember).toMatchObject({ code: 'bad-proof' });
+        expect(submitted).toEqual([]);
+        yield* control.execute(consent.command, consent.evidence);
+        expect(submitted).toHaveLength(1);
+      })
+    ).pipe(Effect.provide(layer))
+  );
+});
+
 describe('checkpoint positions', () => {
   for (const race of [false, true])
     it(

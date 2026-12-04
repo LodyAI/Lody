@@ -1,15 +1,7 @@
 import { Result } from 'effect';
-import { keyId } from '../internal/foundation/identifiers';
 import type { NativeSignatureError } from '../internal/foundation/signature';
-import {
-  checkAdmissionEvidence,
-  decodeRecord,
-  deviceTransportKey,
-  LedgerError,
-  verifyDeviceEvidence,
-  verifyMemberEvidence,
-  type LedgerView,
-} from '../internal/ledger';
+import { verifyOperationEvidence } from '../internal/ledger/approval-evidence';
+import { decodeRecord, LedgerError, type LedgerView } from '../internal/ledger';
 
 /**
  * The host's evidence check for one append, against the genuine `view` the
@@ -19,8 +11,9 @@ import {
  * any other record must carry none. `bad-proof` on any mismatch;
  * `native-unavailable` gives no verdict and must not be read as acceptance.
  *
- * Host order (formats-v1 §5): run this, then durably store the exact evidence
- * for the workspace's lifetime, and only then attempt the CAS append.
+ * Host order (formats-v1 §5): run this, then store the exact evidence in the
+ * same transaction as the quota reservation (a refused append keeps none) and
+ * retain it for the workspace's lifetime, and only then attempt the CAS append.
  *
  * @category Host rules
  */
@@ -29,27 +22,11 @@ export function verifyAppendEvidence(
   record: Uint8Array,
   evidence: Uint8Array | null
 ): Result.Result<void, LedgerError | NativeSignatureError> {
-  return Result.gen(function* () {
-    yield* checkAdmissionEvidence(record, evidence);
-    const decoded = yield* decodeRecord(record);
-    if (decoded.body.type !== 'ordinary' || evidence === null) return undefined;
-    const operation = decoded.body.operation;
-    if (operation.type === 'admitMember')
-      return yield* verifyMemberEvidence(evidence, {
-        genesis: view.genesis,
-        ...operation.request,
-      });
-    if (operation.type !== 'admitDevice') return undefined;
-    const signer = yield* deviceTransportKey(view, decoded.body.signer);
-    const approving = view.inspectState().devices.get(keyId(signer.toBytes()));
-    if (!approving) return yield* Result.fail(new LedgerError({ code: 'unauthorized' }));
-    return yield* verifyDeviceEvidence(evidence, {
-      genesis: view.genesis,
-      targetMembershipId: approving.membershipId,
-      kind: operation.kind,
-      keyBundle: operation.keyBundle,
-      possessionDigest: operation.possessionDigest,
-      ...(operation.machineId === undefined ? {} : { machineId: operation.machineId }),
-    });
-  });
+  return Result.flatMap(decodeRecord(record), (decoded) =>
+    decoded.body.type === 'ordinary'
+      ? verifyOperationEvidence(view, decoded.body.signer, decoded.body.operation, evidence)
+      : evidence === null
+        ? Result.void
+        : Result.fail(new LedgerError({ code: 'bad-proof' }))
+  );
 }

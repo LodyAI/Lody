@@ -55,13 +55,13 @@ An application ledger host handles one append in this order. (1) Parse the body 
 (2) Validate signature, authority and parent against the verified history, and run
 `verifyAppendEvidence`: the evidence digest must equal the record's `possessionDigest`
 and its signatures must verify over the record's fields; any other record carries no
-evidence. (3) Durably store the exact evidence for the workspace's lifetime. (4) Durably
+evidence. (3) In one transaction, store the exact evidence for the workspace's lifetime and
 reserve the self-service byte quota for tags 4, 5 and 12 (`selfServiceChargeBytes`,
 `selfServiceRetryAt`; default 96 KiB per rolling hour and 256 KiB per 24 hours per
-membership). Charging each original once is the host's obligation: deduplicate by the
+membership); a refused reservation stores no evidence. Charging each original once is the host's obligation: deduplicate by the
 exact original bytes, never by record hash, because one body can carry two valid
 signatures. Unknown outcomes keep their reservation; checkpoints and management
-operations are exempt. (5) Attempt the CAS append. A refusal returns
+operations are exempt. (4) Attempt the CAS append. A refusal returns
 `self-service-rate-limited` with absolute millisecond `retryAt`. The public reference is
 Lab `control-gateway.ts` with SQLite storage; private Cloud enforcement/deployment needs
 separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
@@ -234,6 +234,6 @@ intersected with ledger/request deadlines. A server withholding newer versions
 can hide unknown withdrawal indefinitely despite those reads. Signatures and
 local chains provide no globally-latest proof; trusting complete latest delivery
 remains pending owner confirmation. No network or execution integration is enabled
-by this contract. See the [pending Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-pending-approval-increment).
+by this contract. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 A host `self-service-rate-limited` response must mean this attempt never entered CAS; never relabel an unknown upstream outcome with it. Clients use this guarantee only for a fresh first attempt; old pending originals still reconcile. The reference host clamps clock rollback to the member’s latest persisted issue time and maps storage/closed/transport failures to 500/503/502.

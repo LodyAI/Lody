@@ -13,6 +13,7 @@ import {
   hasVerifiedCheckpoint,
   hashRecordBytes,
   inspectContentFrame,
+  isWebAssemblyCryptoAvailable,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { ContentError } from '@lody/e2ee-core';
@@ -843,6 +844,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
         })
       ),
     open: (id, supplied, expected, requestedOwner) => {
+      if (!isWebAssemblyCryptoAvailable()) return Promise.reject(fail('wasm-unavailable'));
       const observed = supplied ? { ...supplied } : undefined;
       const readerOwner = requestedOwner ?? `${ownerId}:${++nextReader}`;
       return opened(id, observed, expected, readerOwner).then((value) => {

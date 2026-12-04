@@ -91,10 +91,10 @@ src/
 
 可选浏览器适配提供独立的 Ed25519 签名与 X-Wing（`0x647A`）加密能力，匹配账本 v1
 及固定 epoch HPKE 套件、域与 AAD。Ed25519 复用已固定的 noble 后端；epoch HPKE
-主路径使用 Rust→WASM X-Wing 模块（`wasm/xwing-hpke`，`hpke 0.15` + `XWingRejectNonContrib`），
-WASM 不可用时回退纯 JS `@noble/post-quantum`（见
-[X-Wing HPKE 决定](../../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）。
-WASM 不可用时，仅明确的原生 Ed25519 不支持或缺少 SubtleCrypto 才转入固定的严格 JS 验签；签名
+主路径仅使用 Rust→WASM X-Wing 模块（`wasm/xwing-hpke`，`hpke 0.15` + `XWingRejectNonContrib`），
+不再提供纯 JS 回退（缺少 WebAssembly 时，如 iOS 锁定模式，客户端失败即停并给出指引；
+`isWebAssemblyCryptoAvailable()` 用于能力检测）。
+WASM 不可用时，仅明确的原生 Ed25519 不支持或缺少 SubtleCrypto 才转入固定的严格 JS 公开数据验签；签名
 不匹配或其他后端故障不会选择另一套接受规则。WASM 验签器及其差分证据记录在
 [WASM Ed25519 决定](../../../.agents/notes/implemented/architecture/2026-10-20-e2ee-wasm-ed25519.zh.md)。
 
@@ -105,8 +105,9 @@ WASM 不可用时，仅明确的原生 Ed25519 不支持或缺少 SubtleCrypto �
 不可导出保障，也不隔离可信应用代码。平台仍负责持久 KEK 保护和设备准入。
 
 支持的 Node 版本均提供全局 WebCrypto；浏览器缺少它时失败，不导入 Node。
-`test:browser-crypto` 面向 Safari 16.4 打包，要求无外部导入，并在禁用原生曲线和
-WASM 的 Chromium/WebKit 执行。独立 CI 任务安装两个引擎，普通单测无需浏览器。
+`test:browser-crypto` 面向 Safari 16.4 打包，要求无外部导入，并在 Chromium/WebKit
+中分别在“禁用原生曲线但保留 WASM”（验证 X-Wing HPKE 端到端可用）与“禁用 WASM”（验证
+私钥运算失败即停，且公开数据 Ed25519 验签不受影响）下执行。独立 CI 任务安装两个引擎，普通单测无需浏览器。
 这是桌面浏览器引擎兼容证据，不是最低 OS 真机或持久保管验收。
 
 ## IndexedDB 所有权

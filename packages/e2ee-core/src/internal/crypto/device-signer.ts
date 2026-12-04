@@ -121,7 +121,7 @@ export function makeDeviceKeySigner(input: {
       deviceId: deviceIdOf(ownBundle),
       keyBundle: copyBundle(ownBundle),
       signControl: (ctx: Uint8Array, message: Uint8Array) =>
-        Effect.flatMap(borrowed(), (owned) =>
+        Effect.flatMap(Effect.suspend(borrowed), (owned) =>
           signComposite(
             { signatureSeed: owned.seed, controlP384Key: owned.controlP384Key },
             ctx,
@@ -138,7 +138,7 @@ export function makeDeviceKeySigner(input: {
           )
         ),
       signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
-        Effect.flatMap(borrowed(), (owned) =>
+        Effect.flatMap(Effect.suspend(borrowed), (owned) =>
           signDeviceP384(owned.deviceP384Key, domain, encoding).pipe(
             Effect.flatMap((signature) =>
               Result.isSuccess(

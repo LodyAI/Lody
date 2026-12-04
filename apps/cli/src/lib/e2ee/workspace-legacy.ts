@@ -1,3 +1,6 @@
+import { decodeE2eeIntentRecord } from '@lody/shared';
+import { verifyExecutionIntent } from '@lody/e2ee-core/protocol';
+import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
 import { accountIdFromUserId } from '@lody/e2ee-core/protocol';
 import { withE2eeTestClock } from '@lody/shared/node/e2ee-clock';
 import {
@@ -181,6 +184,9 @@ async function retireRevokedMachineIdentity(
     if (!exclusive) return roostWipeRequiresExclusiveLease;
     await rm(roost, { recursive: true, force: true });
   }
+  await eraseIdentityPluginCustody(
+    join(repositoryDirectory(directory, options.genesisHash, revoked), 'plugins')
+  );
   await rename(
     device,
     join(directory, 'custody', `${options.genesisHash}-${revoked}.machine-revoked.device`)
@@ -1365,6 +1371,13 @@ async function openWorkspaceOwned(
           genesisHash: options.genesisHash,
           signingPublicKey: opened.signingPublicKey,
         });
+      if (deviceRevoked)
+        await eraseIdentityPluginCustody(
+          join(
+            repositoryDirectory(directory, binding.genesisHash, opened.signingPublicKey),
+            'plugins'
+          )
+        );
       if (memberRemoved)
         await eraseRemovedWorkspace({
           ...options,
@@ -1781,6 +1794,37 @@ async function openWorkspaceOwned(
         : null,
     /** This machine's signing key: the only author of derived inputs. */
     signingPublicKey: opened.signingPublicKey,
+    verifyDeclaredWorkflowGrant: (
+      signature: import('@lody/shared/plugins/machine-rpc').DeclaredGrantSignature,
+      machineId: string
+    ) =>
+      run(
+        Effect.gen(function* () {
+          const { request: original, signer } = yield* rpc.openDeclaredWorkflowGrant(
+            machineId,
+            signature
+          );
+          if (
+            !original ||
+            original.params.grant.targetDevice !== opened.signingPublicKey ||
+            original.workspaceId !== options.workspaceId ||
+            closed
+          )
+            throw Error('Workflow approval unavailable');
+          const auth = yield* opened.executionAuthorization.authorizeOwnedExecution(
+            options.workspaceId,
+            signer,
+            true
+          );
+          const state = (yield* opened.runtime.executionLedger()).inspectState();
+          const current =
+            auth._tag === 'Authorized' && auth.principal === 'owner' && auth.isCurrent;
+          if (!current || !current() || state.devices.get(signer)?.kind !== 'personal')
+            throw Error('Workflow approval forbidden');
+          return { approval: original.params.grant, isCurrent: () => !closed && current() };
+        })
+      ),
+    pluginAuthoritySignal: opened.executionAuthorization.authoritySignal,
     repositoryDirectory: repositoryDirectory(
       directory,
       binding.genesisHash,
@@ -1912,7 +1956,11 @@ async function openWorkspaceOwned(
                   if (!own || !signer || signer.kind === 'recovery') return undefined;
                   // This machine's own membership is its owner: the owner's account.
                   if (own.membershipId.equals(signer.membershipId))
-                    return { accountId: options.accountId, executionUserId: options.accountId };
+                    return {
+                      accountId: options.accountId,
+                      executionUserId: options.accountId,
+                      personalDevice: signer.kind === 'personal',
+                    };
                   const member = state.members.get(hex(signer.membershipId.toBytes()));
                   const account = member && accountIdFromUserId(member.userId);
                   if (!member || !account || !Result.isSuccess(account)) return undefined;

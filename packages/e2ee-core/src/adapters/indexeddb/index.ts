@@ -457,6 +457,29 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               done(r.tail ? copyTail('LedgerFeedStore', r.tail) : null);
             })
           ),
+        recordAt: (count) =>
+          attempt('LedgerFeedStore', () =>
+            run<Uint8Array | null>('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
+              tx.request(tx.store('feed').get(0), (v) => {
+                const r = feedRow(v);
+                if (
+                  !r.origin ||
+                  !r.tail ||
+                  !integer(count) ||
+                  count <= r.originCount ||
+                  count > r.tail.count
+                ) {
+                  done(null);
+                  return;
+                }
+                tx.request(tx.store('records').get(count), (record) => {
+                  if (!(record instanceof Uint8Array) || !blob(record, 8192))
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  done(new Uint8Array(record));
+                });
+              })
+            )
+          ),
         load: (maxRecords) =>
           attempt('LedgerFeedStore', () => {
             if (!integer(maxRecords)) throw failure('LedgerFeedStore', 'capacity');

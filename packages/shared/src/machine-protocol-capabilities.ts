@@ -87,10 +87,12 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionInputWithdraw: 'sessionInputWithdraw',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
+  rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
+export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
 export const E2EE_SESSION_FORK_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/edit-and-resend` from the machine owner. */
@@ -132,7 +134,12 @@ export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS
 export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
-export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 1;
+/**
+ * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
+ * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
+ * v1 peer on either side refuses instead of falling back to P-256.
+ */
+export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
 /** `start` accepts the `methodId` the reader picked from the agent's advertised methods. */
 export const ACP_AUTHENTICATION_METHOD_SELECTION_PROTOCOL_VERSION = 1;
@@ -344,9 +351,25 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
     LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
 };
+
+/**
+ * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
+ * cannot parse without replying, so a client may send v2 only after this returns
+ * true, and never retries a business request under the other version.
+ */
+export function machineSupportsRpcSecretV2(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2,
+    RPC_SECRET_V2_PROTOCOL_VERSION
+  );
+}
 
 /**
  * Fits a local-project control request to what the target daemon understands:

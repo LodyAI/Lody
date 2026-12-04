@@ -1,6 +1,31 @@
+import {
+  hasComposerTransforms,
+  prepareComposerText,
+  confirmPluginPrompt,
+} from '../../plugins/composer-before-send';
+import { buildAgentPrompt } from '@/lib';
+import {
+  hydrateSessionDraft,
+  sessionDraftsCache,
+  type PendingFile,
+  sessionFileDraftsCache,
+  sessionPastedTextDraftsCache,
+  sessionQuoteDraftKeys,
+  getSessionFileDrafts,
+  setSessionFileDrafts,
+  sessionMentionRangesCache,
+  getSessionMentionRanges,
+  setSessionMentionRanges,
+} from '../../lib/session-composer-drafts';
+import { pluginAttachmentFile } from '../../plugins/workspace-drafts';
+import type { DraftItem } from '@lody/plugin-sdk/client';
+import { slashContributions } from '../../plugins/composer-contributions';
+import { PluginComposerActions } from '../../plugins/shell-surfaces';
+import { eventRefs } from '../../plugins/session-events';
+import { messageSubmitted } from '../../plugins/session-events';
+import { registerPluginDraftComposer } from '../../plugins/workspace-navigation';
 import { SessionMetaIdentityMarker } from './automation/session-meta-identity-marker';
 import {
-  sessionTextDraftsCache as sessionDraftsCache,
   setSessionChatInputTextDraft,
 } from '../../lib/session-text-draft-cache';
 export { setSessionChatInputTextDraft };
@@ -22,7 +47,6 @@ import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestio
 import { snapshotAgentRole, machineSupportsMessageQuotes } from '@lody/shared';
 import {
   conversationQuoteDraftKey,
-  loadConversationQuoteDraft,
   saveConversationQuoteDraft,
 } from '@/lib/conversation-quote-draft';
 import { formatMessageQuoteExcerpt } from '@/components/ai-gui/message-quote-markdown';
@@ -136,11 +160,7 @@ import { toast } from '@/lib/toast';
 import { validateSessionImageFile } from '@/lib/session-image-upload';
 import { formatDocumentSelection, type DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from './pending-image-markup-dialog';
-import {
-  SESSION_FILE_MAX_SIZE_MB,
-  validateSessionFile,
-  type SessionFileTransferPhase,
-} from '@/lib/session-file-upload';
+import { SESSION_FILE_MAX_SIZE_MB, validateSessionFile } from '@/lib/session-file-upload';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { SESSION_FILE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
 import type { McpServerId, SessionFilePayload } from '@lody/shared';
@@ -446,42 +466,11 @@ type PendingImage = {
   abort?: AbortController;
 };
 
-type PendingFile = {
-  localId: string;
-  file: File;
-  status: 'draft' | SessionFileTransferPhase | 'uploaded' | 'failed';
-  progress: number;
-  error?: string;
-  uploaded?: SessionFilePayload;
-  /** Abort controller for the in-flight upload (cleared on terminal state). */
-  abort?: AbortController;
-};
-
 const sessionImageDraftsCache = new Map<SessionId, PendingImage[]>();
-const sessionFileDraftsCache = new Map<SessionId, PendingFile[]>();
-const sessionPastedTextDraftsCache = new Map<SessionId, PastedTextDraft[]>();
-const sessionQuoteDraftKeys = new Map<SessionId, string>();
 
 const getSessionImageDrafts = (sessionId: SessionId): PendingImage[] => [
   ...(sessionImageDraftsCache.get(sessionId) ?? []),
 ];
-
-const getSessionFileDrafts = (sessionId: SessionId): PendingFile[] => [
-  ...(sessionFileDraftsCache.get(sessionId) ?? []),
-];
-
-const setSessionFileDrafts = (
-  sessionId: SessionId,
-  files: readonly PendingFile[]
-): PendingFile[] => {
-  const next = [...files];
-  if (next.length === 0) {
-    sessionFileDraftsCache.delete(sessionId);
-  } else {
-    sessionFileDraftsCache.set(sessionId, next);
-  }
-  return next;
-};
 
 const abortPendingFileUploads = (files: readonly PendingFile[]): void => {
   for (const file of files) {
@@ -492,31 +481,6 @@ const abortPendingFileUploads = (files: readonly PendingFile[]): void => {
 const getSessionPastedTextDrafts = (sessionId: SessionId): PastedTextDraft[] => [
   ...(sessionPastedTextDraftsCache.get(sessionId) ?? []),
 ];
-
-/**
- * Mention ranges for the session's draft, kept beside its text.
- *
- * Same lifetime as the other draft caches — in memory, so it covers leaving the
- * session and coming back, which is where the ranges were being lost. It does
- * not survive a restart, but neither does the draft text here, so there is
- * nothing to restore them onto.
- */
-const sessionMentionRangesCache = new Map<SessionId, PersistedMentionRange[]>();
-
-const getSessionMentionRanges = (sessionId: SessionId): PersistedMentionRange[] => [
-  ...(sessionMentionRangesCache.get(sessionId) ?? []),
-];
-
-const setSessionMentionRanges = (
-  sessionId: SessionId,
-  ranges: readonly PersistedMentionRange[]
-): void => {
-  if (ranges.length === 0) {
-    sessionMentionRangesCache.delete(sessionId);
-  } else {
-    sessionMentionRangesCache.set(sessionId, [...ranges]);
-  }
-};
 
 const setSessionImageDrafts = (
   sessionId: SessionId,
@@ -747,6 +711,7 @@ export interface SessionChatInputAreaProps {
    * which may stack the queue directly on the composer), so skip the spacer.
    */
   hideTopSpacer?: boolean;
+  firstTurnPromptPrefix?: string;
   onModeChange: (value: string) => void;
   onModelChange: (value: string) => void;
   onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
@@ -789,6 +754,7 @@ export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
 
 export type SessionSendMessageOptions = {
   attachments?: SessionAttachmentDraft[];
+  effectivePrompt?: string;
   /** Swaps the configured busy-send behavior (queue <-> steer) for this send. */
   invertSubmitBehavior?: boolean;
   /**
@@ -872,6 +838,7 @@ export const SessionChatInputArea = memo(
       availableCommands,
       commandsEnabled = true,
       hideTopSpacer = false,
+      firstTurnPromptPrefix,
       freeTurnLimitNotice,
       mcp,
       onModeChange,
@@ -926,21 +893,8 @@ export const SessionChatInputArea = memo(
     const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
     useMemo(() => {
-      if (!workspaceId) return;
-      const key = conversationQuoteDraftKey(workspaceId, session.id);
-      sessionQuoteDraftKeys.set(session.id, key);
-      if (sessionDraftsCache.has(session.id)) return;
-      try {
-        const saved = loadConversationQuoteDraft(localStorage, key);
-        if (saved) {
-          sessionDraftsCache.set(session.id, saved.text);
-          sessionPastedTextDraftsCache.set(session.id, saved.drafts);
-          setSessionMentionRanges(session.id, saved.mentions ?? []);
-        }
-      } catch {
-        /* Storage can be unavailable; writing below surfaces a warning. */
-      }
-    }, [session.id, workspaceId]);
+      if (workspaceId) hydrateSessionDraft(workspaceId, session.id);
+    }, [workspaceId, session.id]);
     const postHog = usePostHog();
     const isArchived = session.isArchived === true;
     // Scoped by this composer's session id; the hook resolves its machine and
@@ -1499,6 +1453,18 @@ export const SessionChatInputArea = memo(
       [isArchived, session.id, t, updatePendingFilesForSession]
     );
 
+    const appendPluginDraft = useCallback(
+      (item: DraftItem) => {
+        if (item.kind === 'attachment')
+          enqueueFileAttachments([pluginAttachmentFile(item.snapshot)]);
+        else setUserInput((sessionDraftsCache.get(session.id) ?? userInput) + item.text);
+      },
+      [enqueueFileAttachments, session.id, userInput, setUserInput]
+    );
+    useEffect(() => {
+      if (workspaceId && !isArchived)
+        return registerPluginDraftComposer(workspaceId, session.id, appendPluginDraft);
+    }, [workspaceId, isArchived, session.id, appendPluginDraft]);
     const handleAddFiles = useCallback(
       (files: File[], source: 'file_input' | 'electron_picker' | 'paste' | 'drop') => {
         if (isArchived) {
@@ -2222,6 +2188,8 @@ export const SessionChatInputArea = memo(
     );
 
     const queueEditRef = useLatestRef(queueEdit);
+    const preparing = useRef<AbortController | null>(null);
+    useEffect(() => () => preparing.current?.abort(), [workspaceId, session.id, isVisible]);
     const sendMessage = useCallback(
       async (options?: SessionSendMessageOptions) => {
         if (!isVisible) return;
@@ -2299,13 +2267,58 @@ export const SessionChatInputArea = memo(
           mentions: mentionRangesRef.current,
           pastedTextDrafts: currentPastedTextDrafts,
         });
-        const trimmedPrompt = expandedPrompt.text.trim();
+        let trimmedPrompt = expandedPrompt.text.trim();
         // The trim moves every character left; re-anchor before the offsets ship.
-        const trimmedSpans = reanchorMessageTextSpansForTrim(
+        let trimmedSpans = reanchorMessageTextSpansForTrim(
           expandedPrompt.text,
           trimmedPrompt,
           expandedPrompt.spans
         );
+        let effectivePrompt = buildAgentPrompt(trimmedPrompt, firstTurnPromptPrefix);
+        if (preparing.current) return;
+        const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(currentValue);
+        const command =
+          workspaceId && match
+            ? slashContributions(workspaceId).find((c) => c.name === match[1])
+            : undefined;
+        // A schedule signs its declaration; it is not an interactive memberInput.
+        if (workspaceId && (command || (!scheduled.at && hasComposerTransforms(workspaceId)))) {
+          const controller = new AbortController();
+          preparing.current = controller;
+          const cancel = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') controller.abort();
+          };
+          window.addEventListener('keydown', cancel);
+          try {
+            const isCurrent = () =>
+              !controller.signal.aborted &&
+              (!textareaRef.current || getComposerText(textareaRef.current) === currentValue);
+            if (command) {
+              const result = await command.run(match?.[2] ?? '');
+              if (isCurrent()) setUserInput(result ?? '');
+              return;
+            }
+            const result = await prepareComposerText(
+              workspaceId,
+              effectivePrompt,
+              controller.signal,
+              isCurrent,
+              confirmPluginPrompt
+            );
+            if (!result) return;
+            if (result.changed) {
+              effectivePrompt = trimmedPrompt = result.text;
+              trimmedSpans = undefined;
+            }
+          } catch (error) {
+            if (!controller.signal.aborted)
+              toast.error(error instanceof Error ? error.message : 'Plugin action failed');
+            return;
+          } finally {
+            window.removeEventListener('keydown', cancel);
+            preparing.current = null;
+          }
+        }
         const textBlocks: SessionInputBlock[] = trimmedPrompt
           ? [
               {
@@ -2408,10 +2421,12 @@ export const SessionChatInputArea = memo(
               })
             : await onSendMessage(inputBlocks, role, {
                 ...(editing ? {} : options),
+                effectivePrompt,
                 attachments,
                 ...(mcpServerIds ? { mcpServerIds } : {}),
               });
           if (accepted) {
+            if (!scheduled.at && workspaceId) messageSubmitted(workspaceId, session);
             // A sent message answers the prediction shown before it; the next turn
             // publishes its own suggestion.
             if (!scheduledAt && !editing)
@@ -2501,6 +2516,7 @@ export const SessionChatInputArea = memo(
         durableAgentRoleReady,
         mcp,
         mcpSelectionReady,
+        firstTurnPromptPrefix,
         scheduled.at,
         scheduledSaveRef,
         queueEditRef,
@@ -3164,6 +3180,12 @@ export const SessionChatInputArea = memo(
           }
         }}
       >
+        {workspaceId && isVisible && !isArchived && (
+          <PluginComposerActions
+            {...eventRefs(workspaceId, session)}
+            appendToDraft={appendPluginDraft}
+          />
+        )}
         <SessionMetaIdentityMarker sessionId={session.id} isVisible={isVisible} />
         {/* The Role editor is a Dialog, so it is hosted OUT here rather than
             inside the run-config menu or the mobile drawer, where it would

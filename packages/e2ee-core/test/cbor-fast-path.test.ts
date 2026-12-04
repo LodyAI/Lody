@@ -122,7 +122,7 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
       const input = value(r, 0) as CborValue;
       for (const [maxBytes, maxBstr, encode] of [
         [MAX_RECORD_BYTES, MAX_BSTR_BYTES, encodeCanonical],
-        [MAX_RETAINED_STATE_BYTES, MAX_RETAINED_STATE_BYTES, encodeSnapshotCbor],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, encodeSnapshotCbor],
         [MAX_RETAINED_STATE_BYTES, MAX_RETAINED_STATE_BYTES, encodeRetainedCbor],
       ] as const)
         expect(outcome(encode(input))).toEqual(

@@ -13,7 +13,7 @@ import {
 } from '../ledger';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '../ledger/admission';
 import { decodeRecord, isCheckpointPosition } from '../ledger/records';
-import { appendDueCheckpoint } from '../submission/checkpoint';
+import { appendDueCheckpoint, isCheckpointRecord } from '../submission/checkpoint';
 import { historicalContentIdentity } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
 import type { DeviceSigner } from '../foundation/signing';
@@ -203,7 +203,8 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           (record) =>
             send(record).pipe(
               Effect.flatMap((result) =>
-                result.outcome === 'Pending' || !bytesEqual(result.record, record)
+                result.outcome === 'Pending' ||
+                !(bytesEqual(result.record, record) || isCheckpointRecord(result.record))
                   ? Effect.fail(vaultError('pending'))
                   : Effect.void
               )

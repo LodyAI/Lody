@@ -12,8 +12,36 @@ been removed.
 `machine/sorbet-control` is available to shared members only in ordinary
 workspaces whose target advertises `sorbetRemoteRpc`. It accepts the closed
 Sorbet management DTO set, not arbitrary method names. A prepare/execute
-handshake seals both DTO and result to one-time ECDH keys before they enter the
+handshake seals both DTO and result to one-time `rpc-secret` keys before they enter the
 shared streams. Encrypted workspaces continue using the owner-verified E2EE path.
+
+### `rpc-secret` versions
+
+`rpc-secret` seals Machine RPC secrets that must not sit in plaintext in retained
+streams. v1 (`ECDH-P256-AES-256-GCM`) stays byte for byte as released, because
+released clients and daemons parse it strictly. v2 (`XWING-HPKE-CHACHA20POLY1305`,
+an `@lody/e2ee-core/protocol` X-Wing sealed box) replaces it; the wire layout is
+documented in `packages/shared/src/rpc-secret.ts`.
+
+- A daemon advertises `rpcSecretV2` in `MachineMeta.protocolCapabilities`. A client
+  uses v2 only toward such a daemon and only where the X-Wing WebAssembly module
+  works (`selectRpcSecretVersion`); otherwise v1. A released daemon drops a request
+  it cannot parse without replying, so a client never probes and never retries a
+  business request under the other version.
+- Each direction uses the version of the key it encrypts to. Caller-generated
+  `responseKey`s carry the caller's version. Daemon-generated keys (Sorbet
+  `prepare`, ACP authentication `start`) take the version the request names in
+  `rpcSecretVersion: 2`, a field sent only to daemons advertising `rpcSecretV2`;
+  the client refuses a key of another version.
+- Updated daemons keep answering v1 requests from released clients.
+- Encrypted workspaces carry `rpc-secret` only inside `machine/acp-interaction`, whose
+  schemas accept v2 alone (`e2eeAcpInteraction` v2); both sides refuse v1. The other
+  flows are ordinary-workspace only: `machine/sorbet-control`,
+  `session/automation-control`, `ios-simulator/control` and
+  `android-emulator/control` viewer URLs, and ACP authorization codes and
+  authentication input.
+- The automation and preview `responseKey` is part of the intent the hosted backend
+  signs, so the hosted backend must accept v2 keys before clients send them.
 
 ## File responsibilities
 

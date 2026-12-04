@@ -5,6 +5,7 @@ import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
 import { nativeDeviceSigner, type DeviceSigner } from '../foundation/signing';
+import { ContentError } from '../foundation/errors';
 import { attempt, random, RecoveryVaultError, vaultError } from './crypto';
 import type { RecoveryPrivatePackage } from './vault';
 
@@ -13,9 +14,7 @@ const native = <A>(work: () => Promise<A>) =>
     Effect.tryPromise({
       try: work,
       catch: (cause) =>
-        cause instanceof RecoveryVaultError && cause.code === 'unavailable'
-          ? cause
-          : vaultError('authentication'),
+        cause instanceof RecoveryVaultError ? cause : vaultError('authentication'),
     })
   );
 const closers = new WeakMap<RecoveryIdentity, Effect.Effect<void>>();
@@ -48,12 +47,12 @@ const keySetOf = (
   });
   if (Result.isFailure(set))
     throw vaultError(
-      set.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'authentication'
+      set.failure._tag === 'NativeSignatureError' ? 'wasm-unavailable' : 'authentication'
     );
   return set.success;
 };
 
-/** Drain and wipe the temporary X-Wing seed owned by an imported recovery identity. */
+/** Revoke the identity's Ed25519 and ledger signers (later signing fails `closed`), then drain and wipe its temporary X-Wing seed. */
 export function disposeRecoveryIdentity(identity: RecoveryIdentity): Effect.Effect<void> {
   return closers.get(identity) ?? Effect.void;
 }
@@ -86,6 +85,7 @@ export const generateRecoveryPackage = Effect.fnUntraced(function* (
     let returned = false;
     try {
       const encryptionPublic = deriveXWingPublicKey(encryptionPrivate);
+      if (encryptionPublic === undefined) throw vaultError('wasm-unavailable');
       if (!encryptionPublic) throw vaultError('authentication');
       const transportPublic = new Uint8Array(
         await crypto.subtle.exportKey('raw', signing.publicKey)
@@ -133,8 +133,13 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
     )
       throw vaultError('authentication');
     const managed = createEncryptionHandle(value.encryptionPrivate);
-    if (Result.isFailure(managed) || !same(managed.success.enc.toBytes(), value.encryptionPublic)) {
-      if (Result.isSuccess(managed)) await managed.success.closeAsync();
+    if (Result.isFailure(managed)) {
+      throw vaultError(
+        managed.failure.code === 'wasm-unavailable' ? 'wasm-unavailable' : 'authentication'
+      );
+    }
+    if (!same(managed.success.enc.toBytes(), value.encryptionPublic)) {
+      await managed.success.closeAsync();
       throw vaultError('authentication');
     }
     const pkcs8 = new Uint8Array(value.transportPrivate);
@@ -153,15 +158,26 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
           transportPublicKey: value.transportPublic,
         })
       );
+      let transport: DeviceSigner | undefined = signer;
       const identity: RecoveryIdentity = Object.freeze({
-        ...signer,
+        publicKey: signer.publicKey,
+        sign: (message: Uint8Array) =>
+          Effect.suspend(() =>
+            transport ? transport.sign(message) : Effect.fail(new ContentError({ code: 'closed' }))
+          ),
         encryptionPublicKey: managed.success.enc,
         encryption: managed.success.encryption,
         keyBundle: set.bundle,
         deviceId: set.deviceId,
         ledgerSigner: ledger.signer,
       });
-      closers.set(identity, Effect.andThen(ledger.close, managed.success.close));
+      const revoke = Effect.sync(() => {
+        transport = undefined;
+      });
+      closers.set(
+        identity,
+        revoke.pipe(Effect.andThen(ledger.close), Effect.andThen(managed.success.close))
+      );
       return identity;
     } catch (cause) {
       await managed.success.closeAsync();

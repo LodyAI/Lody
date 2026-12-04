@@ -26,7 +26,7 @@
 
 Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro-streams` 中的适配器使用带 offset CAS 的控制流和 u32be 分帧记录。
 
-应用层账本宿主按以下顺序处理一次追加。(1) 用 `parseLedgerAppend` 解析请求体：`u32be` 长度加确切记录；仅准入记录（tag 1 或 tag 4）随后再带 `u32be` 长度加确切持有证据（不超过 16 KiB）。(2) 按已验证历史验证签名、权限与父节点，并运行 `verifyAppendEvidence`：证据摘要必须等于记录的 `possessionDigest`，其签名必须覆盖记录自身的字段；其它记录不得携带证据。(3) 持久保存确切证据，保留到工作区生命周期结束。(4) 为 tag 4、5、12 持久预留自助字节配额（`selfServiceChargeBytes`、`selfServiceRetryAt`；默认每个成员身份每滚动小时 96 KiB、每 24 小时 256 KiB）。同一份原件只计一次是宿主的义务：按原件的确切字节去重，不能按记录哈希，因为同一正文可以有两份合法签名。结果未知时保留预留；检查点和管理操作不计入。(5) 尝试 CAS 追加。拒绝时返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 存储；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
+应用层账本宿主按以下顺序处理一次追加。(1) 用 `parseLedgerAppend` 解析请求体：`u32be` 长度加确切记录；仅准入记录（tag 1 或 tag 4）随后再带 `u32be` 长度加确切持有证据（不超过 16 KiB）。(2) 按已验证历史验证签名、权限与父节点，并运行 `verifyAppendEvidence`：证据摘要必须等于记录的 `possessionDigest`，其签名必须覆盖记录自身的字段；其它记录不得携带证据。(3) 在同一个事务里持久保存确切证据（保留到工作区生命周期结束），并为 tag 4、5、12 预留自助字节配额（`selfServiceChargeBytes`、`selfServiceRetryAt`；默认每个成员身份每滚动小时 96 KiB、每 24 小时 256 KiB）；预留被拒时不保存证据。同一份原件只计一次是宿主的义务：按原件的确切字节去重，不能按记录哈希，因为同一正文可以有两份合法签名。结果未知时保留预留；检查点和管理操作不计入。(4) 尝试 CAS 追加。拒绝时返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 存储；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
 
 ## 2. 密钥邮箱
 
@@ -117,6 +117,6 @@ pending 请求必须因当前账本代次不符而冲突，不能重新激活旧
 本地缓存年龄严格小于 15 分钟，从最新读取的网络请求前计时，与账本／请求期限取交集。
 服务端持续隐瞒新版本仍可无限隐藏未知撤回；签名和本地链没有全局最新证明，是否信任
 完整最新投递仍待 owner 确认。这里不启用网络或执行接入，见
-[待批准 Spec 增量](../../../specs/e2ee-foundations.zh.md#机器共享策略待批准增量)。
+[Spec 增量](../../../specs/e2ee-foundations.zh.md#机器共享策略owner-于-2026-11-24-批准)。
 
 限流宿主的 `self-service-rate-limited` 必须表示该尝试尚未进入 CAS，不能把上游结果未知的错误转为此码。客户端只在新建日志槽的首次尝试上使用此承诺释放槽位，旧 pending 仍按原件核实。参考宿主对时钟回拨以该成员最新持久时间夹紧；存储、关闭与传输失败分别返回 500、503、502。

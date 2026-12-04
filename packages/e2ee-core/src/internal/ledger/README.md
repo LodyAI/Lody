@@ -70,6 +70,8 @@ tag 5 then tag 7 would be; tag 13 checkpoints occupy positions 129·k only. The 
 domains above become permanent at the first production creation; see the
 [independent vector](../../../test/ledger-v2-vector.json) and
 [format compatibility](../../../../../specs/e2ee-foundations.md#format-compatibility).
+The [post-quantum signature proposal](../../../../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would change the arrays, domains and signatures above before then.
 
 Join `expiresAt` remains a signed nullable field; pure historical replay does not
 consult a current wall clock. Online request expiry/admission belongs to a future
@@ -122,9 +124,9 @@ and [source/destination fingerprints](https://github.com/LodyAI/Lody/blob/5f9759
 
 ## Authenticated permission snapshots
 
-The snapshot functions use snapshot body version 5
+The snapshot functions use snapshot body version 6
 (the compact state; any other version is `unknown-version`) and the snapshot/v1,
-head-attest/v1 and snapshot-digest/v5 domains. Caller-pinned
+head-attest/v1 and snapshot-digest/v6 domains. Caller-pinned
 external qualification must include genesis, exact head/count, endorser key,
 membership, Owner/Admin role and personal kind. Missing role facts never default
 from signed self-claims or journal data. These are externally confirmed facts; the
@@ -178,7 +180,7 @@ database tampering is outside the whitepaper's threat model. Behavior:
 Current tag8 is `[8, membershipId, nextEpoch, commitment, previousEpochKey]`.
 It removes a non-Owner member and all its current devices while installing the
 next commitment/history packet in one transition. Only the pre-state Owner's
-personal device may sign it. Current snapshot v5 contains the resulting
+personal device may sign it. Current snapshot v6 contains the resulting
 members/devices, epoch, history packets and used identities; the same-point state
 digest is identical after full replay or independently qualified snapshot replay.
 Historical authors are retained when their history is available. No second snapshot

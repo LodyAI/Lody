@@ -1,61 +1,46 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect, Result } from 'effect';
+import { Result } from 'effect';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
-import { encodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { expect } from 'vitest';
+import {
+  genesisBody,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+} from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 export const xwingPk = (n: number) =>
   ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
-/** Synthetic account and signing seed, real Ed25519 and public protocol codec. */
+/** Synthetic account and seeds, real ledger v2 signatures and public protocol codec. */
 export function history(syntheticSigningSeed = 51) {
-  const key = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, syntheticSigningSeed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = new Uint8Array(
-    createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32)
+  const device = testDevice(syntheticSigningSeed, { encryptionSeed: 54 });
+  const owner = Object.freeze({ ...device.signer, ledgerSigner: device.ledgerSigner });
+  const genesis = signRecord(
+    device,
+    genesisBody(
+      device,
+      new Uint8Array(32).fill(52),
+      new Uint8Array(16).fill(53),
+      new Uint8Array(32).fill(55)
+    )
   );
-  const owner = {
-    publicKey: ok(Bytes.signingPublicKey(publicKey)),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-  };
-  const signed = (body: readonly CborValue[]) =>
-    ok(
-      encodeCbor([
-        body,
-        new Uint8Array(
-          sign(null, Buffer.concat([Buffer.from('lody-e2ee/sig/v1\0'), ok(encodeCbor(body))]), key)
-        ),
-      ])
-    );
-  const genesis = signed([
-    1,
-    1,
-    publicKey,
-    new Uint8Array(32).fill(52),
-    new Uint8Array(16).fill(53),
-    xwingPk(54).toBytes(),
-    new Uint8Array(32).fill(55),
-  ]);
   const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
-  const rotate = signed([
-    hashRecordBytes(genesis).toBytes(),
-    publicKey,
-    [7, 1, new Uint8Array(32).fill(56), new Uint8Array(72).fill(57)],
-  ]);
+  const rotate = signRecord(
+    device,
+    ordinaryBody(hashRecordBytes(genesis).toBytes(), device, [
+      7,
+      1,
+      new Uint8Array(32).fill(56),
+      new Uint8Array(72).fill(57),
+    ])
+  );
   const records = [genesis, rotate];
   const checkpoint = { head: hashRecordBytes(rotate), length: 2 };
   const view = ok(verifyLedger({ anchor, records, checkpoint }));
@@ -67,6 +52,7 @@ export function history(syntheticSigningSeed = 51) {
     checkpoint,
     view,
     owner,
+    device,
     membership: ok(Bytes.membershipId(new Uint8Array(16).fill(53))),
   };
 }

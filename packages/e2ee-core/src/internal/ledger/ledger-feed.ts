@@ -10,6 +10,7 @@ import {
   LedgerViewSource,
   LedgerPinStore,
 } from '../../services/ledger';
+import { claimedRetainedHead } from './state-v7';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
@@ -106,7 +107,7 @@ const sameTail = (a: LedgerFeedTail, b: LedgerFeedTail) =>
   a.bootstrap === b.bootstrap &&
   a.bytes === b.bytes;
 
-const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
+const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin, maxBytes: number) =>
   Result.try({
     try: () => {
       if (origin.kind === 'genesis') {
@@ -146,7 +147,7 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
       if (
         !(source.bytes instanceof Uint8Array) ||
         source.bytes.length < 1 ||
-        source.bytes.length > MAX_RETAINED_STATE_BYTES ||
+        source.bytes.length > maxBytes ||
         !validLedgerOffset(source.offset)
       )
         throw fail('invalid-frame');
@@ -179,7 +180,9 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
                   }
                 : {}),
             });
-      const view = Result.getOrThrow(verifyLedgerSnapshot({ snapshot: bytes, trust }));
+      const view = Result.getOrThrow(
+        verifyLedgerSnapshot({ snapshot: bytes, trust, budget: maxBytes })
+      );
       if (!anchor.equals(view.genesis)) throw fail('wrong-parent');
       return { bytes, view, offset: source.offset, bootstrap: false };
     },
@@ -258,7 +261,7 @@ export class LedgerFeed extends Context.Service<
           }
         }
         let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(anchor, options.origin);
+        let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
         if (
           Result.isFailure(originResult) &&
           !(retained && originResult.failure.code === 'retained-cache-invalid')
@@ -276,10 +279,11 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
           const root = decodeRetainedCbor(contents.origin);
-          const snapshot =
-            Result.isSuccess(root) && Array.isArray(root.success) ? root.success[1] : undefined;
-          if (Array.isArray(snapshot) && snapshot[4] instanceof Uint8Array) {
-            const head = Bytes.recordHash(snapshot[4]);
+          const claimedHead = Result.isSuccess(root)
+            ? claimedRetainedHead(root.success)
+            : undefined;
+          if (claimedHead) {
+            const head = Bytes.recordHash(claimedHead);
             if (Result.isSuccess(head)) {
               const restored = restoreVerifiedState({
                 bytes: contents.origin,

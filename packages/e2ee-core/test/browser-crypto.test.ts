@@ -4,11 +4,7 @@ import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import * as Public from '@lody/e2ee-core/protocol';
 import { copyEpochKeyBytes } from '../src/internal/foundation/epoch-key';
 import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
-import {
-  deriveXWingPublicKey,
-  openXWingHpkeBase,
-  sealXWingHpkeBase,
-} from '../src/internal/crypto/xwing';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { setXWingHpkeWasmEnabled } from '../src/internal/crypto/xwing-hpke-wasm';
 import vector from './hpke-vector.json';
 
@@ -149,9 +145,8 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('signs, strictly verifies, seals and opens while WASM and native Ed25519/X25519 are unavailable', async () => {
+  it('signs, strictly verifies via JS, and seals/opens via X-Wing WASM while native Ed25519/X25519 are unavailable', async () => {
     setEd25519WasmEnabled(false);
-    setXWingHpkeWasmEnabled(false);
     rejectNativeCurves();
     const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
     vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
@@ -195,47 +190,25 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('interoperates both ways between WASM and pure-JS X-Wing backends at fixed bytes', async () => {
+  it('fails closed when WebAssembly is unavailable without falling back to pure JS', async () => {
     setXWingHpkeWasmEnabled(false);
-    const jsSealed = sealXWingHpkeBase(
-      bytes(v.pkR),
-      bytes(v.ikmE),
-      bytes(v.info),
-      bytes(v.aad),
-      bytes(v.pt)
-    )!;
+    expect(Public.isWebAssemblyCryptoAvailable()).toBe(false);
+    const importError = await Effect.runPromise(Effect.scoped(Effect.flip(device())));
+    expect(importError).toMatchObject({ _tag: 'ContentError', code: 'wasm-unavailable' });
+
     setXWingHpkeWasmEnabled(true);
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const d = yield* device();
-          expect(
-            hex(
-              copyEpochKeyBytes(
-                yield* Public.openEpochKeyHpke(d.encryption, d.enc, context, {
-                  enc: jsSealed.enc,
-                  ct: jsSealed.ct,
-                })
-              )
-            )
-          ).toBe(v.pt);
-          const originalRandom = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
-          vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
-            if ((target as Uint8Array).length === 64) (target as Uint8Array).set(bytes(v.ikmE));
-            else originalRandom(target);
-            return target;
-          });
           const sealed = yield* Public.sealEpochKeyHpke(d.enc, epochKey, context);
-          expect(sealed).toEqual(payload());
           setXWingHpkeWasmEnabled(false);
-          const opened = openXWingHpkeBase(
-            bytes(v.skR),
-            sealed.enc,
-            bytes(v.info),
-            bytes(v.aad),
-            sealed.ct
+          const sealErr = yield* Effect.flip(Public.sealEpochKeyHpke(d.enc, epochKey, context));
+          expect(sealErr).toMatchObject({ _tag: 'HpkePrimitiveError', code: 'native-unavailable' });
+          const openErr = yield* Effect.flip(
+            Public.openEpochKeyHpke(d.encryption, d.enc, context, sealed)
           );
-          expect(hex(opened!)).toBe(v.pt);
+          expect(openErr).toMatchObject({ _tag: 'HpkePrimitiveError', code: 'native-unavailable' });
         })
       )
     );

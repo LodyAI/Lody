@@ -71,82 +71,29 @@ export function makeLabControlGateway(input: {
       ) STRICT;`),
     });
     const originalId = (record: Uint8Array) => createHash('sha256').update(record).digest('hex');
-    const retainEvidence = (record: Uint8Array, evidence: Uint8Array | null) =>
-      Effect.try({
-        try: () => {
-          if (evidence === null) return;
-          const id = originalId(record);
-          quota
-            .prepare('INSERT OR IGNORE INTO admission_evidence VALUES (?, ?)')
-            .run(id, Buffer.from(evidence));
-          const saved = quota
-            .prepare('SELECT evidence FROM admission_evidence WHERE original = ?')
-            .get(id) as { evidence: Buffer } | undefined;
-          if (!saved || !saved.evidence.equals(evidence))
-            throw new LabControlGatewayError({ code: 'quota-storage' });
-        },
-        catch: (error) =>
-          error instanceof LabControlGatewayError
-            ? error
-            : new LabControlGatewayError({ code: 'quota-storage' }),
-      });
-    const reserve = (view: import('@lody/e2ee-core').LedgerView, record: Uint8Array) =>
+    const storeEvidence = (record: Uint8Array, evidence: Uint8Array | null) => {
+      if (evidence === null) return;
+      const id = originalId(record);
+      quota
+        .prepare('INSERT OR IGNORE INTO admission_evidence VALUES (?, ?)')
+        .run(id, Buffer.from(evidence));
+      const saved = quota
+        .prepare('SELECT evidence FROM admission_evidence WHERE original = ?')
+        .get(id) as { evidence: Buffer } | undefined;
+      if (!saved || !saved.evidence.equals(evidence))
+        throw new LabControlGatewayError({ code: 'quota-storage' });
+    };
+    const reserve = (
+      view: import('@lody/e2ee-core').LedgerView,
+      record: Uint8Array,
+      evidence: Uint8Array | null
+    ) =>
       Effect.try({
         try: () =>
           quota
             .transaction(() => {
-              const decoded = Result.getOrThrow(decodeRecord(record));
-              if (decoded.body.type !== 'ordinary')
-                throw new LabControlGatewayError({ code: 'invalid-record' });
-              const bytes = Result.getOrThrow(selfServiceChargeBytes(record));
-              if (bytes === null) return;
-              const signer = deviceTransportKey(view, decoded.body.signer);
-              const member =
-                Result.isSuccess(signer) &&
-                view
-                  .inspectState()
-                  .devices.get(Buffer.from(signer.success.toBytes()).toString('hex'));
-              if (!member) throw new LabControlGatewayError({ code: 'unauthorized' });
-              const id = originalId(record);
-              if (quota.prepare('SELECT 1 FROM ledger_write_quota WHERE original = ?').get(id))
-                return;
-              let time = now();
-              if (!Number.isSafeInteger(time) || time < 0)
-                throw new LabControlGatewayError({ code: 'quota-storage' });
-              const membership =
-                Buffer.from(anchor.toBytes()).toString('hex') +
-                ':' +
-                Buffer.from(member.membershipId.toBytes()).toString('hex');
-              const latest = quota
-                .prepare(
-                  'SELECT MAX(issued_at) AS issued_at FROM ledger_write_quota WHERE member = ?'
-                )
-                .get(membership) as { issued_at: number | null };
-              time = Math.max(time, latest.issued_at ?? time);
-              const charges = (
-                quota
-                  .prepare(
-                    'SELECT issued_at, bytes FROM ledger_write_quota WHERE member = ? AND issued_at > ?'
-                  )
-                  .all(membership, time - 86400000) as { issued_at: number; bytes: number }[]
-              ).map((row) => ({ issuedAt: row.issued_at, bytes: row.bytes }));
-              const retryAt = selfServiceRetryAt(charges, time, bytes);
-              if (retryAt !== null) {
-                if (!Number.isSafeInteger(retryAt))
-                  throw new LabControlGatewayError({ code: 'invalid-record' });
-                throw new LabControlGatewayError({ code: 'self-service-rate-limited', retryAt });
-              }
-              quota
-                .prepare('DELETE FROM ledger_write_quota WHERE member = ? AND issued_at <= ?')
-                .run(membership, time - 86400000);
-              quota
-                .prepare('INSERT INTO ledger_write_quota VALUES (?, ?, ?, ?)')
-                .run(id, membership, time, bytes);
-              const saved = quota
-                .prepare('SELECT member, issued_at FROM ledger_write_quota WHERE original = ?')
-                .get(id) as { member: string; issued_at: number } | undefined;
-              if (saved?.member !== membership || saved.issued_at !== time)
-                throw new LabControlGatewayError({ code: 'quota-storage' });
+              charge(view, record);
+              storeEvidence(record, evidence);
             })
             .immediate(),
         catch: (error) =>
@@ -154,6 +101,55 @@ export function makeLabControlGateway(input: {
             ? error
             : new LabControlGatewayError({ code: 'quota-storage' }),
       });
+    const charge = (view: import('@lody/e2ee-core').LedgerView, record: Uint8Array) => {
+      const decoded = Result.getOrThrow(decodeRecord(record));
+      if (decoded.body.type !== 'ordinary')
+        throw new LabControlGatewayError({ code: 'invalid-record' });
+      const bytes = Result.getOrThrow(selfServiceChargeBytes(record));
+      if (bytes === null) return;
+      const signer = deviceTransportKey(view, decoded.body.signer);
+      const member =
+        Result.isSuccess(signer) &&
+        view.inspectState().devices.get(Buffer.from(signer.success.toBytes()).toString('hex'));
+      if (!member) throw new LabControlGatewayError({ code: 'unauthorized' });
+      const id = originalId(record);
+      if (quota.prepare('SELECT 1 FROM ledger_write_quota WHERE original = ?').get(id)) return;
+      let time = now();
+      if (!Number.isSafeInteger(time) || time < 0)
+        throw new LabControlGatewayError({ code: 'quota-storage' });
+      const membership =
+        Buffer.from(anchor.toBytes()).toString('hex') +
+        ':' +
+        Buffer.from(member.membershipId.toBytes()).toString('hex');
+      const latest = quota
+        .prepare('SELECT MAX(issued_at) AS issued_at FROM ledger_write_quota WHERE member = ?')
+        .get(membership) as { issued_at: number | null };
+      time = Math.max(time, latest.issued_at ?? time);
+      const charges = (
+        quota
+          .prepare(
+            'SELECT issued_at, bytes FROM ledger_write_quota WHERE member = ? AND issued_at > ?'
+          )
+          .all(membership, time - 86400000) as { issued_at: number; bytes: number }[]
+      ).map((row) => ({ issuedAt: row.issued_at, bytes: row.bytes }));
+      const retryAt = selfServiceRetryAt(charges, time, bytes);
+      if (retryAt !== null) {
+        if (!Number.isSafeInteger(retryAt))
+          throw new LabControlGatewayError({ code: 'invalid-record' });
+        throw new LabControlGatewayError({ code: 'self-service-rate-limited', retryAt });
+      }
+      quota
+        .prepare('DELETE FROM ledger_write_quota WHERE member = ? AND issued_at <= ?')
+        .run(membership, time - 86400000);
+      quota
+        .prepare('INSERT INTO ledger_write_quota VALUES (?, ?, ?, ?)')
+        .run(id, membership, time, bytes);
+      const saved = quota
+        .prepare('SELECT member, issued_at FROM ledger_write_quota WHERE original = ?')
+        .get(id) as { member: string; issued_at: number } | undefined;
+      if (saved?.member !== membership || saved.issued_at !== time)
+        throw new LabControlGatewayError({ code: 'quota-storage' });
+    };
     const operations = yield* makeLabOperations();
     const guard = () =>
       operations.signal.aborted
@@ -249,8 +245,7 @@ export function makeLabControlGateway(input: {
             yield* Effect.fromResult(verifyAppendEvidence(history.view, record, evidence)).pipe(
               Effect.mapError(() => new LabControlGatewayError({ code: 'invalid-record' }))
             );
-            yield* retainEvidence(record, evidence);
-            yield* reserve(history.view, record);
+            yield* reserve(history.view, record, evidence);
             const attempted = yield* Effect.result(
               remote.appendCas(anchor, history.checkpoint, record, evidence)
             );

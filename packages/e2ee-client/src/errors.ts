@@ -16,6 +16,7 @@ export class PersonalHostError extends Data.TaggedError('PersonalHostError')<{
     | 'key-pending'
     | 'revoked'
     | 'unsupported'
+    | 'wasm-unavailable'
     | 'storage'
     | 'network'
     | 'restart-required'
