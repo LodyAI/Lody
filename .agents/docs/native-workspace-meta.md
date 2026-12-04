@@ -7,16 +7,17 @@ legacy Meta Flock replicas. Binding rules live in
 the decisions and rejected alternatives are in the
 [proposal note](../notes/proposed/architecture/2026-11-19-native-workspace-meta.md).
 
-The mode is opt-in. On the desktop, Settings > General > Advanced offers one
-"Experimental: native engine" switch, stored in `<data dir>/native-engine.json`;
-it drives both internal flags, `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
-`LODY_NATIVE_E2EE`. Desktop main resolves the switch once at startup
-(`native-engine-switch.ts`). A remote "disabled" wins over everything: a
-signed-in cloud window reads `nativeEngine:getSwitch` (capability `cloudSync`)
-and main caches the last value in the same file, so offline starts keep it; a
-cloud desktop that never received one follows the setting. Local builds make no
-such request. Otherwise either environment variable, when set, wins over the
-setting, for tests and development. A remote "disabled" that reaches a running
+The mode is opt-in and, by the owner's decision of 2026-12-04, reachable only
+through the environment variables `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
+`LODY_NATIVE_E2EE`, for development and tests. The "Experimental: native engine"
+row in Settings > General > Advanced is shown to nobody
+(`NATIVE_ENGINE_SETTING_AUDIENCE`), and a value it stored earlier in
+`<data dir>/native-engine.json` no longer turns the engine on
+(`NATIVE_ENGINE_SETTING_ENABLES`), so nobody runs the engine without seeing it.
+Desktop main resolves the switch once at startup (`native-engine-switch.ts`). A
+remote "disabled" wins over everything: a signed-in cloud window reads
+`nativeEngine:getSwitch` (capability `cloudSync`) and main caches the last value
+in the same file, so offline starts keep it. Local builds make no such request. A remote "disabled" that reaches a running
 native engine asks the user to restart. The machine bug report carries a
 `native-engine.json` section (`native-diagnostics.ts`, the v1 shape in
 `@lody/cloud-api/native-engine-diagnostics`): the switch and its source, engine
