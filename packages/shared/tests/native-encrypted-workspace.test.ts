@@ -413,7 +413,7 @@ describe('native encrypted workspace', () => {
     expect(JSON.stringify((await b.client.readDoc(ws, room)).value)).toContain('written-offline');
   }, 60_000);
 
-  it('an attachment opened offline configures its remote on a backoff, without a refresh', async () => {
+  it('an attachment opened offline configures its remote on a backoff capped at 30 s, without a refresh', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);
     const b = await device('b', baseUrl);
@@ -424,8 +424,14 @@ describe('native encrypted workspace', () => {
     await write(a.client, 'written-offline');
     expect(a.retries.map((entry) => entry.delayMs)).toEqual([1_000]);
 
-    a.retries.shift()!.retry();
-    await vi.waitFor(() => expect(a.retries.map((entry) => entry.delayMs)).toEqual([2_000]));
+    const delays = [1_000];
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      const failed = a.retries.length;
+      a.retries.shift()!.retry();
+      await vi.waitFor(() => expect(a.retries).toHaveLength(failed));
+      delays.push(a.retries[0]!.delayMs);
+    }
+    expect(delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
 
     a.network.online = true;
     a.retries.shift()!.retry();

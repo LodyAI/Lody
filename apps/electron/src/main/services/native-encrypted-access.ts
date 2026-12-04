@@ -122,6 +122,7 @@ function attach(
       workspaceId,
       false
     )
+  let configureFailures = 0
   return attachNativeEncryptedWorkspace({
     client,
     workspaceId,
@@ -147,6 +148,16 @@ function attach(
     pendingWipe: nativePendingWipeMarker(dataDir, workspaceId),
     identities: nativeLocalIdentities(dataDir, workspaceId),
     onOpenPending: () => catchUpNativeWorkspace(workspaceId),
+    // The first failure and every tenth: offline, the backoff retries every 30 s.
+    onRemoteConfigureFailure: (error) => {
+      if (configureFailures++ % 10 === 0)
+        console.warn('[native-meta] content remote not configured yet; retrying', {
+          attempts: configureFailures,
+          code: String((error as Error | null)?.message ?? error)
+            .replace(/\?[^\s"']*/g, '?…')
+            .slice(0, 120)
+        })
+    },
     // The same switch value cli-service hands the embedded daemon, which shares this engine.
     webSocket: isNativeLoroStreamsWebSocketEnabled(
       import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
