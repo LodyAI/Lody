@@ -14,7 +14,8 @@ iroh Endpoint，在 ALPN `lody/e2ee-rpc/1` 上传送相同的签名帧；Streams
 仍作为回退。可达性不需要控制面：拨号方用全部 Lody 中继寻址目标，因此不发布任何
 地址，Convex 不变。在一次干净的脚本化桌面运行中，发送到 handler 启动的中位数经 iroh
 为 112.5 ms，经 Streams 回退为 733 ms；模拟器上 iOS 中位数 184 ms，Android 562.5 ms。
-打洞成功率、实体手机、Windows 防火墙行为和安装包加载仍未测量。
+打洞成功率、实体手机、Windows 防火墙行为和安装包加载仍未测量。[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
+拟为每台设备单独设一把登记在账本里的 iroh 传输密钥，不再复用账本签名密钥。
 
 ## 问题
 

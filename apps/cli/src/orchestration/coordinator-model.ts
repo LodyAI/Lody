@@ -14,7 +14,8 @@ import {
 } from '@lody/shared/session-data';
 import type { DepthLimitedIntent } from './inbox/model';
 import { previewOutput, type OutputContinuation } from './output-preview';
-const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
+const TARGET_OUTPUT_PREVIEW_MAX_TOKENS = 8_000;
+const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 48 * 1024;
 
 /**
  * The assistant output an Operation previews: every visible text item, joined. A
@@ -44,7 +45,11 @@ export const assistantOutputPreview = (
   const text = assistantOutputText(assistant);
   return text === undefined
     ? undefined
-    : previewOutput(text, TARGET_OUTPUT_PREVIEW_MAX_BYTES, continuation);
+    : previewOutput(
+        text,
+        { maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS, maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES },
+        continuation
+      );
 };
 
 const failureReferenceMs = (output: readonly SessionHistoryInput[], fallbackMs: number): number => {

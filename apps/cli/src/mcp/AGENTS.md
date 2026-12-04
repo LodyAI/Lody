@@ -58,9 +58,8 @@ Parent instructions apply. Background: [README.md](README.md).
   Prefer the active Turn's frozen audience for sender checks; read exact input history
   only when the sender is unresolved. Sender provenance does not grant user authority.
 
-- Single and batch chats pass `steerActiveTurn`, steering a turn running on the calling
-  daemon; recovery replay never steers. Never activate a steered or existing `pending_apply`
-  turn. Uncertain delivery fails the item with `STEER_DELIVERY_UNKNOWN`, never a replay.
+- Single and batch chats default to `deliveryMode: "queue"` and steer only on `deliveryMode: "steer"`; recovery replay never steers. Never activate a steered or existing `pending_apply`
+  turn. Uncertain delivery fails with `STEER_DELIVERY_UNKNOWN`, never a replay.
   [Contract](../../../../specs/session-orchestration.md#agent-chat-to-a-busy-session).
 
 - Catalog uncertainty is not `INVALID_ITEM`; only retryable failures abort batches.
@@ -76,8 +75,8 @@ Parent instructions apply. Background: [README.md](README.md).
   the daemon resolves the active user. Return operation handles, never viewer URLs or
   raw preview/transport errors. Reuse simulator lifecycle/schema, never a second owner.
 
-- Discovery shares `lib/resource-discovery.ts`: daemon caches report `catalog_syncing`
-  until first baseline; Role target validation requires fresh sync. Standalone CLI
+- Discovery shares `lib/resource-discovery.ts`: daemon caches are local-first (own/persisted Flocks stay usable; cold remote Machines degrade only their rows); Role target
+  validation requires fresh sync. Standalone CLI
   syncs unless `--offline`. Use active Turn identity and `canReadAgentRole`;
   explicit creation keeps its separate grant contract. Keep unavailable readable Roles,
   three-state presence and credential allowlists.
@@ -115,7 +114,8 @@ Parent instructions apply. Background: [README.md](README.md).
   never a boolean.
   Contract: `specs/loro-ephemeral-presence-channel.md`;
   [cold-start rationale](README.md#machine-presence).
-- `session_list` defaults to 20 (maximum 100) and `session_history` to 10 (maximum 50 and 128 KiB);
+- `session_list` defaults to 20 (max 100) and `session_history` to 10 (max 50,
+  8,000-token default, 128 KiB cap, optional `compact` format);
   keep the MCP surface bounded though the CLI retains `session history --all`. `session_list`
   and `session_status_many` derive busy/idle from the same history, durable queue, presence, and
   Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);

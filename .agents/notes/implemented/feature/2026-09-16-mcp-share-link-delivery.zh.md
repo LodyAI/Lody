@@ -11,6 +11,8 @@ Translation: current
 启动已有发布流程，并将完整访问 URL 返回给 agent。面向接收方加密的信箱支持换设备批准，
 控制面不保存明文凭据。每次请求创建独立分享，因此既不需要另一台设备的旧凭据，
 也不会改变旧链接读者能够访问的内容。
+[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟在 RSA-OAEP 密钥之外，
+增加 `version: 2` 的 X-Wing HPKE 投递，保留对请求和来源的绑定，待只支持版本 1 的客户端淘汰后再去掉 RSA。
 
 ## 职责与取舍
 
