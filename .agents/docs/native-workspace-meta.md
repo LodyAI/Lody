@@ -648,7 +648,13 @@ Session the remote no longer holds, or Meta marks deleted, is refused as
 `session_deleted` instead of waiting forever. Settled items are kept per renderer
 source in the migrations room (`readLegacyBacklogProgress`), so a write-back
 resets them with every other marker and a later enable replays what the replica
-holds then. Main lets one window of a replica replay at a time. Limits: the Meta
+holds then. A window that opens the replica on the legacy path (switch off, or
+a refusal) first records that in local storage (`markLegacyReplicaUse`); the
+next replay on the engine then asks main to restart (`beginLegacyBacklog`
+`restart`, `resetLegacyBacklogProgress`) and reads the whole replica again, so a
+"done" from before those writes is not trusted. The mark is cleared after a
+complete replay unless another legacy use was recorded meanwhile. Main lets one
+window of a replica replay at a time. Limits: the Meta
 edits are replayed with the replay's timestamp (see the Spec), and a replica
 that never synced a document and has no configured gateway counts all of its
 Meta as unconfirmed.

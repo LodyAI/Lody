@@ -331,6 +331,29 @@ export function createRendererRemoteSessionPort(
  * replica at a time. While items are deferred and the window is open, it runs
  * again once the content remote replicates, or after a bounded backoff.
  */
+const legacyUseKey = (replicaName: string) => `lody.native-backlog.legacy-used.${replicaName}`;
+
+/**
+ * Records that this window runs `replicaName` on the legacy path, before it can
+ * write. The next replay on the engine reads the whole replica again instead of
+ * trusting a "done" from before those writes.
+ */
+export function markLegacyReplicaUse(replicaName: string) {
+  try {
+    globalThis.localStorage?.setItem(legacyUseKey(replicaName), String(Date.now()));
+  } catch {
+    // Storage unavailable: nothing to record, and nothing will read it.
+  }
+}
+
+const readLegacyUse = (replicaName: string) => {
+  try {
+    return globalThis.localStorage?.getItem(legacyUseKey(replicaName)) ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export async function replayRendererLegacyBacklog(input: {
   workspaceId: string;
   replicaName: string;
@@ -346,9 +369,16 @@ export async function replayRendererLegacyBacklog(input: {
   if (!api) throw new Error('native_meta_ipc_unavailable');
   const { workspaceId, storage, signal } = input;
   const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const legacyUse = readLegacyUse(input.replicaName);
+  let restart = legacyUse !== null;
   const once = async (scope?: LegacyBacklogScope) => {
-    const settled = await api.beginLegacyBacklog({ workspaceId, source });
+    const settled = await api.beginLegacyBacklog({
+      workspaceId,
+      source,
+      ...(restart ? { restart: true } : {}),
+    });
     if (!settled) return undefined;
+    restart = false;
     try {
       return await replayLegacyBacklog({
         storage,
@@ -382,10 +412,14 @@ export async function replayRendererLegacyBacklog(input: {
       await api.endLegacyBacklog({ workspaceId, source }).catch(() => {});
     }
   };
-  return replayLegacyBacklogUntilDone({
+  const done = await replayLegacyBacklogUntilDone({
     round: once,
     waitForRemote: (timeoutMs) => api.waitForContentRemote({ workspaceId, timeoutMs }),
     signal,
     ...(input.onRound ? { onRound: input.onRound } : {}),
   });
+  // Cleared only if no window used the replica on the legacy path meanwhile.
+  if (done && !done.deferred.length && !restart && readLegacyUse(input.replicaName) === legacyUse)
+    globalThis.localStorage?.removeItem(legacyUseKey(input.replicaName));
+  return done;
 }

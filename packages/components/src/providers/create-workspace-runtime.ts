@@ -67,6 +67,7 @@ import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  markLegacyReplicaUse,
   replayRendererLegacyBacklog,
   openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
@@ -685,6 +686,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           protectedContent
         )
       : null;
+  if (!nativeMeta && protectedContent && getIpcServices()?.nativeWorkspaceMeta)
+    markLegacyReplicaUse(cacheIdentity.repoDbName);
   const repo = nativeMeta
     ? await LoroRepo.createWithExternalMetadata(
         {

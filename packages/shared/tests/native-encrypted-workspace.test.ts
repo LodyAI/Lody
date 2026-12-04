@@ -14,6 +14,7 @@ import {
   clearMigrationMarkers,
   connectNativeRepo,
   readLegacyBacklogProgress,
+  resetLegacyBacklogProgress,
   nativeRemoteReady,
   pullNativeRooms,
   settleLegacyBacklogItem,
@@ -1075,6 +1076,35 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const wo = await other.attach();
     cleanups.push(async () => wo.close());
     expect((await historyOn(other, docId)).map((each) => each.id)).toEqual(['before', 'between']);
+  }, 90_000);
+
+  it('a replica written on the legacy path after a full replay is replayed again once its progress is reset', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const other = await device('b', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const docId = 'session-fallback';
+    const replica = await legacyReplica();
+    const append = (id: string) =>
+      replica.offline(async (repo) => {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(id));
+        await repo.persistDocNow(docId, doc);
+      });
+    await append('before');
+    expect((await replay(desktop, replica)).deferred).toEqual([]);
+    await append('during-fallback');
+    expect((await replay(desktop, replica)).written).toBe(0);
+    await resetLegacyBacklogProgress(desktop.client, ws, source);
+    expect((await replay(desktop, replica)).deferred).toEqual([]);
+    await uploaded(desktop);
+    const wo = await other.attach();
+    cleanups.push(async () => wo.close());
+    expect((await historyOn(other, docId)).map((each) => each.id)).toEqual([
+      'before',
+      'during-fallback',
+    ]);
   }, 90_000);
 
   it('once a replica is replayed in full, a later start reads none of its documents', async () => {
