@@ -255,33 +255,36 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode', 'mcode'])('verifies %s without managed downloads', async (agentType) => {
-    const harness = createHarness({
-      getMachineAcpBinaryStatus: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime preparation');
-      },
-      installMachineAcpBinary: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime installation');
-      },
-      refreshMachineAcpCapabilities: vi.fn(async () => ({
-        type: 'machine/acp-capabilities-refresh_response' as const,
-        machineId,
-        configId: setupId,
-        cliType: 'builtin' as const,
-        agentType,
-        success: true,
-        modes: [],
-        models: [],
-      })),
-    });
-    seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
+  it.each(['bub', 'dimcode', 'mcode'])(
+    'verifies %s without managed downloads',
+    async (agentType) => {
+      const harness = createHarness({
+        getMachineAcpBinaryStatus: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime preparation');
+        },
+        installMachineAcpBinary: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime installation');
+        },
+        refreshMachineAcpCapabilities: vi.fn(async () => ({
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: setupId,
+          cliType: 'builtin' as const,
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        })),
+      });
+      seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
 
-    await harness.manager.kick();
+      await harness.manager.kick();
 
-    expect(readState(harness.flock).config?.agentType).toBe(agentType);
-    expect(readState(harness.flock).setup).toBeUndefined();
-    harness.manager.stop();
-  });
+      expect(readState(harness.flock).config?.agentType).toBe(agentType);
+      expect(readState(harness.flock).setup).toBeUndefined();
+      harness.manager.stop();
+    }
+  );
 
   it.each([
     ['bub', 'spawn bub ENOENT', 'runtime-unavailable'],
