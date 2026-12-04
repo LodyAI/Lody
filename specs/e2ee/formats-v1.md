@@ -41,7 +41,7 @@ All CBOR encodings use deterministic CBOR (RFC 8949 §4.2 / DAG-CBOR). Decoders 
 ### 1.3 Naming: "v1 Baseline" and Record Version Field
 
 - **"Ledger v1 baseline"** names the first production-frozen protocol baseline (locked only when production first enables encrypted workspace creation). Because no v0/v1 ledger shipped to production, this pre-freeze revision redefines the v1 baseline.
-- Inside the genesis record body, the record version field is `recordVersion = 2` (matching "Record v2", `lody-e2ee/sig/v2\0`, and `lody-e2ee/rec/v2\0`) and `suiteId = 1`. Any pre-revision development record carrying `recordVersion = 1` fails immediately with `unknown-version`. *(Pending owner confirmation: §20 item 1.)*
+- Inside the genesis record body, the record version field is `recordVersion = 2` (matching "Record v2", `lody-e2ee/sig/v2\0`, and `lody-e2ee/rec/v2\0`) and `suiteId = 1`. Any pre-revision development record carrying `recordVersion = 1` fails immediately with `unknown-version`.
 
 ---
 
@@ -152,7 +152,7 @@ Total raw key bytes: `2,049 + 97 + 1,216 + 32 = 3,394 B`.
 2. `controlP384PublicKey` (`controlPublicKey[1952..2049]`) and `signingPublicKey` both pass strict P-384 public-key validation (§2.2).
 3. **Key separation**: `controlP384PublicKey != signingPublicKey` (RFC 10073 forbids reusing a composite component key standalone).
 4. `encryptionPublicKey` passes canonical X-Wing validation: all 768 ML-KEM-768 12-bit coefficients in bytes `0..1151` are strictly less than `3329`, and the 32-byte little-endian X25519 coordinate in bytes `1184..1215` is strictly less than $2^{255} - 19$ and not one of the five canonical low-order points (`00..00`, `0100..00`, `e0eb7a7c...800`, `5f9c95bc...157`, `ecff..ff7f`).
-5. `transportPublicKey` is validated for exact 32-byte length only (no Ed25519 curve-point check in ledger verification, so `ed25519-strict` can be retired from E2EE paths). *(Pending owner confirmation: §20 item 2.)*
+5. `transportPublicKey` is validated for exact 32-byte length only (no Ed25519 curve-point check in ledger verification, so `ed25519-strict` can be retired from E2EE paths).
 
 ### 3.2 `deviceId` (`32 B`)
 
@@ -179,8 +179,6 @@ For every admitted device, compute five 32-byte component digests using bare SHA
 | Device P-384 | `signingP384KeyDigest = SHA-256(signingPublicKey)` |
 | X-Wing encryption | `encryptionKeyDigest = SHA-256(encryptionPublicKey)` |
 | Ed25519 transport | `transportKeyDigest = SHA-256(transportPublicKey)` |
-
-*(Pending owner confirmation on bare SHA-256 vs domain-separated component digests: §20 item 3.)*
 
 **Uniqueness rules at admission (genesis, tag 1, tag 4):**
 - `deviceId` MUST NOT already exist in `deviceHistory`.
@@ -223,7 +221,7 @@ GenesisBody = [
 ]
 ```
 
-- The genesis signer's `deviceId` is derived from `creatorKeyBundle` (§3.2), and `controlSignature` is verified against `creatorKeyBundle[0]`. *(Pending owner confirmation on omitting redundant `deviceId` from genesis: §20 item 4.)*
+- The genesis signer's `deviceId` is derived from `creatorKeyBundle` (§3.2), and `controlSignature` is verified against `creatorKeyBundle[0]`.
 - Genesis initializes `capabilities = []`, `epoch = 0`, `rotationRequired = false`, and the creator as the sole active `owner` with one active `personal` device.
 - `genesis` (workspace anchor) = `recordHash` of position 0.
 
@@ -329,7 +327,7 @@ Let `bodyBytes = encodeCbor(evidenceBody)` and `domain` be the evidence type's d
     expiresAt,  // uint (Unix UTC ms) | null
   ]
   ```
-- Verifier checks exact field-by-field equality with the tag 1 record (`genesis`, `requestId`, `userId`, `keyBundle`, `expiresAt`) and `possessionDigest`. *(Pending owner confirmation on field order: §20 item 5.)*
+- Verifier checks exact field-by-field equality with the tag 1 record (`genesis`, `requestId`, `userId`, `keyBundle`, `expiresAt`) and `possessionDigest`.
 
 ### 5.3 Device Admission Evidence (for Tag 4)
 
@@ -354,7 +352,7 @@ Let `bodyBytes = encodeCbor(evidenceBody)` and `domain` be the evidence type's d
       machineId,          // bstr(1..256), strict UTF-8
     ]
     ```
-- Verifier checks exact field-by-field equality with the tag 4 record (`genesis`, signer's `membershipId == targetMembershipId`, `kind`, `keyBundle`, `machineId` when `kind == 1`) and `possessionDigest`. *(Pending owner confirmation on field order: §20 item 5.)*
+- Verifier checks exact field-by-field equality with the tag 4 record (`genesis`, signer's `membershipId == targetMembershipId`, `kind`, `keyBundle`, `machineId` when `kind == 1`) and `possessionDigest`.
 
 ---
 
@@ -497,7 +495,7 @@ SnapshotV7 = [
   ```text
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
-- Clients check `totalBytes` against their download budget (at an authenticated position `p`: `(p + 1) * 4,096 B` upper bound, or local budget on unauthenticated email first-use), verify each chunk against `chunkDigest[i]` as it arrives, reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches. *(Pending owner confirmation on manifest encoding: §20 item 6.)*
+- Clients check `totalBytes` against their download budget (at an authenticated position `p`: `(p + 1) * 4,096 B` upper bound, or local budget on unauthenticated email first-use), verify each chunk against `chunkDigest[i]` as it arrives, reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches.
 
 ---
 
@@ -525,7 +523,7 @@ RetainedStateV7 = [
 ### 8.2 Integrity Check Decision: Reuse Canonical `stateDigest`
 
 - **Decision**: `exportVerifiedState(view)` returns the canonical `stateDigest` (§6), and `restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` recomputes that same canonical `stateDigest` from the decoded `snapshotV7` tables when `stateDigest` is supplied, failing with `state-digest-mismatch` on difference.
-- **Rationale**: Keeps a single `stateDigest` definition across checkpoints, safety codes, and retained-state restore; avoids a parallel hash-over-wrapper convention; and hashing the Merkle leaves at startup costs under ~2 ms even at the 4,096-device cap. Local-only fields (`verificationSource`, `joinAnchor`, `hashes`, `epochPublications`) remain structurally validated on decode (`hashes.at(-1) == head`, `hashesOffset + K - 1 == position`, `epochPublications` hashes present in `hashes`). *(Pending owner confirmation: §20 item 7.)*
+- **Rationale**: Keeps a single `stateDigest` definition across checkpoints, safety codes, and retained-state restore; avoids a parallel hash-over-wrapper convention; and hashing the Merkle leaves at startup costs under ~2 ms even at the 4,096-device cap. Local-only fields (`verificationSource`, `joinAnchor`, `hashes`, `epochPublications`) remain structurally validated on decode (`hashes.at(-1) == head`, `hashesOffset + K - 1 == position`, `epochPublications` hashes present in `hashes`).
 
 ---
 
@@ -540,15 +538,15 @@ Recovery vault outer file (`["vault-v1", 1, vaultId, serviceLocator, U]`), entry
 | `membershipId` | `tstr` | 32 lowercase hex chars | User's membership instance (`16 B`) |
 | `deviceId` | `tstr` | 64 lowercase hex chars | R's `deviceId` (`32 B`), cross-checked on import |
 | `signatureSeed` | `bstr` | Exact `32 B` | R's random signature seed (§2.1) |
-| `signingPublic` | `bstr` | Exact `32 B` | R's Ed25519 **transport** public key (kept name from v1) |
-| `signingPrivate` | `bstr` | Exact `48 B` | Exact RFC 8410 PKCS#8 v1 Ed25519 private key (`30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 \|\| transportSeed(32)`), now R's **transport** key |
+| `transportPublic` | `bstr` | Exact `32 B` | R's Ed25519 **transport** public key (renamed from v1 `signingPublic`) |
+| `transportPrivate` | `bstr` | Exact `48 B` | Exact RFC 8410 PKCS#8 v1 Ed25519 private key (`30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 \|\| transportSeed(32)`), R's **transport** key (renamed from v1 `signingPrivate`) |
 | `encryptionPublic` | `bstr` | Exact `1,216 B` | R's X-Wing public key |
 | `encryptionPrivate` | `bstr` | Exact `32 B` | R's X-Wing seed |
 | `credentialSecret` | `bstr` | Exact `32 B` | Independent secret for `lody-e2ee/recovery-credential/v2\0` |
 | `generation` | `uint` | `>= 0` | Recovery device generation counter |
 | `trust` | `map` | `{ source: tstr(1..2048), genesisRecord: bstr(<= 8192), head: tstr(64 hex), length: uint(>= 1) }` | Authenticated ledger trust anchor (`genesisRecord` is a v2 genesis record) |
 
-**Import verification**: derive `controlPublicKey` and `signingPublicKey` from `signatureSeed`, derive Ed25519 public key from `signingPrivate` and require equality with `signingPublic`, derive X-Wing public key from `encryptionPrivate` and require equality with `encryptionPublic`, and recompute `deviceId` (§3.2) and require equality with `deviceId`. Wipe `signatureSeed`, `signingPrivate`, `encryptionPrivate`, and `credentialSecret` after use. *(Pending owner confirmation on keeping `signingPublic`/`signingPrivate` names vs renaming to `transport*` and including `deviceId`: §20 item 8.)*
+**Import verification**: derive `controlPublicKey` and `signingPublicKey` from `signatureSeed`, derive Ed25519 public key from `transportPrivate` and require equality with `transportPublic`, derive X-Wing public key from `encryptionPrivate` and require equality with `encryptionPublic`, and recompute `deviceId` (§3.2) and require equality with `deviceId`. Wipe `signatureSeed`, `transportPrivate`, `encryptionPrivate`, and `credentialSecret` after use.
 
 ---
 
@@ -588,8 +586,6 @@ ClientCustodyAad = encodeDagCbor([
 | `installed-epoch-key` | Epoch key | `32 B` epoch key |
 | `rotation-candidate` | Rotation | Candidate rotation material |
 
-*(Pending owner confirmation: §20 item 9.)*
-
 ### 10.2 Node Custody (Desktop and CLI)
 
 - **Device body (`112 B`, up from `80 B`)**:
@@ -608,7 +604,6 @@ ClientCustodyAad = encodeDagCbor([
     || encryptionPublicKey(1216)
     || kindByte(1)              // 0 = personal, 1 = machine
   ```
-*(Pending owner confirmation on `local-device/v2\0`: §20 item 9.)*
 
 ---
 
@@ -726,7 +721,7 @@ ExecutionIntentV2SigningBytes =
   || ledgerHead(32)              // verified recordHash at ledgerPosition
 ```
 
-Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4). *(Pending owner confirmation on placing the 40-byte ledger claim after `contentDigest`: §20 item 10.)*
+Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4).
 
 ### 14.2 Stored Intent Record (`170 B` / 227 Base64url Chars)
 
@@ -755,9 +750,8 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 | **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1` |
 | **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1 |
 | **Machine bootstrap record** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | Replaces `lody-e2ee-machine-bootstrap-v1` |
-| **Client writer / lab credential challenge records** | `lody-e2ee/client-writer-record/v2\0` *(if signed)* / `lody-e2ee/lab-credential-challenge/v2\0` | Canonical CBOR or UTF-8 tuple naming `genesis(32)`, `deviceId(32)`, and record-specific nonce/scope; `deviceSignature(96)` | Note: `browser-custody/writer.ts`'s `lody-e2ee/client-writer/v1` is a Web Locks lock name only, not a signed object |
 
-*(Pending owner confirmation on standardizing JSON-tagged `lody-e2ee-machine-*-v1` domains to `lody-e2ee/machine-*/v2\0` prefix: §20 item 11.)*
+*Unsigned items (not in the table above)*: `browser-custody/writer.ts`'s `lody-e2ee/client-writer/v1` is a Web Locks lock name only (never signed), and `lody-e2ee/machine-summary/v2\0` (§16.1) is a display-only SHA-256 confirmation fingerprint (never signed), matching the proposal revision (`1cb0fe609`).
 
 ---
 
@@ -981,24 +975,24 @@ PairingApprovalRowV2 = [
 
 ---
 
-## 20. Pending Owner Confirmation (Parts A & B)
+## 20. Settled Format Decisions (Parts A & B)
 
-Where the proposal or whitepaper 0.21 left a layout detail open, this specification selects the simplest option consistent with existing conventions:
+All 14 layout choices below are settled under owner delegation for the v1 pre-freeze format baseline (alongside the three vector clarifications in §2.1, §2.3, and §2.4: 185-byte RFC 5915 P-384 PKCS#8, `ctx <= 255` rejected without truncation, and production hedged/randomized low-S signing vs deterministic test vectors):
 
-1. **Genesis `recordVersion = 2` vs `1` (§1.3, §4.2)**: Selected `recordVersion = 2` to match Record v2, `sig/v2`, and `rec/v2`, and to fail old dev records with `unknown-version` rather than `canonical`. The frozen baseline remains named "ledger v1 baseline".
-2. **`transportPublicKey` validation in `KeyBundle` (§3.1)**: Selected exact 32-byte length check only (no Ed25519 curve decompression in ledger verification), allowing `ed25519-strict` to be retired from E2EE paths as proposed in §13 of the proposal.
-3. **Component key digests (§3.3)**: Selected bare `SHA-256(componentBytes)` for all five component keys (matching existing `encryptionKeyDigest` in `policy.ts`) rather than introducing five new domain strings; `controlP384` and `signingP384` share one P-384 uniqueness set.
-4. **Genesis 6-tuple omitting redundant `deviceId` (§4.2)**: Selected `[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]` because `deviceId` is deterministically derived from `creatorKeyBundle`.
-5. **Possession evidence field order (§5.2, §5.3)**: Selected `[genesis, requestId, userId, keyBundle, expiresAt]` for `join-evidence/v1` (matching tag 1 and old `join/v1`) and `[genesis, targetMembershipId, kind, keyBundle]` (+ `machineId` at index 4 for machines) for `possess/v3` so non-machine and machine share indices 0..3.
-6. **Snapshot v7 chunk manifest (§7.2)**: Defined `SnapshotManifestV7` with per-chunk digests under `lody-e2ee/snapshot-chunk/v1\0` so clients verify total size before streaming and authenticate each ≤ 2 MiB chunk incrementally.
-7. **Retained local state v7 integrity check (§8.2)**: Selected reusing the canonical `stateDigest` (§6) rather than a separate SHA-256 over the retained wrapper bytes, keeping one digest across checkpoints, safety codes, and restore.
-8. **Recovery package `formatVersion: 2` field names (§9)**: Kept `signingPublic` (32 B) and `signingPrivate` (48 B RFC 8410 PKCS#8) names for R's transport key as stated in `recovery-vault.md`, added `signatureSeed` (32 B), and added `deviceId` (64 hex chars) as an explicit import cross-check.
-9. **Custody purposes and Node custody AAD (§10)**: Renamed client custody `signing-private-key` → `transport-private-key` (alongside new `signature-seed`) to avoid permanent naming confusion when editing both native plugins and vectors anyway; bumped Node custody local-device AAD to `lody-e2ee/local-device/v2\0` for the 112-byte body and `deviceId` binding.
-10. **Execution intent v2 signing-input placement of ledger claim (§14.1)**: Appended `ledgerPosition(u64be) || ledgerHead(32)` immediately after `contentDigest(32)`, keeping the v1 prefix order intact.
-11. **Machine offer/summary/bootstrap domain normalization (§15, §16.1)**: Normalized `lody-e2ee-machine-{offer,summary,bootstrap}-v1` to `lody-e2ee/machine-{offer,summary,bootstrap}/v2\0` so all v1-baseline domains follow one consistent `lody-e2ee/<name>/v<n>\0` convention.
-12. **Account pairing v2 max request bytes (§17.1)**: Raised `MAX_ENCODED_BYTES` from `1 MiB` to `2 MiB` so 64 workspaces with up to 16 KiB evidence each fit with margin.
-13. **Member-invitation offer v2 checkpoint fields (§18.1)**: Included `checkpointPosition` and `checkpointHash` in `MemberOfferBodyV2` for both `email` and `link` modes (`0` / `genesisHash` before first checkpoint or when unpinned) so one fixed 8-element CBOR tuple covers both modes.
-14. **Machine-sharing policy frame v4 headroom (§18.2)**: Set maximum complete frame size to `269,487 B` (`256 KiB` policy + `7,168 B` bundle/signature/CBOR headroom + `175 B` content v1 overhead) and bumped `policyVersion` `3 -> 4` and domain `v3 -> v4`.
+1. **Genesis `recordVersion = 2` (§1.3, §4.2)**: `recordVersion = 2` matches Record v2, `sig/v2`, and `rec/v2`, failing old dev records with `unknown-version` rather than `canonical`. The frozen baseline remains named "ledger v1 baseline".
+2. **`transportPublicKey` validation in `KeyBundle` (§3.1)**: Exact 32-byte length check only (no Ed25519 curve decompression in ledger verification), allowing `ed25519-strict` to be retired from E2EE paths.
+3. **Component key digests (§3.3)**: Bare `SHA-256(componentBytes)` for all five component keys (matching existing `encryptionKeyDigest`), with `controlP384` and `signingP384` sharing one P-384 uniqueness set.
+4. **Genesis 6-tuple omitting redundant `deviceId` (§4.2)**: `[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`, deriving `deviceId` from `creatorKeyBundle`.
+5. **Possession evidence field order (§5.2, §5.3)**: `join-evidence/v1` = `[genesis, requestId, userId, keyBundle, expiresAt]`; `possess/v3` = `[genesis, targetMembershipId, kind, keyBundle]` (+ `machineId` at index 4 for machines).
+6. **Snapshot v7 chunk manifest (§7.2)**: `SnapshotManifestV7` with per-chunk digests under `lody-e2ee/snapshot-chunk/v1\0`.
+7. **Retained local state v7 integrity check (§8.2)**: Reuses canonical `stateDigest` (§6) for restore integrity checking.
+8. **Recovery package `formatVersion: 2` field names (§9)**: Renamed `signingPublic` / `signingPrivate` to `transportPublic` (32 B) / `transportPrivate` (48 B RFC 8410 PKCS#8) for consistency with `transport-private-key`, alongside `signatureSeed` (32 B) and `deviceId` (64 hex chars) cross-checked on import.
+9. **Custody purposes and Node custody AAD (§10)**: Renamed client custody `signing-private-key` → `transport-private-key` (alongside new `signature-seed`); bumped Node custody local-device AAD to `lody-e2ee/local-device/v2\0` for the 112-byte body and `deviceId` binding.
+10. **Execution intent v2 signing-input placement of ledger claim (§14.1)**: `ledgerPosition(u64be) || ledgerHead(32)` appended immediately after `contentDigest(32)`.
+11. **Machine offer/summary/bootstrap domain normalization (§15, §16.1)**: Normalized `lody-e2ee-machine-{offer,summary,bootstrap}-v1` to `lody-e2ee/machine-{offer,summary,bootstrap}/v2\0`.
+12. **Account pairing v2 max request bytes (§17.1)**: Raised `MAX_ENCODED_BYTES` from `1 MiB` to `2 MiB` for 64 workspaces × up to 16 KiB evidence.
+13. **Member-invitation offer v2 checkpoint fields (§18.1)**: Fixed 8-element `MemberOfferBodyV2` including `checkpointPosition` and `checkpointHash` (`0` / `genesisHash` when unpinned) for both `email` and `link` modes.
+14. **Machine-sharing policy frame v4 headroom (§18.2)**: Maximum complete frame size `269,487 B`, `policyVersion = 4`, domain `lody-e2ee/machine-sharing/v4\0`.
 
 ---
 

@@ -41,7 +41,7 @@ Translation: current
 ### 1.3 命名：“v1 基线”与记录版本字段
 
 - **“账本 v1 基线”**指生产环境首次开放创建加密工作区时锁定的首个生产向后兼容基线。由于尚无任何 v0/v1 账本进入生产，本次冻结前修订直接重新定义 v1 基线。
-- 创世记录正文中的记录版本字段为 `recordVersion = 2`（与“记录 v2”、`lody-e2ee/sig/v2\0` 及 `lody-e2ee/rec/v2\0` 一致），`suiteId = 1`。任何旧开发记录（`recordVersion = 1`）将直接因 `unknown-version` 被拒绝。*（待 owner 确认：§20 第 1 项。）*
+- 创世记录正文中的记录版本字段为 `recordVersion = 2`（与“记录 v2”、`lody-e2ee/sig/v2\0` 及 `lody-e2ee/rec/v2\0` 一致），`suiteId = 1`。任何旧开发记录（`recordVersion = 1`）将直接因 `unknown-version` 被拒绝。
 
 ---
 
@@ -152,7 +152,7 @@ KeyBundle = [
 2. `controlP384PublicKey`（`controlPublicKey[1952..2049]`）与 `signingPublicKey` 均须通过严格 P-384 公钥校验（§2.2）。
 3. **密钥隔离**：`controlP384PublicKey != signingPublicKey`（RFC 10073 禁止将复合签名分量密钥独立复用）。
 4. `encryptionPublicKey` 须通过规范 X-Wing 校验：字节 `0..1151` 中的全部 768 个 12 位 ML-KEM-768 系数均严格小于 `3329`，且字节 `1184..1215` 的 32 字节小端 X25519 坐标严格小于 $2^{255} - 19$ 且不属于五个规范低阶点（`00..00`、`0100..00`、`e0eb7a7c...800`、`5f9c95bc...157`、`ecff..ff7f`）。
-5. `transportPublicKey` 仅校验长度为 32 字节（账本验证不做 Ed25519 曲线点解压，以便从 E2EE 路径退役 `ed25519-strict`）。*（待 owner 确认：§20 第 2 项。）*
+5. `transportPublicKey` 仅校验长度为 32 字节（账本验证不做 Ed25519 曲线点解压，以便从 E2EE 路径退役 `ed25519-strict`）。
 
 ### 3.2 `deviceId`（`32 B`）
 
@@ -179,8 +179,6 @@ deviceId = SHA-256(
 | 设备 P-384 | `signingP384KeyDigest = SHA-256(signingPublicKey)` |
 | X-Wing 加密 | `encryptionKeyDigest = SHA-256(encryptionPublicKey)` |
 | Ed25519 传输 | `transportKeyDigest = SHA-256(transportPublicKey)` |
-
-*（待 owner 确认裸 SHA-256 与加域分量摘要之选：§20 第 3 项。）*
 
 **准入唯一性规则（创世、tag 1、tag 4）：**
 - `deviceId` 不得已存在于 `deviceHistory` 中。
@@ -223,7 +221,7 @@ GenesisBody = [
 ]
 ```
 
-- 创世签名者的 `deviceId` 由 `creatorKeyBundle` 派生（§3.2），`controlSignature` 以 `creatorKeyBundle[0]` 验签。*（待 owner 确认创世省略冗余 `deviceId`：§20 第 4 项。）*
+- 创世签名者的 `deviceId` 由 `creatorKeyBundle` 派生（§3.2），`controlSignature` 以 `creatorKeyBundle[0]` 验签。
 - 创世初始化 `capabilities = []`、`epoch = 0`、`rotationRequired = false`，创建者为唯一活跃 `owner` 且拥有一台活跃 `personal` 设备。
 - `genesis`（工作区锚点）= 位置 0 的 `recordHash`。
 
@@ -329,7 +327,7 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
     expiresAt,  // uint（Unix UTC 毫秒）| null
   ]
   ```
-- 验证器逐字段比对证据与 tag 1 记录中的 `genesis`、`requestId`、`userId`、`keyBundle`、`expiresAt` 及 `possessionDigest`。*（待 owner 确认字段顺序：§20 第 5 项。）*
+- 验证器逐字段比对证据与 tag 1 记录中的 `genesis`、`requestId`、`userId`、`keyBundle`、`expiresAt` 及 `possessionDigest`。
 
 ### 5.3 设备准入证据（用于 Tag 4）
 
@@ -354,7 +352,7 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
       machineId,          // bstr(1..256)，严格 UTF-8
     ]
     ```
-- 验证器逐字段比对证据与 tag 4 记录中的 `genesis`、签名者所属 `membershipId == targetMembershipId`、`kind`、`keyBundle`、`kind == 1` 时的 `machineId` 及 `possessionDigest`。*（待 owner 确认字段顺序：§20 第 5 项。）*
+- 验证器逐字段比对证据与 tag 4 记录中的 `genesis`、签名者所属 `membershipId == targetMembershipId`、`kind`、`keyBundle`、`kind == 1` 时的 `machineId` 及 `possessionDigest`。
 
 ---
 
@@ -497,7 +495,7 @@ SnapshotV7 = [
   ```text
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
-- 客户端先按下载预算检查 `totalBytes`（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算），逐块到达时校验 `chunkDigest[i]`，拼接后解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。*（待 owner 确认清单编码：§20 第 6 项。）*
+- 客户端先按下载预算检查 `totalBytes`（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算），逐块到达时校验 `chunkDigest[i]`，拼接后解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
 
 ---
 
@@ -525,7 +523,7 @@ RetainedStateV7 = [
 ### 8.2 完整性校验决定：沿用规范 `stateDigest`
 
 - **决定**：`exportVerifiedState(view)` 返回规范 `stateDigest`（§6）；当调用方传入 `stateDigest` 时，`restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` 从解码后的 `snapshotV7` 表重算同一规范 `stateDigest`，不一致则返回 `state-digest-mismatch`。
-- **理由**：检查点、安全码与本地保留状态恢复三处统一使用唯一 `stateDigest` 定义，避免引入第二套摘要约定；即使在 4,096 活跃设备上限处，启动时重算 Merkle 树开销也低于约 2 ms。本地元信息（`verificationSource`、`joinAnchor`、`hashes`、`epochPublications`）仍在解码时执行结构不变量检查（`hashes.at(-1) == head`、`hashesOffset + K - 1 == position`、`epochPublications` 哈希包含于 `hashes`）。*（待 owner 确认：§20 第 7 项。）*
+- **理由**：检查点、安全码与本地保留状态恢复三处统一使用唯一 `stateDigest` 定义，避免引入第二套摘要约定；即使在 4,096 活跃设备上限处，启动时重算 Merkle 树开销也低于约 2 ms。本地元信息（`verificationSource`、`joinAnchor`、`hashes`、`epochPublications`）仍在解码时执行结构不变量检查（`hashes.at(-1) == head`、`hashesOffset + K - 1 == position`、`epochPublications` 哈希包含于 `hashes`）。
 
 ---
 
@@ -540,15 +538,15 @@ RetainedStateV7 = [
 | `membershipId` | `tstr` | 32 位小写 hex | 用户成员实例 ID（`16 B`） |
 | `deviceId` | `tstr` | 64 位小写 hex | R 的 `deviceId`（`32 B`），导入时交叉校验 |
 | `signatureSeed` | `bstr` | 精确 `32 B` | R 的随机签名种子（§2.1） |
-| `signingPublic` | `bstr` | 精确 `32 B` | R 的 Ed25519 **传输**公钥（保留 v1 字段名） |
-| `signingPrivate` | `bstr` | 精确 `48 B` | 精确 48 字节 RFC 8410 PKCS#8 v1 Ed25519 私钥（`30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 \|\| transportSeed(32)`），现作 R 的**传输**密钥 |
+| `transportPublic` | `bstr` | 精确 `32 B` | R 的 Ed25519 **传输**公钥（由 v1 `signingPublic` 改名） |
+| `transportPrivate` | `bstr` | 精确 `48 B` | 精确 48 字节 RFC 8410 PKCS#8 v1 Ed25519 私钥（`30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 \|\| transportSeed(32)`），R 的**传输**密钥（由 v1 `signingPrivate` 改名） |
 | `encryptionPublic` | `bstr` | 精确 `1,216 B` | R 的 X-Wing 公钥 |
 | `encryptionPrivate` | `bstr` | 精确 `32 B` | R 的 X-Wing 种子 |
 | `credentialSecret` | `bstr` | 精确 `32 B` | 用于 `lody-e2ee/recovery-credential/v2\0` 的独立 32 字节秘密 |
 | `generation` | `uint` | `>= 0` | 恢复设备代数计数器 |
 | `trust` | `map` | `{ source: tstr(1..2048), genesisRecord: bstr(<= 8192), head: tstr(64 hex), length: uint(>= 1) }` | 已认证账本信任锚（`genesisRecord` 为 v2 创世记录） |
 
-**导入校验**：从 `signatureSeed` 派生 `controlPublicKey` 与 `signingPublicKey`；从 `signingPrivate` 派生 Ed25519 公钥并校验等于 `signingPublic`；从 `encryptionPrivate` 派生 X-Wing 公钥并校验等于 `encryptionPublic`；按 §3.2 重算 `deviceId` 并校验等于 `deviceId`。使用后擦除 `signatureSeed`、`signingPrivate`、`encryptionPrivate` 与 `credentialSecret`。*（待 owner 确认是否保留 `signingPublic`/`signingPrivate` 字段名及是否携带 `deviceId`：§20 第 8 项。）*
+**导入校验**：从 `signatureSeed` 派生 `controlPublicKey` 与 `signingPublicKey`；从 `transportPrivate` 派生 Ed25519 公钥并校验等于 `transportPublic`；从 `encryptionPrivate` 派生 X-Wing 公钥并校验等于 `encryptionPublic`；按 §3.2 重算 `deviceId` 并校验等于 `deviceId`。使用后擦除 `signatureSeed`、`transportPrivate`、`encryptionPrivate` 与 `credentialSecret`。
 
 ---
 
@@ -588,8 +586,6 @@ ClientCustodyAad = encodeDagCbor([
 | `installed-epoch-key` | 纪元密钥 | `32 B` 纪元密钥 |
 | `rotation-candidate` | 轮换 | 轮换候选材料 |
 
-*（待 owner 确认：§20 第 9 项。）*
-
 ### 10.2 Node 托管（桌面端与 CLI）
 
 - **设备正文（`112 B`，由 `80 B` 扩展）**：
@@ -608,7 +604,6 @@ ClientCustodyAad = encodeDagCbor([
     || encryptionPublicKey(1216)
     || kindByte(1)              // 0 = personal, 1 = machine
   ```
-*（待 owner 确认 `local-device/v2\0`：§20 第 9 项。）*
 
 ---
 
@@ -726,7 +721,7 @@ ExecutionIntentV2SigningBytes =
   || ledgerHead(32)              // ledgerPosition 处的已验证 recordHash
 ```
 
-由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。*（待 owner 确认 40 字节账本声明置于 `contentDigest` 之后：§20 第 10 项。）*
+由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。
 
 ### 14.2 持久化意图记录（`170 B` / 227 字符 Base64url）
 
@@ -755,9 +750,8 @@ ExecutionIntentRecordV2 (170 B) =
 | **设备凭据绑定** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)`（固定 `112 B`） | 替代 `v1` |
 | **机器 offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | 见 §16.1 |
 | **机器 bootstrap 记录** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | 替代 `lody-e2ee-machine-bootstrap-v1` |
-| **客户端写入记录 / 实验室凭据质询** | `lody-e2ee/client-writer-record/v2\0`*（若签名）* / `lody-e2ee/lab-credential-challenge/v2\0` | 绑定 `genesis(32)`、`deviceId(32)` 及记录特定 nonce/scope 的规范 CBOR 或 UTF-8 元组；`deviceSignature(96)` | 注：`browser-custody/writer.ts` 中的 `lody-e2ee/client-writer/v1` 仅是 Web Locks 锁名，并非签名对象 |
 
-*（待 owner 确认将原 JSON 内嵌标签 `lody-e2ee-machine-*-v1` 统一为 `lody-e2ee/machine-*/v2\0` 前缀：§20 第 11 项。）*
+*不签名项（不在上表中）*：`browser-custody/writer.ts` 中的 `lody-e2ee/client-writer/v1` 仅为 Web Locks 互斥锁名（不签名），`lody-e2ee/machine-summary/v2\0`（§16.1）仅为双端展示用的 SHA-256 确认指纹（不签名），与提案修订（`1cb0fe609`）一致。
 
 ---
 
@@ -981,24 +975,24 @@ PairingApprovalRowV2 = [
 
 ---
 
-## 20. 待 owner 确认的选择清单（A & B 部分）
+## 20. 已定格式决策（A & B 部分）
 
-对于提案或白皮书 0.21 未定死的细节，本规范按“最简单、与现有约定一致”的原则暂定如下：
+以下 14 项字节布局细节均已在 owner 授权下定稿（与 §2.1、§2.3、§2.4 中的三项向量澄清一致：185 字节 RFC 5915 P-384 PKCS#8、`ctx <= 255` 超长拒绝不截断、生产允许 hedged/随机 low-S 签名而测试向量固定确定性签名）：
 
-1. **创世 `recordVersion = 2` 还是 `1`（§1.3、§4.2）**：暂选 `recordVersion = 2`，与记录 v2、`sig/v2`、`rec/v2` 保持一致，并使旧开发记录以 `unknown-version` 明确失败；生产冻结基线仍称“账本 v1 基线”。
-2. **`KeyBundle` 中 `transportPublicKey` 的校验（§3.1）**：暂选仅校验精确 32 字节长度（不在账本验证中做 Ed25519 曲线点解压），以便按提案 §13 从 E2EE 路径退役 `ed25519-strict`。
-3. **分量公钥摘要计算方式（§3.3）**：暂选五个分量均采用裸 `SHA-256(componentBytes)`（与现有 `policy.ts` 中 `encryptionKeyDigest` 一致），不新增五个域字符串；`controlP384` 与 `signingP384` 共用同一个 P-384 唯一性集合。
-4. **创世 6 元组省略冗余 `deviceId`（§4.2）**：暂选 `[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`，因 `deviceId` 由 `creatorKeyBundle` 确定性派生。
-5. **持有证据字段顺序（§5.2、§5.3）**：`join-evidence/v1` 暂选 `[genesis, requestId, userId, keyBundle, expiresAt]`（与 tag 1 及旧 `join/v1` 一致）；`possess/v3` 暂选 `[genesis, targetMembershipId, kind, keyBundle]`（机器在下标 4 追加 `machineId`），使非机器与机器共用下标 0..3。
-6. **快照 v7 分块清单（§7.2）**：定义了 `SnapshotManifestV7` 及 `lody-e2ee/snapshot-chunk/v1\0` 逐块摘要，使客户端在下载前即可校验总大小并增量校验每个 ≤ 2 MiB 分块。
-7. **本地保留状态 v7 完整性校验（§8.2）**：暂选沿用规范 `stateDigest`（§6），不再维护另一套对保留外层字节的 SHA-256，使检查点、安全码与恢复共享同一摘要定义。
-8. **恢复包 `formatVersion: 2` 字段命名（§9）**：按 `recovery-vault.md` 保留 `signingPublic`（32 B）与 `signingPrivate`（48 B RFC 8410 PKCS#8）字段名存放 R 的传输密钥，新增 `signatureSeed`（32 B），并新增 `deviceId`（64 位 hex）供导入时显式交叉校验。
-9. **托管用途与 Node 托管 AAD（§10）**：建议将客户端托管 `signing-private-key` 改名为 `transport-private-key`（与新增 `signature-seed` 配套，因两个原生插件与向量均须改动，避免永久误导）；Node 托管本地设备 AAD 升至 `lody-e2ee/local-device/v2\0` 以区分 112 字节正文与 `deviceId` 绑定。
-10. **执行意图 v2 签名输入中账本声明的位置（§14.1）**：将 `ledgerPosition(u64be) || ledgerHead(32)` 追加在 `contentDigest(32)` 之后，保持 v1 前缀顺序不变。
-11. **机器 offer/summary/bootstrap 域字符串规范化（§15、§16.1）**：将原 `lody-e2ee-machine-{offer,summary,bootstrap}-v1` 统一为 `lody-e2ee/machine-{offer,summary,bootstrap}/v2\0`，与仓库其他域约定保持一致。
-12. **账号配对 v2 最大请求字节上限（§17.1）**：将 `MAX_ENCODED_BYTES` 由 `1 MiB` 升至 `2 MiB`，以留足 64 个工作区 × 单行 16 KiB 证据的空间。
-13. **成员邀请 offer v2 检查点字段（§18.1）**：`email` 与 `link` 模式共用 8 元素 `MemberOfferBodyV2`（包含 `checkpointPosition` 与 `checkpointHash`，首个检查点前或未固定时填 `0` 与 `genesisHash`）。
-14. **机器共享策略帧 v4 上限与版本（§18.2）**：整帧上限设为 `269,487 B`（`256 KiB` 策略 + `7,168 B` 密钥组/签名/CBOR 余量 + `175 B` 内容帧 v1 开销），并将 `policyVersion` 升至 `4`、域升至 `v4`。
+1. **创世 `recordVersion = 2`（§1.3、§4.2）**：固定为 `recordVersion = 2`，与记录 v2、`sig/v2`、`rec/v2` 一致，旧开发记录直接报 `unknown-version`；生产冻结基线仍称“账本 v1 基线”。
+2. **`KeyBundle` 中 `transportPublicKey` 校验（§3.1）**：仅校验精确 32 字节长度（不在账本验证中做 Ed25519 曲线点解压），以便从 E2EE 路径退役 `ed25519-strict`。
+3. **分量公钥摘要（§3.3）**：五个分量均采用裸 `SHA-256(componentBytes)`（与现有 `encryptionKeyDigest` 一致），`controlP384` 与 `signingP384` 共用同一个 P-384 唯一性集合。
+4. **创世 6 元组省略冗余 `deviceId`（§4.2）**：`[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`，`deviceId` 由 `creatorKeyBundle` 确定性派生。
+5. **持有证据字段顺序（§5.2、§5.3）**：`join-evidence/v1` 为 `[genesis, requestId, userId, keyBundle, expiresAt]`；`possess/v3` 为 `[genesis, targetMembershipId, kind, keyBundle]`（机器在下标 4 追加 `machineId`）。
+6. **快照 v7 分块清单（§7.2）**：采用 `SnapshotManifestV7` 及 `lody-e2ee/snapshot-chunk/v1\0` 逐块摘要。
+7. **本地保留状态 v7 完整性校验（§8.2）**：沿用规范 `stateDigest`（§6）。
+8. **恢复包 `formatVersion: 2` 字段名（§9）**：将原 `signingPublic`/`signingPrivate` 改名为 `transportPublic`（32 B）/`transportPrivate`（48 B RFC 8410 PKCS#8），与客户端托管 `transport-private-key` 保持一致，并保留 `signatureSeed`（32 B）与导入交叉校验用的 `deviceId`（64 位 hex）。
+9. **托管用途与 Node 托管 AAD（§10）**：客户端托管将 `signing-private-key` 改名为 `transport-private-key`（并新增 `signature-seed`）；Node 托管本地设备 AAD 升至 `lody-e2ee/local-device/v2\0`（112 字节正文与 `deviceId` 绑定）。
+10. **执行意图 v2 签名输入中账本声明的位置（§14.1）**：`ledgerPosition(u64be) || ledgerHead(32)` 追加在 `contentDigest(32)` 之后。
+11. **机器 offer/summary/bootstrap 域规范化（§15、§16.1）**：统一为 `lody-e2ee/machine-{offer,summary,bootstrap}/v2\0`。
+12. **账号配对 v2 最大请求字节上限（§17.1）**：`MAX_ENCODED_BYTES` 由 `1 MiB` 升至 `2 MiB`。
+13. **成员邀请 offer v2 检查点字段（§18.1）**：`email` 与 `link` 模式共用 8 元素 `MemberOfferBodyV2`（未固定时填 `0` 与 `genesisHash`）。
+14. **机器共享策略帧 v4 上限与版本（§18.2）**：整帧上限 `269,487 B`，`policyVersion = 4`，域 `lody-e2ee/machine-sharing/v4\0`。
 
 ---
 
