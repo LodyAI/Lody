@@ -1,4 +1,9 @@
 {
+  "harness.support.tab": "Support",
+  "harness.support.feedback": "Harness feedback",
+  "harness.support.description": "Let the agent report problems with its tools using harness_feedback. Changes apply to new sessions on this device, not sessions already open.",
+  "harness.support.unavailable": "This setting is unavailable on this device.",
+  "harness.support.failed": "Could not confirm the change. Check the setting and try again.",
   "harness.bootstrap.failed": "Could not complete setup action. Try again.",
   "lodyAgentConnections.addKey": "Add API key",
   "lodyAgentConnections.addProviderKey": "Add {{provider}} API key",

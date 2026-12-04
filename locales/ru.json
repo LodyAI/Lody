@@ -1,4 +1,9 @@
 {
+  "harness.support.tab": "Поддержка",
+  "harness.support.feedback": "Отзывы об инструментах",
+  "harness.support.description": "Разрешить агенту сообщать о проблемах с инструментами через harness_feedback. Изменение действует только для новых сеансов на этом устройстве.",
+  "harness.support.unavailable": "На этом устройстве настройка недоступна.",
+  "harness.support.failed": "Не удалось подтвердить изменение. Проверьте настройку и попробуйте снова.",
   "harness.bootstrap.failed": "Не удалось выполнить операцию настройки. Повторите попытку.",
   "lodyAgentConnections.addKey": "Добавить API-ключ",
   "lodyAgentConnections.addProviderKey": "Добавить API-ключ {{provider}}",

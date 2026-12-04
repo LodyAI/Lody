@@ -1,4 +1,9 @@
 {
+  "harness.support.tab": "サポート",
+  "harness.support.feedback": "ツールのフィードバック",
+  "harness.support.description": "エージェントが harness_feedback でツールの問題を報告できるようにします。変更はこの端末の新しいセッションにのみ適用されます。",
+  "harness.support.unavailable": "この端末ではこの設定を利用できません。",
+  "harness.support.failed": "変更を確認できませんでした。設定を確認して再試行してください。",
   "harness.bootstrap.failed": "設定操作を完了できませんでした。もう一度お試しください。",
   "lodyAgentConnections.addKey": "APIキーを追加",
   "lodyAgentConnections.addProviderKey": "{{provider}} のAPIキーを追加",
