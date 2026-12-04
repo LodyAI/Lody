@@ -9,6 +9,7 @@ import {
   type SnapshotTrust,
 } from './snapshot-codec';
 import { Chunk, Effect, HashMap, Result } from 'effect';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
   genesisHash,
   recordHash,
@@ -42,8 +43,8 @@ import {
   RECORD_SIGNATURE_CONTEXT,
   decodeRecord,
   fail,
+  decodeRecordBody,
   hashRecordBody,
-  hashRecordBytes,
   isCheckpointPosition,
 } from './records';
 
@@ -302,8 +303,9 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
       ).pipe(Effect.catch(() => Effect.void));
     }
     const end = start + batch.length;
+    const lastBody = end === count ? undefined : decodeRecordBody(batch[batch.length - 1]!);
     const point = {
-      head: end === count ? head : hashRecordBytes(batch[batch.length - 1]!),
+      head: lastBody ? hashRecordBody(lastBody) : head,
       length: (initial?.length ?? 0) + end,
     };
     view = yield* Effect.fromResult(
@@ -542,24 +544,29 @@ export function snapshotTrustFromView(
     return token;
   });
 }
-/** External full role/position confirmation or registered same-position view; never infer trust from disk. */
+/**
+ * External full role/position confirmation or registered same-position view; never infer trust from disk.
+ * `budget` is the receiver's download budget in bytes (larger snapshots fail `oversize`); there is
+ * no fixed total, since formats-v1 §7.2's 2 MiB limits each chunk, not the snapshot.
+ */
 export function verifyLedgerSnapshot(input: {
   readonly snapshot: Uint8Array;
   readonly trust: SnapshotTrust | VerifiedViewSnapshotTrust;
+  readonly budget?: number | undefined;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.gen(function* () {
     if (!input?.trust) return yield* fail('unauthorized');
     if (input.trust.source === 'verified-view') {
       const pin = snapshotPins.get(input.trust);
       if (!pin) return yield* fail('unauthorized');
-      const state = yield* verifiedSnapshotState(input.snapshot, pin.facts);
+      const state = yield* verifiedSnapshotState(input.snapshot, pin.facts, input.budget);
       const expected = yield* proposalOf(states.get(pin.view)!, pin.facts.endorser),
         actual = yield* proposalOf(state, pin.facts.endorser);
       if (!bytesEqual(expected.bodyBytes, actual.bodyBytes))
         return yield* fail('checkpoint-mismatch');
       return pin.view;
     }
-    return viewOf(yield* verifiedSnapshotState(input.snapshot, input.trust));
+    return viewOf(yield* verifiedSnapshotState(input.snapshot, input.trust, input.budget));
   });
 }
 /** Canonical snapshot body and signing bytes of a genuine view, for `signer` to endorse. */
@@ -660,7 +667,9 @@ export function hasVerifiedCheckpoint(
  * The Ed25519 transport key of the device a record names by deviceId, from
  * this view's current or historical devices. Envelopes and other device
  * objects still carry that key until they move to deviceIds; this maps a
- * record signer to it and grants nothing by itself.
+ * record signer to it and grants nothing by itself. A restored state keeps only
+ * the digest of a retired device's key, so this can fail for a retired device:
+ * when the key is already in hand, check it with {@link deviceHasTransportKey}.
  */
 export function deviceTransportKey(
   view: LedgerView,
@@ -672,6 +681,52 @@ export function deviceTransportKey(
   return record?.transportPublicKey
     ? Result.succeed(record.transportPublicKey)
     : fail('unauthorized');
+}
+
+/**
+ * Whether `key` is the Ed25519 transport key of the device a record names by
+ * deviceId, current or historical. Compares the component digest every state
+ * source retains (formats-v1 §3.3), so the answer is the same after a retained
+ * or snapshot restore that kept only the digest of a retired device's key.
+ * Grants nothing by itself.
+ */
+export function deviceHasTransportKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId,
+  key: SigningPublicKey
+): Result.Result<boolean, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return Result.succeed(
+    !!record && bytesEqual(sha256(key.toBytes()), record.digests.transport.toBytes())
+  );
+}
+/** Admission identity of a device a record names by deviceId, current or historical; grants nothing. */
+export function historicalDeviceIdentity(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<
+  {
+    readonly deviceId: import('../foundation/bytes').DeviceId;
+    readonly kind: import('./records').DeviceKind;
+    readonly actor: import('../foundation/bytes').UserId;
+    readonly memberInstance: import('../foundation/bytes').MembershipId;
+  },
+  LedgerError
+> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  if (!record) return fail('unauthorized');
+  return Result.succeed(
+    Object.freeze({
+      deviceId: record.deviceId,
+      kind: record.kind,
+      actor: stateGet(state.membershipUsers, keyId(record.membershipId.toBytes()))!,
+      memberInstance: record.membershipId,
+    })
+  );
 }
 
 /** The `stateDigest` a checkpoint appended after this view's head must carry (formats-v1 §4.7, §6). */

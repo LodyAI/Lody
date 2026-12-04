@@ -11,8 +11,7 @@ import {
   requireLedgerContinuation,
   type LedgerView,
 } from './ledger';
-import { historicalContentIdentity } from './ledger/snapshot';
-import { deviceTransportKey } from './ledger/replay';
+import { historicalDeviceIdentity } from './ledger/replay';
 import type { MachineSharingBinding } from './machine-sharing';
 
 /** Exact machine AdmitDevice original and its one-based verified ledger position. */
@@ -86,11 +85,7 @@ export function verifyMachineSharingGeneration(input: {
         body.operation.machineId !== input.machineId
       )
         return yield* fail('machine-generation-proof-unavailable');
-      const author = yield* map(
-        Result.flatMap(deviceTransportKey(input.ledger, body.signer), (key) =>
-          historicalContentIdentity(input.ledger, key)
-        )
-      );
+      const author = yield* map(historicalDeviceIdentity(input.ledger, body.signer));
       if (keyId(author.memberInstance.toBytes()) !== ownerMembershipId)
         return yield* fail('policy-generation-mismatch');
       const operation = body.operation;

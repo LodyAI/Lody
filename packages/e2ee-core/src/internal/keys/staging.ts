@@ -10,8 +10,12 @@ import {
   hashRecordBytes,
   type LedgerView,
 } from '../ledger';
-import { deviceTransportKey, internalViewState } from '../ledger/replay';
-import { authenticateEpochEnvelope, authenticateEpochEnvelopeSignature } from './envelope';
+import { deviceHasTransportKey, deviceTransportKey, internalViewState } from '../ledger/replay';
+import {
+  authenticateEpochEnvelope,
+  authenticateEpochEnvelopeSignature,
+  claimedEnvelopeSender,
+} from './envelope';
 import * as Bytes from '../foundation/bytes';
 
 /** Untrusted storage locator. A matching row is never publication authority. */
@@ -124,9 +128,14 @@ export function authenticateEpochStagedGroup(
       record.body.type !== 'ordinary'
     )
       return yield* Result.fail(fail('uncommitted'));
-    const sender = yield* Result.mapError(deviceTransportKey(view, record.body.signer), () =>
-      fail('invalid-group')
-    );
+    const signer = record.body.signer;
+    let sender = Result.getOrUndefined(deviceTransportKey(view, signer));
+    if (!sender) {
+      const claimed = claimedEnvelopeSender(group.envelopes[0]!.frame);
+      if (!claimed || !Result.getOrElse(deviceHasTransportKey(view, signer, claimed), () => false))
+        return yield* Result.fail(fail('invalid-group'));
+      sender = claimed;
+    }
     for (const row of group.envelopes) {
       const context = {
         genesis: view.genesis,

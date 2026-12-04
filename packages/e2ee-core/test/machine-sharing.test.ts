@@ -186,6 +186,7 @@ async function fixture() {
     authorize,
     command,
     current: () => view,
+    ledgerRecords: () => records,
   };
 }
 
@@ -704,6 +705,38 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       )
     ).toBe(true);
+  });
+
+  it('qualifies a machine generation identically before and after restart when the replacing device was later revoked', async () => {
+    const f = await fixture();
+    const replacement = f.ed(23, xwingPk(123));
+    const admission = await Effect.runPromise(
+      P.prepareDeviceAdmission({
+        genesis: f.current().genesis,
+        membershipId: f.current().inspectState().owner,
+        kind: 'machine',
+        machineId: 'fixture-machine',
+        signer: replacement.ledgerSigner,
+      })
+    );
+    await f.command({ ...admission.command, replaces: f.phone.deviceId }, f.second);
+    const replacedAt = f.current().length;
+    await f.command({ _tag: 'RevokeDevice', target: f.second.deviceId });
+    const admissionChain = [
+      { record: f.ledgerRecords()[1]!, length: 2 },
+      { record: f.ledgerRecords()[replacedAt - 1]!, length: replacedAt },
+    ];
+    const qualify = (ledger: P.LedgerView) =>
+      P.verifyMachineSharingGeneration({
+        ledger,
+        machineId: 'fixture-machine',
+        device: replacement.publicKey,
+        admissionChain,
+      });
+    const live = f.current();
+    const restarted = ok(P.restoreVerifiedState(ok(P.exportVerifiedState(live))));
+    expect(ok(qualify(live)).generation).toBe(f.binding.generation);
+    expect(ok(qualify(restarted)).generation).toBe(f.binding.generation);
   });
 
   it('refuses policies from a newer ledger on an older/forged view and never trusts detached state', async () => {

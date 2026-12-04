@@ -4,6 +4,7 @@ import {
   bytesEqual,
   decodeCbor,
   decodeRetainedCbor,
+  decodeSnapshotCbor,
   encodeCbor,
   encodeRetainedCbor,
   type CborValue,
@@ -13,6 +14,39 @@ import { deviceIdOf, deviceKeyBundle } from '../crypto/device-keys';
 import { p384PublicKeyValid } from '../crypto/p384';
 import { LedgerError, type LedgerErrorCode } from './errors';
 import { decodeMachineId } from './machine-id';
+import { decodeRecord, isEpochPublication } from './records';
+
+/**
+ * Epoch ranges skipped by tag 11 abandonment links: inclusive `[start, end]`,
+ * ascending and disjoint. Replay and every v7 decoder build it the same way, so
+ * a snapshot or retained state accepts exactly the back-links replay accepts.
+ */
+export type AbandonedEpochRanges = [number, number][];
+/** Adds link `baseEpoch -> epoch` (skipping `baseEpoch + 1 .. epoch - 1`); links arrive in ascending `epoch`. */
+export function addAbandonmentLink(ranges: AbandonedEpochRanges, baseEpoch: number, epoch: number) {
+  let start = baseEpoch + 1,
+    end = epoch - 1;
+  if (end < start) return;
+  while (ranges.length > 0 && ranges[ranges.length - 1]![1] >= start - 1) {
+    const last = ranges.pop()!;
+    start = Math.min(start, last[0]);
+    end = Math.max(end, last[1]);
+  }
+  ranges.push([start, end]);
+}
+/** Tag 11 rule: a later link must not choose a base epoch an earlier link abandoned. */
+export function epochAbandoned(ranges: AbandonedEpochRanges, epoch: number): boolean {
+  let left = 0,
+    right = ranges.length;
+  while (left < right) {
+    const middle = (left + right) >>> 1;
+    const [start, end] = ranges[middle]!;
+    if (epoch < start) right = middle;
+    else if (epoch > end) left = middle + 1;
+    else return true;
+  }
+  return false;
+}
 
 /**
  * Canonical authorization state (formats-v1 §6), snapshot v7 with its chunk
@@ -453,6 +487,12 @@ export interface DecodeSnapshotV7Options {
   readonly expectedStateDigest?: Uint8Array | undefined;
   /** Capability codes this client implements; defaults to {@link SUPPORTED_STATE_CAPABILITIES}. */
   readonly supportedCapabilities?: ReadonlySet<number> | undefined;
+  /**
+   * The receiver's download budget in bytes; larger input fails `oversize`.
+   * Without it, the bytes the caller already holds bound the decode: there is
+   * no fixed total (the 2 MiB of §7.2 limits each chunk, not the snapshot).
+   */
+  readonly budget?: number | undefined;
 }
 /** A decoded and fully verified snapshot. */
 export interface DecodedSnapshotV7 {
@@ -697,13 +737,20 @@ function decodeSnapshotValue(
     const linkTable = yield* rowsOf(fields[17], ABANDONMENT_ROW);
     const linkView = view(linkTable);
     const baseEpochs = new Map<number, number>();
+    const abandoned: AbandonedEpochRanges = [];
     let previousLink = 0;
     for (let at = 0; at < linkTable.length; at += ABANDONMENT_ROW) {
       const epoch = linkView.getUint32(at);
       const baseEpoch = linkView.getUint32(at + 4);
-      if (epoch <= previousLink || epoch >= epochCount || baseEpoch >= epoch - 1)
+      if (
+        epoch <= previousLink ||
+        epoch >= epochCount ||
+        baseEpoch >= epoch - 1 ||
+        epochAbandoned(abandoned, baseEpoch)
+      )
         return yield* fail('canonical');
       baseEpochs.set(epoch, baseEpoch);
+      addAbandonmentLink(abandoned, baseEpoch, epoch);
       previousLink = epoch;
     }
     const epochs: EpochEntry[] = [];
@@ -828,15 +875,15 @@ function decodeSnapshotValue(
  * digests/deviceId; `replay` for a reused component key (§3.3); and
  * `state-digest-mismatch` against `expectedStateDigest`. Without an expected
  * digest the result is only internally consistent, not authentic. Input size is
- * bounded by the retained-state CBOR budget (64 MiB); download budgets belong
- * to {@link decodeSnapshotManifestV7}.
+ * bounded only by the caller's `budget` (see {@link decodeSnapshotManifestV7}
+ * for the chunked download), never by a fixed total.
  */
 export function decodeSnapshotV7(
   bytes: Uint8Array,
   options: DecodeSnapshotV7Options = {}
 ): Res<DecodedSnapshotV7> {
   return guarded(() =>
-    Result.flatMap(liftCbor(decodeRetainedCbor(bytes)), (value) =>
+    Result.flatMap(liftCbor(decodeSnapshotCbor(bytes, options.budget)), (value) =>
       decodeSnapshotValue(value, { ...options, revalidateKeys: true })
     )
   );
@@ -1067,6 +1114,7 @@ function checkRetainedLocal(
       return yield* fail('checkpoint-mismatch');
     const known = new Set(hashes.map(keyId));
     const currentEpoch = tables.epochs.length - 1;
+    const epochEntries = new Map(tables.epochs.map((entry) => [entry.epoch, entry]));
     let previous = 0;
     for (const { epoch, record } of publications) {
       if (
@@ -1080,6 +1128,20 @@ function checkRetainedLocal(
         return yield* fail('canonical');
       if (!known.has(keyId(yield* recordHashOfRecordBytes(record))))
         return yield* fail('checkpoint-mismatch');
+      const decoded = decodeRecord(record);
+      const entry = epochEntries.get(epoch);
+      if (Result.isFailure(decoded) || !entry) return yield* fail('canonical');
+      const body = decoded.success.body;
+      if (
+        body.type !== 'ordinary' ||
+        !isEpochPublication(body.operation) ||
+        body.operation.epoch !== epoch ||
+        !bytesEqual(body.operation.commitment.toBytes(), entry.commitment) ||
+        (body.operation.type === 'abandonEpoch'
+          ? body.operation.baseEpoch !== entry.baseEpoch
+          : entry.baseEpoch !== undefined)
+      )
+        return yield* fail('canonical');
       previous = epoch;
     }
   });

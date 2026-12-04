@@ -37,8 +37,9 @@ import {
   decodeSnapshotCbor,
   encodeSnapshotCbor,
   MAX_CANDIDATE_ENVELOPES_BYTES,
-  MAX_SNAPSHOT_BYTES,
 } from '../src/internal/foundation/cbor';
+
+const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 import vector from './content-vector.json';
 
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
@@ -136,7 +137,7 @@ describe('bounded canonical CBOR', () => {
       encodeCbor(envelopes),
       encodeSnapshotCbor(envelopes),
       decodeCbor(bytes),
-      decodeSnapshotCbor(bytes),
+      decodeSnapshotCbor(bytes, MAX_SNAPSHOT_BYTES),
     ])
       expect(Result.isFailure(result) && result.failure.code).toBe('oversize');
     envelopes.push(entry);
@@ -161,7 +162,7 @@ describe('bounded canonical CBOR', () => {
     expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
     expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
     expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
-    const snapshotAttempt = decodeSnapshotCbor(xwingBytes);
+    const snapshotAttempt = decodeSnapshotCbor(xwingBytes, MAX_SNAPSHOT_BYTES);
     expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
 
     // Array header + bstr header + payload exactly fills the local candidate budget.

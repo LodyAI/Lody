@@ -289,6 +289,24 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
     ).toBe('canonical');
   });
 
+  it('rejects a later tag 11 back-link to an epoch an earlier link abandoned, as full replay does', () => {
+    expect(decoded().epochs.find((e) => e.epoch === 2)?.baseEpoch).toBe(0);
+    const withEpoch3 = (baseEpoch: number) => (t: AuthorizationTables) => ({
+      ...t,
+      epochs: [
+        ...t.epochs,
+        {
+          epoch: t.epochs.length,
+          commitment: new Uint8Array(32).fill(0xe3),
+          packet: new Uint8Array(72).fill(3),
+          baseEpoch,
+        },
+      ],
+    });
+    expect(code(decodeEdited(withEpoch3(0)))).toBe('ok');
+    expect(code(decodeEdited(withEpoch3(1)))).toBe('canonical');
+  });
+
   it('rejects two active devices with the same machineId', () => {
     const reactivate = (sameMachineId: boolean) =>
       decodeEdited((t) => {
@@ -589,6 +607,51 @@ describe('retained state v7 (formats-v1 §8)', () => {
         })
       )
     ).toBe('invalid-key');
+  });
+
+  it('restores tag 11 back-links and publication slots only as full replay established them', () => {
+    const loose = { ...expected, stateDigest: undefined };
+    const restore = (input: RetainedStateV7) =>
+      code(decodeRetainedStateV7(ok(encodeRetainedStateV7(input)), loose));
+    expect(restore(state())).toBe('ok');
+    const t = decoded();
+    const link = (baseEpoch: number) => ({
+      ...t,
+      epochs: [
+        ...t.epochs,
+        {
+          epoch: t.epochs.length,
+          commitment: new Uint8Array(32).fill(0xe3),
+          packet: new Uint8Array(72).fill(3),
+          baseEpoch,
+        },
+      ],
+    });
+    expect(restore({ ...state(), tables: link(0) })).toBe('ok');
+    expect(restore({ ...state(), tables: link(1) })).toBe('canonical');
+    const fields = ok(decodeRetainedCbor(ok(encodeRetainedStateV7(state())))) as CborValue[];
+    const slot = (epoch: number, record: Uint8Array) => {
+      const out = new Uint8Array(6 + record.length);
+      new DataView(out.buffer).setUint32(0, epoch);
+      new DataView(out.buffer).setUint16(4, record.length);
+      out.set(record, 6);
+      return out;
+    };
+    const r10 = unhex(vector.records[10]!),
+      r11 = unhex(vector.records[11]!),
+      r12 = unhex(vector.records[12]!);
+    for (const [epoch, record] of [
+      [1, r11],
+      [2, r10],
+      [1, r12],
+    ] as const) {
+      const copy = [...fields];
+      copy[6] = slot(epoch, record);
+      expect(code(decodeRetainedStateV7(ok(encodeRetainedCbor(copy)), loose))).toBe('canonical');
+      expect(
+        code(encodeRetainedStateV7({ ...state(), epochPublications: [{ epoch, record }] }))
+      ).toBe('canonical');
+    }
   });
 
   it('rejects mismatched expectations and malformed local fields', () => {
