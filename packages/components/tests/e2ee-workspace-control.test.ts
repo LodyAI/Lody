@@ -895,4 +895,16 @@ it('round-trips structured E2EE IPC errors and classifies desktop storage/custod
     kind: 'wasm-unavailable',
     code: 'e2ee_wasm_unavailable',
   });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'NodeE2eeCustodyError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
 });

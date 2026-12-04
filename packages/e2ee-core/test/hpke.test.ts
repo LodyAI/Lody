@@ -102,10 +102,10 @@ describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () =
     expect(Public.xwingHpkeWasmActive()).toBe(false);
     expect(
       sealXWingHpkeBase(bytes(k.pkR), bytes(k.ikmE), bytes(k.info), bytes(k.aad), bytes(k.pt))
-    ).toBeNull();
+    ).toBeUndefined();
     expect(
       openXWingHpkeBase(bytes(k.skR), sealed!.enc, bytes(k.info), bytes(k.aad), sealed!.ct)
-    ).toBeNull();
+    ).toBeUndefined();
   });
 
   it('matches independently encoded epoch AAD and Python X-Wing HPKE bytes in WASM, failing closed without WASM', async () => {

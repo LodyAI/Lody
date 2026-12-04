@@ -52,6 +52,36 @@ export function personalHostFailureCode(error: unknown): string | undefined {
   return 'code' in error && typeof error.code === 'string' ? error.code : undefined;
 }
 
+/** Whether a failure came from missing WebAssembly private-key cryptography. */
+export function isWasmUnavailableError(error: unknown): boolean {
+  if (error instanceof E2eeWebAssemblyUnavailableError) return true;
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { _tag?: unknown; code?: unknown; message?: unknown };
+    if (
+      (record._tag === 'PersonalHostError' ||
+        record._tag === 'ContentError' ||
+        record._tag === 'RecoveryVaultError' ||
+        record._tag === 'NodeE2eeCustodyError') &&
+      record.code === 'wasm-unavailable'
+    ) {
+      return true;
+    }
+    if (
+      typeof record.code === 'string' &&
+      /\b(?:e2ee_(?:recovery_)?)?wasm[-_]unavailable\b/.test(record.code)
+    ) {
+      return true;
+    }
+    if (
+      typeof record.message === 'string' &&
+      /\b(?:e2ee_(?:recovery_)?)?wasm[-_]unavailable\b/.test(record.message)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface E2eeControlFailure {
   kind: E2eeControlFailureKind;
   code: string;
@@ -115,20 +145,9 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
     if (reason === 'locked' || reason === 'indeterminate' || reason === 'unavailable')
       return { kind: `custody-${reason}`, code: reason };
   }
-  if (error instanceof E2eeWebAssemblyUnavailableError)
-    return { kind: 'wasm-unavailable', code: error.code };
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    '_tag' in error &&
-    error._tag === 'ContentError' &&
-    'code' in error &&
-    error.code === 'wasm-unavailable'
-  )
+  if (isWasmUnavailableError(error))
     return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   const portable = personalHostFailureCode(error);
-  if (portable === 'wasm-unavailable')
-    return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   if (portable === 'history-conflict') return { kind: 'progress-conflict', code: portable };
   if (portable === 'identity-lost' || portable === 'approval-required')
     return { kind: 'approval-required', code: portable };

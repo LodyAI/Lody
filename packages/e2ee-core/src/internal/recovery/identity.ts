@@ -3,12 +3,16 @@ import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
 import { nativeDeviceSigner, type DeviceSigner } from '../foundation/signing';
-import { attempt, random, vaultError } from './crypto';
+import { attempt, random, RecoveryVaultError, vaultError } from './crypto';
 import type { RecoveryPrivatePackage } from './vault';
 
 const native = <A>(work: () => Promise<A>) =>
   Effect.uninterruptible(
-    Effect.tryPromise({ try: work, catch: () => vaultError('authentication') })
+    Effect.tryPromise({
+      try: work,
+      catch: (cause) =>
+        cause instanceof RecoveryVaultError ? cause : vaultError('authentication'),
+    })
   );
 const b64 = (value: string) =>
   Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (v) => v.charCodeAt(0));
@@ -49,6 +53,7 @@ export const generateRecoveryPackage = Effect.fnUntraced(function* (
     let returned = false;
     try {
       const encryptionPublic = deriveXWingPublicKey(encryptionPrivate);
+      if (encryptionPublic === undefined) throw vaultError('wasm-unavailable');
       if (!encryptionPublic) throw vaultError('authentication');
       const result: RecoveryPrivatePackage = {
         ...binding,
@@ -89,8 +94,13 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
     if (typeof signingJwk.x !== 'string' || !same(b64(signingJwk.x), value.signingPublic))
       throw vaultError('authentication');
     const managed = createEncryptionHandle(value.encryptionPrivate);
-    if (Result.isFailure(managed) || !same(managed.success.enc.toBytes(), value.encryptionPublic)) {
-      if (Result.isSuccess(managed)) await managed.success.closeAsync();
+    if (Result.isFailure(managed)) {
+      throw vaultError(
+        managed.failure.code === 'wasm-unavailable' ? 'wasm-unavailable' : 'authentication'
+      );
+    }
+    if (!same(managed.success.enc.toBytes(), value.encryptionPublic)) {
+      await managed.success.closeAsync();
       throw vaultError('authentication');
     }
     try {

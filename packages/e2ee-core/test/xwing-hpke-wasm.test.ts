@@ -1,7 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { Effect, Result } from 'effect';
 import * as Protocol from '@lody/e2ee-core/protocol';
+import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import {
   XWING_HPKE_WASM_BASE64,
   XWING_HPKE_WASM_SHA256,
@@ -16,7 +21,6 @@ import {
   wasmXWingSeal,
   xwingHpkeWasmActive,
 } from '../src/internal/crypto/xwing-hpke-wasm';
-import { Result } from 'effect';
 import { encryptionPublicKey } from '../src/internal/foundation/bytes';
 import {
   deriveXWingPublicKey,
@@ -108,7 +112,7 @@ describe('WebAssembly X-Wing HPKE', () => {
     try {
       expect(xwingHpkeWasmActive()).toBe(false);
       expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(false);
-      expect(deriveXWingPublicKey(fromHex(k.skR))).toBeNull();
+      expect(deriveXWingPublicKey(fromHex(k.skR))).toBeUndefined();
       expect(
         sealXWingHpkeBase(
           fromHex(k.pkR),
@@ -117,7 +121,7 @@ describe('WebAssembly X-Wing HPKE', () => {
           fromHex(k.aad),
           fromHex(k.pt)
         )
-      ).toBeNull();
+      ).toBeUndefined();
       expect(
         openXWingHpkeBase(
           fromHex(k.skR),
@@ -126,7 +130,7 @@ describe('WebAssembly X-Wing HPKE', () => {
           fromHex(k.aad),
           fromHex(k.ct)
         )
-      ).toBeNull();
+      ).toBeUndefined();
 
       provideXWingHpkeWasmModule(compiled);
       expect(xwingHpkeWasmActive()).toBe(true);
@@ -150,6 +154,61 @@ describe('WebAssembly X-Wing HPKE', () => {
     } finally {
       (WebAssembly as { Module: unknown }).Module = Original;
       resetXWingHpkeWasmForTests();
+    }
+  });
+
+  it('distinguishes wasm-unavailable from invalid input in recovery identity and node custody', async () => {
+    const binding = {
+      genesis: '01'.repeat(32),
+      membershipId: '02'.repeat(16),
+      generation: 1,
+      trust: {
+        source: 'test',
+        genesisRecord: new Uint8Array([1, 2, 3]),
+        head: '03'.repeat(32),
+        length: 1,
+      },
+    };
+    const pkg = await Effect.runPromise(Protocol.generateRecoveryPackage(binding));
+    setXWingHpkeWasmEnabled(false);
+    try {
+      const genErr = await Effect.runPromise(
+        Effect.flip(Protocol.generateRecoveryPackage(binding))
+      );
+      expect(genErr).toMatchObject({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' });
+
+      const importErr = await Effect.runPromise(Effect.flip(Protocol.importRecoveryIdentity(pkg)));
+      expect(importErr).toMatchObject({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' });
+
+      const dir = mkdtempSync(join(tmpdir(), 'lody-wasm-custody-'));
+      try {
+        const custodyErr = await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const custody = yield* makeNodeE2eeCustody({
+                directory: dir,
+                wrapper: {
+                  protection: 'os-keystore',
+                  wrap: async (value) => new TextEncoder().encode(value),
+                  unwrap: async (value) => ({
+                    result: new TextDecoder().decode(value),
+                    shouldReEncrypt: false,
+                  }),
+                },
+              });
+              return yield* Effect.flip(custody.prepareDevice('personal'));
+            })
+          )
+        );
+        expect(custodyErr).toMatchObject({
+          _tag: 'NodeE2eeCustodyError',
+          code: 'wasm-unavailable',
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      Protocol.wipeRecoveryPackage(pkg);
     }
   });
 });
