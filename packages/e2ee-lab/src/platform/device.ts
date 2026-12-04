@@ -1,8 +1,12 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { createEncryptionHandle, deriveXWingPublicKey } from '@lody/e2ee-core/internal';
-import { verifySignature } from '@lody/e2ee-core/protocol';
+import {
+  createEncryptionHandle,
+  deriveXWingPublicKey,
+  openDeviceKeySigner,
+} from '@lody/e2ee-core/internal';
+import { verifySignature, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { type DeviceSigner } from '@lody/e2ee-core';
 import { nativeDeviceSigner } from '@lody/e2ee-core/services';
 import { labPossessionMessage } from './credentials';
@@ -22,8 +26,10 @@ const native = <A>(work: () => Promise<A>) =>
     })
   );
 
-// Synthetic fixture only: remembers the 32-byte X-Wing seed for exportDevice().
-const fixtureSeeds = new WeakMap<DemoDevice, Uint8Array>();
+const fixtureSeeds = new WeakMap<
+  DemoDevice,
+  { readonly encryption: Uint8Array; readonly signature: Uint8Array }
+>();
 
 /** Synthetic fixture only. Caller owns native handles; WebCrypto has no key close
  * or revocation API. Exportable fixture keys are not a platform custody contract. */
@@ -31,22 +37,41 @@ export interface DemoDevice extends DeviceSigner {
   readonly enc: Bytes.EncryptionPublicKey;
   readonly signing: CryptoKeyPair;
   readonly encryption: CryptoKeyPair;
+  /** Post-quantum ledger signer over the fixture's signature seed; records name `deviceId`. */
+  readonly ledgerSigner: DeviceKeySigner;
+  readonly deviceId: Bytes.DeviceId;
 }
-function device(
+async function device(
   signing: CryptoKeyPair,
   encryption: CryptoKeyPair,
   publicKey: Uint8Array,
   enc: Uint8Array,
-  encryptionSeed: Uint8Array
-): DemoDevice {
+  encryptionSeed: Uint8Array,
+  signatureSeed: Uint8Array
+): Promise<DemoDevice> {
   const signer = ok(nativeDeviceSigner(ok(Bytes.signingPublicKey(publicKey)), signing.privateKey));
+  const opened = await Effect.runPromise(
+    Effect.mapError(
+      openDeviceKeySigner({
+        signatureSeed,
+        encryptionPublicKey: enc,
+        transportPublicKey: publicKey,
+      }),
+      () => new LabDeviceError({ code: 'native-crypto' })
+    )
+  );
   const out = Object.freeze({
     ...signer,
     enc: ok(Bytes.encryptionPublicKey(enc)),
     signing: Object.freeze({ ...signing }),
     encryption: Object.freeze({ ...encryption }),
+    ledgerSigner: opened.signer,
+    deviceId: ok(Bytes.deviceId(opened.signer.deviceId)),
   });
-  fixtureSeeds.set(out, new Uint8Array(encryptionSeed));
+  fixtureSeeds.set(out, {
+    encryption: new Uint8Array(encryptionSeed),
+    signature: new Uint8Array(signatureSeed),
+  });
   return out;
 }
 /** Optional trusted native port is for instrumented synthetic fixtures only. */
@@ -56,23 +81,28 @@ export function generateDevice(subtle: SubtleCrypto = crypto.subtle) {
       'sign',
       'verify',
     ])) as CryptoKeyPair;
-    const encryptionSeed = new Uint8Array(32);
+    const encryptionSeed = new Uint8Array(32),
+      signatureSeed = new Uint8Array(32);
     crypto.getRandomValues(encryptionSeed);
+    crypto.getRandomValues(signatureSeed);
     const managed = createEncryptionHandle(encryptionSeed);
     if (Result.isFailure(managed)) {
       encryptionSeed.fill(0);
+      signatureSeed.fill(0);
       throw invalid();
     }
     try {
-      return device(
+      return await device(
         signing,
         managed.success.encryption,
         new Uint8Array(await subtle.exportKey('raw', signing.publicKey)),
         managed.success.enc.toBytes(),
-        encryptionSeed
+        encryptionSeed,
+        signatureSeed
       );
     } finally {
       encryptionSeed.fill(0);
+      signatureSeed.fill(0);
     }
   });
 }
@@ -110,16 +140,19 @@ function checkXWingPair(seed: Uint8Array, publicBytes: Uint8Array) {
   )
     throw invalid();
 }
-/** Preserve original four-field synthetic JSON, not a recovery-vault wire format.
+/** Synthetic five-field JSON, not a recovery-vault wire format.
  * Await native export before clearing scratch; strings/native handles cannot be zeroized. */
 export function exportDevice(value: DemoDevice) {
   return native(async () => {
-    let signing: Uint8Array | undefined, encryption: Uint8Array | undefined;
+    let signing: Uint8Array | undefined,
+      encryption: Uint8Array | undefined,
+      signature: Uint8Array | undefined;
     try {
       signing = new Uint8Array(await crypto.subtle.exportKey('pkcs8', value.signing.privateKey));
       const stored = fixtureSeeds.get(value);
       if (!stored) throw invalid();
-      encryption = new Uint8Array(stored);
+      encryption = new Uint8Array(stored.encryption);
+      signature = new Uint8Array(stored.signature);
       const publicKey = value.publicKey.toBytes(),
         enc = value.enc.toBytes();
       checkSigningPair(signing, publicKey);
@@ -129,28 +162,32 @@ export function exportDevice(value: DemoDevice) {
         enc: hex(enc),
         signing: hex(signing),
         encryption: hex(encryption),
+        signature: hex(signature),
       });
     } finally {
       signing?.fill(0);
       encryption?.fill(0);
+      signature?.fill(0);
     }
   });
 }
 export function importDevice(raw: string) {
   return native(async () => {
     let signing: Uint8Array<ArrayBuffer> | undefined,
-      encryption: Uint8Array<ArrayBuffer> | undefined;
+      encryption: Uint8Array<ArrayBuffer> | undefined,
+      signature: Uint8Array<ArrayBuffer> | undefined;
     try {
       if (typeof raw !== 'string' || raw.length > 8192) throw invalid();
       const value: unknown = JSON.parse(raw);
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
       const fields = value as Record<string, unknown>;
-      if (Object.keys(fields).sort().join(',') !== 'enc,encryption,publicKey,signing')
+      if (Object.keys(fields).sort().join(',') !== 'enc,encryption,publicKey,signature,signing')
         throw invalid();
       const publicKey = decode(fields.publicKey, 32),
         enc = decode(fields.enc, 1216);
       signing = decode(fields.signing);
       encryption = decode(fields.encryption, 32);
+      signature = decode(fields.signature, 32);
       checkSigningPair(signing, publicKey);
       checkXWingPair(encryption, enc);
       const signingPair = {
@@ -159,13 +196,21 @@ export function importDevice(raw: string) {
       };
       const managed = createEncryptionHandle(encryption);
       if (Result.isFailure(managed)) throw invalid();
-      return device(signingPair, managed.success.encryption, publicKey, enc, encryption);
+      return await device(
+        signingPair,
+        managed.success.encryption,
+        publicKey,
+        enc,
+        encryption,
+        signature
+      );
     } catch (error) {
       if (error instanceof LabDeviceError) throw error;
       throw invalid();
     } finally {
       signing?.fill(0);
       encryption?.fill(0);
+      signature?.fill(0);
     }
   });
 }

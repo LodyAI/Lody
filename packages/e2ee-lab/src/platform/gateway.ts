@@ -101,7 +101,7 @@ export function authorizeLabStream(input: {
           );
           if (
             decoded.body.type !== 'ordinary' ||
-            !decoded.body.signer.equals(device) ||
+            !decoded.body.signer.equals(active.deviceId) ||
             decoded.body.operation.type !== 'admitDevice' ||
             decoded.body.operation.kind !== 'personal'
           )

@@ -25,7 +25,8 @@ export class LabEpochStagingError extends Data.TaggedError('LabEpochStagingError
 export interface LabEpochStagingStore extends EpochStagingPort {
   /** Authenticated server boundary. Read/check/delete is one native transaction. */
   readonly deleteGroupFor: (
-    principal: Bytes.SigningPublicKey,
+    /** The caller's deviceId, taken from the host's verified ledger state. */
+    principal: Bytes.DeviceId,
     key: EpochStagedGroupKey,
     occupied: { readonly epoch: number; readonly commitment: string }
   ) => Effect.Effect<void, LabEpochStagingError>;
@@ -103,7 +104,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
   const remove = (
     key: EpochStagedGroupKey,
     occupied: { readonly epoch: number; readonly commitment: string },
-    principal?: Bytes.SigningPublicKey
+    principal?: Bytes.DeviceId
   ) =>
     sql(() =>
       db
@@ -161,11 +162,11 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
       return yield* remove(key, occupied);
     }),
     deleteGroupFor: Effect.fnUntraced(function* (
-      principal: Bytes.SigningPublicKey,
+      principal: Bytes.DeviceId,
       source: EpochStagedGroupKey,
       occupied: { readonly epoch: number; readonly commitment: string }
     ) {
-      const caller = yield* Effect.fromResult(Bytes.signingPublicKey(principal.toBytes())).pipe(
+      const caller = yield* Effect.fromResult(Bytes.deviceId(principal.toBytes())).pipe(
         Effect.mapError(() => fail('invalid-input'))
       );
       const key = yield* Effect.fromResult(ownEpochStagedGroupKey(source)).pipe(

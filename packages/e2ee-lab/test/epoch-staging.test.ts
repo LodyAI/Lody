@@ -43,9 +43,8 @@ const fixture = async () => {
       const genesis = yield* signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(37))),
         membershipId,
-        encryptionPublicKey: owner.enc,
         initialKey: secret,
-        signer: owner,
+        signer: owner.ledgerSigner,
       });
       const initial = ok(
         verifyLedger({
@@ -57,13 +56,12 @@ const fixture = async () => {
       const admission = yield* prepareDeviceAdmission({
         genesis: genesis.genesis,
         membershipId,
-        encryptionPublicKey: recipient.enc,
         kind: 'personal',
-        signer: recipient,
+        signer: recipient.ledgerSigner,
       });
       const record = yield* signLedgerRecord(
-        ok(prepareLedgerCommand(initial, owner.publicKey, admission)),
-        owner
+        ok(prepareLedgerCommand(initial, owner.deviceId, admission.command)),
+        owner.ledgerSigner
       );
       const before = ok(
         extendLedger(initial, [record], { head: hashRecordBytes(record), length: 2 })
@@ -102,13 +100,13 @@ const fixture = async () => {
               ok(
                 encodeCbor([
                   before.head.toBytes(),
-                  f.owner.publicKey.toBytes(),
+                  f.ownerDevice.deviceId.toBytes(),
                   [7, epoch, commitment.toBytes(), packet],
                 ])
               )
             )
           ),
-          f.owner.signer
+          f.ownerDevice.ledgerSigner
         );
         const view = ok(
           extendLedger(before, [record], {

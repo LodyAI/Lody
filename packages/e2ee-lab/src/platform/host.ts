@@ -1,6 +1,7 @@
 import { LabContentGatewayError, type makeLabContentGateway } from './content-gateway';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Data, Effect, Result, Schema, Semaphore } from 'effect';
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { Bytes } from '@lody/e2ee-core';
 import type { makeLabCredentials } from './credentials';
 import { LabControlGatewayError, type makeLabControlGateway } from './control-gateway';
@@ -422,6 +423,7 @@ export function makeLabHttpHost(input: {
         const gateway = control(genesis);
         if (!gateway) return yield* reject(404);
         const appended = yield* body(request, 8 + 8192 + 16384);
+        if (Result.isFailure(parseLedgerAppend(appended))) return yield* reject(400);
         return yield* write(
           genesis,
           gateway.append({

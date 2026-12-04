@@ -26,6 +26,8 @@ export { setXWingHpkeWasmEnabled, resetXWingHpkeWasmForTests } from './crypto/xw
 export { createEncryptionHandle } from './foundation/encryption-handle';
 /** Internal/Lab only: derive a 1216-byte X-Wing public key from a 32-byte seed. */
 export { deriveXWingPublicKey } from './crypto/xwing';
+/** Internal/Lab only: an unscoped post-quantum signer with an explicit `close`, for synthetic fixtures. */
+export { openDeviceKeySigner } from './crypto/device-signer';
 export {
   openSqliteStore,
   openSqliteConnection,
