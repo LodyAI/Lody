@@ -8,6 +8,7 @@ import {
   isNativeWorkspaceMetaEnabled,
   nativeRepoDataDir,
   readLegacyBacklogProgress,
+  resetLegacyBacklogProgress,
   settleLegacyBacklogItem,
   nativeRemoteReady,
   pullNativeRooms
@@ -37,6 +38,7 @@ import {
   NativeDocListFieldsSchema,
   NativeDocObservePathsSchema,
   NativeDocPatchSchema,
+  NativeLegacyBacklogBeginSchema,
   NativeLegacyBacklogSchema,
   NativeLegacyBacklogSettleSchema,
   NativeSessionVersionSchema,
@@ -487,7 +489,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   /** Claims the replica's backlog replay: its settled items, or null if another window holds it. */
   @IpcMethod()
   async beginLegacyBacklog(input: unknown) {
-    const { workspaceId, source } = NativeLegacyBacklogSchema.parse(input)
+    const { workspaceId, source, restart } = NativeLegacyBacklogBeginSchema.parse(input)
     await admit(workspaceId)
     const sender = getIpcContext().event.sender
     const key = claimKey(workspaceId, source)
@@ -495,6 +497,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     if (holder && holder !== sender && !holder.isDestroyed()) return null
     backlogClaims.set(key, sender)
     const { client } = await connect()
+    if (restart) await resetLegacyBacklogProgress(client, workspaceId, source)
     return [...(await readLegacyBacklogProgress(client, workspaceId, source))]
   }
 
