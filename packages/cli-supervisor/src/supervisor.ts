@@ -74,6 +74,7 @@ export class CliSupervisor {
   private readonly terminationGraceMs: number;
   private readonly forceKillWaitMs: number;
   private readonly fetchRuntimeState: SupervisorOptions['fetchRuntimeState'];
+  private readonly isWorkerAlive?: SupervisorOptions['isWorkerAlive'];
   private readonly probeIntervalMs: number;
   private readonly probeTimeoutMs: number;
   private readonly probeFailureThreshold: number;
@@ -129,6 +130,7 @@ export class CliSupervisor {
     this.terminationGraceMs = options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS;
     this.forceKillWaitMs = options.forceKillWaitMs ?? DEFAULT_FORCE_KILL_WAIT_MS;
     this.fetchRuntimeState = options.fetchRuntimeState;
+    this.isWorkerAlive = options.isWorkerAlive;
     this.probeIntervalMs = options.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.probeFailureThreshold = options.probeFailureThreshold ?? DEFAULT_PROBE_FAILURE_THRESHOLD;
@@ -279,6 +281,16 @@ export class CliSupervisor {
     if (!this.isCurrent(generation) || this.activeRun || this.externalRuntimeState) return;
     if (this.fatalReason) return;
 
+    if (this.unreleasedRun) {
+      try {
+        await this.terminateActiveRun('Previous CLI process tree did not finish exiting', 0);
+      } catch (error) {
+        this.markFatal(this.formatError(error));
+        return;
+      }
+      if (!this.isCurrent(generation)) return;
+    }
+
     if (this.ownership && !this.ownershipHeld) {
       const ownershipAbortController = new AbortController();
       this.prepareAbortController = ownershipAbortController;
@@ -358,6 +370,13 @@ export class CliSupervisor {
       this.observeExternalRuntime(existingRuntime);
       return;
     }
+
+    if (this.isWorkerAlive && (await this.isWorkerAlive({ timeoutMs: this.probeTimeoutMs }))) {
+      if (!this.isCurrent(generation)) return;
+      this.scheduleRetry(generation, 'Waiting for existing CLI worker to finish exiting', false);
+      return;
+    }
+    if (!this.isCurrent(generation)) return;
 
     const abortController = new AbortController();
     this.prepareAbortController = abortController;
@@ -663,9 +682,7 @@ export class CliSupervisor {
       try {
         await requestShutdown();
         return true;
-      } catch {
-        // Fall through to the OS signal fallback.
-      }
+      } catch {}
     }
     return await this.signalTerminate(run);
   }

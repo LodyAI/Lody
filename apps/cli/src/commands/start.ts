@@ -74,6 +74,10 @@ import {
   acquireLocalCliHostLease,
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  acquireLocalCliWorkerLease,
+  type LocalCliWorkerLease,
+} from '@lody/shared/node/local-cli-worker-lease';
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
@@ -173,19 +177,6 @@ export const startCommand = new Command('start')
     const supervisorIdentity =
       identityResolution.status === 'supervised' ? identityResolution.identity : null;
     if (managedCandidate) pauseMachineTurnsIfIdle();
-    if (supervisorIdentity?.launchMode === 'daemon' && getCliPlatformKind() === 'cloud') {
-      const { applyPendingMachineIdentityRestore, machineIdentityRestoreStartupExitCode } =
-        await import('@/lib/machine-identity-restore');
-      try {
-        await applyPendingMachineIdentityRestore({ readOnly: managedCandidate });
-      } catch (error) {
-        logger.error(
-          'Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials.',
-          error
-        );
-        process.exit(machineIdentityRestoreStartupExitCode(error));
-      }
-    }
     const machineLifecycleCapability = resolveMachineLifecycleCapability(
       supervisorIdentity?.launchMode,
       { managed: managedDaemonProtocol, encrypted: !!options.pairedWorkspace }
@@ -220,6 +211,14 @@ export const startCommand = new Command('start')
       return;
     }
 
+    let platformKind: ReturnType<typeof getCliPlatformKind>;
+    try {
+      platformKind = getCliPlatformKind();
+    } catch (error) {
+      logger.error(formatErrorMessage(error));
+      process.exit(1);
+    }
+
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
       const leaseResult = await acquireLocalCliHostLease({
@@ -236,13 +235,32 @@ export const startCommand = new Command('start')
       foregroundHostLease = leaseResult.lease;
     }
 
-    let platformKind: ReturnType<typeof getCliPlatformKind>;
-    try {
-      platformKind = getCliPlatformKind();
-    } catch (error) {
-      logger.error(formatErrorMessage(error));
-      process.exit(1);
+    // Acquire the Worker exclusivity socket before touching any data-dir files so
+    // an orphaned draining Worker whose Host lease was lost stays mutually excluded.
+    const workerLeaseResult = await acquireLocalCliWorkerLease({ platform: platformKind });
+    if (workerLeaseResult.status === 'occupied') {
+      logger.error(
+        'Cannot start: another Lody worker is still running or draining for this data directory.'
+      );
+      await foregroundHostLease?.close();
+      process.exit(EXIT_CODE_ALREADY_RUNNING);
     }
+    const workerLease: LocalCliWorkerLease | null = workerLeaseResult.lease;
+
+    if (supervisorIdentity?.launchMode === 'daemon' && platformKind === 'cloud') {
+      const { applyPendingMachineIdentityRestore, machineIdentityRestoreStartupExitCode } =
+        await import('@/lib/machine-identity-restore');
+      try {
+        await applyPendingMachineIdentityRestore({ readOnly: managedCandidate });
+      } catch (error) {
+        logger.error(
+          'Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials.',
+          error
+        );
+        process.exit(machineIdentityRestoreStartupExitCode(error));
+      }
+    }
+
     if (platformKind === 'local') {
       // Zero-cloud-I/O invariant (specs/platform-providers.md): blank the
       // cloud endpoints before anything reads them.
@@ -543,6 +561,7 @@ export const startCommand = new Command('start')
         startupTimeSync,
         recoverRejectedCredential,
         foregroundHostLease,
+        workerLease,
         supervisorIdentity,
         machineLifecycleCapability,
         unregisterStartupSupervisorControl,
@@ -564,6 +583,7 @@ export const startCommand = new Command('start')
         logger,
       });
       await flushTelemetry();
+      await workerLease?.close();
       process.exit(1);
     }
   });
@@ -584,14 +604,12 @@ async function startAgentService(
   startupTimeSync: ReturnType<typeof syncCliServerTime> | undefined,
   recoverRejectedCredential: () => Promise<RejectedCredentialRecovery>,
   foregroundHostLease: LocalCliHostLease | null,
+  workerLease: LocalCliWorkerLease | null,
   supervisorIdentity: LocalSupervisorIdentity | null,
   machineLifecycleCapability: ReturnType<typeof resolveMachineLifecycleCapability>,
   unregisterStartupSupervisorControl: () => void,
   platformKind: PlatformKind
 ): Promise<void> {
-  // The startup listener protects authentication/bootstrap. From this point to
-  // the graceful controller registration below there is no async yield.
-  unregisterStartupSupervisorControl();
   logger.info(`Starting agent service...`);
 
   // `app/active` distinct_id is the machine_id (non-PII) for cross-client DAU.
@@ -715,6 +733,11 @@ async function startAgentService(
     foregroundHostLease = null;
     await lease?.close();
   };
+  const closeWorkerLease = async () => {
+    const lease = workerLease;
+    workerLease = null;
+    await lease?.close();
+  };
   const stopDaemonAndApplication = async () => {
     if (treeObservationTimer) clearInterval(treeObservationTimer);
     await fleet.prepareForShutdown();
@@ -749,6 +772,7 @@ async function startAgentService(
     wasmHeapMonitor.stop();
     await stopDaemonAndApplication();
     await closeForegroundHostLease();
+    await closeWorkerLease();
   });
   const shutdownSignals: NodeJS.Signals[] =
     process.platform === 'win32'
@@ -769,11 +793,17 @@ async function startAgentService(
       await closeForegroundHostLease();
     },
     flushTelemetry: async () => {
-      captureAgentServiceEvent('agent_service_shutdown', {
-        uptime_ms: Date.now() - serviceStartMs,
-        auth_method: authMethod,
-      });
-      await flushTelemetry();
+      try {
+        captureAgentServiceEvent('agent_service_shutdown', {
+          uptime_ms: Date.now() - serviceStartMs,
+          auth_method: authMethod,
+        });
+        await flushTelemetry();
+      } finally {
+        // Hold the Worker lease until all cleanup and telemetry have drained,
+        // right before process exit.
+        await closeWorkerLease();
+      }
     },
     exit: (code) => process.exit(code),
   });
@@ -801,6 +831,9 @@ async function startAgentService(
       logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
     });
   });
+  // Hand off synchronously from the startup IPC listener to the graceful
+  // controller with zero async yield so supervisor shutdown messages are never dropped.
+  unregisterStartupSupervisorControl();
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,
     logger,
@@ -968,6 +1001,7 @@ async function startAgentService(
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;
+    unregisterStartupSupervisorControl();
     unregisterSupervisorControl();
     runtimeStateReporter.upsertIssue({
       code: 'agent_service_failed',
@@ -989,6 +1023,7 @@ async function startAgentService(
       failure = new AggregateError([error, cleanupError], 'Startup and resource cleanup failed');
     }
     await closeForegroundHostLease();
+    await closeWorkerLease();
     await reportError('start:agent', failure, {
       message: 'Agent service failed to start',
       logger,
