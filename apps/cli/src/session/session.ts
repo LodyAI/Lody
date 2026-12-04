@@ -690,11 +690,27 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
-        agentProcessHandle = await this.sandbox.spawn(executable.command, executable.args, {
-          cwd: this.getWorkdir(),
-          env: resolveElectronRunAsNodeEnv(executable.command, startupEnv),
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const spawn = () =>
+          this.sandbox.spawn(executable.command, executable.args, {
+            cwd: this.getWorkdir(),
+            env: resolveElectronRunAsNodeEnv(
+              executable.command,
+              callbacks.withManagedProvider
+                ? {
+                    ...callbacks.env,
+                    ...Object.fromEntries(
+                      Object.entries(startupEnv).filter(([key]) =>
+                        ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
+                      )
+                    ),
+                  }
+                : startupEnv
+            ),
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        agentProcessHandle = await (callbacks.withManagedProvider
+          ? callbacks.withManagedProvider(spawn)
+          : spawn());
         agentProcessHandle.onExit(() => {
           void releaseResources().catch(() => {});
         });
@@ -762,7 +778,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       let stderrTail = '';
       agentProcess.stderr?.setEncoding('utf8');
       agentProcess.stderr?.on('data', (chunk: string) => {
-        if (chunk) {
+        if (chunk && !callbacks.withManagedProvider) {
           stderrTail = appendStderrTail(stderrTail, chunk);
           lastStderrTail = stderrTail;
           const preview = truncateLogText(chunk, {

@@ -44,10 +44,10 @@ Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不
 
 ## Agent chat 发给正在工作的会话
 
-编排 Agent 会向仍在工作的会话补充纠正或新信息。只要目标的 agent 接受 steer，无论在本机还是另一台
-Machine 上运行，`lody_session_chat` 和
-`lody_session_chat`（单条或批量模式）就把输入 steer 进当前 turn，不受用户排队或引导偏好
-影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
+编排 Agent 会向仍在工作的会话补充后续工作或纠正信息。`lody_session_chat`（单条或批量模式）默认使用
+`deliveryMode: "queue"`，安全排在活跃 turn 之后而不打断当前工作。显式传入 `deliveryMode: "steer"`
+时，只要目标 agent 接受 steer，无论在本机还是另一台 Machine 上运行，都会将输入 steer 进当前 turn，
+不受用户排队或引导偏好影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
 下一个普通 turn。被 steer 的输入有自己的回复，作为它自己的 Operation 结果。
 
 steer 是交接正在进行的工作，而不是让它失败。被委派的输入，其运行中的 turn 交接给
@@ -87,7 +87,8 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
   turn 开始时间、最近输出时间、当前动作和排队输入。这些数据不发布到 presence 通道。
   Machine 无法回答时，状态保留现有的 `idle`/`busy`，活动为 `unknown`。
 - **发送者来源。** Agent 发出的输入在交给目标 agent 时带一段 Lody 说明，写明来源
-  会话并声明它不是人类输入。人类输入不变。说明在执行时由记录的作者生成，不写入历史。
+  会话并声明它不是人类输入；当发起方与目标会话不在同一台 Machine 上时，头部同时说明
+  目标机器上的本地 `file://` 路径对发起方不可达。人类输入不变。说明在执行时由记录的作者生成，不写入历史。
 - **引用原话。** Agent 转述人类指令时可以引用原消息，Lody 附上从历史核对过的原文及
   其记录的作者。无法解析的引用标为未验证转述照常投递，而不是被拒绝。没有委托 token。
 - **失败原因。** 失败的目标保留顶层错误码，并附加带类型的原因：额度耗尽及来自既有
@@ -96,11 +97,18 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
 - **结果时间。** 完成结果带上输入的发送时间，以及期间目标又收到了几条输入。Lody 不
   把结果标为已作废；是否过时由协调 Agent 判断。
 - **历史读取。** `lody_session_history` 接受 `direction`（默认 `backward` 从新到旧分页，
-  或 `forward` 从最早开始）、`role`、`since` 和 `maxChars`。游标保存绝对位置，后来的
+  或 `forward` 从最早开始）、`role`、`since`、`maxChars`、`maxTokens`（默认 8,000、上限 32,000）
+  和 `format`（`json` 或 `compact`）。当 Turn 记录了结束时间时，历史条目同时提供 `timestamp` 与
+  `completedAt`。分页模式会对 `system` 的 `operation_completion` 做摘要而不是内联原始 JSON。游标保存绝对位置，后来的
   输入不会让分页错位。超过 `maxChars` 的文本被截断并带上 `truncated` 与原始长度，
   而不是被丢弃。`turnId` 从字符 `offset` 起读取单条记录，而不是读取一页。被截断的
   Operation 输出预览会写明省略的范围，以及读回该范围的 `turnId`/`offset` 读取方式，
   因此结果的任何部分都不会无法读取。
+- **回合中可见性与已读去重。** 当发起方会话存在未认领的已完成 Operation 时，`lody_session_status_many`
+  在对应目标项上附带 `unreadCompletedOperations`，且非错误的 Session MCP 工具回复会附加一条紧凑的
+  `[Lody Inbox]` 文本块。通过 `lody_operation`（`action: "get"`）读取已终态 Operation，或通过
+  `lody_session_history` 完整读取某条未认领 Operation 全部成功项的助手回复后，该未认领 Inbox 行会自动标为已消费，
+  避免回合结束时再触发重复唤醒，同时保留 Operation 快照供随时查询。自动投递批次预览采用结构化头部加未转义正文排版。
 - **短会话 ID。** 工作区内唯一的会话 ID 前缀解析为该会话。有歧义的前缀以
   `SESSION_ID_AMBIGUOUS` 失败，并列出最多八个带 ID 和标题的候选。
 - **排队输入。** 请求方可以列出、撤回或替换自己尚未开始的排队输入。已开始的输入

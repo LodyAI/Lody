@@ -28,6 +28,12 @@ import {
   type ScheduleDocument,
 } from './schedule-types';
 
+export class ScheduleChangedError extends Error {
+  constructor() {
+    super('Schedule changed since removal was requested');
+  }
+}
+
 export type ScheduleDraft = Pick<
   ScheduleDefinition,
   | 'title'
@@ -161,7 +167,11 @@ export class ScheduleRepository {
     return await this.options.signDeclaration(document, manualRunKey);
   }
 
-  private async write(document: ScheduleDocument, pause = false): Promise<void> {
+  private async write(
+    document: ScheduleDocument,
+    pause = false,
+    assertCurrent?: () => void
+  ): Promise<void> {
     if (pause && document.definition.enabled)
       throw new Error('Schedule pause must disable execution');
     const row = buildScheduleRegistryRow(document);
@@ -173,6 +183,7 @@ export class ScheduleRepository {
       ignoreUnknownProperties: true,
     });
     try {
+      assertCurrent?.();
       mirror.setState({
         ...document,
         message: { payload: document.message },
@@ -205,6 +216,7 @@ export class ScheduleRepository {
       ) {
         throw new Error('Schedule was deleted');
       }
+      assertCurrent?.();
       registry.flock.set(scheduleRegistryKeys.schedule(row.scheduleId), row as never);
       await this.repo.flush();
     } finally {
@@ -229,7 +241,13 @@ export class ScheduleRepository {
     activationId: string;
     activityId: string;
     create?: boolean;
+    /** Creation only; omitted preserves the ordinary enabled-by-default contract. */
+    initialEnabled?: boolean;
+    assertCurrent?: () => void;
   }): Promise<ScheduleDocument> {
+    args.assertCurrent?.();
+    if (args.initialEnabled !== undefined && !args.create)
+      throw new Error('initialEnabled is only valid when creating a Schedule');
     const previous = args.create
       ? await this.read(args.scheduleId)
       : await this.owned(args.scheduleId, args.actorId);
@@ -283,11 +301,13 @@ export class ScheduleRepository {
         prior.actorId !== args.actorId ||
         previous!.definition.ownerId !== args.actorId ||
         prior.kind !== (args.create ? 'created' : 'edited') ||
+        (args.initialEnabled !== undefined &&
+          previous!.definition.enabled !== args.initialEnabled) ||
         canonicalScheduleJson(draft) !== canonicalScheduleJson(incoming)
       )
         throw new Error('Idempotency key conflict');
       // Explicit replay completes a doc-first write; discovery never publishes it.
-      await this.write(previous!);
+      await this.write(previous!, false, args.assertCurrent);
       return previous!;
     }
     if (args.create && previous) throw new Error('Schedule id already exists');
@@ -297,7 +317,7 @@ export class ScheduleRepository {
       ...(message ? { messageVersion: 1 } : {}),
       scheduleId: args.scheduleId,
       ownerId: args.actorId,
-      enabled: previous?.definition.enabled ?? true,
+      enabled: previous?.definition.enabled ?? args.initialEnabled ?? true,
       activationId: args.activationId,
       // The one-time slot is also its deterministic activation floor. Devices
       // creating the same reservation must not fingerprint their local clocks.
@@ -319,7 +339,7 @@ export class ScheduleRepository {
       ...(message ? { message } : {}),
       timeline: [...(previous?.timeline ?? []), activity],
     };
-    await this.write(document);
+    await this.write(document, false, args.assertCurrent);
     return document;
   }
 
@@ -428,7 +448,15 @@ export class ScheduleRepository {
     return purged;
   }
 
-  async delete(scheduleId: string, actorId: string, now: number): Promise<void> {
+  async delete(
+    scheduleId: string,
+    actorId: string,
+    now: number,
+    options?: {
+      expected?: Pick<ScheduleDocument, 'definition' | 'prompt'>;
+      assertCurrent?: () => void;
+    }
+  ): Promise<void> {
     const registry = await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
     const tombstone = ScheduleTombstoneSchema.safeParse(
       registry.flock.get(scheduleRegistryKeys.tombstone(scheduleId))
@@ -439,6 +467,27 @@ export class ScheduleRepository {
       return;
     }
     await this.owned(scheduleId, actorId);
+    if (options?.expected) {
+      const handle = await this.repo.openPersistedDoc(getScheduleRoomId(scheduleId));
+      const mirror = new Mirror({
+        doc: handle.doc as LoroDoc,
+        schema: scheduleDocSchema,
+        ignoreUnknownProperties: true,
+      });
+      try {
+        const current = scheduleDocumentFromMirrorState(mirror.getState(), scheduleId);
+        if (
+          !current ||
+          current.definition.ownerId !== actorId ||
+          canonicalScheduleJson({ definition: current.definition, prompt: current.prompt }) !==
+            canonicalScheduleJson(options.expected)
+        )
+          throw new ScheduleChangedError();
+      } finally {
+        mirror.dispose();
+      }
+    }
+    options?.assertCurrent?.();
     registry.flock.set(scheduleRegistryKeys.tombstone(scheduleId), {
       deletedAt: now,
       actorId,

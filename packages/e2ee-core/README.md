@@ -87,7 +87,7 @@ full verified endpoint; server hints or removed-policy high waters are insuffici
 | `@lody/e2ee-core/adapters/browser-custody` | single-writer, nonextractable AES-GCM KEK and wrapped originals; no host approval | public |
 | `@lody/e2ee-core/adapters/node-sqlite` | SQLite implementation of every local store, reference mailbox backend | public |
 | `@lody/e2ee-core/adapters/loro-streams` | `LedgerLog` / `LedgerFeedSource` over a Loro / Durable Streams control stream | public |
-| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so strict Ed25519 and X-Wing HPKE run in WebAssembly (workerd forbids runtime compilation); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
+| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so strict Ed25519 and X-Wing HPKE run in WebAssembly (workerd forbids runtime compilation; X-Wing has no JS fallback); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
 | `@lody/e2ee-core/internal` | internals for this repository's tests and the Lab | **unstable** |
 
 ## A composition in one screen
@@ -234,7 +234,7 @@ processes; the `test/generate-*.py` scripts regenerate vectors (optional).
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share
 [KEK custody](docs/surface.md#lodye2ee-coreadaptersnode-custody) while supplying their own OS wrapper.
 
-The [pre-freeze format review](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.md) records unresolved ledger format decisions and the current-only format inventory.
+The [pre-freeze format review](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.md) records unresolved ledger format decisions and the current-only format inventory. The [post-quantum signature proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would redefine the signature suite and change the ledger, frame, intent, envelope, snapshot, policy, custody and recovery formats before that freeze.
 
 ```sh
 pnpm --filter @lody/e2ee-core test:browser-custody

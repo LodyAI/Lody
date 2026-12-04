@@ -45,7 +45,11 @@ import {
   ProjectProbeLocalMemberResultSchema,
   type ProjectProbeLocalMemberResult,
 } from '@lody/shared';
-import { BugReportClientLogSchema, type BugReportClientLog } from '@lody/shared';
+import {
+  BugReportClientLogSchema,
+  rpcSecretKeyVersion,
+  type BugReportClientLog,
+} from '@lody/shared';
 import {
   MemoryProviderRequestSchema,
   MemoryProviderResponseSchema,
@@ -56,7 +60,7 @@ import {
   IosSimulatorRequestSchema,
   IosSimulatorResponseSchema,
   IosSimulatorRemoteResponseSchema,
-  RpcSecretPublicKeySchema,
+  AnyRpcSecretPublicKeySchema,
   type IosSimulatorRemoteResponse,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
@@ -120,8 +124,9 @@ import type {
   MachineAcpCapabilitiesRefreshResponse,
   MachineProviderRateLimitsRefreshResponse,
   MachinePiExtensionsResponse,
-  RpcSecretEnvelope,
-  RpcSecretPublicKey,
+  AnyRpcSecretEnvelope,
+  AnyRpcSecretPublicKey,
+  RpcSecretVersion,
   PreviewTarget,
   PreviewTargetApproval,
   MachineBugReportResponse,
@@ -182,7 +187,7 @@ import {
   MachineAcpCapabilitiesRefreshResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
   MachinePiExtensionsResponseSchema,
-  RpcSecretEnvelopeSchema,
+  AnyRpcSecretEnvelopeSchema,
   PreviewTargetSchema,
   MachineBugReportResponseSchema,
   MachinePingResponseSchema,
@@ -422,7 +427,7 @@ export const LoroSessionAutomationControlPayloadSchema = z
     requesterUserId: z.string().min(1).max(512),
     operation: remoteAutomationOperationSchema,
     proof: remoteAutomationProofSchema,
-    responseKey: RpcSecretPublicKeySchema,
+    responseKey: AnyRpcSecretPublicKeySchema,
   })
   .strict();
 
@@ -494,6 +499,8 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         action: z.literal('start'),
         configId: AgentConfigIdSchema,
         methodId: z.string().trim().min(1).max(1024).optional(),
+        /** Sent only to machines advertising `rpcSecretV2`: issue v2 input keys. */
+        rpcSecretVersion: z.literal(2).optional(),
       })
       .strict(),
     z
@@ -508,7 +515,7 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         requestId: z.string().trim().min(1).max(1024),
         action: z.literal('submit-code'),
         authenticationRequestId: z.string().trim().min(1).max(1024),
-        authorizationCodeEnvelope: RpcSecretEnvelopeSchema,
+        authorizationCodeEnvelope: AnyRpcSecretEnvelopeSchema,
       })
       .strict(),
     z
@@ -517,7 +524,7 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         action: z.literal('submit-input'),
         authenticationRequestId: z.string().trim().min(1).max(1024),
         interactionId: z.string().trim().min(1).max(1024),
-        authenticationInputEnvelope: RpcSecretEnvelopeSchema,
+        authenticationInputEnvelope: AnyRpcSecretEnvelopeSchema,
       })
       .strict(),
   ]),
@@ -526,14 +533,21 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/sorbet-control'),
   params: z.discriminatedUnion('action', [
-    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
+    z
+      .object({
+        action: z.literal('prepare'),
+        requestId: z.string().uuid(),
+        /** Sent only to machines advertising `rpcSecretV2`: issue a v2 operation key. */
+        rpcSecretVersion: z.literal(2).optional(),
+      })
+      .strict(),
     z
       .object({
         action: z.literal('execute'),
         requestId: z.string().uuid(),
         runtimeNonce: z.string().uuid(),
-        operationEnvelope: RpcSecretEnvelopeSchema,
-        responseKey: RpcSecretPublicKeySchema,
+        operationEnvelope: AnyRpcSecretEnvelopeSchema,
+        responseKey: AnyRpcSecretPublicKeySchema,
       })
       .strict(),
   ]),
@@ -863,7 +877,7 @@ export const LoroIosSimulatorRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('ios-simulator/control'),
   params: IosSimulatorRequestSchema.extend({
     proof: PreviewControlProofSchema,
-    responseKey: RpcSecretPublicKeySchema,
+    responseKey: AnyRpcSecretPublicKeySchema,
   }).strict(),
 }).strict();
 
@@ -871,7 +885,7 @@ export const LoroAndroidEmulatorRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('android-emulator/control'),
   params: AndroidEmulatorRequestSchema.extend({
     proof: PreviewControlProofSchema,
-    responseKey: RpcSecretPublicKeySchema,
+    responseKey: AnyRpcSecretPublicKeySchema,
   }).strict(),
 }).strict();
 
@@ -3173,7 +3187,9 @@ export class LoroStreamsMachineRpcClient {
   private readonly ownsResponseDispatcher: boolean;
   private readonly pendingOwnerId = crypto.randomUUID();
   private stopped = false;
-  private readonly acpAuthorizationCodePublicKeys = new Map<string, RpcSecretPublicKey>();
+  private readonly acpAuthorizationCodePublicKeys = new Map<string, AnyRpcSecretPublicKey>();
+  /** The `rpc-secret` version each started authentication asked the machine for. */
+  private readonly acpAuthenticationSecretVersions = new Map<string, RpcSecretVersion>();
 
   constructor(
     private readonly options: {
@@ -3494,13 +3510,13 @@ export class LoroStreamsMachineRpcClient {
 
   async requestMachineSorbetControl(
     params:
-      | { action: 'prepare'; requestId: string }
+      | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
       | {
           action: 'execute';
           requestId: string;
           runtimeNonce: string;
-          operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
-          responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
+          operationEnvelope: z.infer<typeof AnyRpcSecretEnvelopeSchema>;
+          responseKey: z.infer<typeof AnyRpcSecretPublicKeySchema>;
         },
     timeoutMs = 35_000
   ): Promise<SorbetRemoteControlResponse | null> {
@@ -3539,7 +3555,13 @@ export class LoroStreamsMachineRpcClient {
       onProgress?: (message: MachineAcpAuthenticationProgressMessage) => void;
       timeoutMs?: number;
     } & (
-      | { action: 'start'; configId: AgentConfigId; methodId?: string }
+      | {
+          action: 'start';
+          configId: AgentConfigId;
+          methodId?: string;
+          /** From `selectRpcSecretVersion`; 2 only for a machine advertising `rpcSecretV2`. */
+          rpcSecretVersion?: RpcSecretVersion;
+        }
       | { action: 'cancel'; authenticationRequestId: string }
       | {
           action: 'submit-code';
@@ -3556,8 +3578,11 @@ export class LoroStreamsMachineRpcClient {
   ): Promise<MachineAcpAuthenticateResponse | null> {
     const authenticationRequestId =
       options.action === 'start' ? undefined : options.authenticationRequestId;
-    let authorizationCodeEnvelope: RpcSecretEnvelope | undefined;
-    let authenticationInputEnvelope: RpcSecretEnvelope | undefined;
+    let authorizationCodeEnvelope: AnyRpcSecretEnvelope | undefined;
+    let authenticationInputEnvelope: AnyRpcSecretEnvelope | undefined;
+    if (options.action === 'start') {
+      this.acpAuthenticationSecretVersions.set(options.requestId, options.rpcSecretVersion ?? 1);
+    }
     if (options.action === 'submit-code') {
       if (
         !authenticationRequestId ||
@@ -3608,7 +3633,11 @@ export class LoroStreamsMachineRpcClient {
     const onProgress = (progress: MachineAcpAuthenticationProgressMessage): void => {
       const inputPublicKey =
         progress.authenticationInputPublicKey ?? progress.authorizationCodePublicKey;
-      if (inputPublicKey) {
+      if (
+        inputPublicKey &&
+        rpcSecretKeyVersion(inputPublicKey) ===
+          (this.acpAuthenticationSecretVersions.get(progress.requestId) ?? 1)
+      ) {
         this.acpAuthorizationCodePublicKeys.set(progress.requestId, inputPublicKey);
       }
       options.onProgress?.(progress);
@@ -3626,6 +3655,7 @@ export class LoroStreamsMachineRpcClient {
               // strict, so an older Machine rejects the whole start when the
               // field is present at all.
               ...(options.methodId ? { methodId: options.methodId } : {}),
+              ...(options.rpcSecretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
             } as const;
           case 'cancel':
             return {
@@ -4501,14 +4531,14 @@ export class LoroStreamsMachineRpcClient {
                 requestId: string;
                 action: 'submit-code';
                 authenticationRequestId: string;
-                authorizationCodeEnvelope: RpcSecretEnvelope;
+                authorizationCodeEnvelope: AnyRpcSecretEnvelope;
               }
             | {
                 requestId: string;
                 action: 'submit-input';
                 authenticationRequestId: string;
                 interactionId: string;
-                authenticationInputEnvelope: RpcSecretEnvelope;
+                authenticationInputEnvelope: AnyRpcSecretEnvelope;
               };
         }
       | {
@@ -4520,8 +4550,8 @@ export class LoroStreamsMachineRpcClient {
                 action: 'execute';
                 requestId: string;
                 runtimeNonce: string;
-                operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
-                responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
+                operationEnvelope: z.infer<typeof AnyRpcSecretEnvelopeSchema>;
+                responseKey: z.infer<typeof AnyRpcSecretPublicKeySchema>;
               };
         }
       | {
@@ -4761,7 +4791,7 @@ export class LoroStreamsMachineRpcClient {
             requesterUserId: string;
             operation: RemoteAutomationOperation;
             proof: RemoteAutomationProof;
-            responseKey: import('@lody/shared').RpcSecretPublicKey;
+            responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
           };
         }
       | {
@@ -4781,7 +4811,7 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: number;
           params: IosSimulatorRequest & {
             proof: PreviewControlProof;
-            responseKey: RpcSecretPublicKey;
+            responseKey: AnyRpcSecretPublicKey;
           };
         }
       | {
@@ -4789,7 +4819,7 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: number;
           params: AndroidEmulatorRequest & {
             proof: PreviewControlProof;
-            responseKey: RpcSecretPublicKey;
+            responseKey: AnyRpcSecretPublicKey;
           };
         }
       | {

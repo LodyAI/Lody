@@ -1,6 +1,19 @@
+import { onTestFinished } from 'vitest';
+import { internalExtensions } from '../../plugins/internal';
+import type { MachinePluginRegistry } from '@lody/plugin-sdk/machine';
+import { z } from 'zod';
+import { encryptedPluginDispatch } from '../../plugins/machine-host-port';
+import { dispatchMachineHostCall } from '../../plugins/workflow/daemon-command-executor';
+import { getSessionRoomId, type SessionId } from '@lody/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { Deferred, Effect, Fiber } from 'effect';
+import { writeFile } from 'node:fs/promises';
+import { MachineRuntime } from '../machine-runtime';
+import { MessageHandler, type MessageHandlerConfig } from '../message-handler';
+import { Registry, registryLayer } from '../../plugins/workflow/plugin-registry';
+import { makePluginHostLayer } from '../../plugins/workflow/plugin-host';
+import { platformLayer } from '../../platform/process-options';
+import { Deferred, Effect, Fiber, Layer, ManagedRuntime } from 'effect';
 import { it as effectIt } from '@effect/vitest';
 import { TestClock } from 'effect/testing';
 import {
@@ -561,6 +574,282 @@ effectIt.effect(
       );
       expect(streams.writes.filter((write) => write.stream.includes(':res:'))).toEqual(replies);
       expect(JSON.stringify(streams.writes)).not.toContain('SYNTHETIC_ENCRYPTED_SAVE');
+    })
+);
+
+effectIt.effect(
+  'binds plugin session calls to the signer and refuses unshared secondary projects before invoking',
+  () =>
+    Effect.gen(function* () {
+      const { makeEncryptedFeatureReceiver, makeEncryptedFeatureAuthorization } =
+        yield* Effect.promise(() => import('./feature-rpc'));
+      const f = fixture(),
+        streams = memoryStreams(),
+        controller = new AbortController();
+      let secondShared = true;
+      let personalDevice = true;
+      const policy = makeEncryptedFeatureAuthorization({
+        executionAuthoritySignal: () => controller.signal,
+        resolveSessionExecutionScope: async () => ['a', 'b'],
+        requesterIdentity: () =>
+          Effect.succeed({
+            accountId: 'signer',
+            executionUserId: 'e2ee-member:aa',
+            personalDevice,
+          }),
+        authorization: {
+          authoritySignal: controller.signal,
+          authorizeRead: () => Effect.die('read authority used'),
+          authorizeOwnedExecution: () =>
+            Effect.succeed({ _tag: 'Authorized', principal: 'owner', isCurrent: () => true }),
+          authorizeSessionRead: () => Effect.die('session read used'),
+          authorizeExecution: (_w, _d, p, fresh) =>
+            Effect.succeed(
+              fresh && (p === 'a' || (p === 'b' && secondShared))
+                ? {
+                    _tag: 'Authorized' as const,
+                    principal: 'member' as const,
+                    isCurrent: () => true,
+                  }
+                : { _tag: 'Denied' as const, reason: 'e2ee_machine_not_shared' as const }
+            ),
+        },
+      });
+      const machineEntry = join(f.directory, 'plugin.mjs');
+      yield* Effect.promise(async () => {
+        const previousDefinition = internalExtensions.get('sample');
+        onTestFinished(() => {
+          if (previousDefinition) internalExtensions.set('sample', previousDefinition);
+          else internalExtensions.delete('sample');
+        });
+        internalExtensions.set('sample', {
+          manifest: {
+            id: 'sample',
+            title: 'Sample',
+            version: '1.0.0',
+            machine: 'internal',
+            permissions: ['unstable.rawState'],
+          },
+          skills: {},
+          roles: {},
+          machine: {
+            kind: 'machine-plugin',
+            register(m: MachinePluginRegistry) {
+              const schema = z.json();
+              m.mutation(
+                { id: 'probe', scope: 'machine', input: schema, output: schema },
+                async (ctx) => {
+                  try {
+                    await ctx.lody.sessions.create(ctx.machine, {
+                      requestId: 'must-not-exist',
+                      prompt: 'forbidden',
+                    });
+                    return 'unexpected';
+                  } catch (e) {
+                    return e.code;
+                  }
+                }
+              );
+              m.query(
+                { id: 'read', scope: 'session', input: schema, output: schema },
+                async (ctx) => {
+                  let denied = false;
+                  try {
+                    await ctx.lody.unstable.readSnapshot({
+                      kind: 'session-meta',
+                      session: { ...ctx.target, sessionId: 'another' },
+                    });
+                  } catch {
+                    denied = true;
+                  }
+                  if (!denied) throw Error('cross-session access');
+                  return (
+                    await ctx.lody.unstable.readSnapshot({
+                      kind: 'session-meta',
+                      session: ctx.target,
+                    })
+                  ).doc.id;
+                }
+              );
+            },
+          },
+        });
+        await writeFile(
+          join(f.directory, 'catalog.json'),
+          JSON.stringify([
+            {
+              current: {
+                provenance: { kind: 'builtin' },
+                directory: f.directory,
+                machineEntry,
+                manifest: {
+                  id: 'sample',
+                  sdk: '^1.0.0',
+                  version: '1.0.0',
+                  title: 'Sample',
+                  machine: 'plugin.mjs',
+                  permissions: ['unstable.rawState'],
+                },
+              },
+              source: '/unused',
+              enabled: true,
+              dev: false,
+            },
+          ])
+        );
+      });
+      const runtime = ManagedRuntime.make(
+        registryLayer(f.directory, f.workspaceId, f.machineId, () => {}).pipe(
+          Layer.provide(makePluginHostLayer(encryptedPluginDispatch(dispatchMachineHostCall))),
+          Layer.provide(platformLayer({}))
+        )
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(() => runtime.dispose()));
+      yield* Effect.promise(() => runtime.runPromise(Effect.flatMap(Registry, (r) => r.start)));
+      const pluginRpc: NonNullable<MessageHandlerConfig['pluginRpc']> = (request, grant, signal) =>
+        runtime.runPromise(
+          Effect.flatMap(Registry, (r) => r.machineRpc(request, grant)),
+          { signal }
+        );
+      const config = {
+        userId: 'signer',
+        encryptedWorkspace: true,
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        pluginRpc,
+      };
+      const machine = new MachineRuntime({ handlerConfig: config, logger: {} } as never);
+      const localHandler: MessageHandler = Object.assign(
+        Object.create(MessageHandler.prototype),
+        config,
+        {
+          userId: 'owner',
+          workspaceDocument: {
+            repo: {
+              getDocMeta: async (room: string) =>
+                room === getSessionRoomId(f.input.sessionId as SessionId)
+                  ? { meta: { machineId: f.machineId, id: f.input.sessionId } }
+                  : undefined,
+            },
+          },
+          executionService: { encryptedSessionExecutionScope: async () => ['a', 'b'] },
+        }
+      );
+      Object.assign(machine, { handler: localHandler });
+      const receive = yield* makeEncryptedFeatureReceiver({
+        ...policy,
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
+        native: f.nativeReceiver,
+        journal: () => f.receipts,
+        isOpen: () => true,
+        client: streams.client,
+        handle: (request, context) => machine.handleEncryptedFeatureRpc(request, context),
+      });
+      const probe = {
+        requestId: 'a6'.repeat(16),
+        request: {
+          method: 'plugin/mutate' as const,
+          workspaceId: f.workspaceId,
+          machineId: f.machineId,
+          params: {
+            pluginId: 'sample',
+            descriptorId: 'probe',
+            scope: 'machine' as const,
+            target: { workspaceId: f.workspaceId, machineId: f.machineId },
+            input: null,
+          },
+        },
+      };
+      const sealed = yield* f.sender.prepareFeature(probe);
+      yield* receive({ id: sealed.requestId, frame: sealed.frameHex });
+      yield* streams.waitResponse(probe.requestId, 1);
+      const envelope = streams.writes.filter((w) => w.stream.includes(':res:')).at(-1)?.value as {
+        frame: string;
+      };
+      expect(yield* f.sender.acceptFeatureResponse(probe, envelope.frame)).toMatchObject({
+        ok: true,
+        result: { data: 'forbidden' },
+      });
+      for (const [id, shared] of [
+        ['a4', true],
+        ['a5', false],
+      ] as const) {
+        secondShared = shared;
+        const input = {
+          requestId: id.repeat(16),
+          request: {
+            workspaceId: f.workspaceId,
+            machineId: f.machineId,
+            method: 'plugin/query' as const,
+            params: {
+              pluginId: 'sample',
+              descriptorId: 'read',
+              scope: 'session' as const,
+              input: null,
+              target: {
+                workspaceId: f.workspaceId,
+                machineId: f.machineId,
+                sessionId: f.input.sessionId,
+                projectId: 'a',
+              },
+            },
+          },
+        };
+        if (shared) {
+          expect(
+            yield* Effect.promise(() => localHandler.handleLocalMachineRpc(input.request))
+          ).toMatchObject({ ok: true, result: { data: f.input.sessionId } });
+          expect(
+            yield* Effect.promise(() =>
+              localHandler.handleLocalMachineRpc({
+                ...input.request,
+                params: {
+                  ...input.request.params,
+                  target: { ...input.request.params.target, sessionId: 'absent' },
+                },
+              })
+            )
+          ).toMatchObject({ ok: false });
+        }
+        const original = yield* f.sender.prepareFeature(input);
+        yield* receive({ id: original.requestId, frame: original.frameHex });
+        yield* streams.waitResponse(original.requestId, 1);
+        const reply = streams.writes.filter((write) => write.stream.includes(':res:')).at(-1)
+          ?.value as { frame: string };
+        expect(yield* f.sender.acceptFeatureResponse(input, reply.frame)).toMatchObject(
+          shared
+            ? { ok: true, result: { data: f.input.sessionId } }
+            : { ok: false, code: 'e2ee_machine_not_shared' }
+        );
+      }
+      for (const [id, personal] of [
+        ['b1', false],
+        ['b2', true],
+      ] as const) {
+        personalDevice = personal;
+        const control = {
+          requestId: id.repeat(16),
+          request: {
+            workspaceId: f.workspaceId,
+            machineId: f.machineId,
+            method: 'plugin/control' as const,
+            params: { pluginId: 'sample', action: 'disable' as const },
+          },
+        };
+        const frame = yield* f.sender.prepareFeature(control);
+        yield* receive({ id: frame.requestId, frame: frame.frameHex });
+        yield* streams.waitResponse(control.requestId, 1);
+        const response = streams.writes.filter((w) => w.stream.includes(':res:')).at(-1)?.value as {
+          frame: string;
+        };
+        expect(yield* f.sender.acceptFeatureResponse(control, response.frame)).toMatchObject(
+          personal
+            ? { ok: true, result: { inspection: { lifecycle: 'Disabled' } } }
+            : { ok: false, code: 'forbidden' }
+        );
+      }
     })
 );
 
@@ -1455,13 +1744,13 @@ it('shares the feature codec with the ordinary read adapter for a Guest, with co
   }
 });
 
-it('protects interaction progress from another workspace member and binds both directions to the signed identity', async () => {
+it('protects interaction progress from another workspace member and binds both directions to the signed identity with rpc-secret v2', async () => {
   const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
   const { e2eeAcpInteractionInputContext, e2eeAcpInteractionResponseContext } =
     await import('@lody/shared/e2ee-rpc');
   const { E2eeAcpInteractionResultSchema } = await import('@lody/shared/local-machine-rpc');
-  const initiator = await createRpcSecretRecipient();
-  const other = await createRpcSecretRecipient();
+  const initiator = await createRpcSecretRecipient(2);
+  const other = await createRpcSecretRecipient(2);
   const identity = {
     workspaceId: 'workspace',
     machineId: 'machine',
@@ -1492,7 +1781,7 @@ it('protects interaction progress from another workspace member and binds both d
   expect(E2eeAcpInteractionResultSchema.safeParse(result).success).toBe(true);
   expect(E2eeAcpInteractionResultSchema.safeParse({ ...result, progress }).success).toBe(false);
   expect(JSON.stringify(result)).not.toContain('SYNTHETIC-CODE');
-  const target = await createRpcSecretRecipient();
+  const target = await createRpcSecretRecipient(2);
   const inputContext = e2eeAcpInteractionInputContext({
     ...identity,
     interactionId: 'interaction',

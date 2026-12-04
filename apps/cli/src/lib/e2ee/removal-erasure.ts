@@ -1,3 +1,4 @@
+import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
 import { randomBytes } from 'node:crypto';
 import { lstat, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -251,6 +252,12 @@ export async function eraseRemovedWorkspace(options: {
           if (!same) return false;
         }
         yield* Effect.promise(async () => {
+          await eraseIdentityPluginCustody(
+            join(
+              repositoryDirectory(directory, removal.genesisHash, removal.signingPublicKey),
+              'plugins'
+            )
+          );
           await rm(repositoryDirectory(directory, removal.genesisHash, removal.signingPublicKey), {
             recursive: true,
             force: true,
