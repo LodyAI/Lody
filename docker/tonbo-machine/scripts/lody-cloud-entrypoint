@@ -56,6 +56,9 @@ bump_backoff() {
 
 while [ "${stop_requested}" -eq 0 ]; do
   if ! "${ENSURE_RUNNING_BIN}" --sync-only; then
+    if [ "${stop_requested}" -ne 0 ]; then
+      break
+    fi
     last_healthy_since=0
     echo "[lody-cloud-entrypoint] identity/credential sync failed; retrying in ${backoff_seconds}s" >&2
     interruptible_sleep "${backoff_seconds}"
@@ -63,33 +66,57 @@ while [ "${stop_requested}" -eq 0 ]; do
     continue
   fi
 
+  if [ "${stop_requested}" -ne 0 ]; then
+    break
+  fi
+
+  exec 9>"${LIFECYCLE_LOCK_FILE}"
+  lock_acquired=0
+  lock_waited=0
+  while [ "${stop_requested}" -eq 0 ] && [ "${lock_waited}" -lt "${LIFECYCLE_LOCK_WAIT_SECONDS}" ]; do
+    if flock -n 9; then
+      lock_acquired=1
+      break
+    fi
+    interruptible_sleep 1
+    lock_waited=$((lock_waited + 1))
+  done
+
+  if [ "${stop_requested}" -ne 0 ]; then
+    exec 9>&-
+    break
+  fi
+
+  if [ "${lock_acquired}" -ne 1 ]; then
+    exec 9>&-
+    echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
+    interruptible_sleep "${backoff_seconds}"
+    bump_backoff
+    continue
+  fi
+
   probe_rc=0
-  (
-    if ! flock -w "${LIFECYCLE_LOCK_WAIT_SECONDS}" 9; then
-      exit 15
-    fi
-    if lody daemon status 9>&- >/dev/null 2>&1; then
-      exit 10
-    fi
-    if [ "${last_healthy_since}" -ne 0 ]; then
-      now_epoch="$(date +%s)"
-      uptime_seconds=$((now_epoch - last_healthy_since))
-      if [ "${uptime_seconds}" -lt 30 ]; then
-        exit 14
-      fi
-    fi
-    if [ ! -f "${DATA_DIR}/credentials.json" ]; then
-      exit 11
-    fi
+  if lody daemon status 9>&- >/dev/null 2>&1; then
+    probe_rc=10
+  elif [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
+    probe_rc=14
+  elif [ ! -f "${DATA_DIR}/credentials.json" ]; then
+    probe_rc=11
+  elif [ "${stop_requested}" -ne 0 ]; then
+    exec 9>&-
+    break
+  else
     daemon_args=(daemon start --skip-auth-check)
     if [ -n "${LODY_MACHINE_NAME:-}" ]; then
       daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
     fi
     if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
-      exit 12
+      probe_rc=12
+    else
+      probe_rc=13
     fi
-    exit 13
-  ) 9>"${LIFECYCLE_LOCK_FILE}" || probe_rc=$?
+  fi
+  exec 9>&-
 
   case "${probe_rc}" in
     10)
